@@ -173,6 +173,7 @@ impl FakeIntegration {
                 consent_token,
                 &account.id,
                 &self.generation_config,
+                Utc::now(),
             );
             self.data_store
                 .store_transactions(consent_token, &account.id, &transactions)
@@ -441,9 +442,10 @@ mod tests {
             min_transactions: 10,
             max_transactions: 10,
             min_amount: 1.00,
-            max_amount: 100.00,
+            max_amount: 70.00,
             date_range_days: 30,
             pending_ratio: 0.1,
+            funding_ratio: 0.15,
             currency: "GBP".to_string(),
         }
     }
