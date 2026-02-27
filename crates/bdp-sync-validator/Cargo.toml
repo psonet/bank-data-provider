@@ -2,6 +2,7 @@
 name = "bdp-sync-validator"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only OR MIT"
 
 [lib]
 crate-type = ["lib", "cdylib"]

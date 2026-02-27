@@ -3,6 +3,7 @@ name = "bdp-sync-commitment-verkle"
 version = "0.1.0"
 edition = "2021"
 description = "Verkle tree implementation of the SyncCommitmentTree trait"
+license.workspace = true
 
 [features]
 default = ["bls12_381"]

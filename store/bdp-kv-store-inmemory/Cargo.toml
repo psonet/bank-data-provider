@@ -2,6 +2,7 @@
 name = "bdp-kv-store-inmemory"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 # Workspace crates — key-value store trait

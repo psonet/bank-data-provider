@@ -3,6 +3,7 @@ name = "bdp-sync-commitment"
 version = "0.1.0"
 edition = "2021"
 description = "Sync commitment tree traits and types for bank data provider"
+license.workspace = true
 
 [dependencies]
 # Workspace crates — domain types
