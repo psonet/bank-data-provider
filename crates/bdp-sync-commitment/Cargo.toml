@@ -1,0 +1,23 @@
+[package]
+name = "bdp-sync-commitment"
+version = "0.1.0"
+edition = "2021"
+description = "Sync commitment tree traits and types for bank data provider"
+
+[dependencies]
+# Workspace crates — domain types
+bdp-core.workspace = true
+
+# Cryptography — finite fields
+ark-ff = { workspace = true }
+
+# Serialization
+hex = "0.4"
+
+# Observability
+tracing.workspace = true
+
+# Error handling
+thiserror = { workspace = true }
+[lints]
+workspace = true

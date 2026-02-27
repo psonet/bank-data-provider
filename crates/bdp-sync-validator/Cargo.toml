@@ -1,0 +1,44 @@
+[package]
+name = "bdp-sync-validator"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+# Workspace crates — commitment tree traits and verkle implementation
+bdp-sync-commitment.workspace = true
+bdp-sync-commitment-verkle.workspace = true
+
+# Cryptography — BLS12-381 curve and finite fields
+ark-ff.workspace = true
+ark-bls12-381.workspace = true
+
+# Cryptography — Ed25519 signature verification
+ed25519-dalek.workspace = true
+
+# Cryptography — P-384 ECDSA (Local TEE attestation verification)
+p384.workspace = true
+
+# Cryptography — hashing
+sha2.workspace = true
+
+# CBOR decoding (COSE_Sign1 attestation documents)
+ciborium.workspace = true
+
+# Serialization
+hex.workspace = true
+
+# Error handling
+thiserror.workspace = true
+
+[dev-dependencies]
+bdp-sync-prover-local.workspace = true
+bdp-sync-prover.workspace = true
+bdp-integration.workspace = true
+chrono.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,241 @@
+//! gRPC rich error detail support.
+//!
+//! Packs typed error details (e.g. `ConsentNotFoundError`) into a
+//! `google.protobuf.Any` and attaches them to `volo_grpc::Status` via the
+//! `grpc-status-details-bin` trailer.
+//!
+//! Error metadata (retryability, error category, gRPC status code) is declared
+//! in the proto `server_error` annotation on each error message and is not sent
+//! at runtime.
+//!
+//! # Usage
+//!
+//! ```ignore
+//! use bdp_grpc::error::build_status_typed;
+//! use bdp_grpc::net::pso::sra::provider::common::v1::ConsentNotFoundError;
+//!
+//! let status = build_status_typed(
+//!     Code::NotFound,
+//!     "Consent not found: abc-123",
+//!     &ConsentNotFoundError { consent_id: "abc-123".into(), ..Default::default() },
+//! );
+//! ```
+
+use crate::net::pso::sra::provider::common::v1::{
+    file_descriptor_proto_errors, BankNotSupportedError, ConsentNotFoundError,
+    InvalidConsentStatus, InvalidRequestError, PendingConsentExists, ReauthorizationRequired,
+};
+use bdp_core::integration::error::DomainError;
+use pilota::pb::well_known_types::any::Any;
+use pilota::pb::{Message, PbMessage};
+use pilota::FastStr;
+use volo_grpc::codegen::Bytes;
+use volo_grpc::{Code, Status};
+
+use bdp_core::consent::ConsentStatus as DomainStatus;
+
+/// Trait for proto messages with a known `type.googleapis.com/...` URL.
+///
+/// Implementations are generated via [`impl_proto_type_url!`] which derives the
+/// URL from the proto file descriptor (package) and message descriptor (name).
+pub trait ProtoTypeUrl {
+    /// Returns the fully-qualified `type.googleapis.com/<package>.<MessageName>` URL.
+    fn type_url() -> &'static str;
+}
+
+pub fn domain_error_to_status(err: DomainError) -> Status {
+    match err {
+        DomainError::BankNotSupported { bank_id } => build_status_typed(
+            Code::InvalidArgument,
+            &format!("Bank not supported: {bank_id}"),
+            &BankNotSupportedError {
+                bank_id: FastStr::from(bank_id),
+                ..Default::default()
+            },
+        ),
+        DomainError::PendingConsentExists {
+            installation_id,
+            bank_id,
+        } => build_status_typed(
+            Code::AlreadyExists,
+            &format!(
+                "Pending consent already exists for installation {installation_id} and bank {bank_id}"
+            ),
+            &PendingConsentExists {
+                installation_id: FastStr::from(installation_id),
+                bank_id: FastStr::from(bank_id),
+                ..Default::default()
+            },
+        ),
+        DomainError::ConsentNotFound { consent_id } => build_status_typed(
+            Code::NotFound,
+            &format!("Consent not found: {consent_id}"),
+            &ConsentNotFoundError {
+                consent_id: FastStr::from(consent_id),
+                ..Default::default()
+            },
+        ),
+        DomainError::InvalidConsentStatus { consent_id, .. } => build_status_typed(
+            Code::FailedPrecondition,
+            &format!("Invalid consent status for consent {consent_id}"),
+            &InvalidConsentStatus {
+                consent_id: FastStr::from(consent_id),
+                ..Default::default()
+            },
+        ),
+        DomainError::ConsentTokenUnavailable { consent_id } => build_status_typed(
+            Code::Unauthenticated,
+            &format!("Consent token unavailable for consent {consent_id}"),
+            &ReauthorizationRequired {
+                consent_id: FastStr::from(consent_id),
+                ..Default::default()
+            },
+        ),
+        DomainError::InvalidCursor { message } | DomainError::InvalidRequest { message } => {
+            let detail = InvalidRequestError {
+                message: FastStr::from(message.clone()),
+                ..Default::default()
+            };
+            build_status_typed(Code::InvalidArgument, &message, &detail)
+        }
+        DomainError::TreeError { message } => internal_error(format!("Tree error: {message}")),
+        DomainError::ProviderError { message } | DomainError::Internal { message } => {
+            internal_error(message)
+        }
+    }
+}
+
+/// Map a domain `ConsentStatus` to the proto `ConsentStatus` enum.
+pub fn domain_status_to_proto(
+    status: DomainStatus,
+) -> crate::net::pso::sra::provider::consent::v1::ConsentStatus {
+    match status {
+        DomainStatus::Unspecified => {
+            crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_UNSPECIFIED
+        }
+        DomainStatus::Pending => {
+            crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_PENDING
+        }
+        DomainStatus::Active => {
+            crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_ACTIVE
+        }
+        DomainStatus::Revoked => {
+            crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_REVOKED
+        }
+        DomainStatus::Expired => {
+            crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_EXPIRED
+        }
+        DomainStatus::Error => {
+            crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_ERROR
+        }
+    }
+}
+
+/// Derives [`ProtoTypeUrl`] by composing `package` + `name` from the generated
+/// `FileDescriptorProto` and `DescriptorProto`.
+///
+/// Panics on first access if the message descriptor doesn't exist — catches
+/// proto-to-Rust mismatches at startup rather than silently producing wrong URLs.
+macro_rules! impl_proto_type_url {
+    ($type:ty, $file_descriptor_proto_fn:path) => {
+        impl ProtoTypeUrl for $type {
+            fn type_url() -> &'static str {
+                static URL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                    let name = <$type>::get_descriptor_proto()
+                        .expect(concat!("descriptor not found for ", stringify!($type)))
+                        .name();
+                    let package = $file_descriptor_proto_fn().package();
+                    format!("type.googleapis.com/{package}.{name}")
+                });
+                &URL
+            }
+        }
+    };
+}
+
+impl_proto_type_url!(ConsentNotFoundError, file_descriptor_proto_errors);
+impl_proto_type_url!(InvalidConsentStatus, file_descriptor_proto_errors);
+impl_proto_type_url!(BankNotSupportedError, file_descriptor_proto_errors);
+impl_proto_type_url!(PendingConsentExists, file_descriptor_proto_errors);
+impl_proto_type_url!(InvalidRequestError, file_descriptor_proto_errors);
+impl_proto_type_url!(ReauthorizationRequired, file_descriptor_proto_errors);
+
+/// Builds a `volo_grpc::Status` with a typed error detail packed as
+/// `google.protobuf.Any` in the `grpc-status-details-bin` trailer.
+///
+/// `type_url` is the fully-qualified proto type URL (e.g.
+/// `"type.googleapis.com/net.pso.sra.provider.common.v1.ConsentNotFoundError"`).
+///
+/// `detail` is any generated proto message that implements `pilota::pb::Message`.
+pub fn build_status(code: Code, message: &str, type_url: &str, detail: &impl Message) -> Status {
+    let value = detail.encode_to_vec(&mut Default::default());
+    let any = Any {
+        type_url: type_url.to_string(),
+        value,
+        ..Default::default()
+    };
+    let details = any
+        .write_to_bytes()
+        .expect("Any serialization should not fail");
+    Status::with_details(code, message, Bytes::from(details))
+}
+
+/// Builds a `volo_grpc::Status` with `type_url` auto-derived from the
+/// message's [`ProtoTypeUrl`] implementation.
+pub fn build_status_typed<M: Message + ProtoTypeUrl>(
+    code: Code,
+    message: &str,
+    detail: &M,
+) -> Status {
+    build_status(code, message, M::type_url(), detail)
+}
+
+// ── Public error helpers ──────────────────────────────────────────────────────
+
+/// Returns `INVALID_ARGUMENT` with `InvalidRequestError` detail.
+pub fn invalid_request(message: impl Into<String>) -> Status {
+    let message = message.into();
+    let detail = InvalidRequestError {
+        message: FastStr::from(message.clone()),
+        ..Default::default()
+    };
+    build_status_typed(Code::InvalidArgument, &message, &detail)
+}
+
+/// Returns `INTERNAL` — no typed detail.
+pub fn internal_error(message: impl Into<String>) -> Status {
+    Status::new(Code::Internal, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_url_derived_from_descriptor() {
+        assert_eq!(
+            ConsentNotFoundError::type_url(),
+            "type.googleapis.com/net.pso.sra.provider.common.v1.ConsentNotFoundError"
+        );
+        assert_eq!(
+            InvalidConsentStatus::type_url(),
+            "type.googleapis.com/net.pso.sra.provider.common.v1.InvalidConsentStatus"
+        );
+        assert_eq!(
+            BankNotSupportedError::type_url(),
+            "type.googleapis.com/net.pso.sra.provider.common.v1.BankNotSupportedError"
+        );
+        assert_eq!(
+            PendingConsentExists::type_url(),
+            "type.googleapis.com/net.pso.sra.provider.common.v1.PendingConsentExists"
+        );
+        assert_eq!(
+            InvalidRequestError::type_url(),
+            "type.googleapis.com/net.pso.sra.provider.common.v1.InvalidRequestError"
+        );
+        assert_eq!(
+            ReauthorizationRequired::type_url(),
+            "type.googleapis.com/net.pso.sra.provider.common.v1.ReauthorizationRequired"
+        );
+    }
+}

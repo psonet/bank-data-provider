@@ -1,0 +1,108 @@
+//! Sync validation library (RFC-0003, RFC-0004).
+//!
+//! Provides standalone verification of the three cryptographic artifacts
+//! produced by the sync pipeline:
+//!
+//! - **Commitment proofs** — Verkle tree KZG proofs proving that a key
+//!   maps to a value (or is absent) under a given root.
+//! - **Per-change signatures** — Ed25519 signatures binding each change
+//!   to the enclave's attestation identity.
+//! - **Attestation reports** — TEE attestation documents binding the
+//!   commitment root and Ed25519 public key to the enclave measurement.
+//!
+//! The crate is designed for dual use:
+//!
+//! 1. **Rust library** — import and call the public functions directly.
+//! 2. **C dynamic library** (`cdylib`) — link as a shared object and
+//!    call the `bdp_*` FFI functions from C, Python, Go, etc.
+
+#![allow(unsafe_code)] // C FFI boundary (cdylib) requires unsafe + #[no_mangle]
+
+pub mod attestation;
+pub mod error;
+pub mod signature;
+
+// Re-export key public types and functions for convenience.
+pub use attestation::{verify_local_attestation, verify_report_data_binding};
+pub use error::{AttestationVerificationError, SignatureVerificationError};
+pub use signature::{
+    build_signing_payload, compute_content_hash, compute_id_hash, verify_change_signature,
+};
+
+// ── Commitment proof verification ───────────────────────────────────────
+
+use ark_ff::PrimeField;
+use bdp_sync_commitment::{CommitmentProof, SyncCommitment};
+use bdp_sync_commitment_verkle::VerkleSyncCommitment;
+
+type BlsFr = ark_bls12_381::Fr;
+
+/// Serialized root commitment type (48-byte compressed BLS12-381 G1).
+pub type Commitment = <VerkleSyncCommitment as SyncCommitment>::Commitment;
+
+/// Verify a sync commitment proof.
+///
+/// Returns `true` if the proof proves that `key` maps to `value` (or
+/// is absent if `value` is `None`) under the given root commitment.
+///
+/// # Arguments
+///
+/// * `root` — serialized root commitment (48-byte compressed BLS12-381 G1).
+/// * `key` — 32-byte key (`SHA-256(transaction_id)`).
+/// * `value` — field element content hash, or `None` for absence proof.
+/// * `proof` — serialized proof bytes.
+pub fn verify(
+    root: &Commitment,
+    key: &[u8; 32],
+    value: Option<&BlsFr>,
+    proof: &CommitmentProof,
+) -> bool {
+    VerkleSyncCommitment::verify(root, key, value, proof)
+}
+
+// ── FFI bindings ────────────────────────────────────────────────────────
+
+/// FFI-compatible proof verification.
+///
+/// # Safety
+///
+/// All pointer parameters must be valid and point to memory of at least
+/// the specified size:
+/// - `root_ptr`: 48 bytes (serialized commitment root)
+/// - `key_ptr`: 32 bytes
+/// - `value_ptr`: 32 bytes (or null for absence proof)
+/// - `proof_ptr` + `proof_len`: contiguous byte slice
+///
+/// Returns 1 for valid proof, 0 for invalid proof.
+#[no_mangle]
+pub unsafe extern "C" fn bdp_verify_proof(
+    root_ptr: *const u8,
+    key_ptr: *const u8,
+    value_ptr: *const u8, // null for absence proof
+    proof_ptr: *const u8,
+    proof_len: usize,
+) -> i32 {
+    if root_ptr.is_null() || key_ptr.is_null() || proof_ptr.is_null() {
+        return 0;
+    }
+
+    let root: &Commitment = &*(root_ptr as *const [u8; 48]);
+    let key: &[u8; 32] = &*(key_ptr as *const [u8; 32]);
+
+    // Convert raw bytes to field element at the FFI boundary
+    let value_f: Option<BlsFr> = if value_ptr.is_null() {
+        None
+    } else {
+        let bytes: &[u8; 32] = &*(value_ptr as *const [u8; 32]);
+        Some(BlsFr::from_le_bytes_mod_order(bytes))
+    };
+
+    let proof_data = std::slice::from_raw_parts(proof_ptr, proof_len).to_vec();
+    let proof = CommitmentProof { proof_data };
+
+    if verify(root, key, value_f.as_ref(), &proof) {
+        1
+    } else {
+        0
+    }
+}

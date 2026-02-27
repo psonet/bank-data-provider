@@ -1,0 +1,25 @@
+[package]
+name = "bdp-store"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Workspace crates — domain types and store traits
+bdp-kv-store = { version = "0.1", path = "../bdp-kv-store" }
+bdp-core.workspace = true
+bdp-integration.workspace = true
+bdp-sync-adapter.workspace = true
+bdp-sync-commitment.workspace = true
+
+# Serialization
+bincode.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+# Testing — async runtime, date/time, and in-memory store
+tokio = { workspace = true, features = ["macros", "rt"] }
+chrono.workspace = true
+bdp-kv-store-inmemory = { version = "0.1", path = "../bdp-kv-store-inmemory" }
+
+[lints]
+workspace = true

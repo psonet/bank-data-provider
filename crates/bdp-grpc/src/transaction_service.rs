@@ -1,0 +1,326 @@
+//! Generic gRPC TransactionService implementation.
+//!
+//! Wraps a [`TransactionSyncOrchestrator`] to implement the generated
+//! `net::pso::sra::provider::transaction::v1::TransactionService` gRPC trait,
+//! serving `ListTransactions` as a server-side streaming RPC.
+//!
+//! Each streamed change includes sync commitment proofs (RFC-0003) and
+//! an enclave signature (RFC-0004).  The stream ends with an attested
+//! `SyncCommitment` carrying the TEE attestation report.
+
+use std::sync::Arc;
+
+use crate::error;
+use crate::google::protobuf::Timestamp;
+use crate::net::pso::sra::provider::attestation::v1::{
+    AttestationReport as ProtoAttestationReport, TeePlatform as ProtoTeePlatform,
+};
+use crate::net::pso::sra::provider::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
+use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
+use crate::net::pso::sra::provider::transaction::v1::{
+    list_transactions_response_item, ChangeType as ProtoChangeType,
+    CommitmentProof as ProtoCommitmentProof, ListTransactionsRequest, ListTransactionsResponseItem,
+    RefreshTransactionsRequest, RefreshTransactionsResponse, SyncCommitment as ProtoSyncCommitment,
+    Transaction as ProtoTransaction, TransactionChange as ProtoTransactionChange,
+    TransactionStatus as ProtoTransactionStatus,
+};
+use bdp_core::integration::transaction::{
+    Transaction as DomainTransaction, TransactionChange as DomainTransactionChange,
+    TransactionStatus as DomainTransactionStatus,
+};
+use bdp_core::integration::TransactionSyncIntegration;
+use bdp_core::{consent::ConsentOperations, integration::transaction::After as DAfter};
+use bdp_sync_adapter::TransactionSyncOrchestrator;
+use bdp_sync_commitment::commitment::TransactionSyncCommitment;
+use bdp_sync_commitment::{
+    BatchCommitment, CommitmentChange, CommitmentSupport, SyncCommitment, SyncCommitmentState,
+};
+use bdp_sync_prover::{EnclaveOperations, TeePlatform, TransactionSyncProver};
+use chrono::{MappedLocalTime, TimeZone, Utc};
+use tracing::{info, warn};
+use volo_grpc::codegen::{mpsc, ReceiverStream};
+use volo_grpc::{BoxStream, Request, Response, Status};
+
+/// gRPC implementation of the Transaction Service.
+///
+/// Delegates to a [`TransactionSyncOrchestrator`] which runs the full
+/// pipeline (adapter → commitment → prover) and streams changes through
+/// a channel. The orchestrator's completion handle yields the pipeline's
+/// `Summary` type directly — no separate commitment reference or
+/// oneshot channel needed.
+pub struct TransactionGrpcApi<C, B, SS, T, E>
+where
+    T: SyncCommitment + SyncCommitmentState,
+    E: EnclaveOperations,
+{
+    orchestrator: Arc<
+        TransactionSyncOrchestrator<
+            C,
+            TransactionSyncProver<TransactionSyncCommitment<B, SS, T>, E>,
+        >,
+    >,
+}
+
+impl<C, B, SS, T, E> TransactionGrpcApi<C, B, SS, T, E>
+where
+    T: SyncCommitment + SyncCommitmentState,
+    E: EnclaveOperations,
+{
+    pub fn new(
+        orchestrator: Arc<
+            TransactionSyncOrchestrator<
+                C,
+                TransactionSyncProver<TransactionSyncCommitment<B, SS, T>, E>,
+            >,
+        >,
+    ) -> Self {
+        Self { orchestrator }
+    }
+}
+
+/// Convert a domain Transaction to a proto Transaction.
+fn domain_tx_to_proto(tx: &DomainTransaction) -> ProtoTransaction {
+    let status = match tx.status {
+        DomainTransactionStatus::TransactionStatusPending => {
+            ProtoTransactionStatus::TRANSACTION_STATUS_PENDING
+        }
+        DomainTransactionStatus::TransactionStatusPosted => {
+            ProtoTransactionStatus::TRANSACTION_STATUS_POSTED
+        }
+        DomainTransactionStatus::TransactionStatusCancelled => {
+            ProtoTransactionStatus::TRANSACTION_STATUS_CANCELLED
+        }
+        DomainTransactionStatus::TransactionStatusUnspecified => {
+            ProtoTransactionStatus::TRANSACTION_STATUS_UNSPECIFIED
+        }
+    };
+
+    let amount = Some(ProtoMoney {
+        currency: ProtoCurrency::from(tx.amount.currency as u16 as i32),
+        units: tx.amount.base,
+        atto: tx.amount.atto,
+        _unknown_fields: Default::default(),
+    });
+
+    let initialization_timestamp = tx.initiation_date.map(|dt| Timestamp {
+        seconds: dt.timestamp(),
+        nanos: 0,
+        _unknown_fields: Default::default(),
+    });
+
+    let settlement_timestamp = tx.settlement_date.map(|dt| Timestamp {
+        seconds: dt.timestamp(),
+        nanos: 0,
+        _unknown_fields: Default::default(),
+    });
+
+    ProtoTransaction {
+        id: tx.id.clone().into(),
+        bic: tx.bic.clone().into(),
+        name: tx.name.clone().into(),
+        initialization_timestamp,
+        settlement_timestamp,
+        status,
+        amount,
+        is_consumption: tx.is_spending,
+        _unknown_fields: Default::default(),
+    }
+}
+
+/// Map a domain `TeePlatform` to its proto representation.
+fn domain_platform_to_proto(platform: TeePlatform) -> ProtoTeePlatform {
+    match platform {
+        TeePlatform::AwsNitro => ProtoTeePlatform::TEE_PLATFORM_AWS_NITRO,
+        TeePlatform::IntelTdx => ProtoTeePlatform::TEE_PLATFORM_INTEL_TDX,
+        TeePlatform::IntelSgx => ProtoTeePlatform::TEE_PLATFORM_INTEL_SGX,
+        TeePlatform::AmdSevSnp => ProtoTeePlatform::TEE_PLATFORM_AMD_SEV_SNP,
+        TeePlatform::Local => ProtoTeePlatform::TEE_PLATFORM_LOCAL,
+    }
+}
+
+impl<C, B, SS, T, E> crate::net::pso::sra::provider::transaction::v1::TransactionService
+    for TransactionGrpcApi<C, B, SS, T, E>
+where
+    C: ConsentOperations + 'static,
+    B: TransactionSyncIntegration<Change = DomainTransactionChange> + 'static,
+    SS: bdp_sync_commitment::SyncCommitmentStore<T::State> + 'static,
+    T: SyncCommitment + SyncCommitmentState + 'static,
+    E: EnclaveOperations + 'static,
+    DomainTransactionChange: CommitmentSupport<T::F>,
+    TransactionSyncCommitment<B, SS, T>: TransactionSyncIntegration<
+        Change = CommitmentChange<DomainTransactionChange>,
+        Summary = BatchCommitment<T::Commitment>,
+    >,
+{
+    async fn list_transactions(
+        &self,
+        req: Request<ListTransactionsRequest>,
+    ) -> Result<Response<BoxStream<'static, Result<ListTransactionsResponseItem, Status>>>, Status>
+    {
+        let req = req.into_inner();
+
+        let consent_id: &str = req.consent_id.as_ref();
+        let account_id: &str = req.account_id.as_ref();
+        info!(consent_id, account_id, "gRPC ListTransactions");
+
+        if consent_id.is_empty() || account_id.is_empty() {
+            return Err(error::invalid_request(
+                "consent_id and account_id are required",
+            ));
+        }
+
+        if req.end_timestamp.is_none() {
+            return Err(error::invalid_request("end_timestamp is required"));
+        }
+
+        if req.after.is_none() {
+            return Err(error::invalid_request("after is required"));
+        }
+
+        let after = match req.after {
+            None => return Err(error::invalid_request("after is required")),
+            Some(After::Cursor(cursor)) => DAfter::Cursor(cursor.to_string()),
+            Some(After::StartTimestamp(ts)) => match Utc.timestamp_opt(ts.seconds, 0) {
+                MappedLocalTime::Single(ts) => DAfter::StartDate(ts),
+                _ => return Err(error::invalid_request("start_date is invalid")),
+            },
+        };
+
+        let end_timestamp = match req.end_timestamp {
+            None => return Err(error::invalid_request("end_timestamp is required")),
+            Some(ts) => match Utc.timestamp_opt(ts.seconds, 0) {
+                MappedLocalTime::Single(ts) => ts,
+                _ => return Err(error::invalid_request("end_timestamp is invalid")),
+            },
+        };
+
+        let load = self
+            .orchestrator
+            .load_transactions(consent_id, account_id, after, end_timestamp)
+            .await
+            .map_err(|e| {
+                warn!(consent_id, account_id, error = %e, "ListTransactions failed");
+                error::domain_error_to_status(e)
+            })?;
+
+        let mut change_rx = load.changes;
+        let completion = load.completion;
+
+        let (stream_tx, stream_rx) =
+            mpsc::channel::<Result<ListTransactionsResponseItem, Status>>(16);
+
+        tokio::spawn(async move {
+            // Stream signed proved changes to the client.
+            while let Some(signed_change) = change_rx.recv().await {
+                let proved = &signed_change.change;
+
+                let (change_type, proto_tx) = match &proved.change {
+                    DomainTransactionChange::Added(tx) => {
+                        (ProtoChangeType::CHANGE_TYPE_ADDED, domain_tx_to_proto(tx))
+                    }
+                    DomainTransactionChange::Modified(tx) => (
+                        ProtoChangeType::CHANGE_TYPE_MODIFIED,
+                        domain_tx_to_proto(&tx),
+                    ),
+                    DomainTransactionChange::Removed { id } => {
+                        let removed_tx = ProtoTransaction {
+                            id: id.clone().into(),
+                            ..Default::default()
+                        };
+                        (ProtoChangeType::CHANGE_TYPE_REMOVED, removed_tx)
+                    }
+                };
+
+                let prev_proof = Some(ProtoCommitmentProof {
+                    proof_data: proved.prev_proof.proof_data.clone().into(),
+                    _unknown_fields: Default::default(),
+                });
+
+                let curr_proof = Some(ProtoCommitmentProof {
+                    proof_data: proved.curr_proof.proof_data.clone().into(),
+                    _unknown_fields: Default::default(),
+                });
+
+                let item = ListTransactionsResponseItem {
+                    result: Some(list_transactions_response_item::Result::Change(
+                        ProtoTransactionChange {
+                            change_type,
+                            transaction: Some(proto_tx),
+                            prev_proof,
+                            curr_proof,
+                            signature: signed_change.signature.into(),
+                            _unknown_fields: Default::default(),
+                        },
+                    )),
+                    _unknown_fields: Default::default(),
+                };
+                if stream_tx.send(Ok(item)).await.is_err() {
+                    return;
+                }
+            }
+
+            // Await the pipeline summary directly from the completion handle.
+            match completion.await {
+                Ok(Ok(summary)) => {
+                    let attestation = &summary.attestation;
+                    let proto_attestation = Some(ProtoAttestationReport {
+                        platform: domain_platform_to_proto(attestation.platform),
+                        report: attestation.report.clone().into(),
+                        measurement: attestation.measurement.to_vec().into(),
+                        report_data: attestation.report_data.to_vec().into(),
+                        enclave_type_id: attestation.enclave_type.id.clone().into(),
+                        enclave_type_version: attestation.enclave_type.version.clone().into(),
+                        _unknown_fields: Default::default(),
+                    });
+
+                    let sync_timestamp = Some(Timestamp {
+                        seconds: summary.sync_timestamp.timestamp(),
+                        nanos: 0,
+                        _unknown_fields: Default::default(),
+                    });
+
+                    let proto_commitment = ProtoSyncCommitment {
+                        next_cursor: summary.batch.next_cursor.into(),
+                        commitment_root: summary.batch.commitment_root.as_ref().to_vec().into(),
+                        prev_commitment_root: summary
+                            .batch
+                            .prev_commitment_root
+                            .as_ref()
+                            .to_vec()
+                            .into(),
+                        transaction_count: summary.batch.transaction_count,
+                        attestation: proto_attestation,
+                        enclave_public_key: summary.enclave_public_key.to_vec().into(),
+                        sync_timestamp,
+                        _unknown_fields: Default::default(),
+                    };
+
+                    let item = ListTransactionsResponseItem {
+                        result: Some(list_transactions_response_item::Result::Commitment(
+                            proto_commitment,
+                        )),
+                        _unknown_fields: Default::default(),
+                    };
+                    let _ = stream_tx.send(Ok(item)).await;
+                }
+                Ok(Err(e)) => {
+                    let _ = stream_tx.send(Err(error::domain_error_to_status(e))).await;
+                }
+                Err(e) => {
+                    let _ = stream_tx
+                        .send(Err(error::internal_error(format!("Task panicked: {}", e))))
+                        .await;
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(stream_rx))))
+    }
+
+    async fn refresh_transactions(
+        &self,
+        _req: Request<RefreshTransactionsRequest>,
+    ) -> Result<Response<RefreshTransactionsResponse>, Status> {
+        todo!()
+    }
+}

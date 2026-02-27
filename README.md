@@ -1,0 +1,504 @@
+# Bank Data Provider
+
+Core service for accessible bank data in the PSO Network. Provides a
+unified gRPC API for consent management, account listing, and transaction
+synchronization across multiple bank aggregators, enabling PSO Network
+participants to securely access financial data with cryptographic
+integrity guarantees.
+
+## Key Capabilities
+
+- **Multi-provider abstraction** -- uniform interface over Yapily, Plaid,
+  and other bank aggregators via pluggable integration traits
+- **Cursor-based delta sync** -- efficient incremental synchronization
+  that streams only Added/Modified/Removed changes between syncs,
+  computed via SHA-256 content-hash snapshots without persisting any
+  financial data at rest (RFC-0002)
+- **Verifiable integrity** -- Verkle tree commitment of transaction
+  sets using KZG polynomial commitments over BLS12-381. Each streamed
+  change includes pre/post-mutation proofs, and each sync session ends
+  with a `SyncCommitment` containing the tree root, enabling third-party
+  verification (RFC-0003)
+- **Trusted execution** -- TEE attestation via RA-TLS proves code
+  integrity and data provenance, closing the trust chain from bank API
+  to verifier (RFC-0004)
+- **Privacy by design** -- only non-reversible SHA-256 hashes are
+  persisted; full transaction and account data is processed in-flight
+  and never written to disk
+
+## Architecture
+
+```mermaid
+graph TD
+    CLIENT["Client"]
+
+    subgraph GRPC["gRPC Transport"]
+        CONSENT_SVC["ConsentService"]
+        ACCOUNT_SVC["AccountService"]
+        TX_SVC["TransactionService"]
+    end
+
+    subgraph ORCHESTRATION["Orchestration Layer"]
+        CONSENT_ORCH["ConsentServiceOrchestrator"]
+        ACCOUNT_ORCH["AccountServiceOrchestrator"]
+        TX_ORCH["TransactionSyncOrchestrator"]
+    end
+
+    subgraph SYNC_PIPELINE["Sync Pipeline"]
+        PROVER["TransactionSyncProver"]
+        COMMIT["TransactionSyncCommitment"]
+        ADAPTER["TransactionSyncAdapter"]
+    end
+
+    VERKLE["Verkle Tree — KZG over BLS12-381"]
+
+    TX_INT["TransactionIntegration"]
+    TX_SYNC_INT["TransactionSyncIntegration"]
+    PROVIDER["Provider Integration"]
+    BANK["Bank Aggregator API"]
+
+    CONSENT_KV["ConsentStoreKv"]
+    SNAPSHOT_KV["SnapshotStoreKv"]
+    COMMITMENT_KV["CommitmentStoreKv"]
+
+    KV["KvStore trait"]
+    INMEM["InMemoryBackend"]
+    ROCKS["RocksDbBackend"]
+
+    CLIENT --> TX_SVC
+    CLIENT --> CONSENT_SVC
+    CLIENT --> ACCOUNT_SVC
+
+    CONSENT_SVC --> CONSENT_ORCH
+    ACCOUNT_SVC --> ACCOUNT_ORCH
+    TX_SVC --> TX_ORCH
+
+    CONSENT_ORCH --> CONSENT_KV
+    CONSENT_ORCH -->|"ConsentIntegration"| PROVIDER
+    ACCOUNT_ORCH -->|"AccountIntegration"| PROVIDER
+
+    TX_ORCH --> PROVER
+    PROVER --> COMMIT
+
+    COMMIT --> VERKLE
+    COMMIT --> COMMITMENT_KV
+
+    COMMIT --> ADAPTER
+    COMMIT -.->|"native sync providers"| TX_SYNC_INT
+
+    ADAPTER --> SNAPSHOT_KV
+    ADAPTER --> TX_INT
+
+    TX_INT --> PROVIDER
+    TX_SYNC_INT --> PROVIDER
+
+    PROVIDER --> BANK
+
+    CONSENT_KV --> KV
+    SNAPSHOT_KV --> KV
+    COMMITMENT_KV --> KV
+    KV --> INMEM
+    KV --> ROCKS
+```
+
+### Sync Pipeline
+
+Transaction sync is a **composable pipeline** of layered stages. Each
+stage implements `TransactionSyncIntegration` and wraps the next one,
+adding its concern without coupling to the layers above or below.
+
+```mermaid
+graph TD
+    SVC["TransactionService<br/>gRPC server-side streaming"]
+    ORCH["TransactionSyncOrchestrator<br/>consent resolution, pagination,<br/>bounded channel with backpressure"]
+    PROVER["TransactionSyncProver<br/>per-change Ed25519 signatures,<br/>TEE attestation report"]
+    COMMIT["TransactionSyncCommitment<br/>prev_proof, mutate tree,<br/>curr_proof per change"]
+    ADAPTER["TransactionSyncAdapter<br/>snapshot diff,<br/>Added/Modified/Removed"]
+    TX_INT["TransactionIntegration<br/>raw transaction batches<br/>by date range"]
+    TX_SYNC["TransactionSyncIntegration<br/>pre-computed change batches"]
+    PROVIDER["Provider Integration"]
+    BANK["Bank Aggregator API"]
+
+    COMMITMENT_KV["CommitmentStoreKv"]
+    SNAPSHOT_KV["SnapshotStoreKv"]
+    VERKLE["Verkle Tree<br/>KZG over BLS12-381"]
+
+    SVC --> ORCH
+    ORCH --> PROVER
+    PROVER --> COMMIT
+
+    COMMIT --> VERKLE
+    COMMIT --> COMMITMENT_KV
+
+    COMMIT --> ADAPTER
+    COMMIT -.->|"native sync providers"| TX_SYNC
+
+    ADAPTER --> TX_INT
+    ADAPTER --> SNAPSHOT_KV
+
+    TX_INT --> PROVIDER
+    TX_SYNC --> PROVIDER
+    PROVIDER --> BANK
+```
+
+### Integration Traits
+
+Each provider crate implements the integration traits from
+`bdp-integration`. There are two strategies for transaction sync:
+
+| Strategy | Trait | How It Works |
+|----------|-------|--------------|
+| **Date-range** | `TransactionIntegration` | Provider returns raw transactions by date range. `TransactionSyncAdapter` wraps this and computes Added/Modified/Removed via content-hash snapshot diff. |
+| **Native sync** | `TransactionSyncIntegration` | Provider returns pre-categorized changes directly. No adapter or snapshot needed -- changes feed directly into the commitment layer. |
+
+Both strategies converge at the same `TransactionSyncIntegration` trait
+boundary and feed through the same commitment and orchestration layers.
+
+### Persistence
+
+Each domain store is a separate generic adapter over the `KvStore`
+trait. No domain crate depends on a concrete storage backend.
+
+| Store | Persists | Key | Namespace |
+|-------|----------|-----|-----------|
+| `ConsentStoreKv` | Consent records + credentials | `{consent_id}` | `consent_records` |
+| `ConsentStoreKv` | Pending-consent index for deduplication | `{installation_id}:{bank_id}` | `pending_index` |
+| `SnapshotStoreKv` | `tx_id → content_hash` maps | `{consent}:{account}:{cursor}` | `snapshots` |
+| `CommitmentStoreKv` | Serialized Verkle tree state | `{consent}:{account}:{cursor}` | `sync_state` |
+
+Backends are swappable at startup: `InMemoryBackend` for development
+and tests, `RocksDbBackend` with per-namespace TTL for production.
+
+## Client Integration
+
+The service exposes three gRPC services. A client interacts with them
+in a sequential lifecycle: consent → accounts → transaction sync.
+
+### 1. Consent Lifecycle
+
+```protobuf
+service ConsentService {
+  rpc InitializeConsent(InitializeConsentRequest) returns (InitializeConsentResponse);
+  rpc GetConsent(GetConsentRequest)               returns (GetConsentResponse);
+  rpc RevokeConsent(RevokeConsentRequest)          returns (RevokeConsentResponse);
+  rpc RecoverConsent(RecoverConsentRequest)        returns (RecoverConsentResponse);
+}
+```
+
+```
+InitializeConsent(bank_id, installation_id, redirect_url)
+  → { consent_id, authorization_url }
+
+User opens authorization_url in browser, grants access at the bank.
+
+GetConsent(consent_id)
+  → { consent: { status: ACTIVE, ... } }
+```
+
+### 2. Account Discovery
+
+```protobuf
+service AccountService {
+  rpc ListAccounts(ListAccountsRequest) returns (ListAccountsResponse);
+}
+```
+
+```
+ListAccounts(consent_id)
+  → { accounts: [{ id, name, mask, urn }, ...] }
+```
+
+### 3. Transaction Sync (Server-Side Streaming)
+
+```protobuf
+service TransactionService {
+  rpc ListTransactions(ListTransactionsRequest)
+      returns (stream ListTransactionsResponseItem);
+}
+```
+
+The client sends a single request and receives a stream of
+`TransactionChange` messages followed by a final `SyncCommitment`:
+
+```
+ListTransactions(consent_id, account_id, start_timestamp, end_timestamp)
+  → stream:
+      TransactionChange { change_type: ADDED,    transaction: {...}, prev_proof, curr_proof, signature }
+      TransactionChange { change_type: ADDED,    transaction: {...}, prev_proof, curr_proof, signature }
+      TransactionChange { change_type: MODIFIED, transaction: {...}, prev_proof, curr_proof, signature }
+      ...
+      SyncCommitment { next_cursor, commitment_root, prev_commitment_root,
+                        transaction_count, attestation, enclave_public_key, sync_timestamp }
+```
+
+For subsequent syncs, the client passes `next_cursor` instead of
+`start_timestamp`. The server detects only changes since the previous
+cursor — new transactions appear as `ADDED`, changed ones as
+`MODIFIED`, and disappeared ones as `REMOVED`.
+
+```
+ListTransactions(consent_id, account_id, cursor: "abc123", end_timestamp)
+  → stream:
+      TransactionChange { change_type: ADDED,   ..., signature }
+      TransactionChange { change_type: REMOVED, ..., signature }
+      SyncCommitment { next_cursor: "def456", commitment_root, prev_commitment_root,
+                        attestation, enclave_public_key, sync_timestamp, ... }
+```
+
+### Client Verification
+
+Each `TransactionChange` is independently verifiable. The client can:
+
+1. **Verify Ed25519 signatures** -- each change carries an Ed25519
+   signature from the enclave. Verify it against the `enclave_public_key`
+   from the `SyncCommitment` to confirm the change was produced by the
+   attested enclave.
+2. **Verify TEE attestation** -- the `SyncCommitment` includes a TEE
+   attestation report that binds the `commitment_root` and
+   `enclave_public_key` to the enclave's measurement (binary hash).
+   The signature chain links back to the hardware vendor's CA.
+3. **Verify each change against the commitment root** -- use the
+   `prev_proof` and `curr_proof` with the `commitment_root` from the
+   final `SyncCommitment` message.
+4. **Verify continuity** -- compare `prev_commitment_root` with the
+   `commitment_root` stored from the previous sync session to confirm
+   the server continued from the same tree state.
+5. **Replay and audit** -- recompute the tree by replaying all changes
+   and confirm the final root matches `commitment_root`.
+
+A standalone verification library (`bdp-sync-validator`) is provided
+for client-side verification of commitment proofs, Ed25519 change
+signatures, and TEE attestation reports, with both Rust and C FFI
+interfaces.
+
+## Commitment System (RFC-0003)
+
+The commitment layer provides cryptographic integrity guarantees for
+every transaction change streamed to the client.
+
+### How It Works
+
+The server maintains a **Verkle tree** -- an authenticated key-value
+structure using KZG polynomial commitments over the BLS12-381 elliptic
+curve. Every transaction in the sync scope occupies one leaf:
+
+| | Derivation |
+|---|---|
+| **Tree key** | `SHA-256(transaction_id)` -- 32-byte deterministic position |
+| **Leaf value** | `content_hash(transaction)` -- SHA-256 of `id ‖ bic ‖ name ‖ status ‖ currency ‖ amount ‖ initiation_date ‖ settlement_date ‖ is_spending` |
+| **Root commitment** | 48-byte compressed BLS12-381 G1 point -- a single curve element that authenticates the entire tree |
+
+The tree has a fixed 4-level structure with 256-ary branching (~4.3
+billion capacity). Each internal node stores a KZG commitment over its
+256 children.
+
+### Proof Generation Per Change
+
+For every `TransactionChange`, two proofs are generated:
+
+```
+ADDED transaction:
+  prev_proof ← tree.prove(key)          // proves key is ABSENT
+  tree.insert(key, content_hash)        // mutate
+  curr_proof ← tree.prove(key)          // proves key is PRESENT with value
+
+MODIFIED transaction:
+  prev_proof ← tree.prove(key)          // proves key is present with OLD value
+  tree.insert(key, new_content_hash)    // mutate
+  curr_proof ← tree.prove(key)          // proves key is present with NEW value
+
+REMOVED transaction:
+  prev_proof ← tree.prove(key)          // proves key is PRESENT
+  tree.remove(key)                      // mutate (insert zero)
+  curr_proof ← tree.prove(key)          // proves key is ABSENT
+```
+
+This means every change carries a cryptographic proof of what the tree
+looked like *before* and *after* the mutation, relative to the final
+root commitment sent at the end of the stream.
+
+### Proof Verification
+
+Verification is **stateless** -- it requires only the root, key, value,
+and proof:
+
+```
+verify(root: [u8; 48], key: [u8; 32], value: Option<[u8; 32]>, proof: CommitmentProof) → bool
+```
+
+- `value = Some(hash)` -- membership proof: the key maps to this hash
+- `value = None` -- non-membership proof: the key is absent (zero)
+
+Verification runs in **constant time** via a single KZG pairing check.
+
+### Tree State Persistence
+
+The tree state (all nodes, KZG commitments, sparse vectors) is
+serialized with bincode and persisted in `CommitmentStoreKv` keyed by
+`(consent_id, account_id, cursor)`. On the next sync, the server loads
+the tree from the previous cursor, applies changes, and persists the
+new state under the outgoing cursor. Tree state is subject to TTL-based
+retention.
+
+### What Is NOT Persisted
+
+The commitment tree stores only **opaque SHA-256 hashes**, not raw
+transaction data. Transaction content is processed in-flight during
+streaming and never written to disk. Even the snapshot store (`SnapshotStoreKv`)
+contains only `transaction_id → content_hash` maps.
+
+## Workspace Crates
+
+### Core Crates
+
+| Crate | Description |
+|-------|-------------|
+| [`bdp-core`](crates/bdp-core/) | Domain logic: traits, types, orchestration services, error types |
+| [`bdp-integration`](crates/bdp-integration/) | Abstract integration traits and domain models (no concrete implementations) |
+| [`bdp-grpc`](crates/bdp-grpc/) | gRPC transport layer (volo-grpc), proto definitions, error mapping |
+| [`bdp-misc`](crates/bdp-misc/) | Utilities: MCC-based transaction categorization |
+
+### Sync & Commitment Crates
+
+| Crate | Description |
+|-------|-------------|
+| [`bdp-sync-adapter`](crates/bdp-sync-adapter/) | Composable sync pipeline: snapshot diff, commitment proofs, pagination orchestration |
+| [`bdp-sync-commitment`](crates/bdp-sync-commitment/) | Abstract commitment traits (`SyncCommitment`, `SyncCommitmentState`, `CommitmentSupport`) |
+| [`bdp-sync-commitment-verkle`](crates/bdp-sync-commitment-verkle/) | Verkle tree implementation using KZG over BLS12-381 |
+| [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs, Ed25519 change signatures, TEE attestation reports (Rust + C FFI) |
+| [`bdp-sync-prover`](crates/bdp-sync-prover/) | TEE attestation pipeline stage: per-change Ed25519 signing, attestation generation, enclave abstraction trait, verification registry (RFC-0004) |
+| [`bdp-sync-prover-local`](crates/bdp-sync-prover-local/) | Local/development `EnclaveOperations` implementation using HKDF-derived Ed25519 keys and COSE_Sign1 attestation format |
+
+### Persistence Crates
+
+| Crate | Description |
+|-------|-------------|
+| [`bdp-kv-store`](store/bdp-kv-store/) | Backend-agnostic `KvStore` trait with namespace + TTL support |
+| [`bdp-kv-store-inmemory`](store/bdp-kv-store-inmemory/) | In-memory `KvStore` backend for testing and development |
+| [`bdp-kv-store-rocksdb`](store/bdp-kv-store-rocksdb/) | RocksDB `KvStore` backend with native per-column-family TTL |
+| [`bdp-store`](store/bdp-store/) | Domain store adapters: `ConsentStoreKv`, `SnapshotStoreKv`, `CommitmentStoreKv` |
+
+### Provider Implementations
+
+| Crate | Description |
+|-------|-------------|
+| [`bdp-yapily`](implementations/bdp-yapily/) | Yapily bank aggregator integration |
+| [`bdp-plaid`](implementations/bdp-plaid/) | Plaid bank aggregator integration (WIP) |
+| [`bdp-fake`](implementations/bdp-fake/) | Demo provider for development and testing |
+
+### Tools
+
+| Crate | Description |
+|-------|-------------|
+| [`cli`](cli/) | Command-line client for interacting with any provider server |
+
+## Quick Start
+
+```bash
+# Build the entire workspace
+cargo build
+
+# Run the demo bank server (in-memory store, gRPC on [::1]:8080)
+cargo run -p bdp-fake --bin fake-server -- -vvv
+
+# In another terminal, use the CLI to interact with the server
+cargo run -p cli -- consent init \
+    --bank fake-bank \
+    --installation my-app-01 \
+    --redirect-url http://localhost:8081/callback
+
+# Open the authorization URL in a browser, click Authorize, then:
+cargo run -p cli -- consent get --consent <CONSENT_ID>
+cargo run -p cli -- account list --consent <CONSENT_ID>
+cargo run -p cli -- transaction load \
+    --consent <CONSENT_ID> \
+    --account <ACCOUNT_ID> \
+    --start -90d --end now
+```
+
+## Documentation
+
+| Document | Description |
+|----------|-------------|
+| [New Provider Guide](docs/new-provider-guide.md) | Step-by-step guide for adding a new bank aggregator integration |
+| [Data Flow & Classification](docs/data-flow-and-classification.md) | Data at rest, data in transit, and compliance classification |
+
+## RFCs
+
+Design documents for the protocol and trust model:
+
+| RFC | Status | Summary |
+|-----|--------|---------|
+| [RFC-0001: Force Refresh](docs/rfc/0001-get-consent-force-refresh.md) | Implemented | Consent status force refresh from downstream provider. Detects and reconciles drift between local store and bank API when callback delivery fails. |
+| [RFC-0002: Delta Sync](docs/rfc/0002-delta-sync-response.md) | Implemented | Cursor-based delta sync with content-hash snapshots. Streams Added/Modified/Removed changes instead of full transaction lists. No PII/PFI persisted -- only opaque SHA-256 hashes stored between syncs. Note: some code examples in the RFC predate RFC-0003 (commitment proofs) and RFC-0005 (orderable cursor). |
+| [RFC-0003: Tree Commitment](docs/rfc/0003-tree-commitment.md) | Implemented | Verkle tree commitment for sync integrity. Each change carries pre/post KZG proofs; the stream ends with a `SyncCommitment` containing the tree root. Uses KZG polynomial commitments over BLS12-381. |
+| [RFC-0004: TEE RA-TLS](docs/rfc/0004-tee-ra-tls-attestation.md) | Partially Implemented | Trusted Execution Environment attestation via RA-TLS. Proves code integrity (attested binary measurement) and data provenance (TLS terminated inside enclave with certificate pinning), closing the trust chain from bank API to verifier. Implemented: attestation types, `EnclaveOperations` trait, `LocalEnclave`, per-change Ed25519 signing, `TransactionSyncProver` pipeline stage, `EnclaveVerifierRegistry` for multi-enclave verification, proto wire format, client-side verification library (`bdp-sync-validator`). Not yet implemented: sealed KV storage, certificate pinning, production TEE backends (TDX, Nitro). |
+| [RFC-0005: Orderable Cursor](docs/rfc/0005-orderable-cursor.md) | Draft (Partially Implemented) | Replaces opaque `type Cursor = String` with a structured cursor whose serialized form is lexicographically ordered by sync time (big-endian timestamp + sequence). Enables range-scanned GC for snapshot and commitment stores, `load_latest` for tree state, and domain-level HMAC integrity. Already implemented: cursor-keyed storage in `SyncCommitmentStore` and `SnapshotStore`, `NO_CURSOR` sentinel, TTL-based retention. Pending: structured `Cursor` type with big-endian encoding, `load_latest` / `gc` store methods, domain-level HMAC. |
+
+Together, these RFCs build a layered trust model: RFC-0002 provides
+efficient sync, RFC-0003 adds cryptographic commitment to sync results,
+RFC-0004 proves that the committed data originates from the real
+bank API running unmodified code, and RFC-0005 will add orderable
+cursors for efficient state management and garbage collection.
+
+## Testing
+
+```bash
+# Run all tests
+cargo test
+
+# Run tests for a specific crate
+cargo test -p bdp-core
+cargo test -p bdp-store
+cargo test -p bdp-fake
+```
+
+## AI-Assisted Development
+
+AI-assisted development is an accepted and encouraged workflow for this
+project. Coding rules for AI agents are maintained in the `ai-rules/`
+directory and automatically generated into agent-specific formats.
+
+### Supported Agents
+
+| Agent | Rule File | Format |
+|-------|-----------|--------|
+| [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | `CLAUDE.md` (symlink) | Markdown |
+| [Cursor](https://www.cursor.com/) | `.cursor/rules/*.mdc` | MDC |
+
+### Rule Files
+
+Source rules live in `ai-rules/` as Markdown files with YAML frontmatter:
+
+| File | Scope | Description |
+|------|-------|-------------|
+| `architecture.md` | Always | Crate map, pipeline stages, dependency direction, composition patterns |
+| `coding-standards.md` | Always | Naming conventions, async traits (RPITIT), error handling, import order |
+| `testing.md` | Always | Test placement, naming, fixtures, contract tests, RocksDB isolation |
+| `workflow.md` | Always | Build commands, conventional commits, RFC process, change completeness |
+| `crypto-safety.md` | Conditional | Conservative rules for cryptographic code (applies only to crypto-related crates) |
+
+Configuration is in `ai-rules/ai-rules-config.yaml`.
+
+### Setup
+
+Install the [ai-rules](https://github.com/block/ai-rules) CLI and
+regenerate whenever rules change:
+
+```bash
+# Install ai-rules CLI
+curl -fsSL https://raw.githubusercontent.com/block/ai-rules/main/scripts/install.sh | bash
+
+# Generate agent-specific rule files (CLAUDE.md, .cursor/rules/*.mdc)
+ai-rules generate
+```
+
+Generated files (`CLAUDE.md`, `.cursor/rules/`) are gitignored and must
+be regenerated locally after cloning. The source of truth is always the
+Markdown files in `ai-rules/`.
+
+### Editing Rules
+
+1. Edit the relevant `.md` file in `ai-rules/`.
+2. Run `ai-rules generate` to regenerate agent-specific files.
+3. Commit only the source `.md` files -- generated output is gitignored.

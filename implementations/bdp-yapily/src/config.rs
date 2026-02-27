@@ -1,0 +1,302 @@
+//! Application configuration for the Yapily data provider.
+//!
+//! Defines [`YapilyConfig`] — the top-level configuration loaded from
+//! a HOCON config file. Covers Yapily API credentials, gRPC server
+//! settings, consent store backend, callback server address, and
+//! institution mappings.
+
+use std::collections::HashMap;
+
+use crate::integration::InstitutionEntry;
+use bdp_grpc::config::GrpcServerConfig;
+use serde::Deserialize;
+
+/// Configuration for the store backend.
+///
+/// Selects between in-memory (default, no persistence) and RocksDB
+/// (persistent, single-node) storage.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type")]
+pub enum StoreConfig {
+    #[serde(rename = "inmemory")]
+    InMemory,
+    #[serde(rename = "rocksdb")]
+    RocksDb { path: String },
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        StoreConfig::InMemory
+    }
+}
+
+/// Root configuration wrapper.
+///
+/// The HOCON file is expected to have a single top-level key `yapily`
+/// containing the full [`YapilyConfig`].
+///
+/// ```hocon
+/// yapily {
+///     api_key = "..."
+///     api_secret = "..."
+///     ...
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConfigRoot {
+    pub yapily: YapilyConfig,
+}
+
+/// Full configuration for the Yapily data provider server.
+#[derive(Debug, Clone, Deserialize)]
+pub struct YapilyConfig {
+    /// Yapily API key (from the Yapily dashboard).
+    pub api_key: String,
+
+    /// Yapily API secret (from the Yapily dashboard).
+    pub api_secret: String,
+
+    /// gRPC server configuration (listen address, HTTP/2 tuning, etc.).
+    #[serde(default)]
+    pub grpc: GrpcServerConfig,
+
+    /// Consent store backend configuration.
+    ///
+    /// Defaults to in-memory if not specified.
+    #[serde(default)]
+    pub store: StoreConfig,
+
+    /// Commitment tree configuration (retention, eviction).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// commitment {
+    ///     retention_days = 21
+    /// }
+    /// ```
+    #[serde(default)]
+    pub commitment: CommitmentConfig,
+
+    /// TEE (Trusted Execution Environment) configuration.
+    ///
+    /// Controls the local enclave sealing key used for deterministic
+    /// key derivation (Ed25519 signing key + P-384 attestation key).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// tee {
+    ///     sealing_key = "0000...0000"   # 64 hex chars = 32 bytes
+    /// }
+    /// ```
+    #[serde(default)]
+    pub tee: TeeConfig,
+
+    /// Address for the HTTP callback server (consent redirect handler).
+    ///
+    /// Defaults to `[::1]:8081`.
+    #[serde(default = "default_callback_address")]
+    pub callback_listen_address: String,
+
+    /// Public URL of the callback endpoint that Yapily will redirect
+    /// the user to after completing bank authorization.
+    ///
+    /// This must be reachable from the user's browser and should point
+    /// to the `/callback` route served by `callback_listen_address`.
+    ///
+    /// Example: `"https://my-host.example.com/callback"`
+    pub callback_url: String,
+
+    /// Transaction mutability strategy configuration.
+    ///
+    /// Controls how `is_mutable` is resolved for booked transactions.
+    /// Defaults to `yapily_field` strategy with a 30-day age cutoff.
+    #[serde(default)]
+    pub mutability: MutabilityConfig,
+
+    /// Maps SRA bank IDs to Yapily institution entries.
+    ///
+    /// Each entry contains a Yapily institution ID and country code.
+    ///
+    /// Example:
+    /// ```hocon
+    /// institutions {
+    ///     "my-bank" { institution_id = "modelo-sandbox", country_code = "GB" }
+    /// }
+    /// ```
+    #[serde(default)]
+    pub institutions: HashMap<String, InstitutionEntry>,
+}
+
+// ── Mutability strategy ────────────────────────────────────────────────
+
+/// Strategy for determining whether a booked transaction is mutable.
+///
+/// Local to the Yapily provider. Controls how `is_mutable` is resolved
+/// on transactions returned from the API.
+///
+/// # HOCON
+///
+/// ```hocon
+/// mutability {
+///     strategy = "yapily_field"   # or "pending_only"
+///     immutable_after_days = 30
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutabilityStrategy {
+    /// Only PENDING transactions are mutable. All BOOKED transactions
+    /// are treated as immutable regardless of the `transactionMutability`
+    /// field from the API.
+    ///
+    /// Use this when the bank never populates the mutability field and
+    /// you want a lean snapshot that tracks only pending transactions.
+    PendingOnly,
+
+    /// Use Yapily's `transactionMutability` field for BOOKED transactions.
+    /// Additionally, BOOKED transactions older than `immutable_after_days`
+    /// are forced immutable even if the field does not say `"Immutable"`.
+    ///
+    /// This is the conservative default — a transaction is only
+    /// considered immutable when the bank explicitly says so **or**
+    /// the age cutoff is reached.
+    YapilyField,
+}
+
+impl Default for MutabilityStrategy {
+    fn default() -> Self {
+        MutabilityStrategy::YapilyField
+    }
+}
+
+/// Configuration for transaction mutability determination.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MutabilityConfig {
+    /// Which strategy to use for determining transaction mutability.
+    #[serde(default)]
+    pub strategy: MutabilityStrategy,
+
+    /// For the `yapily_field` strategy: number of days after which
+    /// a BOOKED transaction is forced immutable, regardless of the
+    /// API's `transactionMutability` value.
+    ///
+    /// Ignored by the `pending_only` strategy.
+    ///
+    /// Default: 30
+    #[serde(default = "default_immutable_after_days")]
+    pub immutable_after_days: u32,
+}
+
+impl Default for MutabilityConfig {
+    fn default() -> Self {
+        Self {
+            strategy: MutabilityStrategy::default(),
+            immutable_after_days: default_immutable_after_days(),
+        }
+    }
+}
+
+// ── Commitment config ─────────────────────────────────────────────────
+
+/// Configuration for the commitment tree.
+///
+/// Controls how long commitment tree states are retained per cursor.
+///
+/// # HOCON
+///
+/// ```hocon
+/// commitment {
+///     retention_days = 21
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommitmentConfig {
+    /// Number of days to retain commitment tree states per cursor.
+    ///
+    /// Each sync produces a tree state keyed to its outgoing cursor.
+    /// States older than this are evicted. Defaults to 21 days.
+    #[serde(default = "default_commitment_retention_days")]
+    pub retention_days: u32,
+}
+
+impl Default for CommitmentConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: default_commitment_retention_days(),
+        }
+    }
+}
+
+// ── TEE config ────────────────────────────────────────────────────────
+
+/// Configuration for the TEE (Trusted Execution Environment).
+///
+/// The local enclave derives all cryptographic keys deterministically
+/// from the sealing key via HKDF-SHA256 (see RFC-0004):
+///
+/// - **Ed25519 signing key** — per-change signatures.
+/// - **P-384 attestation key** — COSE_Sign1 attestation document signing.
+///
+/// The same sealing key always produces the same enclave identity.
+///
+/// # HOCON
+///
+/// ```hocon
+/// tee {
+///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeeConfig {
+    /// 32-byte sealing key in hexadecimal (64 hex characters).
+    ///
+    /// All enclave keys are derived deterministically from this key.
+    /// Default: all zeros (development only — **must** be overridden
+    /// in production with cryptographically random key material).
+    #[serde(default = "default_sealing_key")]
+    pub sealing_key: String,
+}
+
+impl Default for TeeConfig {
+    fn default() -> Self {
+        Self {
+            sealing_key: default_sealing_key(),
+        }
+    }
+}
+
+impl TeeConfig {
+    /// Parse the hex-encoded sealing key into a 32-byte array.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key is not valid hex or not exactly 32 bytes.
+    pub fn parse_sealing_key(&self) -> [u8; 32] {
+        let bytes = hex::decode(&self.sealing_key)
+            .unwrap_or_else(|e| panic!("invalid tee.sealing_key hex: {e}"));
+        bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
+            panic!(
+                "tee.sealing_key must be exactly 32 bytes (64 hex chars), got {} bytes",
+                v.len()
+            )
+        })
+    }
+}
+
+fn default_callback_address() -> String {
+    "[::1]:8081".to_string()
+}
+
+fn default_immutable_after_days() -> u32 {
+    30
+}
+
+fn default_commitment_retention_days() -> u32 {
+    21
+}
+
+fn default_sealing_key() -> String {
+    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+}

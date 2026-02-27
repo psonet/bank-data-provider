@@ -1,0 +1,18 @@
+syntax = "proto3";
+package net.pso.sra.provider.common.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "LocaleProto";
+option java_package = "net.pso.sra.provider.api.common.v1";
+option go_package = "net.pso.sra/provider/common/v1;commonv1";
+option csharp_namespace = "Net.Pso.Sra.Provider.Common.V1";
+option optimize_for = SPEED;
+
+enum Locale {
+  LOCALE_UNSPECIFIED = 0;
+  LOCALE_ENGLISH = 1;
+  LOCALE_FRENCH = 2;
+  LOCALE_GERMAN = 3;
+  LOCALE_ITALIAN = 4;
+  LOCALE_SPANISH = 5;
+}

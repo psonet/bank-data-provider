@@ -1,0 +1,88 @@
+[package]
+name = "bdp-yapily"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Workspace crates — domain
+bdp-core.workspace = true
+bdp-misc.workspace = true
+bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
+
+# Sync pipeline — adapter (snapshot diffing)
+bdp-sync-adapter.workspace = true
+
+# Sync pipeline — commitment (verkle tree proofs)
+bdp-sync-commitment.workspace = true
+bdp-sync-commitment-verkle.workspace = true
+
+# Sync pipeline — prover (TEE attestation)
+bdp-sync-prover.workspace = true
+bdp-sync-prover-local.workspace = true
+
+# Store abstraction
+bdp-kv-store.workspace = true
+bdp-kv-store-inmemory.workspace = true
+bdp-kv-store-rocksdb.workspace = true
+bdp-store.workspace = true
+
+# gRPC transport (Volo framework)
+pilota.workspace = true
+volo.workspace = true
+volo-grpc.workspace = true
+volo-http.workspace = true
+
+# Async runtime
+tokio.workspace = true
+tokio-stream.workspace = true
+
+# Generated Yapily API client (code-gen runtime dependencies)
+progenitor-client = "0.13"
+reqwest = { version = "0.13", features = ["json", "query", "stream"] }
+regress = "0.10"
+futures = "0.3"
+
+# Cryptography — cursor signing and hashing
+sha2.workspace = true
+hmac.workspace = true
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde", "v4"] }
+base64 = "0.22"
+b58 = "0.1.2"
+hex.workspace = true
+
+# Date/time
+chrono = { workspace = true, features = ["serde"] }
+
+# Error handling
+anyhow.workspace = true
+thiserror.workspace = true
+
+# Configuration
+hocon = { version = "0.9", features = ["serde-support"] }
+
+# CLI
+clap.workspace = true
+
+# Observability
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+# Yapily OpenAPI client code generation
+progenitor = "0.13"
+openapiv3 = "2.2"
+serde_json = "1"
+syn = "2.0"
+prettyplease = "0.2"
+
+[dev-dependencies]
+# Testing — async runtime and HTTP mocking
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+version: v2
+modules:
+  - path: crates/bdp-grpc/proto
+    name: buf.build/psonet/pso-bank-data-provider
+
+lint:
+  use:
+    - STANDARD
+  except:
+    # ListTransactionsResponseItem is a streaming wrapper, not a final
+    # response — the buf default naming convention does not apply.
+    - RPC_RESPONSE_STANDARD_NAME
+
+breaking:
+  use:
+    - FILE

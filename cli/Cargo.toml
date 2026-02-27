@@ -1,0 +1,32 @@
+[package]
+name = "cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Workspace crates — gRPC client and verification
+bdp-grpc.workspace = true
+bdp-sync-validator.workspace = true
+
+# gRPC transport (Volo framework)
+pilota.workspace = true
+volo.workspace = true
+volo-grpc.workspace = true
+
+# Async runtime
+tokio.workspace = true
+tokio-stream.workspace = true
+
+# Serialization and cryptography
+hex.workspace = true
+sha2.workspace = true
+
+# Date/time
+chrono.workspace = true
+
+# CLI
+clap.workspace = true
+tabular = "0.2"
+
+[lints]
+workspace = true

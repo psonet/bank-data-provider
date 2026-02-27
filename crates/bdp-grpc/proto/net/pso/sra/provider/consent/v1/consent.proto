@@ -1,0 +1,60 @@
+syntax = "proto3";
+package net.pso.sra.provider.consent.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option java_multiple_files = true;
+option java_outer_classname = "ConsentProto";
+option java_package = "net.pso.sra.provider.api.consent.v1";
+option go_package = "net.pso.sra/provider/consent/v1;consentv1";
+option csharp_namespace = "Net.Pso.Sra.Provider.Consent.V1";
+option optimize_for = SPEED;
+
+enum ConsentStatus {
+  CONSENT_STATUS_UNSPECIFIED = 0;
+  CONSENT_STATUS_PENDING = 1;
+  CONSENT_STATUS_ACTIVE = 2;
+  CONSENT_STATUS_REVOKED = 3;
+  CONSENT_STATUS_EXPIRED = 4;
+  CONSENT_STATUS_ERROR = 5;
+}
+
+enum ConsentErrorCode {
+  CONSENT_ERROR_CODE_UNSPECIFIED = 0;
+  CONSENT_ERROR_CODE_UNKNOWN = 1;
+  CONSENT_ERROR_CODE_URL_EXPIRED = 2;
+  CONSENT_ERROR_CODE_UNEXPECTED_BANK = 3;
+  CONSENT_ERROR_CODE_PROVIDER_ERROR = 4;
+  CONSENT_ERROR_CODE_USER_ACTION_REQUIRED = 5;
+}
+
+message Consent {
+  // Internal provider-specific consent ID
+  string consent_id = 1;
+  // sra bank ID.
+  string bank_id = 2;
+  // Installation identifier — opaque ID segregating consents per app installation.
+  // Passed to downstream providers as application_user_id.
+  string installation_id = 3;
+  // Consent status.
+  ConsentStatus status = 4;
+
+  // Integration specific details
+  ConsentIntegrationDetails integration_details = 5;
+
+  // todo add scheduling information gathering
+
+  // Redirect URL
+  string redirect_url = 9;
+}
+
+message ConsentIntegrationDetails {
+  // Specific consent error type, null if status is not `CONSENT_STATUS_ERROR`.
+  optional ConsentErrorCode error_code = 1;
+  // Human readable error message, null if status is not `CONSENT_STATUS_ERROR`.
+  optional string error_detail = 2;
+  // Timestamp of the last successful transactions update for this account.
+  optional google.protobuf.Timestamp last_successful_transactions_update = 3;
+  // Timestamp of the last failed transactions update for this account.
+  optional google.protobuf.Timestamp last_failed_transactions_update = 4;
+}

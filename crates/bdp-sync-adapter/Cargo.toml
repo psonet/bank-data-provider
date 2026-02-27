@@ -1,0 +1,29 @@
+[package]
+name = "bdp-sync-adapter"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Workspace crates — domain types
+bdp-core.workspace = true
+
+# Cryptography — finite fields
+ark-ff.workspace = true
+
+# Async runtime
+tokio.workspace = true
+
+# Date/time
+chrono.workspace = true
+
+# Serialization
+hex.workspace = true
+
+# Observability
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

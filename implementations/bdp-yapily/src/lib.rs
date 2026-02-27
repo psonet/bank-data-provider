@@ -1,0 +1,1158 @@
+pub mod client;
+pub mod config;
+pub mod consent_callback_handler;
+mod cursor;
+pub mod integration;
+
+use cursor::CursorState;
+
+pub use client::YapilyClient;
+pub use consent_callback_handler::{callback_router, YapilyCallbackHandler};
+pub use integration::{
+    ConsentCallbackParams, InstitutionMapping, YapilyIntegration, YapilyProviderData,
+};
+
+use bdp_core::integration::{
+    error::DomainError,
+    transaction::{After, Transaction, TransactionStatus},
+    BatchInfo,
+};
+use chrono::{DateTime, Utc};
+
+pub(crate) const PAGE_LIMIT: i32 = 100;
+
+/// Represents information about a batch operation in the Yapily API.
+///
+/// Tracks the current cursor position, start date, oldest mutable
+/// transaction date, and pagination offset across batch loads.
+#[derive(Debug, Clone)]
+pub struct YapilyBatchInfo {
+    pub(crate) current_cursor: After,
+    pub(crate) start_date: Option<DateTime<Utc>>,
+    pub(crate) oldest_mutable_transaction_date: Option<DateTime<Utc>>,
+    pub(crate) offset: u32,
+}
+
+impl BatchInfo for YapilyBatchInfo {
+    fn try_from_after(after: After) -> Result<Self, DomainError> {
+        let oldest_mutable_transaction = match after {
+            After::Cursor(ref cursor) => {
+                let cursor =
+                    CursorState::decode(cursor).map_err(|e| DomainError::InvalidCursor {
+                        message: format!("{}", e),
+                    })?;
+
+                match cursor.oldest_mutable_tx {
+                    None => cursor.end_timestamp,
+                    Some(tx) => tx,
+                }
+            }
+            After::StartDate(ref start_date) => start_date.clone(),
+        };
+
+        Ok(Self {
+            current_cursor: after,
+            start_date: Some(oldest_mutable_transaction),
+            oldest_mutable_transaction_date: None,
+            offset: 0,
+        })
+    }
+}
+
+/// Converts a client transaction to the domain transaction model.
+///
+/// Maps:
+/// - `booking_date_time` → `settlement_date`
+/// - `date` → `initiation_date`
+/// - `status` (Booked/Pending) → domain `TransactionStatus`
+/// - `amount` → split into `amount_base` and `amount_atto`
+pub(crate) fn api_to_domain(tx: &client::Transaction) -> anyhow::Result<Transaction> {
+    let status = match tx.status {
+        client::TransactionStatus::Booked => TransactionStatus::TransactionStatusPosted,
+        client::TransactionStatus::Pending => TransactionStatus::TransactionStatusPending,
+    };
+
+    let amount = (tx.amount.abs(), tx.currency.to_string()).try_into()?;
+
+    Ok(Transaction::new(
+        tx.id.clone(),
+        String::new(),
+        amount,
+        tx.date,
+        tx.booking_date_time,
+        tx.description.clone(),
+        status,
+        false,
+        tx.is_mutable,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use crate::client::TransactionDirection;
+    use crate::cursor::CursorState;
+    use crate::integration::InstitutionMapping;
+    use bdp_core::integration::{
+        transaction::After, types::Currency, BatchLoadingState, LoadingOptions,
+        TransactionIntegration,
+    };
+    use chrono::{TimeZone, Utc};
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Helper to build a YapilyIntegration pointed at the mock server.
+    ///
+    /// Auth is now resolved at the service level, so the integration
+    /// does not hold a store. The `consent_id` is used as the consent
+    /// token in test calls to `load_batch`.
+    fn mock_integration(server: &MockServer) -> integration::YapilyIntegration {
+        let client = Arc::new(YapilyClient::new_without_auth(&server.uri()));
+        let mapping = Arc::new(InstitutionMapping::new(HashMap::new()));
+        let callback_url = format!("{}/callback", server.uri());
+        integration::YapilyIntegration::new(
+            client,
+            mapping,
+            callback_url,
+            config::MutabilityConfig::default(),
+        )
+    }
+
+    /// Build a JSON transaction for the mock API response.
+    fn make_api_transaction(
+        id: &str,
+        amount: f64,
+        status: &str,
+        date: Option<&str>,
+        booking_date_time: Option<&str>,
+    ) -> serde_json::Value {
+        make_api_transaction_with_mutability(id, amount, status, date, booking_date_time, None)
+    }
+
+    /// Build a JSON transaction with explicit `transactionMutability`.
+    fn make_api_transaction_with_mutability(
+        id: &str,
+        amount: f64,
+        status: &str,
+        date: Option<&str>,
+        booking_date_time: Option<&str>,
+        transaction_mutability: Option<&str>,
+    ) -> serde_json::Value {
+        let mut tx = json!({
+            "id": id,
+            "amount": amount,
+            "currency": "GBP",
+            "status": status,
+            "description": format!("Transaction {}", id),
+        });
+        if let Some(d) = date {
+            tx["date"] = json!(d);
+        }
+        if let Some(bdt) = booking_date_time {
+            tx["bookingDateTime"] = json!(bdt);
+        }
+        if let Some(m) = transaction_mutability {
+            tx["transactionMutability"] = json!(m);
+        }
+        tx
+    }
+
+    /// Build a Yapily API list response JSON.
+    fn make_api_response(
+        transactions: Vec<serde_json::Value>,
+        has_next: bool,
+        total_count: Option<i64>,
+    ) -> serde_json::Value {
+        let meta = if has_next {
+            json!({
+                "count": transactions.len(),
+                "pagination": {
+                    "totalCount": total_count.unwrap_or(1000),
+                    "next": {
+                        "limit": 100
+                    }
+                }
+            })
+        } else {
+            json!({
+                "count": transactions.len(),
+                "pagination": {
+                    "totalCount": total_count.unwrap_or(transactions.len() as i64)
+                }
+            })
+        };
+
+        json!({
+            "meta": meta,
+            "data": transactions,
+            "links": {},
+            "forwardedData": [],
+            "raw": [],
+        })
+    }
+
+    /// Set up a mock for `GET /accounts/{account_id}/transactions`.
+    async fn mock_transactions(
+        server: &MockServer,
+        account_id: &str,
+        consent_id: &str,
+        offset: i32,
+        response_body: serde_json::Value,
+    ) {
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{}/transactions", account_id)))
+            .and(header("consent", consent_id))
+            .and(query_param("offset", offset.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_yapily_batch_info_from_start_date() {
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let after = After::StartDate(start_date);
+
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+
+        assert_eq!(batch_info.start_date, Some(start_date));
+        assert_eq!(batch_info.offset, 0);
+        assert_eq!(batch_info.oldest_mutable_transaction_date, None);
+    }
+
+    #[tokio::test]
+    async fn test_yapily_batch_info_from_cursor() {
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+        let pending_tx_date = Utc
+            .with_ymd_and_hms(2024, 1, 15, 12, 0, 0)
+            .single()
+            .unwrap();
+
+        let cursor_state = CursorState::new_from_consent(
+            consent_id,
+            account_id,
+            Some(pending_tx_date),
+            end_timestamp,
+        );
+        let cursor = cursor_state.encode();
+
+        let after = After::Cursor(cursor);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+
+        assert_eq!(batch_info.start_date, Some(pending_tx_date));
+    }
+
+    #[tokio::test]
+    async fn test_yapily_batch_info_from_cursor_no_pending() {
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let cursor_state =
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp);
+        let cursor = cursor_state.encode();
+
+        let after = After::Cursor(cursor);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+
+        assert_eq!(batch_info.start_date, Some(end_timestamp));
+    }
+
+    #[tokio::test]
+    async fn test_yapily_batch_info_invalid_cursor() {
+        let invalid_cursor = "invalid-cursor-string";
+        let after = After::Cursor(invalid_cursor.to_string());
+
+        let result = YapilyBatchInfo::try_from_after(after);
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_cursor_validation_logic() {
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+        let wrong_account_id = "account-999";
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let cursor_state =
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp);
+
+        assert!(cursor_state.validate_scope(consent_id, account_id));
+        assert!(!cursor_state.validate_scope(consent_id, wrong_account_id));
+        assert!(!cursor_state.validate_scope("wrong-consent", account_id));
+    }
+
+    #[tokio::test]
+    async fn test_single_page_load() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        let response = make_api_response(
+            vec![
+                make_api_transaction_with_mutability(
+                    "tx-1",
+                    10.50,
+                    "BOOKED",
+                    Some("2024-01-15T10:00:00Z"),
+                    Some("2024-01-15T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+                make_api_transaction_with_mutability(
+                    "tx-2",
+                    25.00,
+                    "BOOKED",
+                    Some("2024-01-16T10:00:00Z"),
+                    Some("2024-01-16T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+                make_api_transaction("tx-3", 5.99, "PENDING", Some("2024-01-17T10:00:00Z"), None),
+            ],
+            false,
+            Some(3),
+        );
+
+        mock_transactions(&server, account_id, consent_id, 0, response).await;
+
+        let provider = mock_integration(&server);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let after = After::StartDate(start_date);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id, // consent_token = consent_id in tests
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(batch.transactions.len(), 3);
+        assert_eq!(batch.transactions[0].id, "tx-1");
+        assert_eq!(
+            batch.transactions[0].status,
+            TransactionStatus::TransactionStatusPosted
+        );
+        assert_eq!(batch.transactions[1].id, "tx-2");
+        assert_eq!(batch.transactions[2].id, "tx-3");
+        assert_eq!(
+            batch.transactions[2].status,
+            TransactionStatus::TransactionStatusPending
+        );
+
+        // Verify date fields are now properly mapped
+        assert!(batch.transactions[0].initiation_date.is_some());
+        assert!(batch.transactions[0].settlement_date.is_some());
+        assert!(batch.transactions[2].initiation_date.is_some());
+        // Pending transaction has no booking date
+        assert!(batch.transactions[2].settlement_date.is_none());
+
+        match batch.state {
+            BatchLoadingState::Finished(cursor) => {
+                let decoded = CursorState::decode(&cursor).unwrap();
+                assert!(decoded.validate_scope(consent_id, account_id));
+            }
+            BatchLoadingState::HasMore(_) => panic!("Expected Finished, got HasMore"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_multi_page_pagination() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // Page 1: has more
+        let page1 = make_api_response(
+            vec![
+                make_api_transaction(
+                    "tx-1",
+                    10.00,
+                    "BOOKED",
+                    Some("2024-01-15T10:00:00Z"),
+                    Some("2024-01-15T12:00:00Z"),
+                ),
+                make_api_transaction(
+                    "tx-2",
+                    20.00,
+                    "BOOKED",
+                    Some("2024-01-16T10:00:00Z"),
+                    Some("2024-01-16T12:00:00Z"),
+                ),
+            ],
+            true,
+            Some(3),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, page1).await;
+
+        // Page 2: final
+        let page2 = make_api_response(
+            vec![make_api_transaction(
+                "tx-3",
+                30.00,
+                "BOOKED",
+                Some("2024-01-17T10:00:00Z"),
+                Some("2024-01-17T12:00:00Z"),
+            )],
+            false,
+            Some(3),
+        );
+        mock_transactions(&server, account_id, consent_id, 2, page2).await;
+
+        let provider = mock_integration(&server);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        // First page
+        let after = After::StartDate(start_date);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(batch.transactions.len(), 2);
+        let next_batch_info = match batch.state {
+            BatchLoadingState::HasMore(info) => {
+                assert_eq!(info.offset, 2);
+                info
+            }
+            BatchLoadingState::Finished(_) => panic!("Expected HasMore, got Finished"),
+        };
+
+        // Second page
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info: next_batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(batch.transactions.len(), 1);
+        assert_eq!(batch.transactions[0].id, "tx-3");
+        match batch.state {
+            BatchLoadingState::Finished(cursor) => {
+                let decoded = CursorState::decode(&cursor).unwrap();
+                assert!(decoded.validate_scope(consent_id, account_id));
+            }
+            BatchLoadingState::HasMore(_) => panic!("Expected Finished, got HasMore"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_empty_batch() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        let response = make_api_response(vec![], false, Some(0));
+        mock_transactions(&server, account_id, consent_id, 0, response).await;
+
+        let provider = mock_integration(&server);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let after = After::StartDate(start_date);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(batch.transactions.len(), 0);
+        match batch.state {
+            BatchLoadingState::Finished(cursor) => {
+                let decoded = CursorState::decode(&cursor).unwrap();
+                assert!(decoded.validate_scope(consent_id, account_id));
+                assert!(decoded.oldest_mutable_tx.is_none());
+            }
+            BatchLoadingState::HasMore(_) => panic!("Expected Finished, got HasMore"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mutable_transaction_tracking() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // Page 1: mix of mutable and immutable transactions, has more
+        //   tx-1: BOOKED + Immutable (Jan 10) → NOT tracked
+        //   tx-2: PENDING (Jan 15)            → mutable, tracked
+        //   tx-3: BOOKED + no flag (Jan 16)   → mutable (conservative), tracked
+        let page1 = make_api_response(
+            vec![
+                make_api_transaction_with_mutability(
+                    "tx-1",
+                    10.00,
+                    "BOOKED",
+                    Some("2024-01-10T10:00:00Z"),
+                    Some("2024-01-10T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+                make_api_transaction("tx-2", 20.00, "PENDING", Some("2024-01-15T10:00:00Z"), None),
+                make_api_transaction(
+                    "tx-3",
+                    30.00,
+                    "BOOKED",
+                    Some("2024-01-16T10:00:00Z"),
+                    Some("2024-01-16T12:00:00Z"),
+                ),
+            ],
+            true,
+            Some(5),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, page1).await;
+
+        // Page 2: more mixed, final
+        //   tx-4: BOOKED + Mutable (Jan 17)   → mutable, tracked
+        //   tx-5: BOOKED + Immutable (Jan 18) → NOT tracked
+        let page2 = make_api_response(
+            vec![
+                make_api_transaction_with_mutability(
+                    "tx-4",
+                    40.00,
+                    "BOOKED",
+                    Some("2024-01-17T10:00:00Z"),
+                    Some("2024-01-17T12:00:00Z"),
+                    Some("Mutable"),
+                ),
+                make_api_transaction_with_mutability(
+                    "tx-5",
+                    50.00,
+                    "BOOKED",
+                    Some("2024-01-18T10:00:00Z"),
+                    Some("2024-01-18T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+            ],
+            false,
+            Some(5),
+        );
+        mock_transactions(&server, account_id, consent_id, 3, page2).await;
+
+        let provider = mock_integration(&server);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        // First page
+        let after = After::StartDate(start_date);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Verify status mapping
+        assert_eq!(
+            batch.transactions[0].status,
+            TransactionStatus::TransactionStatusPosted
+        );
+        assert_eq!(
+            batch.transactions[1].status,
+            TransactionStatus::TransactionStatusPending
+        );
+        assert_eq!(
+            batch.transactions[2].status,
+            TransactionStatus::TransactionStatusPosted
+        );
+
+        let next_batch_info = match batch.state {
+            BatchLoadingState::HasMore(info) => {
+                // Oldest mutable: tx-2 (PENDING, Jan 15) — tx-1 is Immutable and skipped
+                let expected_oldest_mutable = Utc
+                    .with_ymd_and_hms(2024, 1, 15, 10, 0, 0)
+                    .single()
+                    .unwrap();
+                assert_eq!(
+                    info.oldest_mutable_transaction_date,
+                    Some(expected_oldest_mutable)
+                );
+                info
+            }
+            BatchLoadingState::Finished(_) => panic!("Expected HasMore, got Finished"),
+        };
+
+        // Second page
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info: next_batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        match batch.state {
+            BatchLoadingState::Finished(cursor) => {
+                let decoded = CursorState::decode(&cursor).unwrap();
+                // Oldest mutable across both pages is tx-2 (Jan 15):
+                //   tx-1 Immutable, tx-2 PENDING (Jan 15), tx-3 no-flag (Jan 16),
+                //   tx-4 Mutable (Jan 17), tx-5 Immutable
+                let expected_oldest = Utc
+                    .with_ymd_and_hms(2024, 1, 15, 10, 0, 0)
+                    .single()
+                    .unwrap();
+                assert_eq!(decoded.oldest_mutable_tx, Some(expected_oldest));
+            }
+            BatchLoadingState::HasMore(_) => panic!("Expected Finished, got HasMore"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_resume_from_cursor() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        // Create a cursor as if from a previous sync
+        let cursor_state =
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp);
+        let cursor = cursor_state.encode();
+
+        let response = make_api_response(
+            vec![make_api_transaction(
+                "tx-1",
+                10.00,
+                "BOOKED",
+                Some("2024-02-01T10:00:00Z"),
+                Some("2024-02-01T12:00:00Z"),
+            )],
+            false,
+            Some(1),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, response).await;
+
+        let provider = mock_integration(&server);
+
+        let new_end = Utc
+            .with_ymd_and_hms(2024, 2, 28, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let after = After::Cursor(cursor);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp: new_end,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(batch.transactions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_cursor_scope_mismatch() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+        let wrong_account_id = "account-999";
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        // Create cursor scoped to account-456
+        let cursor_state =
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp);
+        let cursor = cursor_state.encode();
+
+        let provider = mock_integration(&server);
+
+        let after = After::Cursor(cursor);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+
+        // Call with wrong account_id
+        let result = provider
+            .load_batch(
+                consent_id,
+                wrong_account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("does not match"),
+            "Expected scope mismatch error, got: {}",
+            err_msg
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_error_propagation() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // Return a 500 error
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{}/transactions", account_id)))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                "error": {
+                    "code": 500,
+                    "message": "service unavailable"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = mock_integration(&server);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let after = After::StartDate(start_date);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+
+        let result = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_api_to_domain_mapping() {
+        let tx = client::Transaction {
+            id: "tx-123".to_string(),
+            amount: 42.50,
+            currency: "EUR".to_string(),
+            status: client::TransactionStatus::Booked,
+            direction: TransactionDirection::Debit,
+            spending_reference: None,
+            date: Some(
+                Utc.with_ymd_and_hms(2024, 1, 15, 10, 0, 0)
+                    .single()
+                    .unwrap(),
+            ),
+            booking_date_time: Some(
+                Utc.with_ymd_and_hms(2024, 1, 15, 14, 0, 0)
+                    .single()
+                    .unwrap(),
+            ),
+            description: "Coffee Shop".to_string(),
+            is_mutable: false,
+            raw_transaction_mutability: Some("Immutable".to_string()),
+            inner: Default::default(),
+        };
+
+        let domain = api_to_domain(&tx).unwrap();
+
+        assert_eq!(domain.id, "tx-123");
+        assert_eq!(domain.amount.base, 42);
+        assert_eq!(domain.amount.atto, 500_000_000_000_000_000); // 0.5 × 10^18
+        assert_eq!(domain.amount.currency, Currency::Euro);
+        assert_eq!(domain.status, TransactionStatus::TransactionStatusPosted);
+        assert_eq!(domain.name, "Coffee Shop");
+        assert!(domain.initiation_date.is_some());
+        assert!(domain.settlement_date.is_some());
+        assert!(!domain.is_mutable, "Booked+Immutable should not be mutable");
+    }
+
+    #[tokio::test]
+    async fn test_api_to_domain_pending_no_dates() {
+        let tx = client::Transaction {
+            id: "tx-pending".to_string(),
+            amount: 99.99,
+            currency: "GBP".to_string(),
+            status: client::TransactionStatus::Pending,
+            direction: TransactionDirection::Debit,
+            spending_reference: None,
+            date: None,
+            booking_date_time: None,
+            description: String::new(),
+            is_mutable: true,
+            raw_transaction_mutability: None,
+            inner: Default::default(),
+        };
+
+        let domain = api_to_domain(&tx).unwrap();
+
+        assert_eq!(domain.id, "tx-pending");
+        assert_eq!(domain.amount.base, 99);
+        // 99.99 - 99.0 = 0.98999... in IEEE 754, scaled to atto
+        // Tolerance accounts for f64 precision loss at 1e18 scale
+        let expected_atto: i64 = 990_000_000_000_000_000;
+        assert!(
+            (domain.amount.atto as i64 - expected_atto).unsigned_abs() <= 10_000,
+            "amount.atto {} not within tolerance of {}",
+            domain.amount.atto,
+            expected_atto
+        );
+        assert_eq!(domain.status, TransactionStatus::TransactionStatusPending);
+        assert!(domain.initiation_date.is_none());
+        assert!(domain.settlement_date.is_none());
+        assert!(domain.is_mutable, "Pending should be mutable");
+    }
+
+    // ── Mutability strategy tests ──────────────────────────────────────────
+
+    /// Helper: build a YapilyIntegration with a specific mutability strategy.
+    fn mock_integration_with_strategy(
+        server: &MockServer,
+        strategy: config::MutabilityStrategy,
+        immutable_after_days: u32,
+    ) -> integration::YapilyIntegration {
+        let client = Arc::new(YapilyClient::new_without_auth(&server.uri()));
+        let mapping = Arc::new(InstitutionMapping::new(HashMap::new()));
+        let callback_url = format!("{}/callback", server.uri());
+        integration::YapilyIntegration::new(
+            client,
+            mapping,
+            callback_url,
+            config::MutabilityConfig {
+                strategy,
+                immutable_after_days,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn test_pending_only_strategy_booked_is_immutable() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // Two BOOKED txns (one with no flag, one explicitly "Mutable")
+        // and one PENDING txn. Under pending_only, only the PENDING is mutable.
+        let page = make_api_response(
+            vec![
+                make_api_transaction(
+                    "tx-booked-noflag",
+                    10.00,
+                    "BOOKED",
+                    Some("2024-01-10T10:00:00Z"),
+                    Some("2024-01-10T12:00:00Z"),
+                ),
+                make_api_transaction_with_mutability(
+                    "tx-booked-mutable",
+                    20.00,
+                    "BOOKED",
+                    Some("2024-01-12T10:00:00Z"),
+                    Some("2024-01-12T12:00:00Z"),
+                    Some("Mutable"),
+                ),
+                make_api_transaction(
+                    "tx-pending",
+                    30.00,
+                    "PENDING",
+                    Some("2024-01-15T10:00:00Z"),
+                    None,
+                ),
+            ],
+            false,
+            Some(3),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, page).await;
+
+        let provider =
+            mock_integration_with_strategy(&server, config::MutabilityStrategy::PendingOnly, 30);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+        let batch_info = YapilyBatchInfo::try_from_after(After::StartDate(start_date)).unwrap();
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Under pending_only: both BOOKED txns → immutable, PENDING → mutable
+        assert!(
+            !batch.transactions[0].is_mutable,
+            "BOOKED no-flag should be immutable under pending_only"
+        );
+        assert!(
+            !batch.transactions[1].is_mutable,
+            "BOOKED Mutable should be immutable under pending_only"
+        );
+        assert!(
+            batch.transactions[2].is_mutable,
+            "PENDING should be mutable under pending_only"
+        );
+
+        // Cursor should only track the PENDING txn as oldest mutable
+        match batch.state {
+            BatchLoadingState::Finished(cursor) => {
+                let decoded = CursorState::decode(&cursor).unwrap();
+                let expected = Utc
+                    .with_ymd_and_hms(2024, 1, 15, 10, 0, 0)
+                    .single()
+                    .unwrap();
+                assert_eq!(decoded.oldest_mutable_tx, Some(expected));
+            }
+            _ => panic!("Expected Finished"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_yapily_field_strategy_old_booked_forced_immutable() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // BOOKED txn from 60 days before end_timestamp, no mutability flag
+        // → under yapily_field with 30-day cutoff, should be forced immutable
+        let page = make_api_response(
+            vec![make_api_transaction(
+                "tx-old-booked",
+                10.00,
+                "BOOKED",
+                Some("2024-01-01T10:00:00Z"),
+                Some("2024-01-01T12:00:00Z"),
+            )],
+            false,
+            Some(1),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, page).await;
+
+        let provider =
+            mock_integration_with_strategy(&server, config::MutabilityStrategy::YapilyField, 30);
+
+        let start_date = Utc.with_ymd_and_hms(2023, 12, 1, 0, 0, 0).single().unwrap();
+        // end_timestamp is March 1 → txn from Jan 1 is 59 days old, well past 30-day cutoff
+        let end_timestamp = Utc.with_ymd_and_hms(2024, 3, 1, 0, 0, 0).single().unwrap();
+        let batch_info = YapilyBatchInfo::try_from_after(After::StartDate(start_date)).unwrap();
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !batch.transactions[0].is_mutable,
+            "Old booked txn should be forced immutable by age cutoff"
+        );
+
+        // No mutable transactions → oldest_mutable_tx should be None
+        match batch.state {
+            BatchLoadingState::Finished(cursor) => {
+                let decoded = CursorState::decode(&cursor).unwrap();
+                assert_eq!(decoded.oldest_mutable_tx, None);
+            }
+            _ => panic!("Expected Finished"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_yapily_field_strategy_recent_booked_stays_mutable() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // BOOKED txn from 5 days before end_timestamp, no mutability flag
+        // → under yapily_field with 30-day cutoff, should stay mutable
+        let page = make_api_response(
+            vec![make_api_transaction(
+                "tx-recent-booked",
+                10.00,
+                "BOOKED",
+                Some("2024-01-26T10:00:00Z"),
+                Some("2024-01-26T12:00:00Z"),
+            )],
+            false,
+            Some(1),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, page).await;
+
+        let provider =
+            mock_integration_with_strategy(&server, config::MutabilityStrategy::YapilyField, 30);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+        let batch_info = YapilyBatchInfo::try_from_after(After::StartDate(start_date)).unwrap();
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            batch.transactions[0].is_mutable,
+            "Recent booked txn should stay mutable (within 30-day cutoff)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_yapily_field_strategy_explicit_immutable_respected() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // BOOKED txn from 5 days ago with explicit "Immutable" flag
+        // → should be immutable regardless of age
+        let page = make_api_response(
+            vec![make_api_transaction_with_mutability(
+                "tx-explicit-immutable",
+                10.00,
+                "BOOKED",
+                Some("2024-01-26T10:00:00Z"),
+                Some("2024-01-26T12:00:00Z"),
+                Some("Immutable"),
+            )],
+            false,
+            Some(1),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, page).await;
+
+        let provider =
+            mock_integration_with_strategy(&server, config::MutabilityStrategy::YapilyField, 30);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+        let batch_info = YapilyBatchInfo::try_from_after(After::StartDate(start_date)).unwrap();
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !batch.transactions[0].is_mutable,
+            "Explicit Immutable flag should be respected"
+        );
+    }
+}

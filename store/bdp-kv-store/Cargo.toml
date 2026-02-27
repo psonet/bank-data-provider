@@ -1,0 +1,14 @@
+[package]
+name = "bdp-kv-store"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Error handling
+thiserror.workspace = true
+
+[features]
+test-utils = []
+
+[lints]
+workspace = true

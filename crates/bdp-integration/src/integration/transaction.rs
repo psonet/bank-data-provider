@@ -1,0 +1,153 @@
+//! Transaction data integration traits and batch types.
+//!
+//! Contains both the raw-batch loading trait (`TransactionIntegration`) and
+//! the change-aware loading trait (`TransactionSyncIntegration`).
+//!
+//! Providers satisfy `TransactionSyncIntegration` in one of two ways:
+//!
+//! 1. Implement `TransactionIntegration` (raw batches) and wrap with
+//!    `TransactionSyncAdapter` (from `bdp-sync-adapter`).
+//! 2. Implement `TransactionSyncIntegration` directly (native
+//!    sync providers that return pre-computed changes).
+
+use std::fmt::Debug;
+use std::future::Future;
+
+use chrono::{DateTime, Utc};
+
+use crate::error::DomainError;
+use crate::transaction::{After, Transaction};
+
+/// Marker trait for provider-specific batch/pagination info.
+///
+/// Each data integration implementation defines its own `BatchInfo` type
+/// that carries whatever state is needed to request the next page of data.
+///
+/// # Implementation Contract
+///
+/// Implementors of `TransactionSyncIntegration` must not hold per-session
+/// mutable state in `&self`. All session state (trees, snapshots, cursors)
+/// must flow through `BatchInfo` — received via `options.batch_info` and
+/// returned via `BatchLoadingState::HasMore(...)`. The struct itself should
+/// only hold immutable infrastructure references (`Arc<Store>`, `Arc<Inner>`).
+pub trait BatchInfo: Debug + Send + Sync + Sized {
+    fn try_from_after(after: After) -> Result<Self, DomainError>;
+}
+
+/// Whether a batch load produced more pages or reached the end.
+///
+/// Both variants carry state:
+/// - `HasMore(BI)` — the batch info for requesting the next page.
+/// - `Finished(S)` — the session summary produced on completion.
+///   Each pipeline stage defines its own `S` (e.g. `Cursor` for raw
+///   providers, `BatchCommitment` for the commitment stage).
+#[derive(Debug)]
+pub enum BatchLoadingState<BI: BatchInfo, S> {
+    HasMore(BI),
+    Finished(S),
+}
+
+/// A batch of transactions returned by a data integration, including
+/// the current loading state for pagination.
+#[derive(Debug)]
+pub struct DataBatch<BI: BatchInfo, S> {
+    pub transactions: Vec<Transaction>,
+    pub state: BatchLoadingState<BI, S>,
+}
+
+#[derive(Debug)]
+pub struct LoadingOptions<BI: BatchInfo> {
+    pub batch_info: BI,
+    pub end_timestamp: DateTime<Utc>,
+}
+
+/// Trait for loading transaction data from financial integrations.
+///
+/// Every integration (Yapily, Plaid, TrueLayer, etc.) implements this
+/// trait to provide paginated transaction loading. Consent management
+/// is handled by the separate `ConsentIntegration` trait.
+///
+/// # Associated Types
+///
+/// * `BatchInfo` — provider-specific pagination state (e.g. cursor
+///   position, offset, date window). Each call to `load_batch` receives
+///   the current state and returns the next state via
+///   [`BatchLoadingState`].
+/// * `Summary` — the value produced when pagination finishes (e.g. a
+///   cursor string for raw providers).
+pub trait TransactionIntegration: Send + Sync {
+    /// Provider-specific pagination / batch state.
+    type BatchInfo: BatchInfo;
+
+    /// Value produced on completion (carried by `BatchLoadingState::Finished`).
+    type Summary: Send + Sync;
+
+    /// Load a batch of transactions for a given consent and account.
+    ///
+    /// The `consent_token` is the provider-specific authentication
+    /// credential resolved by the service layer via
+    /// [`ConsentOperations::get_auth_token`](crate::consent::ConsentOperations::get_auth_token).
+    fn load_batch(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: LoadingOptions<Self::BatchInfo>,
+    ) -> impl Future<Output = Result<DataBatch<Self::BatchInfo, Self::Summary>, DomainError>> + Send;
+}
+
+/// A batch of changes with pagination state.
+///
+/// Generic over the change item type `C` and the summary type `S`,
+/// allowing each pipeline stage to produce progressively richer items
+/// (e.g. `TransactionChange` → `ProvedChange<TransactionChange>`) and
+/// summaries (e.g. `Cursor` → `BatchCommitment`).
+#[derive(Debug)]
+pub struct ChangeBatch<C, BI: BatchInfo, S> {
+    pub changes: Vec<C>,
+    pub state: BatchLoadingState<BI, S>,
+}
+
+/// Trait for loading tracked transaction changes.
+///
+/// The orchestration layer depends only on this trait. It does not know
+/// or care how changes are produced — whether from a snapshot diff
+/// (date-range providers), a native sync endpoint, or a commitment
+/// enrichment wrapper.
+///
+/// # Associated Types
+///
+/// * `BatchInfo` — provider-specific pagination state. Each call to
+///   `load_changes` receives the current state and returns the next
+///   state via [`BatchLoadingState`].
+/// * `Change` — the item type produced by this pipeline stage (e.g.
+///   `TransactionChange`, `ProvedChange<TransactionChange>`).
+/// * `Summary` — the value produced when pagination finishes (carried
+///   by `BatchLoadingState::Finished`). Each stage defines its own
+///   summary type, progressively enriching it (e.g. `Cursor` →
+///   `BatchCommitment` → `AttestedCommitment`).
+pub trait TransactionSyncIntegration: Send + Sync {
+    /// Provider-specific pagination / batch state.
+    type BatchInfo: BatchInfo;
+
+    /// The change item type produced by this pipeline stage.
+    type Change: Send + Sync;
+
+    /// Value produced on completion (carried by `BatchLoadingState::Finished`).
+    type Summary: Send + Sync;
+
+    /// Load a batch of changes for a given consent and account.
+    ///
+    /// The `consent_token` is the provider-specific authentication
+    /// credential resolved by the service layer via
+    /// [`ConsentOperations::get_auth_token`](crate::consent::ConsentOperations::get_auth_token).
+    fn load_changes(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: LoadingOptions<Self::BatchInfo>,
+    ) -> impl Future<
+        Output = Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>,
+    > + Send;
+}

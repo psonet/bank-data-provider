@@ -1,0 +1,1990 @@
+//! Yapily integration.
+//!
+//! Implements `ConsentIntegration` (consent lifecycle),
+//! `TransactionIntegration` (transaction loading), and
+//! `AccountIntegration` (account listing). Authentication
+//! is resolved at the service level — the `consent_token` is passed
+//! into `load_batch` / `list_accounts` by the orchestration services.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tracing::{debug, info, warn};
+
+use chrono::{DateTime, Utc};
+
+use crate::client::{self, YapilyClient};
+use crate::config::{MutabilityConfig, MutabilityStrategy};
+use crate::cursor::CursorState;
+use crate::{api_to_domain, YapilyBatchInfo, PAGE_LIMIT};
+use bdp_core::account::Account;
+use bdp_core::consent::{
+    ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult, ConsentRefreshResult,
+};
+use bdp_core::integration::{
+    error::DomainError, transaction::After, AccountIntegration, BatchLoadingState,
+    ConsentIntegration, DataBatch, LoadingOptions, TransactionIntegration,
+};
+
+// ── Yapily Provider Data ─────────────────────────────────────────────────────
+
+/// Yapily-specific extension data stored alongside the generic consent record.
+///
+/// Contains Yapily API-specific identifiers and tokens that are not
+/// exposed through the gRPC API but are needed for API interactions.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct YapilyProviderData {
+    /// Yapily-assigned user UUID.
+    pub yapily_user_uuid: String,
+    /// Yapily hosted consent request ID from `POST /hosted/consent-requests`.
+    /// Populated during initialization. Used to poll
+    /// `GET /hosted/consent-requests/{id}` before authorization completes.
+    pub yapily_consent_request_id: Option<String>,
+    /// Yapily consent UUID — the real consent ID populated after the user
+    /// completes authorization. Used for `GET /consents/{id}` status checks
+    /// and is the authoritative consent identifier at Yapily.
+    pub yapily_consent_id: Option<String>,
+    /// Application user ID (= installation_id), used for callback matching.
+    pub application_user_id: String,
+    /// Yapily institution ID.
+    pub institution_id: String,
+    /// Authorization URL for user redirect.
+    pub authorization_url: Option<String>,
+    /// Consent access token received from callback.
+    pub consent_token: Option<String>,
+    /// OAuth state parameter for correlation.
+    pub oauth_state: Option<String>,
+}
+
+// ── Institution Mapping ──────────────────────────────────────────────────────
+
+/// A single institution entry in the mapping.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct InstitutionEntry {
+    /// Yapily institution identifier (e.g. `"modelo-sandbox"`).
+    pub institution_id: String,
+    /// ISO 3166-1 alpha-2 country code (e.g. `"GB"`).
+    pub country_code: String,
+}
+
+/// Maps internal SRA bank IDs to Yapily institution identifiers.
+///
+/// The mapping is loaded from the application configuration.
+pub struct InstitutionMapping {
+    mapping: HashMap<String, InstitutionEntry>,
+}
+
+impl InstitutionMapping {
+    pub fn new(mapping: HashMap<String, InstitutionEntry>) -> Self {
+        Self { mapping }
+    }
+
+    /// Resolves a bank ID to a Yapily institution entry.
+    /// Returns `None` if the bank is not supported.
+    pub fn resolve(&self, bank_id: &str) -> Option<&InstitutionEntry> {
+        self.mapping.get(bank_id)
+    }
+}
+
+// ── Callback Parameters ─────────────────────────────────────────────────────
+
+/// Parameters received from the Yapily redirect callback after user
+/// completes bank authorization.
+///
+/// These correspond to the query parameters on the callback URL.
+pub struct ConsentCallbackParams {
+    /// The consent access token (`consent` query param).
+    pub consent_token: String,
+    /// The application user ID (`application-user-id` query param).
+    pub application_user_id: String,
+    /// The Yapily user UUID (`user-uuid` query param, optional).
+    pub user_uuid: Option<String>,
+    /// The institution identifier (`institution` query param, optional).
+    pub institution: Option<String>,
+    /// Present if authorization failed (`error-source` query param).
+    pub error_source: Option<String>,
+    /// The Yapily consent ID (`consentId` query param, optional).
+    pub consent_id: Option<String>,
+    /// The Yapily consent request ID (`consentRequestId` query param, optional).
+    pub consent_request_id: Option<String>,
+}
+
+// ── YapilyIntegration ───────────────────────────────────────────────────────
+
+/// Yapily API client implementing both `ConsentIntegration` and
+/// `TransactionIntegration`.
+///
+/// This struct is pure integration logic — it talks to the Yapily API
+/// and knows nothing about storage. Authentication (consent tokens)
+/// is resolved at the service level and passed into `load_batch`.
+pub struct YapilyIntegration {
+    client: Arc<YapilyClient>,
+    institution_mapping: Arc<InstitutionMapping>,
+    /// The URL of our own callback server endpoint that Yapily will
+    /// redirect to after the user completes bank authorization.
+    /// e.g. `"https://my-host.example.com/callback"`
+    callback_url: String,
+    /// Configured strategy for determining transaction mutability.
+    mutability_config: MutabilityConfig,
+}
+
+impl YapilyIntegration {
+    pub fn new(
+        client: Arc<YapilyClient>,
+        institution_mapping: Arc<InstitutionMapping>,
+        callback_url: String,
+        mutability_config: MutabilityConfig,
+    ) -> Self {
+        Self {
+            client,
+            institution_mapping,
+            callback_url,
+            mutability_config,
+        }
+    }
+}
+
+// ── Mutability strategy ─────────────────────────────────────────────────────
+
+impl YapilyIntegration {
+    /// Apply the configured mutability strategy to a batch of client transactions.
+    ///
+    /// Mutates `is_mutable` on each transaction according to the strategy.
+    /// `reference_date` is the sync's "before" timestamp, used to compute
+    /// transaction age for the `yapily_field` strategy's age-based cutoff.
+    fn apply_mutability_strategy(
+        &self,
+        transactions: &mut [client::Transaction],
+        reference_date: DateTime<Utc>,
+    ) {
+        let config = &self.mutability_config;
+
+        for tx in transactions.iter_mut() {
+            match config.strategy {
+                MutabilityStrategy::PendingOnly => {
+                    // Only PENDING is mutable; all BOOKED are immutable.
+                    tx.is_mutable = tx.status == client::TransactionStatus::Pending;
+                }
+                MutabilityStrategy::YapilyField => {
+                    // Start from the client's raw determination (Yapily field).
+                    // Then apply age-based cutoff: if BOOKED and still marked
+                    // mutable, but older than immutable_after_days → force immutable.
+                    if tx.status == client::TransactionStatus::Booked && tx.is_mutable {
+                        if let Some(booking_dt) = tx.booking_date_time {
+                            let age = reference_date.signed_duration_since(booking_dt);
+                            let cutoff = chrono::Duration::days(config.immutable_after_days as i64);
+                            if age > cutoff {
+                                debug!(
+                                    tx_id = %tx.id,
+                                    booking_date = %booking_dt,
+                                    age_days = age.num_days(),
+                                    cutoff_days = config.immutable_after_days,
+                                    "Forcing booked transaction immutable (age exceeds cutoff)",
+                                );
+                                tx.is_mutable = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Consent refresh helpers ─────────────────────────────────────────────────
+
+impl YapilyIntegration {
+    /// Poll the hosted consent request endpoint (pre-authorization flow).
+    ///
+    /// Used when we only have a `consent_request_id` (before the user has
+    /// completed authorization). Calls `GET /hosted/consent-requests/{id}`.
+    async fn refresh_via_hosted_endpoint(
+        &self,
+        provider_data: &YapilyProviderData,
+        consent_request_id: &str,
+    ) -> Result<ConsentRefreshResult<YapilyProviderData>, DomainError> {
+        let hosted_status = self
+            .client
+            .get_hosted_consent_request(consent_request_id)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "Yapily get hosted consent request failed");
+                match e {
+                    crate::client::YapilyError::NotFound { .. } => DomainError::ConsentNotFound {
+                        consent_id: consent_request_id.to_string(),
+                    },
+                    crate::client::YapilyError::Api { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                }
+            })?;
+
+        info!(
+            consent_request_id,
+            status = ?hosted_status.status,
+            has_token = hosted_status.consent_token.is_some(),
+            consent_id = ?hosted_status.consent_id,
+            "Yapily hosted consent request status",
+        );
+
+        let (status, error_detail) = map_hosted_status(hosted_status.status.as_deref());
+
+        let mut updated_data = provider_data.clone();
+        // Store the consent_token when Yapily reports it (AUTHORIZED state).
+        if let Some(token) = hosted_status.consent_token {
+            updated_data.consent_token = Some(token);
+        }
+        // Populate the real Yapily consent ID (different from consent_request_id)
+        // which becomes available once the user has authorized.
+        if let Some(consent_id) = hosted_status.consent_id {
+            updated_data.yapily_consent_id = Some(consent_id.to_string());
+        }
+
+        Ok(ConsentRefreshResult {
+            status,
+            provider_data: updated_data,
+            error_detail,
+        })
+    }
+
+    /// Check consent status via the direct consent endpoint (post-authorization).
+    ///
+    /// Used when the real Yapily `consent_id` is known. Calls
+    /// `GET /consents/{id}` and maps the `AuthorisationStatus` enum.
+    async fn refresh_via_consent_endpoint(
+        &self,
+        provider_data: &YapilyProviderData,
+        consent_id: &str,
+    ) -> Result<ConsentRefreshResult<YapilyProviderData>, DomainError> {
+        let consent_uuid = consent_id
+            .parse::<uuid::Uuid>()
+            .map_err(|e| DomainError::Internal {
+                message: format!("Invalid Yapily consent UUID '{}': {}", consent_id, e),
+            })?;
+
+        let consent_details = self
+            .client
+            .get_consent_by_id(&consent_uuid)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "Yapily get consent by ID failed");
+                match e {
+                    crate::client::YapilyError::NotFound { .. } => DomainError::ConsentNotFound {
+                        consent_id: consent_id.to_string(),
+                    },
+                    crate::client::YapilyError::Api { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                }
+            })?;
+
+        info!(
+            %consent_id,
+            status = ?consent_details.status,
+            has_token = consent_details.consent_token.is_some(),
+            "Yapily consent status (direct endpoint)",
+        );
+
+        let (status, error_detail) = map_yapily_status(consent_details.status);
+
+        let mut updated_data = provider_data.clone();
+        // Update consent_token if Yapily returns one (it may refresh).
+        if let Some(token) = consent_details.consent_token {
+            updated_data.consent_token = Some(token);
+        }
+
+        Ok(ConsentRefreshResult {
+            status,
+            provider_data: updated_data,
+            error_detail,
+        })
+    }
+
+    /// Resolves the real Yapily consent ID from a hosted consent request ID.
+    ///
+    /// Calls `GET /hosted/consent-requests/{id}` and extracts the `consentId`
+    /// field (which Yapily only populates after the user has authorized).
+    async fn resolve_consent_id(&self, consent_request_id: &str) -> Option<String> {
+        match self
+            .client
+            .get_hosted_consent_request(consent_request_id)
+            .await
+        {
+            Ok(hosted) => {
+                if let Some(consent_id) = hosted.consent_id {
+                    let id = consent_id.to_string();
+                    info!(
+                        %consent_request_id,
+                        %id,
+                        "Resolved Yapily consent ID from hosted endpoint"
+                    );
+                    Some(id)
+                } else {
+                    info!(
+                        %consent_request_id,
+                        "Hosted endpoint returned no consent ID (not yet authorized)"
+                    );
+                    None
+                }
+            }
+            Err(e) => {
+                warn!(
+                    %consent_request_id,
+                    error = %e,
+                    "Failed to resolve consent ID from hosted endpoint"
+                );
+                None
+            }
+        }
+    }
+}
+
+// ── ConsentIntegration implementation ───────────────────────────────────────
+
+impl ConsentIntegration for YapilyIntegration {
+    type ProviderData = YapilyProviderData;
+
+    /// Create consent at Yapily using the hosted pages flow.
+    ///
+    /// Flow:
+    /// 1. Resolve bank_id → Yapily institution entry (institution_id + country_code)
+    /// 2. Create hosted consent request (Yapily handles user creation internally)
+    /// 3. Return (ConsentInitResult, YapilyProviderData)
+    ///
+    /// The hosted flow redirects the user to a Yapily-hosted UI page where
+    /// they complete bank selection and authorization. After completion,
+    /// Yapily redirects the user to our `callback_url` with the consent
+    /// token as a query parameter — same callback flow as the direct method.
+    ///
+    /// Note: duplicate-consent checking is handled by the orchestration layer
+    /// (`ConsentService`), not here.
+    async fn initialize(
+        &self,
+        bank_id: &str,
+        installation_id: &str,
+        _redirect_url: &str,
+        _locale: &str,
+    ) -> Result<(ConsentInitResult, YapilyProviderData), DomainError> {
+        // 1. Resolve institution
+        let entry = self.institution_mapping.resolve(bank_id).ok_or_else(|| {
+            warn!(bank_id, "Bank ID not found in institution mapping");
+            DomainError::BankNotSupported {
+                bank_id: bank_id.to_string(),
+            }
+        })?;
+
+        let institution_id = entry.institution_id.clone();
+        let country_code = entry.country_code.clone();
+
+        debug!(bank_id, %institution_id, %country_code, installation_id, "Resolved institution for consent");
+
+        // 2. Create hosted consent request
+        //    We pass our own callback_url (not the caller's redirect_url) —
+        //    Yapily redirects the user to our callback server after consent
+        //    completion, which then redirects the user onward to redirect_url.
+        let hosted_result = self
+            .client
+            .create_hosted_consent_request(
+                installation_id,
+                &institution_id,
+                &country_code,
+                &self.callback_url,
+            )
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "Yapily create hosted consent request failed");
+                match e {
+                    crate::client::YapilyError::NotFound { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                    crate::client::YapilyError::Api { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                }
+            })?;
+
+        // 3. Build result + provider data
+        let consent_id = uuid::Uuid::new_v4().to_string();
+        info!(
+            %consent_id,
+            bank_id,
+            %institution_id,
+            installation_id,
+            yapily_consent_request_id = %hosted_result.consent_request_id,
+            "Yapily hosted consent initialized",
+        );
+
+        let url_expiration = hosted_result
+            .authorisation_expires_at
+            .map(|dt| chrono::DateTime::<chrono::Utc>::from(dt));
+
+        let init_result = ConsentInitResult {
+            consent_id,
+            authorization_url: hosted_result.hosted_url.clone(),
+            url_expiration,
+        };
+
+        let provider_data = YapilyProviderData {
+            yapily_user_uuid: hosted_result.user_id.to_string(),
+            yapily_consent_request_id: Some(hosted_result.consent_request_id.to_string()),
+            yapily_consent_id: None, // Not yet known; populated after authorization
+            application_user_id: installation_id.to_string(),
+            institution_id,
+            authorization_url: Some(hosted_result.hosted_url),
+            consent_token: None,
+            oauth_state: None,
+        };
+
+        Ok((init_result, provider_data))
+    }
+
+    /// Query Yapily for the current consent status.
+    ///
+    /// Routes to the appropriate Yapily endpoint based on available IDs:
+    /// - If `yapily_consent_id` is populated (post-authorization), calls
+    ///   `GET /consents/{id}` for direct consent status.
+    /// - If only `yapily_consent_request_id` is available (pre-authorization),
+    ///   calls `GET /hosted/consent-requests/{id}` for hosted flow polling.
+    ///
+    /// When the hosted endpoint reports AUTHORIZED, the real `consent_id`
+    /// is populated in provider_data, so subsequent refreshes will use the
+    /// direct consent endpoint.
+    async fn refresh_consent_status(
+        &self,
+        provider_data: &YapilyProviderData,
+    ) -> Result<ConsentRefreshResult<YapilyProviderData>, DomainError> {
+        if let Some(ref consent_id) = provider_data.yapily_consent_id {
+            self.refresh_via_consent_endpoint(provider_data, consent_id)
+                .await
+        } else if let Some(ref consent_request_id) = provider_data.yapily_consent_request_id {
+            self.refresh_via_hosted_endpoint(provider_data, consent_request_id)
+                .await
+        } else {
+            Err(DomainError::Internal {
+                message: "No Yapily consent ID or consent request ID in provider data".into(),
+            })
+        }
+    }
+
+    /// Revoke consent at Yapily.
+    ///
+    /// Calls `DELETE /consents/{consentId}` using the Yapily consent ID
+    /// stored in `provider_data`. If `yapily_consent_id` is not yet known
+    /// but `yapily_consent_request_id` is available, resolves the consent
+    /// ID from the hosted endpoint first. If neither ID is available,
+    /// nothing to delete at Yapily.
+    async fn revoke(&self, provider_data: &YapilyProviderData) -> Result<(), DomainError> {
+        let consent_id = match provider_data.yapily_consent_id {
+            Some(ref id) => id.clone(),
+            None => {
+                // Try to resolve consent ID from the hosted endpoint
+                if let Some(ref request_id) = provider_data.yapily_consent_request_id {
+                    match self.resolve_consent_id(request_id).await {
+                        Some(id) => id,
+                        None => {
+                            info!(
+                                consent_request_id = %request_id,
+                                "No Yapily consent ID resolved from hosted endpoint; \
+                                 skipping provider-side revoke"
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    info!(
+                        "No Yapily consent ID or request ID in provider data; \
+                           skipping provider-side revoke"
+                    );
+                    return Ok(());
+                }
+            }
+        };
+
+        let consent_uuid = consent_id
+            .parse::<uuid::Uuid>()
+            .map_err(|e| DomainError::Internal {
+                message: format!("Invalid Yapily consent UUID '{consent_id}': {e}"),
+            })?;
+
+        match self.client.delete_consent(&consent_uuid).await {
+            Ok(()) => {
+                info!(%consent_id, "Yapily consent revoked");
+                Ok(())
+            }
+            Err(crate::client::YapilyError::NotFound { .. }) => {
+                // Already gone at Yapily — treat as success.
+                info!(%consent_id, "Yapily consent already deleted (404)");
+                Ok(())
+            }
+            Err(crate::client::YapilyError::Api { message }) => {
+                Err(DomainError::ProviderError { message })
+            }
+        }
+    }
+
+    /// Request reauthorization at Yapily.
+    async fn recover(
+        &self,
+        _provider_data: &YapilyProviderData,
+        _locale: &str,
+    ) -> Result<ConsentRecoverResult, DomainError> {
+        todo!("RecoverConsent at Yapily not yet implemented")
+    }
+
+    /// Extract the consent token from Yapily provider data.
+    fn consent_access_token(&self, provider_data: &YapilyProviderData) -> Option<String> {
+        provider_data.consent_token.clone()
+    }
+}
+
+// ── TransactionIntegration trait implementation ──────────────────────────────
+
+impl TransactionIntegration for YapilyIntegration {
+    type BatchInfo = YapilyBatchInfo;
+    type Summary = bdp_core::integration::transaction::Cursor;
+
+    /// Asynchronously loads a batch of transactions from the Yapily API.
+    ///
+    /// The `consent_token` is resolved by the orchestration layer
+    /// (`TransactionSyncOrchestrator`) via `ConsentOperations::get_auth_token`.
+    async fn load_batch(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: LoadingOptions<Self::BatchInfo>,
+    ) -> Result<DataBatch<YapilyBatchInfo, Self::Summary>, DomainError> {
+        let (batch_info, end_timestamp) = (options.batch_info, options.end_timestamp);
+
+        let offset = batch_info.offset;
+        let after = batch_info.current_cursor;
+
+        // Validate provided cursor matches consent and account
+        if let After::Cursor(ref cursor) = after {
+            let cursor_state =
+                CursorState::decode(cursor).map_err(|e| DomainError::InvalidCursor {
+                    message: format!("{}", e),
+                })?;
+
+            if !cursor_state.validate_scope(consent_id, account_id) {
+                return Err(DomainError::InvalidCursor {
+                    message: "Cursor does not match provided consent_id and account_id".to_string(),
+                });
+            }
+        }
+
+        let start_date = batch_info
+            .oldest_mutable_transaction_date
+            .or(batch_info.start_date.clone())
+            .ok_or(DomainError::InvalidRequest {
+                message: "Invalid batch_info: start period cannot be found".to_string(),
+            })?;
+
+        info!(
+            consent_id,
+            account_id,
+            from = %start_date,
+            before = %end_timestamp,
+            offset,
+            limit = PAGE_LIMIT,
+            "Yapily list_transactions request",
+        );
+
+        let result = self
+            .client
+            .list_transactions(
+                consent_token,
+                account_id,
+                &crate::client::TransactionOptions {
+                    from: Some(start_date),
+                    before: Some(end_timestamp),
+                    limit: Some(PAGE_LIMIT),
+                    offset: Some(offset as i32),
+                },
+            )
+            .await
+            .map_err(|e| {
+                warn!(consent_id, account_id, error = %e, "Yapily list transactions API call failed");
+                match e {
+                    crate::client::YapilyError::NotFound { .. } => {
+                        DomainError::ConsentNotFound {
+                            consent_id: consent_id.to_string(),
+                        }
+                    }
+                    crate::client::YapilyError::Api { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                }
+            })?;
+
+        let returned_count = result.transactions.len() as u32;
+        let next_offset = offset + returned_count;
+        let has_more = result.has_more;
+
+        info!(
+            consent_id,
+            account_id,
+            returned_count,
+            offset,
+            next_offset,
+            has_more,
+            "Yapily transaction batch loaded",
+        );
+
+        // Log raw transactionMutability values for diagnostic visibility.
+        for tx in &result.transactions {
+            debug!(
+                tx_id = %tx.id,
+                status = ?tx.status,
+                raw_mutability = ?tx.raw_transaction_mutability,
+                booking_date = ?tx.booking_date_time,
+                client_is_mutable = tx.is_mutable,
+                "Yapily raw transaction mutability",
+            );
+        }
+
+        // Apply configured mutability strategy (may override client's is_mutable)
+        let mut transactions = result.transactions;
+        self.apply_mutability_strategy(&mut transactions, end_timestamp);
+
+        // Map client transactions to domain transactions, logging skipped entries
+        let mut skipped_count = 0u32;
+        let domain_transactions: Vec<bdp_core::integration::transaction::Transaction> =
+            transactions
+                .iter()
+                .filter_map(|tx| match api_to_domain(tx) {
+                    Ok(domain_tx) => Some(domain_tx),
+                    Err(e) => {
+                        skipped_count += 1;
+                        warn!(
+                            consent_id,
+                            account_id,
+                            tx_id = %tx.id,
+                            currency = %tx.currency,
+                            amount = tx.amount,
+                            error = %e,
+                            "Skipping transaction: failed to map to domain model",
+                        );
+                        None
+                    }
+                })
+                .collect();
+
+        if skipped_count > 0 {
+            warn!(
+                consent_id,
+                account_id,
+                returned_count,
+                skipped_count,
+                accepted_count = domain_transactions.len(),
+                "Some transactions were skipped during mapping",
+            );
+        }
+
+        // From the loaded transactions identify the oldest mutable transaction datetime.
+        // Mutability has already been resolved by the configured strategy.
+        let oldest_mutable_in_batch = transactions
+            .iter()
+            .filter(|tx| tx.is_mutable)
+            .filter_map(|tx| tx.date)
+            .min();
+
+        // Merge with previously tracked oldest mutable transaction across batches
+        let oldest_mutable_transaction = match (
+            batch_info.oldest_mutable_transaction_date,
+            oldest_mutable_in_batch,
+        ) {
+            (Some(ts1), Some(ts2)) => Some(ts1.min(ts2)),
+            (a, b) => a.or(b),
+        };
+
+        // Prepare the batch state
+        let state = if has_more {
+            let batch_info = YapilyBatchInfo {
+                current_cursor: after,
+                start_date: batch_info.start_date,
+                oldest_mutable_transaction_date: oldest_mutable_transaction,
+                offset: next_offset,
+            };
+
+            BatchLoadingState::HasMore(batch_info)
+        } else {
+            let cursor_state = CursorState::new_from_consent(
+                consent_id,
+                account_id,
+                oldest_mutable_transaction,
+                end_timestamp,
+            );
+
+            let cursor = cursor_state.encode();
+
+            BatchLoadingState::Finished(cursor)
+        };
+
+        Ok(DataBatch {
+            transactions: domain_transactions,
+            state,
+        })
+    }
+}
+
+// ── AccountIntegration trait implementation ──────────────────────────────────
+
+impl AccountIntegration for YapilyIntegration {
+    /// List bank accounts from the Yapily API.
+    ///
+    /// The `consent_token` is resolved by the service layer
+    /// (`AccountService`) via `ConsentOperations::get_auth_token`.
+    async fn list_accounts(&self, consent_token: &str) -> Result<Vec<Account>, DomainError> {
+        debug!("Fetching accounts from Yapily API");
+
+        let yapily_accounts = self
+            .client
+            .list_accounts(consent_token)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "Yapily list accounts API call failed");
+                match e {
+                    crate::client::YapilyError::NotFound { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                    crate::client::YapilyError::Api { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                }
+            })?;
+
+        debug!(count = yapily_accounts.len(), "Yapily accounts fetched");
+
+        Ok(yapily_accounts
+            .iter()
+            .map(yapily_account_to_domain)
+            .collect())
+    }
+}
+
+/// Map a hosted consent request status string to a domain `ConsentRecordStatus`.
+///
+/// Hosted consent responses use plain strings like "AUTHORIZED",
+/// "AWAITING_AUTHORIZATION", "REJECTED", etc. — not the
+/// `AuthorisationStatus` enum used by `GET /consents`.
+fn map_hosted_status(status: Option<&str>) -> (ConsentRecordStatus, Option<String>) {
+    match status {
+        Some("AUTHORIZED") => (ConsentRecordStatus::Authorized, None),
+        Some("AWAITING_AUTHORIZATION") | Some("AWAITING_DECOUPLED_AUTHORIZATION") => {
+            (ConsentRecordStatus::AwaitingAuthorization, None)
+        }
+        Some("REJECTED") => (
+            ConsentRecordStatus::Error,
+            Some("Authorization rejected by user or institution".into()),
+        ),
+        Some("FAILED") => (
+            ConsentRecordStatus::Error,
+            Some("Authorization failed at institution".into()),
+        ),
+        Some("REVOKED") => (ConsentRecordStatus::Revoked, None),
+        Some("EXPIRED") => (ConsentRecordStatus::Expired, None),
+        Some(other) => (
+            ConsentRecordStatus::Error,
+            Some(format!("Unknown hosted consent status: {other}")),
+        ),
+        None => (
+            ConsentRecordStatus::Error,
+            Some("No status returned from provider".into()),
+        ),
+    }
+}
+
+/// Map a Yapily `AuthorisationStatus` to a domain `ConsentRecordStatus`
+/// and optional error detail string.
+///
+/// See RFC-0001 for the complete mapping table.
+fn map_yapily_status(
+    status: Option<crate::client::api_client::types::AuthorisationStatus>,
+) -> (ConsentRecordStatus, Option<String>) {
+    use crate::client::api_client::types::AuthorisationStatus;
+
+    match status {
+        Some(AuthorisationStatus::Authorized) => (ConsentRecordStatus::Authorized, None),
+        Some(AuthorisationStatus::AwaitingAuthorization)
+        | Some(AuthorisationStatus::AwaitingFurtherAuthorization)
+        | Some(AuthorisationStatus::AwaitingDecoupledAuthorization)
+        | Some(AuthorisationStatus::AwaitingDecoupledPreAuthorization)
+        | Some(AuthorisationStatus::AwaitingPreAuthorization)
+        | Some(AuthorisationStatus::AwaitingScaMethod)
+        | Some(AuthorisationStatus::AwaitingScaCode)
+        | Some(AuthorisationStatus::PreAuthorized) => {
+            (ConsentRecordStatus::AwaitingAuthorization, None)
+        }
+        Some(AuthorisationStatus::AwaitingReAuthorization)
+        | Some(AuthorisationStatus::Consumed) => (ConsentRecordStatus::Expired, None),
+        Some(AuthorisationStatus::Revoked) => (ConsentRecordStatus::Revoked, None),
+        Some(AuthorisationStatus::Rejected) => (
+            ConsentRecordStatus::Error,
+            Some("Authorization rejected by user or institution".into()),
+        ),
+        Some(AuthorisationStatus::Failed) => (
+            ConsentRecordStatus::Error,
+            Some("Authorization failed at institution".into()),
+        ),
+        Some(AuthorisationStatus::Expired) => (ConsentRecordStatus::Expired, None),
+        Some(AuthorisationStatus::Invalid) | Some(AuthorisationStatus::Unknown) | None => (
+            ConsentRecordStatus::Error,
+            Some("Unknown or invalid status from provider".into()),
+        ),
+    }
+}
+
+/// Map a Yapily account to the domain `Account` type.
+fn yapily_account_to_domain(a: &crate::client::YapilyAccount) -> Account {
+    // Extract IBAN for URN (globally unique identifier)
+    let iban = a
+        .identifications
+        .iter()
+        .find(|id| id.identification_type == "Iban");
+
+    // Extract mask: last 4 chars of IBAN or first identification value
+    let mask = iban.or_else(|| a.identifications.first()).map(|id| {
+        let chars: Vec<char> = id.identification.chars().collect();
+        let start = chars.len().saturating_sub(4);
+        chars[start..].iter().collect::<String>()
+    });
+
+    Account {
+        id: a.id.clone(),
+        name: a.nickname.clone(),
+        official_name: a.description.clone(),
+        mask,
+        urn: iban.map(|id| id.identification.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdp_core::consent::{
+        ConsentOperations, ConsentRecord, ConsentRecordStatus, ConsentServiceOrchestrator,
+    };
+    use bdp_core::integration::AccountIntegration;
+    use bdp_core::ConsentStore;
+    use bdp_kv_store::NamespaceConfig;
+    use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
+    use bdp_store::ConsentStoreKv;
+    use chrono::Utc;
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Creates a test YapilyIntegration + ConsentService backed by a mock Yapily API server.
+    async fn setup(
+        server: &MockServer,
+        institutions: HashMap<String, InstitutionEntry>,
+    ) -> (
+        Arc<YapilyIntegration>,
+        Arc<ConsentServiceOrchestrator<YapilyIntegration, ConsentStoreKv<InMemoryNamespace>>>,
+        Arc<ConsentStoreKv<InMemoryNamespace>>,
+    ) {
+        let client = Arc::new(YapilyClient::new_without_auth(&server.uri()));
+        let mapping = Arc::new(InstitutionMapping::new(institutions));
+        let backend = InMemoryBackend::open(&[
+            NamespaceConfig::new("consent_records"),
+            NamespaceConfig::new("pending_index"),
+        ]);
+        let store = Arc::new(ConsentStoreKv::new(
+            backend.namespace("consent_records"),
+            backend.namespace("pending_index"),
+        ));
+        let callback_url = format!("{}/callback", server.uri());
+        let integration = Arc::new(YapilyIntegration::new(
+            client,
+            mapping,
+            callback_url,
+            MutabilityConfig::default(),
+        ));
+        let consent_service = Arc::new(ConsentServiceOrchestrator::new(
+            integration.clone(),
+            store.clone(),
+        ));
+        (integration, consent_service, store)
+    }
+
+    /// Standard institution mapping for tests.
+    fn test_institutions() -> HashMap<String, InstitutionEntry> {
+        let mut m = HashMap::new();
+        m.insert(
+            "bank-1".to_string(),
+            InstitutionEntry {
+                institution_id: "yapily-mock".to_string(),
+                country_code: "GB".to_string(),
+            },
+        );
+        m.insert(
+            "bank-2".to_string(),
+            InstitutionEntry {
+                institution_id: "yapily-sandbox".to_string(),
+                country_code: "GB".to_string(),
+            },
+        );
+        m
+    }
+
+    /// Mounts a POST /hosted/consent-requests endpoint that returns a hosted consent response.
+    async fn mock_hosted_consent_request(
+        server: &MockServer,
+        consent_request_id: &str,
+        user_id: &str,
+        hosted_url: &str,
+    ) {
+        Mock::given(method("POST"))
+            .and(path("/hosted/consent-requests"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "meta": { "tracingId": "test-trace" },
+                "data": {
+                    "consentRequestId": consent_request_id,
+                    "userId": user_id,
+                    "hostedUrl": hosted_url,
+                    "authorisationExpiresAt": "2025-12-31T23:59:59Z"
+                }
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    // ── InitializeConsent Tests ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_initialize_consent_happy_path() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "11111111-2222-3333-4444-555555555555";
+        let user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let hosted_url = "https://hosted.yapily.com/consent?authToken=abc";
+
+        mock_hosted_consent_request(&server, consent_request_id, user_id, hosted_url).await;
+
+        let result = consent_service
+            .initialize_consent(
+                "bank-1",
+                "installation-1",
+                "https://example.com/callback",
+                "",
+            )
+            .await
+            .unwrap();
+
+        // Consent ID should be a UUID (not the Yapily consent request ID)
+        assert!(!result.consent_id.is_empty());
+        assert_ne!(result.consent_id, consent_request_id);
+        assert_eq!(result.authorization_url, hosted_url);
+
+        // Verify the consent was persisted
+        let stored: ConsentRecord<YapilyProviderData> =
+            store.get_by_id(&result.consent_id).await.unwrap().unwrap();
+        assert_eq!(stored.bank_id, "bank-1");
+        assert_eq!(stored.installation_id, "installation-1");
+        assert_eq!(stored.status, ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(stored.provider_data.yapily_user_uuid, user_id);
+        assert_eq!(
+            stored.provider_data.yapily_consent_request_id,
+            Some(consent_request_id.to_string())
+        );
+        assert_eq!(stored.provider_data.yapily_consent_id, None);
+        assert_eq!(stored.provider_data.institution_id, "yapily-mock");
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_unsupported_bank() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let err = consent_service
+            .initialize_consent(
+                "unsupported-bank",
+                "installation-1",
+                "https://example.com/callback",
+                "",
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, DomainError::BankNotSupported { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_pending_exists() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        // Pre-populate a pending consent
+        let existing = ConsentRecord {
+            consent_id: "existing-consent".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::AwaitingAuthorization,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "uuid".to_string(),
+                yapily_consent_request_id: None,
+                yapily_consent_id: None,
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: None,
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(existing).await.unwrap();
+
+        let err = consent_service
+            .initialize_consent(
+                "bank-1",
+                "installation-1",
+                "https://example.com/callback",
+                "",
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, DomainError::PendingConsentExists { .. }));
+    }
+
+    // ── GetConsent Tests ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_get_consent_happy_path() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let record = ConsentRecord {
+            consent_id: "test-consent-1".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Authorized,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "uuid".to_string(),
+                yapily_consent_request_id: None,
+                yapily_consent_id: None,
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: Some("token-abc".to_string()),
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(record).await.unwrap();
+
+        let info = consent_service
+            .get_consent("test-consent-1", false)
+            .await
+            .unwrap();
+
+        assert_eq!(info.consent_id, "test-consent-1");
+        assert_eq!(info.bank_id, "bank-1");
+        assert_eq!(info.status, bdp_core::consent::ConsentStatus::Active);
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_not_found() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let err = consent_service
+            .get_consent("nonexistent", false)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, DomainError::ConsentNotFound { .. }));
+    }
+
+    // ── End-to-end: Initialize → Establish → GetConsent ──────────────────
+
+    #[tokio::test]
+    async fn test_full_consent_flow() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "11111111-2222-3333-4444-555555555555";
+        let user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let hosted_url = "https://hosted.yapily.com/consent?authToken=xyz";
+
+        mock_hosted_consent_request(&server, consent_request_id, user_id, hosted_url).await;
+
+        // Step 1: Initialize consent
+        let init_result = consent_service
+            .initialize_consent(
+                "bank-1",
+                "installation-1",
+                "https://example.com/callback",
+                "",
+            )
+            .await
+            .unwrap();
+
+        let consent_id = init_result.consent_id;
+        assert_eq!(init_result.authorization_url, hosted_url);
+
+        // Verify consent is PENDING via GetConsent
+        let info = consent_service
+            .get_consent(&consent_id, false)
+            .await
+            .unwrap();
+        assert_eq!(info.status, bdp_core::consent::ConsentStatus::Pending);
+
+        // Step 2: Simulate callback + refresh by directly updating the record
+        // (In the real flow, callback sets token, then refresh_consent_status
+        // populates the real consent_id from the hosted endpoint)
+        let mut record: ConsentRecord<YapilyProviderData> =
+            store.get_by_id(&consent_id).await.unwrap().unwrap();
+        record.provider_data.consent_token = Some("yapily-consent-token-abc".to_string());
+        record.provider_data.yapily_consent_id = Some("real-yapily-consent-uuid".to_string());
+        record.status = ConsentRecordStatus::Authorized;
+        record.updated_at = Utc::now();
+        store.update(record).await.unwrap();
+
+        // Step 3: Verify consent is ACTIVE via GetConsent
+        let info = consent_service
+            .get_consent(&consent_id, false)
+            .await
+            .unwrap();
+        assert_eq!(info.status, bdp_core::consent::ConsentStatus::Active);
+        assert_eq!(info.bank_id, "bank-1");
+        assert_eq!(info.installation_id, "installation-1");
+
+        // Step 4: Verify the consent token is stored in provider data
+        // (each provider resolves its own auth — no generic access_token on ConsentInfo)
+        let record: ConsentRecord<YapilyProviderData> =
+            store.get_by_id(&consent_id).await.unwrap().unwrap();
+        assert_eq!(
+            record.provider_data.consent_token,
+            Some("yapily-consent-token-abc".to_string()),
+            "consent_token must be stored in provider_data after callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_consent_token_stored_in_provider_data() {
+        let server = MockServer::start().await;
+        let (_integration, _consent_service, store) = setup(&server, test_institutions()).await;
+
+        // Save an authorized consent with a consent token
+        let record = ConsentRecord {
+            consent_id: "token-consent".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Authorized,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "uuid".to_string(),
+                yapily_consent_request_id: None,
+                yapily_consent_id: None,
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: Some("my-access-token".to_string()),
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(record).await.unwrap();
+
+        // Provider resolves auth from store — verify token is accessible
+        let retrieved: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("token-consent").await.unwrap().unwrap();
+        assert_eq!(
+            retrieved.provider_data.consent_token,
+            Some("my-access-token".to_string()),
+            "consent token must be stored in provider data for auth resolution"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pending_consent_has_no_token() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        // Save a pending consent without token
+        let record = ConsentRecord {
+            consent_id: "pending-consent".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::AwaitingAuthorization,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "uuid".to_string(),
+                yapily_consent_request_id: None,
+                yapily_consent_id: None,
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: None,
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(record).await.unwrap();
+
+        let info = consent_service
+            .get_consent("pending-consent", false)
+            .await
+            .unwrap();
+
+        assert_eq!(info.status, bdp_core::consent::ConsentStatus::Pending);
+
+        // Pending consent has no token in provider data
+        let retrieved: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("pending-consent").await.unwrap().unwrap();
+        assert_eq!(
+            retrieved.provider_data.consent_token, None,
+            "pending consents should not have a consent token"
+        );
+    }
+
+    // ── Consent Refresh Routing Tests ────────────────────────────────────
+
+    /// Mounts a GET /hosted/consent-requests/{id} mock.
+    async fn mock_get_hosted_consent_status(
+        server: &MockServer,
+        consent_request_id: &str,
+        status: &str,
+        consent_id: Option<&str>,
+        consent_token: Option<&str>,
+    ) {
+        let mut data = json!({
+            "consentRequestId": consent_request_id,
+            "status": status,
+        });
+        if let Some(cid) = consent_id {
+            data["consentId"] = json!(cid);
+        }
+        if let Some(token) = consent_token {
+            data["consentToken"] = json!(token);
+        }
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/hosted/consent-requests/{}",
+                consent_request_id
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "meta": { "tracingId": "test-trace" },
+                "data": data
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts a GET /consents/{id} mock.
+    async fn mock_get_consent_by_id(
+        server: &MockServer,
+        consent_id: &str,
+        status: &str,
+        consent_token: Option<&str>,
+    ) {
+        let mut data = json!({
+            "id": consent_id,
+            "status": status,
+        });
+        if let Some(token) = consent_token {
+            data["consentToken"] = json!(token);
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/consents/{}", consent_id)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "meta": { "tracingId": "test-trace" },
+                "data": data
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_refresh_pre_auth_uses_hosted_endpoint() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "11111111-1111-1111-1111-111111111111";
+
+        let provider_data = YapilyProviderData {
+            yapily_user_uuid: "uuid".to_string(),
+            yapily_consent_request_id: Some(consent_request_id.to_string()),
+            yapily_consent_id: None,
+            application_user_id: "installation-1".to_string(),
+            institution_id: "yapily-mock".to_string(),
+            authorization_url: None,
+            consent_token: None,
+            oauth_state: None,
+        };
+
+        mock_get_hosted_consent_status(
+            &server,
+            consent_request_id,
+            "AWAITING_AUTHORIZATION",
+            None,
+            None,
+        )
+        .await;
+
+        let result = integration
+            .refresh_consent_status(&provider_data)
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(result.provider_data.yapily_consent_id, None);
+        assert_eq!(
+            result.provider_data.yapily_consent_request_id,
+            Some(consent_request_id.to_string())
+        );
+        assert_eq!(result.provider_data.consent_token, None);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_pre_auth_transitions_to_authorized() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "22222222-2222-2222-2222-222222222222";
+
+        let provider_data = YapilyProviderData {
+            yapily_user_uuid: "uuid".to_string(),
+            yapily_consent_request_id: Some(consent_request_id.to_string()),
+            yapily_consent_id: None,
+            application_user_id: "installation-1".to_string(),
+            institution_id: "yapily-mock".to_string(),
+            authorization_url: None,
+            consent_token: None,
+            oauth_state: None,
+        };
+
+        let real_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        mock_get_hosted_consent_status(
+            &server,
+            consent_request_id,
+            "AUTHORIZED",
+            Some(real_consent_id),
+            Some("fresh-token-abc"),
+        )
+        .await;
+
+        let result = integration
+            .refresh_consent_status(&provider_data)
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, ConsentRecordStatus::Authorized);
+        // Real consent ID should now be populated
+        assert_eq!(
+            result.provider_data.yapily_consent_id,
+            Some(real_consent_id.to_string())
+        );
+        // Consent request ID should be preserved
+        assert_eq!(
+            result.provider_data.yapily_consent_request_id,
+            Some(consent_request_id.to_string())
+        );
+        // Token should be stored
+        assert_eq!(
+            result.provider_data.consent_token,
+            Some("fresh-token-abc".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refresh_post_auth_uses_consent_endpoint() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "33333333-3333-3333-3333-333333333333";
+        let real_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        let provider_data = YapilyProviderData {
+            yapily_user_uuid: "uuid".to_string(),
+            yapily_consent_request_id: Some(consent_request_id.to_string()),
+            yapily_consent_id: Some(real_consent_id.to_string()),
+            application_user_id: "installation-1".to_string(),
+            institution_id: "yapily-mock".to_string(),
+            authorization_url: None,
+            consent_token: Some("old-token".to_string()),
+            oauth_state: None,
+        };
+
+        // Mock the direct consent endpoint — this should be the one called
+        mock_get_consent_by_id(
+            &server,
+            real_consent_id,
+            "AUTHORIZED",
+            Some("refreshed-token"),
+        )
+        .await;
+        // NOTE: no hosted endpoint mock — if hosted endpoint were called, the test
+        // would fail due to unmatched request expectation
+
+        let result = integration
+            .refresh_consent_status(&provider_data)
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, ConsentRecordStatus::Authorized);
+        assert_eq!(
+            result.provider_data.consent_token,
+            Some("refreshed-token".to_string())
+        );
+        // IDs should be unchanged
+        assert_eq!(
+            result.provider_data.yapily_consent_id,
+            Some(real_consent_id.to_string())
+        );
+        assert_eq!(
+            result.provider_data.yapily_consent_request_id,
+            Some(consent_request_id.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refresh_post_auth_detects_expiry() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "44444444-4444-4444-4444-444444444444";
+        let real_consent_id = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+
+        let provider_data = YapilyProviderData {
+            yapily_user_uuid: "uuid".to_string(),
+            yapily_consent_request_id: Some(consent_request_id.to_string()),
+            yapily_consent_id: Some(real_consent_id.to_string()),
+            application_user_id: "installation-1".to_string(),
+            institution_id: "yapily-mock".to_string(),
+            authorization_url: None,
+            consent_token: Some("old-token".to_string()),
+            oauth_state: None,
+        };
+
+        mock_get_consent_by_id(&server, real_consent_id, "EXPIRED", None).await;
+
+        let result = integration
+            .refresh_consent_status(&provider_data)
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, ConsentRecordStatus::Expired);
+        assert!(result.error_detail.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_refresh_no_ids_returns_error() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let provider_data = YapilyProviderData {
+            yapily_user_uuid: "uuid".to_string(),
+            yapily_consent_request_id: None,
+            yapily_consent_id: None,
+            application_user_id: "installation-1".to_string(),
+            institution_id: "yapily-mock".to_string(),
+            authorization_url: None,
+            consent_token: None,
+            oauth_state: None,
+        };
+
+        let err = integration
+            .refresh_consent_status(&provider_data)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, DomainError::Internal { .. }),
+            "Expected Internal error, got: {:?}",
+            err
+        );
+    }
+
+    // ── AccountIntegration Tests ─────────────────────────────────────────
+
+    /// Mounts a GET /accounts mock that returns accounts.
+    async fn mock_list_accounts(
+        server: &MockServer,
+        consent_token: &str,
+        response_body: serde_json::Value,
+    ) {
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .and(header("consent", consent_token))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_list_accounts_happy_path() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let consent_token = "yapily-consent-token-abc";
+
+        mock_list_accounts(
+            &server,
+            consent_token,
+            json!({
+                "meta": { "count": 2 },
+                "data": [
+                    {
+                        "id": "acc-001",
+                        "nickname": "My Current Account",
+                        "description": "HSBC Personal Current Account",
+                        "accountIdentifications": [
+                            {
+                                "type": "IBAN",
+                                "identification": "GB29NWBK60161331926819"
+                            },
+                            {
+                                "type": "SORT_CODE",
+                                "identification": "601613"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "acc-002",
+                        "nickname": "Savings",
+                        "description": "ISA Savings Account"
+                    }
+                ],
+                "links": {},
+                "forwardedData": [],
+                "raw": []
+            }),
+        )
+        .await;
+
+        let accounts = integration.list_accounts(consent_token).await.unwrap();
+
+        assert_eq!(accounts.len(), 2);
+
+        // First account — has IBAN and SORT_CODE
+        assert_eq!(accounts[0].id, "acc-001");
+        assert_eq!(accounts[0].name, Some("My Current Account".to_string()));
+        assert_eq!(
+            accounts[0].official_name,
+            Some("HSBC Personal Current Account".to_string())
+        );
+        assert_eq!(accounts[0].urn, Some("GB29NWBK60161331926819".to_string()));
+        assert_eq!(accounts[0].mask, Some("6819".to_string()));
+
+        // Second account — no identifications
+        assert_eq!(accounts[1].id, "acc-002");
+        assert_eq!(accounts[1].name, Some("Savings".to_string()));
+        assert_eq!(
+            accounts[1].official_name,
+            Some("ISA Savings Account".to_string())
+        );
+        assert_eq!(accounts[1].urn, None);
+        assert_eq!(accounts[1].mask, None);
+    }
+
+    #[tokio::test]
+    async fn test_list_accounts_empty() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let consent_token = "token-123";
+
+        mock_list_accounts(
+            &server,
+            consent_token,
+            json!({
+                "meta": { "count": 0 },
+                "data": [],
+                "links": {},
+                "forwardedData": [],
+                "raw": []
+            }),
+        )
+        .await;
+
+        let accounts = integration.list_accounts(consent_token).await.unwrap();
+        assert!(accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_list_accounts_api_error() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "error": {
+                    "code": 401,
+                    "message": "Unauthorized"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = integration
+            .list_accounts("invalid-token")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::ProviderError { .. }),
+            "Expected ProviderError, got: {:?}",
+            err
+        );
+    }
+
+    // ── RevokeConsent Tests ──────────────────────────────────────────────
+
+    /// Mounts a DELETE /consents/{id} mock that returns a success response.
+    async fn mock_delete_consent(server: &MockServer, consent_id: &str, status: u16) {
+        let response = if status == 200 {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "meta": { "tracingId": "test-trace" },
+                "data": {
+                    "id": consent_id,
+                    "deleteStatus": "SUCCESS",
+                    "creationDate": "2025-01-01T00:00:00Z",
+                    "institutionConsentId": "inst-consent-123"
+                }
+            }))
+        } else {
+            ResponseTemplate::new(status).set_body_json(json!({
+                "error": {
+                    "code": status,
+                    "message": "Not Found"
+                }
+            }))
+        };
+
+        Mock::given(method("DELETE"))
+            .and(path(format!("/consents/{consent_id}")))
+            .respond_with(response)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_revoke_consent_happy_path() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let yapily_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        // Pre-populate an authorized consent
+        let record = ConsentRecord {
+            consent_id: "test-revoke-1".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Authorized,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "user-uuid".to_string(),
+                yapily_consent_request_id: Some("req-uuid".to_string()),
+                yapily_consent_id: Some(yapily_consent_id.to_string()),
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: Some("token-abc".to_string()),
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(record).await.unwrap();
+
+        mock_delete_consent(&server, yapily_consent_id, 200).await;
+
+        let result = consent_service.revoke_consent("test-revoke-1").await;
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result);
+        assert_eq!(result.unwrap(), "test-revoke-1");
+
+        // Verify local status updated to Revoked
+        let stored: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("test-revoke-1").await.unwrap().unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+    }
+
+    #[tokio::test]
+    async fn test_revoke_consent_already_deleted_at_yapily() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let yapily_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        let record = ConsentRecord {
+            consent_id: "test-revoke-2".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Authorized,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "user-uuid".to_string(),
+                yapily_consent_request_id: None,
+                yapily_consent_id: Some(yapily_consent_id.to_string()),
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: Some("token-abc".to_string()),
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(record).await.unwrap();
+
+        // Yapily returns 404 — consent already gone
+        mock_delete_consent(&server, yapily_consent_id, 404).await;
+
+        let result = consent_service.revoke_consent("test-revoke-2").await;
+        assert!(
+            result.is_ok(),
+            "404 should be treated as success, got: {:?}",
+            result
+        );
+
+        let stored: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("test-revoke-2").await.unwrap().unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+    }
+
+    #[tokio::test]
+    async fn test_revoke_consent_no_yapily_consent_id_not_yet_authorized() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "11111111-2222-3333-4444-555555555555";
+
+        // Consent where yapily_consent_id is not set (e.g. callback set the
+        // token but never populated the consent_id)
+        let record = ConsentRecord {
+            consent_id: "test-revoke-3".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Authorized,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "user-uuid".to_string(),
+                yapily_consent_request_id: Some(consent_request_id.to_string()),
+                yapily_consent_id: None,
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: None,
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(record).await.unwrap();
+
+        // Hosted endpoint returns no consent_id (user never authorized at Yapily)
+        mock_get_hosted_consent_status(
+            &server,
+            consent_request_id,
+            "AWAITING_AUTHORIZATION",
+            None,
+            None,
+        )
+        .await;
+
+        let result = consent_service.revoke_consent("test-revoke-3").await;
+        assert!(
+            result.is_ok(),
+            "Should succeed (skip provider revoke), got: {:?}",
+            result
+        );
+
+        let stored: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("test-revoke-3").await.unwrap().unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+    }
+
+    #[tokio::test]
+    async fn test_revoke_consent_resolves_consent_id_from_hosted() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "11111111-2222-3333-4444-555555555555";
+        let yapily_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        // Consent where yapily_consent_id is not set but user DID authorize
+        // (callback stored the token but not the consent_id)
+        let record = ConsentRecord {
+            consent_id: "test-revoke-resolve".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Authorized,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "user-uuid".to_string(),
+                yapily_consent_request_id: Some(consent_request_id.to_string()),
+                yapily_consent_id: None,
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: Some("token-abc".to_string()),
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(record).await.unwrap();
+
+        // Hosted endpoint returns the consent_id
+        mock_get_hosted_consent_status(
+            &server,
+            consent_request_id,
+            "AUTHORIZED",
+            Some(yapily_consent_id),
+            Some("token-abc"),
+        )
+        .await;
+
+        // DELETE /consents/{id} mock
+        mock_delete_consent(&server, yapily_consent_id, 200).await;
+
+        let result = consent_service.revoke_consent("test-revoke-resolve").await;
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result);
+
+        let stored: ConsentRecord<YapilyProviderData> = store
+            .get_by_id("test-revoke-resolve")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+    }
+
+    #[tokio::test]
+    async fn test_revoke_consent_no_ids_at_all() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        // Consent with neither consent_request_id nor consent_id
+        let record = ConsentRecord {
+            consent_id: "test-revoke-no-ids".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Authorized,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "user-uuid".to_string(),
+                yapily_consent_request_id: None,
+                yapily_consent_id: None,
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: None,
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(record).await.unwrap();
+
+        // No mocks needed — should skip provider-side revoke entirely
+        let result = consent_service.revoke_consent("test-revoke-no-ids").await;
+        assert!(
+            result.is_ok(),
+            "Should succeed without calling Yapily, got: {:?}",
+            result
+        );
+
+        let stored: ConsentRecord<YapilyProviderData> = store
+            .get_by_id("test-revoke-no-ids")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+    }
+
+    #[tokio::test]
+    async fn test_revoke_consent_api_error() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let yapily_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        let record = ConsentRecord {
+            consent_id: "test-revoke-4".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Authorized,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "user-uuid".to_string(),
+                yapily_consent_request_id: None,
+                yapily_consent_id: Some(yapily_consent_id.to_string()),
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: Some("token-abc".to_string()),
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save(record).await.unwrap();
+
+        // Yapily returns 500
+        Mock::given(method("DELETE"))
+            .and(path(format!("/consents/{yapily_consent_id}")))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                "error": {
+                    "code": 500,
+                    "message": "Internal Server Error"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = consent_service
+            .revoke_consent("test-revoke-4")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::ProviderError { .. }),
+            "Expected ProviderError, got: {:?}",
+            err
+        );
+
+        // Status should NOT have changed
+        let stored: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("test-revoke-4").await.unwrap().unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::Authorized);
+    }
+
+    #[tokio::test]
+    async fn test_revoke_consent_not_found() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, _store) = setup(&server, test_institutions()).await;
+
+        let err = consent_service
+            .revoke_consent("nonexistent")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::ConsentNotFound { .. }));
+    }
+}

@@ -1,0 +1,414 @@
+# Data Flow and Classification
+
+This document describes what data the Bank Data Provider service handles,
+how it flows through the system, what is persisted at rest, and how each
+data element is classified for compliance purposes.
+
+---
+
+## 1. Data Classification
+
+All data elements are classified into one of the following categories:
+
+| Classification | Description | Examples |
+|----------------|-------------|----------|
+| **PII** (Personal Identifiable Information) | Data that can identify a natural person | *(none currently stored by the service)* |
+| **PFI** (Personal Financial Information) | Data revealing financial activity or status | Transaction amounts, BIC codes, IBANs, account names |
+| **Credentials** | Authentication tokens and secrets | Consent tokens, OAuth access tokens, API keys |
+| **Metadata** | Operational data without personal or financial content | `consent_id`, status enums, timestamps, `bank_id` |
+| **Opaque Hashes** | Non-reversible cryptographic digests | SHA-256 content hashes of transaction fields |
+| **Cryptographic Material** | Keys, signatures, attestation reports | Ed25519 public keys, enclave signatures, TEE attestation reports |
+
+---
+
+## 2. Data at Rest
+
+### 2.1 ConsentStore (via KvStore backends)
+
+The consent store is the primary persistence layer, shared across all
+provider implementations. It uses the `KvStore` abstraction with
+backend-specific namespace isolation: RocksDB column families in production,
+`InMemoryBackend` hash maps for testing.
+
+#### Column Family: `consent_records`
+
+Primary consent record storage.
+
+| Field | Classification | Description |
+|-------|---------------|-------------|
+| **Key**: `consent_id` | Metadata | Internal UUID v4 identifying the consent |
+| `consent_id` | Metadata | Same as key |
+| `bank_id` | Metadata | SRA bank identifier |
+| `installation_id` | Metadata | Installation identifier — opaque ID segregating consents per app installation |
+| `status` | Metadata | `AwaitingAuthorization`, `Authorized`, `Revoked`, `Expired`, `Error` |
+| `redirect_url` | Metadata | OAuth callback URL |
+| `error_detail` | Metadata | Error description (if status is `Error`) |
+| `provider_data` | Credentials + Metadata | Provider-specific struct (see below) |
+| `created_at` | Metadata | Record creation timestamp |
+| `updated_at` | Metadata | Last modification timestamp |
+
+**Provider data** is provider-specific and serialized as JSON within the
+consent record. Typical contents:
+
+| Provider | Field | Classification |
+|----------|-------|---------------|
+| Yapily | `yapily_user_uuid` | Metadata |
+| Yapily | `consent_token` | Credentials |
+| Yapily | `institution_id` | Metadata |
+| Plaid | `access_token` | Credentials |
+| Plaid | `item_id` | Metadata |
+| Fake | `consent_token` | Credentials |
+| Fake | `bank_id` | Metadata |
+
+**Serialization**: bincode.
+
+#### Column Family: `pending_index`
+
+Secondary index for duplicate consent prevention.
+
+| Field | Classification | Description |
+|-------|---------------|-------------|
+| **Key**: `{installation_id}:{bank_id}` | Metadata | Composite lookup key |
+| **Value**: `consent_id` | Metadata | Reference to consent record |
+
+This index is maintained alongside `consent_records` via two `KvStore`
+namespace writes. Stale entries are cleaned up lazily during reads.
+
+#### Column Family: `snapshots`
+
+Cursor-keyed content hashes for delta sync change detection.
+
+| Field | Classification | Description |
+|-------|---------------|-------------|
+| **Key**: `{consent_id}:{account_id}:{cursor}` | Metadata | Composite scope key |
+| **Value**: `HashMap<String, [u8; 32]>` | Opaque Hashes | Map of transaction ID to SHA-256 content hash |
+
+**Privacy guarantee**: Snapshots contain **only non-reversible SHA-256
+content hashes**. No PII, PFI, or raw transaction data is stored. The
+hash cannot be reversed to recover the original transaction fields.
+
+Content hash input covers: `id`, `bic`, `name`, `status`, `amount`
+(currency, base, atto), `initiation_date`, `settlement_date`,
+`is_consumption`. The `is_mutable` field is explicitly excluded.
+
+#### Column Family: `sync_state`
+
+Cursor-keyed Verkle tree state for commitment proofs (RFC-0003).
+
+| Field | Classification | Description |
+|-------|---------------|-------------|
+| **Key**: `{consent_id}:{account_id}:{cursor}` | Metadata | Composite scope key |
+| **Value**: serialized `VerkleTreeState` | Opaque Hashes | Verkle tree nodes with KZG commitments over BLS12-381. Contains only SHA-256 content hashes as leaf values -- no PII or PFI. |
+
+**Privacy guarantee**: The tree state contains only **opaque KZG
+commitments** (48-byte compressed BLS12-381 G1 points) and **SHA-256
+content hashes** as leaf values. No PII, PFI, or raw transaction data
+is stored. The tree structure is a cryptographic commitment to the set
+of transaction content hashes.
+
+**Serialization**: bincode.
+
+### 2.2 FakeBankDataStore (Development Only)
+
+A separate RocksDB instance used exclusively by the fake provider for
+generated test data. **Not present in production deployments.**
+
+| Column Family | Key | Value | Classification |
+|---------------|-----|-------|---------------|
+| `fake_accounts` | `{consent_token}` | JSON `Vec<SerializableAccount>` | PFI (generated) |
+| `fake_transactions` | `{consent_token}:{account_id}` | JSON `Vec<SerializableTransaction>` | PFI (generated) |
+
+All data is synthetically generated and deterministic (seeded from
+`SHA-256(consent_token)`).
+
+---
+
+## 3. Data in Transit (Never Persisted)
+
+The following data flows through the system in memory during gRPC request
+handling but is **never written to disk**.
+
+### 3.1 Account Objects
+
+Fetched on-demand from the bank aggregator API and streamed to the gRPC
+client. No caching or persistence.
+
+| Field | Classification |
+|-------|---------------|
+| `id` | PFI |
+| `name` | PFI |
+| `official_name` | PFI |
+| `mask` (last 2-4 digits) | PFI |
+| `urn` (IBAN or similar) | PFI |
+
+### 3.2 Transaction Objects
+
+Loaded in paginated batches from the bank aggregator API. Streamed to the
+gRPC client via a bounded channel (buffer size 16) with backpressure.
+Content hashes are computed in memory for delta sync, but the full
+transaction data is never persisted.
+
+| Field | Classification |
+|-------|---------------|
+| `id` | PFI |
+| `bic` | PFI |
+| `amount` (currency, base, atto) | PFI |
+| `initiation_date` | PFI |
+| `settlement_date` | PFI |
+| `name` (merchant/payee) | PFI |
+| `status` (Pending, Posted, Cancelled) | Metadata |
+| `is_consumption` | Metadata |
+| `is_mutable` | Metadata |
+
+### 3.3 Transaction Changes
+
+Computed by `TransactionSyncAdapter` by comparing current transaction
+batches against stored snapshots. Each change is enriched with
+commitment proofs (RFC-0003) and an Ed25519 enclave signature
+(RFC-0004) before being streamed to the gRPC client.
+
+| Change Type | Data |
+|-------------|------|
+| `Added` | Full `Transaction` object (PFI) + commitment proofs + signature |
+| `Modified` | Full `Transaction` object with current values (PFI) + commitment proofs + signature |
+| `Removed` | Transaction `id` only (PFI) + commitment proofs + signature |
+
+### 3.4 Enclave Signatures and Attestation (RFC-0004)
+
+Each transaction change carries an Ed25519 signature produced by the
+enclave. At the end of each sync session, a TEE attestation report
+is produced binding the commitment root and enclave public key to the
+measured binary. This data is streamed to the gRPC client as part of
+the `SyncCommitment` message.
+
+| Field | Classification | Description |
+|-------|---------------|-------------|
+| `signature` (per change) | Cryptographic Material | 64-byte Ed25519 signature over canonical signing payload |
+| `attestation.platform` | Metadata | TEE platform (Nitro, TDX, Local, etc.) |
+| `attestation.enclave_type` | Metadata | Software implementation ID and version |
+| `attestation.report` | Cryptographic Material | Raw platform-specific attestation document |
+| `attestation.measurement` | Cryptographic Material | SHA-256 hash of the enclave binary |
+| `attestation.report_data` | Cryptographic Material | `[SHA-256(commitment_root) \| Ed25519 public key]` |
+| `enclave_public_key` | Cryptographic Material | 32-byte Ed25519 verifying key |
+| `sync_timestamp` | Metadata | Timestamp when the sync session completed |
+
+**Privacy note**: Attestation data does not contain any PII or PFI.
+The attestation report binds cryptographic commitments (hashes and
+public keys) to a measured binary -- no financial data appears in the
+attestation.
+
+### 3.5 Authentication Tokens
+
+Consent tokens / access tokens are resolved from the consent store
+per-request by `ConsentService::get_auth_token()`. They are passed
+in-memory to the provider integration for API calls and are **never
+cached** beyond the request lifetime.
+
+| Field | Classification |
+|-------|---------------|
+| Consent access token | Credentials |
+
+---
+
+## 4. Data Flow Diagrams
+
+### 4.1 Consent Initialization
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant gRPC as gRPC Service
+    participant CS as ConsentService
+    participant CI as ConsentIntegration
+    participant Store as ConsentStore
+
+    Client->>gRPC: InitializeConsent(bank_id, installation_id)
+    gRPC->>CS: initialize_consent()
+    CS->>Store: check pending_index (Metadata)
+    Store-->>CS: no duplicate
+    CS->>CI: initialize() — call provider API
+    CI-->>CS: ConsentInitResult + ProviderData (Credentials)
+    CS->>Store: save to consent_records CF (Metadata + Credentials)
+    CS->>Store: save to pending_index CF (Metadata)
+    CS-->>gRPC: ConsentInfo
+    gRPC-->>Client: authorization_url
+```
+
+**Data persisted**: `ConsentRecord<D>` with Metadata
+(`installation_id`, `bank_id`, status, timestamps) and Credentials
+(in `provider_data`).
+
+### 4.2 Transaction Sync (Initial Load)
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant gRPC as gRPC Service
+    participant TSO as TransactionSyncOrchestrator
+    participant CS as ConsentService
+    participant TSP as TransactionSyncProver
+    participant TSC as TransactionSyncCommitment
+    participant TSA as TransactionSyncAdapter
+    participant TI as TransactionIntegration
+    participant SS as SnapshotStore
+    participant CMS as CommitmentStore
+
+    Client->>gRPC: LoadTransactions(consent_id, start_date)
+    gRPC->>TSO: load_transactions()
+    TSO->>CS: get_auth_token() — resolve Credentials
+    CS-->>TSO: consent_token
+
+    loop Paginated batch loading
+        TSO->>TSP: load_changes()
+        TSP->>TSC: load_changes()
+        Note over TSC,CMS: First call: create fresh tree (no prior state)
+        TSC->>TSA: load_changes()
+        TSA->>TI: load_batch() — fetch PFI from bank API
+        TI-->>TSA: Vec of Transaction (PFI, in memory)
+        TSA->>TSA: content_hash() for mutable transactions
+        TSA->>SS: store snapshot (Opaque Hashes only)
+        TSA-->>TSC: Vec of TransactionChange
+        TSC->>TSC: tree.insert() + generate proofs
+        TSC-->>TSP: Vec of CommitmentChange (with proofs)
+        TSP->>TSP: sign each change (Ed25519)
+        TSP-->>TSO: Vec of SignedChange
+        TSO-->>gRPC: stream SignedChange (Added + proof + signature)
+        gRPC-->>Client: TransactionChange (PFI + proof + signature)
+    end
+
+    TSC->>CMS: store tree state keyed by outgoing cursor
+    TSP->>TSP: generate attestation (report_data = SHA-256(root) + pubkey)
+    gRPC-->>Client: SyncCommitment (attestation, enclave_public_key, sync_timestamp)
+```
+
+**Data persisted**: SHA-256 content hashes in the `snapshots` column
+family, Verkle tree state in the `sync_state` column family. Full
+transaction data exists only in memory during streaming. Attestation
+and signatures are computed in-flight and not persisted.
+
+### 4.3 Transaction Sync (Delta / Cursor-based)
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant gRPC as gRPC Service
+    participant TSO as TransactionSyncOrchestrator
+    participant TSP as TransactionSyncProver
+    participant TSC as TransactionSyncCommitment
+    participant TSA as TransactionSyncAdapter
+    participant TI as TransactionIntegration
+    participant SS as SnapshotStore
+    participant CMS as CommitmentStore
+
+    Client->>gRPC: LoadTransactions(consent_id, cursor)
+    gRPC->>TSO: load_transactions()
+    TSO->>TSP: load_changes(cursor)
+    TSP->>TSC: load_changes(cursor)
+    TSC->>CMS: load tree state by incoming cursor
+    CMS-->>TSC: VerkleTreeState (reconstruct tree)
+    TSC->>TSA: load_changes(cursor)
+    TSA->>SS: load previous snapshot (Opaque Hashes)
+    SS-->>TSA: HashMap of tx_id to SHA-256
+
+    loop Paginated batch loading
+        TSA->>TI: load_batch() — fetch current PFI from bank API
+        TI-->>TSA: Vec of Transaction (PFI, in memory)
+        TSA->>TSA: diff_page() — compare current hashes vs previous
+        TSA-->>TSC: Vec of TransactionChange (Added/Modified)
+        TSC->>TSC: tree.insert/remove() + generate proofs
+        TSC-->>TSP: Vec of CommitmentChange (with proofs)
+        TSP->>TSP: sign each change (Ed25519)
+        TSP-->>TSO: Vec of SignedChange
+        TSO-->>gRPC: stream changes (PFI + proof + signature)
+        gRPC-->>Client: TransactionChange (PFI + proof + signature)
+    end
+
+    TSA->>TSA: diff_removed() — detect removals from previous snapshot
+    TSA->>SS: store new snapshot (Opaque Hashes)
+    TSC->>CMS: store tree state keyed by outgoing cursor
+    TSP->>TSP: generate attestation
+    gRPC-->>Client: SyncCommitment (attestation, enclave_public_key, new cursor)
+```
+
+---
+
+## 5. Security Properties
+
+### 5.1 Snapshot Store Privacy
+
+The snapshot store is specifically designed to avoid storing sensitive data:
+
+- **Content hashes are non-reversible**: SHA-256 is a one-way function.
+  Given only the hash, it is computationally infeasible to recover the
+  original transaction fields.
+- **No PII or PFI at rest in snapshots**: The snapshot column family
+  contains only `HashMap<String, [u8; 32]>` -- transaction IDs mapped to
+  32-byte hashes.
+- **Transaction IDs in snapshot keys**: Transaction IDs are provider-specific
+  identifiers that do not constitute PII on their own.
+
+### 5.2 Commitment Store Privacy
+
+The commitment store (`sync_state` column family) mirrors the privacy
+properties of the snapshot store:
+
+- **Leaf values are content hashes**: The Verkle tree stores only
+  `SHA-256(transaction_fields)` as leaf values -- no raw PII or PFI.
+- **Internal nodes are KZG commitments**: 48-byte compressed BLS12-381
+  G1 points that authenticate children without revealing their content.
+- **Tree state is purely cryptographic**: Even with full access to the
+  serialized tree, an attacker cannot recover transaction data.
+
+### 5.3 Attestation Data Privacy
+
+Attestation reports and enclave signatures do not contain PII or PFI:
+
+- The `report_data` field contains only `SHA-256(commitment_root)` (a
+  hash of a hash) and the Ed25519 public key (32 bytes). Neither
+  reveals financial data.
+- The `measurement` field is the SHA-256 hash of the enclave binary --
+  the same for all users.
+- Per-change signatures cover `id_hash`, `content_hash`, and proof
+  bytes -- all opaque cryptographic data.
+
+### 5.4 Credential Handling
+
+- API keys and secrets are loaded from HOCON configuration files at
+  startup and held in memory. They are never persisted by the service
+  itself.
+- Consent tokens (OAuth access tokens) are stored within `provider_data`
+  in the consent store. They are only retrieved via
+  `ConsentService::get_auth_token()` and passed directly to provider
+  integration methods.
+- No credential caching layer exists beyond the consent store.
+
+### 5.5 Transport Security
+
+- All client-facing APIs use gRPC (HTTP/2). TLS configuration is handled
+  at the infrastructure level.
+- Provider API calls use HTTPS via `reqwest`.
+- No PII or PFI is included in URL query parameters or path segments.
+
+---
+
+## 6. Summary Table
+
+| Data Element | Classification | At Rest | In Transit | Store Location |
+|-------------|---------------|---------|-----------|----------------|
+| `installation_id` | Metadata | Yes | Yes (gRPC) | `consent_records` |
+| `consent_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index`, `snapshots` key |
+| `bank_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index` key |
+| Consent status | Metadata | Yes | Yes (gRPC) | `consent_records` |
+| Provider tokens | Credentials | Yes | In memory | `consent_records` (`provider_data`) |
+| API keys | Credentials | No* | In memory | Configuration files only |
+| Transaction data | PFI | No | Yes (gRPC stream) | Memory only |
+| Account data | PFI | No | Yes (gRPC) | Memory only |
+| Content hashes | Opaque Hashes | Yes | No | `snapshots` |
+| Verkle tree state | Opaque Hashes | Yes | No | `sync_state` |
+| Transaction changes | PFI | No | Yes (gRPC stream) | Memory only |
+| Ed25519 signatures | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
+| Attestation report | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
+| Enclave public key | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
+
+\* API keys are stored in configuration files managed by the deployment
+infrastructure, not by the service itself.

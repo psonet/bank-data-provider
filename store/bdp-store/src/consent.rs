@@ -1,0 +1,348 @@
+//! [`ConsentStore`] adapter backed by two [`KvStore`] namespaces.
+//!
+//! Uses one namespace for consent records (keyed by `consent_id`) and
+//! another for a secondary pending index (keyed by `{installation_id}:{bank_id}`).
+
+use std::fmt::Debug;
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
+use bdp_integration::error::DomainError;
+use bdp_kv_store::KvStore;
+
+use crate::{deserialize, kv_to_domain, serialize};
+
+/// [`ConsentStore`] implementation backed by two [`KvStore`] namespaces.
+///
+/// - `records`: primary store keyed by `consent_id`
+/// - `pending_index`: secondary index keyed by `{installation_id}:{bank_id}`
+///   → `consent_id` (for fast pending consent lookup)
+pub struct ConsentStoreKv<S> {
+    records: S,
+    pending_index: S,
+}
+
+impl<S: KvStore> ConsentStoreKv<S> {
+    pub fn new(records: S, pending_index: S) -> Self {
+        Self {
+            records,
+            pending_index,
+        }
+    }
+
+    fn pending_key(installation_id: &str, bank_id: &str) -> Vec<u8> {
+        format!("{}:{}", installation_id, bank_id).into_bytes()
+    }
+}
+
+impl<S, D> ConsentStore<D> for ConsentStoreKv<S>
+where
+    S: KvStore,
+    D: Clone + Send + Sync + Debug + Serialize + DeserializeOwned + 'static,
+{
+    async fn save(&self, record: ConsentRecord<D>) -> Result<(), DomainError> {
+        let key = record.consent_id.as_bytes();
+        let value = serialize(&record)?;
+        self.records.put(key, &value).await.map_err(kv_to_domain)?;
+
+        if record.status == ConsentRecordStatus::AwaitingAuthorization {
+            let idx_key = Self::pending_key(&record.installation_id, &record.bank_id);
+            self.pending_index
+                .put(&idx_key, record.consent_id.as_bytes())
+                .await
+                .map_err(kv_to_domain)?;
+        }
+
+        Ok(())
+    }
+
+    async fn get_by_id(&self, consent_id: &str) -> Result<Option<ConsentRecord<D>>, DomainError> {
+        match self
+            .records
+            .get(consent_id.as_bytes())
+            .await
+            .map_err(kv_to_domain)?
+        {
+            Some(bytes) => Ok(Some(deserialize(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn find_pending_by_installation_and_bank(
+        &self,
+        installation_id: &str,
+        bank_id: &str,
+    ) -> Result<Option<ConsentRecord<D>>, DomainError> {
+        let idx_key = Self::pending_key(installation_id, bank_id);
+        match self
+            .pending_index
+            .get(&idx_key)
+            .await
+            .map_err(kv_to_domain)?
+        {
+            Some(consent_id_bytes) => {
+                match self
+                    .records
+                    .get(&consent_id_bytes)
+                    .await
+                    .map_err(kv_to_domain)?
+                {
+                    Some(bytes) => {
+                        let record: ConsentRecord<D> = deserialize(&bytes)?;
+                        if record.status == ConsentRecordStatus::AwaitingAuthorization {
+                            Ok(Some(record))
+                        } else {
+                            // Stale index entry — clean up.
+                            self.pending_index
+                                .delete(&idx_key)
+                                .await
+                                .map_err(kv_to_domain)?;
+                            Ok(None)
+                        }
+                    }
+                    None => {
+                        // Orphaned index entry — clean up.
+                        self.pending_index
+                            .delete(&idx_key)
+                            .await
+                            .map_err(kv_to_domain)?;
+                        Ok(None)
+                    }
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn update(&self, record: ConsentRecord<D>) -> Result<(), DomainError> {
+        let old_bytes = self
+            .records
+            .get(record.consent_id.as_bytes())
+            .await
+            .map_err(kv_to_domain)?
+            .ok_or_else(|| DomainError::ConsentNotFound {
+                consent_id: record.consent_id.clone(),
+            })?;
+        let old_record: ConsentRecord<D> = deserialize(&old_bytes)?;
+
+        let value = serialize(&record)?;
+        self.records
+            .put(record.consent_id.as_bytes(), &value)
+            .await
+            .map_err(kv_to_domain)?;
+
+        let idx_key = Self::pending_key(&record.installation_id, &record.bank_id);
+        if old_record.status == ConsentRecordStatus::AwaitingAuthorization
+            && record.status != ConsentRecordStatus::AwaitingAuthorization
+        {
+            self.pending_index
+                .delete(&idx_key)
+                .await
+                .map_err(kv_to_domain)?;
+        } else if old_record.status != ConsentRecordStatus::AwaitingAuthorization
+            && record.status == ConsentRecordStatus::AwaitingAuthorization
+        {
+            self.pending_index
+                .put(&idx_key, record.consent_id.as_bytes())
+                .await
+                .map_err(kv_to_domain)?;
+        }
+
+        Ok(())
+    }
+
+    async fn find_by<F>(&self, predicate: F) -> Result<Option<ConsentRecord<D>>, DomainError>
+    where
+        F: Fn(&ConsentRecord<D>) -> bool + Send + Sync,
+    {
+        let all = self.records.list_all().await.map_err(kv_to_domain)?;
+        for (_, value) in all {
+            let record: ConsentRecord<D> = deserialize(&value)?;
+            if predicate(&record) {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdp_kv_store::NamespaceConfig;
+    use bdp_kv_store_inmemory::InMemoryBackend;
+    use chrono::Utc;
+
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct TestProviderData {
+        token: Option<String>,
+        user_id: String,
+    }
+
+    fn make_record(
+        consent_id: &str,
+        installation_id: &str,
+        bank_id: &str,
+    ) -> ConsentRecord<TestProviderData> {
+        ConsentRecord {
+            consent_id: consent_id.to_string(),
+            bank_id: bank_id.to_string(),
+            installation_id: installation_id.to_string(),
+            status: ConsentRecordStatus::AwaitingAuthorization,
+            redirect_url: "https://example.com/callback".to_string(),
+            error_detail: None,
+            provider_data: TestProviderData {
+                token: None,
+                user_id: installation_id.to_string(),
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn make_store() -> ConsentStoreKv<bdp_kv_store_inmemory::InMemoryNamespace> {
+        let backend = InMemoryBackend::open(&[
+            NamespaceConfig::new("consent_records"),
+            NamespaceConfig::new("pending_index"),
+        ]);
+        ConsentStoreKv::new(
+            backend.namespace("consent_records"),
+            backend.namespace("pending_index"),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_save_and_get_by_id() {
+        let store = make_store();
+        let record = make_record("c-1", "installation-1", "bank-1");
+
+        ConsentStore::<TestProviderData>::save(&store, record)
+            .await
+            .unwrap();
+
+        let retrieved: Option<ConsentRecord<TestProviderData>> =
+            store.get_by_id("c-1").await.unwrap();
+        assert!(retrieved.is_some());
+        let retrieved = retrieved.unwrap();
+        assert_eq!(retrieved.consent_id, "c-1");
+        assert_eq!(retrieved.installation_id, "installation-1");
+    }
+
+    #[tokio::test]
+    async fn test_get_by_id_not_found() {
+        let store = make_store();
+        let result: Option<ConsentRecord<TestProviderData>> =
+            store.get_by_id("nonexistent").await.unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_find_pending_by_installation_and_bank() {
+        let store = make_store();
+        let record = make_record("c-1", "installation-1", "bank-1");
+        store.save(record).await.unwrap();
+
+        let found: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_bank("installation-1", "bank-1")
+            .await
+            .unwrap();
+        assert!(found.is_some());
+
+        let not_found: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_bank("installation-1", "bank-2")
+            .await
+            .unwrap();
+        assert!(not_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_find_pending_ignores_authorized() {
+        let store = make_store();
+        let mut record = make_record("c-1", "installation-1", "bank-1");
+        record.status = ConsentRecordStatus::Authorized;
+        store.save(record).await.unwrap();
+
+        let result: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_bank("installation-1", "bank-1")
+            .await
+            .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_update() {
+        let store = make_store();
+        let record = make_record("c-1", "installation-1", "bank-1");
+        store.save(record).await.unwrap();
+
+        let mut updated: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-1").await.unwrap().unwrap();
+        updated.status = ConsentRecordStatus::Authorized;
+        updated.provider_data.token = Some("token-123".to_string());
+        store.update(updated).await.unwrap();
+
+        let retrieved: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(retrieved.status, ConsentRecordStatus::Authorized);
+        assert_eq!(retrieved.provider_data.token, Some("token-123".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_update_nonexistent_fails() {
+        let store = make_store();
+        let record = make_record("nonexistent", "installation-1", "bank-1");
+        let result: Result<(), DomainError> = store.update(record).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_pending_index_cleanup_on_update() {
+        let store = make_store();
+        let record = make_record("c-1", "installation-1", "bank-1");
+        store.save(record).await.unwrap();
+
+        let found: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_bank("installation-1", "bank-1")
+            .await
+            .unwrap();
+        assert!(found.is_some());
+
+        let mut updated: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-1").await.unwrap().unwrap();
+        updated.status = ConsentRecordStatus::Authorized;
+        store.update(updated).await.unwrap();
+
+        let not_found: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_bank("installation-1", "bank-1")
+            .await
+            .unwrap();
+        assert!(not_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_find_by_predicate() {
+        let store = make_store();
+        let record = make_record("c-1", "installation-1", "bank-1");
+        store.save(record).await.unwrap();
+
+        let found: Option<ConsentRecord<TestProviderData>> = store
+            .find_by(|r: &ConsentRecord<TestProviderData>| {
+                r.provider_data.user_id == "installation-1"
+                    && r.status == ConsentRecordStatus::AwaitingAuthorization
+            })
+            .await
+            .unwrap();
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().consent_id, "c-1");
+
+        let not_found: Option<ConsentRecord<TestProviderData>> = store
+            .find_by(|r: &ConsentRecord<TestProviderData>| r.provider_data.user_id == "nonexistent")
+            .await
+            .unwrap();
+        assert!(not_found.is_none());
+    }
+}

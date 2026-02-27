@@ -1,0 +1,310 @@
+//! Application configuration for the fake bank data provider.
+//!
+//! Defines [`FakeConfig`] — the top-level configuration loaded from
+//! a HOCON config file. Covers gRPC server settings, consent/snapshot
+//! store backend, consent page server address, bank data RocksDB path,
+//! and data generation parameters.
+
+use bdp_grpc::config::GrpcServerConfig;
+use serde::Deserialize;
+
+/// Configuration for the store backend.
+///
+/// Selects between in-memory (default, no persistence) and RocksDB
+/// (persistent, single-node) storage.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type")]
+pub enum StoreConfig {
+    #[serde(rename = "inmemory")]
+    InMemory,
+    #[serde(rename = "rocksdb")]
+    RocksDb { path: String },
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        StoreConfig::InMemory
+    }
+}
+
+/// Root configuration wrapper.
+///
+/// The HOCON file is expected to have a single top-level key `fake`
+/// containing the full [`FakeConfig`].
+///
+/// ```hocon
+/// fake {
+///     grpc { ... }
+///     store { ... }
+///     ...
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConfigRoot {
+    pub fake: FakeConfig,
+}
+
+/// Full configuration for the fake bank data provider server.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FakeConfig {
+    /// gRPC server configuration (listen address, HTTP/2 tuning, etc.).
+    #[serde(default)]
+    pub grpc: GrpcServerConfig,
+
+    /// Consent/snapshot store backend configuration.
+    ///
+    /// Defaults to in-memory if not specified.
+    #[serde(default)]
+    pub store: StoreConfig,
+
+    /// Commitment tree configuration (retention, eviction).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// commitment {
+    ///     retention_days = 21
+    /// }
+    /// ```
+    #[serde(default)]
+    pub commitment: CommitmentConfig,
+
+    /// TEE (Trusted Execution Environment) configuration.
+    ///
+    /// Controls the local enclave sealing key used for deterministic
+    /// key derivation (Ed25519 signing key + P-384 attestation key).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// tee {
+    ///     sealing_key = "0000...0000"   # 64 hex chars = 32 bytes
+    /// }
+    /// ```
+    #[serde(default)]
+    pub tee: TeeConfig,
+
+    /// Address for the HTTP consent page server.
+    ///
+    /// Defaults to `[::1]:8081`.
+    #[serde(default = "default_consent_address")]
+    pub consent_listen_address: String,
+
+    /// Path to the separate RocksDB instance for generated bank data.
+    #[serde(default = "default_bank_data_path")]
+    pub bank_data_path: String,
+
+    /// Display name for the fake bank.
+    #[serde(default = "default_bank_name")]
+    pub bank_name: String,
+
+    /// Supported bank IDs. If empty, all bank IDs are accepted.
+    #[serde(default)]
+    pub supported_banks: Vec<String>,
+
+    /// Data generation configuration.
+    #[serde(default)]
+    pub generation: DataGenerationConfig,
+}
+
+/// Configuration for fake data generation.
+///
+/// Controls the ranges for randomly generated accounts, transactions,
+/// amounts, dates, and pending transaction ratios.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DataGenerationConfig {
+    /// Minimum number of accounts to generate per consent.
+    #[serde(default = "default_min_accounts")]
+    pub min_accounts: u32,
+
+    /// Maximum number of accounts to generate per consent.
+    #[serde(default = "default_max_accounts")]
+    pub max_accounts: u32,
+
+    /// Minimum number of transactions to generate per account.
+    #[serde(default = "default_min_transactions")]
+    pub min_transactions: u32,
+
+    /// Maximum number of transactions to generate per account.
+    #[serde(default = "default_max_transactions")]
+    pub max_transactions: u32,
+
+    /// Minimum transaction amount.
+    #[serde(default = "default_min_amount")]
+    pub min_amount: f64,
+
+    /// Maximum transaction amount.
+    #[serde(default = "default_max_amount")]
+    pub max_amount: f64,
+
+    /// Number of days to span for generated transaction dates.
+    #[serde(default = "default_date_range_days")]
+    pub date_range_days: u32,
+
+    /// Fraction of transactions that should be pending (0.0 to 1.0).
+    #[serde(default = "default_pending_ratio")]
+    pub pending_ratio: f64,
+
+    /// ISO 4217 currency code for generated transactions.
+    #[serde(default = "default_currency")]
+    pub currency: String,
+}
+
+impl Default for DataGenerationConfig {
+    fn default() -> Self {
+        Self {
+            min_accounts: default_min_accounts(),
+            max_accounts: default_max_accounts(),
+            min_transactions: default_min_transactions(),
+            max_transactions: default_max_transactions(),
+            min_amount: default_min_amount(),
+            max_amount: default_max_amount(),
+            date_range_days: default_date_range_days(),
+            pending_ratio: default_pending_ratio(),
+            currency: default_currency(),
+        }
+    }
+}
+
+// ── Commitment config ─────────────────────────────────────────────────
+
+/// Configuration for the commitment tree.
+///
+/// Controls how long commitment tree states are retained per cursor.
+///
+/// # HOCON
+///
+/// ```hocon
+/// commitment {
+///     retention_days = 21
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommitmentConfig {
+    /// Number of days to retain commitment tree states per cursor.
+    ///
+    /// Each sync produces a tree state keyed to its outgoing cursor.
+    /// States older than this are evicted. Defaults to 21 days.
+    #[serde(default = "default_commitment_retention_days")]
+    pub retention_days: u32,
+}
+
+impl Default for CommitmentConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: default_commitment_retention_days(),
+        }
+    }
+}
+
+// ── TEE config ────────────────────────────────────────────────────────
+
+/// Configuration for the TEE (Trusted Execution Environment).
+///
+/// The local enclave derives all cryptographic keys deterministically
+/// from the sealing key via HKDF-SHA256 (see RFC-0004):
+///
+/// - **Ed25519 signing key** — per-change signatures.
+/// - **P-384 attestation key** — COSE_Sign1 attestation document signing.
+///
+/// The same sealing key always produces the same enclave identity.
+///
+/// # HOCON
+///
+/// ```hocon
+/// tee {
+///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeeConfig {
+    /// 32-byte sealing key in hexadecimal (64 hex characters).
+    ///
+    /// All enclave keys are derived deterministically from this key.
+    /// Default: all zeros (development only — **must** be overridden
+    /// in production with cryptographically random key material).
+    #[serde(default = "default_sealing_key")]
+    pub sealing_key: String,
+}
+
+impl Default for TeeConfig {
+    fn default() -> Self {
+        Self {
+            sealing_key: default_sealing_key(),
+        }
+    }
+}
+
+impl TeeConfig {
+    /// Parse the hex-encoded sealing key into a 32-byte array.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key is not valid hex or not exactly 32 bytes.
+    pub fn parse_sealing_key(&self) -> [u8; 32] {
+        let bytes = hex::decode(&self.sealing_key)
+            .unwrap_or_else(|e| panic!("invalid tee.sealing_key hex: {e}"));
+        bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
+            panic!(
+                "tee.sealing_key must be exactly 32 bytes (64 hex chars), got {} bytes",
+                v.len()
+            )
+        })
+    }
+}
+
+fn default_consent_address() -> String {
+    "[::1]:8081".to_string()
+}
+
+fn default_bank_data_path() -> String {
+    "/tmp/fake-bank-data".to_string()
+}
+
+fn default_bank_name() -> String {
+    "Fake Bank".to_string()
+}
+
+fn default_min_accounts() -> u32 {
+    1
+}
+
+fn default_max_accounts() -> u32 {
+    5
+}
+
+fn default_min_transactions() -> u32 {
+    20
+}
+
+fn default_max_transactions() -> u32 {
+    90
+}
+
+fn default_min_amount() -> f64 {
+    1.00
+}
+
+fn default_max_amount() -> f64 {
+    150.00
+}
+
+fn default_date_range_days() -> u32 {
+    90
+}
+
+fn default_pending_ratio() -> f64 {
+    0.05
+}
+
+fn default_currency() -> String {
+    "GBP".to_string()
+}
+
+fn default_commitment_retention_days() -> u32 {
+    21
+}
+
+fn default_sealing_key() -> String {
+    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+}

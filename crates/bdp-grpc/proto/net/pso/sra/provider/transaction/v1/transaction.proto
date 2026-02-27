@@ -1,0 +1,97 @@
+syntax = "proto3";
+package net.pso.sra.provider.transaction.v1;
+
+import "google/protobuf/timestamp.proto";
+import "net/pso/sra/provider/common/v1/money.proto";
+
+option java_multiple_files = true;
+option java_outer_classname = "TransactionProto";
+option java_package = "net.pso.sra.provider.api.transaction.v1";
+option go_package = "net.pso.sra/provider/transaction/v1;transactionv1";
+option csharp_namespace = "Net.Pso.Sra.Provider.Transaction.V1";
+option optimize_for = SPEED;
+
+enum TransactionStatus {
+  TRANSACTION_STATUS_UNSPECIFIED = 0;
+  TRANSACTION_STATUS_PENDING = 1;
+  TRANSACTION_STATUS_POSTED = 2;
+  TRANSACTION_STATUS_CANCELLED = 3;
+}
+
+message Transaction {
+  // Provider-specific transaction id.
+  string id = 1;
+
+  // Transaction description
+  string name = 2;
+
+  // When the transaction was initialized
+  optional google.protobuf.Timestamp initialization_timestamp = 3;
+
+  // When the transaction was settled
+  optional google.protobuf.Timestamp settlement_timestamp = 4;
+
+  // The status of the transaction. This will be either POSTED or PENDING.
+  TransactionStatus status = 5;
+
+  // Bank Identifier Code (ISO 9362) of the originating institution.
+  // The transaction processor uses this field (along with amount,
+  // currency, and datetime) to compute the fingerprint for cross-SRA
+  // deduplication.
+  string bic = 6;
+
+  // The transaction amount and currency.
+  // Positive values when money moves out of the account; negative values when money moves in.
+  // For example, debit card purchases are positive; credit card payments, direct deposits, and refunds are negative.
+  net.pso.sra.provider.common.v1.Money amount = 10;
+
+  // Specifies if transaction is consumption. Null means "Not determined".
+  bool is_consumption = 100;
+}
+
+enum ChangeType {
+  CHANGE_TYPE_UNSPECIFIED = 0;
+  CHANGE_TYPE_ADDED = 1;
+  CHANGE_TYPE_MODIFIED = 2;
+  CHANGE_TYPE_REMOVED = 3;
+}
+
+// Serialized commitment proof (RFC-0003).
+message CommitmentProof {
+  // Opaque proof bytes produced by the commitment prover.
+  bytes proof_data = 1;
+}
+
+// A change to a transaction detected during sync.
+//
+// The bank data provider does not store any PII or PFI data —
+// it only processes transaction data in-flight.  The snapshot
+// stores only opaque content hashes, so Modified carries only
+// the current state (the previous state is not available).
+//
+// Each change carries pre- and post-mutation commitment proofs
+// (RFC-0003) that allow the client to verify the change was
+// correctly applied to the authenticated commitment, and an
+// enclave signature (RFC-0004) binding the change to the TEE
+// attestation identity.
+message TransactionChange {
+  // What happened to this transaction since the last cursor.
+  ChangeType change_type = 1;
+
+  // The current transaction data.
+  // For ADDED: the full new transaction.
+  // For MODIFIED: the full current (updated) transaction.
+  // For REMOVED: contains only the `id` field.
+  Transaction transaction = 2;
+
+  // Proof of the key's state *before* this change (RFC-0003).
+  CommitmentProof prev_proof = 3;
+
+  // Proof of the key's state *after* this change (RFC-0003).
+  CommitmentProof curr_proof = 4;
+
+  // Ed25519 signature over the canonical signing payload (RFC-0004).
+  // Binds this change to the enclave's attestation identity.
+  // Verifiable with the enclave_public_key from the SyncCommitment.
+  bytes signature = 5;
+}

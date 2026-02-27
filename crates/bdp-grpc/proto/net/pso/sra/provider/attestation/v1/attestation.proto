@@ -1,0 +1,55 @@
+syntax = "proto3";
+package net.pso.sra.provider.attestation.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "AttestationProto";
+option java_package = "net.pso.sra.provider.api.attestation.v1";
+option go_package = "net.pso.sra/provider/attestation/v1;attestationv1";
+option csharp_namespace = "Net.Pso.Sra.Provider.Attestation.V1";
+option optimize_for = SPEED;
+
+// TEE platform that produced the attestation report.
+enum TeePlatform {
+  TEE_PLATFORM_UNSPECIFIED = 0;
+  TEE_PLATFORM_AWS_NITRO = 1;
+  TEE_PLATFORM_INTEL_TDX = 2;
+  TEE_PLATFORM_INTEL_SGX = 3;
+  TEE_PLATFORM_AMD_SEV_SNP = 4;
+  // Local/development mode — self-signed, no hardware root of trust.
+  TEE_PLATFORM_LOCAL = 255;
+}
+
+// Hardware-backed attestation report binding a commitment root and
+// enclave signing key to a measured binary running inside a TEE.
+//
+// The `report` field contains the platform-specific attestation
+// document (e.g. COSE_Sign1-encoded Nitro attestation document).
+// The remaining fields are convenience extractions from the report
+// for consumers that do not need to parse the raw document.
+message AttestationReport {
+  // Platform that produced this report.
+  TeePlatform platform = 1;
+
+  // Raw platform-specific attestation document.
+  // For AWS Nitro: CBOR-encoded COSE_Sign1 structure containing the
+  // attestation document with PCRs, user_data, and certificate chain.
+  bytes report = 2;
+
+  // Hash of the enclave binary (extracted from PCR0 / measurement).
+  bytes measurement = 3;
+
+  // Enclave-chosen data bound into the attestation report.
+  // Layout (64 bytes):
+  //   [0..32)  SHA-256(commitment_root)
+  //   [32..64) Ed25519 verifying key
+  bytes report_data = 4;
+
+  // Enclave software implementation identifier.
+  // Together with `platform`, uniquely identifies the attestation source.
+  // Convention: crate name, e.g. "bdp-sync-prover-local".
+  string enclave_type_id = 5;
+
+  // Semantic version of the enclave implementation (e.g. "0.1.0").
+  // The verifier uses this to select the expected measurement.
+  string enclave_type_version = 6;
+}

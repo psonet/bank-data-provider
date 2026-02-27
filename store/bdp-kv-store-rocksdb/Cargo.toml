@@ -1,0 +1,23 @@
+[package]
+name = "bdp-kv-store-rocksdb"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Workspace crates — key-value store trait
+bdp-kv-store = { version = "0.1", path = "../bdp-kv-store" }
+
+# Persistence — RocksDB embedded database
+rocksdb = "0.24"
+
+# Error handling
+anyhow.workspace = true
+
+[dev-dependencies]
+# Testing — async runtime, temp dirs, and store test utilities
+tokio = { workspace = true, features = ["macros", "rt"] }
+tempfile = "3"
+bdp-kv-store = { version = "0.1", path = "../bdp-kv-store", features = ["test-utils"] }
+
+[lints]
+workspace = true

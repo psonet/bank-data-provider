@@ -1,0 +1,1048 @@
+#![allow(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
+// CLI binary — stdout/stderr output and process::exit are the intended interface
+
+use std::net::SocketAddr;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use pilota::pb::Message as _;
+use pilota::pb::PbMessage as _;
+use tabular::{Row, Table};
+use tokio_stream::StreamExt;
+
+// Consent service types
+use bdp_grpc::net::pso::sra::provider::consent::v1::{
+    Consent, ConsentErrorCode, ConsentIntegrationDetails, ConsentServiceClient,
+    ConsentServiceClientBuilder, ConsentStatus, GetConsentRequest, InitializeConsentRequest,
+    RecoverConsentRequest, RevokeConsentRequest,
+};
+
+// Account service types
+use bdp_grpc::net::pso::sra::provider::account::v1::{
+    AccountServiceClient, AccountServiceClientBuilder, ListAccountsRequest,
+};
+
+// Transaction service types
+use bdp_grpc::net::pso::sra::provider::transaction::v1::{
+    list_transactions_request::After, list_transactions_response_item, ChangeType,
+    ListTransactionsRequest, TransactionServiceClient, TransactionServiceClientBuilder,
+    TransactionStatus,
+};
+
+// Attestation types
+use bdp_grpc::net::pso::sra::provider::attestation::v1::TeePlatform as ProtoTeePlatform;
+
+// Common types
+use bdp_grpc::google::protobuf::Timestamp;
+use bdp_grpc::net::pso::sra::provider::common::v1::Locale;
+
+// Error detail types
+use bdp_grpc::error::ProtoTypeUrl;
+use bdp_grpc::net::pso::sra::provider::common::v1::{
+    BankNotSupportedError, ConsentNotFoundError, InvalidConsentStatus, InvalidRequestError,
+    PendingConsentExists, ReauthorizationRequired,
+};
+use pilota::pb::well_known_types::any::Any;
+
+// Verification
+use bdp_sync_validator::{
+    compute_content_hash, compute_id_hash, verify_change_signature, verify_local_attestation,
+    verify_report_data_binding,
+};
+
+// ── CLI argument definitions ────────────────────────────────────────────────
+
+#[derive(Parser)]
+#[command(about = "CLI client for the bank data provider gRPC service")]
+struct Cli {
+    /// Server address
+    #[arg(long, default_value = "[::1]:8080", global = true)]
+    addr: SocketAddr,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Consent management operations
+    Consent {
+        #[command(subcommand)]
+        action: ConsentAction,
+    },
+    /// Account operations
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+    /// Transaction operations
+    Transaction {
+        #[command(subcommand)]
+        action: TransactionAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConsentAction {
+    /// Initialize a new consent (returns authorization URL)
+    Init {
+        /// SRA bank ID
+        #[arg(long)]
+        bank: String,
+        /// Installation identifier
+        #[arg(long)]
+        installation: String,
+        /// Redirect URL for callback after user authorization
+        #[arg(long)]
+        redirect_url: String,
+        /// Locale for the authorization flow
+        #[arg(long, value_enum, default_value_t = CliLocale::En)]
+        locale: CliLocale,
+    },
+    /// Get current consent status
+    Get {
+        /// Consent ID
+        #[arg(long)]
+        consent: String,
+        /// Force refresh consent status from the downstream provider
+        #[arg(long, default_value_t = false)]
+        force_refresh: bool,
+    },
+    /// Revoke an active consent
+    Revoke {
+        /// Consent ID
+        #[arg(long)]
+        consent: String,
+    },
+    /// Recover a consent that needs reauthorization
+    Recover {
+        /// Consent ID
+        #[arg(long)]
+        consent: String,
+        /// Locale for the re-authorization flow
+        #[arg(long, value_enum, default_value_t = CliLocale::En)]
+        locale: CliLocale,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountAction {
+    /// List bank accounts for a consent
+    List {
+        /// Consent ID
+        #[arg(long)]
+        consent: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TransactionAction {
+    /// Initial load: fetches transactions from start to end
+    Load {
+        #[arg(long)]
+        consent: String,
+        #[arg(long)]
+        account: String,
+        /// Start date: "now", -Nd/-Nw/-Nh/-Nm, DD.MM.YYYY, YYYY-MM-DD, or epoch seconds
+        #[arg(long, value_parser = parse_timestamp)]
+        start: i64,
+        /// End date: "now", -Nd/-Nw/-Nh/-Nm, DD.MM.YYYY, YYYY-MM-DD, or epoch seconds
+        #[arg(long, value_parser = parse_timestamp)]
+        end: i64,
+    },
+    /// Continue from a previous cursor
+    Continue {
+        #[arg(long)]
+        consent: String,
+        #[arg(long)]
+        account: String,
+        /// End date: "now", -Nd/-Nw/-Nh/-Nm, DD.MM.YYYY, YYYY-MM-DD, or epoch seconds
+        #[arg(long, value_parser = parse_timestamp)]
+        end: i64,
+        #[arg(long)]
+        cursor: String,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum CliLocale {
+    En,
+    Fr,
+    De,
+    It,
+    Es,
+}
+
+impl From<CliLocale> for Locale {
+    fn from(l: CliLocale) -> Locale {
+        match l {
+            CliLocale::En => Locale::LOCALE_ENGLISH,
+            CliLocale::Fr => Locale::LOCALE_FRENCH,
+            CliLocale::De => Locale::LOCALE_GERMAN,
+            CliLocale::It => Locale::LOCALE_ITALIAN,
+            CliLocale::Es => Locale::LOCALE_SPANISH,
+        }
+    }
+}
+
+// ── Main ────────────────────────────────────────────────────────────────────
+
+#[volo::main]
+async fn main() {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Command::Consent { action } => handle_consent(cli.addr, action).await,
+        Command::Account { action } => handle_account(cli.addr, action).await,
+        Command::Transaction { action } => handle_transaction(cli.addr, action).await,
+    }
+}
+
+// ── Consent handlers ────────────────────────────────────────────────────────
+
+async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
+    let client: ConsentServiceClient = ConsentServiceClientBuilder::new("bank-data-provider-cli")
+        .address(volo::net::Address::from(addr))
+        .build();
+
+    match action {
+        ConsentAction::Init {
+            bank,
+            installation,
+            redirect_url,
+            locale,
+        } => {
+            eprintln!("Connecting to {addr} ...");
+            eprintln!("Initializing consent for bank={bank} installation={installation}");
+
+            let req = InitializeConsentRequest {
+                bank_id: bank.into(),
+                installation_id: installation.into(),
+                locale: Locale::from(locale),
+                redirect_url: redirect_url.into(),
+                ..Default::default()
+            };
+
+            match client.initialize_consent(req).await {
+                Ok(resp) => {
+                    let resp = resp.into_inner();
+                    eprintln!();
+                    eprintln!("--- Consent initialized ---");
+                    eprintln!("  Consent ID:        {}", resp.consent_id);
+                    eprintln!("  Authorization URL: {}", resp.authorization_url);
+                    eprintln!(
+                        "  URL Expiration:    {}",
+                        format_opt_timestamp(&resp.url_expiration)
+                    );
+                }
+                Err(e) => {
+                    print_grpc_error(&e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        ConsentAction::Get {
+            consent,
+            force_refresh,
+        } => {
+            eprintln!("Connecting to {addr} ...");
+            if force_refresh {
+                eprintln!("Getting consent {consent} (force refresh)");
+            } else {
+                eprintln!("Getting consent {consent}");
+            }
+
+            let req = GetConsentRequest {
+                consent_id: consent.into(),
+                force_refresh,
+                ..Default::default()
+            };
+
+            match client.get_consent(req).await {
+                Ok(resp) => {
+                    let resp = resp.into_inner();
+                    eprintln!();
+                    eprintln!("--- Consent details ---");
+                    if let Some(ref consent) = resp.consent {
+                        print_consent(consent);
+                    } else {
+                        eprintln!("  (no consent data returned)");
+                    }
+                }
+                Err(e) => {
+                    print_grpc_error(&e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        ConsentAction::Revoke { consent } => {
+            eprintln!("Connecting to {addr} ...");
+            eprintln!("Revoking consent {consent}");
+
+            let req = RevokeConsentRequest {
+                consent_id: consent.into(),
+                ..Default::default()
+            };
+
+            match client.revoke_consent(req).await {
+                Ok(resp) => {
+                    let resp = resp.into_inner();
+                    eprintln!();
+                    eprintln!("--- Consent revoked ---");
+                    eprintln!("  Consent ID: {}", resp.consent_id);
+                }
+                Err(e) => {
+                    print_grpc_error(&e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        ConsentAction::Recover { consent, locale } => {
+            eprintln!("Connecting to {addr} ...");
+            eprintln!("Recovering consent {consent}");
+
+            let req = RecoverConsentRequest {
+                consent_id: consent.into(),
+                locale: Locale::from(locale),
+                ..Default::default()
+            };
+
+            match client.recover_consent(req).await {
+                Ok(resp) => {
+                    let resp = resp.into_inner();
+                    eprintln!();
+                    eprintln!("--- Consent recovered ---");
+                    eprintln!("  Consent ID:        {}", resp.consent_id);
+                    eprintln!("  Authorization URL: {}", resp.authorization_url);
+                    eprintln!(
+                        "  URL Expiration:    {}",
+                        format_opt_timestamp(&resp.url_expiration)
+                    );
+                }
+                Err(e) => {
+                    print_grpc_error(&e);
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+}
+
+// ── Account handlers ───────────────────────────────────────────────────────
+
+async fn handle_account(addr: SocketAddr, action: AccountAction) {
+    let client: AccountServiceClient = AccountServiceClientBuilder::new("bank-data-provider-cli")
+        .address(volo::net::Address::from(addr))
+        .build();
+
+    match action {
+        AccountAction::List { consent } => {
+            eprintln!("Connecting to {addr} ...");
+            eprintln!("Listing accounts for consent={consent}");
+            eprintln!();
+
+            let req = ListAccountsRequest {
+                consent_id: consent.into(),
+                ..Default::default()
+            };
+
+            match client.list_accounts(req).await {
+                Ok(resp) => {
+                    let resp = resp.into_inner();
+                    let accounts = &resp.accounts;
+
+                    let mut table = Table::new("{:>}  {:<}  {:<}  {:<}  {:<}");
+                    table.add_row(
+                        Row::new()
+                            .with_cell("#")
+                            .with_cell("ID")
+                            .with_cell("NAME")
+                            .with_cell("OFFICIAL NAME")
+                            .with_cell("URN"),
+                    );
+
+                    for (i, account) in accounts.iter().enumerate() {
+                        table.add_row(
+                            Row::new()
+                                .with_cell(i + 1)
+                                .with_cell(&account.id)
+                                .with_cell(account.name.as_deref().unwrap_or(""))
+                                .with_cell(account.official_name.as_deref().unwrap_or(""))
+                                .with_cell(account.urn.as_deref().unwrap_or("")),
+                        );
+                    }
+
+                    eprint!("{table}");
+                    eprintln!("--- {} account(s) found ---", accounts.len());
+                }
+                Err(e) => {
+                    print_grpc_error(&e);
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+}
+
+// ── Transaction handlers ────────────────────────────────────────────────────
+
+/// Buffered change data used for deferred signature verification.
+///
+/// The enclave public key arrives in the final `SyncCommitment`, so
+/// signatures cannot be verified during streaming.  Each change is
+/// buffered here and verified after the commitment is received.
+struct BufferedChange {
+    /// Change type discriminant (1=ADDED, 2=MODIFIED, 3=REMOVED).
+    change_type: u8,
+    /// SHA-256(transaction_id).
+    id_hash: [u8; 32],
+    /// SHA-256(content fields), or zeros for REMOVED.
+    content_hash: [u8; 32],
+    /// Pre-mutation proof bytes.
+    prev_proof: Vec<u8>,
+    /// Post-mutation proof bytes.
+    curr_proof: Vec<u8>,
+    /// Ed25519 signature (64 bytes).
+    signature: Vec<u8>,
+}
+
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
+    let client: TransactionServiceClient =
+        TransactionServiceClientBuilder::new("bank-data-provider-cli")
+            .address(volo::net::Address::from(addr))
+            .build();
+
+    let (consent_id, account_id, end, after) = match action {
+        TransactionAction::Load {
+            consent,
+            account,
+            start,
+            end,
+        } => (
+            consent,
+            account,
+            end,
+            After::StartTimestamp(Timestamp {
+                seconds: start,
+                nanos: 0,
+                ..Default::default()
+            }),
+        ),
+        TransactionAction::Continue {
+            consent,
+            account,
+            end,
+            cursor,
+        } => (consent, account, end, After::Cursor(cursor.into())),
+    };
+
+    eprintln!("Connecting to {addr} ...");
+    eprintln!("consent={consent_id} account={account_id} end={end}");
+    eprintln!();
+
+    let req = ListTransactionsRequest {
+        consent_id: consent_id.into(),
+        account_id: account_id.into(),
+        after: Some(after),
+        end_timestamp: Some(Timestamp {
+            seconds: end,
+            nanos: 0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let response = match client.list_transactions(req).await {
+        Ok(r) => r,
+        Err(e) => {
+            print_grpc_error(&e);
+            std::process::exit(1);
+        }
+    };
+
+    let mut stream = response.into_inner();
+    let mut count = 0u64;
+    let mut next_cursor = String::new();
+    let mut commitment_root = Vec::new();
+    let mut prev_commitment_root = Vec::new();
+    let mut commitment_tx_count = 0u64;
+
+    // Buffered changes for deferred signature verification.
+    let mut buffered_changes: Vec<BufferedChange> = Vec::new();
+
+    // Attestation data (populated when SyncCommitment arrives).
+    let mut enclave_public_key: Option<[u8; 32]> = None;
+    let mut attestation_report: Option<Vec<u8>> = None;
+    let mut attestation_measurement: Option<[u8; 32]> = None;
+    let mut attestation_report_data: Option<[u8; 64]> = None;
+    let mut attestation_platform: Option<ProtoTeePlatform> = None;
+    let mut attestation_enclave_type_id: Option<String> = None;
+    let mut attestation_enclave_type_version: Option<String> = None;
+
+    // Table rows collected during streaming (display deferred until verification).
+    struct DisplayRow {
+        count: u64,
+        change_label: &'static str,
+        id_display: String,
+        amount_str: String,
+        status: &'static str,
+        date: String,
+        proof_str: String,
+        name: String,
+    }
+    let mut display_rows: Vec<DisplayRow> = Vec::new();
+
+    loop {
+        match stream.next().await {
+            Some(Ok(item)) => match item.result {
+                Some(list_transactions_response_item::Result::Change(change)) => {
+                    let change_label = match change.change_type {
+                        c if c == ChangeType::CHANGE_TYPE_ADDED => "ADDED",
+                        c if c == ChangeType::CHANGE_TYPE_MODIFIED => "MODIFIED",
+                        c if c == ChangeType::CHANGE_TYPE_REMOVED => "REMOVED",
+                        _ => "UNKNOWN",
+                    };
+
+                    let change_type_byte = match change.change_type {
+                        c if c == ChangeType::CHANGE_TYPE_ADDED => 1u8,
+                        c if c == ChangeType::CHANGE_TYPE_MODIFIED => 2u8,
+                        c if c == ChangeType::CHANGE_TYPE_REMOVED => 3u8,
+                        _ => 0u8,
+                    };
+
+                    // Compute proof size (prev + curr)
+                    let prev_proof_bytes = change
+                        .prev_proof
+                        .as_ref()
+                        .map(|p| p.proof_data.to_vec())
+                        .unwrap_or_default();
+                    let curr_proof_bytes = change
+                        .curr_proof
+                        .as_ref()
+                        .map(|p| p.proof_data.to_vec())
+                        .unwrap_or_default();
+                    let proof_size = prev_proof_bytes.len() + curr_proof_bytes.len();
+                    let proof_str = format_byte_size(proof_size);
+
+                    let signature = change.signature.to_vec();
+
+                    if let Some(tx) = change.transaction.as_ref() {
+                        count += 1;
+
+                        // Compute id_hash and content_hash from proto fields.
+                        let tx_id: &str = tx.id.as_ref();
+                        let id_hash = compute_id_hash(tx_id);
+
+                        let content_hash = if change_type_byte == 3 {
+                            // REMOVED: content_hash is all zeros
+                            [0u8; 32]
+                        } else {
+                            let bic: &str = tx.bic.as_ref();
+                            let name: &str = tx.name.as_ref();
+                            let status = tx.status.inner() as u8;
+                            let currency = tx
+                                .amount
+                                .as_ref()
+                                .map(|m| m.currency.inner() as u16)
+                                .unwrap_or(0);
+                            let base = tx.amount.as_ref().map(|m| m.units).unwrap_or(0);
+                            let atto = tx.amount.as_ref().map(|m| m.atto).unwrap_or(0);
+                            let init_ts = tx
+                                .initialization_timestamp
+                                .as_ref()
+                                .map(|t| t.seconds)
+                                .unwrap_or(0);
+                            let settle_ts = tx
+                                .settlement_timestamp
+                                .as_ref()
+                                .map(|t| t.seconds)
+                                .unwrap_or(0);
+                            let is_spending = tx.is_consumption;
+
+                            compute_content_hash(
+                                tx_id,
+                                bic,
+                                name,
+                                status,
+                                currency,
+                                base,
+                                atto,
+                                init_ts,
+                                settle_ts,
+                                is_spending,
+                            )
+                        };
+
+                        // Buffer for deferred verification.
+                        buffered_changes.push(BufferedChange {
+                            change_type: change_type_byte,
+                            id_hash,
+                            content_hash,
+                            prev_proof: prev_proof_bytes,
+                            curr_proof: curr_proof_bytes,
+                            signature,
+                        });
+
+                        let date = tx
+                            .settlement_timestamp
+                            .as_ref()
+                            .or(tx.initialization_timestamp.as_ref())
+                            .map(format_timestamp)
+                            .unwrap_or_else(|| "N/A".to_string());
+
+                        let status = match tx.status {
+                            s if s == TransactionStatus::TRANSACTION_STATUS_POSTED => "POSTED",
+                            s if s == TransactionStatus::TRANSACTION_STATUS_PENDING => "PENDING",
+                            s if s == TransactionStatus::TRANSACTION_STATUS_CANCELLED => {
+                                "CANCELLED"
+                            }
+                            _ => "UNKNOWN",
+                        };
+
+                        let amount_str = tx
+                            .amount
+                            .as_ref()
+                            .map(|m| {
+                                let cur = m.currency.to_string();
+                                format!("{}.{:018} {}", m.units, m.atto, cur)
+                            })
+                            .unwrap_or_else(|| "N/A".to_string());
+
+                        let id_display =
+                            tx_id[..8.min(tx_id.len())].to_string();
+
+                        display_rows.push(DisplayRow {
+                            count,
+                            change_label,
+                            id_display,
+                            amount_str,
+                            status,
+                            date,
+                            proof_str,
+                            name: tx.name.to_string(),
+                        });
+                    }
+                }
+                Some(list_transactions_response_item::Result::Commitment(commitment)) => {
+                    next_cursor = commitment.next_cursor.to_string();
+                    commitment_root = commitment.commitment_root.to_vec();
+                    prev_commitment_root = commitment.prev_commitment_root.to_vec();
+                    commitment_tx_count = commitment.transaction_count;
+
+                    // Extract enclave public key.
+                    let pk_bytes: &[u8] = commitment.enclave_public_key.as_ref();
+                    if pk_bytes.len() == 32 {
+                        let mut pk = [0u8; 32];
+                        pk.copy_from_slice(pk_bytes);
+                        enclave_public_key = Some(pk);
+                    }
+
+                    // Extract attestation fields.
+                    if let Some(att) = commitment.attestation.as_ref() {
+                        attestation_report = Some(att.report.to_vec());
+                        attestation_platform = Some(att.platform);
+                        attestation_enclave_type_id =
+                            Some(att.enclave_type_id.to_string());
+                        attestation_enclave_type_version =
+                            Some(att.enclave_type_version.to_string());
+
+                        let meas_bytes: &[u8] = att.measurement.as_ref();
+                        if meas_bytes.len() == 32 {
+                            let mut m = [0u8; 32];
+                            m.copy_from_slice(meas_bytes);
+                            attestation_measurement = Some(m);
+                        }
+
+                        let rd_bytes: &[u8] = att.report_data.as_ref();
+                        if rd_bytes.len() == 64 {
+                            let mut rd = [0u8; 64];
+                            rd.copy_from_slice(rd_bytes);
+                            attestation_report_data = Some(rd);
+                        }
+                    }
+                }
+                None => {}
+            },
+            Some(Err(e)) => {
+                eprintln!();
+                print_grpc_error(&e);
+                std::process::exit(1);
+            }
+            None => break,
+        }
+    }
+
+    // -- Verify signatures --
+
+    let mut sig_results: Vec<bool> = Vec::with_capacity(buffered_changes.len());
+
+    if let Some(ref pubkey) = enclave_public_key {
+        for bc in &buffered_changes {
+            let sig: &[u8] = &bc.signature;
+            let ok = if sig.len() == 64 {
+                let sig_arr: &[u8; 64] = sig.try_into().expect("length checked");
+                verify_change_signature(
+                    bc.change_type,
+                    &bc.id_hash,
+                    &bc.content_hash,
+                    &bc.prev_proof,
+                    &bc.curr_proof,
+                    sig_arr,
+                    pubkey,
+                )
+                .is_ok()
+            } else {
+                false
+            };
+            sig_results.push(ok);
+        }
+    } else {
+        // No public key — mark all as unverified.
+        sig_results.resize(buffered_changes.len(), false);
+    }
+
+    // -- Print table with SIG column --
+
+    let mut table = Table::new("{:>}  {:<}  {:<}  {:>}  {:<}  {:<}  {:>}  {:<}  {:<}");
+    table.add_row(
+        Row::new()
+            .with_cell("#")
+            .with_cell("CHANGE")
+            .with_cell("ID")
+            .with_cell("AMOUNT")
+            .with_cell("STATUS")
+            .with_cell("DATE")
+            .with_cell("PROOF")
+            .with_cell("NAME")
+            .with_cell("SIG"),
+    );
+
+    for (i, row) in display_rows.iter().enumerate() {
+        let sig_icon = if sig_results.get(i).copied().unwrap_or(false) {
+            "\u{2713}" // ✓
+        } else {
+            "\u{2717}" // ✗
+        };
+
+        table.add_row(
+            Row::new()
+                .with_cell(row.count)
+                .with_cell(row.change_label)
+                .with_cell(&row.id_display)
+                .with_cell(&row.amount_str)
+                .with_cell(row.status)
+                .with_cell(&row.date)
+                .with_cell(&row.proof_str)
+                .with_cell(&row.name)
+                .with_cell(sig_icon),
+        );
+    }
+
+    print!("{table}");
+    eprintln!("--- Stream complete: {count} change(s) ---");
+
+    if !commitment_root.is_empty() {
+        eprintln!();
+        eprintln!("--- Sync Commitment (RFC-0003) ---");
+        eprintln!("  Root:           {}", hex::encode(&commitment_root));
+        eprintln!("  Prev root:      {}", hex::encode(&prev_commitment_root));
+        eprintln!("  Transactions:   {commitment_tx_count}");
+    }
+
+    // -- Verify attestation and print verification summary --
+
+    if enclave_public_key.is_some() || attestation_report_data.is_some() {
+        eprintln!();
+        eprintln!("--- Verification (RFC-0004) ---");
+
+        // Signature summary.
+        let verified = sig_results.iter().filter(|v| **v).count();
+        let total = sig_results.len();
+        if verified == total && total > 0 {
+            eprintln!("  Signatures:     {verified}/{total} verified \u{2713}");
+        } else {
+            eprintln!("  Signatures:     {verified}/{total} verified \u{2717}");
+        }
+
+        // Report-data binding.
+        if let (Some(ref rd), Some(ref pk)) = (&attestation_report_data, &enclave_public_key) {
+            match verify_report_data_binding(&commitment_root, pk, rd) {
+                Ok(()) => eprintln!("  Report data:    root + pubkey binding verified \u{2713}"),
+                Err(e) => eprintln!("  Report data:    FAILED \u{2717} ({e})"),
+            }
+        } else {
+            eprintln!("  Report data:    not available");
+        }
+
+        // Platform-specific attestation verification.
+        if let (
+            Some(ref report_bytes),
+            Some(ref meas),
+            Some(ref rd),
+            Some(ref version),
+            Some(ref pk),
+            Some(platform),
+        ) = (
+            &attestation_report,
+            &attestation_measurement,
+            &attestation_report_data,
+            &attestation_enclave_type_version,
+            &enclave_public_key,
+            attestation_platform,
+        ) {
+            let enclave_label = attestation_enclave_type_id
+                .as_deref()
+                .unwrap_or("unknown");
+
+            if platform == ProtoTeePlatform::TEE_PLATFORM_LOCAL {
+                match verify_local_attestation(
+                    report_bytes,
+                    meas,
+                    rd,
+                    version,
+                    &commitment_root,
+                    pk,
+                ) {
+                    Ok(()) => {
+                        eprintln!(
+                            "  Attestation:    Local TEE COSE_Sign1 verified \u{2713}"
+                        );
+                        eprintln!(
+                            "  Measurement:    {enclave_label}@{version} \u{2713}"
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("  Attestation:    FAILED \u{2717} ({e})");
+                    }
+                }
+            } else {
+                eprintln!(
+                    "  Attestation:    {enclave_label}@{version} (platform verification not implemented)"
+                );
+            }
+        }
+
+        // Enclave public key display.
+        if let Some(ref pk) = enclave_public_key {
+            eprintln!("  Enclave key:    {}", hex::encode(pk));
+        }
+    }
+
+    if !next_cursor.is_empty() {
+        eprintln!();
+        eprintln!("Next cursor:");
+        println!("{next_cursor}");
+    }
+}
+
+/// Format a byte size for display (e.g. "128B", "1.2K")
+fn format_byte_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{}B", bytes)
+    } else {
+        format!("{:.1}K", bytes as f64 / 1024.0)
+    }
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+fn parse_timestamp(s: &str) -> Result<i64, String> {
+    if s == "now" {
+        return Ok(chrono::Utc::now().timestamp());
+    }
+
+    // Relative time: -30d, -2w, -6h, -90m
+    if let Some(rest) = s.strip_prefix('-') {
+        if let Some(num) = rest.strip_suffix('d') {
+            let days: i64 = num
+                .parse()
+                .map_err(|_| format!("invalid relative days: '{s}'"))?;
+            return Ok((chrono::Utc::now() - chrono::Duration::days(days)).timestamp());
+        }
+        if let Some(num) = rest.strip_suffix('w') {
+            let weeks: i64 = num
+                .parse()
+                .map_err(|_| format!("invalid relative weeks: '{s}'"))?;
+            return Ok((chrono::Utc::now() - chrono::Duration::weeks(weeks)).timestamp());
+        }
+        if let Some(num) = rest.strip_suffix('h') {
+            let hours: i64 = num
+                .parse()
+                .map_err(|_| format!("invalid relative hours: '{s}'"))?;
+            return Ok((chrono::Utc::now() - chrono::Duration::hours(hours)).timestamp());
+        }
+        if let Some(num) = rest.strip_suffix('m') {
+            let mins: i64 = num
+                .parse()
+                .map_err(|_| format!("invalid relative minutes: '{s}'"))?;
+            return Ok((chrono::Utc::now() - chrono::Duration::minutes(mins)).timestamp());
+        }
+    }
+
+    // Try epoch seconds
+    if let Ok(epoch) = s.parse::<i64>() {
+        return Ok(epoch);
+    }
+
+    // Try date formats: DD.MM.YYYY or YYYY-MM-DD
+    let naive = chrono::NaiveDate::parse_from_str(s, "%d.%m.%Y")
+        .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d"))
+        .map_err(|_| {
+            format!("invalid timestamp: expected epoch seconds, 'now', -Nd/-Nw/-Nh/-Nm, DD.MM.YYYY, or YYYY-MM-DD, got '{s}'")
+        })?;
+
+    Ok(naive.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp())
+}
+
+fn format_timestamp(ts: &Timestamp) -> String {
+    chrono::DateTime::from_timestamp(ts.seconds, ts.nanos as u32)
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| format!("{}s", ts.seconds))
+}
+
+fn format_opt_timestamp(ts: &Option<Timestamp>) -> String {
+    ts.as_ref()
+        .map(format_timestamp)
+        .unwrap_or_else(|| "N/A".to_string())
+}
+
+fn format_status(status: ConsentStatus) -> &'static str {
+    match status {
+        s if s == ConsentStatus::CONSENT_STATUS_PENDING => "PENDING",
+        s if s == ConsentStatus::CONSENT_STATUS_ACTIVE => "ACTIVE",
+        s if s == ConsentStatus::CONSENT_STATUS_REVOKED => "REVOKED",
+        s if s == ConsentStatus::CONSENT_STATUS_EXPIRED => "EXPIRED",
+        s if s == ConsentStatus::CONSENT_STATUS_ERROR => "ERROR",
+        _ => "UNSPECIFIED",
+    }
+}
+
+fn format_error_code(code: ConsentErrorCode) -> &'static str {
+    match code {
+        c if c == ConsentErrorCode::CONSENT_ERROR_CODE_UNKNOWN => "UNKNOWN",
+        c if c == ConsentErrorCode::CONSENT_ERROR_CODE_URL_EXPIRED => "URL_EXPIRED",
+        c if c == ConsentErrorCode::CONSENT_ERROR_CODE_UNEXPECTED_BANK => "UNEXPECTED_BANK",
+        c if c == ConsentErrorCode::CONSENT_ERROR_CODE_PROVIDER_ERROR => "PROVIDER_ERROR",
+        c if c == ConsentErrorCode::CONSENT_ERROR_CODE_USER_ACTION_REQUIRED => {
+            "USER_ACTION_REQUIRED"
+        }
+        _ => "UNSPECIFIED",
+    }
+}
+
+fn print_consent(consent: &Consent) {
+    eprintln!("  Consent ID:   {}", consent.consent_id);
+    eprintln!("  Bank ID:      {}", consent.bank_id);
+    eprintln!("  Installation ID: {}", consent.installation_id);
+    eprintln!("  Status:       {}", format_status(consent.status));
+    eprintln!("  Redirect URL: {}", consent.redirect_url);
+    if let Some(details) = &consent.integration_details {
+        print_integration_details(details);
+    }
+}
+
+fn print_integration_details(details: &ConsentIntegrationDetails) {
+    if let Some(code) = details.error_code {
+        eprintln!("  Error Code:   {}", format_error_code(code));
+    }
+    if let Some(ref detail) = details.error_detail {
+        eprintln!("  Error Detail: {}", detail);
+    }
+    eprintln!(
+        "  Last Successful Update: {}",
+        format_opt_timestamp(&details.last_successful_transactions_update)
+    );
+    eprintln!(
+        "  Last Failed Update:     {}",
+        format_opt_timestamp(&details.last_failed_transactions_update)
+    );
+}
+
+/// Prints a structured gRPC error, extracting typed details from the
+/// `grpc-status-details-bin` trailer when available.
+///
+/// The server packs typed error details as `google.protobuf.Any` into
+/// `Status::details()`. This function decodes the `Any`, matches on
+/// the `type_url`, and prints the domain-specific fields.
+fn print_grpc_error(status: &volo_grpc::Status) {
+    eprintln!(
+        "gRPC error: {} ({})",
+        status.message(),
+        format_grpc_code(status.code())
+    );
+
+    let details = status.details();
+    if details.is_empty() {
+        return;
+    }
+
+    // Decode the Any envelope from the status details bytes.
+    // Any is a protobuf well-known type, so use protobuf::Message::parse_from_bytes.
+    let Ok(any) = Any::parse_from_bytes(details) else {
+        return;
+    };
+
+    let type_url: &str = &any.type_url;
+    let value = pilota::Bytes::from(any.value);
+
+    // Match on the type_url and decode the typed error detail.
+    if type_url == ConsentNotFoundError::type_url() {
+        if let Ok(err) = ConsentNotFoundError::decode(value) {
+            eprintln!("  Error:      ConsentNotFound");
+            eprintln!("  Consent ID: {}", err.consent_id);
+        }
+    } else if type_url == BankNotSupportedError::type_url() {
+        if let Ok(err) = BankNotSupportedError::decode(value) {
+            eprintln!("  Error:   BankNotSupported");
+            eprintln!("  Bank ID: {}", err.bank_id);
+        }
+    } else if type_url == PendingConsentExists::type_url() {
+        if let Ok(err) = PendingConsentExists::decode(value) {
+            eprintln!("  Error:       PendingConsentExists");
+            eprintln!("  Installation ID: {}", err.installation_id);
+            eprintln!("  Bank ID:     {}", err.bank_id);
+        }
+    } else if type_url == InvalidConsentStatus::type_url() {
+        if let Ok(err) = InvalidConsentStatus::decode(value) {
+            eprintln!("  Error:      InvalidConsentStatus");
+            eprintln!("  Consent ID: {}", err.consent_id);
+        }
+    } else if type_url == ReauthorizationRequired::type_url() {
+        if let Ok(err) = ReauthorizationRequired::decode(value) {
+            eprintln!("  Error:      ReauthorizationRequired");
+            eprintln!("  Consent ID: {}", err.consent_id);
+        }
+    } else if type_url == InvalidRequestError::type_url() {
+        if let Ok(err) = InvalidRequestError::decode(value) {
+            eprintln!("  Error:   InvalidRequest");
+            eprintln!("  Detail:  {}", err.message);
+        }
+    } else {
+        eprintln!("  Detail type: {type_url}");
+    }
+}
+
+fn format_grpc_code(code: volo_grpc::Code) -> &'static str {
+    match code {
+        volo_grpc::Code::Ok => "OK",
+        volo_grpc::Code::Cancelled => "CANCELLED",
+        volo_grpc::Code::Unknown => "UNKNOWN",
+        volo_grpc::Code::InvalidArgument => "INVALID_ARGUMENT",
+        volo_grpc::Code::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        volo_grpc::Code::NotFound => "NOT_FOUND",
+        volo_grpc::Code::AlreadyExists => "ALREADY_EXISTS",
+        volo_grpc::Code::PermissionDenied => "PERMISSION_DENIED",
+        volo_grpc::Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+        volo_grpc::Code::FailedPrecondition => "FAILED_PRECONDITION",
+        volo_grpc::Code::Aborted => "ABORTED",
+        volo_grpc::Code::OutOfRange => "OUT_OF_RANGE",
+        volo_grpc::Code::Unimplemented => "UNIMPLEMENTED",
+        volo_grpc::Code::Internal => "INTERNAL",
+        volo_grpc::Code::Unavailable => "UNAVAILABLE",
+        volo_grpc::Code::DataLoss => "DATA_LOSS",
+        volo_grpc::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}

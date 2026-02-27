@@ -1,0 +1,19 @@
+[package]
+name = "bdp-kv-store-inmemory"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Workspace crates — key-value store trait
+bdp-kv-store = { version = "0.1", path = "../bdp-kv-store" }
+
+# Async runtime
+tokio.workspace = true
+
+[dev-dependencies]
+# Testing — async runtime and store test utilities
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+bdp-kv-store = { version = "0.1", path = "../bdp-kv-store", features = ["test-utils"] }
+
+[lints]
+workspace = true

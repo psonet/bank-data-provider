@@ -1,0 +1,25 @@
+syntax = "proto3";
+package net.pso.sra.provider.account.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "AccountProto";
+option java_package = "net.pso.sra.provider.api.account.v1";
+option go_package = "net.pso.sra/provider/account/v1;accountv1";
+option csharp_namespace = "Net.Pso.Sra.Provider.Account.V1";
+option optimize_for = SPEED;
+
+message Account {
+  // Provider-specific account id. Can be used further to query transactions.
+  string id = 1;
+  // The name of the account, either assigned by the user or by the financial institution itself.
+  optional string name = 2;
+  // The official name of the account as given by the financial institution.
+  optional string official_name = 3;
+  // The last 2-4 alphanumeric characters of either the account’s displayed mask or the account’s official account number.
+  // Note that the mask may be non-unique between an Item’s accounts.
+  optional string mask = 4;
+  // Globally unique account identifier. Provided by bank data provider.
+  // Can be used to deduplicate accounts in different bank adapters, cannot be used to query transactions.
+  // Null if Account cannot be globally identified within this bank data provider.
+  optional string urn = 5;
+}

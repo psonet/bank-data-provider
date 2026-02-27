@@ -1,0 +1,262 @@
+//! Commitment enrichment wrapper for the sync pipeline.
+//!
+//! Wraps any `TransactionSyncIntegration<Change = TransactionChange>` and
+//! enriches each change with pre- and post-mutation commitment proofs.
+//! Implements `TransactionSyncIntegration<Change = ProvedChange<TransactionChange>>`.
+//!
+//! # Session state
+//!
+//! The commitment tree flows through [`CommitmentBatchInfo`], which wraps
+//! the inner pipeline's `BatchInfo`. No shared mutable state is needed —
+//! each pagination session is fully self-contained.
+//!
+//! On the first `load_changes` call the previous tree state is loaded from
+//! the [`SyncCommitmentStore`] using the incoming cursor. On the final
+//! batch (`Finished`), the updated state is persisted under the outgoing
+//! cursor and a [`BatchCommitment`] summary is returned directly as the
+//! `Summary` type.
+
+use std::fmt;
+use std::sync::Arc;
+
+use tracing::info;
+
+use crate::store::SyncCommitmentStore;
+use crate::{
+    BatchCommitment, CommitmentChange, CommitmentSupport, SyncCommitment, SyncCommitmentState,
+};
+use bdp_core::integration::error::DomainError;
+use bdp_core::integration::transaction::{After, Cursor, TransactionChange, NO_CURSOR};
+use bdp_core::integration::{
+    BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
+};
+
+// ── CommitmentBatchInfo ─────────────────────────────────────────────────
+
+/// Augmented batch info that carries commitment tree state across
+/// pagination pages.
+///
+/// Wraps the inner pipeline's `BatchInfo` and adds:
+/// - `incoming_cursor`: cursor from the client's `After`, used to load the
+///   correct previous tree state from the store.
+/// - `tree`: the commitment tree, loaded lazily on the first page
+/// - `prev_commitment_root`: the root before any changes were applied
+///
+/// Pages are processed sequentially — each `load_changes` call receives
+/// this struct via `options.batch_info` and returns it via
+/// `BatchLoadingState::HasMore(...)`. No concurrent access occurs.
+pub struct CommitmentBatchInfo<BI: BatchInfo, T: SyncCommitment> {
+    pub inner: BI,
+    /// Cursor from the client's `After` — identifies which previous tree
+    /// state to load. For initial sync (`After::StartDate`), this is
+    /// `NO_CURSOR`.
+    pub incoming_cursor: String,
+    /// The commitment tree. `None` until the first `load_changes` call
+    /// loads it from the store.
+    pub tree: Option<T>,
+    /// Commitment root before any changes were applied.
+    pub prev_commitment_root: Option<T::Commitment>,
+}
+
+impl<BI: BatchInfo, T: SyncCommitment> fmt::Debug for CommitmentBatchInfo<BI, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommitmentBatchInfo")
+            .field("inner", &self.inner)
+            .field("has_tree", &self.tree.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<BI: BatchInfo, T: SyncCommitment + SyncCommitmentState> BatchInfo
+    for CommitmentBatchInfo<BI, T>
+{
+    fn try_from_after(after: After) -> Result<Self, DomainError> {
+        let incoming_cursor = match &after {
+            After::Cursor(cursor) => cursor.clone(),
+            After::StartDate(_) => NO_CURSOR.to_string(),
+        };
+
+        let inner = BI::try_from_after(after)?;
+        Ok(Self {
+            inner,
+            incoming_cursor,
+            tree: None,
+            prev_commitment_root: None,
+        })
+    }
+}
+
+// ── TransactionSyncCommitment ───────────────────────────────────────────
+
+/// Commitment enrichment pipeline stage.
+///
+/// Wraps a `TransactionSyncIntegration<Change = TransactionChange>` and
+/// attaches pre-/post-mutation commitment proofs to each change. The
+/// resulting stream of `ProvedChange<TransactionChange>` allows downstream
+/// consumers (gRPC, attestation) to verify each change independently.
+///
+/// Tree state flows through [`CommitmentBatchInfo`] — no shared mutable
+/// state. On the first `load_changes` call, the previous tree state is
+/// loaded from the [`SyncCommitmentStore`] using the incoming cursor.
+/// On the final batch, the updated state is persisted under the outgoing
+/// cursor and a [`BatchCommitment`] summary is returned as the `Summary`
+/// type.
+pub struct TransactionSyncCommitment<B, SS, T: SyncCommitment + SyncCommitmentState> {
+    inner: Arc<B>,
+    sync_state_store: Arc<SS>,
+    _tree: std::marker::PhantomData<T>,
+}
+
+impl<B, SS, T: SyncCommitment + SyncCommitmentState> TransactionSyncCommitment<B, SS, T> {
+    pub fn new(inner: Arc<B>, sync_state_store: Arc<SS>) -> Self {
+        Self {
+            inner,
+            sync_state_store,
+            _tree: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<B, SS, T> TransactionSyncIntegration for TransactionSyncCommitment<B, SS, T>
+where
+    B: TransactionSyncIntegration<Change = TransactionChange, Summary = Cursor> + 'static,
+    SS: SyncCommitmentStore<T::State> + 'static,
+    T: SyncCommitment + SyncCommitmentState + 'static,
+    TransactionChange: CommitmentSupport<T::F>,
+{
+    type BatchInfo = CommitmentBatchInfo<B::BatchInfo, T>;
+    type Change = CommitmentChange<TransactionChange>;
+    type Summary = BatchCommitment<T::Commitment>;
+
+    async fn load_changes(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: LoadingOptions<Self::BatchInfo>,
+    ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        let mut commitment_info = options.batch_info;
+
+        // Lazy-initialise tree on first call, loading from cursor-keyed store.
+        if commitment_info.tree.is_none() {
+            let prev_state = self
+                .sync_state_store
+                .load(consent_id, account_id, &commitment_info.incoming_cursor)
+                .await?;
+
+            let tree: T = match prev_state {
+                Some(state) => {
+                    info!(
+                        consent_id,
+                        account_id,
+                        cursor = %commitment_info.incoming_cursor,
+                        "Loaded previous commitment state",
+                    );
+                    T::from_state(state).map_err(|e| DomainError::Internal {
+                        message: e.to_string(),
+                    })?
+                }
+                None => {
+                    info!(
+                        consent_id,
+                        account_id, "No previous commitment state — starting fresh",
+                    );
+                    T::new()
+                }
+            };
+
+            commitment_info.prev_commitment_root = Some(tree.root());
+            commitment_info.tree = Some(tree);
+        }
+
+        // Delegate to inner integration for the raw change batch.
+        let inner_batch = self
+            .inner
+            .load_changes(
+                consent_id,
+                account_id,
+                consent_token,
+                LoadingOptions {
+                    batch_info: commitment_info.inner,
+                    end_timestamp: options.end_timestamp,
+                },
+            )
+            .await?;
+
+        // Enrich each change with commitment proofs.
+        let tree = commitment_info
+            .tree
+            .as_mut()
+            .expect("tree must exist after lazy init");
+
+        let proved_changes: Vec<CommitmentChange<TransactionChange>> = inner_batch
+            .changes
+            .into_iter()
+            .map(|change| {
+                let tree_key = change.key();
+
+                // Pre-mutation proof
+                let prev_proof = tree.prove(tree_key);
+
+                // Apply mutation
+                tree.insert_element(&change);
+
+                // Post-mutation proof
+                let curr_proof = tree.prove(tree_key);
+
+                CommitmentChange {
+                    change,
+                    prev_proof,
+                    curr_proof,
+                }
+            })
+            .collect();
+
+        match inner_batch.state {
+            BatchLoadingState::HasMore(next_inner_bi) => Ok(ChangeBatch {
+                changes: proved_changes,
+                state: BatchLoadingState::HasMore(CommitmentBatchInfo {
+                    inner: next_inner_bi,
+                    incoming_cursor: commitment_info.incoming_cursor,
+                    tree: commitment_info.tree,
+                    prev_commitment_root: commitment_info.prev_commitment_root,
+                }),
+            }),
+            BatchLoadingState::Finished(cursor) => {
+                let state = tree.to_state();
+                let commitment_root = tree.root();
+                let prev_commitment_root = commitment_info
+                    .prev_commitment_root
+                    .expect("prev_commitment_root must exist after lazy init");
+                let transaction_count = tree.len() as u64;
+
+                // Persist state keyed to the outgoing cursor.
+                self.sync_state_store
+                    .store(consent_id, account_id, &cursor, &state)
+                    .await?;
+
+                info!(
+                    consent_id,
+                    account_id,
+                    transaction_count,
+                    next_cursor = %cursor,
+                    commitment_root = hex::encode(commitment_root.as_ref()),
+                    prev_commitment_root = hex::encode(prev_commitment_root.as_ref()),
+                    "Commitment state persisted",
+                );
+
+                let summary = BatchCommitment {
+                    next_cursor: cursor,
+                    commitment_root,
+                    prev_commitment_root,
+                    transaction_count,
+                };
+
+                Ok(ChangeBatch {
+                    changes: proved_changes,
+                    state: BatchLoadingState::Finished(summary),
+                })
+            }
+        }
+    }
+}

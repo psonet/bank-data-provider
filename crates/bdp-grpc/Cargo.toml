@@ -1,0 +1,42 @@
+[package]
+name = "bdp-grpc"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Workspace crates — domain and sync pipeline
+bdp-core.workspace = true
+bdp-sync-adapter.workspace = true
+bdp-sync-commitment.workspace = true
+bdp-sync-prover.workspace = true
+
+# gRPC transport (Volo framework)
+pilota.workspace = true
+volo.workspace = true
+volo-grpc.workspace = true
+
+# Async runtime
+tokio.workspace = true
+tokio-stream.workspace = true
+
+# Cryptography — finite fields
+ark-ff.workspace = true
+
+# Date/time
+chrono.workspace = true
+
+# Serialization
+serde.workspace = true
+
+# Observability
+tracing.workspace = true
+
+# Error handling
+anyhow.workspace = true
+
+[build-dependencies]
+# gRPC code generation
+volo-build.workspace = true
+
+[lints]
+workspace = true
