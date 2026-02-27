@@ -60,4 +60,5 @@ trailer.
 | `InvalidConsentStatus` | `FAILED_PRECONDITION` | `InvalidConsentStatus` |
 | `ConsentTokenUnavailable` | `UNAUTHENTICATED` | `ReauthorizationRequired` |
 | `InvalidCursor` / `InvalidRequest` | `INVALID_ARGUMENT` | `InvalidRequestError` |
+| `CommitmentError` | `INTERNAL` | *(none)* |
 | `ProviderError` / `Internal` | `INTERNAL` | *(none)* |

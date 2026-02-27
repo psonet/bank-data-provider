@@ -586,13 +586,16 @@ payload:
 [change_type: 1 byte]          // 1=ADDED, 2=MODIFIED, 3=REMOVED
 [id_hash: 32 bytes]            // SHA-256(transaction_id)
 [content_hash: 32 bytes]       // SHA-256 of transaction fields (0 for REMOVED)
-[prev_proof_len: 4 bytes LE]
-[prev_proof: variable]
+[prev_proof_len: 4 bytes LE]   // 0 when prev_proof is absent
+[prev_proof: variable]         // empty when prev_proof is absent
 [curr_proof_len: 4 bytes LE]
 [curr_proof: variable]
 ```
 
 Length-prefixing the proofs prevents ambiguity when proof sizes vary.
+When `prev_proof` is absent (e.g. `ADDED` changes during initial sync
+where the key path does not yet exist in the tree), `prev_proof_len` is
+zero and no proof bytes follow.
 
 **3rd-party verification of a single change:**
 
@@ -1024,9 +1027,10 @@ TLS, the verifier knows transitively that the data came from the bank.
 
 The client must verify the tree proofs on each `SignedChange`:
 
-- For `ADDED`: `prev_proof` proves the transaction was absent from the
-  previous tree; `curr_proof` proves it is present with the correct
-  `content_hash` in the current tree.
+- For `ADDED`: `prev_proof` (when present) proves the transaction was
+  absent from the previous tree; it is `None` on initial sync when the
+  key path does not yet exist. `curr_proof` proves it is present with
+  the correct `content_hash` in the current tree.
 - For `MODIFIED`: `prev_proof` proves the old content hash was in the tree;
   `curr_proof` proves the new `content_hash(transaction)` is in the current
   tree. The old leaf value is encoded in the proof itself.

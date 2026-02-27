@@ -149,17 +149,24 @@ impl SyncCommitment for BlsTree {
         bytes
     }
 
-    fn prove(&self, key: [u8; 32]) -> CommitmentProof {
-        let proof = self
-            .prove_membership(key)
-            .expect("proof creation should not fail for a valid key");
+    fn prove(&self, key: [u8; 32]) -> Result<CommitmentProof, SyncCommitmentError> {
+        let key_hex = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let proof = self.prove_membership(key).ok_or_else(|| {
+            SyncCommitmentError::ProofFailed {
+                key: key_hex.clone(),
+                reason: "key path does not exist in the tree".to_string(),
+            }
+        })?;
         let mut proof_bytes = Vec::new();
-        proof
-            .write(&mut proof_bytes)
-            .expect("proof serialization cannot fail");
-        CommitmentProof {
+        proof.write(&mut proof_bytes).map_err(|e| {
+            SyncCommitmentError::ProofFailed {
+                key: key_hex,
+                reason: format!("proof serialization failed: {}", e),
+            }
+        })?;
+        Ok(CommitmentProof {
             proof_data: proof_bytes,
-        }
+        })
     }
 
     fn verify(
@@ -318,7 +325,7 @@ mod tests {
         let value = make_value(42);
         tree.insert(key, value);
         let root = tree.root();
-        let proof = tree.prove(key);
+        let proof = tree.prove(key).expect("prove should succeed for inserted key");
         assert!(VerkleSyncCommitment::verify(
             &root,
             &key,
@@ -333,7 +340,7 @@ mod tests {
         let key = hash_key("tx-1");
         tree.insert(key, make_value(42));
         let root = tree.root();
-        let proof = tree.prove(key);
+        let proof = tree.prove(key).expect("prove should succeed for inserted key");
         let wrong = make_value(99);
         assert!(!VerkleSyncCommitment::verify(
             &root,
@@ -384,9 +391,18 @@ mod tests {
     fn proof_serialization_roundtrip() {
         let mut tree = VerkleSyncCommitment::new();
         tree.insert(hash_key("tx-1"), make_value(1));
-        let proof = tree.prove(hash_key("tx-1"));
+        let proof = tree
+            .prove(hash_key("tx-1"))
+            .expect("prove should succeed for inserted key");
         assert!(!proof.proof_data.is_empty());
         assert!(BlsProof::read(std::io::Cursor::new(&proof.proof_data)).is_ok());
+    }
+
+    #[test]
+    fn prove_missing_key_returns_error() {
+        let tree = VerkleSyncCommitment::new();
+        let result = tree.prove(hash_key("nonexistent"));
+        assert!(result.is_err(), "prove on empty tree must return Err");
     }
 
     #[test]
