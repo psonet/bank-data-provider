@@ -145,6 +145,13 @@ pub struct DataGenerationConfig {
     #[serde(default = "default_pending_ratio")]
     pub pending_ratio: f64,
 
+    /// Fraction of transactions that are funding/income (0.0 to 1.0).
+    ///
+    /// Funding transactions have `is_spending = false` and use income
+    /// source names (salary, refund, interest, etc.) instead of merchants.
+    #[serde(default = "default_funding_ratio")]
+    pub funding_ratio: f64,
+
     /// ISO 4217 currency code for generated transactions.
     #[serde(default = "default_currency")]
     pub currency: String,
@@ -161,6 +168,7 @@ impl Default for DataGenerationConfig {
             max_amount: default_max_amount(),
             date_range_days: default_date_range_days(),
             pending_ratio: default_pending_ratio(),
+            funding_ratio: default_funding_ratio(),
             currency: default_currency(),
         }
     }
@@ -286,7 +294,7 @@ fn default_min_amount() -> f64 {
 }
 
 fn default_max_amount() -> f64 {
-    150.00
+    75.00
 }
 
 fn default_date_range_days() -> u32 {
@@ -295,6 +303,10 @@ fn default_date_range_days() -> u32 {
 
 fn default_pending_ratio() -> f64 {
     0.05
+}
+
+fn default_funding_ratio() -> f64 {
+    0.15
 }
 
 fn default_currency() -> String {

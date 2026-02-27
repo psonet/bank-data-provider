@@ -17,8 +17,10 @@ in a separate RocksDB instance so it survives server restarts.
   get status, revoke
 - **Deterministic generation**: seeded from consent token for reproducible
   test data
+- **Chronological ordering**: transactions are generated in date order using
+  random inter-transaction delays (not random absolute timestamps)
 - **Configurable volume**: control account count, transaction count, amount
-  ranges, date range, pending ratio
+  ranges, date range, pending ratio, funding ratio
 - **HTML consent page**: browser-based authorization flow with bank branding
 - **Dual server**: gRPC (data API) + HTTP (consent authorization page)
   running concurrently
