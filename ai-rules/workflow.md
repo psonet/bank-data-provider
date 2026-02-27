@@ -19,6 +19,25 @@ alwaysApply: true
 Always run `cargo check --workspace` after modifying code to catch
 errors early. Run `cargo test --workspace` before committing.
 
+## Branch Naming
+
+Use semantic branch prefixes matching the conventional commit types:
+
+| Prefix | Usage |
+|--------|-------|
+| `feat/<description>` | New feature or capability |
+| `fix/<description>` | Bug fix |
+| `refactor/<description>` | Code restructuring without behavior change |
+| `doc/<description>` | Documentation changes |
+| `test/<description>` | Adding or updating tests |
+| `chore/<description>` | Build config, CI, tooling changes |
+
+Rules:
+- Use lowercase kebab-case for the description (e.g., `feat/add-license`).
+- Keep branch names concise and descriptive.
+- When creating worktrees, always pass a semantic name:
+  `claude --worktree feat/my-feature`.
+
 ## Commit Conventions
 
 Use **Conventional Commits** format with lowercase type prefix:
