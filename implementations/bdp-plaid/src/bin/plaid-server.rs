@@ -1,26 +1,40 @@
+//! Plaid bank-data-provider gRPC + HTTP server binary.
+//!
+//! Wires the Plaid Path B pipeline: PlaidIntegration feeds directly into
+//! TransactionSyncCommitment (no TransactionSyncAdapter, no SnapshotStore).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bdp_core::account::AccountServiceOrchestrator;
+use bdp_core::consent::ConsentServiceOrchestrator;
+use bdp_core::ConsentStore;
+use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
+use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
+use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer;
+use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi};
+use bdp_kv_store::NamespaceConfig;
+use bdp_kv_store_inmemory::InMemoryBackend;
+use bdp_kv_store_rocksdb::RocksDbBackend;
+use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
+use bdp_plaid::{
+    callback_router, InstitutionMapping, PlaidCallbackHandler, PlaidClient, PlaidIntegration,
+    PlaidProviderData,
+};
+use bdp_store::{CommitmentStoreKv, ConsentStoreKv};
+use bdp_sync_commitment::SyncCommitmentStore;
+use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
+use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
+use bdp_sync_prover::TransactionSyncProver;
+use bdp_sync_prover_local::LocalEnclave;
 use clap::Parser;
 use hocon::HoconLoader;
+use tracing::info;
 use tracing_subscriber::EnvFilter;
+use volo_http::server::Server as HttpServer;
 
 /// Default configuration embedded into the binary at compile time.
-const DEFAULT_CONFIG: &str = include_str!("../default.conf");
-
-#[derive(serde::Deserialize)]
-struct ConfigRoot {
-    plaid: PlaidConfig,
-}
-
-#[derive(serde::Deserialize)]
-struct PlaidConfig {
-    client_id: String,
-    secret: String,
-    #[serde(default = "default_listen_address")]
-    listen_address: String,
-}
-
-fn default_listen_address() -> String {
-    "[::1]:8080".to_string()
-}
+const DEFAULT_CONFIG: &str = include_str!("../../resources/default.conf");
 
 /// Plaid bank-data-provider gRPC server.
 #[derive(Parser)]
@@ -54,6 +68,119 @@ fn verbosity_to_filter(level: u8) -> EnvFilter {
     EnvFilter::new(directive)
 }
 
+/// Namespace configuration for Path B providers.
+///
+/// Path B providers do NOT use the `snapshots` namespace (no snapshot
+/// diffing). Only consent records, pending index, and sync state.
+fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
+    vec![
+        NamespaceConfig::new("consent_records"),
+        NamespaceConfig::new("pending_index"),
+        NamespaceConfig::new("sync_state").with_ttl(retention),
+    ]
+}
+
+/// Start the gRPC and HTTP callback servers with the given store backends.
+///
+/// Generic over the consent store (`CS`) and sync state store (`SSS`),
+/// allowing both in-memory and RocksDB backends.
+///
+/// Note: Path B providers do NOT need a snapshot store parameter.
+async fn run_server<CS, SSS>(
+    config: PlaidConfig,
+    consent_store: Arc<CS>,
+    sync_state_store: Arc<SSS>,
+    integration: Arc<PlaidIntegration>,
+    institution_mapping: Arc<InstitutionMapping>,
+    client: Arc<PlaidClient>,
+) where
+    CS: ConsentStore<PlaidProviderData> + 'static,
+    SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
+{
+    let consent_service = Arc::new(ConsentServiceOrchestrator::new(
+        integration.clone(),
+        consent_store.clone(),
+    ));
+
+    // Path B pipeline: PlaidIntegration → commitment → prover → orchestrator
+    // No TransactionSyncAdapter, no SnapshotStore.
+    let commitment = Arc::new(
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+            integration.clone(),
+            sync_state_store,
+        ),
+    );
+    let sealing_key = config.tee.parse_sealing_key();
+    let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));
+    let prover = Arc::new(TransactionSyncProver::new(commitment.clone(), enclave));
+    let orchestrator = Arc::new(bdp_core::TransactionSyncOrchestrator::new(
+        consent_service.clone(),
+        prover,
+    ));
+
+    let account_service = Arc::new(AccountServiceOrchestrator::new(
+        consent_service.clone(),
+        integration.clone(),
+    ));
+
+    // gRPC API
+    let transaction_grpc = TransactionGrpcApi::new(orchestrator);
+    let account_grpc = AccountServiceGrpcApi::new(account_service);
+    let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
+
+    // ── gRPC server ──────────────────────────────────────────────────────
+    let grpc_addr = config.grpc.socket_addr();
+    info!(%grpc_addr, "Plaid gRPC server starting");
+
+    let transaction_grpc =
+        volo_grpc::server::ServiceBuilder::new(TransactionServiceServer::new(transaction_grpc))
+            .build();
+    let account_grpc =
+        volo_grpc::server::ServiceBuilder::new(AccountServiceServer::new(account_grpc)).build();
+    let consent_grpc =
+        volo_grpc::server::ServiceBuilder::new(ConsentServiceServer::new(consent_grpc)).build();
+
+    let grpc_handle = tokio::spawn(async move {
+        config
+            .grpc
+            .apply(volo_grpc::server::Server::new())
+            .add_service(transaction_grpc)
+            .add_service(account_grpc)
+            .add_service(consent_grpc)
+            .run(volo::net::Address::from(grpc_addr))
+            .await
+            .expect("gRPC server exited with error");
+    });
+
+    // ── HTTP callback server ────────────────────────────────────────────
+    let callback_addr: std::net::SocketAddr = config
+        .callback_listen_address
+        .parse()
+        .expect("invalid callback_listen_address");
+
+    info!(%callback_addr, "Plaid consent callback HTTP server starting");
+
+    let callback_handler = Arc::new(PlaidCallbackHandler::new(
+        client,
+        consent_store,
+        institution_mapping,
+    ));
+    let callback_app = callback_router(callback_handler);
+
+    let http_handle = tokio::spawn(async move {
+        HttpServer::new(callback_app)
+            .run(volo::net::Address::from(callback_addr))
+            .await
+            .expect("HTTP callback server exited with error");
+    });
+
+    // Wait for either server to finish (or fail)
+    tokio::select! {
+        _ = grpc_handle => {},
+        _ = http_handle => {},
+    }
+}
+
 #[volo::main]
 async fn main() {
     let cli = Cli::parse();
@@ -72,33 +199,79 @@ async fn main() {
             .unwrap_or_else(|e| panic!("failed to load config file {path}: {e}"));
     }
 
-    let _root: ConfigRoot = loader.resolve().expect("failed to resolve config");
-    /*let config = root.plaid;
+    let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
+    let config = root.plaid;
 
-    let plaid_client = PlaidClient::new(&config.client_id, &config.secret);
-    let provider = Arc::new(PlaidIntegration::new(plaid_client));
-    let fingerprinter = Arc::new(StubFingerprintService);
-    let storage = Arc::new(StubProcessingStorage);
+    let base_url = config.environment.base_url();
+    let client = Arc::new(PlaidClient::new(
+        base_url,
+        &config.client_id,
+        &config.secret,
+    ));
+    let institution_mapping = Arc::new(InstitutionMapping::new(config.institution_mapping.clone()));
 
-    let pagination = Arc::new(TransactionSyncService::new(provider));
+    info!(
+        environment = ?config.environment,
+        base_url = %base_url,
+        "Plaid client configured",
+    );
 
-    let service = TransactionGrpcApi::new(pagination);
+    // Provider (pure API client — no storage access)
+    let integration = Arc::new(PlaidIntegration::new(
+        client.clone(),
+        config.clone(),
+        institution_mapping.clone(),
+    ));
 
-    let addr: std::net::SocketAddr = config
-        .listen_address
-        .parse()
-        .expect("invalid listen_address");
+    info!(
+        commitment_retention_days = config.commitment.retention_days,
+        tee_sealing_key_prefix = %&config.tee.sealing_key[..8],
+        "Commitment and TEE configured",
+    );
 
-    eprintln!("Plaid bank data provider listening on {}", addr);
+    let retention = Duration::from_secs(u64::from(config.commitment.retention_days) * 86400);
 
-    let grpc_service =
-        volo_grpc::server::ServiceBuilder::new(TransactionServiceServer::new(service)).build();
-
-    volo_grpc::server::Server::new()
-        .add_service(grpc_service)
-        .run(volo::net::Address::from(addr))
-        .await
-        .expect("server exited with error");*/
-
-    todo!()
+    match config.store {
+        StoreConfig::InMemory => {
+            info!("Using in-memory stores (data will not persist across restarts)");
+            let backend = InMemoryBackend::open(&store_namespaces(retention));
+            let consent_store = Arc::new(ConsentStoreKv::new(
+                backend.namespace("consent_records"),
+                backend.namespace("pending_index"),
+            ));
+            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
+                backend.namespace("sync_state"),
+            ));
+            run_server(
+                config,
+                consent_store,
+                commitment_store,
+                integration,
+                institution_mapping,
+                client,
+            )
+            .await;
+        }
+        StoreConfig::RocksDb { ref path } => {
+            info!(path = %path, "Using RocksDB persistent stores");
+            let backend = RocksDbBackend::open(path, &store_namespaces(retention))
+                .expect("failed to open RocksDB store");
+            let consent_store = Arc::new(ConsentStoreKv::new(
+                backend.namespace("consent_records"),
+                backend.namespace("pending_index"),
+            ));
+            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
+                backend.namespace("sync_state"),
+            ));
+            run_server(
+                config,
+                consent_store,
+                commitment_store,
+                integration,
+                institution_mapping,
+                client,
+            )
+            .await;
+        }
+    }
 }

@@ -56,7 +56,12 @@ consent record. Typical contents:
 | Yapily | `consent_token` | Credentials |
 | Yapily | `institution_id` | Metadata |
 | Plaid | `access_token` | Credentials |
+| Plaid | `link_token` | Credentials (cleared after exchange) |
 | Plaid | `item_id` | Metadata |
+| Plaid | `client_user_id` | Metadata |
+| Plaid | `institution_id` | Metadata |
+| Plaid | `available_account_ids` | Metadata |
+| Plaid | `bic` | Metadata |
 | Fake | `consent_token` | Credentials |
 | Fake | `bank_id` | Metadata |
 
@@ -74,9 +79,12 @@ Secondary index for duplicate consent prevention.
 This index is maintained alongside `consent_records` via two `KvStore`
 namespace writes. Stale entries are cleaned up lazily during reads.
 
-#### Column Family: `snapshots`
+#### Column Family: `snapshots` (Path A providers only)
 
 Cursor-keyed content hashes for delta sync change detection.
+Not present in Path B providers (e.g. Plaid), which receive
+pre-computed changes from the provider and do not require snapshot
+diffing.
 
 | Field | Classification | Description |
 |-------|---------------|-------------|
@@ -162,10 +170,20 @@ transaction data is never persisted.
 
 ### 3.3 Transaction Changes
 
-Computed by `TransactionSyncAdapter` by comparing current transaction
-batches against stored snapshots. Each change is enriched with
-commitment proofs (RFC-0003) and an Ed25519 enclave signature
-(RFC-0004) before being streamed to the gRPC client.
+Transaction changes are produced in one of two ways depending on the
+provider (RFC-0002):
+
+- **Path A (date-range providers — Yapily, Fake):** Computed by
+  `TransactionSyncAdapter` by comparing current transaction batches
+  against stored content-hash snapshots.
+- **Path B (native sync providers — Plaid):** Produced directly by the
+  provider integration from Plaid's `/transactions/sync` response, which
+  returns pre-computed Added/Modified/Removed changes. No
+  `TransactionSyncAdapter` or `SnapshotStore` is involved.
+
+In both cases each change is enriched with commitment proofs (RFC-0003)
+and an Ed25519 enclave signature (RFC-0004) before being streamed to
+the gRPC client.
 
 | Change Type | Data |
 |-------------|------|
@@ -396,14 +414,14 @@ Attestation reports and enclave signatures do not contain PII or PFI:
 | Data Element | Classification | At Rest | In Transit | Store Location |
 |-------------|---------------|---------|-----------|----------------|
 | `installation_id` | Metadata | Yes | Yes (gRPC) | `consent_records` |
-| `consent_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index`, `snapshots` key |
+| `consent_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index`, `snapshots` key (Path A only) |
 | `bank_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index` key |
 | Consent status | Metadata | Yes | Yes (gRPC) | `consent_records` |
 | Provider tokens | Credentials | Yes | In memory | `consent_records` (`provider_data`) |
 | API keys | Credentials | No* | In memory | Configuration files only |
 | Transaction data | PFI | No | Yes (gRPC stream) | Memory only |
 | Account data | PFI | No | Yes (gRPC) | Memory only |
-| Content hashes | Opaque Hashes | Yes | No | `snapshots` |
+| Content hashes | Opaque Hashes | Yes (Path A only) | No | `snapshots` (Path A only) |
 | Verkle tree state | Opaque Hashes | Yes | No | `sync_state` |
 | Transaction changes | PFI | No | Yes (gRPC stream) | Memory only |
 | Ed25519 signatures | Cryptographic Material | No | Yes (gRPC stream) | Memory only |

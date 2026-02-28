@@ -1,50 +1,34 @@
-use bdp_core::account::Account;
-use bdp_core::integration::error::DomainError;
-use bdp_core::integration::LoadingOptions;
-use bdp_core::integration::{
-    transaction::After, AccountIntegration, BatchInfo, DataBatch, TransactionIntegration,
-};
+//! Plaid bank data provider — Path B (Native Sync) implementation.
+//!
+//! Implements the Plaid banking aggregator integration as a Path B
+//! provider per RFC-0002. Plaid's `/transactions/sync` endpoint returns
+//! pre-computed Added/Modified/Removed changes, so this provider
+//! implements [`TransactionSyncIntegration`] directly — bypassing
+//! `TransactionSyncAdapter` and eliminating the need for `SnapshotStore`.
+//!
+//! # Pipeline Architecture
+//!
+//! ```text
+//! PlaidIntegration (TransactionSyncIntegration)
+//!   → TransactionSyncCommitment (KZG proofs over Verkle tree)
+//!     → TransactionSyncProver (Ed25519 signing + TEE attestation)
+//!       → TransactionSyncOrchestrator (consent resolution, pagination)
+//! ```
+//!
+//! # Consent Flow
+//!
+//! Uses Plaid Hosted Link — the server creates a Plaid-hosted URL,
+//! the user completes authorization there, and Plaid redirects the user
+//! back to the server's callback endpoint. The server then exchanges
+//! the `public_token` for a permanent `access_token`.
 
 pub mod api_client;
 pub mod client;
+pub mod config;
+pub mod consent_callback_handler;
+pub(crate) mod cursor;
+pub mod integration;
 
 pub use client::PlaidClient;
-
-#[derive(Debug, Clone)]
-pub struct PlaidBatchInfo;
-impl BatchInfo for PlaidBatchInfo {
-    fn try_from_after(_after: After) -> Result<Self, DomainError> {
-        Ok(PlaidBatchInfo)
-    }
-}
-
-pub struct PlaidIntegration {
-    _client: PlaidClient,
-}
-
-impl PlaidIntegration {
-    pub fn new(client: PlaidClient) -> Self {
-        Self { _client: client }
-    }
-}
-
-impl TransactionIntegration for PlaidIntegration {
-    type BatchInfo = PlaidBatchInfo;
-    type Summary = bdp_core::integration::transaction::Cursor;
-
-    async fn load_batch(
-        &self,
-        _consent_id: &str,
-        _account_id: &str,
-        _consent_token: &str,
-        _loading_options: LoadingOptions<PlaidBatchInfo>,
-    ) -> Result<DataBatch<PlaidBatchInfo, Self::Summary>, DomainError> {
-        todo!()
-    }
-}
-
-impl AccountIntegration for PlaidIntegration {
-    async fn list_accounts(&self, _consent_token: &str) -> Result<Vec<Account>, DomainError> {
-        todo!()
-    }
-}
+pub use consent_callback_handler::{callback_router, PlaidCallbackHandler};
+pub use integration::{InstitutionMapping, PlaidBatchInfo, PlaidIntegration, PlaidProviderData};

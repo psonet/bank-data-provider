@@ -5,9 +5,18 @@ Salt Edge) to the Bank Data Provider service.
 
 Throughout the guide, replace `acme` with your provider name.
 
-> **Reference implementation:** The `bank-data-provider-fake` crate is a
-> fully working provider that you can use as a template. It implements all
-> three integration traits with deterministic test data.
+> **Reference implementations:**
+>
+> - **Path A (date-range):** `bdp-fake` and `bdp-yapily` — fully working
+>   providers using `TransactionIntegration` + `TransactionSyncAdapter` with
+>   snapshot-based delta sync. Use as a template for providers that return
+>   raw transaction lists.
+>
+> - **Path B (native sync):** `bdp-plaid` — fully working provider using
+>   `TransactionSyncIntegration` directly. Plaid's `/transactions/sync`
+>   endpoint returns pre-computed Added/Modified/Removed changes, so no
+>   `TransactionSyncAdapter` or `SnapshotStore` is needed. Use as a
+>   template for providers with a native sync endpoint.
 
 ---
 
@@ -913,9 +922,9 @@ responsible for producing correct Added/Modified/Removed items.
   - [ ] `TransactionSyncIntegration` (Path B: native sync, provider returns changes directly)
 - [ ] Callback handler (if redirect-based auth flow)
 - [ ] Configuration via HOCON with `KvStore` backend selection (in-memory / RocksDB)
-- [ ] Server binary wiring with `NamespaceConfig` + `ConsentStoreKv` / `SnapshotStoreKv` / `CommitmentStoreKv`:
-  - Path A: with `TransactionSyncAdapter` + `SnapshotStoreKv`
-  - Path B: integration passed directly to `TransactionSyncService`
+- [ ] Server binary wiring with `NamespaceConfig` + `ConsentStoreKv` / `CommitmentStoreKv`:
+  - Path A: additionally requires `SnapshotStoreKv` + `TransactionSyncAdapter` wrapping the integration
+  - Path B: integration passed directly to `TransactionSyncCommitment` (no `SnapshotStoreKv`, no `TransactionSyncAdapter`)
 - [ ] Unit tests for domain mapping
 - [ ] Integration tests with mocked HTTP API
 - [ ] End-to-end consent flow test

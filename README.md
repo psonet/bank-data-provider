@@ -382,8 +382,8 @@ contains only `transaction_id → content_hash` maps.
 
 | Crate | Description |
 |-------|-------------|
-| [`bdp-yapily`](implementations/bdp-yapily/) | Yapily bank aggregator integration |
-| [`bdp-plaid`](implementations/bdp-plaid/) | Plaid bank aggregator integration (WIP) |
+| [`bdp-yapily`](implementations/bdp-yapily/) | Yapily bank aggregator integration (Path A — date-range, snapshot diff) |
+| [`bdp-plaid`](implementations/bdp-plaid/) | Plaid bank aggregator integration (Path B — native sync via `/transactions/sync`) |
 | [`bdp-fake`](implementations/bdp-fake/) | Demo provider for development and testing |
 
 ### Tools

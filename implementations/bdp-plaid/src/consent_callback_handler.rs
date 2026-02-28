@@ -1,0 +1,632 @@
+//! HTTP callback handler for the Plaid Hosted Link consent redirect.
+//!
+//! After a user completes bank authorization via Plaid Hosted Link, Plaid
+//! redirects the user's browser to the server's callback URL
+//! (`completion_redirect_uri`). Unlike Yapily which includes the consent
+//! token in the redirect query params, Plaid's redirect does NOT include
+//! the `public_token`. The server must:
+//!
+//! 1. Call POST `/link/token/get` with the stored `link_token` to retrieve
+//!    the `public_token` and session metadata.
+//! 2. Call POST `/item/public_token/exchange` to obtain the permanent
+//!    `access_token`.
+//! 3. Update the consent record with the `access_token`, `item_id`, and
+//!    account information.
+//! 4. Validate the BIC against the institution selected by the user.
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use tracing::{info, warn};
+use volo_http::http::StatusCode;
+use volo_http::server::route::{get, Router};
+use volo_http::server::{IntoResponse, Redirect};
+use volo_http::utils::Extension;
+
+use bdp_core::consent::ConsentRecordStatus;
+use bdp_core::integration::error::DomainError;
+use bdp_core::ConsentStore;
+
+use crate::client::PlaidClient;
+use crate::integration::{InstitutionMapping, PlaidProviderData};
+
+// ── Callback result types ──────────────────────────────────────────────
+
+/// Result of successfully processing a Plaid callback.
+#[derive(Debug, Clone)]
+pub struct CallbackResult {
+    /// The internal consent ID that was established.
+    pub consent_id: String,
+    /// Redirect URL to send the user back to (if available).
+    pub redirect_url: Option<String>,
+    /// If the Link session failed.
+    pub link_error: Option<String>,
+}
+
+/// Outcome from callback processing, for the HTTP layer.
+#[derive(Debug)]
+pub enum CallbackOutcome {
+    /// Consent established — redirect the user to this URL.
+    Redirect { url: String },
+    /// Consent established but no redirect URL available.
+    Success { consent_id: String },
+    /// Callback processing failed.
+    Error { message: String },
+}
+
+/// Convert a callback handler result into an HTTP-layer outcome.
+fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> CallbackOutcome {
+    match result {
+        Ok(callback_result) => {
+            if let Some(link_error) = callback_result.link_error {
+                CallbackOutcome::Error {
+                    message: format!("Link session failed: {}", link_error),
+                }
+            } else if let Some(redirect_url) = callback_result.redirect_url {
+                let separator = if redirect_url.contains('?') { "&" } else { "?" };
+                let url = format!(
+                    "{}{}consent_id={}&status=authorized",
+                    redirect_url, separator, callback_result.consent_id
+                );
+                CallbackOutcome::Redirect { url }
+            } else {
+                CallbackOutcome::Success {
+                    consent_id: callback_result.consent_id,
+                }
+            }
+        }
+        Err(e) => CallbackOutcome::Error {
+            message: format!("Consent establishment failed: {}", e),
+        },
+    }
+}
+
+// ── PlaidCallbackHandler ──────────────────────────────────────────────
+
+/// Plaid-specific callback handler that processes Hosted Link redirects
+/// and exchanges tokens to establish consents.
+///
+/// Generic over the consent store type `S`, allowing both in-memory and
+/// RocksDB backends.
+///
+/// Unlike Yapily where the callback includes the consent token in query
+/// params, Plaid requires two additional API calls after the redirect:
+/// 1. `/link/token/get` — retrieve the `public_token` from the completed session
+/// 2. `/item/public_token/exchange` — exchange for permanent `access_token`
+pub struct PlaidCallbackHandler<S> {
+    client: Arc<PlaidClient>,
+    store: Arc<S>,
+    institution_mapping: Arc<InstitutionMapping>,
+}
+
+impl<S> PlaidCallbackHandler<S>
+where
+    S: ConsentStore<PlaidProviderData>,
+{
+    /// Create a new Plaid callback handler.
+    pub fn new(
+        client: Arc<PlaidClient>,
+        store: Arc<S>,
+        institution_mapping: Arc<InstitutionMapping>,
+    ) -> Self {
+        Self {
+            client,
+            store,
+            institution_mapping,
+        }
+    }
+
+    /// Process a Plaid Hosted Link callback.
+    ///
+    /// Flow:
+    /// 1. Find ALL pending consents (those with a stored link_token)
+    /// 2. For each pending consent, call `/link/token/get` to check status
+    /// 3. If completed, exchange the public_token for an access_token
+    /// 4. Update the consent record with access_token and mark as Authorized
+    /// 5. Validate BIC against the institution selected by the user
+    pub async fn process_callback(&self) -> Result<CallbackResult, DomainError> {
+        info!("Processing Plaid Hosted Link callback");
+
+        // Find a pending consent with a link_token
+        let mut record = self
+            .store
+            .find_by(|r| {
+                r.status == ConsentRecordStatus::AwaitingAuthorization
+                    && r.provider_data.link_token.is_some()
+            })
+            .await?
+            .ok_or_else(|| DomainError::ConsentNotFound {
+                consent_id: "no pending consent with link_token".into(),
+            })?;
+
+        let link_token = record
+            .provider_data
+            .link_token
+            .as_ref()
+            .expect("checked above")
+            .clone();
+
+        // 1. Call /link/token/get to retrieve session metadata
+        let link_response = self.client.link_token_get(&link_token).await.map_err(|e| {
+            DomainError::ProviderError {
+                message: format!("Failed to get link token status: {e}"),
+            }
+        })?;
+
+        let metadata = &link_response.metadata;
+
+        // Check if the Link session completed
+        let status = metadata.status.as_deref().unwrap_or("unknown");
+        if status != "connected" && status != "requires_credentials" {
+            warn!(status, "Plaid Link session not completed");
+            return Ok(CallbackResult {
+                consent_id: record.consent_id.clone(),
+                redirect_url: Some(record.redirect_url.clone()),
+                link_error: Some(format!("Link session status: {status}")),
+            });
+        }
+
+        let public_token =
+            metadata
+                .public_token
+                .as_deref()
+                .ok_or_else(|| DomainError::ProviderError {
+                    message: "Link session completed but no public_token available".into(),
+                })?;
+
+        // 2. Exchange public_token for access_token
+        let exchange = self
+            .client
+            .exchange_public_token(public_token)
+            .await
+            .map_err(|e| DomainError::ProviderError {
+                message: format!("Failed to exchange public token: {e}"),
+            })?;
+
+        // 3. Update provider data
+        record.provider_data.access_token = Some(exchange.access_token);
+        record.provider_data.item_id = Some(exchange.item_id);
+        record.provider_data.link_token = None; // Clear for data minimization
+
+        // Populate institution_id and accounts from metadata
+        if let Some(ref inst) = metadata.institution {
+            record.provider_data.institution_id = Some(inst.institution_id.clone());
+
+            // Validate BIC: check if the selected institution matches our mapping
+            if let Some(actual_bic) = self.institution_mapping.get_bic(&inst.institution_id) {
+                if record.provider_data.bic.as_deref() != Some(actual_bic) {
+                    warn!(
+                        expected_bic = ?record.provider_data.bic,
+                        actual_bic = %actual_bic,
+                        institution_id = %inst.institution_id,
+                        "BIC changed after Plaid Link (user selected different bank)",
+                    );
+                    record.provider_data.bic = Some(actual_bic.to_string());
+                }
+            }
+        }
+
+        record.provider_data.available_account_ids =
+            metadata.accounts.iter().map(|a| a.id.clone()).collect();
+
+        // 4. Mark as Authorized
+        let consent_id = record.consent_id.clone();
+        let redirect_url = Some(record.redirect_url.clone());
+        record.status = ConsentRecordStatus::Authorized;
+        record.updated_at = Utc::now();
+        self.store.update(record).await?;
+
+        info!(%consent_id, "Plaid consent authorized via callback");
+
+        Ok(CallbackResult {
+            consent_id,
+            redirect_url,
+            link_error: None,
+        })
+    }
+}
+
+// ── HTTP Router ─────────────────────────────────────────────────────────
+
+/// Shared state for the callback HTTP handler.
+pub struct CallbackState<S> {
+    pub handler: Arc<PlaidCallbackHandler<S>>,
+}
+
+/// Creates a volo-http `Router` for the consent callback endpoint.
+///
+/// The router handles `GET /callback` — the Plaid Hosted Link
+/// `completion_redirect_uri`.
+pub fn callback_router<S>(handler: Arc<PlaidCallbackHandler<S>>) -> Router
+where
+    S: ConsentStore<PlaidProviderData> + 'static,
+{
+    let state = Arc::new(CallbackState { handler });
+
+    Router::new()
+        .route("/callback", get(handle_callback::<S>))
+        .layer(Extension(state))
+}
+
+/// Handler for the `GET /callback` endpoint.
+///
+/// Processes the Plaid Hosted Link redirect, exchanges tokens, and returns:
+/// - **302 Found** redirect to the `redirect_url` on success
+/// - **400 Bad Request** if establishment fails
+/// - **200 OK** with a text body if consent is established but no redirect URL
+async fn handle_callback<S>(Extension(state): Extension<Arc<CallbackState<S>>>) -> impl IntoResponse
+where
+    S: ConsentStore<PlaidProviderData> + 'static,
+{
+    let result = state.handler.process_callback().await;
+    let outcome = resolve_callback_outcome(result);
+
+    match outcome {
+        CallbackOutcome::Redirect { ref url } => {
+            info!("Callback completed, redirecting user");
+            Redirect::found(url).into_response()
+        }
+        CallbackOutcome::Success { ref consent_id } => {
+            info!(%consent_id, "Callback completed, no redirect URL");
+            (
+                StatusCode::OK,
+                format!("Consent {} established successfully.", consent_id),
+            )
+                .into_response()
+        }
+        CallbackOutcome::Error { ref message } => {
+            warn!(%message, "Callback resulted in error");
+            (StatusCode::BAD_REQUEST, message.clone()).into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::HashMap;
+
+    use chrono::Utc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
+    use bdp_integration::error::DomainError;
+    use bdp_kv_store::NamespaceConfig;
+    use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
+    use bdp_store::ConsentStoreKv;
+
+    use crate::client::PlaidClient;
+    use crate::config::InstitutionMappingEntry;
+    use crate::integration::{InstitutionMapping, PlaidProviderData};
+
+    type TestStore = ConsentStoreKv<InMemoryNamespace>;
+
+    /// Create an in-memory consent store for tests.
+    fn make_store() -> TestStore {
+        let backend = InMemoryBackend::open(&[
+            NamespaceConfig::new("consent_records"),
+            NamespaceConfig::new("pending_index"),
+        ]);
+        ConsentStoreKv::new(
+            backend.namespace("consent_records"),
+            backend.namespace("pending_index"),
+        )
+    }
+
+    /// Create a pending consent record with the given BIC.
+    fn make_pending_record(
+        consent_id: &str,
+        bic: Option<&str>,
+    ) -> ConsentRecord<PlaidProviderData> {
+        ConsentRecord {
+            consent_id: consent_id.to_string(),
+            bank_id: bic.unwrap_or("UNKNOWN").to_string(),
+            installation_id: "inst-1".to_string(),
+            status: ConsentRecordStatus::AwaitingAuthorization,
+            redirect_url: "https://app.example.com/done".to_string(),
+            error_detail: None,
+            provider_data: PlaidProviderData {
+                access_token: None,
+                item_id: None,
+                link_token: Some("link-sandbox-abc".to_string()),
+                client_user_id: "inst-1".to_string(),
+                institution_id: None,
+                available_account_ids: Vec::new(),
+                bic: bic.map(String::from),
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Mount the standard /link/token/get mock returning the given institution_id.
+    async fn mount_link_token_get(server: &MockServer, institution_id: &str) {
+        Mock::given(method("POST"))
+            .and(path("/link/token/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "status": "connected",
+                    "public_token": "public-sandbox-xyz",
+                    "institution": {
+                        "institution_id": institution_id,
+                        "name": "Test Bank"
+                    },
+                    "accounts": [
+                        { "id": "acct-1", "name": "Checking", "official_name": null, "mask": "1234" }
+                    ]
+                }
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Mount the standard /item/public_token/exchange mock.
+    async fn mount_exchange(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/item/public_token/exchange"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "access-sandbox-new-token",
+                "item_id": "item-sandbox-123"
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Build an institution mapping from a list of (BIC, institution_id) pairs.
+    fn make_mapping(entries: &[(&str, &str)]) -> Arc<InstitutionMapping> {
+        let mut map = HashMap::new();
+        for (bic, inst_id) in entries {
+            map.insert(
+                bic.to_string(),
+                InstitutionMappingEntry {
+                    institution_id: inst_id.to_string(),
+                    name: None,
+                },
+            );
+        }
+        Arc::new(InstitutionMapping::new(map))
+    }
+
+    // ── Happy path ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_callback_happy_path_bic_matches() {
+        let server = MockServer::start().await;
+        mount_link_token_get(&server, "ins_3").await;
+        mount_exchange(&server).await;
+
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-1", Some("DEUTDEFF"));
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
+
+        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        let result = handler.process_callback().await.unwrap();
+
+        assert_eq!(result.consent_id, "consent-1");
+        assert!(result.link_error.is_none());
+
+        // Verify the consent is now Authorized with the correct data
+        let updated: ConsentRecord<PlaidProviderData> =
+            store.get_by_id("consent-1").await.unwrap().unwrap();
+        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(
+            updated.provider_data.access_token.as_deref(),
+            Some("access-sandbox-new-token")
+        );
+        assert_eq!(
+            updated.provider_data.item_id.as_deref(),
+            Some("item-sandbox-123")
+        );
+        assert!(
+            updated.provider_data.link_token.is_none(),
+            "link_token should be cleared after exchange"
+        );
+        assert_eq!(
+            updated.provider_data.bic.as_deref(),
+            Some("DEUTDEFF"),
+            "BIC should remain unchanged when matching"
+        );
+    }
+
+    // ── BIC mismatch: user selected different bank ────────────────
+
+    #[tokio::test]
+    async fn test_callback_bic_mismatch_updates_to_plaid_value() {
+        let server = MockServer::start().await;
+        // Plaid reports institution "ins_5" (mapped to COBADEFF),
+        // but the client initialized with BIC "DEUTDEFF" (mapped to ins_3).
+        mount_link_token_get(&server, "ins_5").await;
+        mount_exchange(&server).await;
+
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-mismatch", Some("DEUTDEFF"));
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[("DEUTDEFF", "ins_3"), ("COBADEFF", "ins_5")]);
+
+        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        let result = handler.process_callback().await.unwrap();
+
+        assert_eq!(result.consent_id, "consent-mismatch");
+        assert!(result.link_error.is_none());
+
+        // BIC should be updated to the one from Plaid's institution mapping
+        let updated: ConsentRecord<PlaidProviderData> =
+            store.get_by_id("consent-mismatch").await.unwrap().unwrap();
+        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(
+            updated.provider_data.bic.as_deref(),
+            Some("COBADEFF"),
+            "BIC should be updated to match the Plaid-reported institution"
+        );
+        assert_eq!(
+            updated.provider_data.institution_id.as_deref(),
+            Some("ins_5"),
+            "institution_id should reflect what Plaid reported"
+        );
+    }
+
+    // ── BIC mismatch: institution not in mapping ──────────────────
+
+    #[tokio::test]
+    async fn test_callback_unknown_institution_keeps_original_bic() {
+        let server = MockServer::start().await;
+        // Plaid reports institution "ins_99" which is NOT in our mapping
+        mount_link_token_get(&server, "ins_99").await;
+        mount_exchange(&server).await;
+
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-unknown-inst", Some("DEUTDEFF"));
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
+
+        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        let result = handler.process_callback().await.unwrap();
+
+        assert!(result.link_error.is_none());
+
+        let updated: ConsentRecord<PlaidProviderData> = store
+            .get_by_id("consent-unknown-inst")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        // BIC stays as original since we can't reverse-map ins_99
+        assert_eq!(
+            updated.provider_data.bic.as_deref(),
+            Some("DEUTDEFF"),
+            "BIC should remain unchanged when Plaid institution is not in mapping"
+        );
+        assert_eq!(
+            updated.provider_data.institution_id.as_deref(),
+            Some("ins_99"),
+            "institution_id should still be set from Plaid"
+        );
+    }
+
+    // ── No pending consent ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_callback_no_pending_consent_returns_error() {
+        let server = MockServer::start().await;
+        let store = Arc::new(make_store());
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[]);
+
+        let handler = PlaidCallbackHandler::new(client, store, mapping);
+        let result = handler.process_callback().await;
+
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DomainError::ConsentNotFound { .. } => {}
+            other => panic!("Expected ConsentNotFound, got: {other:?}"),
+        }
+    }
+
+    // ── Link session not completed ────────────────────────────────
+
+    #[tokio::test]
+    async fn test_callback_link_session_not_completed() {
+        let server = MockServer::start().await;
+
+        // Return a Link session with status "abandoned"
+        Mock::given(method("POST"))
+            .and(path("/link/token/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "status": "abandoned",
+                    "accounts": []
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-abandoned", None);
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[]);
+
+        let handler = PlaidCallbackHandler::new(client, store, mapping);
+        let result = handler.process_callback().await.unwrap();
+
+        assert!(
+            result.link_error.is_some(),
+            "Should report link_error for abandoned session"
+        );
+        assert!(result.link_error.unwrap().contains("abandoned"));
+    }
+
+    // ── link_token cleared after exchange (data minimization) ─────
+
+    #[tokio::test]
+    async fn test_callback_clears_link_token_after_exchange() {
+        let server = MockServer::start().await;
+        mount_link_token_get(&server, "ins_3").await;
+        mount_exchange(&server).await;
+
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-clear-token", Some("DEUTDEFF"));
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
+
+        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        handler.process_callback().await.unwrap();
+
+        let updated: ConsentRecord<PlaidProviderData> = store
+            .get_by_id("consent-clear-token")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            updated.provider_data.link_token.is_none(),
+            "link_token must be cleared after successful exchange for data minimization"
+        );
+    }
+
+    // ── Accounts populated after callback ─────────────────────────
+
+    #[tokio::test]
+    async fn test_callback_populates_available_accounts() {
+        let server = MockServer::start().await;
+        mount_link_token_get(&server, "ins_3").await;
+        mount_exchange(&server).await;
+
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-accounts", Some("DEUTDEFF"));
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
+
+        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        handler.process_callback().await.unwrap();
+
+        let updated: ConsentRecord<PlaidProviderData> =
+            store.get_by_id("consent-accounts").await.unwrap().unwrap();
+        assert_eq!(updated.provider_data.available_account_ids, vec!["acct-1"]);
+    }
+}

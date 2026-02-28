@@ -1,0 +1,913 @@
+//! Plaid provider integration implementing consent, account, and
+//! transaction sync traits.
+//!
+//! `PlaidIntegration` is a **Path B (Native Sync) provider** per
+//! RFC-0002: it implements [`TransactionSyncIntegration`] directly,
+//! producing `TransactionChange` items from Plaid's `/transactions/sync`
+//! endpoint. This bypasses `TransactionSyncAdapter` and eliminates the
+//! need for `SnapshotStore`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use chrono::{NaiveDate, Utc};
+use tracing::{debug, info, warn};
+
+use bdp_integration::account::Account;
+use bdp_integration::consent::{
+    ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult, ConsentRefreshResult,
+};
+use bdp_integration::error::DomainError;
+use bdp_integration::transaction::{
+    After, Cursor, Transaction, TransactionChange, TransactionStatus,
+};
+use bdp_integration::types::Money;
+use bdp_integration::{
+    AccountIntegration, BatchInfo, BatchLoadingState, ChangeBatch, ConsentIntegration,
+    LoadingOptions, TransactionSyncIntegration,
+};
+
+use crate::client::{PlaidClient, PlaidError, PlaidTransaction};
+use crate::config::{InstitutionMappingEntry, PlaidConfig};
+use crate::cursor::PlaidCursorState;
+
+/// Maximum number of transactions to fetch per sync page.
+const SYNC_PAGE_COUNT: i32 = 100;
+
+// ── Provider data ─────────────────────────────────────────────────────
+
+/// Plaid-specific data stored alongside each consent record.
+///
+/// Persisted via the consent store and used across the consent lifecycle.
+/// Sensitive fields (`access_token`, `link_token`) are redacted in the
+/// `Debug` implementation to prevent credential leakage in logs.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PlaidProviderData {
+    /// Permanent access token obtained after public_token exchange.
+    pub access_token: Option<String>,
+    /// Plaid Item ID associated with this consent.
+    pub item_id: Option<String>,
+    /// The link_token created during initialization. Stored so the
+    /// callback handler can call `/link/token/get` to retrieve the
+    /// public_token after the user completes Hosted Link.
+    /// Cleared after successful exchange (data minimization).
+    pub link_token: Option<String>,
+    /// Maps to `installation_id` — used as Plaid's `client_user_id`.
+    pub client_user_id: String,
+    /// Plaid institution ID selected by the user (populated after callback).
+    pub institution_id: Option<String>,
+    /// Account IDs available on this Item (populated after callback).
+    pub available_account_ids: Vec<String>,
+    /// BIC resolved from the institution_mapping config. Set during
+    /// initialize() and validated/updated during callback processing.
+    pub bic: Option<String>,
+}
+
+impl std::fmt::Debug for PlaidProviderData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaidProviderData")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("item_id", &self.item_id)
+            .field(
+                "link_token",
+                &self.link_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_user_id", &self.client_user_id)
+            .field("institution_id", &self.institution_id)
+            .field("available_account_ids", &self.available_account_ids)
+            .field("bic", &self.bic)
+            .finish()
+    }
+}
+
+// ── Batch info ────────────────────────────────────────────────────────
+
+/// Pagination state for Plaid transaction sync.
+///
+/// Carries the Plaid sync cursor and the request scope (consent_id,
+/// account_id) for validation across pages.
+#[derive(Debug, Clone)]
+pub struct PlaidBatchInfo {
+    /// The Plaid `/transactions/sync` cursor. `None` for initial sync.
+    pub(crate) plaid_cursor: Option<String>,
+    /// Consent ID this sync belongs to.
+    pub(crate) consent_id: String,
+    /// Account ID this sync is scoped to.
+    pub(crate) account_id: String,
+}
+
+impl BatchInfo for PlaidBatchInfo {
+    fn try_from_after(after: After) -> Result<Self, DomainError> {
+        match after {
+            After::Cursor(cursor) => {
+                let state = PlaidCursorState::decode(&cursor)?;
+                Ok(PlaidBatchInfo {
+                    plaid_cursor: Some(state.plaid_cursor),
+                    consent_id: state.consent_id,
+                    account_id: state.account_id,
+                })
+            }
+            After::StartDate(_) => Ok(PlaidBatchInfo {
+                plaid_cursor: None,
+                consent_id: String::new(),
+                account_id: String::new(),
+            }),
+        }
+    }
+}
+
+// ── Institution mapping ───────────────────────────────────────────────
+
+/// Maps BIC codes to Plaid institution IDs.
+///
+/// Same pattern as Yapily's `InstitutionMapping`.
+pub struct InstitutionMapping {
+    bic_to_entry: HashMap<String, InstitutionMappingEntry>,
+    institution_id_to_bic: HashMap<String, String>,
+}
+
+impl InstitutionMapping {
+    /// Create a new mapping from the configuration.
+    pub fn new(entries: HashMap<String, InstitutionMappingEntry>) -> Self {
+        let institution_id_to_bic: HashMap<String, String> = entries
+            .iter()
+            .map(|(bic, entry)| (entry.institution_id.clone(), bic.clone()))
+            .collect();
+
+        Self {
+            bic_to_entry: entries,
+            institution_id_to_bic,
+        }
+    }
+
+    /// Look up the Plaid institution_id for a BIC.
+    pub fn get_institution_id(&self, bic: &str) -> Option<&str> {
+        self.bic_to_entry
+            .get(bic)
+            .map(|e| e.institution_id.as_str())
+    }
+
+    /// Reverse lookup: find the BIC for a Plaid institution_id.
+    pub fn get_bic(&self, institution_id: &str) -> Option<&str> {
+        self.institution_id_to_bic
+            .get(institution_id)
+            .map(|s| s.as_str())
+    }
+
+    /// Check if a BIC is mapped.
+    pub fn contains_bic(&self, bic: &str) -> bool {
+        self.bic_to_entry.contains_key(bic)
+    }
+}
+
+// ── PlaidIntegration ──────────────────────────────────────────────────
+
+/// Plaid provider integration (Path B — Native Sync).
+///
+/// Implements:
+/// - [`ConsentIntegration`] — Plaid Hosted Link consent flow
+/// - [`AccountIntegration`] — Plaid `/accounts/get`
+/// - [`TransactionSyncIntegration`] — Plaid `/transactions/sync` (Path B)
+pub struct PlaidIntegration {
+    client: Arc<PlaidClient>,
+    config: PlaidConfig,
+    institution_mapping: Arc<InstitutionMapping>,
+}
+
+impl PlaidIntegration {
+    /// Create a new Plaid integration.
+    pub fn new(
+        client: Arc<PlaidClient>,
+        config: PlaidConfig,
+        institution_mapping: Arc<InstitutionMapping>,
+    ) -> Self {
+        Self {
+            client,
+            config,
+            institution_mapping,
+        }
+    }
+}
+
+// ── ConsentIntegration ────────────────────────────────────────────────
+
+impl ConsentIntegration for PlaidIntegration {
+    type ProviderData = PlaidProviderData;
+
+    fn initialize(
+        &self,
+        bank_id: &str,
+        installation_id: &str,
+        redirect_url: &str,
+        locale: &str,
+    ) -> impl std::future::Future<Output = Result<(ConsentInitResult, PlaidProviderData), DomainError>>
+           + Send {
+        let client = Arc::clone(&self.client);
+        let config = self.config.clone();
+        let institution_mapping = Arc::clone(&self.institution_mapping);
+        let bank_id = bank_id.to_string();
+        let installation_id = installation_id.to_string();
+        // redirect_url not used: Plaid Hosted Link uses callback_url from config
+        let _ = redirect_url;
+        let locale = locale.to_string();
+
+        async move {
+            // Resolve BIC to institution_id
+            let institution_id = institution_mapping.get_institution_id(&bank_id);
+            if institution_id.is_none() && !institution_mapping.bic_to_entry.is_empty() {
+                return Err(DomainError::BankNotSupported {
+                    bank_id: bank_id.clone(),
+                });
+            }
+
+            let language = if locale.is_empty() {
+                &config.language
+            } else {
+                &locale
+            };
+
+            let response = client
+                .create_link_token(
+                    &installation_id,
+                    &["transactions"],
+                    &[&config.country_code],
+                    language,
+                    institution_id,
+                    config.webhook_url.as_deref(),
+                    Some(&config.callback_url),
+                    None,
+                )
+                .await
+                .map_err(plaid_to_domain)?;
+
+            let authorization_url = response
+                .hosted_link_url
+                .unwrap_or_else(|| response.link_token.clone());
+
+            let consent_id = uuid::Uuid::new_v4().to_string();
+
+            let provider_data = PlaidProviderData {
+                access_token: None,
+                item_id: None,
+                link_token: Some(response.link_token),
+                client_user_id: installation_id,
+                institution_id: institution_id.map(String::from),
+                available_account_ids: Vec::new(),
+                bic: if institution_mapping.contains_bic(&bank_id) {
+                    Some(bank_id.clone())
+                } else {
+                    None
+                },
+            };
+
+            info!(
+                %consent_id,
+                bank_id = %bank_id,
+                "Plaid consent initialized via Hosted Link",
+            );
+
+            Ok((
+                ConsentInitResult {
+                    consent_id,
+                    authorization_url,
+                    url_expiration: Some(response.expiration),
+                },
+                provider_data,
+            ))
+        }
+    }
+
+    fn refresh_consent_status(
+        &self,
+        provider_data: &PlaidProviderData,
+    ) -> impl std::future::Future<
+        Output = Result<ConsentRefreshResult<PlaidProviderData>, DomainError>,
+    > + Send {
+        let client = Arc::clone(&self.client);
+        let provider_data = provider_data.clone();
+
+        async move {
+            let access_token = match provider_data.access_token.as_deref() {
+                Some(token) => token,
+                None => {
+                    // No access token yet — consent is still pending
+                    return Ok(ConsentRefreshResult {
+                        status: ConsentRecordStatus::AwaitingAuthorization,
+                        provider_data,
+                        error_detail: None,
+                    });
+                }
+            };
+
+            let response = client
+                .item_get(access_token)
+                .await
+                .map_err(plaid_to_domain)?;
+
+            match response.item.error {
+                None => Ok(ConsentRefreshResult {
+                    status: ConsentRecordStatus::Authorized,
+                    provider_data,
+                    error_detail: None,
+                }),
+                Some(err) => {
+                    let (status, detail) = match err.error_code.as_str() {
+                        "ITEM_LOGIN_REQUIRED" => (
+                            ConsentRecordStatus::Expired,
+                            format!("Re-authentication required: {}", err.error_message),
+                        ),
+                        "ITEM_LOCKED" | "ACCESS_NOT_GRANTED" => (
+                            ConsentRecordStatus::Error,
+                            format!("{}: {}", err.error_code, err.error_message),
+                        ),
+                        _ => (
+                            ConsentRecordStatus::Error,
+                            format!("{}: {}", err.error_code, err.error_message),
+                        ),
+                    };
+
+                    Ok(ConsentRefreshResult {
+                        status,
+                        provider_data,
+                        error_detail: Some(detail),
+                    })
+                }
+            }
+        }
+    }
+
+    fn revoke(
+        &self,
+        provider_data: &PlaidProviderData,
+    ) -> impl std::future::Future<Output = Result<(), DomainError>> + Send {
+        let client = Arc::clone(&self.client);
+        let provider_data = provider_data.clone();
+
+        async move {
+            let access_token = provider_data.access_token.as_deref().ok_or_else(|| {
+                DomainError::InvalidRequest {
+                    message: "Cannot revoke consent without access_token".into(),
+                }
+            })?;
+
+            client
+                .item_remove(access_token)
+                .await
+                .map_err(plaid_to_domain)?;
+
+            info!(item_id = ?provider_data.item_id, "Plaid Item removed");
+            Ok(())
+        }
+    }
+
+    fn recover(
+        &self,
+        provider_data: &PlaidProviderData,
+        locale: &str,
+    ) -> impl std::future::Future<Output = Result<ConsentRecoverResult, DomainError>> + Send {
+        let client = Arc::clone(&self.client);
+        let config = self.config.clone();
+        let provider_data = provider_data.clone();
+        let locale = locale.to_string();
+
+        async move {
+            let access_token = provider_data.access_token.as_deref().ok_or_else(|| {
+                DomainError::InvalidRequest {
+                    message: "Cannot recover consent without access_token".into(),
+                }
+            })?;
+
+            let language = if locale.is_empty() {
+                &config.language
+            } else {
+                &locale
+            };
+
+            // Create link token in update mode (passing existing access_token)
+            let response = client
+                .create_link_token(
+                    &provider_data.client_user_id,
+                    &[], // no products needed in update mode
+                    &[&config.country_code],
+                    language,
+                    None,
+                    config.webhook_url.as_deref(),
+                    Some(&config.callback_url),
+                    Some(access_token),
+                )
+                .await
+                .map_err(plaid_to_domain)?;
+
+            let consent_id = uuid::Uuid::new_v4().to_string();
+            let authorization_url = response
+                .hosted_link_url
+                .unwrap_or_else(|| response.link_token.clone());
+
+            info!(
+                client_user_id = %provider_data.client_user_id,
+                "Plaid consent recovery initiated (update mode)",
+            );
+
+            Ok(ConsentRecoverResult {
+                consent_id,
+                authorization_url,
+                url_expiration: Some(response.expiration),
+            })
+        }
+    }
+
+    fn consent_access_token(&self, provider_data: &PlaidProviderData) -> Option<String> {
+        provider_data.access_token.clone()
+    }
+}
+
+// ── AccountIntegration ────────────────────────────────────────────────
+
+impl AccountIntegration for PlaidIntegration {
+    fn list_accounts(
+        &self,
+        consent_token: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<Account>, DomainError>> + Send {
+        let client = Arc::clone(&self.client);
+        let consent_token = consent_token.to_string();
+
+        async move {
+            let response = client
+                .accounts_get(&consent_token)
+                .await
+                .map_err(plaid_to_domain)?;
+
+            let accounts = response
+                .accounts
+                .into_iter()
+                .map(|a| Account {
+                    id: a.account_id,
+                    name: Some(a.name),
+                    official_name: a.official_name,
+                    mask: a.mask,
+                    urn: None, // Plaid does not expose IBAN
+                })
+                .collect();
+
+            Ok(accounts)
+        }
+    }
+}
+
+// ── TransactionSyncIntegration (Path B) ───────────────────────────────
+
+impl TransactionSyncIntegration for PlaidIntegration {
+    type BatchInfo = PlaidBatchInfo;
+    type Change = TransactionChange;
+    type Summary = Cursor;
+
+    fn load_changes(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: LoadingOptions<PlaidBatchInfo>,
+    ) -> impl std::future::Future<
+        Output = Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>,
+    > + Send {
+        let client = Arc::clone(&self.client);
+        let consent_id = consent_id.to_string();
+        let account_id = account_id.to_string();
+        let consent_token = consent_token.to_string();
+
+        async move {
+            let batch_info = options.batch_info;
+
+            // Validate cursor scope if resuming from a cursor
+            if batch_info.plaid_cursor.is_some()
+                && (!batch_info.consent_id.is_empty() || !batch_info.account_id.is_empty())
+            {
+                if batch_info.consent_id != consent_id || batch_info.account_id != account_id {
+                    return Err(DomainError::InvalidCursor {
+                        message: format!(
+                            "Cursor scope does not match request: cursor({}/{}) vs request({}/{})",
+                            batch_info.consent_id, batch_info.account_id, consent_id, account_id,
+                        ),
+                    });
+                }
+            }
+
+            // Call Plaid /transactions/sync
+            let sync_response = client
+                .transactions_sync(
+                    &consent_token,
+                    batch_info.plaid_cursor.as_deref(),
+                    Some(SYNC_PAGE_COUNT),
+                )
+                .await
+                .map_err(|e| {
+                    if e.is_item_login_required() {
+                        DomainError::ProviderError {
+                            message: "ITEM_LOGIN_REQUIRED: user must re-authenticate".into(),
+                        }
+                    } else {
+                        plaid_to_domain(e)
+                    }
+                })?;
+
+            debug!(
+                added = sync_response.added.len(),
+                modified = sync_response.modified.len(),
+                removed = sync_response.removed.len(),
+                has_more = sync_response.has_more,
+                "Plaid sync page received",
+            );
+
+            // BIC is not populated per-transaction (same as Yapily's api_to_domain).
+            // The BIC is stored in PlaidProviderData.bic at the consent level and
+            // load_changes does not have access to provider_data — only consent_token.
+            let bic = String::new();
+
+            // Convert Plaid changes to domain TransactionChange, filtering by account_id
+            let mut changes = Vec::new();
+
+            for tx in &sync_response.added {
+                if tx.account_id == account_id {
+                    changes.push(TransactionChange::Added(plaid_transaction_to_domain(
+                        tx, &bic,
+                    )?));
+                }
+            }
+
+            for tx in &sync_response.modified {
+                if tx.account_id == account_id {
+                    changes.push(TransactionChange::Modified(plaid_transaction_to_domain(
+                        tx, &bic,
+                    )?));
+                }
+            }
+
+            for removed in &sync_response.removed {
+                // Removed transactions don't have account_id, so include all
+                changes.push(TransactionChange::Removed {
+                    id: removed.transaction_id.clone(),
+                });
+            }
+
+            // Determine pagination state
+            let state = if sync_response.has_more {
+                BatchLoadingState::HasMore(PlaidBatchInfo {
+                    plaid_cursor: Some(sync_response.next_cursor),
+                    consent_id: consent_id.clone(),
+                    account_id: account_id.clone(),
+                })
+            } else {
+                let cursor_state = PlaidCursorState::new(
+                    sync_response.next_cursor,
+                    consent_id.clone(),
+                    account_id.clone(),
+                );
+                BatchLoadingState::Finished(cursor_state.encode())
+            };
+
+            Ok(ChangeBatch { changes, state })
+        }
+    }
+}
+
+// ── Transaction mapping ───────────────────────────────────────────────
+
+/// Convert a Plaid transaction to the domain `Transaction` model.
+///
+/// Maps:
+/// - `date` → `settlement_date` (YYYY-MM-DD parsed to DateTime<Utc>)
+/// - `authorized_date` → `initiation_date`
+/// - `pending` → `TransactionStatus` and `is_mutable`
+/// - `amount` → `Money` (Plaid uses positive for debits)
+fn plaid_transaction_to_domain(
+    tx: &PlaidTransaction,
+    bic: &str,
+) -> Result<Transaction, DomainError> {
+    let status = if tx.pending {
+        TransactionStatus::TransactionStatusPending
+    } else {
+        TransactionStatus::TransactionStatusPosted
+    };
+
+    let currency_code = tx
+        .iso_currency_code
+        .as_deref()
+        .or(tx.unofficial_currency_code.as_deref())
+        .unwrap_or("USD");
+
+    let amount: Money = (tx.amount.abs(), currency_code.to_string())
+        .try_into()
+        .map_err(|e: anyhow::Error| DomainError::Internal {
+            message: format!("Failed to parse transaction amount: {e}"),
+        })?;
+
+    let settlement_date = parse_date(&tx.date)?;
+    let initiation_date = tx.authorized_date.as_deref().map(parse_date).transpose()?;
+
+    // Plaid native sync: all transactions are mutable since the provider
+    // manages change tracking via cursors.
+    let is_mutable = true;
+
+    // Determine if this is a spending transaction
+    let is_spending = tx
+        .personal_finance_category
+        .as_ref()
+        .map(|c| !c.primary.eq_ignore_ascii_case("INCOME"))
+        .unwrap_or(false);
+
+    Ok(Transaction::new(
+        tx.transaction_id.clone(),
+        bic.to_string(),
+        amount,
+        initiation_date,
+        Some(settlement_date),
+        tx.name.clone(),
+        status,
+        is_spending,
+        is_mutable,
+    ))
+}
+
+/// Parse a date string (YYYY-MM-DD) into a DateTime<Utc>.
+fn parse_date(date_str: &str) -> Result<chrono::DateTime<Utc>, DomainError> {
+    let date =
+        NaiveDate::parse_from_str(date_str, "%Y-%m-%d").map_err(|e| DomainError::Internal {
+            message: format!("Failed to parse date '{date_str}': {e}"),
+        })?;
+
+    Ok(date
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is valid")
+        .and_utc())
+}
+
+// ── Error mapping ─────────────────────────────────────────────────────
+
+/// Map a [`PlaidError`] to a [`DomainError`] with sanitized messages.
+///
+/// Ensures that sensitive information (access tokens, client secrets)
+/// is not leaked through error messages.
+fn plaid_to_domain(err: PlaidError) -> DomainError {
+    match err {
+        PlaidError::Api {
+            error_type,
+            error_code,
+            message,
+            ..
+        } => DomainError::ProviderError {
+            message: format!("Plaid {error_type}/{error_code}: {message}"),
+        },
+        PlaidError::Transport(e) => DomainError::ProviderError {
+            message: format!("Plaid API transport error: {e}"),
+        },
+        PlaidError::Deserialization(msg) => DomainError::Internal {
+            message: format!("Plaid response deserialization error: {msg}"),
+        },
+        PlaidError::RateLimited => DomainError::ProviderError {
+            message: "Plaid API rate limit exceeded".into(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::PersonalFinanceCategory;
+
+    /// Create a test PlaidTransaction with sensible defaults.
+    fn make_tx(id: &str, amount: f64, pending: bool) -> PlaidTransaction {
+        PlaidTransaction {
+            transaction_id: id.to_string(),
+            account_id: "acct-1".to_string(),
+            amount,
+            iso_currency_code: Some("USD".to_string()),
+            unofficial_currency_code: None,
+            date: "2025-01-15".to_string(),
+            authorized_date: Some("2025-01-14".to_string()),
+            name: "Coffee Shop".to_string(),
+            pending,
+            pending_transaction_id: None,
+            merchant_name: Some("Starbucks".to_string()),
+            personal_finance_category: Some(PersonalFinanceCategory {
+                primary: "FOOD_AND_DRINK".to_string(),
+                detailed: "FOOD_AND_DRINK_COFFEE".to_string(),
+            }),
+        }
+    }
+
+    #[test]
+    fn test_posted_transaction_mapping() {
+        let tx = make_tx("tx-1", 4.50, false);
+        let result = plaid_transaction_to_domain(&tx, "DEUTDEFF").unwrap();
+
+        assert_eq!(result.id, "tx-1");
+        assert_eq!(result.amount.base, 4);
+        assert_eq!(result.status, TransactionStatus::TransactionStatusPosted);
+        assert!(result.is_mutable, "Path B transactions are always mutable");
+        assert!(result.settlement_date.is_some());
+        assert!(result.initiation_date.is_some());
+        assert!(result.is_spending);
+    }
+
+    #[test]
+    fn test_pending_transaction_mapping() {
+        let tx = make_tx("tx-pending", 12.00, true);
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+
+        assert_eq!(result.status, TransactionStatus::TransactionStatusPending);
+        assert!(result.is_mutable);
+    }
+
+    #[test]
+    fn test_currency_fallback_to_usd() {
+        let mut tx = make_tx("tx-2", 5.0, false);
+        tx.iso_currency_code = None;
+        tx.unofficial_currency_code = None;
+
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        assert_eq!(
+            result.amount.currency,
+            bdp_integration::types::Currency::UsDollar
+        );
+    }
+
+    #[test]
+    fn test_unofficial_currency_used_when_iso_missing() {
+        let mut tx = make_tx("tx-3", 100.0, false);
+        tx.iso_currency_code = None;
+        tx.unofficial_currency_code = Some("GBP".to_string());
+
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        assert_eq!(
+            result.amount.currency,
+            bdp_integration::types::Currency::PoundSterling
+        );
+    }
+
+    #[test]
+    fn test_income_is_not_spending() {
+        let mut tx = make_tx("tx-income", -2000.0, false);
+        tx.personal_finance_category = Some(PersonalFinanceCategory {
+            primary: "INCOME".to_string(),
+            detailed: "INCOME_WAGES".to_string(),
+        });
+
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        assert!(!result.is_spending);
+    }
+
+    #[test]
+    fn test_no_category_is_not_spending() {
+        let mut tx = make_tx("tx-nocat", 10.0, false);
+        tx.personal_finance_category = None;
+
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        assert!(!result.is_spending);
+    }
+
+    #[test]
+    fn test_amount_uses_absolute_value() {
+        // Plaid uses negative for credits; we should use absolute value
+        let tx = make_tx("tx-credit", -50.75, false);
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        assert_eq!(result.amount.base, 50);
+    }
+
+    #[test]
+    fn test_invalid_date_returns_error() {
+        let mut tx = make_tx("tx-bad-date", 10.0, false);
+        tx.date = "not-a-date".to_string();
+
+        let result = plaid_transaction_to_domain(&tx, "");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DomainError::Internal { message } => {
+                assert!(message.contains("not-a-date"));
+            }
+            other => panic!("Expected Internal error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_batch_info_from_start_date() {
+        let info = PlaidBatchInfo::try_from_after(After::StartDate(Utc::now())).unwrap();
+        assert!(info.plaid_cursor.is_none());
+        assert!(info.consent_id.is_empty());
+        assert!(info.account_id.is_empty());
+    }
+
+    #[test]
+    fn test_batch_info_from_cursor_roundtrip() {
+        let cursor_state =
+            PlaidCursorState::new("plaid-cursor-abc".into(), "c-1".into(), "a-2".into());
+        let encoded = cursor_state.encode();
+
+        let info = PlaidBatchInfo::try_from_after(After::Cursor(encoded)).unwrap();
+        assert_eq!(info.plaid_cursor.as_deref(), Some("plaid-cursor-abc"));
+        assert_eq!(info.consent_id, "c-1");
+        assert_eq!(info.account_id, "a-2");
+    }
+
+    #[test]
+    fn test_batch_info_from_tampered_cursor_fails() {
+        let result = PlaidBatchInfo::try_from_after(After::Cursor("garbage.data".into()));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_plaid_error_mapping_api() {
+        let err = PlaidError::Api {
+            error_type: "ITEM_ERROR".into(),
+            error_code: "ITEM_LOGIN_REQUIRED".into(),
+            message: "re-auth needed".into(),
+            http_status: 400,
+        };
+        let domain = plaid_to_domain(err);
+        match domain {
+            DomainError::ProviderError { message } => {
+                assert!(message.contains("ITEM_ERROR"));
+                assert!(message.contains("ITEM_LOGIN_REQUIRED"));
+            }
+            other => panic!("Expected ProviderError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_plaid_error_mapping_rate_limited() {
+        let domain = plaid_to_domain(PlaidError::RateLimited);
+        match domain {
+            DomainError::ProviderError { message } => {
+                assert!(message.contains("rate limit"));
+            }
+            other => panic!("Expected ProviderError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_institution_mapping_bidirectional() {
+        let mut entries = HashMap::new();
+        entries.insert(
+            "DEUTDEFF".to_string(),
+            InstitutionMappingEntry {
+                institution_id: "ins_3".to_string(),
+                name: Some("Deutsche Bank".to_string()),
+            },
+        );
+        let mapping = InstitutionMapping::new(entries);
+
+        assert_eq!(mapping.get_institution_id("DEUTDEFF"), Some("ins_3"));
+        assert_eq!(mapping.get_bic("ins_3"), Some("DEUTDEFF"));
+        assert!(mapping.contains_bic("DEUTDEFF"));
+        assert!(!mapping.contains_bic("UNKNOWN"));
+        assert_eq!(mapping.get_institution_id("UNKNOWN"), None);
+        assert_eq!(mapping.get_bic("unknown_id"), None);
+    }
+
+    #[test]
+    fn test_provider_data_debug_redacts_secrets() {
+        let data = PlaidProviderData {
+            access_token: Some("access-sandbox-secret-value".into()),
+            item_id: Some("item-123".into()),
+            link_token: Some("link-sandbox-secret-value".into()),
+            client_user_id: "user-1".into(),
+            institution_id: Some("ins_3".into()),
+            available_account_ids: vec!["acct-1".into()],
+            bic: Some("DEUTDEFF".into()),
+        };
+
+        let debug_output = format!("{data:?}");
+        assert!(!debug_output.contains("access-sandbox-secret-value"));
+        assert!(!debug_output.contains("link-sandbox-secret-value"));
+        assert!(debug_output.contains("[REDACTED]"));
+        assert!(debug_output.contains("item-123")); // non-secret fields visible
+    }
+
+    #[test]
+    fn test_config_debug_redacts_secret() {
+        use crate::config::{PlaidConfig, PlaidEnvironment};
+
+        let config = PlaidConfig {
+            client_id: "client-123".into(),
+            secret: "super-secret-value".into(),
+            environment: PlaidEnvironment::Sandbox,
+            country_code: "US".into(),
+            language: "en".into(),
+            grpc: Default::default(),
+            store: Default::default(),
+            commitment: Default::default(),
+            tee: Default::default(),
+            callback_listen_address: "[::1]:8081".into(),
+            callback_url: "https://example.com/callback".into(),
+            webhook_url: None,
+            institution_mapping: HashMap::new(),
+        };
+
+        let debug_output = format!("{config:?}");
+        assert!(!debug_output.contains("super-secret-value"));
+        assert!(debug_output.contains("[REDACTED]"));
+        assert!(debug_output.contains("client-123")); // client_id is visible
+    }
+}

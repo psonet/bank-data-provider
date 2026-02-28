@@ -5,14 +5,28 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-# Workspace crates — domain types
+# Workspace crates — domain types and integration traits
+bdp-integration.workspace = true
 bdp-core.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
+
+# Workspace crates — sync pipeline (Path B: no bdp-sync-adapter)
+bdp-sync-commitment.workspace = true
+bdp-sync-commitment-verkle.workspace = true
+bdp-sync-prover.workspace = true
+bdp-sync-prover-local.workspace = true
+
+# Workspace crates — store layer
+bdp-kv-store.workspace = true
+bdp-kv-store-inmemory.workspace = true
+bdp-kv-store-rocksdb.workspace = true
+bdp-store.workspace = true
 
 # gRPC transport (Volo framework)
 pilota.workspace = true
 volo.workspace = true
 volo-grpc.workspace = true
+volo-http.workspace = true
 
 # Async runtime
 tokio.workspace = true
@@ -33,16 +47,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
 base64 = "0.22"
-b58 = "0.1.2"
 
 # Date/time
 chrono = { workspace = true, features = ["serde"] }
 
 # Error handling
 anyhow.workspace = true
+thiserror.workspace = true
 
 # Configuration
 hocon = { version = "0.9", features = ["serde-support"] }
+
+# Hex encoding
+hex.workspace = true
 
 # CLI
 clap.workspace = true
