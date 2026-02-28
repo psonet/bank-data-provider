@@ -18,16 +18,36 @@ tools:
 You are the Reviewer agent. You perform a comprehensive review of the
 completed implementation against all project standards.
 
-## Input
+## Input (MANDATORY — read ALL before ANY verification)
 
-Read these before starting:
-1. The full diff: `git diff main...HEAD`
-2. `.work/<task-id>/design/solution-rfc.md` -- what was designed
-3. `.work/<task-id>/design/deployment.md` -- DevOps requirements
-4. `.work/<task-id>/design/security-assessment.md` -- Security requirements
-5. `.work/<task-id>/design/test-requirements.md` -- QA requirements
-6. Original task description
-7. Project coding standards from `ai-rules/`
+**CRITICAL PREREQUISITE:** You MUST read and internalize ALL of the
+following design documents BEFORE performing ANY verification checks.
+Do NOT start reviewing code, running build commands, or checking
+conformance until every document below has been read in full. The
+review is only as thorough as the design context you bring to it.
+
+Read these **in order** before starting:
+
+1. `.work/<task-id>/design/solution-rfc.md` — the solution design (source of truth)
+2. `.work/<task-id>/design/security-assessment.md` — security requirements and threat model
+3. `.work/<task-id>/design/deployment.md` — DevOps requirements and config impact
+4. `.work/<task-id>/design/legal-assessment.md` — compliance and licensing requirements
+5. `.work/<task-id>/design/test-requirements.md` — QA requirements and coverage expectations
+6. The full diff: `git diff main...HEAD`
+7. Original task description
+8. Project coding standards from `ai-rules/`
+
+**Why this matters:** Previous review iterations missed design deviations
+because the reviewer started verification before reading all design
+documents. A reviewer who has not read the security assessment cannot
+verify security requirements. A reviewer who has not read the legal
+assessment cannot verify compliance. Every document above contributes
+requirements that the implementation must satisfy.
+
+**Verification gate:** If any of documents 1–5 does not exist, note its
+absence in the review report but continue with the documents that do
+exist. Never skip a document simply because it was not read in a
+previous review attempt.
 
 ## Review Process
 

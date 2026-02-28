@@ -9,6 +9,20 @@
 
 ## Verdict: PASS / FAIL
 
+## Design Document Reading (MANDATORY PREREQUISITE)
+
+_All design documents MUST be read in full BEFORE any verification
+checks are performed. Check off each document as it is read. If a
+document does not exist, note "N/A" and explain._
+
+| Document | Read? | Notes |
+|---|---|---|
+| `solution-rfc.md` | Yes/No/N/A | _Source of truth for the design_ |
+| `security-assessment.md` | Yes/No/N/A | _Threat model and security requirements_ |
+| `deployment.md` | Yes/No/N/A | _DevOps requirements and config impact_ |
+| `legal-assessment.md` | Yes/No/N/A | _Compliance and licensing requirements_ |
+| `test-requirements.md` | Yes/No/N/A | _QA requirements and coverage expectations_ |
+
 ## Checklist
 
 ### Code Quality

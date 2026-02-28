@@ -267,7 +267,20 @@ document. Deviations are classified as:
 - After **N failed loops** (configurable, default 3): escalates to **Team
   Lead** who presents findings at the human gate.
 
-**Input:** Full diff + Solution RFC + Test results + Original task.
+**Mandatory prerequisite:** Before performing ANY verification checks,
+the Reviewer MUST read ALL design documents in full:
+1. `solution-rfc.md` — the solution design (source of truth)
+2. `security-assessment.md` — security requirements and threat model
+3. `deployment.md` — DevOps requirements and config impact
+4. `legal-assessment.md` — compliance and licensing requirements
+5. `test-requirements.md` — QA requirements and coverage expectations
+
+This is a hard prerequisite, not a suggestion. Previous review iterations
+missed design deviations because verification started before all design
+documents were read. The review is only as thorough as the design
+context the reviewer brings to it.
+
+**Input:** ALL design documents (read in full first) + Full diff + Test results + Original task.
 **Output:** `.work/<task-id>/review/review-report.md` -- structured pass/fail.
 
 ---
