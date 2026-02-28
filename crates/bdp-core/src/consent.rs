@@ -107,7 +107,9 @@ fn record_status_to_domain(status: &ConsentRecordStatus) -> ConsentStatus {
         ConsentRecordStatus::AwaitingAuthorization => ConsentStatus::Pending,
         ConsentRecordStatus::Authorized => ConsentStatus::Active,
         ConsentRecordStatus::Revoked => ConsentStatus::Revoked,
-        ConsentRecordStatus::Expired => ConsentStatus::Expired,
+        ConsentRecordStatus::Expired | ConsentRecordStatus::ReauthenticationRequired => {
+            ConsentStatus::Expired
+        }
         ConsentRecordStatus::Error => ConsentStatus::Error,
     }
 }
@@ -280,10 +282,11 @@ where
             }
         })?;
 
-        // 2. Validate status (must be expired or error)
-        // TODO: check that consent could be recovered from AwaitingAuthorization state as well
+        // 2. Validate status (must be expired, reauth required, or error)
         match record.status {
-            ConsentRecordStatus::Expired | ConsentRecordStatus::Error => {}
+            ConsentRecordStatus::Expired
+            | ConsentRecordStatus::ReauthenticationRequired
+            | ConsentRecordStatus::Error => {}
             _ => {
                 warn!(consent_id, status = ?record.status, "Cannot recover consent in current status");
                 return Err(DomainError::InvalidConsentStatus {

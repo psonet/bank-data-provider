@@ -95,6 +95,13 @@ pub enum ConsentRecordStatus {
     Revoked,
     /// Consent has expired and requires reauthorization.
     Expired,
+    /// Provider credentials have changed; user must re-authenticate.
+    ///
+    /// Distinct from `Expired` (time-based expiry): this status indicates the
+    /// user's credentials at the institution are no longer valid (e.g. password
+    /// reset, MFA update) and the user must complete a new authentication flow.
+    /// Used by Plaid's `ITEM_LOGIN_REQUIRED` error.
+    ReauthenticationRequired,
     /// An error occurred during the consent lifecycle.
     Error,
 }

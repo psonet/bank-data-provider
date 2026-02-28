@@ -48,6 +48,15 @@ pub enum DomainError {
     #[error("{message}")]
     InvalidRequest { message: String },
 
+    /// The user must re-authenticate at the institution.
+    ///
+    /// Returned when a provider detects that the user's credentials are no
+    /// longer valid (e.g. Plaid `ITEM_LOGIN_REQUIRED`). The caller should
+    /// transition the consent to `ReauthenticationRequired` and prompt the
+    /// user to recover via a new authorization flow.
+    #[error("Reauthentication required for consent {consent_id}")]
+    ReauthenticationRequired { consent_id: String },
+
     /// The bank/aggregator API returned an error.
     #[error("Provider error: {message}")]
     ProviderError { message: String },

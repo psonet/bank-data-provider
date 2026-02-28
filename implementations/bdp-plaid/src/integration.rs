@@ -315,12 +315,12 @@ impl ConsentIntegration for PlaidIntegration {
                         // ITEM_LOGIN_REQUIRED means the user's credentials at the
                         // institution have changed (password reset, MFA update, etc.)
                         // and Plaid can no longer access the account.  We map this to
-                        // `Expired` rather than `Error` because it is recoverable:
-                        // the user can re-authenticate via a new Plaid Link session
-                        // (update mode), which is analogous to consent expiration in
-                        // Yapily where the user re-authorizes access.
+                        // `ReauthenticationRequired` because it is recoverable: the
+                        // user can re-authenticate via a new Plaid Link session
+                        // (update mode).  This is distinct from `Expired` (time-based
+                        // expiry) — see RFC-0002 Section 3.2.
                         "ITEM_LOGIN_REQUIRED" => (
-                            ConsentRecordStatus::Expired,
+                            ConsentRecordStatus::ReauthenticationRequired,
                             format!("Re-authentication required: {}", err.error_message),
                         ),
                         "ITEM_LOCKED" | "ACCESS_NOT_GRANTED" => (
@@ -508,8 +508,8 @@ impl TransactionSyncIntegration for PlaidIntegration {
                 .await
                 .map_err(|e| {
                     if e.is_item_login_required() {
-                        DomainError::ProviderError {
-                            message: "ITEM_LOGIN_REQUIRED: user must re-authenticate".into(),
+                        DomainError::ReauthenticationRequired {
+                            consent_id: consent_id.clone(),
                         }
                     } else {
                         plaid_to_domain(e)

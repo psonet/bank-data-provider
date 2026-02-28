@@ -66,6 +66,10 @@ graph TD
 | `README.md` | Modify | Update crate table with Plaid description |
 | `docs/data-flow-and-classification.md` | Modify | Add Plaid data fields, Path B clarifications |
 | `docs/new-provider-guide.md` | Modify | Add Path B checklist, Mermaid diagrams for both paths |
+| `crates/bdp-integration/src/consent.rs` | Modify | Add `ConsentRecordStatus::ReauthenticationRequired` variant |
+| `crates/bdp-integration/src/error.rs` | Modify | Add `DomainError::ReauthenticationRequired` variant |
+| `crates/bdp-core/src/consent.rs` | Modify | Handle new status in `record_status_to_domain` and `recover_consent` |
+| `crates/bdp-grpc/src/error.rs` | Modify | Map `DomainError::ReauthenticationRequired` to `ReauthorizationRequired` proto |
 | `Cargo.lock` | Modify | Dependency resolution updates |
 
 ## Security
@@ -124,10 +128,14 @@ Key findings:
 
 ## Review Result
 
-**Verdict:** FAIL → **All blocking issues resolved**
+**Verdict:** PASS (Attempt 3 of 3)
 
-Initial review found 3 blocking issues, 5 warnings, 3 info items.
-All 3 blocking (MUST) and 4 warning (SHOULD) items have been resolved:
+Three review attempts were performed:
+- **Attempt 1:** FAIL — 3 blocking, 5 warnings. All resolved in Attempt 2 fixes.
+- **Attempt 2:** FAIL — formatting violations only. Fixed with `cargo fmt`.
+- **Attempt 3:** PASS — 63 checks passed, 0 failed. Design conformance verified.
+
+All 3 blocking (MUST) and 4 warning (SHOULD) items from Attempt 1 resolved:
 
 1. ~~**Clippy warnings** (B3)~~: Fixed — all `derivable_impls`, `redundant_closure`, `manual_let_else`, `collapsible_if`, `clone_on_ref_ptr`, `too_many_arguments` warnings resolved
 2. ~~**client.rs test coverage** (B1)~~: Fixed — 20 wiremock tests covering all 7 API methods, error paths, retry logic, and deserialization
@@ -135,7 +143,13 @@ All 3 blocking (MUST) and 4 warning (SHOULD) items have been resolved:
 4. ~~**config.rs tests** (W1)~~: Fixed — 19 unit tests for environment, defaults, sealing key parsing, HTTPS validation
 5. ~~**HTTPS validation** (W2)~~: Fixed — `PlaidConfig::validate()` enforces HTTPS for callback/webhook URLs in production
 6. ~~**RFC-0002 update** (W3)~~: Fixed — Plaid implementation checklist added to Implementation Order section
-7. ~~**ITEM_LOGIN_REQUIRED comment** (W4)~~: Fixed — rationale documented explaining mapping to `Expired`
+7. ~~**ITEM_LOGIN_REQUIRED mapping** (W4)~~: Fixed — added `ConsentRecordStatus::ReauthenticationRequired` and `DomainError::ReauthenticationRequired` per RFC Section 3.2/3.11
+
+Design conformance fix (post-Attempt 2): `ITEM_LOGIN_REQUIRED` was
+mapped to `Expired` / `DomainError::ProviderError` in the implementation
+but the RFC specified `ReauthenticationRequired`. Fixed by adding the
+new variants to `bdp-integration` and updating `bdp-core`, `bdp-grpc`,
+and `bdp-plaid` to use them.
 
 ## Open Items
 
@@ -147,7 +161,7 @@ All 3 blocking (MUST) and 4 warning (SHOULD) items have been resolved:
 | ~~Add config.rs unit tests~~ | Should | ✅ 19 tests added |
 | ~~Add HTTPS validation for callback_url/webhook_url~~ | Should | ✅ `PlaidConfig::validate()` |
 | ~~Update RFC-0002 with Plaid implementation checklist~~ | Should | ✅ Items 10-14 added |
-| ~~Comment ITEM_LOGIN_REQUIRED -> Expired mapping~~ | Should | ✅ Rationale documented |
+| ~~Align ITEM_LOGIN_REQUIRED mapping with RFC~~ | Should | ✅ `ReauthenticationRequired` variants added to `ConsentRecordStatus` + `DomainError` |
 | Implement webhook support (Phase 6) | Could | Deferred — ES256 JWT verification, SYNC_UPDATES_AVAILABLE handler |
 | Post-revoke ConsentRecord deletion/TTL | Could | Deferred — GDPR erasure compliance |
 | Optimize process_callback full-table scan | Could | Deferred — acceptable for MVP |
@@ -160,5 +174,7 @@ All 3 blocking (MUST) and 4 warning (SHOULD) items have been resolved:
 - Legal Assessment: `.work/feat-add-plaid-provider/design/legal-assessment.md`
 - Metrics Recommendations: `.work/feat-add-plaid-provider/design/metrics.md`
 - Implementation Plan: `.work/feat-add-plaid-provider/planning/implementation-plan.md`
-- Review Report: `.work/feat-add-plaid-provider/review/review-report.md`
+- Review Report (v1): `.work/feat-add-plaid-provider/review/review-report.md`
+- Review Report (v2): `.work/feat-add-plaid-provider/review/review-report-v2.md`
+- Review Report (v3): `.work/feat-add-plaid-provider/review/review-report-v3.md`
 - Research Findings: `.work/feat-add-plaid-provider/research/findings.md`
