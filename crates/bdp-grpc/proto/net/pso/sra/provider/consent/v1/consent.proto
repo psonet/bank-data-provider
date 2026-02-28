@@ -28,6 +28,18 @@ enum ConsentErrorCode {
   CONSENT_ERROR_CODE_USER_ACTION_REQUIRED = 5;
 }
 
+// Capabilities that a consent may support.
+// Determined at initialization time by the provider.
+// Clients should check features before attempting feature-specific operations.
+enum ConsentFeature {
+  CONSENT_FEATURE_UNSPECIFIED = 0;
+  // Consent supports lightweight extension via POST /consents/{id}/extend.
+  // Only available for UK OBIE consents (Yapily-specific, transparent to clients).
+  // When present, callers may call ExtendConsent to reset the reconfirmBy
+  // deadline without full SCA re-authentication.
+  CONSENT_FEATURE_EXTENSION = 1;
+}
+
 message Consent {
   // Internal provider-specific consent ID
   string consent_id = 1;
@@ -42,7 +54,10 @@ message Consent {
   // Integration specific details
   ConsentIntegrationDetails integration_details = 5;
 
-  // todo add scheduling information gathering
+  // Capabilities supported by this consent.
+  // Clients should check this list before attempting feature-specific operations
+  // such as ExtendConsent. An empty list means no special features are supported.
+  repeated ConsentFeature features = 6;
 
   // Redirect URL
   string redirect_url = 9;

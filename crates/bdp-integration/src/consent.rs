@@ -22,6 +22,27 @@ pub enum ConsentStatus {
     Error,
 }
 
+/// A capability feature that a consent may support.
+///
+/// Features are determined at `initialize` time by the provider and
+/// persisted in [`ConsentRecord`]. Clients discover capabilities via
+/// `GetConsent` which returns the `Consent` message with a `features` field.
+///
+/// # Extensibility
+///
+/// New variants may be added over time as providers gain capabilities.
+/// Callers should check for specific features rather than assuming a
+/// closed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ConsentFeature {
+    /// Consent supports lightweight extension (UK OBIE only via Yapily).
+    ///
+    /// When present, callers may call `ExtendConsent` to reset the
+    /// `reconfirmBy` deadline without full SCA re-authentication.
+    Extension,
+}
+
 /// Error classification for consents in error state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsentErrorCode {
@@ -42,6 +63,12 @@ pub struct ConsentInitResult {
     pub authorization_url: String,
     /// Optional expiration timestamp for the authorization URL.
     pub url_expiration: Option<DateTime<Utc>>,
+    /// Capabilities supported by this consent, determined at initialize time.
+    ///
+    /// Providers set this based on provider-specific logic (e.g. Yapily sets
+    /// [`ConsentFeature::Extension`] for UK OBIE consents where
+    /// `country_code == "GB"`).
+    pub features: Vec<ConsentFeature>,
 }
 
 /// Full consent information, returned by `get_consent`.
@@ -56,6 +83,12 @@ pub struct ConsentInfo {
     pub last_successful_transactions_update: Option<DateTime<Utc>>,
     pub last_failed_transactions_update: Option<DateTime<Utc>>,
     pub redirect_url: String,
+    /// Capabilities supported by this consent.
+    ///
+    /// Propagated from [`ConsentRecord::features`]. Clients should check
+    /// this list before attempting feature-specific operations like
+    /// `ExtendConsent`.
+    pub features: Vec<ConsentFeature>,
 }
 
 /// Result of a successful consent recovery (reauthorization).
@@ -64,6 +97,16 @@ pub struct ConsentRecoverResult {
     pub consent_id: String,
     pub authorization_url: String,
     pub url_expiration: Option<DateTime<Utc>>,
+}
+
+/// Result of a successful consent extension.
+#[derive(Debug, Clone)]
+pub struct ConsentExtendResult {
+    /// The consent ID that was extended.
+    pub consent_id: String,
+    /// Updated deadline for the next reconfirmation. May be `None` if the
+    /// provider does not return this field.
+    pub reconfirm_by: Option<DateTime<Utc>>,
 }
 
 /// Result of refreshing consent status from the downstream provider.
@@ -129,6 +172,13 @@ pub struct ConsentRecord<D: Clone> {
     pub error_detail: Option<String>,
     /// Provider-specific data (Yapily fields, Plaid fields, etc.).
     pub provider_data: D,
+    /// Capabilities supported by this consent.
+    ///
+    /// Populated from [`ConsentInitResult::features`] during initialization.
+    /// Uses `#[serde(default)]` so legacy records without this field
+    /// deserialize to an empty vec (treat as no features supported).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub features: Vec<ConsentFeature>,
     /// When this consent was created.
     pub created_at: DateTime<Utc>,
     /// When this consent was last updated.
@@ -176,4 +226,19 @@ pub trait ConsentOperations: Send + Sync {
         &self,
         consent_id: &str,
     ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send;
+
+    /// Extend a consent's reconfirmation deadline.
+    ///
+    /// The caller must supply a `user_confirmed_at` timestamp attesting when
+    /// the payment service user (PSU) confirmed continued access. This satisfies
+    /// PSD2 RTS Article 10 SCA reconfirmation requirements.
+    ///
+    /// Returns [`DomainError::ConsentFeatureNotSupported`] if the consent does not
+    /// have the [`ConsentFeature::Extension`] feature flag. Returns
+    /// [`DomainError::InvalidConsentStatus`] if the consent is not in `Authorized` status.
+    fn extend_consent(
+        &self,
+        consent_id: &str,
+        user_confirmed_at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<ConsentExtendResult, DomainError>> + Send;
 }

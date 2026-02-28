@@ -343,8 +343,7 @@ mod tests {
         let curr_proof = vec![0xBB; 16];
 
         // Sign the payload
-        let payload =
-            build_signing_payload(1, &id_hash, &content_hash, &prev_proof, &curr_proof);
+        let payload = build_signing_payload(1, &id_hash, &content_hash, &prev_proof, &curr_proof);
         use ed25519_dalek::Signer;
         let signature = signing_key.sign(&payload);
 
@@ -374,8 +373,7 @@ mod tests {
         let prev_proof = vec![0xAA; 16];
         let curr_proof = vec![0xBB; 16];
 
-        let payload =
-            build_signing_payload(1, &id_hash, &content_hash, &prev_proof, &curr_proof);
+        let payload = build_signing_payload(1, &id_hash, &content_hash, &prev_proof, &curr_proof);
         use ed25519_dalek::Signer;
         let signature = signing_key.sign(&payload);
 

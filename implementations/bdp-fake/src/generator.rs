@@ -354,11 +354,9 @@ mod tests {
             let d0 = window[0].initiation_date.or(window[0].settlement_date);
             let d1 = window[1].initiation_date.or(window[1].settlement_date);
             match (d0, d1) {
-                (Some(a), Some(b)) => assert!(
-                    a <= b,
-                    "Transaction dates not in order: {} > {}",
-                    a, b
-                ),
+                (Some(a), Some(b)) => {
+                    assert!(a <= b, "Transaction dates not in order: {} > {}", a, b)
+                }
                 _ => {} // skip transactions without dates
             }
         }

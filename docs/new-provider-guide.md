@@ -219,11 +219,17 @@ impl ConsentIntegration for AcmeIntegration {
             .await
             .map_err(|e| DomainError::Internal { message: e.to_string() })?;
 
-        // 3. Build the domain result and provider data
+        // 3. Build the domain result and provider data.
+        // Set features based on provider-specific logic.
+        // For example, if the institution supports consent extension:
+        //   features.push(ConsentFeature::Extension);
+        let features = vec![];
+
         let init_result = ConsentInitResult {
             consent_id: response.consent_id.clone(),
             authorization_url: response.auth_url,
             url_expiration: None,
+            features,
         };
 
         let provider_data = AcmeProviderData {
@@ -236,13 +242,15 @@ impl ConsentIntegration for AcmeIntegration {
         Ok((init_result, provider_data))
     }
 
-    async fn get_consent_status(
+    async fn refresh_consent_status(
         &self,
         provider_data: &AcmeProviderData,
-    ) -> Result<Option<ConsentStatus>, DomainError> {
-        // Query provider for current status, or return Ok(None) to
-        // fall back to stored status.
-        Ok(None)
+    ) -> Result<ConsentRefreshResult<AcmeProviderData>, DomainError> {
+        // Query provider for current consent status and return the
+        // reconciled result (status + updated provider data).
+        // Called by the orchestration layer when `force_refresh` is
+        // requested on GetConsent.
+        todo!("Implement refresh from provider API")
     }
 
     async fn revoke(
@@ -278,9 +286,22 @@ impl ConsentIntegration for AcmeIntegration {
 
 - `initialize` is called by `ConsentService` after it checks for duplicate
   pending consents. You do not need to check for duplicates.
+- `initialize` must populate `ConsentInitResult::features` with the
+  capabilities this consent supports. Return an empty `vec![]` if the
+  provider has no optional features. The orchestrator persists features
+  in `ConsentRecord` so clients can discover them via `GetConsent`.
+- `refresh_consent_status` is called when the client requests
+  `force_refresh` on `GetConsent`. Return the reconciled status and any
+  updated provider data (e.g. a refreshed consent token).
 - `consent_access_token` extracts the auth credential from your provider
   data. This is called by the orchestration layer to resolve auth before
   account/transaction operations.
+- `extend_consent` has a default implementation that returns
+  `DomainError::NotSupported`. Override it only if the provider supports
+  a lightweight consent extension API (e.g. Yapily UK OBIE). The
+  orchestrator guards this call behind a `ConsentFeature::Extension`
+  feature flag check and a PSD2 SCA recency check -- providers do not
+  need to duplicate those validations.
 - All trait methods return `DomainError` -- use the variant that best
   matches the semantics (e.g. `BankNotSupported` if institution mapping
   fails, `ProviderError` for upstream API failures).
@@ -600,7 +621,11 @@ async fn run_server<CS, SS, SSS>(
 {
     // 1. Orchestration services
     let consent_service = Arc::new(
-        ConsentServiceOrchestrator::new(integration.clone(), consent_store.clone())
+        ConsentServiceOrchestrator::new(
+            integration.clone(),
+            consent_store.clone(),
+            config.consent.max_confirmation_age_secs,
+        )
     );
 
     // 2. Wrap integration with snapshot tracking for delta sync
@@ -646,7 +671,11 @@ async fn run_server<CS, SSS>(
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
 {
     let consent_service = Arc::new(
-        ConsentServiceOrchestrator::new(integration.clone(), consent_store.clone())
+        ConsentServiceOrchestrator::new(
+            integration.clone(),
+            consent_store.clone(),
+            config.consent.max_confirmation_age_secs,
+        )
     );
 
     // No TransactionSyncAdapter -- the integration already provides changes.
@@ -824,7 +853,7 @@ async fn test_initialize_consent() {
         backend.namespace("consent_records"),
         backend.namespace("pending_index"),
     ));
-    let service = ConsentServiceOrchestrator::new(Arc::new(integration), store);
+    let service = ConsentServiceOrchestrator::new(Arc::new(integration), store, 300);
 
     let result = service
         .initialize_consent("bank-1", "installation-1", "https://redirect.example.com", "en")
@@ -906,7 +935,10 @@ responsible for producing correct Added/Modified/Removed items.
 - [ ] API client (`client.rs`) with typed request/response
 - [ ] `AcmeProviderData` struct with `Serialize + Deserialize` (consent-level provider state)
 - [ ] `AcmeBatchInfo` struct + `BatchInfo` impl (pagination state)
-- [ ] `ConsentIntegration` implementation (returns `DomainError`)
+- [ ] `ConsentIntegration` implementation (returns `DomainError`):
+  - [ ] `features` populated in `ConsentInitResult` (use `vec![]` if none)
+  - [ ] `refresh_consent_status` implemented for force-refresh support
+  - [ ] `extend_consent` overridden if the provider has a lightweight extension API
 - [ ] `AccountIntegration` implementation (returns `DomainError`)
 - [ ] Transaction loading — **one** of:
   - [ ] `TransactionIntegration` (Path A: raw batches, delta sync via `TransactionSyncAdapter`)

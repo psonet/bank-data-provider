@@ -22,8 +22,9 @@
 //! ```
 
 use crate::net::pso::sra::provider::common::v1::{
-    file_descriptor_proto_errors, BankNotSupportedError, ConsentNotFoundError,
-    InvalidConsentStatus, InvalidRequestError, PendingConsentExists, ReauthorizationRequired,
+    file_descriptor_proto_errors, BankNotSupportedError, ConsentFeatureNotSupportedError,
+    ConsentNotFoundError, InvalidConsentStatus, InvalidRequestError, OperationNotSupportedError,
+    PendingConsentExists, ReauthorizationRequired,
 };
 use bdp_core::integration::error::DomainError;
 use pilota::pb::well_known_types::any::Any;
@@ -98,6 +99,25 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
             };
             build_status_typed(Code::InvalidArgument, &message, &detail)
         }
+        DomainError::NotSupported { message } => {
+            let detail = OperationNotSupportedError {
+                message: FastStr::from(message.clone()),
+                ..Default::default()
+            };
+            build_status_typed(Code::Unimplemented, &message, &detail)
+        }
+        DomainError::ConsentFeatureNotSupported {
+            consent_id,
+            feature,
+        } => build_status_typed(
+            Code::FailedPrecondition,
+            &format!("Consent {consent_id} does not support feature: {feature}"),
+            &ConsentFeatureNotSupportedError {
+                consent_id: FastStr::from(consent_id),
+                feature: FastStr::from(feature),
+                ..Default::default()
+            },
+        ),
         DomainError::TreeError { message } => internal_error(format!("Tree error: {message}")),
         DomainError::ProviderError { message } | DomainError::Internal { message } => {
             internal_error(message)
@@ -159,6 +179,11 @@ impl_proto_type_url!(BankNotSupportedError, file_descriptor_proto_errors);
 impl_proto_type_url!(PendingConsentExists, file_descriptor_proto_errors);
 impl_proto_type_url!(InvalidRequestError, file_descriptor_proto_errors);
 impl_proto_type_url!(ReauthorizationRequired, file_descriptor_proto_errors);
+impl_proto_type_url!(OperationNotSupportedError, file_descriptor_proto_errors);
+impl_proto_type_url!(
+    ConsentFeatureNotSupportedError,
+    file_descriptor_proto_errors
+);
 
 /// Builds a `volo_grpc::Status` with a typed error detail packed as
 /// `google.protobuf.Any` in the `grpc-status-details-bin` trailer.
