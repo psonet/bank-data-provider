@@ -28,7 +28,9 @@ pub mod config;
 pub mod consent_callback_handler;
 pub(crate) mod cursor;
 pub mod integration;
+pub(crate) mod webhook;
 
 pub use client::PlaidClient;
 pub use consent_callback_handler::{callback_router, PlaidCallbackHandler};
 pub use integration::{InstitutionMapping, PlaidBatchInfo, PlaidIntegration, PlaidProviderData};
+pub use webhook::{webhook_router_raw, JwkKeyCache, PlaidWebhookHandler};

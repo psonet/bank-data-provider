@@ -38,9 +38,10 @@ reqwest = { version = "0.13", features = ["json", "query", "stream"] }
 regress = "0.10"
 futures = "0.3"
 
-# Cryptography — cursor signing and hashing
+# Cryptography — cursor signing, hashing, and webhook JWT verification
 sha2.workspace = true
 hmac.workspace = true
+p256 = { version = "0.13", features = ["ecdsa", "jwk"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -80,6 +81,7 @@ prettyplease = "0.2"
 # Testing — async runtime and HTTP mocking
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [lints]
 workspace = true

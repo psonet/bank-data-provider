@@ -18,8 +18,8 @@ use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_rocksdb::RocksDbBackend;
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
-    callback_router, InstitutionMapping, PlaidCallbackHandler, PlaidClient, PlaidIntegration,
-    PlaidProviderData,
+    callback_router, webhook_router_raw, InstitutionMapping, JwkKeyCache, PlaidCallbackHandler,
+    PlaidClient, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
 };
 use bdp_store::{CommitmentStoreKv, ConsentStoreKv};
 use bdp_sync_commitment::SyncCommitmentStore;
@@ -152,26 +152,40 @@ async fn run_server<CS, SSS>(
             .expect("gRPC server exited with error");
     });
 
-    // ── HTTP callback server ────────────────────────────────────────────
+    // ── HTTP callback + webhook server ─────────────────────────────────
     let callback_addr: std::net::SocketAddr = config
         .callback_listen_address
         .parse()
         .expect("invalid callback_listen_address");
 
-    info!(%callback_addr, "Plaid consent callback HTTP server starting");
+    info!(%callback_addr, "Plaid HTTP server starting (callback + webhook)");
 
     let callback_handler = Arc::new(PlaidCallbackHandler::new(
-        client,
-        consent_store,
+        Arc::clone(&client),
+        Arc::clone(&consent_store),
         institution_mapping,
     ));
     let callback_app = callback_router(callback_handler);
 
+    // Combine callback and webhook routes on the same HTTP server.
+    // The callback handler serves GET /callback and the webhook handler
+    // serves POST /webhook. Webhook endpoint is only enabled when
+    // webhook_url is configured.
+    let http_app = if config.webhook_url.is_some() {
+        info!("Webhook endpoint enabled at POST /webhook");
+        let key_cache = Arc::new(JwkKeyCache::new(client));
+        let webhook_handler = Arc::new(PlaidWebhookHandler::new(key_cache, consent_store));
+        callback_app.merge(webhook_router_raw(webhook_handler))
+    } else {
+        info!("Webhook endpoint disabled (no webhook_url configured)");
+        callback_app
+    };
+
     let http_handle = tokio::spawn(async move {
-        HttpServer::new(callback_app)
+        HttpServer::new(http_app)
             .run(volo::net::Address::from(callback_addr))
             .await
-            .expect("HTTP callback server exited with error");
+            .expect("HTTP server exited with error");
     });
 
     // Wait for either server to finish (or fail)

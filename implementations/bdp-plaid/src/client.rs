@@ -239,6 +239,40 @@ struct PlaidApiError {
     error_message: String,
 }
 
+/// A webhook verification key response from Plaid's API.
+///
+/// Contains the JWK public key used to verify ES256 JWT signatures
+/// on webhook payloads.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebhookVerificationKey {
+    /// The JWK key object.
+    pub key: WebhookJwk,
+}
+
+/// A JWK (JSON Web Key) for webhook signature verification.
+///
+/// Represents an ES256 (P-256) public key. Used to verify Plaid
+/// webhook JWT signatures per RFC Section 3.7.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebhookJwk {
+    /// Algorithm -- must be "ES256".
+    pub alg: String,
+    /// Key type -- must be "EC".
+    pub kty: String,
+    /// Curve -- must be "P-256".
+    pub crv: String,
+    /// Base64url-encoded x coordinate of the EC point.
+    pub x: String,
+    /// Base64url-encoded y coordinate of the EC point.
+    pub y: String,
+    /// Key ID -- matches the `kid` in the JWT header.
+    pub kid: String,
+    /// Creation timestamp (Unix seconds).
+    pub created_at: i64,
+    /// Expiration timestamp (Unix seconds). None if the key does not expire.
+    pub expired_at: Option<i64>,
+}
+
 // ── Request types ─────────────────────────────────────────────────────
 
 /// Parameters for creating a Plaid Link token.
@@ -567,6 +601,33 @@ impl PlaidClient {
         }
 
         Ok(())
+    }
+
+    // ── Webhook verification ─────────────────────────────────────────
+
+    /// Get a webhook verification key by key ID from Plaid.
+    ///
+    /// Used to fetch the JWK public key for verifying ES256 JWT
+    /// signatures on webhook payloads. The `key_id` comes from the
+    /// JWT header's `kid` field.
+    pub async fn webhook_verification_key_get(
+        &self,
+        key_id: &str,
+    ) -> Result<WebhookVerificationKey, PlaidError> {
+        debug!(key_id = %key_id, "POST /webhook_verification_key/get");
+        let body = serde_json::json!({ "key_id": key_id });
+        let response = self
+            .post_with_retry("/webhook_verification_key/get", &body)
+            .await?;
+
+        if !response.status().is_success() {
+            return Err(self.parse_error(response).await);
+        }
+
+        response
+            .json()
+            .await
+            .map_err(|e| PlaidError::Deserialization(e.to_string()))
     }
 }
 
@@ -1125,5 +1186,64 @@ mod tests {
             client.url("/link/token/create"),
             "https://sandbox.plaid.com/link/token/create"
         );
+    }
+
+    // ── webhook_verification_key_get ─────────────────────────────────
+
+    #[tokio::test]
+    async fn test_webhook_verification_key_get_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/webhook_verification_key/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": {
+                    "alg": "ES256",
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "x": "n4bCmEBMstnciVG-2u4UKxCJ_dARPC6p1Ii_0GEhxno",
+                    "y": "K6vugM_RQQykWFgzpPg0ZuNFZjv8ZgZPVgIlPFcLhCY",
+                    "kid": "6c5516e1-92dc-479e-a8ff-5a51992e0001",
+                    "created_at": 1609459200
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client
+            .webhook_verification_key_get("6c5516e1-92dc-479e-a8ff-5a51992e0001")
+            .await
+            .unwrap();
+
+        assert_eq!(result.key.alg, "ES256");
+        assert_eq!(result.key.kty, "EC");
+        assert_eq!(result.key.crv, "P-256");
+        assert_eq!(result.key.kid, "6c5516e1-92dc-479e-a8ff-5a51992e0001");
+        assert_eq!(result.key.created_at, 1609459200);
+        assert!(result.key.expired_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_webhook_verification_key_get_invalid_key_id() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/webhook_verification_key/get"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error_type": "INVALID_INPUT",
+                "error_code": "INVALID_FIELD",
+                "error_message": "key_id must be a non-empty string"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client
+            .webhook_verification_key_get("nonexistent")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, PlaidError::Api { error_code, .. } if error_code == "INVALID_FIELD"));
     }
 }
