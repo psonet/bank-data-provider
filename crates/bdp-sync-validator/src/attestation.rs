@@ -101,22 +101,27 @@ pub fn verify_local_attestation(
 
     // 2. Extract P-384 public key from payload.
     let p384_pubkey_bytes = extract_certificate(&payload_bytes)?;
-    let p384_verifying_key = P384VerifyingKey::from_sec1_bytes(&p384_pubkey_bytes)
-        .map_err(|e| AttestationVerificationError::InvalidPayload(
-            format!("invalid P-384 public key in certificate: {e}"),
-        ))?;
+    let p384_verifying_key =
+        P384VerifyingKey::from_sec1_bytes(&p384_pubkey_bytes).map_err(|e| {
+            AttestationVerificationError::InvalidPayload(format!(
+                "invalid P-384 public key in certificate: {e}"
+            ))
+        })?;
 
     // 3. Reconstruct Sig_structure and verify ECDSA-P384 signature.
     let sig_input = build_sig_structure(&protected_bytes, &payload_bytes)?;
-    let signature = P384Signature::from_slice(&sig_bytes)
-        .map_err(|e| AttestationVerificationError::SignatureInvalid(
-            format!("invalid P-384 signature bytes: {e}"),
-        ))?;
+    let signature = P384Signature::from_slice(&sig_bytes).map_err(|e| {
+        AttestationVerificationError::SignatureInvalid(format!(
+            "invalid P-384 signature bytes: {e}"
+        ))
+    })?;
     p384_verifying_key
         .verify(&sig_input, &signature)
-        .map_err(|e| AttestationVerificationError::SignatureInvalid(
-            format!("ECDSA-P384 verification failed: {e}"),
-        ))?;
+        .map_err(|e| {
+            AttestationVerificationError::SignatureInvalid(format!(
+                "ECDSA-P384 verification failed: {e}"
+            ))
+        })?;
 
     // 4. Verify user_data in payload matches report_data.
     let user_data = extract_user_data(&payload_bytes)?;
@@ -148,10 +153,9 @@ pub fn verify_local_attestation(
 fn decode_cose_sign1(
     report_bytes: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), AttestationVerificationError> {
-    let cose: Value = ciborium::from_reader(report_bytes)
-        .map_err(|e| AttestationVerificationError::CoseDecodingFailed(
-            format!("CBOR decode: {e}"),
-        ))?;
+    let cose: Value = ciborium::from_reader(report_bytes).map_err(|e| {
+        AttestationVerificationError::CoseDecodingFailed(format!("CBOR decode: {e}"))
+    })?;
 
     let items = match cose {
         Value::Tag(18, inner) => match *inner {
@@ -218,23 +222,19 @@ fn build_sig_structure(
     ]);
 
     let mut sig_input = Vec::new();
-    ciborium::into_writer(&sig_structure, &mut sig_input)
-        .map_err(|e| AttestationVerificationError::CoseDecodingFailed(
-            format!("Sig_structure CBOR encode: {e}"),
-        ))?;
+    ciborium::into_writer(&sig_structure, &mut sig_input).map_err(|e| {
+        AttestationVerificationError::CoseDecodingFailed(format!("Sig_structure CBOR encode: {e}"))
+    })?;
 
     Ok(sig_input)
 }
 
 /// Extract the `"certificate"` field (P-384 public key bytes) from the
 /// attestation document payload.
-fn extract_certificate(
-    payload_bytes: &[u8],
-) -> Result<Vec<u8>, AttestationVerificationError> {
-    let doc: Value = ciborium::from_reader(payload_bytes)
-        .map_err(|e| AttestationVerificationError::InvalidPayload(
-            format!("payload CBOR decode: {e}"),
-        ))?;
+fn extract_certificate(payload_bytes: &[u8]) -> Result<Vec<u8>, AttestationVerificationError> {
+    let doc: Value = ciborium::from_reader(payload_bytes).map_err(|e| {
+        AttestationVerificationError::InvalidPayload(format!("payload CBOR decode: {e}"))
+    })?;
 
     let Value::Map(entries) = doc else {
         return Err(AttestationVerificationError::InvalidPayload(
@@ -259,13 +259,10 @@ fn extract_certificate(
 }
 
 /// Extract the `"user_data"` field from the attestation document payload.
-fn extract_user_data(
-    payload_bytes: &[u8],
-) -> Result<Vec<u8>, AttestationVerificationError> {
-    let doc: Value = ciborium::from_reader(payload_bytes)
-        .map_err(|e| AttestationVerificationError::InvalidPayload(
-            format!("payload CBOR decode: {e}"),
-        ))?;
+fn extract_user_data(payload_bytes: &[u8]) -> Result<Vec<u8>, AttestationVerificationError> {
+    let doc: Value = ciborium::from_reader(payload_bytes).map_err(|e| {
+        AttestationVerificationError::InvalidPayload(format!("payload CBOR decode: {e}"))
+    })?;
 
     let Value::Map(entries) = doc else {
         return Err(AttestationVerificationError::InvalidPayload(

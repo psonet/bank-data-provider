@@ -93,7 +93,20 @@ Produces `.work/<task-id>/review/review-report.md`.
 Present review report to user. Ask:
 **"Fix and retry / Accept as-is / Abort"**
 
-### Step 12: Team Lead — Commit
+### Step 12: Issue Summary — Consolidate Artifacts
+
+After the review passes (or is accepted as-is), generate an issue summary
+document that consolidates all design artifacts into a single reference:
+
+1. Read all design documents: solution RFC, security assessment, deployment
+   analysis, legal assessment, metrics, implementation plan, review report.
+2. Write a summary to `docs/issues/<type>/<issue-slug>.md` using the
+   template from `.ai-development/templates/issue-summary.md`.
+3. The summary must include: overview, architecture diagram (Mermaid),
+   key design decisions, affected files, security findings, DevOps impact,
+   legal notes, test coverage, review verdict, and open items.
+
+### Step 13: Team Lead — Commit
 
 Launch the `team-lead` agent to:
 1. Run `cargo fmt --all`.
@@ -113,4 +126,4 @@ Launch the `team-lead` agent to:
 All templates are in `.ai-development/templates/`:
 - `findings.md`, `solution-rfc.md`, `deployment.md`, `metrics.md`
 - `security-assessment.md`, `legal-assessment.md`, `test-requirements.md`
-- `implementation-plan.md`, `review-report.md`
+- `implementation-plan.md`, `review-report.md`, `issue-summary.md`

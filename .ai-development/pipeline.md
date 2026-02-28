@@ -301,16 +301,17 @@ graph TD
 
     TW --> Rev[Reviewer<br/><i>Sonnet</i>]
 
-    Rev -->|PASS| Commit[Team Lead<br/><i>commit</i>]
+    Rev -->|PASS| Summary[Issue Summary<br/><i>consolidate artifacts</i>]
     Rev -->|FAIL, attempt < N| Planner
     Rev -->|FAIL, attempt >= N| Gate2
 
     Gate2{HUMAN GATE #2<br/>Review failures}
 
     Gate2 -->|Fix and retry| Planner
-    Gate2 -->|Accept as-is| Commit
+    Gate2 -->|Accept as-is| Summary
     Gate2 -->|Abort| Stop
 
+    Summary --> Commit[Team Lead<br/><i>commit</i>]
     Commit --> Done([Done])
 ```
 
@@ -407,7 +408,13 @@ All intermediate artifacts are saved under `.work/<task-id>/`:
     review-report.md             ← Reviewer
 ```
 
-Templates for all artifacts are in `.wip/templates/`.
+The final issue summary is committed to the repository at:
+
+```
+docs/issues/<type>/<issue-slug>.md   ← Issue Summary (step 12)
+```
+
+Templates for all artifacts are in `.ai-development/templates/`.
 
 | Template | Agent | Description |
 |---|---|---|
@@ -420,6 +427,7 @@ Templates for all artifacts are in `.wip/templates/`.
 | `test-requirements.md` | QA | Unit/integration/property tests, edge cases, error paths |
 | `implementation-plan.md` | Planner | Phases, agent assignments, parallelism, TDD loop |
 | `review-report.md` | Reviewer | Pass/fail checklist, issues, scope verification |
+| `issue-summary.md` | Team Lead | Consolidated summary of all design artifacts |
 
 ## Configuration
 
@@ -482,7 +490,10 @@ in the "Pipeline Flow - Feature Task" diagram above.
 9. **Coder(s)** → implement (parallel if no file overlap), TDD loop with QA.
 10. **Tech Writer** → update affected docs.
 11. **Reviewer** → full review. On fail → Planner. After N fails → Gate #2.
-12. **Team Lead** → commit.
+12. **Issue Summary** → consolidate all design artifacts into
+    `docs/issues/<type>/<slug>.md` using template from
+    `.ai-development/templates/issue-summary.md`.
+13. **Team Lead** → commit.
 
 **Agents involved:** All 11.
 
@@ -533,7 +544,7 @@ graph TD
     Coder_S --> Rev[Reviewer]
     Coder_F --> TW[Tech Writer] --> Rev
 
-    Rev -->|PASS| Commit[Team Lead<br/><i>commit</i>]
+    Rev -->|PASS| Summary[Issue Summary<br/><i>consolidate artifacts</i>]
     Rev -->|FAIL, attempt < N| Planner_Retry[Planner<br/><i>re-assign fixes</i>]
     Rev -->|FAIL, attempt >= N| Gate2{HUMAN GATE #2}
 
@@ -541,9 +552,10 @@ graph TD
     Planner_Retry --> Coder_F
 
     Gate2 -->|Retry| Planner_Retry
-    Gate2 -->|Accept| Commit
+    Gate2 -->|Accept| Summary
     Gate2 -->|Abort| Stop
 
+    Summary --> Commit[Team Lead<br/><i>commit</i>]
     Commit --> Done([Done])
 ```
 
@@ -603,14 +615,15 @@ graph TD
     Coder --> TW[Tech Writer<br/><i>update docs</i>]
     TW --> Rev[Reviewer<br/><i>strict comparison</i>]
 
-    Rev -->|PASS| Commit[Team Lead<br/><i>commit</i>]
+    Rev -->|PASS| Summary[Issue Summary<br/><i>consolidate artifacts</i>]
     Rev -->|FAIL, attempt < N| Planner
     Rev -->|FAIL, attempt >= N| Gate2{HUMAN GATE #2}
 
     Gate2 -->|Retry| Planner
-    Gate2 -->|Accept| Commit
+    Gate2 -->|Accept| Summary
     Gate2 -->|Abort| Stop
 
+    Summary --> Commit[Team Lead<br/><i>commit</i>]
     Commit --> Done([Done])
 ```
 

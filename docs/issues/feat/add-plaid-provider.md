@@ -1,0 +1,164 @@
+# Issue Summary: Add Plaid Provider (Path B -- Native Sync)
+
+**Task:** feat-add-plaid-provider
+**Type:** Feature
+**Branch:** feat/add-plaid-provider
+**Date:** 2026-02-28
+
+---
+
+## Overview
+
+Implemented `bdp-plaid` as a **Path B (Native Sync) provider** per
+RFC-0002. Plaid's `/transactions/sync` endpoint returns pre-computed
+Added/Modified/Removed changes, so `PlaidIntegration` implements
+`TransactionSyncIntegration` directly, bypassing `TransactionSyncAdapter`
+and `SnapshotStore`. The implementation includes full consent lifecycle
+(Plaid Link flow), account retrieval, cursor-based transaction sync with
+HMAC tamper detection, an HTTP callback server for public token exchange,
+HOCON configuration, and a complete server binary wiring the pipeline.
+
+## Solution
+
+The Plaid provider follows the established Path B architecture: the
+integration layer produces `TransactionChange` items natively from the
+Plaid API, which feed directly into the commitment and prover stages.
+This eliminates the snapshot diffing stage and its associated storage,
+saving approximately 25% disk usage compared to Path A providers.
+
+### Architecture
+
+<!-- Mermaid only. No custom colors, style, classDef, or theme directives. -->
+
+```mermaid
+graph TD
+    A[PlaidIntegration<br/>TransactionSyncIntegration] --> B[TransactionSyncCommitment<br/>KZG proofs over Verkle tree]
+    B --> C[TransactionSyncProver<br/>Ed25519 signing + TEE attestation]
+    C --> D[TransactionSyncOrchestrator<br/>consent resolution, pagination, streaming]
+```
+
+### Key Design Decisions
+
+| Decision | Choice | Rationale |
+|---|---|---|
+| Pipeline path | Path B (native sync) | Plaid `/transactions/sync` returns changes directly; snapshot diffing is redundant |
+| Cursor format | HMAC-SHA256 signed base64url JSON | Prevents cursor tampering; validates consent/account scope on resume |
+| Consent flow | Plaid Link via HTTP callback | Asynchronous flow: create link token, user authorizes in browser, callback exchanges public token |
+| BIC resolution | Institution mapping table | Maps Plaid `institution_id` to BIC codes; updates on mismatch during callback |
+| Config structure | Full HOCON matching Yapily pattern | Consistent operator experience across providers |
+| Webhook support | Deferred to Phase 6 | Core sync functionality prioritized; webhook stub documented in RFC |
+
+## Affected Files
+
+| File | Change | Description |
+|---|---|---|
+| `implementations/bdp-plaid/Cargo.toml` | Modify | Add 12 workspace dependencies for pipeline crates |
+| `implementations/bdp-plaid/src/lib.rs` | Modify | Re-export modules, pipeline architecture doc comment |
+| `implementations/bdp-plaid/src/client.rs` | Modify | Full Plaid API client with 7 endpoint methods |
+| `implementations/bdp-plaid/src/config.rs` | Create | HOCON config with 12+ keys, environment enum, sealing key parsing |
+| `implementations/bdp-plaid/src/integration.rs` | Create | `PlaidIntegration` implementing 4 traits, transaction mapping, error handling |
+| `implementations/bdp-plaid/src/cursor.rs` | Create | HMAC-signed cursor encode/decode with scope validation |
+| `implementations/bdp-plaid/src/consent_callback_handler.rs` | Create | HTTP callback server for Plaid Link flow with BIC validation |
+| `implementations/bdp-plaid/src/bin/plaid-server.rs` | Modify | Complete server binary with gRPC + HTTP pipeline wiring |
+| `implementations/bdp-plaid/resources/default.conf` | Create | Embedded HOCON defaults (relocated from `src/`) |
+| `implementations/bdp-plaid/config.example.conf` | Create | Documented operator config example |
+| `implementations/bdp-plaid/src/default.conf` | Delete | Relocated to `resources/` |
+| `README.md` | Modify | Update crate table with Plaid description |
+| `docs/data-flow-and-classification.md` | Modify | Add Plaid data fields, Path B clarifications |
+| `docs/new-provider-guide.md` | Modify | Add Path B checklist, Mermaid diagrams for both paths |
+| `Cargo.lock` | Modify | Dependency resolution updates |
+
+## Security
+
+8 threats identified in the security assessment. Primary concerns are
+credential storage, callback authentication, and cursor integrity. No
+blocking findings -- all are consistent with or improve upon the existing
+provider security baseline.
+
+| Threat | Severity | Status |
+|---|---|---|
+| Plaid access_token stored in plaintext at rest | High impact / Low likelihood | Accepted (consistent with baseline; follow-up RFC recommended) |
+| Unauthenticated consent callback endpoint | Medium | Mitigated (AwaitingAuthorization check, single-use tokens) |
+| Cursor tampering via base64 JSON | Medium | Mitigated (HMAC-SHA256 with 16-byte truncated tag) |
+| API secret leakage via logging | High impact | Mitigated (custom Debug impls redact secrets) |
+| Webhook signature bypass | High | Deferred (Phase 6) |
+| SSRF via configurable base_url | Medium | Accepted (enum prevents arbitrary URLs) |
+| DoS via rate limit exhaustion | Medium | Mitigated (exponential backoff: 1s/2s/4s, max 3 retries, `PlaidError::RateLimited` on exhaustion) |
+| Information leakage in error messages | Low | Mitigated (PlaidError mapped to sanitized DomainError) |
+
+## DevOps
+
+Purely additive change. New `plaid-server` binary with its own HOCON
+configuration. No existing binaries or wire formats modified. Rollback
+is trivial (stop the new binary, remove RocksDB directory).
+
+- **Dependencies**: 12 workspace crates added; `b58` removed
+- **Namespaces**: 3 KV namespaces (`consent_records`, `pending_index`, `sync_state`); no `snapshots` (Path B)
+- **Ports**: 8080 (gRPC), 8081 (HTTP callback) -- defaults same as other providers; operators must reconfigure if co-locating
+- **Storage**: ~25% less disk than Path A providers (no snapshot column family)
+- **Memory**: ~40-80 MB estimated
+
+## Legal
+
+No blocking issues. All new dependencies are MIT or Apache-2.0,
+compatible with GPL-3.0-only. No new crypto algorithms introduced.
+Export posture unchanged. PSD2 SCA delegated to Plaid Link flow.
+
+Key findings:
+- GDPR/CCPA erasure gap: ConsentRecord persists after `item/remove` (warning -- needs TTL or post-revoke deletion)
+- `link_token` should be cleared after public token exchange (data minimization -- implemented)
+- Webhook verification mechanism discrepancy between RFC (ES256 JWT) and research (HMAC-SHA256) -- resolve before Phase 6
+- EU deployments require Plaid EU developer agreement
+
+## Test Coverage
+
+| Module | Tests | Coverage notes |
+|---|---|---|
+| `cursor.rs` | 7 tests | Encode/decode roundtrip, tamper detection, scope validation, format errors |
+| `integration.rs` | 15 tests | Transaction mapping, batch info, error mapping, institution mapping, debug redaction, currency fallback |
+| `consent_callback_handler.rs` | 7 tests | Happy path, BIC mismatch, unknown institution, no pending consent, abandoned session, data minimization, account population |
+| `client.rs` | 20 tests | Wiremock tests for all 7 API methods, error handling, retry/backoff, deserialization |
+| `config.rs` | 19 tests | Environment URLs, defaults, sealing key parsing, HTTPS validation, debug redaction |
+
+**Total: 69 tests in bdp-plaid; 299 tests passing workspace-wide.**
+
+## Review Result
+
+**Verdict:** FAIL → **All blocking issues resolved**
+
+Initial review found 3 blocking issues, 5 warnings, 3 info items.
+All 3 blocking (MUST) and 4 warning (SHOULD) items have been resolved:
+
+1. ~~**Clippy warnings** (B3)~~: Fixed — all `derivable_impls`, `redundant_closure`, `manual_let_else`, `collapsible_if`, `clone_on_ref_ptr`, `too_many_arguments` warnings resolved
+2. ~~**client.rs test coverage** (B1)~~: Fixed — 20 wiremock tests covering all 7 API methods, error paths, retry logic, and deserialization
+3. ~~**HTTP 429 backoff** (B2)~~: Fixed — `post_with_retry()` with exponential backoff (1s, 2s, 4s, max 3 retries)
+4. ~~**config.rs tests** (W1)~~: Fixed — 19 unit tests for environment, defaults, sealing key parsing, HTTPS validation
+5. ~~**HTTPS validation** (W2)~~: Fixed — `PlaidConfig::validate()` enforces HTTPS for callback/webhook URLs in production
+6. ~~**RFC-0002 update** (W3)~~: Fixed — Plaid implementation checklist added to Implementation Order section
+7. ~~**ITEM_LOGIN_REQUIRED comment** (W4)~~: Fixed — rationale documented explaining mapping to `Expired`
+
+## Open Items
+
+| Item | Priority | Status |
+|---|---|---|
+| ~~Fix clippy warnings in bdp-plaid~~ | Must | ✅ Resolved |
+| ~~Add wiremock tests for PlaidClient methods~~ | Must | ✅ 20 tests added |
+| ~~Implement exponential backoff for HTTP 429~~ | Must | ✅ `post_with_retry()` added |
+| ~~Add config.rs unit tests~~ | Should | ✅ 19 tests added |
+| ~~Add HTTPS validation for callback_url/webhook_url~~ | Should | ✅ `PlaidConfig::validate()` |
+| ~~Update RFC-0002 with Plaid implementation checklist~~ | Should | ✅ Items 10-14 added |
+| ~~Comment ITEM_LOGIN_REQUIRED -> Expired mapping~~ | Should | ✅ Rationale documented |
+| Implement webhook support (Phase 6) | Could | Deferred — ES256 JWT verification, SYNC_UPDATES_AVAILABLE handler |
+| Post-revoke ConsentRecord deletion/TTL | Could | Deferred — GDPR erasure compliance |
+| Optimize process_callback full-table scan | Could | Deferred — acceptable for MVP |
+
+## References
+
+- Solution RFC: `.work/feat-add-plaid-provider/design/solution-rfc.md`
+- Security Assessment: `.work/feat-add-plaid-provider/design/security-assessment.md`
+- Deployment Analysis: `.work/feat-add-plaid-provider/design/deployment.md`
+- Legal Assessment: `.work/feat-add-plaid-provider/design/legal-assessment.md`
+- Metrics Recommendations: `.work/feat-add-plaid-provider/design/metrics.md`
+- Implementation Plan: `.work/feat-add-plaid-provider/planning/implementation-plan.md`
+- Review Report: `.work/feat-add-plaid-provider/review/review-report.md`
+- Research Findings: `.work/feat-add-plaid-provider/research/findings.md`

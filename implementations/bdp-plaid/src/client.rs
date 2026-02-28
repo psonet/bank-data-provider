@@ -7,12 +7,21 @@
 //! control over serialization. The generated progenitor client is
 //! retained for potential future use with complex endpoints.
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, warn};
 
 const PLAID_VERSION: &str = "2020-09-14";
+
+/// Maximum number of retry attempts for HTTP 429 rate limiting.
+const MAX_RETRIES: u32 = 3;
+/// Initial backoff delay for rate limit retries.
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+/// Maximum backoff delay for rate limit retries.
+const MAX_BACKOFF: Duration = Duration::from_secs(16);
 
 // ── Error type ────────────────────────────────────────────────────────
 
@@ -230,6 +239,32 @@ struct PlaidApiError {
     error_message: String,
 }
 
+// ── Request types ─────────────────────────────────────────────────────
+
+/// Parameters for creating a Plaid Link token.
+///
+/// Groups the many parameters of `create_link_token` into a single struct
+/// to keep the public API ergonomic.
+#[derive(Debug, Default)]
+pub struct CreateLinkTokenRequest<'a> {
+    /// Unique identifier for the end user.
+    pub client_user_id: &'a str,
+    /// Plaid products to enable (e.g., `["transactions"]`).
+    pub products: &'a [&'a str],
+    /// ISO 3166-1 alpha-2 country codes.
+    pub country_codes: &'a [&'a str],
+    /// ISO 639-1 language code for the Link UI.
+    pub language: &'a str,
+    /// Pre-select institution by Plaid institution_id.
+    pub institution_id: Option<&'a str>,
+    /// Webhook URL for Plaid notifications.
+    pub webhook_url: Option<&'a str>,
+    /// Redirect URI for Hosted Link completion.
+    pub completion_redirect_uri: Option<&'a str>,
+    /// Existing access_token for update/re-authentication mode.
+    pub access_token: Option<&'a str>,
+}
+
 // ── PlaidClient ───────────────────────────────────────────────────────
 
 /// A high-level client for the Plaid banking API.
@@ -284,6 +319,41 @@ impl PlaidClient {
         format!("{}{}", self.base_url, path)
     }
 
+    /// Send a POST request with automatic retry on HTTP 429 (rate limit).
+    ///
+    /// Uses exponential backoff: 1s, 2s, 4s (up to `MAX_RETRIES`).
+    /// If all retries are exhausted, returns `PlaidError::RateLimited`.
+    async fn post_with_retry(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, PlaidError> {
+        let url = self.url(path);
+
+        for attempt in 0..=MAX_RETRIES {
+            let response = self.http.post(&url).json(body).send().await?;
+
+            if response.status() != StatusCode::TOO_MANY_REQUESTS {
+                return Ok(response);
+            }
+
+            if attempt < MAX_RETRIES {
+                let backoff = INITIAL_BACKOFF * 2u32.pow(attempt);
+                let backoff = backoff.min(MAX_BACKOFF);
+                warn!(
+                    attempt = attempt + 1,
+                    max_retries = MAX_RETRIES,
+                    backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                    path = %path,
+                    "Plaid API rate limited (HTTP 429), retrying after backoff",
+                );
+                tokio::time::sleep(backoff).await;
+            }
+        }
+
+        Err(PlaidError::RateLimited)
+    }
+
     /// Parse a Plaid API error from the response, or return a generic
     /// error if the body cannot be parsed.
     async fn parse_error(&self, response: reqwest::Response) -> PlaidError {
@@ -319,15 +389,16 @@ impl PlaidClient {
     /// without creating a new one.
     pub async fn create_link_token(
         &self,
-        client_user_id: &str,
-        products: &[&str],
-        country_codes: &[&str],
-        language: &str,
-        institution_id: Option<&str>,
-        webhook_url: Option<&str>,
-        completion_redirect_uri: Option<&str>,
-        access_token: Option<&str>,
+        request: &CreateLinkTokenRequest<'_>,
     ) -> Result<LinkTokenResponse, PlaidError> {
+        let client_user_id = request.client_user_id;
+        let products = request.products;
+        let country_codes = request.country_codes;
+        let language = request.language;
+        let institution_id = request.institution_id;
+        let webhook_url = request.webhook_url;
+        let completion_redirect_uri = request.completion_redirect_uri;
+        let access_token = request.access_token;
         let mut body = serde_json::json!({
             "user": { "client_user_id": client_user_id },
             "client_name": "BankDataProvider",
@@ -358,12 +429,7 @@ impl PlaidClient {
         }
 
         debug!("POST /link/token/create");
-        let response = self
-            .http
-            .post(self.url("/link/token/create"))
-            .json(&body)
-            .send()
-            .await?;
+        let response = self.post_with_retry("/link/token/create", &body).await?;
 
         if !response.status().is_success() {
             return Err(self.parse_error(response).await);
@@ -385,13 +451,7 @@ impl PlaidClient {
     ) -> Result<LinkTokenGetResponse, PlaidError> {
         debug!("POST /link/token/get");
         let body = serde_json::json!({ "link_token": link_token });
-
-        let response = self
-            .http
-            .post(self.url("/link/token/get"))
-            .json(&body)
-            .send()
-            .await?;
+        let response = self.post_with_retry("/link/token/get", &body).await?;
 
         if !response.status().is_success() {
             return Err(self.parse_error(response).await);
@@ -412,12 +472,8 @@ impl PlaidClient {
     ) -> Result<ExchangeResponse, PlaidError> {
         debug!("POST /item/public_token/exchange");
         let body = serde_json::json!({ "public_token": public_token });
-
         let response = self
-            .http
-            .post(self.url("/item/public_token/exchange"))
-            .json(&body)
-            .send()
+            .post_with_retry("/item/public_token/exchange", &body)
             .await?;
 
         if !response.status().is_success() {
@@ -452,12 +508,7 @@ impl PlaidClient {
             body["count"] = serde_json::json!(n);
         }
 
-        let response = self
-            .http
-            .post(self.url("/transactions/sync"))
-            .json(&body)
-            .send()
-            .await?;
+        let response = self.post_with_retry("/transactions/sync", &body).await?;
 
         if !response.status().is_success() {
             return Err(self.parse_error(response).await);
@@ -475,13 +526,7 @@ impl PlaidClient {
     pub async fn accounts_get(&self, access_token: &str) -> Result<AccountsResponse, PlaidError> {
         debug!("POST /accounts/get");
         let body = serde_json::json!({ "access_token": access_token });
-
-        let response = self
-            .http
-            .post(self.url("/accounts/get"))
-            .json(&body)
-            .send()
-            .await?;
+        let response = self.post_with_retry("/accounts/get", &body).await?;
 
         if !response.status().is_success() {
             return Err(self.parse_error(response).await);
@@ -499,13 +544,7 @@ impl PlaidClient {
     pub async fn item_get(&self, access_token: &str) -> Result<ItemGetResponse, PlaidError> {
         debug!("POST /item/get");
         let body = serde_json::json!({ "access_token": access_token });
-
-        let response = self
-            .http
-            .post(self.url("/item/get"))
-            .json(&body)
-            .send()
-            .await?;
+        let response = self.post_with_retry("/item/get", &body).await?;
 
         if !response.status().is_success() {
             return Err(self.parse_error(response).await);
@@ -521,13 +560,7 @@ impl PlaidClient {
     pub async fn item_remove(&self, access_token: &str) -> Result<(), PlaidError> {
         debug!("POST /item/remove");
         let body = serde_json::json!({ "access_token": access_token });
-
-        let response = self
-            .http
-            .post(self.url("/item/remove"))
-            .json(&body)
-            .send()
-            .await?;
+        let response = self.post_with_retry("/item/remove", &body).await?;
 
         if !response.status().is_success() {
             return Err(self.parse_error(response).await);
@@ -549,5 +582,548 @@ impl PlaidClient {
             base_url: base_url.to_string(),
             inner,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // ── Helpers ──────────────────────────────────────────────────────
+
+    async fn make_client() -> (MockServer, PlaidClient) {
+        let server = MockServer::start().await;
+        let client = PlaidClient::new_without_auth(&server.uri());
+        (server, client)
+    }
+
+    fn make_link_token_request() -> CreateLinkTokenRequest<'static> {
+        CreateLinkTokenRequest {
+            client_user_id: "user-123",
+            products: &["transactions"],
+            country_codes: &["US"],
+            language: "en",
+            institution_id: None,
+            webhook_url: None,
+            completion_redirect_uri: Some("https://example.com/callback"),
+            access_token: None,
+        }
+    }
+
+    // ── create_link_token ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_create_link_token_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-abc123",
+                "expiration": "2025-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=abc"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let req = make_link_token_request();
+        let result = client.create_link_token(&req).await.unwrap();
+
+        assert_eq!(result.link_token, "link-sandbox-abc123");
+        assert_eq!(
+            result.hosted_link_url.as_deref(),
+            Some("https://hosted.plaid.com/link?token=abc")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_link_token_api_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error_type": "INVALID_REQUEST",
+                "error_code": "MISSING_FIELDS",
+                "error_message": "country_codes is required"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let req = make_link_token_request();
+        let err = client.create_link_token(&req).await.unwrap_err();
+
+        match err {
+            PlaidError::Api {
+                error_type,
+                error_code,
+                message,
+                http_status,
+            } => {
+                assert_eq!(error_type, "INVALID_REQUEST");
+                assert_eq!(error_code, "MISSING_FIELDS");
+                assert_eq!(message, "country_codes is required");
+                assert_eq!(http_status, 400);
+            }
+            other => panic!("expected PlaidError::Api, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_link_token_with_update_mode() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-update",
+                "expiration": "2025-12-31T23:59:59Z"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let req = CreateLinkTokenRequest {
+            client_user_id: "user-123",
+            products: &[],
+            country_codes: &["US"],
+            language: "en",
+            access_token: Some("access-sandbox-old-token"),
+            ..Default::default()
+        };
+        let result = client.create_link_token(&req).await.unwrap();
+
+        assert_eq!(result.link_token, "link-sandbox-update");
+        assert!(result.hosted_link_url.is_none());
+    }
+
+    // ── link_token_get ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_link_token_get_completed() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "status": "completed",
+                    "public_token": "public-sandbox-xyz",
+                    "institution": {
+                        "institution_id": "ins_3",
+                        "name": "Chase"
+                    },
+                    "accounts": [{
+                        "id": "acct-1",
+                        "name": "Checking",
+                        "mask": "1234"
+                    }]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.link_token_get("link-sandbox-abc").await.unwrap();
+
+        assert_eq!(result.metadata.status.as_deref(), Some("completed"));
+        assert_eq!(
+            result.metadata.public_token.as_deref(),
+            Some("public-sandbox-xyz")
+        );
+        let inst = result.metadata.institution.as_ref().unwrap();
+        assert_eq!(inst.institution_id, "ins_3");
+        assert_eq!(inst.name, "Chase");
+        assert_eq!(result.metadata.accounts.len(), 1);
+        assert_eq!(result.metadata.accounts[0].id, "acct-1");
+    }
+
+    #[tokio::test]
+    async fn test_link_token_get_not_completed() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "status": null,
+                    "accounts": []
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.link_token_get("link-sandbox-abc").await.unwrap();
+
+        assert!(result.metadata.status.is_none());
+        assert!(result.metadata.public_token.is_none());
+        assert!(result.metadata.accounts.is_empty());
+    }
+
+    // ── exchange_public_token ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_exchange_public_token_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/public_token/exchange"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "access-sandbox-permanent",
+                "item_id": "item-abc-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client
+            .exchange_public_token("public-sandbox-xyz")
+            .await
+            .unwrap();
+
+        assert_eq!(result.access_token, "access-sandbox-permanent");
+        assert_eq!(result.item_id, "item-abc-123");
+    }
+
+    // ── transactions_sync ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_transactions_sync_initial() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "added": [{
+                    "transaction_id": "tx-1",
+                    "account_id": "acct-1",
+                    "amount": 42.50,
+                    "iso_currency_code": "USD",
+                    "date": "2025-06-15",
+                    "name": "Coffee Shop",
+                    "pending": false,
+                    "merchant_name": "Starbucks",
+                    "personal_finance_category": {
+                        "primary": "FOOD_AND_DRINK",
+                        "detailed": "FOOD_AND_DRINK_COFFEE"
+                    }
+                }],
+                "modified": [],
+                "removed": [],
+                "next_cursor": "cursor-page-2",
+                "has_more": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client
+            .transactions_sync("access-sandbox-token", None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(result.added.len(), 1);
+        assert_eq!(result.added[0].transaction_id, "tx-1");
+        assert_eq!(result.added[0].amount, 42.50);
+        assert_eq!(result.added[0].iso_currency_code.as_deref(), Some("USD"));
+        assert_eq!(result.added[0].merchant_name.as_deref(), Some("Starbucks"));
+        assert!(!result.added[0].pending);
+        assert!(result.modified.is_empty());
+        assert!(result.removed.is_empty());
+        assert_eq!(result.next_cursor, "cursor-page-2");
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn test_transactions_sync_with_cursor_and_has_more() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "added": [],
+                "modified": [{
+                    "transaction_id": "tx-2",
+                    "account_id": "acct-1",
+                    "amount": 15.00,
+                    "date": "2025-06-10",
+                    "name": "Updated Merchant",
+                    "pending": false
+                }],
+                "removed": [{ "transaction_id": "tx-old" }],
+                "next_cursor": "cursor-page-3",
+                "has_more": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client
+            .transactions_sync("access-token", Some("cursor-page-2"), Some(100))
+            .await
+            .unwrap();
+
+        assert!(result.added.is_empty());
+        assert_eq!(result.modified.len(), 1);
+        assert_eq!(result.modified[0].transaction_id, "tx-2");
+        assert_eq!(result.removed.len(), 1);
+        assert_eq!(result.removed[0].transaction_id, "tx-old");
+        assert!(result.has_more);
+    }
+
+    // ── accounts_get ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_accounts_get_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accounts": [
+                    {
+                        "account_id": "acct-1",
+                        "name": "Checking",
+                        "official_name": "Personal Checking",
+                        "mask": "1234"
+                    },
+                    {
+                        "account_id": "acct-2",
+                        "name": "Savings",
+                        "mask": "5678"
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.accounts_get("access-token").await.unwrap();
+
+        assert_eq!(result.accounts.len(), 2);
+        assert_eq!(result.accounts[0].account_id, "acct-1");
+        assert_eq!(result.accounts[0].name, "Checking");
+        assert_eq!(
+            result.accounts[0].official_name.as_deref(),
+            Some("Personal Checking")
+        );
+        assert_eq!(result.accounts[1].account_id, "acct-2");
+        assert!(result.accounts[1].official_name.is_none());
+    }
+
+    // ── item_get ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_item_get_healthy() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "item": {
+                    "item_id": "item-1",
+                    "institution_id": "ins_3",
+                    "error": null
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.item_get("access-token").await.unwrap();
+
+        assert_eq!(result.item.item_id, "item-1");
+        assert_eq!(result.item.institution_id.as_deref(), Some("ins_3"));
+        assert!(result.item.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_item_get_with_login_required_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "item": {
+                    "item_id": "item-1",
+                    "institution_id": "ins_3",
+                    "error": {
+                        "error_type": "ITEM_ERROR",
+                        "error_code": "ITEM_LOGIN_REQUIRED",
+                        "error_message": "the login details of this item have changed"
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.item_get("access-token").await.unwrap();
+
+        let item_error = result.item.error.unwrap();
+        assert_eq!(item_error.error_code, "ITEM_LOGIN_REQUIRED");
+    }
+
+    // ── item_remove ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_item_remove_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client.item_remove("access-token").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_item_remove_api_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error_type": "INVALID_REQUEST",
+                "error_code": "INVALID_ACCESS_TOKEN",
+                "error_message": "the access token is invalid"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client.item_remove("bad-token").await.unwrap_err();
+
+        match err {
+            PlaidError::Api { error_code, .. } => {
+                assert_eq!(error_code, "INVALID_ACCESS_TOKEN");
+            }
+            other => panic!("expected PlaidError::Api, got: {other:?}"),
+        }
+    }
+
+    // ── Error helpers ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_is_item_login_required() {
+        let err = PlaidError::Api {
+            error_type: "ITEM_ERROR".to_string(),
+            error_code: "ITEM_LOGIN_REQUIRED".to_string(),
+            message: "login required".to_string(),
+            http_status: 400,
+        };
+        assert!(err.is_item_login_required());
+
+        let other = PlaidError::Api {
+            error_type: "ITEM_ERROR".to_string(),
+            error_code: "NO_ACCOUNTS".to_string(),
+            message: "no accounts".to_string(),
+            http_status: 400,
+        };
+        assert!(!other.is_item_login_required());
+    }
+
+    // ── Rate limiting / retry ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_rate_limited_returns_error_after_retries() {
+        let (server, client) = make_client().await;
+
+        // Return 429 for all attempts (MAX_RETRIES + 1 = 4 total)
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let err = client.accounts_get("access-token").await.unwrap_err();
+
+        assert!(matches!(err, PlaidError::RateLimited));
+    }
+
+    #[tokio::test]
+    async fn test_rate_limited_succeeds_after_retry() {
+        let (server, client) = make_client().await;
+
+        // First call returns 429, second succeeds
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accounts": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.accounts_get("access-token").await.unwrap();
+        assert!(result.accounts.is_empty());
+    }
+
+    // ── Deserialization error ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_deserialization_error_on_malformed_response() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not valid json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client.accounts_get("access-token").await.unwrap_err();
+        assert!(matches!(err, PlaidError::Deserialization(_)));
+    }
+
+    #[tokio::test]
+    async fn test_unparseable_error_response() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("Internal Server Error"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client.accounts_get("access-token").await.unwrap_err();
+        assert!(matches!(err, PlaidError::Deserialization(_)));
+    }
+
+    // ── PlaidClient constructor ──────────────────────────────────────
+
+    #[test]
+    fn test_new_sets_base_url() {
+        let client = PlaidClient::new_without_auth("https://sandbox.plaid.com");
+        assert_eq!(client.base_url, "https://sandbox.plaid.com");
+    }
+
+    #[test]
+    fn test_url_builder() {
+        let client = PlaidClient::new_without_auth("https://sandbox.plaid.com");
+        assert_eq!(
+            client.url("/link/token/create"),
+            "https://sandbox.plaid.com/link/token/create"
+        );
     }
 }

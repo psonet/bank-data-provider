@@ -10,6 +10,23 @@
 
 _One paragraph: testing strategy for this solution._
 
+## Coverage Audit
+
+_MANDATORY: Enumerate every new or modified public symbol and assign
+at least one planned test. No public entry point may be left untested.
+Pay special attention to handlers, trait impl blocks, and callback
+processors — these are commonly missed._
+
+| File | Symbol | Kind | Planned test(s) |
+|---|---|---|---|
+| `path/to/file.rs` | `StructName::method_name` | method | `test_method_name_...` |
+| `path/to/file.rs` | `impl TraitName for Type` | trait impl | `test_trait_...` |
+| `path/to/handler.rs` | `handle_callback` | handler | `test_callback_...` |
+
+_Every row must have at least one planned test in the "Planned test(s)"
+column. If a symbol cannot be tested in isolation, note why and list
+the integration test that covers it instead._
+
 ## Test Coverage Goals
 
 | Area | Current coverage | Required coverage | Notes |
@@ -87,6 +104,9 @@ _If new `KvStore` backends or trait implementations are added:_
 
 ## Verification Checklist
 
+- [ ] Coverage audit complete: every new public symbol listed with planned test
+- [ ] No new module has 0% test coverage (missing `#[cfg(test)]` block)
+- [ ] No new trait impl or handler left without tests
 - [ ] All new public functions have at least one test
 - [ ] Error paths are tested with expected `DomainError` variants
 - [ ] Edge cases covered (empty, missing, duplicate)

@@ -81,6 +81,47 @@ types. Do not collapse or merge them.
 - Use `// -- SectionName --` dividers to separate logical groups within
   a file only when there are 3+ distinct sections.
 
+## Diagrams
+
+All diagrams in documentation (RFCs, guides, READMEs) **must** use
+Mermaid syntax inside fenced code blocks (` ```mermaid `).
+
+**Rules:**
+
+- **Mermaid only** — never use ASCII art, PlantUML, or image-based
+  diagrams. Mermaid renders natively in GitHub and most Markdown viewers.
+- **No custom colors or themes** — do not use `style`, `classDef`,
+  `fill`, `stroke`, `color`, `linkStyle`, or `%%{init: {theme:...}}%%`
+  directives. Let the renderer's default theme handle all styling so
+  diagrams look consistent across light/dark mode and different viewers.
+- **Supported diagram types**: `graph TD/LR`, `sequenceDiagram`,
+  `flowchart TD/LR`, `stateDiagram-v2`, `classDiagram`. Prefer these
+  over exotic Mermaid types.
+- **Keep diagrams focused** — one concept per diagram. Split complex
+  architectures into separate diagrams rather than cramming everything
+  into one.
+- **Label nodes clearly** — use descriptive labels inside brackets
+  (e.g., `A[TransactionSyncAdapter]`), not single letters or
+  abbreviations.
+
+**Good:**
+
+```mermaid
+graph TD
+    A[PlaidIntegration] --> B[TransactionSyncCommitment]
+    B --> C[TransactionSyncProver]
+    C --> D[TransactionSyncOrchestrator]
+```
+
+**Bad — custom colors:**
+
+```
+graph TD
+    A[PlaidIntegration] --> B[TransactionSyncCommitment]
+    style A fill:#f9f,stroke:#333
+    classDef highlight fill:#bbf,stroke:#333
+```
+
 ## Code Organization Within Files
 
 1. Module-level `//!` doc comment

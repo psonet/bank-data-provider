@@ -98,29 +98,29 @@ async fn run_server<CS, SSS>(
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
 {
     let consent_service = Arc::new(ConsentServiceOrchestrator::new(
-        integration.clone(),
-        consent_store.clone(),
+        Arc::clone(&integration),
+        Arc::clone(&consent_store),
     ));
 
     // Path B pipeline: PlaidIntegration → commitment → prover → orchestrator
     // No TransactionSyncAdapter, no SnapshotStore.
     let commitment = Arc::new(
         TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
-            integration.clone(),
+            Arc::clone(&integration),
             sync_state_store,
         ),
     );
     let sealing_key = config.tee.parse_sealing_key();
     let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));
-    let prover = Arc::new(TransactionSyncProver::new(commitment.clone(), enclave));
+    let prover = Arc::new(TransactionSyncProver::new(Arc::clone(&commitment), enclave));
     let orchestrator = Arc::new(bdp_core::TransactionSyncOrchestrator::new(
-        consent_service.clone(),
+        Arc::clone(&consent_service),
         prover,
     ));
 
     let account_service = Arc::new(AccountServiceOrchestrator::new(
-        consent_service.clone(),
-        integration.clone(),
+        Arc::clone(&consent_service),
+        Arc::clone(&integration),
     ));
 
     // gRPC API
@@ -181,6 +181,9 @@ async fn run_server<CS, SSS>(
     }
 }
 
+// Startup-boundary: panics are acceptable in main() for invalid
+// configuration — the server must fail fast with a clear error message.
+#[allow(clippy::panic)]
 #[volo::main]
 async fn main() {
     let cli = Cli::parse();
@@ -201,6 +204,7 @@ async fn main() {
 
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
     let config = root.plaid;
+    config.validate();
 
     let base_url = config.environment.base_url();
     let client = Arc::new(PlaidClient::new(
@@ -218,9 +222,9 @@ async fn main() {
 
     // Provider (pure API client — no storage access)
     let integration = Arc::new(PlaidIntegration::new(
-        client.clone(),
+        Arc::clone(&client),
         config.clone(),
-        institution_mapping.clone(),
+        Arc::clone(&institution_mapping),
     ));
 
     info!(

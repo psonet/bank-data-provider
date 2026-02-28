@@ -1119,6 +1119,32 @@ All items below are implemented:
 9. ✅ **gRPC service** — `TransactionGrpcApi` streams `TransactionChange`
    items followed by `next_cursor`. In `transaction_service.rs`.
 
+### Plaid Implementation (Strategy B — Native Sync)
+
+Plaid implements Strategy B via `bdp-plaid`. The `PlaidIntegration`
+struct directly implements `TransactionSyncIntegration`, mapping
+Plaid's `/transactions/sync` response to `TransactionChange` items.
+No `TransactionSyncAdapter` or `SnapshotStore` is needed.
+
+10. ✅ **PlaidClient** — high-level HTTP client wrapping the generated
+    OpenAPI client. Exponential backoff on HTTP 429, HMAC-SHA256 cursor
+    signing. 7 public methods: `create_link_token`, `link_token_get`,
+    `exchange_public_token`, `transactions_sync`, `accounts_get`,
+    `item_get`, `item_remove`. 20 wiremock tests.
+11. ✅ **PlaidIntegration** — implements `ConsentIntegration` (Hosted Link
+    flow with callback handler), `AccountIntegration`, and
+    `TransactionSyncIntegration` directly. Maps Plaid's `added`/
+    `modified`/`removed` arrays to `TransactionChange` variants.
+12. ✅ **Cursor encoding** — HMAC-SHA256 signed Base64 cursor wrapping
+    Plaid's opaque `next_cursor` with `(consent_id, account_id)` scope
+    validation. 5 unit tests.
+13. ✅ **Consent callback handler** — HTTP handler for Hosted Link redirect.
+    Exchanges `public_token` for `access_token`, populates available
+    accounts, resolves BIC from institution mapping. 7 integration tests.
+14. ✅ **Configuration** — HOCON config with HTTPS validation for
+    production callback/webhook URLs. `PlaidEnvironment` enum with
+    derived base URLs. 19 unit tests.
+
 **Not yet implemented** (deferred to RFC-0003/0004):
 - Tree commitment (Merkle proofs per change)
 - Enclave attestation and `SignedChange`

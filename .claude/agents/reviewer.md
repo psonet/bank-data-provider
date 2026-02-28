@@ -66,10 +66,33 @@ Check every changed file against coding standards:
 - [ ] RFC cross-references where relevant
 - [ ] Affected RFCs updated (Implementation Status checklist, naming)
 - [ ] Config examples updated for new config keys
+- [ ] All diagrams use Mermaid with no custom colors/themes
+      (no `style`, `classDef`, `fill`, `stroke`, theme directives)
 
 ### 4. Test Coverage
 
+**4a. Coverage audit cross-check** (MANDATORY):
+
+Verify the QA agent's coverage audit was thorough and complete:
+
+1. For every new or modified `.rs` file in the diff, check whether a
+   `#[cfg(test)] mod tests` block exists. Flag any new module with
+   **0% test coverage** as a **Blocking** issue assigned to QA.
+2. For every new `impl` block (especially trait impls and handlers),
+   verify at least one test exercises it. Use `grep` to search for
+   test functions that reference the relevant types/methods.
+3. Cross-reference the QA's `test-requirements.md` coverage audit
+   table against the actual test files. If QA listed a planned test
+   that does not exist in the codebase, flag it as **Blocking**.
+4. Handlers (HTTP callbacks, gRPC handlers) and callback processors
+   are high-priority — verify they have dedicated test coverage.
+
+**4b. Standard test quality checks:**
+
 - [ ] All new public functions have at least one test
+- [ ] No new module has 0% test coverage
+- [ ] No new handler or callback processor is untested
+- [ ] QA coverage audit entries all have corresponding tests in code
 - [ ] Error paths tested with expected `DomainError` variants
 - [ ] Edge cases covered (empty, missing, duplicate)
 - [ ] Test naming follows `test_` convention

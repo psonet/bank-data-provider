@@ -47,6 +47,9 @@ If the code change implements part of an RFC:
 - Update the Implementation Status checklist
 - Fix any outdated naming or type references
 - Ensure diagrams still match the code
+- Verify all diagrams use **Mermaid only** with **no custom colors**
+  (no `style`, `classDef`, `fill`, `stroke`, or theme directives).
+  If any diagram violates this, fix it by removing the styling.
 
 If the code change contradicts an RFC:
 - Flag this -- it should have gone through RFC-first process
@@ -87,6 +90,8 @@ For every new module:
 - Include code examples in doc comments for non-trivial APIs
 - Use `// -- SectionName --` dividers only when 3+ sections exist
 - Cross-reference RFC numbers: `/// See [RFC 0001](docs/rfc/0001-name.md)`
+- All diagrams must use Mermaid (` ```mermaid `) with no custom colors,
+  themes, or styling directives (see Diagrams section in coding-standards.md)
 
 ## Output
 

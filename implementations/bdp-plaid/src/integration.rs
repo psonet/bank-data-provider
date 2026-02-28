@@ -27,7 +27,7 @@ use bdp_integration::{
     LoadingOptions, TransactionSyncIntegration,
 };
 
-use crate::client::{PlaidClient, PlaidError, PlaidTransaction};
+use crate::client::{CreateLinkTokenRequest, PlaidClient, PlaidError, PlaidTransaction};
 use crate::config::{InstitutionMappingEntry, PlaidConfig};
 use crate::cursor::PlaidCursorState;
 
@@ -154,7 +154,7 @@ impl InstitutionMapping {
     pub fn get_bic(&self, institution_id: &str) -> Option<&str> {
         self.institution_id_to_bic
             .get(institution_id)
-            .map(|s| s.as_str())
+            .map(String::as_str)
     }
 
     /// Check if a BIC is mapped.
@@ -230,16 +230,16 @@ impl ConsentIntegration for PlaidIntegration {
             };
 
             let response = client
-                .create_link_token(
-                    &installation_id,
-                    &["transactions"],
-                    &[&config.country_code],
+                .create_link_token(&CreateLinkTokenRequest {
+                    client_user_id: &installation_id,
+                    products: &["transactions"],
+                    country_codes: &[&config.country_code],
                     language,
                     institution_id,
-                    config.webhook_url.as_deref(),
-                    Some(&config.callback_url),
-                    None,
-                )
+                    webhook_url: config.webhook_url.as_deref(),
+                    completion_redirect_uri: Some(&config.callback_url),
+                    access_token: None,
+                })
                 .await
                 .map_err(plaid_to_domain)?;
 
@@ -290,16 +290,13 @@ impl ConsentIntegration for PlaidIntegration {
         let provider_data = provider_data.clone();
 
         async move {
-            let access_token = match provider_data.access_token.as_deref() {
-                Some(token) => token,
-                None => {
-                    // No access token yet — consent is still pending
-                    return Ok(ConsentRefreshResult {
-                        status: ConsentRecordStatus::AwaitingAuthorization,
-                        provider_data,
-                        error_detail: None,
-                    });
-                }
+            let Some(access_token) = provider_data.access_token.as_deref() else {
+                // No access token yet — consent is still pending
+                return Ok(ConsentRefreshResult {
+                    status: ConsentRecordStatus::AwaitingAuthorization,
+                    provider_data,
+                    error_detail: None,
+                });
             };
 
             let response = client
@@ -315,6 +312,13 @@ impl ConsentIntegration for PlaidIntegration {
                 }),
                 Some(err) => {
                     let (status, detail) = match err.error_code.as_str() {
+                        // ITEM_LOGIN_REQUIRED means the user's credentials at the
+                        // institution have changed (password reset, MFA update, etc.)
+                        // and Plaid can no longer access the account.  We map this to
+                        // `Expired` rather than `Error` because it is recoverable:
+                        // the user can re-authenticate via a new Plaid Link session
+                        // (update mode), which is analogous to consent expiration in
+                        // Yapily where the user re-authorizes access.
                         "ITEM_LOGIN_REQUIRED" => (
                             ConsentRecordStatus::Expired,
                             format!("Re-authentication required: {}", err.error_message),
@@ -388,16 +392,16 @@ impl ConsentIntegration for PlaidIntegration {
 
             // Create link token in update mode (passing existing access_token)
             let response = client
-                .create_link_token(
-                    &provider_data.client_user_id,
-                    &[], // no products needed in update mode
-                    &[&config.country_code],
+                .create_link_token(&CreateLinkTokenRequest {
+                    client_user_id: &provider_data.client_user_id,
+                    products: &[], // no products needed in update mode
+                    country_codes: &[&config.country_code],
                     language,
-                    None,
-                    config.webhook_url.as_deref(),
-                    Some(&config.callback_url),
-                    Some(access_token),
-                )
+                    institution_id: None,
+                    webhook_url: config.webhook_url.as_deref(),
+                    completion_redirect_uri: Some(&config.callback_url),
+                    access_token: Some(access_token),
+                })
                 .await
                 .map_err(plaid_to_domain)?;
 
@@ -484,15 +488,14 @@ impl TransactionSyncIntegration for PlaidIntegration {
             // Validate cursor scope if resuming from a cursor
             if batch_info.plaid_cursor.is_some()
                 && (!batch_info.consent_id.is_empty() || !batch_info.account_id.is_empty())
+                && (batch_info.consent_id != consent_id || batch_info.account_id != account_id)
             {
-                if batch_info.consent_id != consent_id || batch_info.account_id != account_id {
-                    return Err(DomainError::InvalidCursor {
-                        message: format!(
-                            "Cursor scope does not match request: cursor({}/{}) vs request({}/{})",
-                            batch_info.consent_id, batch_info.account_id, consent_id, account_id,
-                        ),
-                    });
-                }
+                return Err(DomainError::InvalidCursor {
+                    message: format!(
+                        "Cursor scope does not match request: cursor({}/{}) vs request({}/{})",
+                        batch_info.consent_id, batch_info.account_id, consent_id, account_id,
+                    ),
+                });
             }
 
             // Call Plaid /transactions/sync

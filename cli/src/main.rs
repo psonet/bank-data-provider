@@ -611,8 +611,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             })
                             .unwrap_or_else(|| "N/A".to_string());
 
-                        let id_display =
-                            tx_id[..8.min(tx_id.len())].to_string();
+                        let id_display = tx_id[..8.min(tx_id.len())].to_string();
 
                         display_rows.push(DisplayRow {
                             count,
@@ -644,8 +643,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     if let Some(att) = commitment.attestation.as_ref() {
                         attestation_report = Some(att.report.to_vec());
                         attestation_platform = Some(att.platform);
-                        attestation_enclave_type_id =
-                            Some(att.enclave_type_id.to_string());
+                        attestation_enclave_type_id = Some(att.enclave_type_id.to_string());
                         attestation_enclave_type_version =
                             Some(att.enclave_type_version.to_string());
 
@@ -793,9 +791,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             &enclave_public_key,
             attestation_platform,
         ) {
-            let enclave_label = attestation_enclave_type_id
-                .as_deref()
-                .unwrap_or("unknown");
+            let enclave_label = attestation_enclave_type_id.as_deref().unwrap_or("unknown");
 
             if platform == ProtoTeePlatform::TEE_PLATFORM_LOCAL {
                 match verify_local_attestation(
@@ -807,12 +803,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     pk,
                 ) {
                     Ok(()) => {
-                        eprintln!(
-                            "  Attestation:    Local TEE COSE_Sign1 verified \u{2713}"
-                        );
-                        eprintln!(
-                            "  Measurement:    {enclave_label}@{version} \u{2713}"
-                        );
+                        eprintln!("  Attestation:    Local TEE COSE_Sign1 verified \u{2713}");
+                        eprintln!("  Measurement:    {enclave_label}@{version} \u{2713}");
                     }
                     Err(e) => {
                         eprintln!("  Attestation:    FAILED \u{2717} ({e})");

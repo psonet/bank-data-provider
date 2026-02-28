@@ -33,9 +33,30 @@
 
 ### Test Coverage
 
+#### Coverage Audit Cross-Check
+
+_For each new/modified source file, verify test coverage exists.
+Flag any module with 0% coverage as Blocking._
+
+| File | Has `#[cfg(test)]`? | New public symbols | Tests found | Status |
+|---|---|---|---|---|
+| `path/to/file.rs` | Yes/No | _N symbols_ | _N tests_ | Pass/Fail |
+
+_For each new handler/callback/trait impl, verify dedicated tests exist:_
+
+| Symbol | Kind | Test(s) found | Status |
+|---|---|---|---|
+| `Handler::process_callback` | handler | `test_callback_...` | Pass/Fail |
+| `impl TraitName for Type` | trait impl | `test_trait_...` | Pass/Fail |
+
+#### Standard Test Quality
+
 | Check | Status | Notes |
 |---|---|---|
 | All new public functions have tests | Pass/Fail | _Missing tests_ |
+| No new module has 0% test coverage | Pass/Fail | _Untested modules_ |
+| No new handler/callback untested | Pass/Fail | _Untested handlers_ |
+| QA coverage audit entries match actual tests | Pass/Fail | _Missing planned tests_ |
 | Error paths tested | Pass/Fail | _Missing error tests_ |
 | Edge cases covered | Pass/Fail | _Missing edge cases_ |
 | Test naming follows `test_` convention | Pass/Fail | _Details_ |
