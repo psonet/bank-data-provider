@@ -99,21 +99,63 @@ Verify the QA agent's coverage audit was thorough and complete:
 - [ ] Async tests use `#[tokio::test]`
 - [ ] Fixtures are minimal (only relevant fields set)
 
-### 5. Scope Verification
+### 5. Design Conformance Verification (MANDATORY)
 
-- [ ] Implementation matches solution RFC (no deviations)
+**The implementation MUST follow the design document.** This is the
+highest-priority check. Any deviation from the solution RFC is a
+**Blocking** issue unless the RFC itself is contradictory or ambiguous.
+
+Perform a **systematic, section-by-section comparison** of the solution
+RFC against the actual implementation:
+
+1. **Type and enum definitions**: compare every type, enum, struct, and
+   field listed in the RFC against the actual code. Flag mismatched
+   variant names, missing fields, wrong types, or extra fields not in
+   the design.
+
+2. **Method signatures**: compare every method signature in the RFC
+   against the implementation. Flag mismatched parameter types, return
+   types, or error variants.
+
+3. **Status and error mappings**: compare every mapping table in the RFC
+   (e.g., provider state → domain status, error code → DomainError
+   variant) against the actual `match` arms in the code.
+
+4. **Pipeline composition**: verify the pipeline wiring matches the RFC
+   architecture diagram (correct stages, correct order, correct
+   associated types).
+
+5. **Configuration**: verify config struct fields, HOCON defaults, and
+   example config match the RFC.
+
+6. **Data flow**: verify the actual data flow matches the RFC data flow
+   diagram (API calls, transformations, return values).
+
+For each discrepancy found:
+- Classify as **Blocking (Design Deviation)**.
+- Record the RFC section, expected behavior, and actual behavior.
+- Assign to **Planner** for re-routing (not directly to Coder).
+
+**Critical discrepancy handling:** If a discrepancy appears to stem from
+a design flaw in the RFC itself (e.g., the RFC specifies a type that
+doesn't exist, or contradicts itself), classify it as
+**Blocking (Design Conflict)** and escalate to the **human gate** for
+resolution. Do NOT silently accept the implementation's deviation.
+
+### 6. Scope Verification
+
 - [ ] No scope creep (no unrelated changes)
 - [ ] All files listed in RFC "Affected Files" were modified
 - [ ] No files modified outside RFC scope (explain if any)
 - [ ] No new public API beyond what RFC specifies
 
-### 6. Security Requirements
+### 7. Security Requirements
 
 For each requirement from security-assessment.md:
 - [ ] Requirement is implemented
 - [ ] Implementation matches the specified mitigation
 
-### 7. DevOps Requirements
+### 8. DevOps Requirements
 
 For each action item from deployment.md:
 - [ ] Action item is implemented
@@ -136,10 +178,24 @@ When reviewing a refactor, additionally:
 - **FAIL**: one or more checks fail →
   - Record which specific checks failed with file:line references.
   - Classify each issue: Blocking / Warning / Info.
-  - Assign each issue to: Coder / QA / Tech Writer.
+  - Sub-classify Blocking issues:
+    - **Blocking (Design Deviation)**: implementation does not match RFC →
+      route to Planner for re-implementation.
+    - **Blocking (Design Conflict)**: RFC itself is contradictory or
+      specifies something impossible → escalate to human gate for
+      resolution before re-implementation.
+    - **Blocking (Standard)**: code quality, missing tests, etc. →
+      assign to Coder / QA / Tech Writer.
+  - Assign each issue to: Coder / QA / Tech Writer / Planner.
   - Report to Planner for re-assignment.
   - Include attempt number (e.g., "Attempt 2 of 3").
   - After N failed attempts, escalate to Team Lead for human gate.
+
+**Design Deviation routing:** When a design deviation is found, the
+Planner must re-assign the affected code to a Coder with explicit
+instructions to follow the RFC specification. The Coder must NOT
+deviate from the design — if it encounters an issue during
+implementation, it must report the issue rather than working around it.
 
 ## Output
 

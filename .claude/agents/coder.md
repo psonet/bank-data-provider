@@ -39,12 +39,25 @@ Read these before starting:
 - If you discover a needed change outside your scope, report it to
   the Planner rather than making the change yourself.
 
-### Design Adherence
+### Design Adherence (MANDATORY)
 
-- Implement exactly what the solution RFC specifies.
+**The implementation MUST follow the design document (solution RFC).**
+This is a non-negotiable constraint.
+
+- Implement **exactly** what the solution RFC specifies — every type,
+  enum variant, method signature, mapping table, and data flow.
 - Do not add features, optimizations, or refactors not in the design.
-- If you find a design flaw during implementation, report it rather
-  than silently working around it.
+- Do not substitute alternative enum variants, error types, or status
+  mappings even if they seem semantically equivalent.
+- Do not silently work around design issues by using different types
+  or patterns than what the RFC specifies.
+- **If a design flaw is found**: STOP implementation and report the
+  specific RFC section and the issue to the Planner. The Planner will
+  escalate to the human gate for resolution. Do NOT proceed with a
+  deviation — even a "reasonable" one.
+- **If the RFC references types that don't exist yet**: create them as
+  specified, or report to Planner if creation would violate project
+  rules (e.g., RFC-first rule for new public traits).
 
 ## Coding Standards
 

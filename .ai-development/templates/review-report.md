@@ -61,11 +61,30 @@ _For each new handler/callback/trait impl, verify dedicated tests exist:_
 | Edge cases covered | Pass/Fail | _Missing edge cases_ |
 | Test naming follows `test_` convention | Pass/Fail | _Details_ |
 
+### Design Conformance (MANDATORY)
+
+_Compare each section of the solution RFC against the implementation.
+Any deviation is a Blocking issue unless the RFC itself is contradictory._
+
+| RFC Section | Check | Status | Details |
+|---|---|---|---|
+| _Section 3.x (Types)_ | Types/enums match RFC definitions | Pass/Fail | _Expected vs actual_ |
+| _Section 3.x (Methods)_ | Method signatures match RFC | Pass/Fail | _Expected vs actual_ |
+| _Section 3.x (Mappings)_ | Status/error mappings match RFC tables | Pass/Fail | _Expected vs actual_ |
+| _Section 3.x (Pipeline)_ | Pipeline composition matches RFC diagram | Pass/Fail | _Expected vs actual_ |
+| _Section 3.x (Config)_ | Config fields match RFC | Pass/Fail | _Expected vs actual_ |
+| _Section 3.x (Data flow)_ | Data flow matches RFC diagram | Pass/Fail | _Expected vs actual_ |
+
+_Design Deviation issues (if any):_
+
+| RFC Section | Expected (from RFC) | Actual (in code) | Severity |
+|---|---|---|---|
+| _Section ref_ | _What the RFC says_ | _What the code does_ | Blocking (Design Deviation) / Blocking (Design Conflict) |
+
 ### Scope Verification
 
 | Check | Status | Notes |
 |---|---|---|
-| Implementation matches solution RFC | Pass/Fail | _Deviations_ |
 | No scope creep (unrelated changes) | Pass/Fail | _Details_ |
 | All RFC-listed files were modified | Pass/Fail | _Missing files_ |
 | No files modified outside RFC scope | Pass/Fail | _Extra files_ |
@@ -112,6 +131,7 @@ _Repeat as needed._
 | Code quality | _N_ | _N_ | _N_ |
 | Build verification | _N_ | _N_ | _N_ |
 | Test coverage | _N_ | _N_ | _N_ |
+| **Design conformance** | _N_ | _N_ | _N_ |
 | Scope verification | _N_ | _N_ | _N_ |
 | Documentation | _N_ | _N_ | _N_ |
 | Security requirements | _N_ | _N_ | _N_ |
