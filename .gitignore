@@ -3,6 +3,7 @@
 .DS_Store
 .config
 .store
+.work
 
 # AI Rules - Generated Files
 /.agents/commands/*-ai-rules.md
