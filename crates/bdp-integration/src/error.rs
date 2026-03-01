@@ -77,3 +77,87 @@ impl From<anyhow::Error> for DomainError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reauthentication_required_display() {
+        let err = DomainError::ReauthenticationRequired {
+            consent_id: "consent-42".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "Reauthentication required for consent consent-42"
+        );
+    }
+
+    #[test]
+    fn test_reauthentication_required_debug() {
+        let err = DomainError::ReauthenticationRequired {
+            consent_id: "c-1".to_string(),
+        };
+        let debug = format!("{:?}", err);
+        assert!(debug.contains("ReauthenticationRequired"));
+        assert!(debug.contains("c-1"));
+    }
+
+    #[test]
+    fn test_from_anyhow_error() {
+        let anyhow_err = anyhow::anyhow!("something went wrong");
+        let domain_err: DomainError = anyhow_err.into();
+        assert!(
+            matches!(domain_err, DomainError::Internal { ref message } if message.contains("something went wrong"))
+        );
+    }
+
+    #[test]
+    fn test_all_variants_display() {
+        // Verify every variant produces a non-empty Display string.
+        let variants: Vec<DomainError> = vec![
+            DomainError::BankNotSupported {
+                bank_id: "X".into(),
+            },
+            DomainError::PendingConsentExists {
+                installation_id: "i".into(),
+                bank_id: "b".into(),
+            },
+            DomainError::ConsentNotFound {
+                consent_id: "c".into(),
+            },
+            DomainError::InvalidConsentStatus {
+                consent_id: "c".into(),
+                status: ConsentStatus::Pending,
+            },
+            DomainError::ConsentTokenUnavailable {
+                consent_id: "c".into(),
+            },
+            DomainError::InvalidCursor {
+                message: "bad".into(),
+            },
+            DomainError::InvalidRequest {
+                message: "bad".into(),
+            },
+            DomainError::ReauthenticationRequired {
+                consent_id: "c".into(),
+            },
+            DomainError::ProviderError {
+                message: "fail".into(),
+            },
+            DomainError::TreeError {
+                message: "fail".into(),
+            },
+            DomainError::Internal {
+                message: "fail".into(),
+            },
+        ];
+        for variant in &variants {
+            assert!(
+                !variant.to_string().is_empty(),
+                "Empty Display for {:?}",
+                variant
+            );
+        }
+    }
+}

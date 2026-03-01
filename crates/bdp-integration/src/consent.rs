@@ -184,3 +184,60 @@ pub trait ConsentOperations: Send + Sync {
         consent_id: &str,
     ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_consent_record_status_reauthentication_required_eq() {
+        assert_eq!(
+            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::ReauthenticationRequired,
+        );
+        assert_ne!(
+            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::Expired,
+        );
+        assert_ne!(
+            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::Error,
+        );
+    }
+
+    #[test]
+    fn test_consent_record_status_debug() {
+        let status = ConsentRecordStatus::ReauthenticationRequired;
+        let debug = format!("{:?}", status);
+        assert!(debug.contains("ReauthenticationRequired"));
+    }
+
+    #[test]
+    fn test_consent_record_status_clone() {
+        let original = ConsentRecordStatus::ReauthenticationRequired;
+        let cloned = original.clone();
+        assert_eq!(original, cloned);
+    }
+
+    #[test]
+    fn test_all_consent_record_statuses_distinct() {
+        let statuses = vec![
+            ConsentRecordStatus::AwaitingAuthorization,
+            ConsentRecordStatus::Authorized,
+            ConsentRecordStatus::Revoked,
+            ConsentRecordStatus::Expired,
+            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::Error,
+        ];
+        // Each status must be distinct from all others.
+        for (i, a) in statuses.iter().enumerate() {
+            for (j, b) in statuses.iter().enumerate() {
+                if i == j {
+                    assert_eq!(a, b);
+                } else {
+                    assert_ne!(a, b, "{:?} should not equal {:?}", a, b);
+                }
+            }
+        }
+    }
+}

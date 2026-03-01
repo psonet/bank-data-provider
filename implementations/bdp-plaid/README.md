@@ -2,11 +2,8 @@
 
 Plaid bank aggregator implementation for the bank data provider service.
 Implements the `ConsentIntegration`, `AccountIntegration`, and
-`TransactionIntegration` traits from `bdp-core`.
-
-> **Status: Work in Progress** -- The integration traits are implemented but
-> the server binary is partially stubbed. See the `todo!()` in
-> `src/bin/plaid-server.rs`.
+`TransactionSyncIntegration` traits from `bdp-integration` as a
+**Path B (native sync)** provider per RFC-0002.
 
 ## Architecture
 
@@ -14,24 +11,41 @@ Implements the `ConsentIntegration`, `AccountIntegration`, and
 graph TD
     GRPC["gRPC Transport<br/><i>bdp-grpc</i>"]
     PI["PlaidIntegration<br/><i>bdp-plaid</i>"]
+    COMMIT["TransactionSyncCommitment<br/><i>bdp-sync-commitment-verkle</i>"]
+    PROVER["TransactionSyncProver<br/><i>bdp-sync-prover</i>"]
     STORES["Domain Store Adapters<br/><i>bdp-store</i>"]
     KV["KvStore trait<br/><i>bdp-kv-store</i>"]
     API["Plaid REST API"]
+    WH["Webhook Handler<br/><i>ES256 JWT</i>"]
 
-    GRPC --> PI
+    GRPC --> PROVER
+    PROVER --> COMMIT
+    COMMIT --> PI
     PI --> STORES
     PI --> API
+    WH --> API
+    WH --> STORES
     STORES --> KV
-
-    style PI fill:#e1f5fe,stroke:#0288d1
 ```
 
-Follows the same pattern as the Yapily provider:
+Path B pipeline (no `TransactionSyncAdapter`, no `SnapshotStore`):
+
+```text
+PlaidIntegration (TransactionSyncIntegration)
+  -> TransactionSyncCommitment (Verkle tree KZG proofs)
+    -> TransactionSyncProver (Ed25519 signing + TEE attestation)
+      -> TransactionSyncOrchestrator (consent resolution, pagination)
+```
+
+## Key Components
 
 - **API client** generated from the Plaid OpenAPI specification via
   `progenitor` at build time
-- **Integration structs** implementing all three core traits
-- **HMAC-signed cursors** for tamper-proof pagination state
+- **PlaidIntegration** implementing `ConsentIntegration`,
+  `AccountIntegration`, and `TransactionSyncIntegration`
+- **PlaidCallbackHandler** for Plaid Hosted Link redirect callbacks
+- **PlaidWebhookHandler** for ES256 JWT-verified Plaid webhooks
+- **HMAC-signed cursors** with base64url JSON serialization
 - **Server binary** with HOCON configuration and CLI flags
 
 ## Build
@@ -42,17 +56,18 @@ in `OUT_DIR` and included at compile time.
 
 ## Cursor Design
 
-Uses the same HMAC-SHA256 signed cursor format as Yapily: a compact binary
-encoding with Base58 serialization containing pagination state and a
-truncated HMAC for integrity verification.
+Uses HMAC-SHA256 signed cursors: JSON-serialized pagination state encoded
+as base64url with a truncated HMAC for integrity verification.
 
 ## Dependencies
 
 | Dependency | Purpose |
 |------------|---------|
-| `bdp-core` | Domain traits and types |
+| `bdp-integration` | Domain traits and types |
+| `bdp-core` | Orchestration services |
 | `bdp-grpc` | gRPC transport layer |
 | `progenitor-client` | Generated API client runtime |
 | `reqwest` | HTTP client for Plaid API |
-| `b58` / `sha2` / `hmac` | Cursor serialization and signing |
+| `sha2` / `hmac` | Cursor signing and body hashing |
+| `p256` | ES256 JWT verification for webhooks |
 | `hocon` / `clap` | Configuration and CLI |
