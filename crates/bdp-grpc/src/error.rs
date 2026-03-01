@@ -98,7 +98,9 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
             };
             build_status_typed(Code::InvalidArgument, &message, &detail)
         }
-        DomainError::TreeError { message } => internal_error(format!("Tree error: {message}")),
+        DomainError::CommitmentError { message } => {
+            internal_error(format!("Commitment error: {message}"))
+        }
         DomainError::ProviderError { message } | DomainError::Internal { message } => {
             internal_error(message)
         }

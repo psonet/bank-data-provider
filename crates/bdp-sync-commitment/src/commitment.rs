@@ -189,28 +189,37 @@ where
             .as_mut()
             .expect("tree must exist after lazy init");
 
-        let proved_changes: Vec<CommitmentChange<TransactionChange>> = inner_batch
-            .changes
-            .into_iter()
-            .map(|change| {
-                let tree_key = change.key();
+        let proved_changes: Result<Vec<CommitmentChange<TransactionChange>>, DomainError> =
+            inner_batch
+                .changes
+                .into_iter()
+                .map(|change| {
+                    let tree_key = change.key();
 
-                // Pre-mutation proof
-                let prev_proof = tree.prove(tree_key);
+                    // Pre-mutation proof — may be None when the key does
+                    // not yet exist in the tree (e.g. Added on initial sync).
+                    let prev_proof = tree.prove(tree_key).ok();
 
-                // Apply mutation
-                tree.insert_element(&change);
+                    // Apply mutation
+                    tree.insert_element(&change);
 
-                // Post-mutation proof
-                let curr_proof = tree.prove(tree_key);
+                    // Post-mutation proof — must succeed because the key
+                    // was just inserted.
+                    let curr_proof =
+                        tree.prove(tree_key)
+                            .map_err(|e| DomainError::CommitmentError {
+                                message: e.to_string(),
+                            })?;
 
-                CommitmentChange {
-                    change,
-                    prev_proof,
-                    curr_proof,
-                }
-            })
-            .collect();
+                    Ok(CommitmentChange {
+                        change,
+                        prev_proof,
+                        curr_proof,
+                    })
+                })
+                .collect();
+
+        let proved_changes = proved_changes?;
 
         match inner_batch.state {
             BatchLoadingState::HasMore(next_inner_bi) => Ok(ChangeBatch {
