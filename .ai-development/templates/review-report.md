@@ -47,16 +47,19 @@ document does not exist, note "N/A" and explain._
 
 ### Test Coverage
 
+**Severity rule: ALL missing-test failures in this section are Blocking.**
+
 #### Coverage Audit Cross-Check
 
 _For each new/modified source file, verify test coverage exists.
-Flag any module with 0% coverage as Blocking._
+Any module with 0% coverage is a **Blocking** issue assigned to QA._
 
 | File | Has `#[cfg(test)]`? | New public symbols | Tests found | Status |
 |---|---|---|---|---|
 | `path/to/file.rs` | Yes/No | _N symbols_ | _N tests_ | Pass/Fail |
 
-_For each new handler/callback/trait impl, verify dedicated tests exist:_
+_For each new handler/callback/trait impl, verify dedicated tests exist.
+Any untested handler or impl is a **Blocking** issue assigned to QA._
 
 | Symbol | Kind | Test(s) found | Status |
 |---|---|---|---|
@@ -65,15 +68,15 @@ _For each new handler/callback/trait impl, verify dedicated tests exist:_
 
 #### Standard Test Quality
 
-| Check | Status | Notes |
-|---|---|---|
-| All new public functions have tests | Pass/Fail | _Missing tests_ |
-| No new module has 0% test coverage | Pass/Fail | _Untested modules_ |
-| No new handler/callback untested | Pass/Fail | _Untested handlers_ |
-| QA coverage audit entries match actual tests | Pass/Fail | _Missing planned tests_ |
-| Error paths tested | Pass/Fail | _Missing error tests_ |
-| Edge cases covered | Pass/Fail | _Missing edge cases_ |
-| Test naming follows `test_` convention | Pass/Fail | _Details_ |
+| Check | Status | Severity if Fail | Notes |
+|---|---|---|---|
+| All new public functions have tests | Pass/Fail | **Blocking** | _Missing tests_ |
+| No new module has 0% test coverage | Pass/Fail | **Blocking** | _Untested modules_ |
+| No new handler/callback untested | Pass/Fail | **Blocking** | _Untested handlers_ |
+| QA coverage audit entries match actual tests | Pass/Fail | **Blocking** | _Missing planned tests_ |
+| Error paths tested | Pass/Fail | **Blocking** | _Missing error tests_ |
+| Edge cases covered | Pass/Fail | **Blocking** | _Missing edge cases_ |
+| Test naming follows `test_` convention | Pass/Fail | Warning | _Details_ |
 
 ### Design Conformance (MANDATORY)
 

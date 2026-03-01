@@ -91,30 +91,42 @@ Check every changed file against coding standards:
 
 ### 4. Test Coverage
 
+**Severity rule: ALL missing-test issues are Blocking.** A missing test
+is never a Warning or Info — it is always **Blocking (Standard)**
+assigned to QA. The implementation is not complete until every new
+public symbol, handler, trait impl, and error path has dedicated test
+coverage.
+
 **4a. Coverage audit cross-check** (MANDATORY):
 
 Verify the QA agent's coverage audit was thorough and complete:
 
 1. For every new or modified `.rs` file in the diff, check whether a
    `#[cfg(test)] mod tests` block exists. Flag any new module with
-   **0% test coverage** as a **Blocking** issue assigned to QA.
+   **0% test coverage** as **Blocking** assigned to QA.
 2. For every new `impl` block (especially trait impls and handlers),
    verify at least one test exercises it. Use `grep` to search for
-   test functions that reference the relevant types/methods.
+   test functions that reference the relevant types/methods. Flag any
+   untested impl as **Blocking** assigned to QA.
 3. Cross-reference the QA's `test-requirements.md` coverage audit
    table against the actual test files. If QA listed a planned test
    that does not exist in the codebase, flag it as **Blocking**.
-4. Handlers (HTTP callbacks, gRPC handlers) and callback processors
-   are high-priority — verify they have dedicated test coverage.
+4. For every new public function or method, verify at least one test
+   calls it. Flag any untested public function as **Blocking** assigned
+   to QA.
+5. Handlers (HTTP callbacks, gRPC handlers, webhook handlers) and
+   callback processors are high-priority — verify they have dedicated
+   test coverage. Flag any untested handler as **Blocking** assigned
+   to QA.
 
-**4b. Standard test quality checks:**
+**4b. Standard test quality checks (all Blocking when failed):**
 
-- [ ] All new public functions have at least one test
-- [ ] No new module has 0% test coverage
-- [ ] No new handler or callback processor is untested
-- [ ] QA coverage audit entries all have corresponding tests in code
-- [ ] Error paths tested with expected `DomainError` variants
-- [ ] Edge cases covered (empty, missing, duplicate)
+- [ ] All new public functions have at least one test — **Blocking** if missing
+- [ ] No new module has 0% test coverage — **Blocking** if missing
+- [ ] No new handler or callback processor is untested — **Blocking** if missing
+- [ ] QA coverage audit entries all have corresponding tests in code — **Blocking** if missing
+- [ ] Error paths tested with expected `DomainError` variants — **Blocking** if missing
+- [ ] Edge cases covered (empty, missing, duplicate) — **Blocking** if missing
 - [ ] Test naming follows `test_` convention
 - [ ] Async tests use `#[tokio::test]`
 - [ ] Fixtures are minimal (only relevant fields set)
@@ -204,7 +216,10 @@ When reviewing a refactor, additionally:
     - **Blocking (Design Conflict)**: RFC itself is contradictory or
       specifies something impossible → escalate to human gate for
       resolution before re-implementation.
-    - **Blocking (Standard)**: code quality, missing tests, etc. →
+    - **Blocking (Missing Tests)**: any new public symbol, handler, trait
+      impl, error path, or edge case without dedicated test coverage →
+      assign to QA. Missing tests are NEVER downgraded to Warning/Info.
+    - **Blocking (Standard)**: code quality, documentation, etc. →
       assign to Coder / QA / Tech Writer.
   - Assign each issue to: Coder / QA / Tech Writer / Planner.
   - Report to Planner for re-assignment.
