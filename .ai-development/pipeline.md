@@ -544,7 +544,9 @@ in the "Pipeline Flow - Feature Task" diagram above.
 12. **Issue Summary** → consolidate all design artifacts into
     `docs/issues/<type>/<slug>.md` using template from
     `.ai-development/templates/issue-summary.md`.
-13. **Team Lead** → commit.
+13. **Team Lead** → commit all implementation files **and** the issue
+    summary (`docs/issues/<type>/<slug>.md`) together. The summary
+    file must be staged and included in the final commit(s).
 
 **Agents involved:** All 11.
 
