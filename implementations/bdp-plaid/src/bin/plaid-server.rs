@@ -228,6 +228,23 @@ async fn main() {
     ));
     let institution_mapping = Arc::new(InstitutionMapping::new(config.institution_mapping.clone()));
 
+    if config.institution_mapping.is_empty() {
+        info!("Institution mapping: none configured");
+    } else {
+        info!(
+            count = config.institution_mapping.len(),
+            "Institution mapping configured"
+        );
+        for (bic, entry) in &config.institution_mapping {
+            info!(
+                bic = %bic,
+                institution_id = %entry.institution_id,
+                name = ?entry.name,
+                "  mapped BIC",
+            );
+        }
+    }
+
     info!(
         environment = ?config.environment,
         base_url = %base_url,

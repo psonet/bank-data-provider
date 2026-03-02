@@ -241,7 +241,18 @@ impl ConsentIntegration for PlaidIntegration {
                     access_token: None,
                 })
                 .await
-                .map_err(plaid_to_domain)?;
+                .map_err(|e| {
+                    let base = plaid_to_domain(e);
+                    if let (Some(inst_id), DomainError::ProviderError { message }) =
+                        (institution_id, &base)
+                    {
+                        DomainError::ProviderError {
+                            message: format!("{message} (institution_id={inst_id}, bic={bank_id})"),
+                        }
+                    } else {
+                        base
+                    }
+                })?;
 
             let authorization_url = response
                 .hosted_link_url
@@ -912,5 +923,88 @@ mod tests {
         assert!(!debug_output.contains("super-secret-value"));
         assert!(debug_output.contains("[REDACTED]"));
         assert!(debug_output.contains("client-123")); // client_id is visible
+    }
+
+    /// Regression test: when `create_link_token` fails with INVALID_INSTITUTION,
+    /// the returned `DomainError::ProviderError` message must include the
+    /// institution_id, the BIC, and the Plaid error code so that operators can
+    /// identify which institution was rejected without consulting Plaid logs.
+    ///
+    /// This test intentionally fails until the enrichment is implemented in
+    /// `ConsentIntegration::initialize()`.
+    #[tokio::test]
+    async fn test_initialize_invalid_institution_error_includes_context() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Arrange: mock Plaid returning INVALID_INSTITUTION for link token creation
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error_type": "INVALID_INPUT",
+                "error_code": "INVALID_INSTITUTION",
+                "error_message": "The provided institution_id is not valid."
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+
+        let config = PlaidConfig {
+            client_id: "test-client".into(),
+            secret: "test-secret".into(),
+            environment: crate::config::PlaidEnvironment::Sandbox,
+            country_code: "US".into(),
+            language: "en".into(),
+            grpc: Default::default(),
+            store: Default::default(),
+            commitment: Default::default(),
+            tee: Default::default(),
+            callback_listen_address: "[::1]:8081".into(),
+            callback_url: "http://localhost:8081/callback".into(),
+            webhook_url: None,
+            institution_mapping: HashMap::new(),
+        };
+
+        let mut mapping_entries = HashMap::new();
+        mapping_entries.insert(
+            "DEUTDEFF".to_string(),
+            InstitutionMappingEntry {
+                institution_id: "ins_99999".to_string(),
+                name: Some("Deutsche Bank (test)".to_string()),
+            },
+        );
+        let institution_mapping = Arc::new(InstitutionMapping::new(mapping_entries));
+
+        let integration = PlaidIntegration::new(client, config, institution_mapping);
+
+        // Act: attempt to initialize consent for the mapped BIC
+        let result = integration
+            .initialize("DEUTDEFF", "install-1", "http://redirect.example.com", "en")
+            .await;
+
+        // Assert: the error must be ProviderError and the message must include
+        // all three context pieces so operators can diagnose the failure.
+        assert!(result.is_err(), "expected initialize() to fail");
+        match result.unwrap_err() {
+            DomainError::ProviderError { message } => {
+                assert!(
+                    message.contains("ins_99999"),
+                    "error message must contain institution_id 'ins_99999', got: {message}"
+                );
+                assert!(
+                    message.contains("DEUTDEFF"),
+                    "error message must contain BIC 'DEUTDEFF', got: {message}"
+                );
+                assert!(
+                    message.contains("INVALID_INSTITUTION"),
+                    "error message must contain error code 'INVALID_INSTITUTION', got: {message}"
+                );
+            }
+            other => panic!("expected DomainError::ProviderError, got: {other:?}"),
+        }
     }
 }
