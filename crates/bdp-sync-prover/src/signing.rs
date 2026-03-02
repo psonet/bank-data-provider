@@ -60,10 +60,14 @@ pub fn signing_payload(change: &CommitmentChange<TransactionChange>) -> Vec<u8> 
     payload.extend_from_slice(&id_hash);
     payload.extend_from_slice(&content_hash);
 
-    // Length-prefixed proof bytes
-    let prev_len = change.prev_proof.proof_data.len() as u32;
+    // Length-prefixed proof bytes (empty when prev_proof is absent)
+    let prev_data = change
+        .prev_proof
+        .as_ref()
+        .map_or(&[] as &[u8], |p| &p.proof_data);
+    let prev_len = prev_data.len() as u32;
     payload.extend_from_slice(&prev_len.to_le_bytes());
-    payload.extend_from_slice(&change.prev_proof.proof_data);
+    payload.extend_from_slice(prev_data);
 
     let curr_len = change.curr_proof.proof_data.len() as u32;
     payload.extend_from_slice(&curr_len.to_le_bytes());
@@ -107,9 +111,9 @@ mod tests {
 
         CommitmentChange {
             change,
-            prev_proof: CommitmentProof {
+            prev_proof: Some(CommitmentProof {
                 proof_data: vec![0xAA; 16],
-            },
+            }),
             curr_proof: CommitmentProof {
                 proof_data: vec![0xBB; 16],
             },

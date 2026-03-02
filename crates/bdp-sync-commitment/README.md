@@ -63,9 +63,9 @@ Used throughout the stack from low-level operations to the gRPC layer.
 | Type | Purpose |
 |------|---------|
 | `CommitmentProof` | Opaque serialized proof bytes (e.g. KZG multi-point opening) |
-| `ProvedChange<C>` | A change `C` with pre- and post-mutation proofs |
+| `CommitmentChange<C>` | A change `C` with optional pre-mutation proof and post-mutation proof. `prev_proof` is `None` when the key path does not exist in the tree (e.g. initial sync) |
 | `BatchCommitment<R>` | Commitment roots + cursor + transaction count after a sync session |
-| `SyncCommitmentError` | Error type for deserialization failures |
+| `SyncCommitmentError` | Error type for deserialization and proof generation failures |
 
 ## Dependencies
 

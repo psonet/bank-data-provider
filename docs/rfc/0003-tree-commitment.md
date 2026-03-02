@@ -174,23 +174,23 @@ for each change in changes:
     match change:
         ADDED(tx):
             key = SHA-256(tx.id)
-            prev_proof = state.prove(key)           // non-membership proof
+            prev_proof = state.prove(key).ok()      // None on initial sync (key path absent)
             state.insert(key, content_hash(tx))
-            curr_proof = state.prove(key)           // membership proof
+            curr_proof = state.prove(key)?          // must succeed after insert
             yield ProvedChange { change, prev_proof, curr_proof }
 
         MODIFIED(tx):
             key = SHA-256(tx.id)
-            prev_proof = state.prove(key)           // membership proof (old value)
+            prev_proof = state.prove(key).ok()      // membership proof (old value)
             state.insert(key, content_hash(tx))     // update leaf
-            curr_proof = state.prove(key)           // membership proof (new value)
+            curr_proof = state.prove(key)?          // membership proof (new value)
             yield ProvedChange { change, prev_proof, curr_proof }
 
         REMOVED { id }:
             key = SHA-256(id)
-            prev_proof = state.prove(key)           // membership proof
+            prev_proof = state.prove(key).ok()      // membership proof
             state.remove(key)
-            curr_proof = state.prove(key)           // non-membership proof
+            curr_proof = state.prove(key)?          // non-membership proof
             yield ProvedChange { change, prev_proof, curr_proof }
 
 new_root = state.root()
@@ -258,11 +258,16 @@ allow a verifier to confirm the change is legitimate. Only mutable
 transactions (from the previous snapshot) and new transactions generate
 proofs — immutable leaves in the tree are untouched:
 
-| ChangeType | Source | Proof against `prev_root` | Proof against `curr_root` |
+| ChangeType | Source | Proof against `prev_root` (`prev_proof`) | Proof against `curr_root` (`curr_proof`) |
 |---|---|---|---|
-| `ADDED` | New tx or new in mutable window | Non-membership proof (tx absent) | Membership proof (tx present with value V) |
+| `ADDED` | New tx or new in mutable window | Non-membership proof (tx absent), or `None` on initial sync when the key path does not yet exist | Membership proof (tx present with value V) |
 | `MODIFIED` | Previous mutable tx with changed hash | Membership proof (tx present with old value V₁) | Membership proof (tx present with new value V₂ = `content_hash(current)`) |
 | `REMOVED` | Previous mutable tx absent from re-fetch | Membership proof (tx present with value V) | Non-membership proof (tx absent) |
+
+`prev_proof` is `Option<CommitmentProof>` — it is `None` when the key's
+path does not yet exist in the tree. This occurs for `ADDED` changes
+during initial sync (empty tree) and is expected behaviour, not an error.
+The signing payload uses zero-length proof bytes when `prev_proof` is absent.
 
 For `MODIFIED` changes, only the current transaction is included. The
 `prev_proof` encodes the old leaf value V₁ directly — the verifier
@@ -380,7 +385,9 @@ pub trait SyncCommitment: Send + Sync {
     fn root(&self) -> Self::Commitment;
 
     /// Generate a membership/non-membership proof for a key.
-    fn prove(&self, key: [u8; 32]) -> CommitmentProof;
+    /// Returns Err(SyncCommitmentError::ProofFailed) if the key's path
+    /// does not exist in the tree (expected for new keys on initial sync).
+    fn prove(&self, key: [u8; 32]) -> Result<CommitmentProof, SyncCommitmentError>;
 
     /// Verify a proof against a root. Pass value = None for non-membership.
     fn verify(
@@ -469,8 +476,10 @@ message TransactionChange {
   // For REMOVED: contains only the `id` field.
   Transaction transaction = 2;
 
-  // Proof against the previous root.
-  // - ADDED: non-membership proof (tx was absent)
+  // Proof against the previous root (optional).
+  // Absent when the key's path does not yet exist in the tree
+  // (e.g. ADDED changes during initial sync with an empty tree).
+  // - ADDED: non-membership proof (tx was absent), or absent on initial sync
   // - MODIFIED: membership proof (tx existed with old content hash)
   // - REMOVED: membership proof (tx existed)
   CommitmentProof prev_proof = 3;
@@ -635,7 +644,9 @@ let prev_commitment_root = tree.root();
 
 // For each TransactionChange received from the inner integration:
 let tree_key = tree_key_for_change(&change);  // SHA-256(tx.id)
-let prev_proof = tree.prove(tree_key);
+
+// Pre-mutation proof — None when key path doesn't exist yet (e.g. Added on initial sync)
+let prev_proof = tree.prove(tree_key).ok();
 
 match &change {
     TransactionChange::Added(tx) | TransactionChange::Modified(tx) => {
@@ -646,7 +657,9 @@ match &change {
     }
 }
 
-let curr_proof = tree.prove(tree_key);
+// Post-mutation proof — must succeed after insert/remove
+let curr_proof = tree.prove(tree_key)
+    .map_err(|e| DomainError::CommitmentError { message: e.to_string() })?;
 let proved = ProvedChange { change, prev_proof, curr_proof };
 
 // Yield ProvedChange in the output ChangeBatch<ProvedChange<TransactionChange>, BI>
