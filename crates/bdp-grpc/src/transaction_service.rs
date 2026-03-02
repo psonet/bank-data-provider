@@ -231,8 +231,8 @@ where
                     }
                 };
 
-                let prev_proof = Some(ProtoCommitmentProof {
-                    proof_data: proved.prev_proof.proof_data.clone().into(),
+                let prev_proof = proved.prev_proof.as_ref().map(|p| ProtoCommitmentProof {
+                    proof_data: p.proof_data.clone().into(),
                     _unknown_fields: Default::default(),
                 });
 

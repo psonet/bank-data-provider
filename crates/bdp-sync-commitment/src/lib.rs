@@ -87,7 +87,12 @@ pub trait SyncCommitment: Send + Sync {
 
     /// Generate a proof for the given key. The proof covers membership
     /// (key exists with some value) or non-membership (key absent / zero).
-    fn prove(&self, key: [u8; 32]) -> CommitmentProof;
+    ///
+    /// Returns `Err(SyncCommitmentError::ProofFailed)` if the proof
+    /// cannot be generated (e.g. the key's path does not exist in the
+    /// tree). This is expected for pre-mutation proofs of newly added
+    /// keys on initial sync.
+    fn prove(&self, key: [u8; 32]) -> Result<CommitmentProof, SyncCommitmentError>;
 
     /// Stateless verification: check that `proof` proves key→value under
     /// the given root commitment. Pass `value = None` to verify absence.
@@ -162,6 +167,9 @@ pub trait SyncCommitmentState: Send + Sync {
 pub enum SyncCommitmentError {
     #[error("Failed to deserialize tree state: {0}")]
     DeserializationFailed(String),
+
+    #[error("Proof generation failed for key {key}: {reason}")]
+    ProofFailed { key: String, reason: String },
 }
 
 // ── ProvedChange ──────────────────────────────────────────────────────────
@@ -172,11 +180,15 @@ pub enum SyncCommitmentError {
 /// updated, and the `curr_proof` proves the state *after* the update.
 /// Together they allow a client to verify that each change was correctly
 /// applied to the authenticated tree.
+///
+/// `prev_proof` is `None` when the key did not exist in the tree
+/// before this change (e.g. an `Added` change during initial sync).
 #[derive(Debug, Clone)]
 pub struct CommitmentChange<C> {
     pub change: C,
     /// Proof of the key's state before this change was applied.
-    pub prev_proof: CommitmentProof,
+    /// `None` if the key's path did not yet exist in the tree.
+    pub prev_proof: Option<CommitmentProof>,
     /// Proof of the key's state after this change was applied.
     pub curr_proof: CommitmentProof,
 }

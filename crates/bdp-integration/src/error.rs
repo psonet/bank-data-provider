@@ -61,9 +61,10 @@ pub enum DomainError {
     #[error("Provider error: {message}")]
     ProviderError { message: String },
 
-    /// An error occurred in the authenticated tree layer.
-    #[error("Tree error: {message}")]
-    TreeError { message: String },
+    /// An error occurred in the sync commitment layer (e.g. proof
+    /// generation or state deserialization failed).
+    #[error("Commitment error: {message}")]
+    CommitmentError { message: String },
 
     /// An internal/unexpected error occurred.
     #[error("Internal error: {message}")]
