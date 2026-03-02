@@ -215,9 +215,13 @@ impl ConsentIntegration for PlaidIntegration {
         let locale = locale.to_string();
 
         async move {
-            // Resolve BIC to institution_id
-            let institution_id = institution_mapping.get_institution_id(&bank_id);
-            if institution_id.is_none() && !institution_mapping.bic_to_entry.is_empty() {
+            // Validate that the BIC is known when an institution mapping is
+            // configured.  We no longer send institution_id to Plaid (it is a
+            // legacy field incompatible with Hosted Link), but we still use the
+            // mapping to verify the BIC and later reverse-map in the callback.
+            if !institution_mapping.bic_to_entry.is_empty()
+                && !institution_mapping.contains_bic(&bank_id)
+            {
                 return Err(DomainError::BankNotSupported {
                     bank_id: bank_id.clone(),
                 });
@@ -235,24 +239,12 @@ impl ConsentIntegration for PlaidIntegration {
                     products: &["transactions"],
                     country_codes: &[&config.country_code],
                     language,
-                    institution_id,
                     webhook_url: config.webhook_url.as_deref(),
                     completion_redirect_uri: Some(&config.callback_url),
                     access_token: None,
                 })
                 .await
-                .map_err(|e| {
-                    let base = plaid_to_domain(e);
-                    if let (Some(inst_id), DomainError::ProviderError { message }) =
-                        (institution_id, &base)
-                    {
-                        DomainError::ProviderError {
-                            message: format!("{message} (institution_id={inst_id}, bic={bank_id})"),
-                        }
-                    } else {
-                        base
-                    }
-                })?;
+                .map_err(plaid_to_domain)?;
 
             let authorization_url = response
                 .hosted_link_url
@@ -265,7 +257,7 @@ impl ConsentIntegration for PlaidIntegration {
                 item_id: None,
                 link_token: Some(response.link_token),
                 client_user_id: installation_id,
-                institution_id: institution_id.map(String::from),
+                institution_id: None,
                 available_account_ids: Vec::new(),
                 bic: if institution_mapping.contains_bic(&bank_id) {
                     Some(bank_id.clone())
@@ -408,7 +400,6 @@ impl ConsentIntegration for PlaidIntegration {
                     products: &[], // no products needed in update mode
                     country_codes: &[&config.country_code],
                     language,
-                    institution_id: None,
                     webhook_url: config.webhook_url.as_deref(),
                     completion_redirect_uri: Some(&config.callback_url),
                     access_token: Some(access_token),
@@ -925,27 +916,28 @@ mod tests {
         assert!(debug_output.contains("client-123")); // client_id is visible
     }
 
-    /// Regression test: when `create_link_token` fails with INVALID_INSTITUTION,
-    /// the returned `DomainError::ProviderError` message must include the
-    /// institution_id, the BIC, and the Plaid error code so that operators can
-    /// identify which institution was rejected without consulting Plaid logs.
+    /// Verify that `initialize()` does not send `institution_id` to Plaid.
     ///
-    /// This test intentionally fails until the enrichment is implemented in
-    /// `ConsentIntegration::initialize()`.
+    /// Plaid's `institution_id` field in `/link/token/create` is a legacy
+    /// feature incompatible with Hosted Link. The request must succeed
+    /// without it, and institution pre-selection is left to the Link UI.
     #[tokio::test]
-    async fn test_initialize_invalid_institution_error_includes_context() {
+    async fn test_initialize_does_not_send_institution_id() {
         use serde_json::json;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        // Arrange: mock Plaid returning INVALID_INSTITUTION for link token creation
         let server = MockServer::start().await;
+
+        // The mock matches any POST to /link/token/create and returns success.
+        // After the call, we inspect the received request body to confirm
+        // institution_id was NOT included.
         Mock::given(method("POST"))
             .and(path("/link/token/create"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
-                "error_type": "INVALID_INPUT",
-                "error_code": "INVALID_INSTITUTION",
-                "error_message": "The provided institution_id is not valid."
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-test",
+                "expiration": "2099-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=test"
             })))
             .expect(1)
             .mount(&server)
@@ -973,38 +965,93 @@ mod tests {
         mapping_entries.insert(
             "DEUTDEFF".to_string(),
             InstitutionMappingEntry {
-                institution_id: "ins_99999".to_string(),
-                name: Some("Deutsche Bank (test)".to_string()),
+                institution_id: "ins_109508".to_string(),
+                name: Some("First Platypus Bank".to_string()),
             },
         );
         let institution_mapping = Arc::new(InstitutionMapping::new(mapping_entries));
 
         let integration = PlaidIntegration::new(client, config, institution_mapping);
 
-        // Act: attempt to initialize consent for the mapped BIC
+        // Act: initialize consent for a mapped BIC
         let result = integration
             .initialize("DEUTDEFF", "install-1", "http://redirect.example.com", "en")
             .await;
 
-        // Assert: the error must be ProviderError and the message must include
-        // all three context pieces so operators can diagnose the failure.
-        assert!(result.is_err(), "expected initialize() to fail");
-        match result.unwrap_err() {
-            DomainError::ProviderError { message } => {
-                assert!(
-                    message.contains("ins_99999"),
-                    "error message must contain institution_id 'ins_99999', got: {message}"
-                );
-                assert!(
-                    message.contains("DEUTDEFF"),
-                    "error message must contain BIC 'DEUTDEFF', got: {message}"
-                );
-                assert!(
-                    message.contains("INVALID_INSTITUTION"),
-                    "error message must contain error code 'INVALID_INSTITUTION', got: {message}"
-                );
+        // Assert: the call succeeds (no INVALID_INSTITUTION error)
+        assert!(
+            result.is_ok(),
+            "expected initialize() to succeed, got: {result:?}"
+        );
+
+        let (init_result, provider_data) = result.unwrap();
+        assert_eq!(
+            init_result.authorization_url,
+            "https://hosted.plaid.com/link?token=test"
+        );
+        // institution_id is NOT set on provider_data (not sent to Plaid)
+        assert!(
+            provider_data.institution_id.is_none(),
+            "institution_id should not be set on provider_data"
+        );
+        // BIC is still tracked for the callback handler
+        assert_eq!(provider_data.bic.as_deref(), Some("DEUTDEFF"));
+
+        // Verify the request body did NOT contain institution_id
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert!(
+            body.get("institution_id").is_none(),
+            "request body must not contain institution_id, got: {body}"
+        );
+    }
+
+    /// Verify that `initialize()` returns `BankNotSupported` when a BIC is
+    /// not in the configured institution mapping.
+    #[tokio::test]
+    async fn test_initialize_unknown_bic_returns_bank_not_supported() {
+        let client = Arc::new(PlaidClient::new_without_auth("http://unused"));
+
+        let config = PlaidConfig {
+            client_id: "test-client".into(),
+            secret: "test-secret".into(),
+            environment: crate::config::PlaidEnvironment::Sandbox,
+            country_code: "US".into(),
+            language: "en".into(),
+            grpc: Default::default(),
+            store: Default::default(),
+            commitment: Default::default(),
+            tee: Default::default(),
+            callback_listen_address: "[::1]:8081".into(),
+            callback_url: "http://localhost:8081/callback".into(),
+            webhook_url: None,
+            institution_mapping: HashMap::new(),
+        };
+
+        let mut mapping_entries = HashMap::new();
+        mapping_entries.insert(
+            "DEUTDEFF".to_string(),
+            InstitutionMappingEntry {
+                institution_id: "ins_109508".to_string(),
+                name: Some("First Platypus Bank".to_string()),
+            },
+        );
+        let institution_mapping = Arc::new(InstitutionMapping::new(mapping_entries));
+
+        let integration = PlaidIntegration::new(client, config, institution_mapping);
+
+        // Act: try to initialize with a BIC not in the mapping
+        let result = integration
+            .initialize("BNPAFRPP", "install-1", "http://redirect.example.com", "en")
+            .await;
+
+        // Assert: BankNotSupported error
+        match result {
+            Err(DomainError::BankNotSupported { bank_id }) => {
+                assert_eq!(bank_id, "BNPAFRPP");
             }
-            other => panic!("expected DomainError::ProviderError, got: {other:?}"),
+            other => panic!("expected BankNotSupported, got: {other:?}"),
         }
     }
 }

@@ -289,8 +289,10 @@ pub struct CreateLinkTokenRequest<'a> {
     pub country_codes: &'a [&'a str],
     /// ISO 639-1 language code for the Link UI.
     pub language: &'a str,
-    /// Pre-select institution by Plaid institution_id.
-    pub institution_id: Option<&'a str>,
+    // NOTE: Plaid's `institution_id` field in `/link/token/create` is
+    // documented as "Used for certain legacy use cases" and does not work
+    // with Hosted Link. Institution pre-selection is not sent; the user
+    // selects their bank through the Plaid Link UI instead.
     /// Webhook URL for Plaid notifications.
     pub webhook_url: Option<&'a str>,
     /// Redirect URI for Hosted Link completion.
@@ -429,7 +431,6 @@ impl PlaidClient {
         let products = request.products;
         let country_codes = request.country_codes;
         let language = request.language;
-        let institution_id = request.institution_id;
         let webhook_url = request.webhook_url;
         let completion_redirect_uri = request.completion_redirect_uri;
         let access_token = request.access_token;
@@ -444,9 +445,10 @@ impl PlaidClient {
             body["products"] = serde_json::json!(products);
         }
 
-        if let Some(inst_id) = institution_id {
-            body["institution_id"] = serde_json::json!(inst_id);
-        }
+        // NOTE: `institution_id` is intentionally NOT sent. It is a legacy
+        // field that is incompatible with Hosted Link and causes
+        // INVALID_INSTITUTION errors in the sandbox. The user selects
+        // their institution through the Plaid Link UI.
 
         if let Some(url) = webhook_url {
             body["webhook"] = serde_json::json!(url);
@@ -667,7 +669,6 @@ mod tests {
             products: &["transactions"],
             country_codes: &["US"],
             language: "en",
-            institution_id: None,
             webhook_url: None,
             completion_redirect_uri: Some("https://example.com/callback"),
             access_token: None,
