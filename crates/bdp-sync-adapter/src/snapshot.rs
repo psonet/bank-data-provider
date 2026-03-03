@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use sha2::{Digest, Sha256};
+
 use bdp_core::integration::transaction::{Hash, Snapshot, Transaction, TransactionChange};
 
 /// Diff a previous snapshot against a current set of transactions.
@@ -48,6 +50,7 @@ pub fn diff(
                 // ID absent from current fetch — transaction was removed.
                 changes.push(TransactionChange::Removed {
                     id: prev_id.clone(),
+                    id_hash: Sha256::digest(prev_id.as_bytes()).into(),
                 });
             }
             Some(_) => {} // Unchanged
@@ -130,7 +133,10 @@ pub fn diff_removed(previous: &Snapshot, seen_ids: &HashSet<String>) -> Vec<Tran
     previous
         .keys()
         .filter(|id| !seen_ids.contains(id.as_str()))
-        .map(|id| TransactionChange::Removed { id: id.clone() })
+        .map(|id| TransactionChange::Removed {
+            id: id.clone(),
+            id_hash: Sha256::digest(id.as_bytes()).into(),
+        })
         .collect()
 }
 
@@ -454,7 +460,7 @@ mod tests {
 
         assert_eq!(changes.len(), 1);
         match &changes[0] {
-            TransactionChange::Removed { id } => {
+            TransactionChange::Removed { id, .. } => {
                 assert_eq!(id, "tx-1");
             }
             other => panic!("Expected Removed, got {:?}", other),
@@ -534,7 +540,7 @@ mod tests {
 
         assert_eq!(removed.len(), 1);
         match &removed[0] {
-            TransactionChange::Removed { id } => assert_eq!(id, "tx-2"),
+            TransactionChange::Removed { id, .. } => assert_eq!(id, "tx-2"),
             other => panic!("Expected Removed, got {:?}", other),
         }
     }
@@ -592,7 +598,7 @@ mod tests {
         let removed = diff_removed(&previous, &seen_ids);
         assert_eq!(removed.len(), 1);
         match &removed[0] {
-            TransactionChange::Removed { id } => assert_eq!(id, "tx-2"),
+            TransactionChange::Removed { id, .. } => assert_eq!(id, "tx-2"),
             other => panic!("Expected Removed, got {:?}", other),
         }
 
@@ -621,7 +627,7 @@ mod tests {
             .map(|c| match c {
                 TransactionChange::Added(tx) => (0, tx.id.clone()),
                 TransactionChange::Modified(tx) => (1, tx.id.clone()),
-                TransactionChange::Removed { id } => (2, id.clone()),
+                TransactionChange::Removed { id, .. } => (2, id.clone()),
             })
             .collect();
         v.sort();

@@ -1,7 +1,8 @@
 //! Plaid bank-data-provider gRPC + HTTP server binary.
 //!
-//! Wires the Plaid Path B pipeline: PlaidIntegration feeds directly into
-//! TransactionSyncCommitment (no TransactionSyncAdapter, no SnapshotStore).
+//! Wires the Plaid Path B pipeline: PlaidDateRangeFilter wraps PlaidClient
+//! with date-range enforcement, then feeds into TransactionSyncCommitment
+//! (no TransactionSyncAdapter, no SnapshotStore).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use bdp_kv_store_rocksdb::RocksDbBackend;
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
     callback_router, webhook_router_raw, InstitutionMapping, JwkKeyCache, PlaidCallbackHandler,
-    PlaidClient, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
+    PlaidClient, PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
 };
 use bdp_store::{CommitmentStoreKv, ConsentStoreKv};
 use bdp_sync_commitment::SyncCommitmentStore;
@@ -102,13 +103,12 @@ async fn run_server<CS, SSS>(
         Arc::clone(&consent_store),
     ));
 
-    // Path B pipeline: PlaidIntegration → commitment → prover → orchestrator
-    // No TransactionSyncAdapter, no SnapshotStore.
+    // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator
+    // PlaidDateRangeFilter wraps PlaidIntegration with date-range enforcement
+    // and re-call cursor positioning. No TransactionSyncAdapter, no SnapshotStore.
+    let date_filter = Arc::new(PlaidDateRangeFilter::new(Arc::clone(&client)));
     let commitment = Arc::new(
-        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
-            Arc::clone(&integration),
-            sync_state_store,
-        ),
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(date_filter, sync_state_store),
     );
     let sealing_key = config.tee.parse_sealing_key();
     let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));

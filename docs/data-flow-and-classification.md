@@ -177,10 +177,14 @@ provider (RFC-0002):
 - **Path A (date-range providers — Yapily, Fake):** Computed by
   `TransactionSyncAdapter` by comparing current transaction batches
   against stored content-hash snapshots.
-- **Path B (native sync providers — Plaid):** Produced directly by the
-  provider integration from Plaid's `/transactions/sync` response, which
-  returns pre-computed Added/Modified/Removed changes. No
-  `TransactionSyncAdapter` or `SnapshotStore` is involved.
+- **Path B (native sync providers — Plaid):** Produced by
+  `PlaidDateRangeFilter`, which calls Plaid's `/transactions/sync`
+  directly. `PlaidDateRangeFilter` filters `Added`/`Modified` changes
+  by `[start_date, end_timestamp]` and uses a re-call approach to
+  position the cursor correctly at date boundaries. `Removed` changes
+  pass through unconditionally (Plaid provides no date or account
+  information for removals). No `TransactionSyncAdapter` or
+  `SnapshotStore` is involved.
 
 In both cases each change is enriched with commitment proofs (RFC-0003)
 and an Ed25519 enclave signature (RFC-0004) before being streamed to
@@ -190,7 +194,19 @@ the gRPC client.
 |-------------|------|
 | `Added` | Full `Transaction` object (PFI) + commitment proofs + signature |
 | `Modified` | Full `Transaction` object with current values (PFI) + commitment proofs + signature |
-| `Removed` | Transaction `id` only (PFI) + commitment proofs + signature |
+| `Removed` | Transaction `id` (PFI) + pre-computed `id_hash` (Opaque Hash) + commitment proofs + signature |
+
+The `Removed` variant carries both `id: String` (the provider-issued transaction
+ID) and `id_hash: [u8; 32]` (pre-computed `SHA-256(id)`). The `id_hash` is the
+commitment tree key and matches the key used when the transaction was first
+committed as `Added`. It is computed once at the integration boundary and passed
+through the pipeline without recomputation.
+
+**Commitment guard**: Before processing a `Modified` or `Removed` change, the
+commitment layer checks whether the key exists in the tree via `tree.prove()`.
+If the key was never committed (e.g. the transaction was filtered by date range
+before reaching the commitment stage), the change is skipped with a `warn!` log.
+This prevents phantom tree entries for transactions that were never committed.
 
 ### 3.4 Enclave Signatures and Attestation (RFC-0004)
 

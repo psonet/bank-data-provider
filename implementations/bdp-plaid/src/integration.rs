@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{NaiveDate, Utc};
+use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use bdp_integration::account::Account;
@@ -572,9 +573,9 @@ impl TransactionSyncIntegration for PlaidIntegration {
 
             for removed in &sync_response.removed {
                 // Removed transactions don't have account_id, so include all
-                changes.push(TransactionChange::Removed {
-                    id: removed.transaction_id.clone(),
-                });
+                let id = removed.transaction_id.clone();
+                let id_hash = Sha256::digest(id.as_bytes()).into();
+                changes.push(TransactionChange::Removed { id, id_hash });
             }
 
             // Determine pagination state
@@ -606,7 +607,7 @@ impl TransactionSyncIntegration for PlaidIntegration {
 /// - `authorized_date` → `initiation_date`
 /// - `pending` → `TransactionStatus` and `is_mutable`
 /// - `amount` → `Money` (Plaid uses positive for debits)
-fn plaid_transaction_to_domain(
+pub(crate) fn plaid_transaction_to_domain(
     tx: &PlaidTransaction,
     bic: &str,
 ) -> Result<Transaction, DomainError> {
@@ -674,7 +675,7 @@ fn parse_date(date_str: &str) -> Result<chrono::DateTime<Utc>, DomainError> {
 ///
 /// Ensures that sensitive information (access tokens, client secrets)
 /// is not leaked through error messages.
-fn plaid_to_domain(err: PlaidError) -> DomainError {
+pub(crate) fn plaid_to_domain(err: PlaidError) -> DomainError {
     match err {
         PlaidError::Api {
             error_type,

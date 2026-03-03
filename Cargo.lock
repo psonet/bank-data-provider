@@ -639,6 +639,7 @@ dependencies = [
  "bdp-core",
  "chrono",
  "hex",
+ "sha2",
  "tokio",
  "tracing",
 ]
@@ -647,10 +648,18 @@ dependencies = [
 name = "bdp-sync-commitment"
 version = "0.1.0"
 dependencies = [
+ "ark-bls12-381",
  "ark-ff",
  "bdp-core",
+ "bdp-kv-store",
+ "bdp-kv-store-inmemory",
+ "bdp-store",
+ "bdp-sync-commitment-verkle",
+ "chrono",
  "hex",
+ "sha2",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
 ]
 

@@ -232,11 +232,10 @@ impl<F: PrimeField> CommitmentSupport<F> for Transaction {
 }
 
 impl<F: PrimeField> CommitmentSupport<F> for TransactionChange {
-    // TODO recompute on removed transactions
     fn key(&self) -> [u8; 32] {
         match self {
             Self::Added(tx) | Self::Modified(tx) => tx.id_hash,
-            Self::Removed { id } => [0u8; 32], // Sha256::digest(id.as_bytes()).into(),
+            Self::Removed { id_hash, .. } => *id_hash,
         }
     }
 
@@ -245,5 +244,90 @@ impl<F: PrimeField> CommitmentSupport<F> for TransactionChange {
             Self::Added(tx) | Self::Modified(tx) => F::from_le_bytes_mod_order(&tx.content_hash),
             Self::Removed { .. } => F::zero(),
         }
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_bls12_381::Fr;
+    use bdp_core::integration::transaction::{Transaction, TransactionChange, TransactionStatus};
+    use bdp_core::integration::types::{Currency, Money};
+    use sha2::{Digest, Sha256};
+
+    /// Build a minimal `Transaction` with the given ID and otherwise
+    /// trivial fields. Only the `id` is relevant to `id_hash`.
+    fn make_tx(id: &str) -> Transaction {
+        Transaction::new(
+            id.to_string(),
+            "TESTBIC1".into(),
+            Money {
+                currency: Currency::Euro,
+                base: 0,
+                atto: 0,
+            },
+            None,
+            None,
+            "Test transaction".into(),
+            TransactionStatus::TransactionStatusPosted,
+            false,
+            false,
+        )
+    }
+
+    /// BLOCKING security requirement: `Removed::key()` must equal the
+    /// `id_hash` produced by `Transaction::new` for the same ID, and must
+    /// equal `SHA-256(id)` directly.
+    ///
+    /// Before Phase 1 this test FAILS because `Removed::key()` returns
+    /// `[0u8; 32]`. After Phase 1 it must pass.
+    #[test]
+    fn test_removed_key_matches_added_key() {
+        let tx_id = "test-tx-123";
+
+        // Transaction::new pre-computes id_hash = SHA-256(id).
+        let tx = make_tx(tx_id);
+
+        // Compute the expected hash independently.
+        let expected_id_hash: [u8; 32] = Sha256::digest(tx_id.as_bytes()).into();
+
+        // Sanity: Transaction::new must produce the expected hash.
+        assert_eq!(
+            tx.id_hash, expected_id_hash,
+            "Transaction::new must set id_hash to SHA-256(id)"
+        );
+
+        // Construct Removed with the pre-computed id_hash (new Phase 1 field).
+        let removed_change = TransactionChange::Removed {
+            id: tx_id.into(),
+            id_hash: expected_id_hash,
+        };
+
+        // The commitment key for Removed must equal SHA-256(id).
+        let removed_key = CommitmentSupport::<Fr>::key(&removed_change);
+        assert_eq!(
+            removed_key, expected_id_hash,
+            "Removed::key() must return SHA-256(id), not [0u8; 32]"
+        );
+
+        // The commitment key for Added of the same transaction must also
+        // equal SHA-256(id) — ensuring Removed can correctly address the
+        // same tree slot as the original Added.
+        let added_change = TransactionChange::Added(tx.clone());
+        let added_key = CommitmentSupport::<Fr>::key(&added_change);
+        assert_eq!(
+            added_key, removed_key,
+            "Added::key() and Removed::key() must be identical for the same transaction ID"
+        );
+
+        // Confirm the same holds for Modified.
+        let modified_change = TransactionChange::Modified(tx);
+        let modified_key = CommitmentSupport::<Fr>::key(&modified_change);
+        assert_eq!(
+            modified_key, removed_key,
+            "Modified::key() and Removed::key() must be identical for the same transaction ID"
+        );
     }
 }
