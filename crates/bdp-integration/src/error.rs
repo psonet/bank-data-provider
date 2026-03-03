@@ -146,7 +146,7 @@ mod tests {
             DomainError::ProviderError {
                 message: "fail".into(),
             },
-            DomainError::TreeError {
+            DomainError::CommitmentError {
                 message: "fail".into(),
             },
             DomainError::Internal {

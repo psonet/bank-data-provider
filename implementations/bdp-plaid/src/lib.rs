@@ -22,7 +22,6 @@
 //! back to the server's callback endpoint. The server then exchanges
 //! the `public_token` for a permanent `access_token`.
 
-pub mod api_client;
 pub mod client;
 pub mod config;
 pub mod consent_callback_handler;

@@ -662,6 +662,7 @@ mod tests {
                 institution_id: Some("ins_3".to_string()),
                 available_account_ids: vec!["acct-1".to_string()],
                 bic: Some("DEUTDEFF".to_string()),
+                consent_id: Some(consent_id.to_string()),
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -857,6 +858,7 @@ mod tests {
             "alg": alg,
             "kty": "EC",
             "crv": "P-256",
+            "use": "sig",
             "x": x_b64,
             "y": y_b64,
             "kid": "test-key-id",
@@ -867,7 +869,7 @@ mod tests {
             key["expired_at"] = serde_json::json!(exp);
         }
 
-        serde_json::json!({ "key": key })
+        serde_json::json!({ "key": key, "request_id": "req-jwk" })
     }
 
     #[tokio::test]

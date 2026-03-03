@@ -43,9 +43,9 @@ graph TD
 | Decision | Choice | Rationale |
 |---|---|---|
 | Pipeline path | Path B (native sync) | Plaid `/transactions/sync` returns changes directly; snapshot diffing is redundant |
-| Cursor format | HMAC-SHA256 signed base64url JSON | Prevents cursor tampering; validates consent/account scope on resume |
-| Consent flow | Plaid Link via HTTP callback | Asynchronous flow: create link token, user authorizes in browser, callback exchanges public token |
-| BIC resolution | Institution mapping table | Maps Plaid `institution_id` to BIC codes; updates on mismatch during callback |
+| Cursor format | Compact binary (base58): scope hash + Plaid cursor + HMAC-SHA256 | Mirrors Yapily pattern; prevents cursor tampering; validates consent/account scope via hash |
+| Consent flow | Plaid Link via per-consent HTTP callback (`/callback/{consent_id}`) | Each consent gets a unique callback URL for safe concurrency; exchanges public token on redirect |
+| BIC resolution | Institution mapping table | Maps Plaid `institution_id` to BIC codes; updates on mismatch; revokes and errors on unmapped institution |
 | Config structure | Full HOCON matching Yapily pattern | Consistent operator experience across providers |
 | Webhook support | ES256 JWT-verified (Phase 6) | 5 webhook types dispatched; JWK cache with 24h TTL; conditionally enabled |
 
@@ -58,8 +58,8 @@ graph TD
 | `implementations/bdp-plaid/src/client.rs` | Modify | Full Plaid API client with 8 endpoint methods (incl. `webhook_verification_key_get`) |
 | `implementations/bdp-plaid/src/config.rs` | Create | HOCON config with 12+ keys, environment enum, sealing key parsing |
 | `implementations/bdp-plaid/src/integration.rs` | Create | `PlaidIntegration` implementing 4 traits, transaction mapping, error handling |
-| `implementations/bdp-plaid/src/cursor.rs` | Create | HMAC-signed cursor encode/decode with scope validation |
-| `implementations/bdp-plaid/src/consent_callback_handler.rs` | Create | HTTP callback server for Plaid Link flow with BIC validation |
+| `implementations/bdp-plaid/src/cursor.rs` | Create | Compact binary cursor (base58, scope hash, HMAC) with scope validation |
+| `implementations/bdp-plaid/src/consent_callback_handler.rs` | Create | Per-consent HTTP callback server (`/callback/{consent_id}`) with BIC validation and unmapped institution revocation |
 | `implementations/bdp-plaid/src/webhook.rs` | Create | Webhook handler: ES256 JWT verification, JWK cache, 5 webhook types, HTTP routing |
 | `implementations/bdp-plaid/src/bin/plaid-server.rs` | Modify | Complete server binary with gRPC + HTTP pipeline wiring + conditional webhook endpoint |
 | `implementations/bdp-plaid/resources/default.conf` | Create | Embedded HOCON defaults (relocated from `src/`) |
@@ -84,8 +84,8 @@ provider security baseline.
 | Threat | Severity | Status |
 |---|---|---|
 | Plaid access_token stored in plaintext at rest | High impact / Low likelihood | Accepted (consistent with baseline; follow-up RFC recommended) |
-| Unauthenticated consent callback endpoint | Medium | Mitigated (AwaitingAuthorization check, single-use tokens) |
-| Cursor tampering via base64 JSON | Medium | Mitigated (HMAC-SHA256 with 16-byte truncated tag) |
+| Unauthenticated consent callback endpoint | Medium | Mitigated (per-consent URL with UUID, AwaitingAuthorization check, single-use tokens) |
+| Cursor tampering via binary encoding | Medium | Mitigated (HMAC-SHA256 with 16-byte truncated tag over base58 binary) |
 | API secret leakage via logging | High impact | Mitigated (custom Debug impls redact secrets) |
 | Webhook signature bypass | High | Mitigated (ES256-only enforcement, JWK from Plaid API, 300s timestamp window, body SHA-256) |
 | SSRF via configurable base_url | Medium | Accepted (enum prevents arbitrary URLs) |
@@ -98,7 +98,7 @@ Purely additive change. New `plaid-server` binary with its own HOCON
 configuration. No existing binaries or wire formats modified. Rollback
 is trivial (stop the new binary, remove RocksDB directory).
 
-- **Dependencies**: 12 workspace crates added; `b58` removed
+- **Dependencies**: 12 workspace crates added; `b58` for compact cursor encoding
 - **Namespaces**: 3 KV namespaces (`consent_records`, `pending_index`, `sync_state`); no `snapshots` (Path B)
 - **Ports**: 8080 (gRPC), 8081 (HTTP callback) -- defaults same as other providers; operators must reconfigure if co-locating
 - **Storage**: ~25% less disk than Path A providers (no snapshot column family)
@@ -121,9 +121,9 @@ Key findings:
 
 | Module | Tests | Coverage notes |
 |---|---|---|
-| `cursor.rs` | 7 tests | Encode/decode roundtrip, tamper detection, scope validation, format errors |
-| `integration.rs` | 15 tests | Transaction mapping, batch info, error mapping, institution mapping, debug redaction, currency fallback |
-| `consent_callback_handler.rs` | 7 tests | Happy path, BIC mismatch, unknown institution, no pending consent, abandoned session, data minimization, account population |
+| `cursor.rs` | 7 tests | Encode/decode roundtrip, compactness, tamper detection, scope validation, format errors |
+| `integration.rs` | 15 tests | Transaction mapping, batch info (scope hash), error mapping, institution mapping, debug redaction, currency fallback |
+| `consent_callback_handler.rs` | 7 tests | Happy path, BIC mismatch, unmapped institution (revoke + error), no pending consent, abandoned session, data minimization, account population |
 | `client.rs` | 22 tests | Wiremock tests for all 8 API methods (incl. `webhook_verification_key_get`), error handling, retry/backoff |
 | `config.rs` | 19 tests | Environment URLs, defaults, sealing key parsing, HTTPS validation, debug redaction |
 | `webhook.rs` | 18 tests | JWT verification (7), JWK cache (4), webhook dispatch (7) |
@@ -131,7 +131,7 @@ Key findings:
 | `bdp-integration/consent.rs` | 4 tests | `ReauthenticationRequired` equality, distinctness, clone, all-statuses pairwise |
 | `bdp-core/consent.rs` | 9 tests | `record_status_to_domain` mapping, `record_to_consent_info`, `recover_consent` status validation |
 
-**Total: 89 tests in bdp-plaid; 336 tests passing workspace-wide.**
+**Total: 90 tests in bdp-plaid.**
 
 ## Review Result
 
@@ -176,7 +176,7 @@ Key fixes across all attempts:
 | ~~Implement webhook support (Phase 6)~~ | Must | ✅ ES256 JWT verification, 5 webhook types, JwkKeyCache |
 | ~~Add tests for core crate changes~~ | Must | ✅ 17 tests in bdp-integration + bdp-core |
 | Post-revoke ConsentRecord deletion/TTL | Could | Deferred — GDPR erasure compliance |
-| Optimize process_callback full-table scan | Could | Deferred — acceptable for MVP |
+| ~~Optimize process_callback full-table scan~~ | ~~Could~~ | ~~Deferred~~ — resolved: per-consent callback URL eliminates `find_by` scan |
 | Webhook-triggered background sync | Could | Deferred — SYNC_UPDATES_AVAILABLE currently logs only |
 
 ## References

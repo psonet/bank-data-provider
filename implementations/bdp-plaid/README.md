@@ -44,8 +44,11 @@ PlaidIntegration (TransactionSyncIntegration)
 - **PlaidIntegration** implementing `ConsentIntegration`,
   `AccountIntegration`, and `TransactionSyncIntegration`
 - **PlaidCallbackHandler** for Plaid Hosted Link redirect callbacks
+  (`GET /callback/{consent_id}`) with per-consent routing for safe
+  concurrent consent flows
 - **PlaidWebhookHandler** for ES256 JWT-verified Plaid webhooks
-- **HMAC-signed cursors** with base64url JSON serialization
+- **Compact binary cursors** — scope hash + Plaid cursor + HMAC-SHA256,
+  base58-encoded (mirrors the Yapily cursor pattern)
 - **Server binary** with HOCON configuration and CLI flags
 
 ## Build
@@ -56,8 +59,29 @@ in `OUT_DIR` and included at compile time.
 
 ## Cursor Design
 
-Uses HMAC-SHA256 signed cursors: JSON-serialized pagination state encoded
-as base64url with a truncated HMAC for integrity verification.
+Compact binary format mirroring the Yapily cursor:
+
+```text
+base58( scope_hash_8bytes || plaid_cursor_utf8 || hmac_tag_16bytes )
+```
+
+- **scope_hash** (u64 LE): `DefaultHasher(consent_id || "|" || account_id)`
+- **plaid_cursor**: raw Plaid `/transactions/sync` cursor as UTF-8
+- **hmac_tag**: truncated HMAC-SHA256 (16 bytes) for tamper detection
+
+Full consent_id/account_id strings are NOT stored in the cursor — only
+their hash. Scope validation recomputes the hash at the call site.
+
+## Callback Design
+
+Each consent gets a unique callback URL: `{base_url}/{consent_id}`. The
+`consent_id` is embedded in the path when creating the Plaid link token,
+and extracted via `PathParams` on redirect. This enables safe concurrent
+consent flows — no `find_by` scans.
+
+If the user selects an institution that is not in the BIC mapping, the
+callback handler revokes the Plaid Item (`/item/remove`) and moves the
+consent to `Error` status.
 
 ## Dependencies
 
@@ -68,6 +92,7 @@ as base64url with a truncated HMAC for integrity verification.
 | `bdp-grpc` | gRPC transport layer |
 | `progenitor-client` | Generated API client runtime |
 | `reqwest` | HTTP client for Plaid API |
-| `sha2` / `hmac` | Cursor signing and body hashing |
+| `sha2` / `hmac` | Cursor HMAC signing and webhook body hashing |
+| `b58` | Base58 encoding for compact cursors |
 | `p256` | ES256 JWT verification for webhooks |
 | `hocon` / `clap` | Configuration and CLI |

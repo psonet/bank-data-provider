@@ -29,7 +29,7 @@ use bdp_integration::{
 
 use crate::client::{CreateLinkTokenRequest, PlaidClient, PlaidError, PlaidTransaction};
 use crate::config::{InstitutionMappingEntry, PlaidConfig};
-use crate::cursor::PlaidCursorState;
+use crate::cursor::{compute_scope_hash, PlaidCursorState};
 
 /// Maximum number of transactions to fetch per sync page.
 const SYNC_PAGE_COUNT: i32 = 100;
@@ -61,6 +61,11 @@ pub struct PlaidProviderData {
     /// BIC resolved from the institution_mapping config. Set during
     /// initialize() and validated/updated during callback processing.
     pub bic: Option<String>,
+    /// The consent_id for this record, stored so the Plaid callback URL
+    /// can include it as a path segment. This enables safe concurrent
+    /// consent flows — each callback targets a specific consent.
+    #[serde(default)]
+    pub consent_id: Option<String>,
 }
 
 impl std::fmt::Debug for PlaidProviderData {
@@ -79,6 +84,7 @@ impl std::fmt::Debug for PlaidProviderData {
             .field("institution_id", &self.institution_id)
             .field("available_account_ids", &self.available_account_ids)
             .field("bic", &self.bic)
+            .field("consent_id", &self.consent_id)
             .finish()
     }
 }
@@ -87,16 +93,15 @@ impl std::fmt::Debug for PlaidProviderData {
 
 /// Pagination state for Plaid transaction sync.
 ///
-/// Carries the Plaid sync cursor and the request scope (consent_id,
-/// account_id) for validation across pages.
+/// Carries the Plaid sync cursor and a scope hash for validation across
+/// pages. The scope hash binds the cursor to a specific consent/account
+/// pair without storing the full identifiers.
 #[derive(Debug, Clone)]
 pub struct PlaidBatchInfo {
     /// The Plaid `/transactions/sync` cursor. `None` for initial sync.
     pub(crate) plaid_cursor: Option<String>,
-    /// Consent ID this sync belongs to.
-    pub(crate) consent_id: String,
-    /// Account ID this sync is scoped to.
-    pub(crate) account_id: String,
+    /// Hash of `consent_id || "|" || account_id`. Zero for initial sync.
+    pub(crate) scope_hash: u64,
 }
 
 impl BatchInfo for PlaidBatchInfo {
@@ -106,14 +111,12 @@ impl BatchInfo for PlaidBatchInfo {
                 let state = PlaidCursorState::decode(&cursor)?;
                 Ok(PlaidBatchInfo {
                     plaid_cursor: Some(state.plaid_cursor),
-                    consent_id: state.consent_id,
-                    account_id: state.account_id,
+                    scope_hash: state.scope_hash,
                 })
             }
             After::StartDate(_) => Ok(PlaidBatchInfo {
                 plaid_cursor: None,
-                consent_id: String::new(),
-                account_id: String::new(),
+                scope_hash: 0,
             }),
         }
     }
@@ -233,6 +236,16 @@ impl ConsentIntegration for PlaidIntegration {
                 &locale
             };
 
+            // Generate consent_id upfront so it can be embedded in the
+            // callback URL, ensuring Plaid redirects to a per-consent
+            // endpoint that the server can route unambiguously.
+            let consent_id = uuid::Uuid::new_v4().to_string();
+            let callback_url = format!(
+                "{}/{}",
+                config.callback_url.trim_end_matches('/'),
+                consent_id,
+            );
+
             let response = client
                 .create_link_token(&CreateLinkTokenRequest {
                     client_user_id: &installation_id,
@@ -240,7 +253,7 @@ impl ConsentIntegration for PlaidIntegration {
                     country_codes: &[&config.country_code],
                     language,
                     webhook_url: config.webhook_url.as_deref(),
-                    completion_redirect_uri: Some(&config.callback_url),
+                    completion_redirect_uri: Some(&callback_url),
                     access_token: None,
                 })
                 .await
@@ -249,8 +262,6 @@ impl ConsentIntegration for PlaidIntegration {
             let authorization_url = response
                 .hosted_link_url
                 .unwrap_or_else(|| response.link_token.clone());
-
-            let consent_id = uuid::Uuid::new_v4().to_string();
 
             let provider_data = PlaidProviderData {
                 access_token: None,
@@ -264,6 +275,7 @@ impl ConsentIntegration for PlaidIntegration {
                 } else {
                     None
                 },
+                consent_id: Some(consent_id.clone()),
             };
 
             info!(
@@ -393,6 +405,15 @@ impl ConsentIntegration for PlaidIntegration {
                 &locale
             };
 
+            // Build per-consent callback URL. For recovery, the consent_id
+            // was stored in provider_data during initialization; fall back to
+            // the base callback_url for consents created before this field existed.
+            let callback_url = provider_data
+                .consent_id
+                .as_ref()
+                .map(|id| format!("{}/{}", config.callback_url.trim_end_matches('/'), id,))
+                .unwrap_or_else(|| config.callback_url.clone());
+
             // Create link token in update mode (passing existing access_token)
             let response = client
                 .create_link_token(&CreateLinkTokenRequest {
@@ -401,13 +422,16 @@ impl ConsentIntegration for PlaidIntegration {
                     country_codes: &[&config.country_code],
                     language,
                     webhook_url: config.webhook_url.as_deref(),
-                    completion_redirect_uri: Some(&config.callback_url),
+                    completion_redirect_uri: Some(&callback_url),
                     access_token: Some(access_token),
                 })
                 .await
                 .map_err(plaid_to_domain)?;
 
-            let consent_id = uuid::Uuid::new_v4().to_string();
+            // For recovery, reuse the original consent_id from provider_data.
+            let consent_id = provider_data
+                .consent_id
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let authorization_url = response
                 .hosted_link_url
                 .unwrap_or_else(|| response.link_token.clone());
@@ -488,15 +512,11 @@ impl TransactionSyncIntegration for PlaidIntegration {
             let batch_info = options.batch_info;
 
             // Validate cursor scope if resuming from a cursor
-            if batch_info.plaid_cursor.is_some()
-                && (!batch_info.consent_id.is_empty() || !batch_info.account_id.is_empty())
-                && (batch_info.consent_id != consent_id || batch_info.account_id != account_id)
+            if batch_info.scope_hash != 0
+                && batch_info.scope_hash != compute_scope_hash(&consent_id, &account_id)
             {
                 return Err(DomainError::InvalidCursor {
-                    message: format!(
-                        "Cursor scope does not match request: cursor({}/{}) vs request({}/{})",
-                        batch_info.consent_id, batch_info.account_id, consent_id, account_id,
-                    ),
+                    message: "Cursor scope does not match request (consent_id/account_id)".into(),
                 });
             }
 
@@ -561,14 +581,13 @@ impl TransactionSyncIntegration for PlaidIntegration {
             let state = if sync_response.has_more {
                 BatchLoadingState::HasMore(PlaidBatchInfo {
                     plaid_cursor: Some(sync_response.next_cursor),
-                    consent_id: consent_id.clone(),
-                    account_id: account_id.clone(),
+                    scope_hash: compute_scope_hash(&consent_id, &account_id),
                 })
             } else {
-                let cursor_state = PlaidCursorState::new(
+                let cursor_state = PlaidCursorState::new_from_consent(
                     sync_response.next_cursor,
-                    consent_id.clone(),
-                    account_id.clone(),
+                    &consent_id,
+                    &account_id,
                 );
                 BatchLoadingState::Finished(cursor_state.encode())
             };
@@ -800,25 +819,23 @@ mod tests {
     fn test_batch_info_from_start_date() {
         let info = PlaidBatchInfo::try_from_after(After::StartDate(Utc::now())).unwrap();
         assert!(info.plaid_cursor.is_none());
-        assert!(info.consent_id.is_empty());
-        assert!(info.account_id.is_empty());
+        assert_eq!(info.scope_hash, 0);
     }
 
     #[test]
     fn test_batch_info_from_cursor_roundtrip() {
         let cursor_state =
-            PlaidCursorState::new("plaid-cursor-abc".into(), "c-1".into(), "a-2".into());
+            PlaidCursorState::new_from_consent("plaid-cursor-abc".into(), "c-1", "a-2");
         let encoded = cursor_state.encode();
 
         let info = PlaidBatchInfo::try_from_after(After::Cursor(encoded)).unwrap();
         assert_eq!(info.plaid_cursor.as_deref(), Some("plaid-cursor-abc"));
-        assert_eq!(info.consent_id, "c-1");
-        assert_eq!(info.account_id, "a-2");
+        assert_eq!(info.scope_hash, compute_scope_hash("c-1", "a-2"));
     }
 
     #[test]
     fn test_batch_info_from_tampered_cursor_fails() {
-        let result = PlaidBatchInfo::try_from_after(After::Cursor("garbage.data".into()));
+        let result = PlaidBatchInfo::try_from_after(After::Cursor("garbage-data".into()));
         assert!(result.is_err());
     }
 
@@ -881,6 +898,7 @@ mod tests {
             institution_id: Some("ins_3".into()),
             available_account_ids: vec!["acct-1".into()],
             bic: Some("DEUTDEFF".into()),
+            consent_id: Some("consent-1".into()),
         };
 
         let debug_output = format!("{data:?}");
@@ -937,7 +955,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "link_token": "link-sandbox-test",
                 "expiration": "2099-12-31T23:59:59Z",
-                "hosted_link_url": "https://hosted.plaid.com/link?token=test"
+                "hosted_link_url": "https://hosted.plaid.com/link?token=test",
+                "request_id": "req-test-123"
             })))
             .expect(1)
             .mount(&server)

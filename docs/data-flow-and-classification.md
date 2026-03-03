@@ -62,6 +62,7 @@ consent record. Typical contents:
 | Plaid | `institution_id` | Metadata |
 | Plaid | `available_account_ids` | Metadata |
 | Plaid | `bic` | Metadata |
+| Plaid | `consent_id` | Metadata (embedded in per-consent callback URL) |
 | Fake | `consent_token` | Credentials |
 | Fake | `bank_id` | Metadata |
 

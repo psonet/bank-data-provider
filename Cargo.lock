@@ -571,6 +571,7 @@ name = "bdp-plaid"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "b58",
  "base64 0.22.1",
  "bdp-core",
  "bdp-grpc",

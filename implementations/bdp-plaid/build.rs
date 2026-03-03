@@ -374,28 +374,132 @@ fn fix_boolean_string_enums(value: &mut serde_json::Value) {
     }
 }
 
-/// Plaid uses `nullable: true` extensively. Progenitor generates nullable newtype
-/// wrappers that collide with the underlying type definitions, causing E0428
-/// (duplicate definitions) and E0072 (recursive types). Fix: strip `nullable`
-/// from all schemas globally — Rust handles nullability via `Option<T>` at usage
-/// sites. Also remove `null` values from enum arrays.
+/// Plaid uses `nullable: true` extensively. Progenitor generates nullable
+/// newtype wrappers that collide with the underlying type definitions, causing
+/// E0428 (duplicate definitions) and E0072 (recursive types).
+///
+/// Fix (three passes):
+///
+/// 1. **Collect** all schema names under `components/schemas` that have
+///    `nullable: true` at the definition level.
+/// 2. **Strip** `nullable` from those schema definitions to prevent
+///    progenitor from creating `NullableFoo(Option<Foo>)` wrappers.
+/// 3. **Propagate** nullability to usage sites: for every `required`
+///    property that `$ref`s a formerly-nullable schema, remove it from
+///    the parent's `required` array so progenitor generates `Option<T>`.
+///
+/// Also removes `null` from enum value arrays globally.
 fn strip_nullable_from_enum_schemas(spec: &mut serde_json::Value) {
-    match spec {
-        serde_json::Value::Object(map) => {
-            map.remove("nullable");
+    // Pass 1: collect schemas that are nullable at the definition level.
+    let nullable_schemas: std::collections::HashSet<String> = spec
+        .get("components")
+        .and_then(|c| c.get("schemas"))
+        .and_then(|s| s.as_object())
+        .map(|schemas_map| {
+            schemas_map
+                .iter()
+                .filter(|(_name, schema)| {
+                    schema
+                        .get("nullable")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
 
-            // Remove null values from enum arrays
-            if let Some(serde_json::Value::Array(arr)) = map.get_mut("enum") {
-                arr.retain(|v| !v.is_null());
+    // Pass 2: strip `nullable` from top-level schema definitions.
+    if let Some(schemas) = spec
+        .get_mut("components")
+        .and_then(|c| c.get_mut("schemas"))
+    {
+        if let serde_json::Value::Object(schemas_map) = schemas {
+            for (_name, schema) in schemas_map.iter_mut() {
+                if let serde_json::Value::Object(schema_map) = schema {
+                    schema_map.remove("nullable");
+                }
+            }
+        }
+    }
+
+    // Pass 3: propagate nullability — remove from `required` any property
+    // that $ref's a formerly-nullable schema. This makes progenitor emit
+    // `Option<T>` + `#[serde(default)]` for those fields.
+    propagate_nullable_to_refs(spec, &nullable_schemas);
+
+    // Pass 4: remove `null` values from enum arrays globally.
+    remove_null_from_enums(spec);
+}
+
+/// For every schema that has `properties` and `required`, check each required
+/// property: if it is a `$ref` to a nullable schema, remove it from
+/// `required`. This covers both top-level schemas and inline/nested schemas.
+fn propagate_nullable_to_refs(
+    value: &mut serde_json::Value,
+    nullable_schemas: &std::collections::HashSet<String>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            // If this object has properties + required, check each required prop.
+            let refs_to_unrequire: Vec<String> = map
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .map(|props| {
+                    props
+                        .iter()
+                        .filter_map(|(prop_name, prop_val)| {
+                            let ref_str = prop_val.get("$ref")?.as_str()?;
+                            let schema_name = ref_str.rsplit('/').next()?;
+                            if nullable_schemas.contains(schema_name) {
+                                Some(prop_name.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if !refs_to_unrequire.is_empty() {
+                if let Some(serde_json::Value::Array(required)) = map.get_mut("required") {
+                    required.retain(|v| {
+                        v.as_str()
+                            .map(|s| !refs_to_unrequire.contains(&s.to_string()))
+                            .unwrap_or(true)
+                    });
+                }
             }
 
+            // Recurse into all values (including allOf, properties, etc.)
             for v in map.values_mut() {
-                strip_nullable_from_enum_schemas(v);
+                propagate_nullable_to_refs(v, nullable_schemas);
             }
         }
         serde_json::Value::Array(arr) => {
             for v in arr.iter_mut() {
-                strip_nullable_from_enum_schemas(v);
+                propagate_nullable_to_refs(v, nullable_schemas);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively remove `null` entries from `enum` arrays throughout the spec.
+/// Some Plaid schemas include `null` as an enum variant which confuses progenitor.
+fn remove_null_from_enums(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Array(arr)) = map.get_mut("enum") {
+                arr.retain(|v| !v.is_null());
+            }
+            for v in map.values_mut() {
+                remove_null_from_enums(v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                remove_null_from_enums(v);
             }
         }
         _ => {}
