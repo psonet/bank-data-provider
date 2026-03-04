@@ -11,7 +11,7 @@
 #                -t bdp-fake-server .
 
 # -- Stage 1: chef --
-FROM rust:1.83-alpine3.21 AS chef
+FROM rust:1.93-alpine3.21 AS chef
 
 RUN apk add --no-cache \
     musl-dev \
