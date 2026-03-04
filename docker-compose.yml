@@ -1,0 +1,45 @@
+# Build and run BDP server images.
+#
+# Build all:     docker compose build
+# Build one:     docker compose build fake-server
+# Run fake:      docker compose up fake-server
+#
+# Note: The embedded defaults bind to [::1] (loopback only).
+# For container connectivity, provide a config override that binds to
+# [::] or 0.0.0.0 via: command: ["-c", "/config/override.conf"]
+
+services:
+  fake-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BIN_NAME: fake-server
+        BIN_CRATE: bdp-fake
+    image: bdp-fake-server:latest
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+
+  yapily-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BIN_NAME: yapily-server
+        BIN_CRATE: bdp-yapily
+    image: bdp-yapily-server:latest
+    ports:
+      - "8082:8080"
+      - "8083:8081"
+
+  plaid-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BIN_NAME: plaid-server
+        BIN_CRATE: bdp-plaid
+    image: bdp-plaid-server:latest
+    ports:
+      - "8084:8080"
