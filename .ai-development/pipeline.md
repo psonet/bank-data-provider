@@ -48,26 +48,40 @@
 | Attribute | Value |
 |---|---|
 | **Model** | Sonnet |
-| **Tools** | Serena (MCP), Read, Glob, Grep, Bash (read-only) |
+| **Tools** | Serena (MCP), Read, Glob, Grep, Bash (read-only), WebSearch, WebFetch |
 | **Runs** | Early -- before any design or planning |
 
 **Responsibilities:**
-- Identifies which parts of the application relate to the task.
-- Finds all relevant: files, modules, traits, types, dependencies, RFCs, docs,
-  tests.
-- Assembles findings into structured markdown with code references and file
-  paths.
+- **Codebase research**: identifies which parts of the application relate to the
+  task. Finds all relevant: files, modules, traits, types, dependencies, RFCs,
+  docs, tests.
+- **External research**: fetches API documentation, integration guides, library
+  docs, protocol specifications, and other external references relevant to the
+  task. Required when the task involves a new provider integration, new
+  dependency, or protocol/standard. Optional but encouraged for crypto
+  primitives, gRPC patterns, and third-party formats.
+- Assembles findings into structured markdown with code references, file paths,
+  and external source URLs.
+- Cross-references external documentation against codebase implementation to
+  note gaps and discrepancies.
 - **Facts only** -- describes what exists, never proposes solutions or judges
   implementation approaches.
 
 **Constraints:**
 - Must NOT include implementation suggestions ("we should change X").
 - Must ONLY state facts ("module X depends on Y, trait Z is implemented in
-  file W").
+  file W", "Plaid's /transactions/sync returns added/modified/removed arrays").
+- External facts must cite the source URL and access date.
+- Must NOT copy large blocks of API documentation verbatim -- summarize and
+  reference.
 
 **Input:** Classified task from Team Lead.
-**Output:** `.work/<task-id>/research/findings.md` -- structured research with
-references.
+**Output:**
+- `.work/<type>/<slug>/research/findings.md` -- codebase research with code
+  references.
+- `.work/<type>/<slug>/research/external-research.md` -- external research with API
+  models, auth flows, data schemas, rate limits, and source URLs. Only produced
+  when the task involves external APIs, libraries, or standards.
 
 ---
 
@@ -90,8 +104,9 @@ references.
   If blocking issues exist, revises the solution RFC and triggers re-assessment
   (up to 3 iterations). Tracks changes in a Revision History section.
 
-**Input:** Research findings from Researcher. On revision: assessment documents.
-**Output:** `.work/<task-id>/design/solution-rfc.md` -- RFC with diagrams,
+**Input:** Research findings from Researcher (codebase findings + external
+research if produced). On revision: assessment documents.
+**Output:** `.work/<type>/<slug>/design/solution-rfc.md` -- RFC with diagrams,
 alternatives, recommendation (+ revision history if revised).
 
 ---
@@ -115,8 +130,8 @@ alternatives, recommendation (+ revision history if revised).
 
 **Input:** Solution RFC from Architect.
 **Output:**
-- `.work/<task-id>/design/deployment.md` -- deployment impact analysis.
-- `.work/<task-id>/design/metrics.md` -- observability/metrics recommendations.
+- `.work/<type>/<slug>/design/deployment.md` -- deployment impact analysis.
+- `.work/<type>/<slug>/design/metrics.md` -- observability/metrics recommendations.
 
 ---
 
@@ -138,7 +153,7 @@ alternatives, recommendation (+ revision history if revised).
   `ai-rules/.generated-ai-rules/ai-rules-generated-crypto-safety.md`.
 
 **Input:** Solution RFC + Research findings.
-**Output:** `.work/<task-id>/design/security-assessment.md`.
+**Output:** `.work/<type>/<slug>/design/security-assessment.md`.
 
 ---
 
@@ -160,7 +175,7 @@ alternatives, recommendation (+ revision history if revised).
   lengths change.
 
 **Input:** Solution RFC + Research findings.
-**Output:** `.work/<task-id>/design/legal-assessment.md`.
+**Output:** `.work/<type>/<slug>/design/legal-assessment.md`.
 
 ---
 
@@ -223,7 +238,7 @@ alternatives, recommendation (+ revision history if revised).
 
 **Input:** Solution RFC + Research findings.
 **Output:**
-- `.work/<task-id>/design/test-requirements.md` -- testing strategy.
+- `.work/<type>/<slug>/design/test-requirements.md` -- testing strategy.
 - Test files in the codebase.
 - Test execution results.
 
@@ -281,7 +296,7 @@ documents were read. The review is only as thorough as the design
 context the reviewer brings to it.
 
 **Input:** ALL design documents (read in full first) + Full diff + Test results + Original task.
-**Output:** `.work/<task-id>/review/review-report.md` -- structured pass/fail.
+**Output:** `.work/<type>/<slug>/review/review-report.md` -- structured pass/fail.
 
 ---
 
@@ -321,11 +336,11 @@ context the reviewer brings to it.
 graph TD
     User([User Task]) --> TL[Team Lead<br/><i>classify, branch, ai-rules</i>]
 
-    TL --> R[Researcher<br/><i>Sonnet</i>]
+    TL --> R[Researcher<br/><i>Sonnet — code + external</i>]
     R --> SA[Solution Architect<br/><i>Opus</i>]
 
-    SA --> DevOps[DevOps<br/><i>Opus</i>]
-    SA --> Sec[Security<br/><i>Opus</i>]
+    SA --> DevOps[DevOps<br/><i>Sonnet</i>]
+    SA --> Sec[Security<br/><i>Sonnet</i>]
     SA --> Legal[Legal<br/><i>Sonnet</i>]
 
     DevOps --> SA_Rev[Solution Architect<br/><i>review feedback</i>]
@@ -416,10 +431,10 @@ sequenceDiagram
 | Agent | Model | Rationale |
 |---|---|---|
 | Team Lead | **Haiku** | Classification, git ops -- fast, cheap |
-| Researcher | **Sonnet** | Thorough code navigation, fact gathering |
-| Solution Architect | **Opus** | Deep architectural reasoning, trade-offs |
-| DevOps | **Opus** | Infrastructure impact requires deep analysis |
-| Security | **Opus** | Security reasoning must be thorough |
+| Researcher | **Sonnet** | Thorough code navigation, fact gathering, external API/library research |
+| Solution Architect | **Opus** | Deep architectural reasoning, trade-off analysis |
+| DevOps | **Sonnet** | Checklist-based deployment analysis |
+| Security | **Sonnet** | Structured methodology with confidence thresholds reduces need for raw reasoning |
 | Legal | **Sonnet** | Compliance checks, less creative reasoning needed |
 | Tech Writer | **Sonnet** | Documentation updates, pattern matching |
 | Coder | **Opus** | Code generation quality is critical |
@@ -436,12 +451,14 @@ sequenceDiagram
 
 ## Artifact Locations
 
-All intermediate artifacts are saved under `.work/<task-id>/`:
+All intermediate artifacts are saved under `.work/<type>/<slug>/`:
 
 ```
-.work/<task-id>/
+.work/<type>/<slug>/
+  issue.md                       ← Team Lead (issue definition + acceptance criteria)
   research/
-    findings.md                  ← Researcher
+    findings.md                  ← Researcher (codebase)
+    external-research.md         ← Researcher (external APIs, libs, standards)
   design/
     solution-rfc.md              ← Solution Architect
   design/
@@ -470,6 +487,7 @@ Templates for all artifacts are in `.ai-development/templates/`.
 | Template | Agent | Description |
 |---|---|---|
 | `findings.md` | Researcher | Code references, related crates, types, RFCs, config |
+| `external-research.md` | Researcher | API docs, auth flows, data models, rate limits, source URLs |
 | `solution-rfc.md` | Solution Architect | Problem, architecture, data flow, API, alternatives, plan |
 | `deployment.md` | DevOps | Dependencies, config changes, resources, rollback |
 | `metrics.md` | DevOps | New metrics, logging, tracing, alerting |
@@ -480,6 +498,29 @@ Templates for all artifacts are in `.ai-development/templates/`.
 | `review-report.md` | Reviewer | Pass/fail checklist, issues, scope verification |
 | `issue-summary.md` | Team Lead | Consolidated summary of all design artifacts |
 
+### Artifact Production Matrix
+
+| Artifact | Feature | Bug (Simple) | Bug (Complex) | Refactor | Doc |
+|---|---|---|---|---|---|
+| `issue.md` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `research/findings.md` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `research/external-research.md` | if needed | if needed | if needed | — | — |
+| `research/baseline-tests.md` | — | — | — | ✓ | — |
+| `research/baseline-benchmarks.md` | — | — | — | if available | — |
+| `design/solution-rfc.md` | ✓ | — | ✓ | ✓ | — |
+| `design/deployment.md` | ✓ | — | if needed | — | — |
+| `design/metrics.md` | ✓ | — | if needed | — | — |
+| `design/security-assessment.md` | ✓ | — | ✓ | ✓ | — |
+| `design/legal-assessment.md` | ✓ | — | if needed | — | — |
+| `design/test-requirements.md` | ✓ | ✓ | ✓ | ✓ | — |
+| `planning/implementation-plan.md` | ✓ | ✓ | ✓ | ✓ | — |
+| `review/review-report.md` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `docs/issues/<type>/<slug>.md` | ✓ | ✓ | ✓ | ✓ | — |
+
+- **✓** = always produced.
+- **if needed** = produced only when the agent participates (see Agent Participation Matrix).
+- **—** = never produced for this task type.
+
 ## Configuration
 
 ```yaml
@@ -488,17 +529,17 @@ pipeline:
   review_max_loops: 3
 
   agents:
-    team_lead:    { model: haiku }
-    researcher:   { model: sonnet, tools: [serena, read, glob, grep, bash] }
-    architect:    { model: opus,   tools: [serena, read, glob, grep, websearch, webfetch] }
-    devops:       { model: opus,   tools: [serena, read, glob, grep, bash] }
-    security:     { model: opus,   tools: [serena, read, glob, grep] }
-    legal:        { model: sonnet, tools: [serena, read, glob, grep] }
-    tech_writer:  { model: sonnet, tools: [read, write, edit, glob, grep] }
-    coder:        { model: opus,   tools: [read, write, edit, bash, glob, grep] }
-    qa:           { model: sonnet, tools: [serena, read, write, bash, glob, grep] }
-    reviewer:     { model: sonnet, tools: [serena, read, glob, grep, bash] }
-    planner:      { model: sonnet, tools: [read, glob, grep] }
+    team_lead:    { model: haiku,  tools: [bash, read, write, task, askuserquestion] }
+    researcher:   { model: sonnet, tools: [read, write, glob, grep, bash, websearch, webfetch, askuserquestion, mcp__serena] }
+    architect:    { model: opus,   tools: [read, write, glob, grep, bash, websearch, webfetch, mcp__serena] }
+    devops:       { model: sonnet, tools: [read, write, glob, grep, bash, mcp__serena] }
+    security:     { model: sonnet, tools: [read, write, glob, grep, bash, mcp__serena] }
+    legal:        { model: sonnet, tools: [read, write, glob, grep, bash, mcp__serena] }
+    tech_writer:  { model: sonnet, tools: [read, write, edit, glob, grep, bash, mcp__serena] }
+    coder:        { model: opus,   tools: [read, write, edit, bash, glob, grep, mcp__serena] }
+    qa:           { model: sonnet, tools: [read, write, bash, glob, grep, mcp__serena] }
+    reviewer:     { model: sonnet, tools: [read, write, glob, grep, bash, mcp__serena] }
+    planner:      { model: sonnet, tools: [read, write, glob, grep, bash, mcp__serena] }
 
   crypto_review:
     trigger_paths:
@@ -527,26 +568,24 @@ pipeline:
 Full pipeline. All agents participate. This is the default flow shown
 in the "Pipeline Flow - Feature Task" diagram above.
 
-**Stages:**
-1. **Team Lead** → classify, branch, ai-rules generate.
-2. **Researcher** → full codebase analysis, facts only.
-3. **Solution Architect** → solution RFC with architecture, data flow, API.
-4. **DevOps + Security + Legal** → parallel assessments.
-5. **Solution Architect** → reviews assessment feedback. If blocking issues
-   exist and revision count < 3, revises the solution RFC and loops back
-   to step 4. Otherwise proceeds.
-6. **HUMAN GATE #1** → approve solution RFC + all assessments.
-7. **Planner** → split into phases, assign agents, detect overlap.
-8. **QA** → write test requirements, write tests.
-9. **Coder(s)** → implement (parallel if no file overlap), TDD loop with QA.
-10. **Tech Writer** → update affected docs.
-11. **Reviewer** → full review. On fail → Planner. After N fails → Gate #2.
-12. **Issue Summary** → consolidate all design artifacts into
-    `docs/issues/<type>/<slug>.md` using template from
-    `.ai-development/templates/issue-summary.md`.
-13. **Team Lead** → commit all implementation files **and** the issue
-    summary (`docs/issues/<type>/<slug>.md`) together. The summary
-    file must be staged and included in the final commit(s).
+#### Feature Stages
+
+| # | Agent | Action | Artifact(s) produced |
+|---|---|---|---|
+| 1 | **Team Lead** | classify, branch, ai-rules generate | `.work/<type>/<slug>/` directory |
+| 2 | **Team Lead** | write issue definition with acceptance criteria, ask user for confirmation | `issue.md` |
+| 3 | **Researcher** | codebase analysis + external research | `research/findings.md`, `research/external-research.md` _(if needed)_ |
+| 4 | **Solution Architect** | solution RFC with architecture, data flow, API | `design/solution-rfc.md` |
+| 5 | **DevOps + Security + Legal** | parallel assessments | `design/deployment.md`, `design/metrics.md`, `design/security-assessment.md`, `design/legal-assessment.md` |
+| 6 | **Solution Architect** | review assessment feedback; revise if blocking (≤ 3 loops) | `design/solution-rfc.md` _(updated)_ |
+| 7 | **HUMAN GATE #1** | approve solution RFC + all assessments | — |
+| 8 | **Planner** | split into phases, assign agents, detect overlap | `planning/implementation-plan.md` |
+| 9 | **QA** | write test requirements, write tests | `design/test-requirements.md`, test source files |
+| 10 | **Coder(s)** | implement (parallel if no file overlap), TDD loop with QA | code changes |
+| 11 | **Tech Writer** | update affected docs | doc file changes |
+| 12 | **Reviewer** | full review; on fail → Planner; after N fails → Gate #2 | `review/review-report.md` |
+| 13 | **Team Lead** | consolidate design artifacts into issue summary | `docs/issues/<type>/<slug>.md` |
+| 14 | **Team Lead** | commit all files including issue summary | git commit |
 
 **Agents involved:** All 11.
 
@@ -581,7 +620,7 @@ graph TD
     Classification -->|Architectural| SA[Solution Architect<br/><i>redesign fix</i>]
     Classification -->|Integration| SA
 
-    SA --> Sec[Security<br/><i>Opus</i>]
+    SA --> Sec[Security<br/><i>Sonnet</i>]
     Sec --> SA_Rev[Solution Architect<br/><i>review feedback</i>]
     SA_Rev -->|blocking issues,<br/>revision < 3| SA
     SA_Rev -->|ready| Gate1{HUMAN GATE #1<br/>Approve fix design}
@@ -611,6 +650,43 @@ graph TD
     Summary --> Commit[Team Lead<br/><i>commit</i>]
     Commit --> Done([Done])
 ```
+
+#### Bug Fix Stages (Simple — Local / Cross-module)
+
+| # | Agent | Action | Artifact(s) produced |
+|---|---|---|---|
+| 1 | **Team Lead** | classify, branch, ai-rules generate | `.work/<type>/<slug>/` directory |
+| 2 | **Team Lead** | write issue definition with acceptance criteria, ask user for confirmation | `issue.md` |
+| 3 | **Researcher** | diagnose, reproduce, classify bug category | `research/findings.md` |
+| 4 | **Planner** | simple single-phase plan | `planning/implementation-plan.md` |
+| 5 | **QA** | write regression test | `design/test-requirements.md`, test source files |
+| 6 | **Coder** | fix code, TDD loop with QA | code changes |
+| 7 | **Reviewer** | review; on fail → Planner; after N fails → Gate #2 | `review/review-report.md` |
+| 8 | **Team Lead** | consolidate design artifacts into issue summary | `docs/issues/<type>/<slug>.md` |
+| 9 | **Team Lead** | commit | git commit |
+
+**Agents involved:** Team Lead, Researcher, Planner, QA, Coder, Reviewer.
+
+#### Bug Fix Stages (Complex — Architectural / Integration)
+
+| # | Agent | Action | Artifact(s) produced |
+|---|---|---|---|
+| 1 | **Team Lead** | classify, branch, ai-rules generate | `.work/<type>/<slug>/` directory |
+| 2 | **Team Lead** | write issue definition with acceptance criteria, ask user for confirmation | `issue.md` |
+| 3 | **Researcher** | diagnose, reproduce, classify bug category | `research/findings.md`, `research/external-research.md` _(if needed)_ |
+| 4 | **Solution Architect** | design fix in solution RFC | `design/solution-rfc.md` |
+| 5 | **Security** _(+ DevOps/Legal if needed)_ | assessment(s) | `design/security-assessment.md`, `design/deployment.md` _(if needed)_, `design/legal-assessment.md` _(if needed)_ |
+| 6 | **Solution Architect** | review assessment feedback; revise if blocking (≤ 3 loops) | `design/solution-rfc.md` _(updated)_ |
+| 7 | **HUMAN GATE #1** | approve fix design | — |
+| 8 | **Planner** | full plan, assign agents, detect overlap | `planning/implementation-plan.md` |
+| 9 | **QA** | write regression + related tests | `design/test-requirements.md`, test source files |
+| 10 | **Coder** | fix code, TDD loop with QA | code changes |
+| 11 | **Tech Writer** | update affected docs | doc file changes |
+| 12 | **Reviewer** | full review; on fail → Planner; after N fails → Gate #2 | `review/review-report.md` |
+| 13 | **Team Lead** | consolidate design artifacts into issue summary | `docs/issues/<type>/<slug>.md` |
+| 14 | **Team Lead** | commit | git commit |
+
+**Agents involved:** All except those marked "✗" in the agent matrix below.
 
 #### Bug Category → Agent Matrix
 
@@ -680,13 +756,36 @@ graph TD
     Commit --> Done([Done])
 ```
 
+#### Refactor Stages
+
+| # | Agent | Action | Artifact(s) produced |
+|---|---|---|---|
+| 1 | **Team Lead** | classify, branch, ai-rules generate | `.work/<type>/<slug>/` directory |
+| 2 | **Team Lead** | write issue definition with acceptance criteria, ask user for confirmation | `issue.md` |
+| 3 | **Researcher** | analyze current structure, capture baseline tests + benchmarks | `research/findings.md`, `research/baseline-tests.md`, `research/baseline-benchmarks.md` |
+| 4 | **Solution Architect** | refactoring plan (structural changes only, no new features) | `design/solution-rfc.md` |
+| 5 | **Security** | verify no security regression | `design/security-assessment.md` |
+| 6 | **Solution Architect** | review assessment feedback; revise RFC if blocking issues (up to 3 loops back to step 4) | `design/solution-rfc.md` _(revised)_ |
+| 7 | **HUMAN GATE #1** | approve refactoring plan | — |
+| 8 | **Planner** | split into phases, assign agents, detect overlap | `planning/implementation-plan.md` |
+| 9 | **QA** | verify existing tests sufficient, write locking tests if gaps | `design/test-requirements.md`, test files |
+| 10 | **Coder** | refactor code, TDD loop with QA | source files |
+| 11 | **Tech Writer** | update affected docs | doc files |
+| 12 | **Reviewer** | strict review with baseline test/benchmark diff. On fail → Planner. After N fails → Gate #2 | `review/review-report.md` |
+| 13 | **Team Lead** | consolidate design artifacts into issue summary | `docs/issues/<type>/<slug>.md` |
+| 14 | **Team Lead** | commit all files including issue summary | git commit |
+
+**Agents involved:** Team Lead, Researcher, Solution Architect, Security,
+Planner, QA, Coder, Tech Writer, Reviewer. DevOps only if dependencies
+change. Legal skipped.
+
 #### Refactor-Specific Behavior
 
 **Researcher (baseline capture):**
 - Runs `cargo test --workspace` and saves output to
-  `.work/<task-id>/research/baseline-tests.txt`.
+  `.work/<type>/<slug>/research/baseline-tests.md`.
 - Runs benchmarks (if available) and saves to
-  `.work/<task-id>/research/baseline-benchmarks.txt`.
+  `.work/<type>/<slug>/research/baseline-benchmarks.md`.
 - Documents current code structure, dependency graph, and module
   organization in `findings.md`.
 
@@ -703,9 +802,9 @@ graph TD
 
 **Reviewer (strict verification):**
 - Runs `cargo test --workspace`, captures output.
-- Diffs test output against `.work/<task-id>/research/baseline-tests.txt`.
+- Diffs test output against `.work/<type>/<slug>/research/baseline-tests.md`.
 - Runs benchmarks, diffs against
-  `.work/<task-id>/research/baseline-benchmarks.txt`.
+  `.work/<type>/<slug>/research/baseline-benchmarks.md`.
 - Flags any test output differences or performance regressions.
 - Verifies no new public API was added (scope check).
 - Standard code quality checks (clippy, fmt, doc comments).
@@ -755,6 +854,22 @@ graph TD
 
     Commit --> Done([Done])
 ```
+
+#### Documentation Stages
+
+| # | Agent | Action | Artifact(s) produced |
+|---|---|---|---|
+| 1 | **Team Lead** | classify, branch, ai-rules generate | `.work/<type>/<slug>/` directory |
+| 2 | **Team Lead** | write issue definition with acceptance criteria, ask user for confirmation | `issue.md` |
+| 3 | **Researcher** | find outdated/missing docs, check RFC implementation status checklists | `research/findings.md` |
+| 4 | **Tech Writer** | write/update docs based on findings | doc files |
+| 5 | **Reviewer** | check accuracy. On fail → Tech Writer. After N fails → Gate #2 | `review/review-report.md` |
+| 6 | **Team Lead** | commit | git commit |
+
+**Agents involved:** Team Lead, Researcher, Tech Writer, Reviewer.
+
+**No Issue Summary** — documentation changes are lightweight and do not
+require design artifact consolidation.
 
 #### Documentation-Specific Behavior
 
@@ -856,328 +971,3 @@ graph LR
 | **#1 Solution** | ✓ | ✗ | ✓ | ✓ | ✗ |
 | **#2 Review** | after N fails | after N fails | after N fails | after N fails | after N fails |
 
----
-
-## Implementation Approach Assessment
-
-### Requirements Extracted from Process Design
-
-| # | Requirement | Derived from |
-|---|---|---|
-| R1 | 11 agent roles, each with its own model (Haiku/Sonnet/Opus) | Agent Roster |
-| R2 | Per-agent tool restrictions (e.g., Researcher: read-only, Coder: read+write) | Agent Roster |
-| R3 | Serena MCP server available to 7 agents | Agent Roster (Researcher, Architect, DevOps, Security, Legal, QA, Reviewer) |
-| R4 | Parallel execution: DevOps + Security + Legal simultaneously | Feature flow |
-| R5 | Parallel execution: multiple Coder instances on non-overlapping files | Feature flow, Planner |
-| R6 | Conditional branching: bug classification → different sub-flows | Bug fix flow |
-| R7 | Inner TDD loop: QA writes tests → Coder implements → re-run on fail | Feature/Bug/Refactor flows |
-| R8 | Review loop with escalation: Reviewer → Planner → after N fails → human | All flows |
-| R9 | Human gates: pause pipeline, present documents, wait for approve/reject/abort | Feature, Bug (complex), Refactor |
-| R10 | Artifact passing: agents write to `.work/<task-id>/`, subsequent agents read | All flows |
-| R11 | File scope isolation: parallel Coders restricted to assigned file sets | Planner |
-| R12 | Git automation: branch creation, conventional commits | Team Lead |
-
-### Option A: Claude Agent SDK (Python)
-
-Python library providing Claude Code's agentic loop as a programmable API.
-
-**How it works:**
-- `ClaudeAgentOptions(model=..., allowed_tools=..., mcp_servers=...)` per agent
-- `asyncio.gather()` for parallel execution
-- `query()` for one-shot tasks, `ClaudeSDKClient` for multi-turn sessions
-- Custom `can_use_tool` callback for file scope isolation
-
-**Requirement coverage:**
-
-| Req | Status | How |
-|---|---|---|
-| R1 models | ✅ | `ClaudeAgentOptions(model="opus")` per session |
-| R2 tools | ✅ | `allowed_tools=["Read", "Grep"]` per session |
-| R3 Serena | ✅ | `mcp_servers={"serena": config}` per session |
-| R4 parallel assess | ✅ | `asyncio.gather(devops(), security(), legal())` |
-| R5 parallel coders | ✅ | `asyncio.gather(coder_a(), coder_b())` |
-| R6 branching | ✅ | Python `if/elif` on Researcher output |
-| R7 TDD loop | ✅ | Python `while` loop around QA + Coder |
-| R8 review loop | ✅ | Python `for attempt in range(N)` |
-| R9 human gates | ✅ | `input()` in terminal or custom callback |
-| R10 artifacts | ✅ | Agents use Write/Read tools on `.work/` |
-| R11 file isolation | ✅ | `can_use_tool` callback blocks out-of-scope edits |
-| R12 git | ✅ | Bash tool in Team Lead session |
-
-**Strengths:**
-- Full programmatic control over flow, branching, loops
-- Native async parallelism
-- Per-agent MCP server configuration
-- Custom permission callbacks for file isolation
-- All orchestration logic is testable Python code
-
-**Weaknesses:**
-- Requires Python project setup alongside Rust workspace
-- No built-in UI for human gates (terminal `input()` only)
-- Each `query()` call starts fresh context -- must pass artifacts via files
-- Agent SDK maturity: relatively new, API may evolve
-
-**Effort:** High initial setup, low ongoing maintenance.
-
----
-
-### Option B: Claude CLI `-p` Subprocess Orchestration
-
-Bash/Python script that invokes `claude -p` as subprocesses.
-
-**How it works:**
-- `claude -p "prompt" --model sonnet --allowedTools "Read,Grep" --output-format json`
-- `--mcp-config ./serena.json` per invocation
-- Shell `&` + `wait` or Python `asyncio.create_subprocess_exec` for parallelism
-- Parse JSON output, pass to next step
-
-**Requirement coverage:**
-
-| Req | Status | How |
-|---|---|---|
-| R1 models | ✅ | `--model haiku` flag per invocation |
-| R2 tools | ✅ | `--allowedTools "Read,Grep"` flag |
-| R3 Serena | ✅ | `--mcp-config serena.json` per invocation |
-| R4 parallel assess | ✅ | Background processes + wait |
-| R5 parallel coders | ⚠️ | Possible but risky -- file conflicts without worktrees |
-| R6 branching | ✅ | Shell/Python conditionals on JSON output |
-| R7 TDD loop | ✅ | Shell/Python loop |
-| R8 review loop | ✅ | Shell/Python loop |
-| R9 human gates | ❌ | `-p` is non-interactive, no way to pause and show docs |
-| R10 artifacts | ✅ | Agents write to `.work/`, next invocation reads |
-| R11 file isolation | ❌ | No `can_use_tool` callback; worktrees are heavy |
-| R12 git | ✅ | Bash in script |
-
-**Strengths:**
-- Simplest setup -- no Python deps beyond `subprocess`
-- Each invocation is fully isolated
-- Structured JSON output for piping
-
-**Weaknesses:**
-- **No human gates** -- `-p` mode cannot pause for interactive input
-- **No file isolation** -- no per-agent permission callbacks
-- Each invocation is fresh session -- no context continuity
-- No `--agent` flag to reference `.claude/agents/` definitions
-- Parallel Coders on same repo can corrupt each other's writes
-
-**Effort:** Low setup, high ongoing friction (no gates, no isolation).
-
-**Verdict:** Missing R9 (human gates) and R11 (file isolation) are
-**blockers** for our process. Not viable as primary approach.
-
----
-
-### Option C: Claude Code Subagents + Hooks
-
-Use `.claude/agents/*.md` definitions within interactive Claude Code sessions.
-
-**How it works:**
-- Define agents in `.claude/agents/researcher.md` etc. with YAML frontmatter
-- Main Claude Code session spawns them via `Task` tool
-- Hooks in `.claude/settings.json` for pre/post tool validation
-- Agent Teams (experimental) for parallel execution
-
-**Requirement coverage:**
-
-| Req | Status | How |
-|---|---|---|
-| R1 models | ✅ | `model: opus` in agent frontmatter |
-| R2 tools | ✅ | `tools: [Read, Grep]` in agent frontmatter |
-| R3 Serena | ✅ | `mcpServers` in agent frontmatter |
-| R4 parallel assess | ⚠️ | Agent Teams (experimental, disabled by default) |
-| R5 parallel coders | ⚠️ | Agent Teams; standard subagents are sequential |
-| R6 branching | ⚠️ | Main conversation decides, not programmatic |
-| R7 TDD loop | ✅ | Main conversation orchestrates loop |
-| R8 review loop | ✅ | Main conversation + hooks |
-| R9 human gates | ✅ | Native terminal UI, permission prompts |
-| R10 artifacts | ✅ | File tools write/read `.work/` |
-| R11 file isolation | ⚠️ | `isolation: worktree` per subagent, but heavy |
-| R12 git | ✅ | Bash in main session |
-
-**Strengths:**
-- Best human gate experience -- native terminal UI with context
-- Agent definitions are declarative markdown (easy to maintain)
-- Hooks provide hard enforcement (block edits, validate commands)
-- No separate Python project needed
-
-**Weaknesses:**
-- **Parallel execution is experimental** (Agent Teams)
-- **No programmatic flow control** -- relies on Claude deciding what to do next
-- Subagents cannot spawn other subagents (no nesting)
-- Branching logic depends on Claude's interpretation, not deterministic code
-- Context window pressure: orchestrating 11 agents in one conversation
-
-**Effort:** Low setup, but soft enforcement on flow ordering.
-
-**Verdict:** Strong for human gates and agent definitions, weak for
-**deterministic flow control** (R6 branching) and **parallelism** (R4, R5).
-
----
-
-### Option D: LangGraph + Anthropic API
-
-Graph-based workflow framework with Claude as the LLM backend.
-
-**How it works:**
-- Define pipeline as a state graph with nodes and edges
-- Each node calls Anthropic API directly
-- Conditional edges for branching
-- Parallel branches via graph topology
-
-**Requirement coverage:**
-
-| Req | Status | How |
-|---|---|---|
-| R1 models | ✅ | Different model per node |
-| R2 tools | ❌ | No Claude Code tool system (Read/Write/Edit) |
-| R3 Serena | ❌ | No MCP server support |
-| R4 parallel assess | ✅ | Native parallel branches |
-| R5 parallel coders | ✅ | Native parallel branches |
-| R6 branching | ✅ | `add_conditional_edges()` |
-| R7 TDD loop | ✅ | Cycle edges in graph |
-| R8 review loop | ✅ | Conditional cycle with counter |
-| R9 human gates | ⚠️ | Custom node with `input()` |
-| R10 artifacts | ⚠️ | Custom file I/O in each node |
-| R11 file isolation | ❌ | No tool permission system |
-| R12 git | ⚠️ | Custom subprocess calls |
-
-**Strengths:**
-- Best graph visualization and conditional logic
-- Built for complex workflows with cycles
-- State management across nodes
-
-**Weaknesses:**
-- **No MCP server support** -- cannot use Serena
-- **No Claude Code tools** -- agents lose Read/Write/Edit/Bash
-- Would need to shell out to `claude -p` from each node, losing the benefit
-- Adds framework complexity without adding agent capability
-
-**Effort:** High setup, and you still need Claude Code underneath.
-
-**Verdict:** **Not viable.** Missing R2 (tools), R3 (Serena) are
-fundamental blockers. LangGraph adds orchestration but removes agent
-capability.
-
----
-
-### Option E: Hybrid -- Python Orchestrator + Claude Agent SDK
-
-Python script for flow control, Agent SDK for individual agent execution.
-
-**How it works:**
-- Python orchestrator owns the pipeline: branching, loops, gates, parallelism
-- Each agent is a function calling `query()` with agent-specific options
-- Serena MCP server shared across sessions via config
-- Human gates via terminal `input()` with rich document display
-- File isolation via `can_use_tool` callback
-
-**Requirement coverage:**
-
-| Req | Status | How |
-|---|---|---|
-| R1 models | ✅ | `ClaudeAgentOptions(model=...)` per agent |
-| R2 tools | ✅ | `allowed_tools=[...]` per agent |
-| R3 Serena | ✅ | `mcp_servers={"serena": config}` per agent |
-| R4 parallel assess | ✅ | `asyncio.gather()` |
-| R5 parallel coders | ✅ | `asyncio.gather()` + `can_use_tool` scope |
-| R6 branching | ✅ | Python `if/elif` |
-| R7 TDD loop | ✅ | Python `while` |
-| R8 review loop | ✅ | Python `for` + escalation logic |
-| R9 human gates | ✅ | `input()` + `rich` library for document display |
-| R10 artifacts | ✅ | File tools write/read `.work/` |
-| R11 file isolation | ✅ | `can_use_tool` callback per Coder instance |
-| R12 git | ✅ | Bash tool or `subprocess` |
-
-This is effectively Option A with explicit hybrid framing. The
-distinction is that agent definitions could also be loaded from
-`.claude/agents/*.md` files and parsed, giving a declarative layer on
-top of programmatic control.
-
-**Strengths:**
-- All 12 requirements covered
-- Deterministic flow control (Python, not LLM interpretation)
-- Declarative agent definitions (markdown) + programmatic orchestration
-- Testable orchestration logic (unit tests on the Python pipeline)
-- Custom terminal UI for human gates (can render markdown, tables)
-
-**Weaknesses:**
-- Highest implementation effort
-- Requires Python project alongside Rust workspace
-- Agent SDK maturity risk
-- Two systems to maintain (Python orchestrator + ai-rules)
-
-**Effort:** Highest initial, but most maintainable long-term.
-
----
-
-### Comparison Matrix
-
-| Requirement | A: SDK | B: CLI | C: Subagents | D: LangGraph | E: Hybrid |
-|---|---|---|---|---|---|
-| R1 Per-agent models | ✅ | ✅ | ✅ | ✅ | ✅ |
-| R2 Per-agent tools | ✅ | ✅ | ✅ | ❌ | ✅ |
-| R3 Serena MCP | ✅ | ✅ | ✅ | ❌ | ✅ |
-| R4 Parallel assessments | ✅ | ✅ | ⚠️ | ✅ | ✅ |
-| R5 Parallel coders | ✅ | ⚠️ | ⚠️ | ✅ | ✅ |
-| R6 Conditional branching | ✅ | ✅ | ⚠️ | ✅ | ✅ |
-| R7 TDD loop | ✅ | ✅ | ✅ | ✅ | ✅ |
-| R8 Review + escalation | ✅ | ✅ | ✅ | ✅ | ✅ |
-| R9 Human gates | ✅ | ❌ | ✅ | ⚠️ | ✅ |
-| R10 Artifact passing | ✅ | ✅ | ✅ | ⚠️ | ✅ |
-| R11 File isolation | ✅ | ❌ | ⚠️ | ❌ | ✅ |
-| R12 Git automation | ✅ | ✅ | ✅ | ⚠️ | ✅ |
-| **Score** | **12/12** | **9/12** | **9.5/12** | **7.5/12** | **12/12** |
-
-### Eliminated Options
-
-| Option | Reason |
-|---|---|
-| **B: CLI subprocess** | No human gates (R9), no file isolation (R11) -- both are hard requirements |
-| **D: LangGraph** | No Claude Code tools (R2), no MCP (R3) -- agents would lose core capabilities |
-
-### Viable Options
-
-| Option | Best for | Trade-off |
-|---|---|---|
-| **A/E: Agent SDK** | Full deterministic control, all requirements met | Highest effort, requires Python |
-| **C: Subagents** | Lowest effort, best human gate UX | Parallelism experimental, flow control is soft |
-
-### Recommendation
-
-**Primary: Option A/E (Agent SDK with Python orchestrator).**
-
-It is the only approach that covers all 12 requirements with hard
-enforcement. The pipeline flow is deterministic Python code, not LLM
-interpretation. Every branch, loop, gate, and parallel fan-out is
-explicit.
-
-**Fallback: Option C (Subagents) for rapid prototyping.**
-
-Start with `.claude/agents/*.md` definitions to validate agent prompts
-and tool sets. Once agent behavior is tuned, migrate the orchestration
-to the Python pipeline. The agent definitions (system prompts, model
-choices, tool restrictions) carry over directly.
-
-### Suggested Implementation Strategy
-
-```
-Phase 1: Define agents as .claude/agents/*.md (Option C)
-         Test each agent individually in Claude Code sessions.
-         Validate prompts, tool sets, artifact templates.
-
-Phase 2: Build Python orchestrator skeleton (Option A/E)
-         Implement flow control: branching, loops, gates.
-         Use hardcoded prompts first, then load from .md files.
-
-Phase 3: Wire agents into orchestrator
-         Connect SDK sessions with per-agent configs.
-         Add Serena MCP, file isolation callbacks.
-
-Phase 4: Add parallelism
-         asyncio.gather() for assessments and coders.
-         Test file isolation under parallel execution.
-
-Phase 5: Polish human gates
-         Rich terminal UI for document presentation.
-         Approve/reject/abort flow with context display.
-```

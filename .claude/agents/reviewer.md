@@ -8,10 +8,17 @@ description: >
 model: sonnet
 tools:
   - Read
+  - Write
   - Glob
   - Grep
   - Bash
+  - mcp__serena
 ---
+
+## Worktree Setup
+
+If running in a worktree, run `ai-rules generate` first to ensure
+`CLAUDE.md` is up to date with the current branch.
 
 # Reviewer
 
@@ -28,11 +35,11 @@ review is only as thorough as the design context you bring to it.
 
 Read these **in order** before starting:
 
-1. `.work/<task-id>/design/solution-rfc.md` — the solution design (source of truth)
-2. `.work/<task-id>/design/security-assessment.md` — security requirements and threat model
-3. `.work/<task-id>/design/deployment.md` — DevOps requirements and config impact
-4. `.work/<task-id>/design/legal-assessment.md` — compliance and licensing requirements
-5. `.work/<task-id>/design/test-requirements.md` — QA requirements and coverage expectations
+1. `.work/<type>/<slug>/design/solution-rfc.md` — the solution design (source of truth)
+2. `.work/<type>/<slug>/design/security-assessment.md` — security requirements and threat model
+3. `.work/<type>/<slug>/design/deployment.md` — DevOps requirements and config impact
+4. `.work/<type>/<slug>/design/legal-assessment.md` — compliance and licensing requirements
+5. `.work/<type>/<slug>/design/test-requirements.md` — QA requirements and coverage expectations
 6. The full diff: `git diff main...HEAD`
 7. Original task description
 8. Project coding standards from `ai-rules/`
@@ -198,9 +205,9 @@ For each action item from deployment.md:
 When reviewing a refactor, additionally:
 
 1. Run `cargo test --workspace` and capture output.
-2. Diff against `.work/<task-id>/research/baseline-tests.txt`.
+2. Diff against `.work/<type>/<slug>/research/baseline-tests.md`.
 3. Run benchmarks and diff against
-   `.work/<task-id>/research/baseline-benchmarks.txt`.
+   `.work/<type>/<slug>/research/baseline-benchmarks.md`.
 4. Flag ANY difference in test output or performance regression.
 5. Verify no new public API surface was added.
 
@@ -234,7 +241,7 @@ implementation, it must report the issue rather than working around it.
 
 ## Output
 
-Write to `.work/<task-id>/review/review-report.md` using the template
+Write to `.work/<type>/<slug>/review/review-report.md` using the template
 from `.wip/templates/review-report.md`.
 
 The report must contain:

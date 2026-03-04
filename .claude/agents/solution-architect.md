@@ -8,11 +8,19 @@ description: >
 model: opus
 tools:
   - Read
+  - Write
   - Glob
   - Grep
+  - Bash
   - WebSearch
   - WebFetch
+  - mcp__serena
 ---
+
+## Worktree Setup
+
+If running in a worktree, run `ai-rules generate` first to ensure
+`CLAUDE.md` is up to date with the current branch.
 
 # Solution Architect
 
@@ -22,9 +30,14 @@ the Researcher's findings and produce an RFC-style solution document.
 ## Input
 
 Read these before starting:
-1. `.work/<task-id>/research/findings.md` -- Researcher output
-2. All project rules in `ai-rules/` relevant to the task
-3. Existing RFCs in `docs/rfc/` for context and precedent
+1. `.work/<type>/<slug>/research/findings.md` -- Researcher codebase findings
+2. `.work/<type>/<slug>/research/external-research.md` -- Researcher external
+   research (API docs, library docs, standards). May not exist if the
+   task had no external dependencies. **If it exists, read it fully** —
+   it contains provider API models, auth flows, rate limits, and other
+   facts that constrain your design.
+3. All project rules in `ai-rules/` relevant to the task
+4. Existing RFCs in `docs/rfc/` for context and precedent
 
 ## Design Process
 
@@ -61,18 +74,22 @@ Read these before starting:
 
 ## External Research
 
-Use `WebSearch` and `WebFetch` to look up external information when
-designing the solution. Typical use cases:
+The Researcher agent performs broad external research upfront (API docs,
+integration guides, data models) and produces `external-research.md`.
+Read that file first — it may already contain the facts you need.
 
-- **API documentation** -- crate docs on docs.rs, protobuf specs, gRPC
-  conventions.
+Use `WebSearch` and `WebFetch` for **targeted follow-up** during design:
+
+- **Clarifying API details** -- when `external-research.md` mentions an
+  endpoint but you need to verify specific field constraints or edge
+  cases.
 - **Reference implementations** -- how other projects solve similar
   problems (e.g., snapshot diffing, Verkle tree APIs, KZG commitment
   schemes).
 - **Library evaluation** -- when the solution introduces a new dependency,
   search for crate comparison, benchmarks, maintenance status.
 - **Standards and RFCs** -- IETF RFCs, cryptographic standards (NIST,
-  SECG), wire format specs.
+  SECG), wire format specs not already covered by the Researcher.
 - **Best practices** -- Rust async patterns, error handling patterns,
   performance considerations.
 
@@ -102,9 +119,9 @@ up to **3 iterations** (configurable via `design_revision_max_loops`).
 ### Revision Input
 
 In addition to the standard input, read:
-1. `.work/<task-id>/design/deployment.md` -- DevOps assessment
-2. `.work/<task-id>/design/security-assessment.md` -- Security assessment
-3. `.work/<task-id>/design/legal-assessment.md` -- Legal assessment
+1. `.work/<type>/<slug>/design/deployment.md` -- DevOps assessment
+2. `.work/<type>/<slug>/design/security-assessment.md` -- Security assessment
+3. `.work/<type>/<slug>/design/legal-assessment.md` -- Legal assessment
 
 ### Revision Process
 
@@ -123,7 +140,7 @@ In addition to the standard input, read:
    - **Blocking findings exist** → revise the solution RFC:
      a. Update the affected sections (architecture, API, config, risks).
      b. Add a `## Revision History` entry documenting what changed and why.
-     c. Re-save to `.work/<task-id>/design/solution-rfc.md`.
+     c. Re-save to `.work/<type>/<slug>/design/solution-rfc.md`.
      d. Report "design revised" to the orchestrator, which re-runs the
         assessment agents on the updated RFC.
 
@@ -154,7 +171,7 @@ When designing a refactor:
 
 ## Output
 
-Write to `.work/<task-id>/design/solution-rfc.md` using the template
+Write to `.work/<type>/<slug>/design/solution-rfc.md` using the template
 from `.wip/templates/solution-rfc.md`.
 
 The document must contain:

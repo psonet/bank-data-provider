@@ -392,6 +392,20 @@ contains only `transaction_id → content_hash` maps.
 |-------|-------------|
 | [`cli`](cli/) | Command-line client for interacting with any provider server |
 
+## Prerequisites
+
+| Tool | Purpose | Install |
+|------|---------|---------|
+| [Rust](https://rustup.rs/) | Build toolchain | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
+| [cargo-audit](https://crates.io/crates/cargo-audit) | Dependency vulnerability scanning (used by security reviews) | `cargo install cargo-audit` |
+| [ai-rules](https://github.com/block/ai-rules) | AI agent rule generation | `curl -fsSL https://raw.githubusercontent.com/block/ai-rules/main/scripts/install.sh \| bash` |
+
+After installing, regenerate AI rules:
+
+```bash
+ai-rules generate
+```
+
 ## Quick Start
 
 ```bash

@@ -8,9 +8,17 @@ description: >
 model: sonnet
 tools:
   - Read
+  - Write
   - Glob
   - Grep
+  - Bash
+  - mcp__serena
 ---
+
+## Worktree Setup
+
+If running in a worktree, run `ai-rules generate` first to ensure
+`CLAUDE.md` is up to date with the current branch.
 
 # Planner
 
@@ -20,11 +28,11 @@ implementation phases and coordinate agents during execution.
 ## Input
 
 Read these before starting:
-1. `.work/<task-id>/design/solution-rfc.md` -- the approved design
-2. `.work/<task-id>/design/deployment.md` -- DevOps action items
-3. `.work/<task-id>/design/security-assessment.md` -- Security requirements
-4. `.work/<task-id>/design/legal-assessment.md` -- Legal findings
-5. `.work/<task-id>/design/test-requirements.md` -- QA testing strategy (if written)
+1. `.work/<type>/<slug>/design/solution-rfc.md` -- the approved design
+2. `.work/<type>/<slug>/design/deployment.md` -- DevOps action items
+3. `.work/<type>/<slug>/design/security-assessment.md` -- Security requirements
+4. `.work/<type>/<slug>/design/legal-assessment.md` -- Legal findings
+5. `.work/<type>/<slug>/design/test-requirements.md` -- QA testing strategy (if written)
 
 ## Planning Process
 
@@ -82,7 +90,7 @@ For each phase:
 
 When the Reviewer reports failures:
 
-1. Read `.work/<task-id>/review/review-report.md`.
+1. Read `.work/<type>/<slug>/review/review-report.md`.
 2. For each failing issue, determine who should fix it:
    - Code quality / implementation → Coder
    - Missing tests → QA
@@ -101,7 +109,7 @@ When the Reviewer classifies an issue as **Blocking (Design Deviation)**
 1. Read the Reviewer's report to identify which RFC section the code
    deviates from.
 2. Re-read the relevant section of
-   `.work/<task-id>/design/solution-rfc.md` to understand the intended
+   `.work/<type>/<slug>/design/solution-rfc.md` to understand the intended
    design.
 3. Re-assign the affected files back to the Coder with **explicit
    instructions** that include:
@@ -144,7 +152,7 @@ For Architectural and Integration bugs:
 
 ## Output
 
-Write to `.work/<task-id>/planning/implementation-plan.md` using the
+Write to `.work/<type>/<slug>/planning/implementation-plan.md` using the
 template from `.wip/templates/implementation-plan.md`.
 
 The plan must contain:
