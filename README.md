@@ -416,10 +416,43 @@ cargo run -p cli -- transaction load \
     --start -90d --end now
 ```
 
+## Docker
+
+All server binaries can be built as minimal Docker images using MUSL
+static linking and `FROM scratch`:
+
+```bash
+# Build a single image
+docker build \
+  --build-arg BIN_NAME=fake-server \
+  --build-arg BIN_CRATE=bdp-fake \
+  -t bdp-fake-server .
+
+# Or build all three via Docker Compose
+docker compose build
+
+# Run
+docker compose up fake-server
+```
+
+| Service | Build args | Ports (host) |
+|---------|-----------|--------------|
+| fake-server | `BIN_NAME=fake-server BIN_CRATE=bdp-fake` | 8080, 8081 |
+| yapily-server | `BIN_NAME=yapily-server BIN_CRATE=bdp-yapily` | 8082, 8083 |
+| plaid-server | `BIN_NAME=plaid-server BIN_CRATE=bdp-plaid` | 8084 |
+
+The images are `FROM scratch` with only the statically linked binary
+and CA certificates (~30-60 MB). The embedded HOCON defaults bind to
+`[::1]` (loopback) -- for container connectivity, provide a config
+override binding to `[::]` or `0.0.0.0`. See the
+[Docker Build Guide](docs/docker-build.md) for configuration, RocksDB
+persistence, and MUSL build details.
+
 ## Documentation
 
 | Document | Description |
 |----------|-------------|
+| [Docker Build Guide](docs/docker-build.md) | Building and running BDP servers as Docker images |
 | [New Provider Guide](docs/new-provider-guide.md) | Step-by-step guide for adding a new bank aggregator integration |
 | [Data Flow & Classification](docs/data-flow-and-classification.md) | Data at rest, data in transit, and compliance classification |
 
