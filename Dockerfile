@@ -94,6 +94,9 @@ RUN find . -name Cargo.toml -exec \
     --bin "${BIN_NAME}" \
     && strip target/release/"${BIN_NAME}"
 
+# Empty directory used to seed the writable /data mount in the scratch image.
+RUN mkdir -p /empty-dir
+
 # -- Stage 4: runtime --
 FROM scratch AS runtime
 
@@ -101,7 +104,13 @@ ARG BIN_NAME
 
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /app/target/release/${BIN_NAME} /usr/local/bin/server
+COPY docker/docker.conf /etc/server/docker.conf
+
+# Writable data directory owned by nobody (65534) for RocksDB.
+COPY --from=builder --chown=65534:65534 /empty-dir /data
 
 USER 65534
 
-ENTRYPOINT ["/usr/local/bin/server"]
+# Default: info log level + Docker-specific config (bind [::]  , RocksDB /data).
+# Override by appending args: docker run <image> -vvv -c /custom/config.conf
+ENTRYPOINT ["/usr/local/bin/server", "-vv", "-c", "/etc/server/docker.conf"]
