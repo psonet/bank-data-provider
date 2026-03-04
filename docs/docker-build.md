@@ -39,7 +39,7 @@ docker build \
 Run a built image:
 
 ```sh
-docker run --rm -p 8080:8080 bdp-fake-server
+docker run --rm -p 8080:8080 -p 8081:8081 bdp-fake-server
 ```
 
 ## Docker Compose
@@ -81,75 +81,56 @@ Both arguments must be provided together. `BIN_CRATE` is passed to
 `cargo build --package` to explicitly select the workspace crate. `BIN_NAME`
 selects the binary within that crate via `cargo build --bin`.
 
-## Configuration
+## Runtime Defaults
 
-The embedded HOCON defaults bind all servers to `[::1]` (IPv6 loopback). This
-prevents any external connections, including connections from the host into the
-container. To expose a server, provide a config override that binds to `[::]`
-or `0.0.0.0`.
+Each image ships with a built-in Docker config at `/etc/server/docker.conf`
+(source: `docker/docker.conf`). The ENTRYPOINT loads it automatically:
 
-Create a minimal override file on the host, for example `/path/to/override.conf`:
-
-```hocon
-server.host = "[::]"
+```
+ENTRYPOINT ["/usr/local/bin/server", "-vv", "-c", "/etc/server/docker.conf"]
 ```
 
-Mount it into the container and pass it with the `-c` flag:
+This overlay changes three things from the embedded developer defaults:
+
+| Setting | Embedded default | Docker override |
+|---|---|---|
+| gRPC / HTTP listen address | `[::1]` (loopback) | `[::]` (all interfaces) |
+| Log level | error | info (`-vv`) |
+| Store type & data paths | in-memory, `/tmp/fake-bank-data` | RocksDB, `/data/store` and `/data/bank-data` |
+
+No manual config file is needed to start a container — `docker run` works
+out of the box.
+
+## Custom Configuration
+
+To override the Docker defaults, mount your own HOCON file and pass it as
+the argument (replaces the default ENTRYPOINT args):
 
 ```sh
 docker run --rm \
-  -p 8080:8080 \
-  -v /path/to/override.conf:/config/override.conf:ro \
+  -p 8080:8080 -p 8081:8081 \
+  -v ./my-override.conf:/config/override.conf:ro \
   bdp-fake-server \
-  -c /config/override.conf
-```
-
-When using Docker Compose, add a `volumes` and `command` entry to the service:
-
-```yaml
-services:
-  fake-server:
-    image: bdp-fake-server:latest
-    ports:
-      - "8080:8080"
-    volumes:
-      - /path/to/override.conf:/config/override.conf:ro
-    command: ["-c", "/config/override.conf"]
+  -vv -c /config/override.conf
 ```
 
 ## RocksDB Persistence
 
-When `store.type = "rocksdb"` is set in the config, the server writes its
-RocksDB database to a path on the container filesystem. Without a volume mount
-that data is lost when the container stops.
+The Docker config writes RocksDB data under `/data`. Without a volume mount
+this data is lost when the container stops.
 
-Mount a host directory or a named volume at the configured data path:
+For persistent storage, mount a named volume at `/data`:
 
 ```sh
 docker run --rm \
-  -p 8080:8080 \
+  -p 8080:8080 -p 8081:8081 \
   -v bdp-fake-data:/data \
-  -v /path/to/override.conf:/config/override.conf:ro \
-  bdp-fake-server \
-  -c /config/override.conf
+  bdp-fake-server
 ```
 
-With a named volume in Docker Compose:
-
-```yaml
-services:
-  fake-server:
-    image: bdp-fake-server:latest
-    volumes:
-      - bdp-fake-data:/data
-      - /path/to/override.conf:/config/override.conf:ro
-    command: ["-c", "/config/override.conf"]
-
-volumes:
-  bdp-fake-data:
-```
-
-Set `store.path` in your override config to match the mount point (e.g. `/data`).
+Docker Compose already includes named volumes per service (`fake-server-data`,
+`yapily-server-data`). Data survives `docker compose down` and is only removed
+with `docker compose down -v`.
 
 ## Image Details
 
@@ -160,11 +141,14 @@ Set `store.path` in your override config to match the mount point (e.g. `/data`)
 | Libc | MUSL (statically linked) |
 | Binary | Stripped release build (native Alpine MUSL) |
 | CA certificates | `/etc/ssl/certs/ca-certificates.crt` (copied from builder) |
+| Docker config | `/etc/server/docker.conf` (baked in from `docker/docker.conf`) |
+| Data directory | `/data` (owned by UID 65534, writable) |
 | Process user | UID 65534 (`nobody`) |
-| Entrypoint | `/usr/local/bin/server` |
+| Entrypoint | `/usr/local/bin/server -vv -c /etc/server/docker.conf` |
 
-The images contain only the server binary and CA certificates. There is no
-shell, package manager, or OS userland.
+The images contain only the server binary, CA certificates, the Docker config
+overlay, and an empty `/data` directory. There is no shell, package manager,
+or OS userland.
 
 ## Build Architecture
 
