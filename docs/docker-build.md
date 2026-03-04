@@ -28,7 +28,7 @@ docker build \
   -t bdp-yapily-server \
   .
 
-# plaid-server (WIP -- panics at startup, see note below)
+# plaid-server (Plaid bank aggregator)
 docker build \
   --build-arg BIN_NAME=plaid-server \
   --build-arg BIN_CRATE=bdp-plaid \
@@ -66,7 +66,7 @@ Port assignments:
 |---|---|---|---|
 | fake-server | 8080 | 8081 | 8080 / 8081 |
 | yapily-server | 8082 | 8083 | 8080 / 8081 |
-| plaid-server | 8084 | -- | 8080 |
+| plaid-server | 8084 | 8085 | 8080 / 8081 |
 
 ## Build Arguments
 
@@ -96,7 +96,7 @@ This overlay changes three things from the embedded developer defaults:
 |---|---|---|
 | gRPC / HTTP listen address | `[::1]` (loopback) | `[::]` (all interfaces) |
 | Log level | error | info (`-vv`) |
-| Store type & data paths | in-memory, `/tmp/fake-bank-data` | RocksDB, `/data/store` and `/data/bank-data` |
+| Store type & data paths | in-memory | RocksDB under `/data` (`/data/store`, `/data/bank-data`) |
 
 No manual config file is needed to start a container — `docker run` works
 out of the box.
@@ -129,8 +129,8 @@ docker run --rm \
 ```
 
 Docker Compose already includes named volumes per service (`fake-server-data`,
-`yapily-server-data`). Data survives `docker compose down` and is only removed
-with `docker compose down -v`.
+`yapily-server-data`, `plaid-server-data`). Data survives `docker compose down`
+and is only removed with `docker compose down -v`.
 
 ## Image Details
 
@@ -222,8 +222,9 @@ several Alpine-specific challenges that the Dockerfile addresses:
    shared library, producing a dynamically linked build-script binary that
    cannot execute under MUSL's static linking model.
 
-## Note: plaid-server Is a WIP Stub
+## Note: Plaid Server Requires API Credentials
 
-The `plaid-server` binary builds successfully but panics immediately at
-startup. All integration methods are implemented with `todo!()`. Do not use
-`plaid-server` in any environment where it is expected to serve traffic.
+The `plaid-server` binary requires Plaid API credentials (`client_id` and
+`secret`) to operate. Pass them via a custom config file mounted into the
+container (see [Custom Configuration](#custom-configuration)). Without
+valid credentials, the server will start but API calls will fail.

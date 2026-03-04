@@ -47,7 +47,11 @@ services:
     image: bdp-plaid-server:latest
     ports:
       - "8084:8080"
+      - "8085:8081"
+    volumes:
+      - plaid-server-data:/data
 
 volumes:
   fake-server-data:
   yapily-server-data:
+  plaid-server-data:
