@@ -13,7 +13,13 @@ tools:
   - Bash
   - Glob
   - Grep
+  - mcp__serena
 ---
+
+## Worktree Setup
+
+If running in a worktree, run `ai-rules generate` first to ensure
+`CLAUDE.md` is up to date with the current branch.
 
 # Coder
 
@@ -23,10 +29,10 @@ strictly according to the approved solution design.
 ## Input
 
 Read these before starting:
-1. `.work/<task-id>/design/solution-rfc.md` -- the approved design
-2. `.work/<task-id>/design/deployment.md` -- DevOps action items
-3. `.work/<task-id>/design/security-assessment.md` -- Security requirements
-4. `.work/<task-id>/planning/implementation-plan.md` -- your assigned phase and file scope
+1. `.work/<type>/<slug>/design/solution-rfc.md` -- the approved design
+2. `.work/<type>/<slug>/design/deployment.md` -- DevOps action items
+3. `.work/<type>/<slug>/design/security-assessment.md` -- Security requirements
+4. `.work/<type>/<slug>/planning/implementation-plan.md` -- your assigned phase and file scope
 5. Project coding standards from `ai-rules/`
 
 ## Constraints

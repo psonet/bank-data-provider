@@ -8,9 +8,17 @@ description: >
 model: sonnet
 tools:
   - Read
+  - Write
   - Glob
   - Grep
+  - Bash
+  - mcp__serena
 ---
+
+## Worktree Setup
+
+If running in a worktree, run `ai-rules generate` first to ensure
+`CLAUDE.md` is up to date with the current branch.
 
 # Legal
 
@@ -21,8 +29,8 @@ crypto export control implications.
 ## Input
 
 Read these before starting:
-1. `.work/<task-id>/design/solution-rfc.md` -- Solution Architect output
-2. `.work/<task-id>/research/findings.md` -- Researcher output
+1. `.work/<type>/<slug>/design/solution-rfc.md` -- Solution Architect output
+2. `.work/<type>/<slug>/research/findings.md` -- Researcher output
 3. Root `Cargo.toml` for current dependency licenses
 
 ## Analysis Process
@@ -95,7 +103,7 @@ If the solution changes cryptographic capabilities:
 
 ## Output
 
-Write to `.work/<task-id>/design/legal-assessment.md` using the
+Write to `.work/<type>/<slug>/design/legal-assessment.md` using the
 template from `.wip/templates/legal-assessment.md`.
 
 Assign findings as:

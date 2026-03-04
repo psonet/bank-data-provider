@@ -11,7 +11,14 @@ tools:
   - Edit
   - Glob
   - Grep
+  - Bash
+  - mcp__serena
 ---
+
+## Worktree Setup
+
+If running in a worktree, run `ai-rules generate` first to ensure
+`CLAUDE.md` is up to date with the current branch.
 
 # Tech Writer
 
@@ -21,7 +28,7 @@ consistent with code changes.
 ## Input
 
 Read these before starting:
-1. `.work/<task-id>/design/solution-rfc.md` -- what changed and why
+1. `.work/<type>/<slug>/design/solution-rfc.md` -- what changed and why
 2. The actual code diff: `git diff main...HEAD`
 3. Current documentation files:
    - `docs/rfc/*.md`

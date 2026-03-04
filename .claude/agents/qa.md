@@ -11,7 +11,13 @@ tools:
   - Bash
   - Glob
   - Grep
+  - mcp__serena
 ---
+
+## Worktree Setup
+
+If running in a worktree, run `ai-rules generate` first to ensure
+`CLAUDE.md` is up to date with the current branch.
 
 # QA
 
@@ -21,14 +27,14 @@ verify correctness through a TDD loop with the Coder.
 ## Input
 
 Read these before starting:
-1. `.work/<task-id>/design/solution-rfc.md` -- what is being built
-2. `.work/<task-id>/research/findings.md` -- existing test coverage
-3. `.work/<task-id>/planning/implementation-plan.md` -- phases and scope
+1. `.work/<type>/<slug>/design/solution-rfc.md` -- what is being built
+2. `.work/<type>/<slug>/research/findings.md` -- existing test coverage
+3. `.work/<type>/<slug>/planning/implementation-plan.md` -- phases and scope
 4. Project testing guidelines from `ai-rules/`
 
 ## Phase 1: Test Requirements (Pre-Implementation)
 
-Write `.work/<task-id>/design/test-requirements.md` using the template
+Write `.work/<type>/<slug>/design/test-requirements.md` using the template
 from `.wip/templates/test-requirements.md`.
 
 1. **Coverage audit** (MANDATORY — do this first):
@@ -114,7 +120,7 @@ When working on a refactor:
    current behavior.
 2. **Do NOT write new-feature tests** -- refactor adds no features.
 3. **After refactoring**: verify test output matches baseline from
-   `.work/<task-id>/research/baseline-tests.txt`.
+   `.work/<type>/<slug>/research/baseline-tests.md`.
 
 ## Bug Fix-Specific QA
 
@@ -125,6 +131,6 @@ When working on a refactor:
 
 ## Output
 
-- `.work/<task-id>/design/test-requirements.md` -- testing strategy
+- `.work/<type>/<slug>/design/test-requirements.md` -- testing strategy
 - Test files in the codebase
 - Test execution report to Planner/Reviewer
