@@ -42,13 +42,21 @@ impl Default for StoreConfig {
 ///     ...
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ConfigRoot {
     pub yapily: YapilyConfig,
 }
 
+impl std::fmt::Debug for ConfigRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigRoot")
+            .field("yapily", &self.yapily)
+            .finish()
+    }
+}
+
 /// Full configuration for the Yapily data provider server.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct YapilyConfig {
     /// Yapily API key (from the Yapily dashboard).
     pub api_key: String,
@@ -296,7 +304,7 @@ impl Default for CommitmentConfig {
 ///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TeeConfig {
     /// 32-byte sealing key in hexadecimal (64 hex characters).
     ///
@@ -349,10 +357,86 @@ fn default_sealing_key() -> String {
     "0000000000000000000000000000000000000000000000000000000000000000".to_string()
 }
 
+// ── Debug impls with secret redaction (REQ-DP5) ──────────────────────
+
+impl std::fmt::Debug for YapilyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YapilyConfig")
+            .field("api_key", &"[REDACTED]")
+            .field("api_secret", &"[REDACTED]")
+            .field("grpc", &self.grpc)
+            .field("store", &self.store)
+            .field("commitment", &self.commitment)
+            .field("tee", &self.tee)
+            .field("callback_listen_address", &self.callback_listen_address)
+            .field("callback_url", &self.callback_url)
+            .field("mutability", &self.mutability)
+            .field("institutions", &self.institutions)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for TeeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeeConfig")
+            .field("sealing_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hocon::HoconLoader;
+
+    #[test]
+    fn test_yapily_config_debug_redacts_secrets() {
+        let config = YapilyConfig {
+            api_key: "super-secret-key".to_string(),
+            api_secret: "super-secret-value".to_string(),
+            grpc: GrpcServerConfig::default(),
+            store: StoreConfig::default(),
+            commitment: CommitmentConfig::default(),
+            consent: ConsentConfig::default(),
+            tee: TeeConfig::default(),
+            callback_listen_address: default_callback_address(),
+            callback_url: "https://example.com/callback".to_string(),
+            mutability: MutabilityConfig::default(),
+            institutions: HashMap::new(),
+        };
+
+        let debug_output = format!("{config:?}");
+        assert!(
+            debug_output.contains("[REDACTED]"),
+            "Debug output must contain [REDACTED]"
+        );
+        assert!(
+            !debug_output.contains("super-secret-key"),
+            "Debug output must NOT contain the actual api_key"
+        );
+        assert!(
+            !debug_output.contains("super-secret-value"),
+            "Debug output must NOT contain the actual api_secret"
+        );
+    }
+
+    #[test]
+    fn test_tee_config_debug_redacts_sealing_key() {
+        let config = TeeConfig {
+            sealing_key: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+                .to_string(),
+        };
+
+        let debug_output = format!("{config:?}");
+        assert!(
+            debug_output.contains("[REDACTED]"),
+            "Debug output must contain [REDACTED]"
+        );
+        assert!(
+            !debug_output.contains("abcdef1234567890"),
+            "Debug output must NOT contain the actual sealing key"
+        );
+    }
 
     #[test]
     fn test_parse_sealing_key_valid_hex() {
@@ -364,9 +448,9 @@ mod tests {
         assert_eq!(
             key,
             [
-                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
-                0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
-                0x1d, 0x1e, 0x1f, 0x20,
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+                0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a,
+                0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
             ]
         );
     }
