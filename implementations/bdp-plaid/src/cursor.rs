@@ -18,8 +18,6 @@
 //! (`bdp-yapily::cursor`), avoiding JSON serialization overhead and
 //! double-encoding.
 
-use std::hash::{Hash, Hasher};
-
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -145,16 +143,20 @@ impl PlaidCursorState {
     }
 }
 
-/// Compute a scope hash from consent_id and account_id.
+/// Compute a deterministic scope hash from consent_id and account_id.
 ///
-/// Uses `DefaultHasher` (SipHash) with a separator to avoid collisions
-/// between `("ab", "cd")` and `("a", "bcd")`.
+/// Uses HMAC-SHA256 (keyed on [`CURSOR_HMAC_KEY`]) truncated to `u64`
+/// for determinism across process restarts. A separator byte prevents
+/// collisions between `("ab", "cd")` and `("a", "bcd")`.
 pub(crate) fn compute_scope_hash(consent_id: &str, account_id: &str) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    consent_id.hash(&mut hasher);
-    "|".hash(&mut hasher);
-    account_id.hash(&mut hasher);
-    hasher.finish()
+    let mut mac = HmacSha256::new_from_slice(CURSOR_HMAC_KEY).expect("HMAC key length is valid");
+    mac.update(consent_id.as_bytes());
+    mac.update(b"|");
+    mac.update(account_id.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    u64::from_le_bytes([
+        tag[0], tag[1], tag[2], tag[3], tag[4], tag[5], tag[6], tag[7],
+    ])
 }
 
 #[cfg(test)]
@@ -249,5 +251,35 @@ mod tests {
         let state = PlaidCursorState::new_from_consent("cursor".into(), "consent-1", "account-2");
 
         assert!(!state.validate_scope("consent-1", "account-wrong"));
+    }
+
+    #[test]
+    fn test_compute_scope_hash_deterministic() {
+        let hash1 = compute_scope_hash("consent-123", "account-456");
+        let hash2 = compute_scope_hash("consent-123", "account-456");
+        assert_eq!(hash1, hash2, "scope hash must be deterministic");
+    }
+
+    #[test]
+    fn test_scope_hash_different_inputs() {
+        let hash1 = compute_scope_hash("consent-123", "account-456");
+        let hash2 = compute_scope_hash("consent-123", "account-789");
+        let hash3 = compute_scope_hash("consent-999", "account-456");
+
+        assert_ne!(
+            hash1, hash2,
+            "different account_ids must produce different hashes"
+        );
+        assert_ne!(
+            hash1, hash3,
+            "different consent_ids must produce different hashes"
+        );
+    }
+
+    #[test]
+    fn test_scope_hash_separator_prevents_collision() {
+        let hash1 = compute_scope_hash("ab", "cd");
+        let hash2 = compute_scope_hash("a", "bcd");
+        assert_ne!(hash1, hash2, "separator should prevent ambiguous splits");
     }
 }

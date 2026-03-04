@@ -42,13 +42,21 @@ impl Default for StoreConfig {
 ///     ...
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ConfigRoot {
     pub yapily: YapilyConfig,
 }
 
+impl std::fmt::Debug for ConfigRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigRoot")
+            .field("yapily", &self.yapily)
+            .finish()
+    }
+}
+
 /// Full configuration for the Yapily data provider server.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct YapilyConfig {
     /// Yapily API key (from the Yapily dashboard).
     pub api_key: String,
@@ -248,7 +256,7 @@ impl Default for CommitmentConfig {
 ///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TeeConfig {
     /// 32-byte sealing key in hexadecimal (64 hex characters).
     ///
@@ -299,4 +307,109 @@ fn default_commitment_retention_days() -> u32 {
 
 fn default_sealing_key() -> String {
     "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+}
+
+// ── Debug impls with secret redaction (REQ-DP5) ──────────────────────
+
+impl std::fmt::Debug for YapilyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YapilyConfig")
+            .field("api_key", &"[REDACTED]")
+            .field("api_secret", &"[REDACTED]")
+            .field("grpc", &self.grpc)
+            .field("store", &self.store)
+            .field("commitment", &self.commitment)
+            .field("tee", &self.tee)
+            .field("callback_listen_address", &self.callback_listen_address)
+            .field("callback_url", &self.callback_url)
+            .field("mutability", &self.mutability)
+            .field("institutions", &self.institutions)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for TeeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeeConfig")
+            .field("sealing_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_yapily_config_debug_redacts_secrets() {
+        let config = YapilyConfig {
+            api_key: "super-secret-key".to_string(),
+            api_secret: "super-secret-value".to_string(),
+            grpc: GrpcServerConfig::default(),
+            store: StoreConfig::default(),
+            commitment: CommitmentConfig::default(),
+            tee: TeeConfig::default(),
+            callback_listen_address: default_callback_address(),
+            callback_url: "https://example.com/callback".to_string(),
+            mutability: MutabilityConfig::default(),
+            institutions: HashMap::new(),
+        };
+
+        let debug_output = format!("{config:?}");
+        assert!(
+            debug_output.contains("[REDACTED]"),
+            "Debug output must contain [REDACTED]"
+        );
+        assert!(
+            !debug_output.contains("super-secret-key"),
+            "Debug output must NOT contain the actual api_key"
+        );
+        assert!(
+            !debug_output.contains("super-secret-value"),
+            "Debug output must NOT contain the actual api_secret"
+        );
+    }
+
+    #[test]
+    fn test_tee_config_debug_redacts_sealing_key() {
+        let config = TeeConfig {
+            sealing_key: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+                .to_string(),
+        };
+
+        let debug_output = format!("{config:?}");
+        assert!(
+            debug_output.contains("[REDACTED]"),
+            "Debug output must contain [REDACTED]"
+        );
+        assert!(
+            !debug_output.contains("abcdef1234567890"),
+            "Debug output must NOT contain the actual sealing key"
+        );
+    }
+
+    #[test]
+    fn test_parse_sealing_key_valid() {
+        let config = TeeConfig::default();
+        let key = config.parse_sealing_key();
+        assert_eq!(key, [0u8; 32]);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid tee.sealing_key hex")]
+    fn test_parse_sealing_key_invalid_hex() {
+        let config = TeeConfig {
+            sealing_key: "not-valid-hex".to_string(),
+        };
+        config.parse_sealing_key();
+    }
+
+    #[test]
+    #[should_panic(expected = "must be exactly 32 bytes")]
+    fn test_parse_sealing_key_wrong_length() {
+        let config = TeeConfig {
+            sealing_key: "abcdef".to_string(),
+        };
+        config.parse_sealing_key();
+    }
 }
