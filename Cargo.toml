@@ -134,7 +134,7 @@ string_add_assign = "warn"
 string_lit_as_bytes = "warn"
 unused_self = "warn"
 useless_let_if_seq = "warn"
-empty_enum = "warn"
+empty_enums = "warn"
 non_ascii_literal = "allow"        # section dividers use unicode em-dashes (──)
 
 # Style consistency

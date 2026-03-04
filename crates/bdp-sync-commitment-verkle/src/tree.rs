@@ -235,7 +235,9 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
         let is_zero_value = value == [0u8; 32];
 
         // Check current state of this leaf slot before mutation
-        let stem: [u8; 31] = key[..31].try_into().unwrap();
+        let stem: [u8; 31] = key[..31]
+            .try_into()
+            .expect("key prefix is exactly 31 bytes");
         let suffix = key[31] as usize;
         let was_nonzero = self
             .leaves
@@ -272,7 +274,9 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
         let is_zero_value = value.is_zero();
 
         // Check current state of this leaf slot before mutation
-        let stem: [u8; 31] = key[..31].try_into().unwrap();
+        let stem: [u8; 31] = key[..31]
+            .try_into()
+            .expect("key prefix is exactly 31 bytes");
         let suffix = key[31] as usize;
         let was_nonzero = self
             .leaves
@@ -377,7 +381,9 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
         let p1 = key[1];
         let p2 = key[2];
         let suffix = key[31] as usize;
-        let stem: [u8; 31] = key[..31].try_into().unwrap();
+        let stem: [u8; 31] = key[..31]
+            .try_into()
+            .expect("key prefix is exactly 31 bytes");
         let l2_key = [p0, p1];
 
         // === Ensure all nodes on the path exist ===
@@ -400,7 +406,7 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
             let scalar = node.commitment.as_scalar_field();
             self.level2.insert(l2_key, node);
 
-            let l1 = self.level1.get_mut(&p0).unwrap();
+            let l1 = self.level1.get_mut(&p0).expect("L1 node was just inserted");
             let old = csvec_get(&l1.values, p1 as usize);
             l1.values = csvec_set(&l1.values, p1 as usize, scalar);
             l1.commitment = VC::update_commitment(&l1.commitment, p1 as usize, old, scalar);
@@ -423,7 +429,10 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
             let scalar = node.commitment.as_scalar_field();
             self.leaves.insert(stem, node);
 
-            let l2 = self.level2.get_mut(&l2_key).unwrap();
+            let l2 = self
+                .level2
+                .get_mut(&l2_key)
+                .expect("L2 node was just inserted");
             let old = csvec_get(&l2.values, p2 as usize);
             l2.values = csvec_set(&l2.values, p2 as usize, scalar);
             l2.commitment = VC::update_commitment(&l2.commitment, p2 as usize, old, scalar);
@@ -434,7 +443,10 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
 
         // === Update leaf value ===
 
-        let leaf = self.leaves.get_mut(&stem).unwrap();
+        let leaf = self
+            .leaves
+            .get_mut(&stem)
+            .expect("leaf node was just ensured to exist");
         let old_value = csvec_get(&leaf.values, suffix);
         leaf.values = csvec_set(&leaf.values, suffix, value);
         leaf.commitment = VC::update_commitment(&leaf.commitment, suffix, old_value, value);
@@ -443,7 +455,10 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
 
         let new_leaf_scalar = leaf.commitment.as_scalar_field();
 
-        let l2 = self.level2.get_mut(&l2_key).unwrap();
+        let l2 = self
+            .level2
+            .get_mut(&l2_key)
+            .expect("L2 node must exist for this key path");
         let old_l2_val = csvec_get(&l2.values, p2 as usize);
         l2.values = csvec_set(&l2.values, p2 as usize, new_leaf_scalar);
         l2.commitment =
@@ -457,10 +472,16 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
     /// Propagate a change in L2 node `[p0, p1]` upward through L1 → root.
     fn propagate_up(&mut self, p0: u8, p1: u8) {
         let l2_key = [p0, p1];
-        let l2 = self.level2.get(&l2_key).unwrap();
+        let l2 = self
+            .level2
+            .get(&l2_key)
+            .expect("L2 node must exist when propagating up");
         let new_l2_scalar = l2.commitment.as_scalar_field();
 
-        let l1 = self.level1.get_mut(&p0).unwrap();
+        let l1 = self
+            .level1
+            .get_mut(&p0)
+            .expect("L1 node must exist when propagating up");
         let old_l1_val = csvec_get(&l1.values, p1 as usize);
         l1.values = csvec_set(&l1.values, p1 as usize, new_l2_scalar);
         l1.commitment =
@@ -485,7 +506,9 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
     {
         let key = element.key();
         self.append(element);
-        let proof = self.prove_membership(key).unwrap();
+        let proof = self
+            .prove_membership(key)
+            .expect("proof must exist for just-inserted key");
         (self.root.commitment.clone(), proof)
     }
 
