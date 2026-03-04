@@ -155,10 +155,10 @@ Set `store.path` in your override config to match the mount point (e.g. `/data`)
 
 | Property | Value |
 |---|---|
-| Builder base | `rust:1.83-alpine3.21` |
+| Builder base | `rust:1.93-alpine3.21` |
 | Runtime base | `FROM scratch` (empty filesystem) |
 | Libc | MUSL (statically linked) |
-| Binary | Stripped release build, `x86_64-unknown-linux-musl` |
+| Binary | Stripped release build (native Alpine MUSL) |
 | CA certificates | `/etc/ssl/certs/ca-certificates.crt` (copied from builder) |
 | Process user | UID 65534 (`nobody`) |
 | Entrypoint | `/usr/local/bin/server` |
@@ -191,9 +191,9 @@ shared between the planner and builder stages.
 captures all transitive dependency metadata without the application source.
 
 **Stage 3 (builder):** Runs `cargo chef cook` with `recipe.json` to compile
-all dependencies for `x86_64-unknown-linux-musl`. This layer is cached by
-Docker and only invalidated when `Cargo.toml` or `Cargo.lock` changes, not
-when application source changes. Then copies source and runs
+all dependencies. This layer is cached by Docker and only invalidated when
+`Cargo.toml` or `Cargo.lock` changes, not when application source changes.
+Then copies source, re-applies the `bindgen-static` feature switch, and runs
 `cargo build --release --package $BIN_CRATE --bin $BIN_NAME`, followed by
 `strip` to reduce binary size.
 
@@ -212,23 +212,31 @@ loading it at runtime via `dlopen`. Two feature flags control this behavior in
 | `bindgen-runtime` (default) | Loads `libclang` dynamically at build time | macOS, glibc Linux (local dev) |
 | `bindgen-static` | Links `libclang` statically at build time | MUSL targets (Docker Alpine) |
 
-The two features are mutually exclusive. The Dockerfile builds with the
-default features, which activates `bindgen-runtime`. Under Alpine the builder
-stage sets `LIBCLANG_PATH=/usr/lib/llvm19/lib` so that the runtime dynamic
-load resolves correctly during the build step itself. The resulting binary is
-still fully statically linked at the libc level.
+The two features are mutually exclusive. The Dockerfile switches from
+`bindgen-runtime` to `bindgen-static` via `sed` in both the planner and
+builder stages (the planner switch ensures `cargo-chef` captures the correct
+feature set; the builder switch is re-applied because `COPY .` overwrites it).
 
-To switch to `bindgen-static` explicitly (e.g. for cross-compilation from a
-glibc host targeting MUSL):
+Static linking of `libclang` pulls in the full LLVM library, which introduces
+several Alpine-specific challenges that the Dockerfile addresses:
 
-```sh
-cargo build \
-  --release \
-  --target x86_64-unknown-linux-musl \
-  --bin fake-server \
-  --no-default-features \
-  --features bindgen-static
-```
+1. **Merged LLVM archive.** Alpine's LLVM packages provide individual component
+   `.a` files but no monolithic `libLLVM-19.a`. The `clang-sys` crate expects
+   the monolithic name, so the Dockerfile merges all component archives into
+   `libLLVM-19.a` using `ar -M`.
+
+2. **llvm-config wrapper.** Alpine's `llvm-config --shared-mode` returns
+   `"shared"` (it was built with shared libs). This causes `clang-sys` to emit
+   wrong linker flags. A wrapper script intercepts `--shared-mode` and returns
+   `"static"` instead.
+
+3. **ZSTD linkage.** LLVM's static archives reference `zstd` symbols, but
+   `clang-sys` does not emit `cargo:rustc-link-lib=zstd`. The Dockerfile sets
+   `RUSTFLAGS="-C link-arg=-Wl,-Bstatic,-lzstd,-Bdynamic"` to inject a
+   statically-resolved `-lzstd` into all link commands. The `-Bstatic`/
+   `-Bdynamic` wrapper is required because a bare `-lzstd` resolves to the
+   shared library, producing a dynamically linked build-script binary that
+   cannot execute under MUSL's static linking model.
 
 ## Note: plaid-server Is a WIP Stub
 
