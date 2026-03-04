@@ -5,9 +5,18 @@ Salt Edge) to the Bank Data Provider service.
 
 Throughout the guide, replace `acme` with your provider name.
 
-> **Reference implementation:** The `bank-data-provider-fake` crate is a
-> fully working provider that you can use as a template. It implements all
-> three integration traits with deterministic test data.
+> **Reference implementations:**
+>
+> - **Path A (date-range):** `bdp-fake` and `bdp-yapily` — fully working
+>   providers using `TransactionIntegration` + `TransactionSyncAdapter` with
+>   snapshot-based delta sync. Use as a template for providers that return
+>   raw transaction lists.
+>
+> - **Path B (native sync):** `bdp-plaid` — fully working provider using
+>   `TransactionSyncIntegration` directly. Plaid's `/transactions/sync`
+>   endpoint returns pre-computed Added/Modified/Removed changes, so no
+>   `TransactionSyncAdapter` or `SnapshotStore` is needed. Use as a
+>   template for providers with a native sync endpoint.
 
 ---
 
@@ -498,6 +507,13 @@ Most bank aggregators use a redirect-based authorization flow:
 2. User completes bank authorization in their browser
 3. Provider redirects back to your callback URL with tokens/status
 
+**Per-consent callback URLs (recommended):** Embed the `consent_id` in
+the callback URL path (e.g. `/callback/{consent_id}`) during
+`initialize()`. This ensures safe concurrent consent flows — each
+redirect targets exactly one consent, avoiding `find_by` full-table
+scans that are racy when multiple consents are in-flight. The Plaid
+implementation uses this pattern.
+
 Create an HTTP handler for this callback:
 
 ```rust
@@ -511,30 +527,25 @@ where
 {
     pub async fn process_callback(
         &self,
-        params: CallbackParams,
+        consent_id: &str,
     ) -> Result<(), DomainError> {
-        // 1. Look up the pending consent (by provider-specific ID)
+        // 1. Look up the consent by ID (O(1) via get_by_id)
         let mut record = self.store
-            .find_by(|r| {
-                r.provider_data.provider_consent_id.as_deref()
-                    == Some(&params.consent_id)
-            })
+            .get_by_id(consent_id)
             .await?
             .ok_or(DomainError::ConsentNotFound {
-                consent_id: params.consent_id.clone(),
+                consent_id: consent_id.to_string(),
             })?;
 
-        // 2. Handle error case
-        if let Some(error) = params.error {
-            record.status = ConsentRecordStatus::Error;
-            record.error_detail = Some(error);
-            record.updated_at = Utc::now();
-            self.store.update(record).await?;
-            return Ok(());
+        // 2. Validate state
+        if record.status != ConsentRecordStatus::AwaitingAuthorization {
+            return Err(DomainError::ProviderError {
+                message: format!("Consent {} not awaiting authorization", consent_id),
+            });
         }
 
-        // 3. Store the access token and mark as authorized
-        record.provider_data.access_token = Some(params.access_token);
+        // 3. Exchange tokens / store credentials and mark as authorized
+        record.provider_data.access_token = Some(exchange_token(/* ... */));
         record.status = ConsentRecordStatus::Authorized;
         record.updated_at = Utc::now();
         self.store.update(record).await?;
@@ -545,9 +556,10 @@ where
 ```
 
 The callback handler accesses the consent store directly (not through
-`ConsentService`) because it needs provider-specific queries. Use the
-`find_by` predicate method on `ConsentStore` for lookups by provider-specific
-fields.
+`ConsentService`) because it needs provider-specific queries. Use
+`get_by_id` for O(1) lookups when the consent_id is available in the
+callback URL. Fall back to `find_by` only when the provider includes a
+provider-specific token (not the consent_id) in the redirect.
 
 ---
 
@@ -913,9 +925,9 @@ responsible for producing correct Added/Modified/Removed items.
   - [ ] `TransactionSyncIntegration` (Path B: native sync, provider returns changes directly)
 - [ ] Callback handler (if redirect-based auth flow)
 - [ ] Configuration via HOCON with `KvStore` backend selection (in-memory / RocksDB)
-- [ ] Server binary wiring with `NamespaceConfig` + `ConsentStoreKv` / `SnapshotStoreKv` / `CommitmentStoreKv`:
-  - Path A: with `TransactionSyncAdapter` + `SnapshotStoreKv`
-  - Path B: integration passed directly to `TransactionSyncService`
+- [ ] Server binary wiring with `NamespaceConfig` + `ConsentStoreKv` / `CommitmentStoreKv`:
+  - Path A: additionally requires `SnapshotStoreKv` + `TransactionSyncAdapter` wrapping the integration
+  - Path B: integration passed directly to `TransactionSyncCommitment` (no `SnapshotStoreKv`, no `TransactionSyncAdapter`)
 - [ ] Unit tests for domain mapping
 - [ ] Integration tests with mocked HTTP API
 - [ ] End-to-end consent flow test

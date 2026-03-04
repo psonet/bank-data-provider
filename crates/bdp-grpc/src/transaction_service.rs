@@ -222,7 +222,7 @@ where
                         ProtoChangeType::CHANGE_TYPE_MODIFIED,
                         domain_tx_to_proto(&tx),
                     ),
-                    DomainTransactionChange::Removed { id } => {
+                    DomainTransactionChange::Removed { id, .. } => {
                         let removed_tx = ProtoTransaction {
                             id: id.clone().into(),
                             ..Default::default()

@@ -159,8 +159,21 @@ pub enum TransactionChange {
     /// sync. Carries only the current state.
     Modified(Transaction),
     /// Transaction was present in previous sync but is now absent.
-    /// Only the transaction ID is available.
-    Removed { id: String },
+    ///
+    /// Only the transaction ID and its pre-computed hash are available —
+    /// the snapshot stores only opaque content hashes, and provider-native
+    /// sync endpoints (e.g. Plaid) supply no additional fields for removed
+    /// transactions.
+    Removed {
+        /// The provider-issued transaction identifier (e.g. a Plaid
+        /// transaction ID). Used for client-side tracking.
+        id: String,
+        /// Pre-computed `SHA-256(id)`, matching the key used in the
+        /// commitment tree for `Added`/`Modified` of the same transaction.
+        /// Computed once at the integration boundary via
+        /// `Sha256::digest(id.as_bytes()).into()`.
+        id_hash: [u8; 32],
+    },
 }
 
 // ── Snapshot types ────────────────────────────────────────────────────────

@@ -20,5 +20,26 @@ tracing.workspace = true
 
 # Error handling
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# Async runtime — needed for #[tokio::test]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+# Cryptography — concrete field type for CommitmentSupport<F> tests
+ark-bls12-381 = { workspace = true }
+# Hashing — verify id_hash values in tests
+sha2 = { workspace = true }
+
+# Date/time — used in integration test helpers (After::StartDate)
+chrono = { workspace = true }
+
+# Commitment tree — Verkle/KZG implementation for guard integration tests
+bdp-sync-commitment-verkle = { path = "../bdp-sync-commitment-verkle" }
+
+# Store — in-memory KV backend and CommitmentStoreKv for guard integration tests
+bdp-kv-store = { path = "../../store/bdp-kv-store" }
+bdp-kv-store-inmemory = { path = "../../store/bdp-kv-store-inmemory" }
+bdp-store = { path = "../../store/bdp-store" }
+
 [lints]
 workspace = true

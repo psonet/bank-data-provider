@@ -65,8 +65,10 @@ means:
 
 - `Modified` changes carry only the **current** transaction state
   (the previous state is not available from the hash-only snapshot).
-- `Removed` changes carry only the **transaction ID** (no other
-  fields are available from the hash-only snapshot).
+- `Removed` changes carry only the **transaction ID and its pre-computed
+  SHA-256 hash** (no other fields are available from the hash-only
+  snapshot). The hash is computed once at the integration boundary and
+  is used as the commitment tree key.
 - The downstream transaction processor is responsible for maintaining
   its own state if it needs to compute amendment deltas.
 
@@ -770,7 +772,9 @@ pub fn diff(
                 changes.push(TransactionChange::Modified((*tx).clone()));
             }
             None => {
-                changes.push(TransactionChange::Removed { id: prev_id.clone() });
+                let id = prev_id.clone();
+                let id_hash = Sha256::digest(id.as_bytes()).into();
+                changes.push(TransactionChange::Removed { id, id_hash });
             }
             Some(_) => {} // Unchanged
         }
@@ -837,9 +841,11 @@ pub enum TransactionChange {
     /// not available.
     Modified(Transaction),
     /// Transaction was present in previous sync but is now absent.
-    /// Only the transaction ID is available (the snapshot stores
-    /// hashes, not full transaction data).
-    Removed { id: String },
+    /// Only the transaction ID and its pre-computed SHA-256 hash are
+    /// available (the snapshot stores hashes, not full transaction data).
+    /// `id_hash` is `SHA-256(id)` — the same key used in the commitment
+    /// tree for `Added`/`Modified` of the same transaction.
+    Removed { id: String, id_hash: [u8; 32] },
 }
 ```
 
@@ -949,7 +955,7 @@ while let Some(change) = change_rx.recv().await {
         DomainTransactionChange::Modified(tx) => {
             (ProtoChangeType::CHANGE_TYPE_MODIFIED, domain_tx_to_proto(tx))
         }
-        DomainTransactionChange::Removed { id } => (
+        DomainTransactionChange::Removed { id, .. } => (
             ProtoChangeType::CHANGE_TYPE_REMOVED,
             ProtoTransaction { id: id.clone().into(), ..Default::default() },
         ),
@@ -1119,11 +1125,72 @@ All items below are implemented:
 9. ✅ **gRPC service** — `TransactionGrpcApi` streams `TransactionChange`
    items followed by `next_cursor`. In `transaction_service.rs`.
 
+### Plaid Implementation (Strategy B — Native Sync)
+
+Plaid implements Strategy B via `bdp-plaid`. The pipeline uses a
+hybrid two-layer approach for date-range enforcement:
+
+- **Layer 1 — `PlaidDateRangeFilter`** (`bdp-plaid` crate): Calls
+  `PlaidClient::transactions_sync` directly. Filters `Added`/`Modified`
+  changes by `[start_date, end_timestamp]` and uses a re-call approach
+  for cursor positioning at date boundaries. `Removed` changes pass
+  through unconditionally. Replaces `PlaidIntegration` in the
+  transaction sync role.
+- **Layer 2 — Commitment Guard** (`bdp-sync-commitment` crate): Before
+  processing a `Modified` or `Removed` change, checks whether the key
+  exists in the commitment tree via `tree.prove()`. Skips uncommitted
+  keys with a `warn!` log (hex-encoded key). Prevents phantom entries
+  for transactions filtered by Layer 1.
+
+The pipeline composition is:
+
+```mermaid
+graph LR
+    A[PlaidDateRangeFilter] --> B[TransactionSyncCommitment]
+    B --> C[TransactionSyncProver]
+    C --> D[TransactionSyncOrchestrator]
+```
+
+`PlaidIntegration` continues to implement `ConsentIntegration` and
+`AccountIntegration`. Only the `TransactionSyncIntegration` role is
+handled by `PlaidDateRangeFilter`. No `TransactionSyncAdapter` or
+`SnapshotStore` is involved.
+
+10. ✅ **PlaidClient** — high-level HTTP client wrapping the generated
+    OpenAPI client. Exponential backoff on HTTP 429, HMAC-SHA256 cursor
+    signing. 7 public methods: `create_link_token`, `link_token_get`,
+    `exchange_public_token`, `transactions_sync`, `accounts_get`,
+    `item_get`, `item_remove`. 20 wiremock tests.
+11. ✅ **PlaidIntegration** — implements `ConsentIntegration` (Hosted Link
+    flow with callback handler) and `AccountIntegration`. Maps Plaid's
+    `added`/`modified`/`removed` arrays to `TransactionChange` variants
+    (used internally; `PlaidDateRangeFilter` handles the transaction sync
+    pipeline role).
+12. ✅ **Cursor encoding** — HMAC-SHA256 signed Base64 cursor wrapping
+    Plaid's opaque `next_cursor` with `(consent_id, account_id)` scope
+    validation. 5 unit tests.
+13. ✅ **Consent callback handler** — HTTP handler for Hosted Link redirect.
+    Exchanges `public_token` for `access_token`, populates available
+    accounts, resolves BIC from institution mapping. 7 integration tests.
+14. ✅ **Configuration** — HOCON config with HTTPS validation for
+    production callback/webhook URLs. `PlaidEnvironment` enum with
+    derived base URLs. 19 unit tests.
+15. ✅ **PlaidDateRangeFilter** — implements `TransactionSyncIntegration`
+    with date-range enforcement. Filters by `[start_date, end_timestamp]`
+    using settlement date. Uses re-call approach to position the cursor
+    before post-end-date transactions. `FilterBatchInfo` carries Plaid
+    cursor, scope hash, and optional start date.
+16. ✅ **`TransactionChange::Removed` gains `id_hash`** — pre-computed
+    `SHA-256(id)` field added to the `Removed` variant. Fixes
+    `CommitmentSupport::key()` which previously returned `[0u8; 32]` for
+    all removals. All construction sites updated across the workspace.
+17. ✅ **Commitment guard** — `TransactionSyncCommitment` checks
+    `tree.prove(key).is_err()` before processing `Modified`/`Removed`
+    changes. Uncommitted keys are skipped with a `warn!` log.
+
 **Not yet implemented** (deferred to RFC-0003/0004):
-- Tree commitment (Merkle proofs per change)
 - Enclave attestation and `SignedChange`
 - `SyncCommitment` message
-- `SyncService` replacing `TransactionSyncService`
 
 ## Testing Strategy
 

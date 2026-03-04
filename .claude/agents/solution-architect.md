@@ -35,7 +35,9 @@ Read these before starting:
    function that needs to change.
 
 3. **Design the architecture**:
-   - Create mermaid diagrams for architecture and data flow
+   - Create Mermaid diagrams for architecture and data flow. **Do not**
+     use custom colors, `style`, `classDef`, or theme directives — use
+     Mermaid defaults only (see Diagrams section in coding-standards.md)
    - Design new or modified APIs (trait signatures, function signatures)
    - Design service interactions and component ownership
    - Follow existing patterns: `Arc<T>` composition, RPITIT async

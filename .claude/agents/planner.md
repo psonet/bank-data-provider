@@ -87,9 +87,46 @@ When the Reviewer reports failures:
    - Code quality / implementation → Coder
    - Missing tests → QA
    - Documentation issues → Tech Writer
+   - **Design Deviation** → see below
+   - **Design Conflict** → escalate to Team Lead for human gate
 3. Re-assign the specific issues to the appropriate agents.
 4. Track the attempt number.
 5. If attempt >= max_attempts (default 3), escalate to Team Lead.
+
+### 6. Handle Design Deviations
+
+When the Reviewer classifies an issue as **Blocking (Design Deviation)**
+(implementation does not match the solution RFC):
+
+1. Read the Reviewer's report to identify which RFC section the code
+   deviates from.
+2. Re-read the relevant section of
+   `.work/<task-id>/design/solution-rfc.md` to understand the intended
+   design.
+3. Re-assign the affected files back to the Coder with **explicit
+   instructions** that include:
+   - The RFC section reference (e.g., "Section 3.2, Table: Plaid State
+     → ConsentRecordStatus").
+   - The **expected** behavior from the RFC.
+   - The **actual** behavior in the current code.
+   - A directive to implement the RFC specification exactly.
+4. The Coder must follow the RFC — if the RFC requires types or
+   variants that don't exist, the Coder must create them.
+5. After the Coder fixes the deviation, re-run the Reviewer.
+
+### 7. Handle Design Conflicts
+
+When the Reviewer classifies an issue as **Blocking (Design Conflict)**
+(the RFC itself is contradictory or specifies something impossible):
+
+1. Document the conflict: which RFC sections contradict each other, or
+   what makes the specification impossible to implement.
+2. **Escalate immediately to the Team Lead** for the human gate.
+3. The human resolves the conflict by either:
+   - Updating the solution RFC (Solution Architect re-runs).
+   - Accepting the implementation's approach (RFC updated post-hoc).
+   - Choosing a third option.
+4. After resolution, re-assign to the Coder with the updated design.
 
 ## Bug Fix Planning (Simple)
 

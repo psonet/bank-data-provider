@@ -11,6 +11,9 @@ bdp-core.workspace = true
 # Cryptography — finite fields
 ark-ff.workspace = true
 
+# Cryptography — hashing
+sha2.workspace = true
+
 # Async runtime
 tokio.workspace = true
 

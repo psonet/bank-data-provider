@@ -16,6 +16,8 @@ _What needs to change and why. Reference the original task._
 _How the relevant parts of the system work today. Reference findings
 from the Researcher._
 
+<!-- Mermaid only. No custom colors, style, classDef, or theme directives. -->
+
 ```mermaid
 graph TD
     A[Current Component A] --> B[Current Component B]
@@ -29,6 +31,8 @@ _High-level description of the approach._
 
 ### Architecture Diagram
 
+<!-- Mermaid only. No custom colors, style, classDef, or theme directives. -->
+
 ```mermaid
 graph TD
     A[Component A] --> B[New Component B]
@@ -36,6 +40,8 @@ graph TD
 ```
 
 ### Data Flow
+
+<!-- Mermaid only. No custom colors, style, classDef, or theme directives. -->
 
 ```mermaid
 sequenceDiagram

@@ -95,6 +95,13 @@ pub enum ConsentRecordStatus {
     Revoked,
     /// Consent has expired and requires reauthorization.
     Expired,
+    /// Provider credentials have changed; user must re-authenticate.
+    ///
+    /// Distinct from `Expired` (time-based expiry): this status indicates the
+    /// user's credentials at the institution are no longer valid (e.g. password
+    /// reset, MFA update) and the user must complete a new authentication flow.
+    /// Used by Plaid's `ITEM_LOGIN_REQUIRED` error.
+    ReauthenticationRequired,
     /// An error occurred during the consent lifecycle.
     Error,
 }
@@ -176,4 +183,61 @@ pub trait ConsentOperations: Send + Sync {
         &self,
         consent_id: &str,
     ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_consent_record_status_reauthentication_required_eq() {
+        assert_eq!(
+            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::ReauthenticationRequired,
+        );
+        assert_ne!(
+            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::Expired,
+        );
+        assert_ne!(
+            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::Error,
+        );
+    }
+
+    #[test]
+    fn test_consent_record_status_debug() {
+        let status = ConsentRecordStatus::ReauthenticationRequired;
+        let debug = format!("{:?}", status);
+        assert!(debug.contains("ReauthenticationRequired"));
+    }
+
+    #[test]
+    fn test_consent_record_status_clone() {
+        let original = ConsentRecordStatus::ReauthenticationRequired;
+        let cloned = original.clone();
+        assert_eq!(original, cloned);
+    }
+
+    #[test]
+    fn test_all_consent_record_statuses_distinct() {
+        let statuses = vec![
+            ConsentRecordStatus::AwaitingAuthorization,
+            ConsentRecordStatus::Authorized,
+            ConsentRecordStatus::Revoked,
+            ConsentRecordStatus::Expired,
+            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::Error,
+        ];
+        // Each status must be distinct from all others.
+        for (i, a) in statuses.iter().enumerate() {
+            for (j, b) in statuses.iter().enumerate() {
+                if i == j {
+                    assert_eq!(a, b);
+                } else {
+                    assert_ne!(a, b, "{:?} should not equal {:?}", a, b);
+                }
+            }
+        }
+    }
 }

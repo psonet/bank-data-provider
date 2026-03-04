@@ -91,6 +91,14 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
                 ..Default::default()
             },
         ),
+        DomainError::ReauthenticationRequired { consent_id } => build_status_typed(
+            Code::Unauthenticated,
+            &format!("Reauthentication required for consent {consent_id}"),
+            &ReauthorizationRequired {
+                consent_id: FastStr::from(consent_id),
+                ..Default::default()
+            },
+        ),
         DomainError::InvalidCursor { message } | DomainError::InvalidRequest { message } => {
             let detail = InvalidRequestError {
                 message: FastStr::from(message.clone()),

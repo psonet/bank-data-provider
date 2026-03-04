@@ -31,15 +31,24 @@ Read these before starting:
 Write `.work/<task-id>/design/test-requirements.md` using the template
 from `.wip/templates/test-requirements.md`.
 
-1. **Analyze solution testability**: what can and cannot be tested in
+1. **Coverage audit** (MANDATORY — do this first):
+   - Scan the solution RFC for every new or modified source file.
+   - For each file, enumerate ALL new public symbols: functions, methods,
+     trait implementations, handlers, and HTTP/gRPC entry points.
+   - Record every symbol in the "Coverage Audit" section of the template.
+   - Assign at least one planned test to every symbol. No public entry
+     point may be left untested.
+   - Pay special attention to **handlers** (HTTP callbacks, gRPC
+     handlers) and **trait impl blocks** — these are commonly missed.
+2. **Analyze solution testability**: what can and cannot be tested in
    isolation.
-2. **Define test coverage goals**: what coverage each module needs.
-3. **Plan unit tests**: one test per behavior, named `test_<scenario>`.
-4. **Plan integration tests**: cross-module scenarios.
-5. **Plan property tests**: determinism, sensitivity, ordering.
-6. **Identify edge cases**: empty inputs, missing keys, duplicates,
+3. **Define test coverage goals**: what coverage each module needs.
+4. **Plan unit tests**: one test per behavior, named `test_<scenario>`.
+5. **Plan integration tests**: cross-module scenarios.
+6. **Plan property tests**: determinism, sensitivity, ordering.
+7. **Identify edge cases**: empty inputs, missing keys, duplicates,
    boundary values.
-7. **Define error path tests**: which `DomainError` variants should
+8. **Define error path tests**: which `DomainError` variants should
    be returned for which failure scenarios.
 
 ## Phase 2: Write Tests (During Implementation)
@@ -85,7 +94,14 @@ Otherwise, the Coder must fix the implementation.
 
 1. Run `cargo test --workspace` -- all tests must pass.
 2. Run `cargo check --workspace` -- no compilation errors.
-3. Verify coverage: every new public function has at least one test.
+3. **Coverage audit re-check** (MANDATORY):
+   - Revisit the coverage audit from Phase 1.
+   - For every symbol listed, confirm a corresponding `#[test]` or
+     `#[tokio::test]` exists in the codebase. Use `grep` to verify.
+   - Flag any new module that has **0% test coverage** (no `#[cfg(test)]`
+     block at all). This is a blocking issue.
+   - Flag any new `impl` block (especially trait impls and handlers)
+     with no test coverage. This is a blocking issue.
 4. Verify error paths: `DomainError` variants are tested.
 5. Verify edge cases: empty/missing/duplicate inputs tested.
 

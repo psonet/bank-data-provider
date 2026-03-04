@@ -1,5 +1,22 @@
 # AI Development Pipeline
 
+## Core Principles
+
+1. **Implementation follows design.** The solution RFC is the single
+   source of truth for implementation. Code MUST match the RFC's types,
+   signatures, mappings, and data flows. If a Coder encounters an issue
+   with the design during implementation, it MUST stop and report the
+   issue to the Planner rather than silently deviating. The Reviewer
+   performs a mandatory section-by-section comparison of the RFC against
+   the code and classifies any deviation as a Blocking issue.
+
+2. **Design conflicts escalate to humans.** When the RFC itself is
+   contradictory, specifies types that cannot be created, or conflicts
+   with project rules, the issue is escalated to the human gate for
+   resolution. Agents do NOT resolve design ambiguities autonomously.
+
+---
+
 ## Agent Roster
 
 ### 1. Team Lead (Orchestrator)
@@ -221,6 +238,11 @@ alternatives, recommendation (+ revision history if revised).
 | **Runs** | After all implementation + tests complete |
 
 **Responsibilities:**
+- **Design conformance verification** (MANDATORY, highest priority):
+  performs a systematic section-by-section comparison of the solution RFC
+  against the implementation. Every type, enum variant, method signature,
+  mapping table, pipeline composition, and data flow must match. Any
+  deviation is a Blocking issue.
 - Reviews the complete diff against the original task and solution RFC.
 - Checks: test coverage meets project requirements, code quality, coding
   standards.
@@ -229,12 +251,36 @@ alternatives, recommendation (+ revision history if revised).
 - Runs `cargo clippy --workspace`, `cargo fmt --all -- --check`.
 - Produces structured review report with pass/fail per category.
 
+**Design conformance rule:** The implementation MUST follow the design
+document. Deviations are classified as:
+- **Blocking (Design Deviation)**: code does not match RFC → routes to
+  Planner for re-implementation by Coder.
+- **Blocking (Design Conflict)**: RFC itself is contradictory →
+  escalates to human gate for resolution before re-implementation.
+
 **Review loop:**
 - If issues found: report goes to **Planner** for re-assignment.
+- If design deviations found: Planner re-assigns to Coder with explicit
+  RFC section references and expected vs actual behavior.
+- If design conflicts found: Planner escalates to Team Lead for human
+  gate resolution.
 - After **N failed loops** (configurable, default 3): escalates to **Team
   Lead** who presents findings at the human gate.
 
-**Input:** Full diff + Solution RFC + Test results + Original task.
+**Mandatory prerequisite:** Before performing ANY verification checks,
+the Reviewer MUST read ALL design documents in full:
+1. `solution-rfc.md` — the solution design (source of truth)
+2. `security-assessment.md` — security requirements and threat model
+3. `deployment.md` — DevOps requirements and config impact
+4. `legal-assessment.md` — compliance and licensing requirements
+5. `test-requirements.md` — QA requirements and coverage expectations
+
+This is a hard prerequisite, not a suggestion. Previous review iterations
+missed design deviations because verification started before all design
+documents were read. The review is only as thorough as the design
+context the reviewer brings to it.
+
+**Input:** ALL design documents (read in full first) + Full diff + Test results + Original task.
 **Output:** `.work/<task-id>/review/review-report.md` -- structured pass/fail.
 
 ---
@@ -257,6 +303,11 @@ alternatives, recommendation (+ revision history if revised).
 - Coordinates the Coder / QA TDD loop.
 - Receives review reports from Reviewer, re-assigns to appropriate agents for
   fixes.
+- **Handles design deviations:** when the Reviewer detects code that deviates
+  from the solution RFC, the Planner re-assigns to Coder with explicit RFC
+  section references and expected vs actual behavior.
+- **Handles design conflicts:** when the RFC itself is contradictory, the
+  Planner escalates to Team Lead for human resolution before re-implementation.
 - After N failed review loops, escalates to Team Lead.
 
 **Input:** Approved solution RFC + all assessment docs.
@@ -301,16 +352,17 @@ graph TD
 
     TW --> Rev[Reviewer<br/><i>Sonnet</i>]
 
-    Rev -->|PASS| Commit[Team Lead<br/><i>commit</i>]
+    Rev -->|PASS| Summary[Issue Summary<br/><i>consolidate artifacts</i>]
     Rev -->|FAIL, attempt < N| Planner
     Rev -->|FAIL, attempt >= N| Gate2
 
     Gate2{HUMAN GATE #2<br/>Review failures}
 
     Gate2 -->|Fix and retry| Planner
-    Gate2 -->|Accept as-is| Commit
+    Gate2 -->|Accept as-is| Summary
     Gate2 -->|Abort| Stop
 
+    Summary --> Commit[Team Lead<br/><i>commit</i>]
     Commit --> Done([Done])
 ```
 
@@ -407,7 +459,13 @@ All intermediate artifacts are saved under `.work/<task-id>/`:
     review-report.md             ← Reviewer
 ```
 
-Templates for all artifacts are in `.wip/templates/`.
+The final issue summary is committed to the repository at:
+
+```
+docs/issues/<type>/<issue-slug>.md   ← Issue Summary (step 12)
+```
+
+Templates for all artifacts are in `.ai-development/templates/`.
 
 | Template | Agent | Description |
 |---|---|---|
@@ -420,6 +478,7 @@ Templates for all artifacts are in `.wip/templates/`.
 | `test-requirements.md` | QA | Unit/integration/property tests, edge cases, error paths |
 | `implementation-plan.md` | Planner | Phases, agent assignments, parallelism, TDD loop |
 | `review-report.md` | Reviewer | Pass/fail checklist, issues, scope verification |
+| `issue-summary.md` | Team Lead | Consolidated summary of all design artifacts |
 
 ## Configuration
 
@@ -482,7 +541,12 @@ in the "Pipeline Flow - Feature Task" diagram above.
 9. **Coder(s)** → implement (parallel if no file overlap), TDD loop with QA.
 10. **Tech Writer** → update affected docs.
 11. **Reviewer** → full review. On fail → Planner. After N fails → Gate #2.
-12. **Team Lead** → commit.
+12. **Issue Summary** → consolidate all design artifacts into
+    `docs/issues/<type>/<slug>.md` using template from
+    `.ai-development/templates/issue-summary.md`.
+13. **Team Lead** → commit all implementation files **and** the issue
+    summary (`docs/issues/<type>/<slug>.md`) together. The summary
+    file must be staged and included in the final commit(s).
 
 **Agents involved:** All 11.
 
@@ -533,7 +597,7 @@ graph TD
     Coder_S --> Rev[Reviewer]
     Coder_F --> TW[Tech Writer] --> Rev
 
-    Rev -->|PASS| Commit[Team Lead<br/><i>commit</i>]
+    Rev -->|PASS| Summary[Issue Summary<br/><i>consolidate artifacts</i>]
     Rev -->|FAIL, attempt < N| Planner_Retry[Planner<br/><i>re-assign fixes</i>]
     Rev -->|FAIL, attempt >= N| Gate2{HUMAN GATE #2}
 
@@ -541,9 +605,10 @@ graph TD
     Planner_Retry --> Coder_F
 
     Gate2 -->|Retry| Planner_Retry
-    Gate2 -->|Accept| Commit
+    Gate2 -->|Accept| Summary
     Gate2 -->|Abort| Stop
 
+    Summary --> Commit[Team Lead<br/><i>commit</i>]
     Commit --> Done([Done])
 ```
 
@@ -603,14 +668,15 @@ graph TD
     Coder --> TW[Tech Writer<br/><i>update docs</i>]
     TW --> Rev[Reviewer<br/><i>strict comparison</i>]
 
-    Rev -->|PASS| Commit[Team Lead<br/><i>commit</i>]
+    Rev -->|PASS| Summary[Issue Summary<br/><i>consolidate artifacts</i>]
     Rev -->|FAIL, attempt < N| Planner
     Rev -->|FAIL, attempt >= N| Gate2{HUMAN GATE #2}
 
     Gate2 -->|Retry| Planner
-    Gate2 -->|Accept| Commit
+    Gate2 -->|Accept| Summary
     Gate2 -->|Abort| Stop
 
+    Summary --> Commit[Team Lead<br/><i>commit</i>]
     Commit --> Done([Done])
 ```
 

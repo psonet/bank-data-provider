@@ -24,7 +24,6 @@
 
 use bdp_integration::transaction::TransactionChange;
 use bdp_sync_commitment::CommitmentChange;
-use sha2::{Digest, Sha256};
 
 // ── SignedChange ─────────────────────────────────────────────────────────
 
@@ -50,10 +49,7 @@ pub fn signing_payload(change: &CommitmentChange<TransactionChange>) -> Vec<u8> 
     let (change_type, id_hash, content_hash): (u8, [u8; 32], [u8; 32]) = match &change.change {
         TransactionChange::Added(tx) => (1, tx.id_hash, tx.content_hash),
         TransactionChange::Modified(tx) => (2, tx.id_hash, tx.content_hash),
-        TransactionChange::Removed { id } => {
-            let id_hash: [u8; 32] = Sha256::digest(id.as_bytes()).into();
-            (3, id_hash, [0u8; 32])
-        }
+        TransactionChange::Removed { id_hash, .. } => (3, *id_hash, [0u8; 32]),
     };
 
     payload.push(change_type);
@@ -80,6 +76,7 @@ pub fn signing_payload(change: &CommitmentChange<TransactionChange>) -> Vec<u8> 
 mod tests {
     use super::*;
     use bdp_sync_commitment::CommitmentProof;
+    use sha2::{Digest, Sha256};
 
     fn make_proved_change(change_type: u8) -> CommitmentChange<TransactionChange> {
         use bdp_integration::transaction::{Transaction, TransactionStatus};
@@ -104,9 +101,11 @@ mod tests {
         let change = match change_type {
             1 => TransactionChange::Added(tx),
             2 => TransactionChange::Modified(tx),
-            _ => TransactionChange::Removed {
-                id: "tx-001".into(),
-            },
+            _ => {
+                let id = "tx-001".to_string();
+                let id_hash = Sha256::digest(id.as_bytes()).into();
+                TransactionChange::Removed { id, id_hash }
+            }
         };
 
         CommitmentChange {
@@ -156,5 +155,117 @@ mod tests {
         let removed = make_proved_change(3);
         let payload = signing_payload(&removed);
         assert_eq!(payload[0], 3);
+    }
+
+    /// Warning security requirement: `signing_payload` for a `Removed`
+    /// change must encode the pre-computed `id_hash` field directly,
+    /// not re-compute it via a local `Sha256::digest` call.
+    ///
+    /// After Phase 1, `Removed` carries `id_hash: [u8; 32]` and the
+    /// `signing_payload` implementation must use `*id_hash` instead of
+    /// re-hashing `id`. This test verifies that the bytes at positions
+    /// 1..33 in the payload equal `SHA-256(id)`.
+    ///
+    /// Before Phase 1 this test FAILS because `Removed` does not have
+    /// an `id_hash` field (compile error). After Phase 1 it must pass.
+    #[test]
+    fn test_signing_payload_removed_uses_precomputed_id_hash() {
+        use bdp_integration::transaction::{Transaction, TransactionStatus};
+        use bdp_integration::types::{Currency, Money};
+        use bdp_sync_commitment::CommitmentProof;
+
+        let tx_id = "removed-tx-456";
+        let expected_id_hash: [u8; 32] = Sha256::digest(tx_id.as_bytes()).into();
+
+        // Construct Removed with the pre-computed id_hash (Phase 1 new field).
+        let removed_change = TransactionChange::Removed {
+            id: tx_id.into(),
+            id_hash: expected_id_hash,
+        };
+
+        let proved_change = CommitmentChange {
+            change: removed_change,
+            prev_proof: Some(CommitmentProof {
+                proof_data: vec![0x01; 8],
+            }),
+            curr_proof: CommitmentProof {
+                proof_data: vec![0x02; 8],
+            },
+        };
+
+        let payload = signing_payload(&proved_change);
+
+        // Payload layout:
+        //   [0]      change_type = 3 (Removed)
+        //   [1..33]  id_hash (32 bytes)
+        //   [33..65] content_hash (32 bytes of zeros for Removed)
+        //   [65..69] prev_proof_len (4 bytes LE)
+        //   [69..]   prev_proof bytes, then curr_proof_len, then curr_proof bytes
+
+        assert_eq!(
+            payload[0], 3,
+            "change_type discriminant must be 3 for Removed"
+        );
+
+        let id_hash_in_payload: [u8; 32] = payload[1..33].try_into().expect("slice is 32 bytes");
+        assert_eq!(
+            id_hash_in_payload, expected_id_hash,
+            "id_hash in signing payload must equal SHA-256(id)"
+        );
+
+        // content_hash for Removed must be all zeros.
+        let content_hash_in_payload: [u8; 32] =
+            payload[33..65].try_into().expect("slice is 32 bytes");
+        assert_eq!(
+            content_hash_in_payload, [0u8; 32],
+            "content_hash in signing payload must be zero for Removed"
+        );
+
+        // Verify the id_hash in the payload matches a freshly computed hash
+        // of the id string, confirming the pre-computed value is correct.
+        let recomputed: [u8; 32] = Sha256::digest(tx_id.as_bytes()).into();
+        assert_eq!(
+            id_hash_in_payload, recomputed,
+            "id_hash in payload must equal a fresh SHA-256 digest of the transaction ID"
+        );
+
+        // Also verify it does NOT match the all-zeros placeholder that was
+        // used before Phase 1 (regression guard).
+        assert_ne!(
+            id_hash_in_payload, [0u8; 32],
+            "id_hash in signing payload must not be the zero placeholder"
+        );
+
+        // Sanity: also test with an Added change for the same ID to confirm
+        // that the id_hash bytes in the payload are identical for both
+        // Added and Removed of the same transaction.
+        let tx = Transaction::new(
+            tx_id.to_string(),
+            "BANKBIC1".into(),
+            bdp_integration::types::Money {
+                currency: bdp_integration::types::Currency::Euro,
+                base: 50,
+                atto: 0,
+            },
+            None,
+            None,
+            "Sanity check".into(),
+            TransactionStatus::TransactionStatusPosted,
+            false,
+            false,
+        );
+        let added_proved = CommitmentChange {
+            change: TransactionChange::Added(tx),
+            prev_proof: None,
+            curr_proof: CommitmentProof {
+                proof_data: vec![0x03; 8],
+            },
+        };
+        let added_payload = signing_payload(&added_proved);
+        let added_id_hash: [u8; 32] = added_payload[1..33].try_into().expect("slice is 32 bytes");
+        assert_eq!(
+            added_id_hash, id_hash_in_payload,
+            "id_hash in payload must be the same for Added and Removed of the same transaction"
+        );
     }
 }

@@ -1,33 +1,319 @@
-//! High-level Plaid API client wrapping the generated OpenAPI client.
+//! High-level Plaid API client delegating to the auto-generated progenitor
+//! client.
 //!
 //! Provides a clean, purpose-built interface exposing only what
 //! `BankDataProvider` needs — mirroring the pattern in the Yapily provider.
+//!
+//! All methods delegate to `self.inner` (the progenitor-generated client built
+//! from `spec/openapi.json`) and map the generated types to simpler public
+//! response types. Retries with exponential backoff are applied on HTTP 429.
 
-const DEFAULT_BASE_URL: &str = "https://production.plaid.com";
+use std::num::NonZeroU64;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use reqwest::StatusCode;
+use serde::Deserialize;
+use tracing::{debug, warn};
+
 const PLAID_VERSION: &str = "2020-09-14";
+
+/// Maximum number of retry attempts for HTTP 429 rate limiting.
+const MAX_RETRIES: u32 = 3;
+/// Initial backoff delay for rate limit retries.
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+/// Maximum backoff delay for rate limit retries.
+const MAX_BACKOFF: Duration = Duration::from_secs(16);
+
+mod api_client {
+    include!(concat!(env!("OUT_DIR"), "/codegen.rs"));
+}
+
+// ── Error type ────────────────────────────────────────────────────────
+
+/// Errors from Plaid API interactions.
+#[derive(Debug, thiserror::Error)]
+pub enum PlaidError {
+    /// The Plaid API returned a structured error response.
+    #[error("Plaid API error: {error_type}/{error_code} - {message}")]
+    Api {
+        error_type: String,
+        error_code: String,
+        message: String,
+        http_status: u16,
+    },
+
+    /// HTTP transport error (network, TLS, timeout).
+    #[error("HTTP transport error: {0}")]
+    Transport(#[from] reqwest::Error),
+
+    /// Failed to deserialize the Plaid response.
+    #[error("Response deserialization error: {0}")]
+    Deserialization(String),
+
+    /// Rate limited by Plaid (HTTP 429).
+    #[error("Rate limited by Plaid API")]
+    RateLimited,
+}
+
+impl PlaidError {
+    /// Returns `true` if this is an `ITEM_LOGIN_REQUIRED` error,
+    /// indicating the user must re-authenticate.
+    pub fn is_item_login_required(&self) -> bool {
+        matches!(self, PlaidError::Api { error_code, .. } if error_code == "ITEM_LOGIN_REQUIRED")
+    }
+}
+
+// ── Response types ────────────────────────────────────────────────────
+
+/// Response from POST /link/token/create.
+#[derive(Debug, Clone)]
+pub struct LinkTokenResponse {
+    /// The link_token for initializing Plaid Link.
+    pub link_token: String,
+    /// When the link_token expires.
+    pub expiration: DateTime<Utc>,
+    /// Present when Hosted Link is configured. This is the URL to
+    /// redirect the user to (equivalent to Yapily's hosted consent URL).
+    pub hosted_link_url: Option<String>,
+}
+
+/// Response from POST /link/token/get.
+#[derive(Debug, Clone)]
+pub struct LinkTokenGetResponse {
+    /// The public_token obtained after the user completes Link.
+    /// Only present when the Link session completed successfully.
+    pub metadata: LinkTokenGetMetadata,
+}
+
+/// Metadata from a link token get response.
+///
+/// Extracted from the first `link_sessions` entry's `results` or `exit`
+/// data in the real API response. The flat structure presented here is a
+/// convenience for callers.
+#[derive(Debug, Clone, Default)]
+pub struct LinkTokenGetMetadata {
+    /// Status of the Link session.
+    pub status: Option<String>,
+    /// The public_token (available after successful completion).
+    pub public_token: Option<String>,
+    /// Institution selected by the user.
+    pub institution: Option<LinkInstitution>,
+    /// Accounts selected by the user.
+    pub accounts: Vec<LinkAccount>,
+}
+
+/// Institution info from a Link session.
+#[derive(Debug, Clone)]
+pub struct LinkInstitution {
+    /// Plaid institution_id.
+    pub institution_id: String,
+    /// Human-readable institution name.
+    pub name: String,
+}
+
+/// Account selected during a Link session.
+#[derive(Debug, Clone)]
+pub struct LinkAccount {
+    /// Plaid account_id.
+    pub id: String,
+    /// Account name.
+    pub name: Option<String>,
+    /// Official account name from the institution.
+    pub official_name: Option<String>,
+    /// Account mask (last 4 digits).
+    pub mask: Option<String>,
+}
+
+/// Response from POST /item/public_token/exchange.
+#[derive(Debug, Clone)]
+pub struct ExchangeResponse {
+    /// Permanent access token for this Item.
+    pub access_token: String,
+    /// The Plaid Item ID.
+    pub item_id: String,
+}
+
+/// Response from POST /transactions/sync.
+#[derive(Debug, Clone)]
+pub struct TransactionsSyncResponse {
+    /// Transactions added since the last sync.
+    pub added: Vec<PlaidTransaction>,
+    /// Transactions modified since the last sync.
+    pub modified: Vec<PlaidTransaction>,
+    /// Transactions removed since the last sync.
+    pub removed: Vec<RemovedTransaction>,
+    /// Cursor for the next sync page.
+    pub next_cursor: String,
+    /// Whether there are more pages to fetch.
+    pub has_more: bool,
+}
+
+/// A transaction from Plaid's sync response.
+#[derive(Debug, Clone)]
+pub struct PlaidTransaction {
+    /// Unique transaction identifier.
+    pub transaction_id: String,
+    /// Plaid account_id this transaction belongs to.
+    pub account_id: String,
+    /// Transaction amount (positive for debits, negative for credits).
+    pub amount: f64,
+    /// ISO 4217 currency code.
+    pub iso_currency_code: Option<String>,
+    /// Unofficial currency code (if ISO is not available).
+    pub unofficial_currency_code: Option<String>,
+    /// Date the transaction was posted (YYYY-MM-DD).
+    pub date: String,
+    /// Date the transaction was authorized (YYYY-MM-DD), if available.
+    pub authorized_date: Option<String>,
+    /// Transaction name/description.
+    pub name: String,
+    /// Whether this transaction is pending.
+    pub pending: bool,
+    /// If pending, the ID of the corresponding posted transaction.
+    pub pending_transaction_id: Option<String>,
+    /// Merchant name, if available.
+    pub merchant_name: Option<String>,
+    /// Personal finance category.
+    pub personal_finance_category: Option<PersonalFinanceCategory>,
+}
+
+/// Personal finance category from Plaid.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PersonalFinanceCategory {
+    /// Primary category.
+    pub primary: String,
+    /// Detailed category.
+    pub detailed: String,
+}
+
+/// A removed transaction from Plaid's sync response.
+#[derive(Debug, Clone)]
+pub struct RemovedTransaction {
+    /// The transaction_id that was removed.
+    pub transaction_id: String,
+}
+
+/// Response from POST /accounts/get.
+#[derive(Debug, Clone)]
+pub struct AccountsResponse {
+    pub accounts: Vec<PlaidAccount>,
+}
+
+/// An account from Plaid.
+#[derive(Debug, Clone)]
+pub struct PlaidAccount {
+    /// Plaid account_id.
+    pub account_id: String,
+    /// Account name.
+    pub name: String,
+    /// Official account name from the institution.
+    pub official_name: Option<String>,
+    /// Account mask (last 4 digits).
+    pub mask: Option<String>,
+}
+
+/// Response from POST /item/get.
+#[derive(Debug, Clone)]
+pub struct ItemGetResponse {
+    pub item: PlaidItem,
+}
+
+/// Plaid Item (represents a user's connection to a financial institution).
+#[derive(Debug, Clone)]
+pub struct PlaidItem {
+    /// Plaid Item ID.
+    pub item_id: String,
+    /// Plaid institution_id.
+    pub institution_id: Option<String>,
+    /// Error state of the Item, if any.
+    pub error: Option<PlaidItemError>,
+}
+
+/// Error state of a Plaid Item.
+#[derive(Debug, Clone)]
+pub struct PlaidItemError {
+    pub error_type: String,
+    pub error_code: String,
+    pub error_message: String,
+}
+
+/// A webhook verification key response from Plaid's API.
+///
+/// Contains the JWK public key used to verify ES256 JWT signatures
+/// on webhook payloads.
+#[derive(Debug, Clone)]
+pub struct WebhookVerificationKey {
+    /// The JWK key object.
+    pub key: WebhookJwk,
+}
+
+/// A JWK (JSON Web Key) for webhook signature verification.
+///
+/// Represents an ES256 (P-256) public key. Used to verify Plaid
+/// webhook JWT signatures per RFC Section 3.7.
+#[derive(Debug, Clone)]
+pub struct WebhookJwk {
+    /// Algorithm -- must be "ES256".
+    pub alg: String,
+    /// Key type -- must be "EC".
+    pub kty: String,
+    /// Curve -- must be "P-256".
+    pub crv: String,
+    /// Base64url-encoded x coordinate of the EC point.
+    pub x: String,
+    /// Base64url-encoded y coordinate of the EC point.
+    pub y: String,
+    /// Key ID -- matches the `kid` in the JWT header.
+    pub kid: String,
+    /// Creation timestamp (Unix seconds).
+    pub created_at: i64,
+    /// Expiration timestamp (Unix seconds). None if the key does not expire.
+    pub expired_at: Option<i64>,
+}
+
+// ── Request types ─────────────────────────────────────────────────────
+
+/// Parameters for creating a Plaid Link token.
+///
+/// Groups the many parameters of `create_link_token` into a single struct
+/// to keep the public API ergonomic.
+#[derive(Debug, Default)]
+pub struct CreateLinkTokenRequest<'a> {
+    /// Unique identifier for the end user.
+    pub client_user_id: &'a str,
+    /// Plaid products to enable (e.g., `["transactions"]`).
+    pub products: &'a [&'a str],
+    /// ISO 3166-1 alpha-2 country codes.
+    pub country_codes: &'a [&'a str],
+    /// ISO 639-1 language code for the Link UI.
+    pub language: &'a str,
+    // NOTE: Plaid's `institution_id` field in `/link/token/create` is
+    // documented as "Used for certain legacy use cases" and does not work
+    // with Hosted Link. Institution pre-selection is not sent; the user
+    // selects their bank through the Plaid Link UI instead.
+    /// Webhook URL for Plaid notifications.
+    pub webhook_url: Option<&'a str>,
+    /// Redirect URI for Hosted Link completion.
+    pub completion_redirect_uri: Option<&'a str>,
+    /// Existing access_token for update/re-authentication mode.
+    pub access_token: Option<&'a str>,
+}
+
+// ── PlaidClient ───────────────────────────────────────────────────────
 
 /// A high-level client for the Plaid banking API.
 ///
-/// Wraps the auto-generated `crate::api_client::Client` and handles:
-/// - API key header injection (`PLAID-CLIENT-ID`, `PLAID-SECRET`, `Plaid-Version`)
-/// - Mapping generated types to simplified local types (future)
+/// Delegates all HTTP calls to the auto-generated progenitor client
+/// (built from `spec/openapi.json`) and maps generated types to simpler
+/// public response types.
 pub struct PlaidClient {
-    inner: crate::api_client::Client,
+    inner: api_client::Client,
 }
 
 impl PlaidClient {
-    /// Create a new client for the production Plaid API.
-    ///
-    /// Authentication is handled internally via default headers.
-    pub fn new(client_id: &str, secret: &str) -> Self {
-        Self::new_with_base_url(DEFAULT_BASE_URL, client_id, secret)
-    }
-
-    /// Create a new client with a custom base URL.
-    ///
-    /// Useful for testing against sandbox (`https://sandbox.plaid.com`)
-    /// or a local mock server.
-    pub fn new_with_base_url(base_url: &str, client_id: &str, secret: &str) -> Self {
+    /// Create a new client for the given base URL with API credentials.
+    pub fn new(base_url: &str, client_id: &str, secret: &str) -> Self {
         let mut default_headers = reqwest::header::HeaderMap::new();
         default_headers.insert(
             "PLAID-CLIENT-ID",
@@ -43,13 +329,512 @@ impl PlaidClient {
             reqwest::header::HeaderValue::from_static(PLAID_VERSION),
         );
 
-        let http_client = reqwest::Client::builder()
+        let http = reqwest::Client::builder()
             .default_headers(default_headers)
             .build()
             .expect("failed to build HTTP client");
 
-        let inner = crate::api_client::Client::new_with_client(base_url, http_client);
+        let inner = api_client::Client::new_with_client(base_url, http);
+
         Self { inner }
+    }
+
+    // ── Error conversion ──────────────────────────────────────────────
+
+    /// Convert a progenitor client error into our `PlaidError`.
+    fn from_progenitor_error(err: api_client::Error<api_client::types::PlaidError>) -> PlaidError {
+        match err {
+            api_client::Error::ErrorResponse(rv) => {
+                let status = rv.status().as_u16();
+                let inner = rv.into_inner();
+                PlaidError::Api {
+                    error_type: inner.error_type.to_string(),
+                    error_code: inner.error_code,
+                    message: inner.error_message,
+                    http_status: status,
+                }
+            }
+            api_client::Error::CommunicationError(e)
+            | api_client::Error::InvalidUpgrade(e)
+            | api_client::Error::ResponseBodyError(e) => PlaidError::Transport(e),
+            api_client::Error::InvalidResponsePayload(_, e) => {
+                PlaidError::Deserialization(e.to_string())
+            }
+            api_client::Error::UnexpectedResponse(r) => {
+                if r.status() == StatusCode::TOO_MANY_REQUESTS {
+                    PlaidError::RateLimited
+                } else {
+                    PlaidError::Deserialization(format!(
+                        "Unexpected response (HTTP {})",
+                        r.status().as_u16()
+                    ))
+                }
+            }
+            api_client::Error::InvalidRequest(msg) | api_client::Error::Custom(msg) => {
+                PlaidError::Deserialization(msg)
+            }
+        }
+    }
+
+    // ── Retry wrapper ─────────────────────────────────────────────────
+
+    /// Call a generated client method with exponential backoff retry on
+    /// HTTP 429 (rate limited).
+    ///
+    /// On success, extracts the inner response from `ResponseValue`.
+    /// On non-retryable failure, converts the progenitor error to
+    /// `PlaidError`.
+    async fn call_with_retry<T, F, Fut>(&self, op: &str, f: F) -> Result<T, PlaidError>
+    where
+        T: Send,
+        F: Fn() -> Fut,
+        Fut: std::future::Future<
+            Output = Result<
+                api_client::ResponseValue<T>,
+                api_client::Error<api_client::types::PlaidError>,
+            >,
+        >,
+    {
+        for attempt in 0..=MAX_RETRIES {
+            match f().await {
+                Ok(rv) => return Ok(rv.into_inner()),
+                Err(e) => {
+                    let is_rate_limited = e.status() == Some(StatusCode::TOO_MANY_REQUESTS);
+                    if is_rate_limited && attempt < MAX_RETRIES {
+                        let backoff = INITIAL_BACKOFF * 2u32.pow(attempt);
+                        let backoff = backoff.min(MAX_BACKOFF);
+                        warn!(
+                            attempt = attempt + 1,
+                            max_retries = MAX_RETRIES,
+                            backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                            path = %op,
+                            "Plaid API rate limited (HTTP 429), retrying after backoff",
+                        );
+                        tokio::time::sleep(backoff).await;
+                    } else {
+                        return Err(Self::from_progenitor_error(e));
+                    }
+                }
+            }
+        }
+        Err(PlaidError::RateLimited)
+    }
+
+    // ── Link token ────────────────────────────────────────────────────
+
+    /// Create a link token for Plaid Link / Hosted Link initialization.
+    ///
+    /// When `completion_redirect_uri` is provided, the response includes
+    /// a `hosted_link_url` that can be used as the `authorization_url`
+    /// in the consent flow — no client-side SDK required.
+    ///
+    /// When `access_token` is provided (update mode for reauthentication),
+    /// the link token allows the user to re-authenticate an existing Item
+    /// without creating a new one.
+    pub async fn create_link_token(
+        &self,
+        request: &CreateLinkTokenRequest<'_>,
+    ) -> Result<LinkTokenResponse, PlaidError> {
+        debug!("POST /link/token/create");
+
+        let products: Vec<api_client::types::Products> = request
+            .products
+            .iter()
+            .map(|p| serde_json::from_value(serde_json::json!(p)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| PlaidError::Deserialization(format!("invalid product: {e}")))?;
+
+        let country_codes: Vec<api_client::types::CountryCode> = request
+            .country_codes
+            .iter()
+            .map(|c| serde_json::from_value(serde_json::json!(c)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| PlaidError::Deserialization(format!("invalid country code: {e}")))?;
+
+        let hosted_link = request.completion_redirect_uri.map(|uri| {
+            api_client::types::LinkTokenCreateHostedLink {
+                completion_redirect_uri: Some(uri.to_string().into()),
+                delivery_method: None,
+                url_lifetime_seconds: None,
+                is_mobile_app: None,
+            }
+        });
+
+        let body = api_client::types::LinkTokenCreateRequest {
+            client_name: "BankDataProvider"
+                .parse()
+                .expect("static client_name is valid"),
+            language: request.language.parse().expect("language code is valid"),
+            country_codes,
+            user: Some(api_client::types::LinkTokenCreateRequestUser {
+                client_user_id: request
+                    .client_user_id
+                    .parse()
+                    .expect("client_user_id is non-empty"),
+                address: None,
+                date_of_birth: None,
+                email_address: None,
+                email_address_verified_time: None,
+                id_number: None,
+                legal_name: None,
+                name: None,
+                phone_number: None,
+                phone_number_verified_time: None,
+                ssn: None,
+            }),
+            products: Some(products),
+            webhook: request.webhook_url.map(ToString::to_string),
+            hosted_link,
+            access_token: request
+                .access_token
+                .map(|t| t.to_string().parse().expect("access_token is non-empty")),
+            // NOTE: `institution_id` is intentionally not sent. It is a
+            // legacy field incompatible with Hosted Link.
+            institution_id: None,
+            // All remaining fields are optional; set to None/empty.
+            access_tokens: Vec::new(),
+            account_filters: None,
+            additional_consented_products: None,
+            android_package_name: None,
+            appearance_mode: None,
+            auth: None,
+            base_report: None,
+            card_switch: None,
+            cashflow_report: None,
+            client_id: None,
+            consumer_report_permissible_purpose: None,
+            cra_enabled: None,
+            cra_options: None,
+            credit_partner_insights: None,
+            employment: None,
+            enable_multi_item_link: None,
+            eu_config: None,
+            financekit_supported: None,
+            identity: None,
+            identity_verification: None,
+            income_verification: None,
+            institution_data: None,
+            investments: None,
+            investments_auth: None,
+            link_customization_name: None,
+            optional_products: None,
+            payment_configuration: None,
+            payment_initiation: None,
+            redirect_uri: None,
+            required_if_supported_products: None,
+            secret: None,
+            statements: None,
+            third_party_user_token: None,
+            transactions: None,
+            transfer: None,
+            update: None,
+            user_id: None,
+            user_token: None,
+        };
+
+        let response = self
+            .call_with_retry("/link/token/create", || self.inner.link_token_create(&body))
+            .await?;
+
+        Ok(LinkTokenResponse {
+            link_token: response.link_token,
+            expiration: response.expiration,
+            hosted_link_url: response.hosted_link_url,
+        })
+    }
+
+    /// Get information about a completed Link session.
+    ///
+    /// Used to retrieve the `public_token` after a Hosted Link session
+    /// completes and redirects the user to our callback URL.
+    ///
+    /// The real Plaid API returns session data inside
+    /// `link_sessions[0].results.item_add_results[0]`. This method
+    /// extracts it into the flat `LinkTokenGetMetadata` for convenience.
+    pub async fn link_token_get(
+        &self,
+        link_token: &str,
+    ) -> Result<LinkTokenGetResponse, PlaidError> {
+        debug!("POST /link/token/get");
+        let body = api_client::types::LinkTokenGetRequest {
+            link_token: link_token.to_string(),
+            client_id: None,
+            secret: None,
+        };
+
+        let response = self
+            .call_with_retry("/link/token/get", || self.inner.link_token_get(&body))
+            .await?;
+
+        // Extract metadata from the first link session's results.
+        let metadata = response
+            .link_sessions
+            .first()
+            .map(|session| {
+                // Check for successful item_add_results first.
+                let item_result = session
+                    .results
+                    .as_ref()
+                    .and_then(|r| r.item_add_results.first());
+
+                if let Some(result) = item_result {
+                    // Session completed successfully.
+                    let institution = result.institution.as_ref().map(|inst| LinkInstitution {
+                        institution_id: inst.institution_id.clone().unwrap_or_default(),
+                        name: inst.name.clone().unwrap_or_default(),
+                    });
+
+                    LinkTokenGetMetadata {
+                        status: Some("connected".to_string()),
+                        public_token: Some(result.public_token.clone()),
+                        institution,
+                        accounts: result
+                            .accounts
+                            .iter()
+                            .map(|a| LinkAccount {
+                                id: a.id.clone().unwrap_or_default(),
+                                name: a.name.as_deref().map(String::from),
+                                official_name: None,
+                                mask: a.mask.as_deref().map(String::from),
+                            })
+                            .collect(),
+                    }
+                } else {
+                    // No item_add_results — check exit metadata for status.
+                    let status = session
+                        .exit
+                        .as_ref()
+                        .and_then(|exit| exit.metadata.as_ref())
+                        .and_then(|meta| meta.status.as_deref())
+                        .map(String::from);
+
+                    LinkTokenGetMetadata {
+                        status,
+                        public_token: None,
+                        institution: None,
+                        accounts: Vec::new(),
+                    }
+                }
+            })
+            .unwrap_or_default();
+
+        Ok(LinkTokenGetResponse { metadata })
+    }
+
+    // ── Token exchange ────────────────────────────────────────────────
+
+    /// Exchange a public token for a permanent access token.
+    pub async fn exchange_public_token(
+        &self,
+        public_token: &str,
+    ) -> Result<ExchangeResponse, PlaidError> {
+        debug!("POST /item/public_token/exchange");
+        let body = api_client::types::ItemPublicTokenExchangeRequest {
+            public_token: public_token.to_string(),
+            client_id: None,
+            secret: None,
+        };
+
+        let response = self
+            .call_with_retry("/item/public_token/exchange", || {
+                self.inner.item_public_token_exchange(&body)
+            })
+            .await?;
+
+        Ok(ExchangeResponse {
+            access_token: response.access_token.to_string(),
+            item_id: response.item_id,
+        })
+    }
+
+    // ── Transactions ──────────────────────────────────────────────────
+
+    /// Fetch incremental transaction updates via the sync endpoint.
+    ///
+    /// Pass `cursor = None` for the initial sync. The response includes
+    /// a `next_cursor` to pass in subsequent calls.
+    pub async fn transactions_sync(
+        &self,
+        access_token: &str,
+        cursor: Option<&str>,
+        count: Option<i32>,
+    ) -> Result<TransactionsSyncResponse, PlaidError> {
+        debug!(cursor = ?cursor, "POST /transactions/sync");
+        let page_count = count
+            .and_then(|n| NonZeroU64::new(u64::try_from(n.max(1)).unwrap_or(1)))
+            .unwrap_or(NonZeroU64::new(100).expect("100 > 0"));
+
+        let body = api_client::types::TransactionsSyncRequest {
+            access_token: access_token.to_string().into(),
+            cursor: cursor.map(String::from),
+            count: page_count,
+            client_id: None,
+            secret: None,
+            options: None,
+        };
+
+        let response = self
+            .call_with_retry("/transactions/sync", || self.inner.transactions_sync(&body))
+            .await?;
+
+        Ok(TransactionsSyncResponse {
+            added: response
+                .added
+                .into_iter()
+                .map(Self::map_transaction)
+                .collect(),
+            modified: response
+                .modified
+                .into_iter()
+                .map(Self::map_transaction)
+                .collect(),
+            removed: response
+                .removed
+                .into_iter()
+                .map(|r| RemovedTransaction {
+                    transaction_id: r.transaction_id,
+                })
+                .collect(),
+            next_cursor: response.next_cursor,
+            has_more: response.has_more,
+        })
+    }
+
+    /// Map a generated `Transaction` to our simpler `PlaidTransaction`.
+    fn map_transaction(tx: api_client::types::Transaction) -> PlaidTransaction {
+        PlaidTransaction {
+            transaction_id: tx.transaction_id,
+            account_id: tx.account_id,
+            amount: tx.amount,
+            iso_currency_code: tx.iso_currency_code,
+            unofficial_currency_code: tx.unofficial_currency_code,
+            date: tx.date.to_string(),
+            authorized_date: tx.authorized_date.map(|d| d.to_string()),
+            name: tx.name,
+            pending: tx.pending,
+            pending_transaction_id: tx.pending_transaction_id,
+            merchant_name: tx.merchant_name,
+            personal_finance_category: tx.personal_finance_category.map(|pfc| {
+                PersonalFinanceCategory {
+                    primary: pfc.primary,
+                    detailed: pfc.detailed,
+                }
+            }),
+        }
+    }
+
+    // ── Accounts ──────────────────────────────────────────────────────
+
+    /// List accounts for an Item.
+    pub async fn accounts_get(&self, access_token: &str) -> Result<AccountsResponse, PlaidError> {
+        debug!("POST /accounts/get");
+        let body = api_client::types::AccountsGetRequest {
+            access_token: access_token.to_string().into(),
+            client_id: None,
+            secret: None,
+            options: None,
+        };
+
+        let response = self
+            .call_with_retry("/accounts/get", || self.inner.accounts_get(&body))
+            .await?;
+
+        Ok(AccountsResponse {
+            accounts: response
+                .accounts
+                .into_iter()
+                .map(|a| PlaidAccount {
+                    account_id: a.account_id,
+                    name: a.name,
+                    official_name: a.official_name,
+                    mask: a.mask,
+                })
+                .collect(),
+        })
+    }
+
+    // ── Item management ───────────────────────────────────────────────
+
+    /// Get Item status including error state.
+    pub async fn item_get(&self, access_token: &str) -> Result<ItemGetResponse, PlaidError> {
+        debug!("POST /item/get");
+        let body = api_client::types::ItemGetRequest {
+            access_token: access_token.to_string().into(),
+            client_id: None,
+            secret: None,
+        };
+
+        let response = self
+            .call_with_retry("/item/get", || self.inner.item_get(&body))
+            .await?;
+
+        let item_error = response.item.error.map(|e| PlaidItemError {
+            error_type: e.error_type.to_string(),
+            error_code: e.error_code,
+            error_message: e.error_message,
+        });
+
+        Ok(ItemGetResponse {
+            item: PlaidItem {
+                item_id: response.item.item_id,
+                institution_id: response.item.institution_id,
+                error: item_error,
+            },
+        })
+    }
+
+    /// Remove an Item (revoke access).
+    pub async fn item_remove(&self, access_token: &str) -> Result<(), PlaidError> {
+        debug!("POST /item/remove");
+        let body = api_client::types::ItemRemoveRequest {
+            access_token: access_token.to_string().into(),
+            client_id: None,
+            secret: None,
+            reason_code: None,
+            reason_note: None,
+        };
+
+        self.call_with_retry("/item/remove", || self.inner.item_remove(&body))
+            .await?;
+        Ok(())
+    }
+
+    // ── Webhook verification ─────────────────────────────────────────
+
+    /// Get a webhook verification key by key ID from Plaid.
+    ///
+    /// Used to fetch the JWK public key for verifying ES256 JWT
+    /// signatures on webhook payloads. The `key_id` comes from the
+    /// JWT header's `kid` field.
+    pub async fn webhook_verification_key_get(
+        &self,
+        key_id: &str,
+    ) -> Result<WebhookVerificationKey, PlaidError> {
+        debug!(key_id = %key_id, "POST /webhook_verification_key/get");
+        let body = api_client::types::WebhookVerificationKeyGetRequest {
+            key_id: key_id.to_string(),
+            client_id: None,
+            secret: None,
+        };
+
+        let response = self
+            .call_with_retry("/webhook_verification_key/get", || {
+                self.inner.webhook_verification_key_get(&body)
+            })
+            .await?;
+
+        Ok(WebhookVerificationKey {
+            key: WebhookJwk {
+                alg: response.key.alg,
+                kty: response.key.kty,
+                crv: response.key.crv,
+                x: response.key.x,
+                y: response.key.y,
+                kid: response.key.kid,
+                created_at: response.key.created_at,
+                expired_at: response.key.expired_at,
+            },
+        })
     }
 }
 
@@ -58,7 +843,746 @@ impl PlaidClient {
     /// Test-only constructor that skips authentication.
     /// Used with wiremock where API key verification is not needed.
     pub(crate) fn new_without_auth(base_url: &str) -> Self {
-        let inner = crate::api_client::Client::new(base_url);
+        let inner = api_client::Client::new(base_url);
         Self { inner }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // ── Helpers ──────────────────────────────────────────────────────
+
+    async fn make_client() -> (MockServer, PlaidClient) {
+        let server = MockServer::start().await;
+        let client = PlaidClient::new_without_auth(&server.uri());
+        (server, client)
+    }
+
+    fn make_link_token_request() -> CreateLinkTokenRequest<'static> {
+        CreateLinkTokenRequest {
+            client_user_id: "user-123",
+            products: &["transactions"],
+            country_codes: &["US"],
+            language: "en",
+            webhook_url: None,
+            completion_redirect_uri: Some("https://example.com/callback"),
+            access_token: None,
+        }
+    }
+
+    /// Build a Plaid API error response body matching the generated
+    /// `PlaidError` struct (which has required fields beyond the three
+    /// basic ones).
+    fn plaid_error_body(
+        error_type: &str,
+        error_code: &str,
+        error_message: &str,
+    ) -> serde_json::Value {
+        json!({
+            "error_type": error_type,
+            "error_code": error_code,
+            "error_message": error_message,
+            "display_message": "",
+            "request_id": "req-err"
+        })
+    }
+
+    // ── create_link_token ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_create_link_token_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-abc123",
+                "expiration": "2025-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=abc",
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let req = make_link_token_request();
+        let result = client.create_link_token(&req).await.unwrap();
+
+        assert_eq!(result.link_token, "link-sandbox-abc123");
+        assert_eq!(
+            result.hosted_link_url.as_deref(),
+            Some("https://hosted.plaid.com/link?token=abc")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_link_token_api_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
+                "INVALID_REQUEST",
+                "MISSING_FIELDS",
+                "country_codes is required",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let req = make_link_token_request();
+        let err = client.create_link_token(&req).await.unwrap_err();
+
+        match err {
+            PlaidError::Api {
+                error_type,
+                error_code,
+                message,
+                http_status,
+            } => {
+                assert_eq!(error_type, "INVALID_REQUEST");
+                assert_eq!(error_code, "MISSING_FIELDS");
+                assert_eq!(message, "country_codes is required");
+                assert_eq!(http_status, 400);
+            }
+            other => panic!("expected PlaidError::Api, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_link_token_with_update_mode() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-update",
+                "expiration": "2025-12-31T23:59:59Z",
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let req = CreateLinkTokenRequest {
+            client_user_id: "user-123",
+            products: &[],
+            country_codes: &["US"],
+            language: "en",
+            access_token: Some("access-sandbox-old-token"),
+            ..Default::default()
+        };
+        let result = client.create_link_token(&req).await.unwrap();
+
+        assert_eq!(result.link_token, "link-sandbox-update");
+        assert!(result.hosted_link_url.is_none());
+    }
+
+    // ── link_token_get ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_link_token_get_completed() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-abc",
+                "created_at": "2026-01-01T00:00:00Z",
+                "expiration": "2026-12-31T23:59:59Z",
+                "metadata": {
+                    "client_name": "BankDataProvider",
+                    "country_codes": ["US"],
+                    "language": "en",
+                    "initial_products": ["transactions"]
+                },
+                "link_sessions": [{
+                    "link_session_id": "session-1",
+                    "started_at": "2026-03-02T12:00:00Z",
+                    "finished_at": "2026-03-02T12:01:00Z",
+                    "results": {
+                        "item_add_results": [{
+                            "public_token": "public-sandbox-xyz",
+                            "accounts": [{
+                                "id": "acct-1",
+                                "name": "Checking",
+                                "mask": "1234",
+                                "type": "depository",
+                                "subtype": "checking",
+                                "verification_status": null,
+                                "class_type": null
+                            }],
+                            "institution": {
+                                "institution_id": "ins_3",
+                                "name": "Chase"
+                            }
+                        }],
+                        "bank_income_results": [],
+                        "payroll_income_results": [],
+                        "cra_item_add_results": [],
+                        "cra_update_results": []
+                    }
+                }],
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.link_token_get("link-sandbox-abc").await.unwrap();
+
+        assert_eq!(result.metadata.status.as_deref(), Some("connected"));
+        assert_eq!(
+            result.metadata.public_token.as_deref(),
+            Some("public-sandbox-xyz")
+        );
+        let inst = result.metadata.institution.as_ref().unwrap();
+        assert_eq!(inst.institution_id, "ins_3");
+        assert_eq!(inst.name, "Chase");
+        assert_eq!(result.metadata.accounts.len(), 1);
+        assert_eq!(result.metadata.accounts[0].id, "acct-1");
+    }
+
+    #[tokio::test]
+    async fn test_link_token_get_not_completed() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-abc",
+                "created_at": "2026-01-01T00:00:00Z",
+                "expiration": "2026-12-31T23:59:59Z",
+                "metadata": {
+                    "client_name": "BankDataProvider",
+                    "country_codes": ["US"],
+                    "language": "en",
+                    "initial_products": ["transactions"]
+                },
+                "link_sessions": [],
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.link_token_get("link-sandbox-abc").await.unwrap();
+
+        assert!(result.metadata.status.is_none());
+        assert!(result.metadata.public_token.is_none());
+        assert!(result.metadata.accounts.is_empty());
+    }
+
+    // ── exchange_public_token ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_exchange_public_token_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/public_token/exchange"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "access-sandbox-permanent",
+                "item_id": "item-abc-123",
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client
+            .exchange_public_token("public-sandbox-xyz")
+            .await
+            .unwrap();
+
+        assert_eq!(result.access_token, "access-sandbox-permanent");
+        assert_eq!(result.item_id, "item-abc-123");
+    }
+
+    // ── transactions_sync ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_transactions_sync_initial() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "added": [{
+                    "transaction_id": "tx-1",
+                    "account_id": "acct-1",
+                    "amount": 42.50,
+                    "iso_currency_code": "USD",
+                    "date": "2025-06-15",
+                    "name": "Coffee Shop",
+                    "pending": false,
+                    "merchant_name": "Starbucks",
+                    "personal_finance_category": {
+                        "primary": "FOOD_AND_DRINK",
+                        "detailed": "FOOD_AND_DRINK_COFFEE",
+                        "confidence_level": "HIGH"
+                    },
+                    "payment_channel": "in store",
+                    "payment_meta": {
+                        "reference_number": null,
+                        "ppd_id": null,
+                        "payee": null,
+                        "by_order_of": null,
+                        "payer": null,
+                        "payment_method": null,
+                        "payment_processor": null,
+                        "reason": null
+                    },
+                    "location": {
+                        "address": null,
+                        "city": null,
+                        "region": null,
+                        "postal_code": null,
+                        "country": null,
+                        "lat": null,
+                        "lon": null,
+                        "store_number": null
+                    }
+                }],
+                "modified": [],
+                "removed": [],
+                "next_cursor": "cursor-page-2",
+                "has_more": false,
+                "accounts": [],
+                "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE",
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client
+            .transactions_sync("access-sandbox-token", None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(result.added.len(), 1);
+        assert_eq!(result.added[0].transaction_id, "tx-1");
+        assert_eq!(result.added[0].amount, 42.50);
+        assert_eq!(result.added[0].iso_currency_code.as_deref(), Some("USD"));
+        assert_eq!(result.added[0].merchant_name.as_deref(), Some("Starbucks"));
+        assert!(!result.added[0].pending);
+        assert!(result.modified.is_empty());
+        assert!(result.removed.is_empty());
+        assert_eq!(result.next_cursor, "cursor-page-2");
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn test_transactions_sync_with_cursor_and_has_more() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "added": [],
+                "modified": [{
+                    "transaction_id": "tx-2",
+                    "account_id": "acct-1",
+                    "amount": 15.00,
+                    "date": "2025-06-10",
+                    "name": "Updated Merchant",
+                    "pending": false,
+                    "payment_channel": "online",
+                    "payment_meta": {
+                        "reference_number": null,
+                        "ppd_id": null,
+                        "payee": null,
+                        "by_order_of": null,
+                        "payer": null,
+                        "payment_method": null,
+                        "payment_processor": null,
+                        "reason": null
+                    },
+                    "location": {
+                        "address": null,
+                        "city": null,
+                        "region": null,
+                        "postal_code": null,
+                        "country": null,
+                        "lat": null,
+                        "lon": null,
+                        "store_number": null
+                    }
+                }],
+                "removed": [{ "transaction_id": "tx-old", "account_id": "acct-1" }],
+                "next_cursor": "cursor-page-3",
+                "has_more": true,
+                "accounts": [],
+                "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE",
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client
+            .transactions_sync("access-token", Some("cursor-page-2"), Some(100))
+            .await
+            .unwrap();
+
+        assert!(result.added.is_empty());
+        assert_eq!(result.modified.len(), 1);
+        assert_eq!(result.modified[0].transaction_id, "tx-2");
+        assert_eq!(result.removed.len(), 1);
+        assert_eq!(result.removed[0].transaction_id, "tx-old");
+        assert!(result.has_more);
+    }
+
+    // ── accounts_get ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_accounts_get_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accounts": [
+                    {
+                        "account_id": "acct-1",
+                        "name": "Checking",
+                        "official_name": "Personal Checking",
+                        "mask": "1234",
+                        "type": "depository",
+                        "subtype": "checking",
+                        "balances": {
+                            "available": 100.0,
+                            "current": 110.0,
+                            "limit": null,
+                            "iso_currency_code": "USD",
+                            "unofficial_currency_code": null
+                        }
+                    },
+                    {
+                        "account_id": "acct-2",
+                        "name": "Savings",
+                        "official_name": null,
+                        "mask": "5678",
+                        "type": "depository",
+                        "subtype": "savings",
+                        "balances": {
+                            "available": 200.0,
+                            "current": 200.0,
+                            "limit": null,
+                            "iso_currency_code": "USD",
+                            "unofficial_currency_code": null
+                        }
+                    }
+                ],
+                "item": {
+                    "item_id": "item-1",
+                    "available_products": [],
+                    "billed_products": ["transactions"],
+                    "update_type": "background",
+                    "consent_expiration_time": null,
+                    "error": null,
+                    "webhook": null
+                },
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.accounts_get("access-token").await.unwrap();
+
+        assert_eq!(result.accounts.len(), 2);
+        assert_eq!(result.accounts[0].account_id, "acct-1");
+        assert_eq!(result.accounts[0].name, "Checking");
+        assert_eq!(
+            result.accounts[0].official_name.as_deref(),
+            Some("Personal Checking")
+        );
+        assert_eq!(result.accounts[1].account_id, "acct-2");
+        assert!(result.accounts[1].official_name.is_none());
+    }
+
+    // ── item_get ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_item_get_healthy() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "item": {
+                    "item_id": "item-1",
+                    "institution_id": "ins_3",
+                    "error": null,
+                    "available_products": [],
+                    "billed_products": ["transactions"],
+                    "update_type": "background",
+                    "consent_expiration_time": null,
+                    "webhook": null
+                },
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.item_get("access-token").await.unwrap();
+
+        assert_eq!(result.item.item_id, "item-1");
+        assert_eq!(result.item.institution_id.as_deref(), Some("ins_3"));
+        assert!(result.item.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_item_get_with_login_required_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "item": {
+                    "item_id": "item-1",
+                    "institution_id": "ins_3",
+                    "error": {
+                        "error_type": "ITEM_ERROR",
+                        "error_code": "ITEM_LOGIN_REQUIRED",
+                        "error_message": "the login details of this item have changed",
+                        "display_message": "Please re-authenticate",
+                        "request_id": "req-err"
+                    },
+                    "available_products": [],
+                    "billed_products": ["transactions"],
+                    "update_type": "background",
+                    "consent_expiration_time": null,
+                    "webhook": null
+                },
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.item_get("access-token").await.unwrap();
+
+        let item_error = result.item.error.unwrap();
+        assert_eq!(item_error.error_code, "ITEM_LOGIN_REQUIRED");
+    }
+
+    // ── item_remove ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_item_remove_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client.item_remove("access-token").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_item_remove_api_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
+                "INVALID_REQUEST",
+                "INVALID_ACCESS_TOKEN",
+                "the access token is invalid",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client.item_remove("bad-token").await.unwrap_err();
+
+        match err {
+            PlaidError::Api { error_code, .. } => {
+                assert_eq!(error_code, "INVALID_ACCESS_TOKEN");
+            }
+            other => panic!("expected PlaidError::Api, got: {other:?}"),
+        }
+    }
+
+    // ── Error helpers ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_is_item_login_required() {
+        let err = PlaidError::Api {
+            error_type: "ITEM_ERROR".to_string(),
+            error_code: "ITEM_LOGIN_REQUIRED".to_string(),
+            message: "login required".to_string(),
+            http_status: 400,
+        };
+        assert!(err.is_item_login_required());
+
+        let other = PlaidError::Api {
+            error_type: "ITEM_ERROR".to_string(),
+            error_code: "NO_ACCOUNTS".to_string(),
+            message: "no accounts".to_string(),
+            http_status: 400,
+        };
+        assert!(!other.is_item_login_required());
+    }
+
+    // ── Rate limiting / retry ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_rate_limited_returns_error_after_retries() {
+        let (server, client) = make_client().await;
+
+        // Return 429 for all attempts (MAX_RETRIES + 1 = 4 total)
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let err = client.accounts_get("access-token").await.unwrap_err();
+
+        assert!(matches!(err, PlaidError::RateLimited));
+    }
+
+    #[tokio::test]
+    async fn test_rate_limited_succeeds_after_retry() {
+        let (server, client) = make_client().await;
+
+        // First call returns 429, second succeeds
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accounts": [],
+                "item": {
+                    "item_id": "item-1",
+                    "available_products": [],
+                    "billed_products": ["transactions"],
+                    "update_type": "background",
+                    "consent_expiration_time": null,
+                    "error": null,
+                    "webhook": null
+                },
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.accounts_get("access-token").await.unwrap();
+        assert!(result.accounts.is_empty());
+    }
+
+    // ── Deserialization error ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_deserialization_error_on_malformed_response() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not valid json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client.accounts_get("access-token").await.unwrap_err();
+        assert!(matches!(err, PlaidError::Deserialization(_)));
+    }
+
+    #[tokio::test]
+    async fn test_unparseable_error_response() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("Internal Server Error"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client.accounts_get("access-token").await.unwrap_err();
+        assert!(matches!(err, PlaidError::Deserialization(_)));
+    }
+
+    // ── webhook_verification_key_get ─────────────────────────────────
+
+    #[tokio::test]
+    async fn test_webhook_verification_key_get_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/webhook_verification_key/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": {
+                    "alg": "ES256",
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "use": "sig",
+                    "x": "n4bCmEBMstnciVG-2u4UKxCJ_dARPC6p1Ii_0GEhxno",
+                    "y": "K6vugM_RQQykWFgzpPg0ZuNFZjv8ZgZPVgIlPFcLhCY",
+                    "kid": "6c5516e1-92dc-479e-a8ff-5a51992e0001",
+                    "created_at": 1609459200
+                },
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client
+            .webhook_verification_key_get("6c5516e1-92dc-479e-a8ff-5a51992e0001")
+            .await
+            .unwrap();
+
+        assert_eq!(result.key.alg, "ES256");
+        assert_eq!(result.key.kty, "EC");
+        assert_eq!(result.key.crv, "P-256");
+        assert_eq!(result.key.kid, "6c5516e1-92dc-479e-a8ff-5a51992e0001");
+        assert_eq!(result.key.created_at, 1609459200);
+        assert!(result.key.expired_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_webhook_verification_key_get_invalid_key_id() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/webhook_verification_key/get"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
+                "INVALID_INPUT",
+                "INVALID_FIELD",
+                "key_id must be a non-empty string",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client
+            .webhook_verification_key_get("nonexistent")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, PlaidError::Api { error_code, .. } if error_code == "INVALID_FIELD"));
     }
 }

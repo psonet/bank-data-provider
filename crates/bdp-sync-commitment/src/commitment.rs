@@ -19,7 +19,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::store::SyncCommitmentStore;
 use crate::{
@@ -196,6 +196,25 @@ where
                 .map(|change| {
                     let tree_key = change.key();
 
+                    // Guard: skip Modified/Removed for transactions never committed
+                    if matches!(
+                        &change,
+                        TransactionChange::Modified(_) | TransactionChange::Removed { .. }
+                    ) {
+                        if tree.prove(tree_key).is_err() {
+                            warn!(
+                                key = %hex::encode(tree_key),
+                                change_type = match &change {
+                                    TransactionChange::Modified(_) => "Modified",
+                                    TransactionChange::Removed { .. } => "Removed",
+                                    _ => unreachable!(),
+                                },
+                                "Change for uncommitted transaction, skipping",
+                            );
+                            return Ok(None);
+                        }
+                    }
+
                     // Pre-mutation proof — may be None when the key does
                     // not yet exist in the tree (e.g. Added on initial sync).
                     let prev_proof = tree.prove(tree_key).ok();
@@ -211,12 +230,13 @@ where
                                 message: e.to_string(),
                             })?;
 
-                    Ok(CommitmentChange {
+                    Ok(Some(CommitmentChange {
                         change,
                         prev_proof,
                         curr_proof,
-                    })
+                    }))
                 })
+                .filter_map(|r| r.transpose())
                 .collect();
 
         let proved_changes = proved_changes?;
