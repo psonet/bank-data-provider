@@ -182,6 +182,7 @@ service ConsentService {
   rpc GetConsent(GetConsentRequest)               returns (GetConsentResponse);
   rpc RevokeConsent(RevokeConsentRequest)          returns (RevokeConsentResponse);
   rpc RecoverConsent(RecoverConsentRequest)        returns (RecoverConsentResponse);
+  rpc ExtendConsent(ExtendConsentRequest)          returns (ExtendConsentResponse);
 }
 ```
 
@@ -192,8 +193,17 @@ InitializeConsent(bank_id, installation_id, redirect_url)
 User opens authorization_url in browser, grants access at the bank.
 
 GetConsent(consent_id)
-  → { consent: { status: ACTIVE, ... } }
+  → { consent: { status: ACTIVE, features: [EXTENSION], ... } }
+
+ExtendConsent(consent_id, user_confirmed_at)
+  → { consent_id, reconfirm_by }
 ```
+
+`GetConsent` returns a `features` list indicating which optional
+operations the consent supports. Clients must check for
+`CONSENT_FEATURE_EXTENSION` before calling `ExtendConsent`. Providers
+that do not support extension (Fake, Plaid) omit the feature flag; only
+Yapily UK OBIE consents include it.
 
 ### 2. Account Discovery
 
@@ -428,6 +438,9 @@ cargo run -p cli -- transaction load \
     --consent <CONSENT_ID> \
     --account <ACCOUNT_ID> \
     --start -90d --end now
+
+# For Yapily UK consents, extend the reconfirmation deadline:
+cargo run -p cli -- consent extend --consent <CONSENT_ID>
 ```
 
 ## Documentation
@@ -448,6 +461,17 @@ Design documents for the protocol and trust model:
 | [RFC-0003: Tree Commitment](docs/rfc/0003-tree-commitment.md) | Implemented | Verkle tree commitment for sync integrity. Each change carries pre/post KZG proofs; the stream ends with a `SyncCommitment` containing the tree root. Uses KZG polynomial commitments over BLS12-381. |
 | [RFC-0004: TEE RA-TLS](docs/rfc/0004-tee-ra-tls-attestation.md) | Partially Implemented | Trusted Execution Environment attestation via RA-TLS. Proves code integrity (attested binary measurement) and data provenance (TLS terminated inside enclave with certificate pinning), closing the trust chain from bank API to verifier. Implemented: attestation types, `EnclaveOperations` trait, `LocalEnclave`, per-change Ed25519 signing, `TransactionSyncProver` pipeline stage, `EnclaveVerifierRegistry` for multi-enclave verification, proto wire format, client-side verification library (`bdp-sync-validator`). Not yet implemented: sealed KV storage, certificate pinning, production TEE backends (TDX, Nitro). |
 | [RFC-0005: Orderable Cursor](docs/rfc/0005-orderable-cursor.md) | Draft (Partially Implemented) | Replaces opaque `type Cursor = String` with a structured cursor whose serialized form is lexicographically ordered by sync time (big-endian timestamp + sequence). Enables range-scanned GC for snapshot and commitment stores, `load_latest` for tree state, and domain-level HMAC integrity. Already implemented: cursor-keyed storage in `SyncCommitmentStore` and `SnapshotStore`, `NO_CURSOR` sentinel, TTL-based retention. Pending: structured `Cursor` type with big-endian encoding, `load_latest` / `gc` store methods, domain-level HMAC. |
+
+### Consent Extension
+
+The consent extension feature adds lightweight PSD2 reconfirmation to
+the consent lifecycle. It is not a numbered RFC but is described in
+`.work/feat-consent-extension-yapily/design/solution-rfc.md`. Key
+additions: `ConsentFeature` enum (provider-agnostic capability
+discovery), `ExtendConsent` gRPC RPC, `DomainError::NotSupported` and
+`DomainError::ConsentFeatureNotSupported` error variants, and
+`consent.max_confirmation_age_secs` configuration key. Yapily UK OBIE
+consents automatically receive the `EXTENSION` feature flag.
 
 Together, these RFCs build a layered trust model: RFC-0002 provides
 efficient sync, RFC-0003 adds cryptographic commitment to sync results,

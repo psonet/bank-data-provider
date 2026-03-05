@@ -18,6 +18,7 @@ enum GrpcStatusCode {
   GRPC_STATUS_CODE_NOT_FOUND = 5;
   GRPC_STATUS_CODE_ALREADY_EXISTS = 6;
   GRPC_STATUS_CODE_FAILED_PRECONDITION = 9;
+  GRPC_STATUS_CODE_UNIMPLEMENTED = 12;
   GRPC_STATUS_CODE_INTERNAL = 13;
   GRPC_STATUS_CODE_UNAUTHENTICATED = 16;
 }
@@ -167,4 +168,34 @@ message InvalidRequestError {
   };
 
   string message = 1;
+}
+
+// Error returned when the requested operation is not supported by this provider.
+// Maps to gRPC UNIMPLEMENTED. Returned when no provider-level implementation
+// exists for the operation (distinct from ConsentFeatureNotSupportedError which
+// is consent-specific).
+message OperationNotSupportedError {
+  option (server_error) = {
+    error_code: OPERATION_ERROR_CODE_CUSTOM
+    is_retryable: false
+    grpc_status_code: GRPC_STATUS_CODE_UNIMPLEMENTED
+  };
+
+  string message = 1;
+}
+
+// Error returned when a specific consent does not support the requested feature.
+// Maps to gRPC FAILED_PRECONDITION. Distinct from OperationNotSupportedError:
+// this error is consent-level (the consent lacks the feature flag), not
+// provider-level (the provider has no implementation).
+// Clients should check Consent.features before calling feature-specific RPCs.
+message ConsentFeatureNotSupportedError {
+  option (server_error) = {
+    error_code: OPERATION_ERROR_CODE_CUSTOM
+    is_retryable: false
+    grpc_status_code: GRPC_STATUS_CODE_FAILED_PRECONDITION
+  };
+
+  string consent_id = 1;
+  string feature = 2;
 }
