@@ -24,5 +24,8 @@ tracing.workspace = true
 # Error handling
 thiserror.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [lints]
 workspace = true
