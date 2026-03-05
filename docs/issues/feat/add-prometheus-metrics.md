@@ -15,7 +15,7 @@ Added comprehensive Prometheus metrics collection across the BDP sync pipeline (
 
 The `bdp-metrics` crate defines a single `Metrics` struct that owns a `prometheus_client::Registry` and all 26 metric fields. Each pipeline stage receives `Arc<Metrics>` in its constructor and increments the relevant counters, observes histograms, and sets gauges during `load_changes`. The management HTTP server is spawned as a separate Tokio task on startup and calls `Metrics::update_runtime_metrics()` on each `/metrics` scrape to refresh process-level gauges from procfs (Linux) or `num_threads` (fallback).
 
-See `.work/feat/add-prometheus-metrics/design/solution-rfc.md` for full design details.
+Key architectural decisions and data flows are summarized below.
 
 ### Architecture
 
@@ -163,15 +163,15 @@ All new dependencies are permissively licensed and compatible with the project's
 
 **Verdict:** PASS
 
-Two formal review attempts were conducted.
+Three formal review attempts were conducted.
 
 **Attempt 1** identified 8 blocking issues: zero test coverage in server.rs, adapter.rs, prover.rs, and transaction.rs; commitment guard tests with no metric assertions; missing `process_uptime_seconds` and `process_cpu_seconds_total` fields; incorrect `/health` response format (`{"status":"ok"}`); and Yapily/Plaid provider metrics not instrumented. All 8 were resolved before attempt 2.
 
-**Attempt 2** found 2 remaining blocking issues: the `commitment_roots_transitions_total` assertion was missing from the commitment guard tests (B5-R), and Plaid was not instrumented (B8-R). Both were resolved. The attempt 2 report also carried 5 non-blocking warnings (W1–W5), all acknowledged.
+**Attempt 2** found 2 remaining blocking issues: the `commitment_roots_transitions_total` assertion was missing from the commitment guard tests (B5-R), and Plaid was not instrumented (B8-R). Both were resolved before attempt 3.
 
-**Final verification (post-attempt-2 fixes):** 386 tests passing, `cargo fmt --all -- --check` PASS, `cargo check --workspace` PASS, `cargo clippy --workspace` PASS with no new warnings.
+**Attempt 3** confirmed all blocking issues resolved. Verdict: **PASS**. 70 checks passed, 0 failed. 5 non-blocking warnings (W1–W5) acknowledged: internal field naming (W1), histogram bucket approximation (W2), pre-existing clippy warning (W3), health component keys (W4), attestation failure path untested (W5).
 
-See `.work/feat/add-prometheus-metrics/review/review-report.md` for the full attempt 2 report.
+**Final build verification:** 386 tests passing, `cargo fmt --all -- --check` PASS, `cargo check --workspace` PASS, `cargo clippy --workspace` PASS with no new warnings.
 
 ## Open Items
 
@@ -185,7 +185,8 @@ See `.work/feat/add-prometheus-metrics/review/review-report.md` for the full att
 
 ## References
 
-- Solution RFC: `.work/feat/add-prometheus-metrics/design/solution-rfc.md`
-- Security Assessment: `.work/feat/add-prometheus-metrics/design/security-assessment.md`
-- Legal Assessment: `.work/feat/add-prometheus-metrics/design/legal-assessment.md`
-- Review Report: `.work/feat/add-prometheus-metrics/review/review-report.md`
+Design artifacts were produced during development in the `.work/`
+directory (gitignored, not committed). All relevant information from
+those artifacts is summarized in the sections above. This document is
+the committed record of design decisions, assessments, and review
+results.

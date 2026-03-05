@@ -185,16 +185,22 @@ alternatives, recommendation (+ revision history if revised).
 |---|---|
 | **Model** | Sonnet |
 | **Tools** | Read, Write, Edit, Glob, Grep |
-| **Runs** | During implementation phase (after code changes) |
+| **Runs** | During implementation phase (after code changes) AND after final review PASS |
 
 **Responsibilities:**
 - Identifies which existing docs are affected by code changes (RFCs, README,
   `new-provider-guide.md`, `data-flow-and-classification.md`, doc comments).
 - Updates affected documents to be consistent with the new code.
 - Ensures doc comments exist on all new public items.
+- **Issue Summary (post-review PASS):** After the Reviewer produces a
+  PASS verdict, the Tech Writer generates the issue summary at
+  `docs/issues/<type>/<slug>.md` using the template at
+  `.ai-development/templates/issue-summary.md`. This is the final
+  documentation step before commit.
 
-**Input:** Implementation diff + Solution RFC.
-**Output:** Updated documentation files.
+**Input:** Implementation diff + Solution RFC + all design assessments +
+final review report.
+**Output:** Updated documentation files + `docs/issues/<type>/<slug>.md`.
 
 ---
 
@@ -281,6 +287,14 @@ document. Deviations are classified as:
   gate resolution.
 - After **N failed loops** (configurable, default 3): escalates to **Team
   Lead** who presents findings at the human gate.
+
+**Review-after-fix rule (MANDATORY):** After the Planner re-assigns
+fixes and the Coder/QA resolve all blocking issues, the Reviewer
+**MUST be re-invoked** for a fresh review attempt. The pipeline MUST
+NOT proceed to the Issue Summary step (or any subsequent step) while
+the latest review report has a FAIL verdict. Each fix cycle produces a
+new review attempt (incrementing the attempt counter). Only a PASS
+verdict unlocks the Issue Summary and commit steps.
 
 **Mandatory prerequisite:** Before performing ANY verification checks,
 the Reviewer MUST read ALL design documents in full:
@@ -479,8 +493,15 @@ All intermediate artifacts are saved under `.work/<type>/<slug>/`:
 The final issue summary is committed to the repository at:
 
 ```
-docs/issues/<type>/<issue-slug>.md   ← Issue Summary (step 12)
+docs/issues/<type>/<issue-slug>.md   ← Issue Summary (step 13)
 ```
+
+**`.work/` is gitignored.** Intermediate design artifacts are NOT
+committed. The issue summary at `docs/issues/<type>/<slug>.md` is the
+sole committed record of the design process. It MUST be self-contained
+— all relevant design decisions, assessment findings, and review
+results are summarized inline. The issue summary MUST NOT contain
+links or references to `.work/` paths.
 
 Templates for all artifacts are in `.ai-development/templates/`.
 
@@ -583,9 +604,21 @@ in the "Pipeline Flow - Feature Task" diagram above.
 | 9 | **QA** | write test requirements, write tests | `design/test-requirements.md`, test source files |
 | 10 | **Coder(s)** | implement (parallel if no file overlap), TDD loop with QA | code changes |
 | 11 | **Tech Writer** | update affected docs | doc file changes |
-| 12 | **Reviewer** | full review; on fail → Planner; after N fails → Gate #2 | `review/review-report.md` |
-| 13 | **Team Lead** | consolidate design artifacts into issue summary | `docs/issues/<type>/<slug>.md` |
+| 12 | **Reviewer** | full review; on FAIL → Planner (step 12a); after N fails → Gate #2 | `review/review-report.md` |
+| 12a | _Review-fix loop:_ **Planner** re-assigns fixes to **Coder/QA**, then **Reviewer** re-runs (back to step 12). This loop repeats until PASS or N failures. | — |
+| 13 | **Tech Writer** | generate issue summary from template (ONLY after Reviewer PASS) | `docs/issues/<type>/<slug>.md` |
 | 14 | **Team Lead** | commit all files including issue summary | git commit |
+
+**Step 12 → 13 gate:** The pipeline MUST NOT proceed from step 12 to
+step 13 unless the latest `review/review-report.md` has verdict PASS.
+A FAIL verdict always routes back through step 12a.
+
+**Step 13 rules:** The issue summary MUST be self-contained. It
+summarizes all design decisions, security/legal/devops assessments,
+test coverage, and review results inline. It MUST NOT contain links
+or references to `.work/` directory artifacts because `.work/` is
+gitignored. The issue summary is the only committed record of the
+design process.
 
 **Agents involved:** All 11.
 
@@ -661,11 +694,12 @@ graph TD
 | 4 | **Planner** | simple single-phase plan | `planning/implementation-plan.md` |
 | 5 | **QA** | write regression test | `design/test-requirements.md`, test source files |
 | 6 | **Coder** | fix code, TDD loop with QA | code changes |
-| 7 | **Reviewer** | review; on fail → Planner; after N fails → Gate #2 | `review/review-report.md` |
-| 8 | **Team Lead** | consolidate design artifacts into issue summary | `docs/issues/<type>/<slug>.md` |
-| 9 | **Team Lead** | commit | git commit |
+| 7 | **Reviewer** | review; on FAIL → Planner (step 7a); after N fails → Gate #2 | `review/review-report.md` |
+| 7a | _Review-fix loop:_ **Planner** re-assigns fixes, then **Reviewer** re-runs (back to step 7). Repeats until PASS or N failures. | — |
+| 8 | **Tech Writer** | generate issue summary from template (ONLY after Reviewer PASS) | `docs/issues/<type>/<slug>.md` |
+| 9 | **Team Lead** | commit all files including issue summary | git commit |
 
-**Agents involved:** Team Lead, Researcher, Planner, QA, Coder, Reviewer.
+**Agents involved:** Team Lead, Researcher, Planner, QA, Coder, Reviewer, Tech Writer.
 
 #### Bug Fix Stages (Complex — Architectural / Integration)
 
@@ -682,9 +716,10 @@ graph TD
 | 9 | **QA** | write regression + related tests | `design/test-requirements.md`, test source files |
 | 10 | **Coder** | fix code, TDD loop with QA | code changes |
 | 11 | **Tech Writer** | update affected docs | doc file changes |
-| 12 | **Reviewer** | full review; on fail → Planner; after N fails → Gate #2 | `review/review-report.md` |
-| 13 | **Team Lead** | consolidate design artifacts into issue summary | `docs/issues/<type>/<slug>.md` |
-| 14 | **Team Lead** | commit | git commit |
+| 12 | **Reviewer** | full review; on FAIL → Planner (step 12a); after N fails → Gate #2 | `review/review-report.md` |
+| 12a | _Review-fix loop:_ **Planner** re-assigns fixes, then **Reviewer** re-runs (back to step 12). Repeats until PASS or N failures. | — |
+| 13 | **Tech Writer** | generate issue summary from template (ONLY after Reviewer PASS) | `docs/issues/<type>/<slug>.md` |
+| 14 | **Team Lead** | commit all files including issue summary | git commit |
 
 **Agents involved:** All except those marked "✗" in the agent matrix below.
 
@@ -771,8 +806,9 @@ graph TD
 | 9 | **QA** | verify existing tests sufficient, write locking tests if gaps | `design/test-requirements.md`, test files |
 | 10 | **Coder** | refactor code, TDD loop with QA | source files |
 | 11 | **Tech Writer** | update affected docs | doc files |
-| 12 | **Reviewer** | strict review with baseline test/benchmark diff. On fail → Planner. After N fails → Gate #2 | `review/review-report.md` |
-| 13 | **Team Lead** | consolidate design artifacts into issue summary | `docs/issues/<type>/<slug>.md` |
+| 12 | **Reviewer** | strict review with baseline test/benchmark diff. On FAIL → Planner (step 12a). After N fails → Gate #2 | `review/review-report.md` |
+| 12a | _Review-fix loop:_ **Planner** re-assigns fixes, then **Reviewer** re-runs (back to step 12). Repeats until PASS or N failures. | — |
+| 13 | **Tech Writer** | generate issue summary from template (ONLY after Reviewer PASS) | `docs/issues/<type>/<slug>.md` |
 | 14 | **Team Lead** | commit all files including issue summary | git commit |
 
 **Agents involved:** Team Lead, Researcher, Solution Architect, Security,
