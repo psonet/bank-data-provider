@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use bdp_grpc::config::GrpcServerConfig;
+use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
 // ── Plaid environment ─────────────────────────────────────────────────
@@ -271,6 +272,19 @@ pub struct PlaidConfig {
     /// institution_id for pre-selecting the bank in Plaid Link.
     #[serde(default)]
     pub institution_mapping: HashMap<String, InstitutionMappingEntry>,
+
+    /// Management HTTP interface configuration (metrics + health).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// management {
+    ///     enabled = true
+    ///     port = 9090
+    /// }
+    /// ```
+    #[serde(default)]
+    pub management: ManagementConfig,
 }
 
 impl PlaidConfig {
@@ -478,6 +492,7 @@ mod tests {
             callback_url: callback_url.to_string(),
             webhook_url: webhook_url.map(String::from),
             institution_mapping: HashMap::new(),
+            management: ManagementConfig::default(),
         }
     }
 
@@ -551,6 +566,7 @@ mod tests {
             callback_url: "https://example.com/callback".to_string(),
             webhook_url: None,
             institution_mapping: HashMap::new(),
+            management: ManagementConfig::default(),
         };
 
         let debug = format!("{config:?}");

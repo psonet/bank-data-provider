@@ -9,10 +9,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
+
+use bdp_metrics::{Metrics, ProviderOpLabel, ProviderReasonLabel};
 
 use bdp_integration::account::Account;
 use bdp_integration::consent::{
@@ -179,6 +182,7 @@ pub struct PlaidIntegration {
     client: Arc<PlaidClient>,
     config: PlaidConfig,
     institution_mapping: Arc<InstitutionMapping>,
+    metrics: Arc<Metrics>,
 }
 
 impl PlaidIntegration {
@@ -187,11 +191,13 @@ impl PlaidIntegration {
         client: Arc<PlaidClient>,
         config: PlaidConfig,
         institution_mapping: Arc<InstitutionMapping>,
+        metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             client,
             config,
             institution_mapping,
+            metrics,
         }
     }
 }
@@ -463,13 +469,39 @@ impl AccountIntegration for PlaidIntegration {
         consent_token: &str,
     ) -> impl std::future::Future<Output = Result<Vec<Account>, DomainError>> + Send {
         let client = Arc::clone(&self.client);
+        let metrics = Arc::clone(&self.metrics);
         let consent_token = consent_token.to_string();
 
         async move {
-            let response = client
-                .accounts_get(&consent_token)
-                .await
-                .map_err(plaid_to_domain)?;
+            let op_label = ProviderOpLabel {
+                provider: "plaid".into(),
+                operation: "list_accounts".into(),
+            };
+            metrics
+                .provider_api_calls_total
+                .get_or_create(&op_label)
+                .inc();
+            let start = Instant::now();
+
+            let result = client.accounts_get(&consent_token).await;
+            let elapsed = start.elapsed().as_secs_f64();
+            metrics
+                .provider_api_latency_seconds
+                .get_or_create(&op_label)
+                .observe(elapsed);
+
+            let response = result.map_err(|e| {
+                if e.to_string().contains("401") || e.to_string().contains("403") {
+                    metrics
+                        .provider_auth_failures_total
+                        .get_or_create(&ProviderReasonLabel {
+                            provider: "plaid".into(),
+                            reason: "token_rejected".into(),
+                        })
+                        .inc();
+                }
+                plaid_to_domain(e)
+            })?;
 
             let accounts = response
                 .accounts
@@ -505,6 +537,7 @@ impl TransactionSyncIntegration for PlaidIntegration {
         Output = Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>,
     > + Send {
         let client = Arc::clone(&self.client);
+        let metrics = Arc::clone(&self.metrics);
         let consent_id = consent_id.to_string();
         let account_id = account_id.to_string();
         let consent_token = consent_token.to_string();
@@ -521,23 +554,47 @@ impl TransactionSyncIntegration for PlaidIntegration {
                 });
             }
 
+            let op_label = ProviderOpLabel {
+                provider: "plaid".into(),
+                operation: "load_changes".into(),
+            };
+            metrics
+                .provider_api_calls_total
+                .get_or_create(&op_label)
+                .inc();
+            let api_start = Instant::now();
+
             // Call Plaid /transactions/sync
-            let sync_response = client
+            let sync_result = client
                 .transactions_sync(
                     &consent_token,
                     batch_info.plaid_cursor.as_deref(),
                     Some(SYNC_PAGE_COUNT),
                 )
-                .await
-                .map_err(|e| {
-                    if e.is_item_login_required() {
-                        DomainError::ReauthenticationRequired {
-                            consent_id: consent_id.clone(),
-                        }
-                    } else {
-                        plaid_to_domain(e)
+                .await;
+
+            let api_elapsed = api_start.elapsed().as_secs_f64();
+            metrics
+                .provider_api_latency_seconds
+                .get_or_create(&op_label)
+                .observe(api_elapsed);
+
+            let sync_response = sync_result.map_err(|e| {
+                if e.is_item_login_required() {
+                    metrics
+                        .provider_auth_failures_total
+                        .get_or_create(&ProviderReasonLabel {
+                            provider: "plaid".into(),
+                            reason: "item_login_required".into(),
+                        })
+                        .inc();
+                    DomainError::ReauthenticationRequired {
+                        consent_id: consent_id.clone(),
                     }
-                })?;
+                } else {
+                    plaid_to_domain(e)
+                }
+            })?;
 
             debug!(
                 added = sync_response.added.len(),
@@ -590,6 +647,7 @@ impl TransactionSyncIntegration for PlaidIntegration {
                     &consent_id,
                     &account_id,
                 );
+                metrics.provider_cursor_transitions_total.inc();
                 BatchLoadingState::Finished(cursor_state.encode())
             };
 
@@ -701,6 +759,7 @@ pub(crate) fn plaid_to_domain(err: PlaidError) -> DomainError {
 mod tests {
     use super::*;
     use crate::client::PersonalFinanceCategory;
+    use bdp_metrics::ManagementConfig;
 
     /// Create a test PlaidTransaction with sensible defaults.
     fn make_tx(id: &str, amount: f64, pending: bool) -> PlaidTransaction {
@@ -927,6 +986,7 @@ mod tests {
             callback_url: "https://example.com/callback".into(),
             webhook_url: None,
             institution_mapping: HashMap::new(),
+            management: ManagementConfig::default(),
         };
 
         let debug_output = format!("{config:?}");
@@ -979,6 +1039,7 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             institution_mapping: HashMap::new(),
+            management: ManagementConfig::default(),
         };
 
         let mut mapping_entries = HashMap::new();
@@ -991,7 +1052,12 @@ mod tests {
         );
         let institution_mapping = Arc::new(InstitutionMapping::new(mapping_entries));
 
-        let integration = PlaidIntegration::new(client, config, institution_mapping);
+        let integration = PlaidIntegration::new(
+            client,
+            config,
+            institution_mapping,
+            Arc::new(Metrics::new()),
+        );
 
         // Act: initialize consent for a mapped BIC
         let result = integration
@@ -1047,6 +1113,7 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             institution_mapping: HashMap::new(),
+            management: ManagementConfig::default(),
         };
 
         let mut mapping_entries = HashMap::new();
@@ -1059,7 +1126,12 @@ mod tests {
         );
         let institution_mapping = Arc::new(InstitutionMapping::new(mapping_entries));
 
-        let integration = PlaidIntegration::new(client, config, institution_mapping);
+        let integration = PlaidIntegration::new(
+            client,
+            config,
+            institution_mapping,
+            Arc::new(Metrics::new()),
+        );
 
         // Act: try to initialize with a BIC not in the mapping
         let result = integration

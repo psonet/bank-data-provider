@@ -6,6 +6,7 @@
 //! and data generation parameters.
 
 use bdp_grpc::config::GrpcServerConfig;
+use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
 /// Configuration for the store backend.
@@ -105,6 +106,19 @@ pub struct FakeConfig {
     /// Data generation configuration.
     #[serde(default)]
     pub generation: DataGenerationConfig,
+
+    /// Management HTTP interface configuration (metrics + health).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// management {
+    ///     enabled = true
+    ///     port = 9090
+    /// }
+    /// ```
+    #[serde(default)]
+    pub management: ManagementConfig,
 }
 
 /// Configuration for fake data generation.

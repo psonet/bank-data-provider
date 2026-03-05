@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::integration::InstitutionEntry;
 use bdp_grpc::config::GrpcServerConfig;
+use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
 /// Configuration for the store backend.
@@ -127,6 +128,19 @@ pub struct YapilyConfig {
     /// ```
     #[serde(default)]
     pub institutions: HashMap<String, InstitutionEntry>,
+
+    /// Management HTTP interface configuration (metrics + health).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// management {
+    ///     enabled = true
+    ///     port = 9090
+    /// }
+    /// ```
+    #[serde(default)]
+    pub management: ManagementConfig,
 }
 
 // ── Mutability strategy ────────────────────────────────────────────────

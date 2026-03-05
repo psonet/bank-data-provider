@@ -14,11 +14,14 @@ pub mod data_store;
 pub mod generator;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
+
+use bdp_metrics::{Metrics, ProviderOpLabel};
 
 use bdp_core::account::Account;
 use bdp_core::consent::{
@@ -122,15 +125,20 @@ pub struct FakeIntegration {
     consent_listen_address: String,
     bank_name: String,
     supported_banks: Vec<String>,
+    /// Shared metrics collector for provider-level instrumentation.
+    metrics: Arc<Metrics>,
 }
 
 impl FakeIntegration {
+    /// Create a new fake integration with the given data store, generation
+    /// config, listen address, bank name, supported banks, and metrics collector.
     pub fn new(
         data_store: Arc<FakeBankDataStore>,
         generation_config: DataGenerationConfig,
         consent_listen_address: String,
         bank_name: String,
         supported_banks: Vec<String>,
+        metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             data_store,
@@ -138,6 +146,7 @@ impl FakeIntegration {
             consent_listen_address,
             bank_name,
             supported_banks,
+            metrics,
         }
     }
 
@@ -295,6 +304,15 @@ impl TransactionIntegration for FakeIntegration {
         consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<DataBatch<FakeBatchInfo, Self::Summary>, DomainError> {
+        let api_start = Instant::now();
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&ProviderOpLabel {
+                provider: "fake".to_string(),
+                operation: "load_batch".to_string(),
+            })
+            .inc();
+
         let batch_info = options.batch_info;
         let end_timestamp = options.end_timestamp;
 
@@ -363,8 +381,17 @@ impl TransactionIntegration for FakeIntegration {
             })
         } else {
             let cursor = FakeCursorState { end_timestamp }.encode();
+            self.metrics.provider_cursor_transitions_total.inc();
             BatchLoadingState::Finished(cursor)
         };
+
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&ProviderOpLabel {
+                provider: "fake".to_string(),
+                operation: "load_batch".to_string(),
+            })
+            .observe(api_start.elapsed().as_secs_f64());
 
         Ok(DataBatch {
             transactions: domain_transactions,
@@ -377,6 +404,15 @@ impl TransactionIntegration for FakeIntegration {
 
 impl AccountIntegration for FakeIntegration {
     async fn list_accounts(&self, consent_token: &str) -> Result<Vec<Account>, DomainError> {
+        let api_start = Instant::now();
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&ProviderOpLabel {
+                provider: "fake".to_string(),
+                operation: "list_accounts".to_string(),
+            })
+            .inc();
+
         self.ensure_data_generated(consent_token)?;
 
         let accounts = self
@@ -386,6 +422,14 @@ impl AccountIntegration for FakeIntegration {
                 message: format!("Failed to load accounts: {}", e),
             })?
             .unwrap_or_default();
+
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&ProviderOpLabel {
+                provider: "fake".to_string(),
+                operation: "list_accounts".to_string(),
+            })
+            .observe(api_start.elapsed().as_secs_f64());
 
         info!(
             consent_token,
@@ -453,12 +497,14 @@ mod tests {
     fn temp_integration() -> (FakeIntegration, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let data_store = Arc::new(FakeBankDataStore::open(dir.path()).unwrap());
+        let metrics = Arc::new(Metrics::new());
         let integration = FakeIntegration::new(
             data_store,
             test_config(),
             "[::1]:8081".to_string(),
             "Test Bank".to_string(),
             vec![],
+            metrics,
         );
         (integration, dir)
     }
@@ -580,12 +626,14 @@ mod tests {
     async fn test_supported_banks_filter() {
         let dir = tempfile::tempdir().unwrap();
         let data_store = Arc::new(FakeBankDataStore::open(dir.path()).unwrap());
+        let metrics = Arc::new(Metrics::new());
         let integration = FakeIntegration::new(
             data_store,
             test_config(),
             "[::1]:8081".to_string(),
             "Test Bank".to_string(),
             vec!["bank-1".to_string(), "bank-2".to_string()],
+            metrics,
         );
 
         // Supported bank should work

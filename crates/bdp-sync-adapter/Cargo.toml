@@ -25,6 +25,7 @@ hex.workspace = true
 
 # Observability
 tracing.workspace = true
+bdp-metrics.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

@@ -18,8 +18,11 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tracing::{info, warn};
+
+use bdp_metrics::Metrics;
 
 use crate::store::SyncCommitmentStore;
 use crate::{
@@ -104,14 +107,18 @@ impl<BI: BatchInfo, T: SyncCommitment + SyncCommitmentState> BatchInfo
 pub struct TransactionSyncCommitment<B, SS, T: SyncCommitment + SyncCommitmentState> {
     inner: Arc<B>,
     sync_state_store: Arc<SS>,
+    metrics: Arc<Metrics>,
     _tree: std::marker::PhantomData<T>,
 }
 
 impl<B, SS, T: SyncCommitment + SyncCommitmentState> TransactionSyncCommitment<B, SS, T> {
-    pub fn new(inner: Arc<B>, sync_state_store: Arc<SS>) -> Self {
+    /// Create a new commitment enrichment stage wrapping the given pipeline
+    /// and sync state store.
+    pub fn new(inner: Arc<B>, sync_state_store: Arc<SS>, metrics: Arc<Metrics>) -> Self {
         Self {
             inner,
             sync_state_store,
+            metrics,
             _tree: std::marker::PhantomData,
         }
     }
@@ -135,6 +142,7 @@ where
         consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        let start = Instant::now();
         let mut commitment_info = options.batch_info;
 
         // Lazy-initialise tree on first call, loading from cursor-keyed store.
@@ -241,16 +249,30 @@ where
 
         let proved_changes = proved_changes?;
 
+        // Record batch metric
+        self.metrics.commitment_batches_total.inc();
+
         match inner_batch.state {
-            BatchLoadingState::HasMore(next_inner_bi) => Ok(ChangeBatch {
-                changes: proved_changes,
-                state: BatchLoadingState::HasMore(CommitmentBatchInfo {
-                    inner: next_inner_bi,
-                    incoming_cursor: commitment_info.incoming_cursor,
-                    tree: commitment_info.tree,
-                    prev_commitment_root: commitment_info.prev_commitment_root,
-                }),
-            }),
+            BatchLoadingState::HasMore(next_inner_bi) => {
+                // Update tree size gauge
+                #[allow(clippy::cast_possible_wrap)]
+                self.metrics.commitment_tree_size.set(tree.len() as i64);
+
+                let duration = start.elapsed().as_secs_f64();
+                self.metrics
+                    .commitment_load_duration_seconds
+                    .observe(duration);
+
+                Ok(ChangeBatch {
+                    changes: proved_changes,
+                    state: BatchLoadingState::HasMore(CommitmentBatchInfo {
+                        inner: next_inner_bi,
+                        incoming_cursor: commitment_info.incoming_cursor,
+                        tree: commitment_info.tree,
+                        prev_commitment_root: commitment_info.prev_commitment_root,
+                    }),
+                })
+            }
             BatchLoadingState::Finished(cursor) => {
                 let state = tree.to_state();
                 let commitment_root = tree.root();
@@ -273,6 +295,16 @@ where
                     prev_commitment_root = hex::encode(prev_commitment_root.as_ref()),
                     "Commitment state persisted",
                 );
+
+                // Record commitment root transition and tree size
+                self.metrics.commitment_roots_transitions_total.inc();
+                #[allow(clippy::cast_possible_wrap)]
+                self.metrics.commitment_tree_size.set(tree.len() as i64);
+
+                let duration = start.elapsed().as_secs_f64();
+                self.metrics
+                    .commitment_load_duration_seconds
+                    .observe(duration);
 
                 let summary = BatchCommitment {
                     next_cursor: cursor,

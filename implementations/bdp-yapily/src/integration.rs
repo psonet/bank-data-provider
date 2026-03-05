@@ -8,10 +8,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tracing::{debug, info, warn};
 
 use chrono::{DateTime, Utc};
+
+use bdp_metrics::{Metrics, ProviderOpLabel, ProviderReasonLabel};
 
 use crate::client::{self, YapilyClient};
 use crate::config::{MutabilityConfig, MutabilityStrategy};
@@ -126,20 +129,26 @@ pub struct YapilyIntegration {
     callback_url: String,
     /// Configured strategy for determining transaction mutability.
     mutability_config: MutabilityConfig,
+    /// Shared metrics collector for provider-level instrumentation.
+    metrics: Arc<Metrics>,
 }
 
 impl YapilyIntegration {
+    /// Create a new Yapily integration with the given API client, institution
+    /// mapping, callback URL, mutability config, and metrics collector.
     pub fn new(
         client: Arc<YapilyClient>,
         institution_mapping: Arc<InstitutionMapping>,
         callback_url: String,
         mutability_config: MutabilityConfig,
+        metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             client,
             institution_mapping,
             callback_url,
             mutability_config,
+            metrics,
         }
     }
 }
@@ -590,6 +599,15 @@ impl TransactionIntegration for YapilyIntegration {
             "Yapily list_transactions request",
         );
 
+        let api_start = Instant::now();
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&ProviderOpLabel {
+                provider: "yapily".to_string(),
+                operation: "load_batch".to_string(),
+            })
+            .inc();
+
         let result = self
             .client
             .list_transactions(
@@ -604,7 +622,37 @@ impl TransactionIntegration for YapilyIntegration {
             )
             .await
             .map_err(|e| {
+                self.metrics
+                    .provider_api_latency_seconds
+                    .get_or_create(&ProviderOpLabel {
+                        provider: "yapily".to_string(),
+                        operation: "load_batch".to_string(),
+                    })
+                    .observe(api_start.elapsed().as_secs_f64());
+
                 warn!(consent_id, account_id, error = %e, "Yapily list transactions API call failed");
+                match &e {
+                    crate::client::YapilyError::NotFound { .. } => {
+                        self.metrics
+                            .provider_auth_failures_total
+                            .get_or_create(&ProviderReasonLabel {
+                                provider: "yapily".to_string(),
+                                reason: "not_found".to_string(),
+                            })
+                            .inc();
+                    }
+                    crate::client::YapilyError::Api { message } => {
+                        if message.contains("401") || message.contains("403") {
+                            self.metrics
+                                .provider_auth_failures_total
+                                .get_or_create(&ProviderReasonLabel {
+                                    provider: "yapily".to_string(),
+                                    reason: "token_rejected".to_string(),
+                                })
+                                .inc();
+                        }
+                    }
+                }
                 match e {
                     crate::client::YapilyError::NotFound { .. } => {
                         DomainError::ConsentNotFound {
@@ -616,6 +664,14 @@ impl TransactionIntegration for YapilyIntegration {
                     }
                 }
             })?;
+
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&ProviderOpLabel {
+                provider: "yapily".to_string(),
+                operation: "load_batch".to_string(),
+            })
+            .observe(api_start.elapsed().as_secs_f64());
 
         let returned_count = result.transactions.len() as u32;
         let next_offset = offset + returned_count;
@@ -718,6 +774,8 @@ impl TransactionIntegration for YapilyIntegration {
 
             let cursor = cursor_state.encode();
 
+            self.metrics.provider_cursor_transitions_total.inc();
+
             BatchLoadingState::Finished(cursor)
         };
 
@@ -738,12 +796,40 @@ impl AccountIntegration for YapilyIntegration {
     async fn list_accounts(&self, consent_token: &str) -> Result<Vec<Account>, DomainError> {
         debug!("Fetching accounts from Yapily API");
 
+        let api_start = Instant::now();
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&ProviderOpLabel {
+                provider: "yapily".to_string(),
+                operation: "list_accounts".to_string(),
+            })
+            .inc();
+
         let yapily_accounts = self
             .client
             .list_accounts(consent_token)
             .await
             .map_err(|e| {
+                self.metrics
+                    .provider_api_latency_seconds
+                    .get_or_create(&ProviderOpLabel {
+                        provider: "yapily".to_string(),
+                        operation: "list_accounts".to_string(),
+                    })
+                    .observe(api_start.elapsed().as_secs_f64());
+
                 warn!(error = %e, "Yapily list accounts API call failed");
+                if let crate::client::YapilyError::Api { ref message } = e {
+                    if message.contains("401") || message.contains("403") {
+                        self.metrics
+                            .provider_auth_failures_total
+                            .get_or_create(&ProviderReasonLabel {
+                                provider: "yapily".to_string(),
+                                reason: "token_rejected".to_string(),
+                            })
+                            .inc();
+                    }
+                }
                 match e {
                     crate::client::YapilyError::NotFound { message } => {
                         DomainError::ProviderError { message }
@@ -753,6 +839,14 @@ impl AccountIntegration for YapilyIntegration {
                     }
                 }
             })?;
+
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&ProviderOpLabel {
+                provider: "yapily".to_string(),
+                operation: "list_accounts".to_string(),
+            })
+            .observe(api_start.elapsed().as_secs_f64());
 
         debug!(count = yapily_accounts.len(), "Yapily accounts fetched");
 
@@ -895,11 +989,13 @@ mod tests {
             backend.namespace("pending_index"),
         ));
         let callback_url = format!("{}/callback", server.uri());
+        let metrics = Arc::new(bdp_metrics::Metrics::new());
         let integration = Arc::new(YapilyIntegration::new(
             client,
             mapping,
             callback_url,
             MutabilityConfig::default(),
+            metrics,
         ));
         let consent_service = Arc::new(ConsentServiceOrchestrator::new(
             integration.clone(),
