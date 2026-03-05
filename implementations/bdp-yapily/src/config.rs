@@ -300,3 +300,113 @@ fn default_commitment_retention_days() -> u32 {
 fn default_sealing_key() -> String {
     "0000000000000000000000000000000000000000000000000000000000000000".to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hocon::HoconLoader;
+
+    #[test]
+    fn test_parse_sealing_key_valid_hex() {
+        let tee = TeeConfig {
+            sealing_key: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+                .to_string(),
+        };
+        let key = tee.parse_sealing_key();
+        assert_eq!(
+            key,
+            [
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+                0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+                0x1d, 0x1e, 0x1f, 0x20,
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid tee.sealing_key hex")]
+    fn test_parse_sealing_key_invalid_hex() {
+        let tee = TeeConfig {
+            sealing_key: "not-valid-hex-chars!!".to_string(),
+        };
+        tee.parse_sealing_key();
+    }
+
+    #[test]
+    #[should_panic(expected = "must be exactly 32 bytes")]
+    fn test_parse_sealing_key_wrong_length() {
+        // 16 bytes (32 hex chars) instead of 32 bytes (64 hex chars).
+        let tee = TeeConfig {
+            sealing_key: "0102030405060708090a0b0c0d0e0f10".to_string(),
+        };
+        tee.parse_sealing_key();
+    }
+
+    #[test]
+    fn test_config_deserialization() {
+        let hocon_str = r#"
+            yapily {
+                api_key = "test-key"
+                api_secret = "test-secret"
+                callback_url = "https://example.com/callback"
+
+                grpc {
+                    host = "0.0.0.0"
+                    port = 9090
+                }
+
+                store {
+                    type = "inmemory"
+                }
+
+                commitment {
+                    retention_days = 14
+                }
+
+                tee {
+                    sealing_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+
+                callback_listen_address = "0.0.0.0:8082"
+
+                mutability {
+                    strategy = "pending_only"
+                    immutable_after_days = 15
+                }
+
+                institutions {
+                    "my-bank" {
+                        institution_id = "modelo-sandbox"
+                        country_code = "GB"
+                    }
+                }
+            }
+        "#;
+
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(hocon_str)
+            .expect("failed to parse HOCON")
+            .resolve()
+            .expect("failed to resolve config");
+
+        let config = root.yapily;
+        assert_eq!(config.api_key, "test-key");
+        assert_eq!(config.api_secret, "test-secret");
+        assert_eq!(config.callback_url, "https://example.com/callback");
+        assert_eq!(config.grpc.host, "0.0.0.0");
+        assert_eq!(config.grpc.port, 9090);
+        assert!(matches!(config.store, StoreConfig::InMemory));
+        assert_eq!(config.commitment.retention_days, 14);
+        assert_eq!(
+            config.tee.sealing_key,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(config.callback_listen_address, "0.0.0.0:8082");
+        assert_eq!(config.mutability.strategy, MutabilityStrategy::PendingOnly);
+        assert_eq!(config.mutability.immutable_after_days, 15);
+        assert_eq!(config.institutions.len(), 1);
+        let bank = config.institutions.get("my-bank").unwrap();
+        assert_eq!(bank.institution_id, "modelo-sandbox");
+        assert_eq!(bank.country_code, "GB");
+    }
+}
