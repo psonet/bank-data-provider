@@ -1,9 +1,11 @@
 /target
 .idea
+/.serena/
 .DS_Store
 .config
 .store
 .work
+fake-bank-data-provider.conf
 
 # AI Rules - Generated Files
 /.agents/commands/*-ai-rules.md
