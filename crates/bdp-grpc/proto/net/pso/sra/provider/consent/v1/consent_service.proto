@@ -55,6 +55,29 @@ service ConsentService {
       ]
     };
   }
+
+  // Extends a consent's reconfirmation deadline without requiring full SCA re-authentication.
+  //
+  // Only available for UK OBIE consents (Yapily). Clients should check
+  // Consent.features for CONSENT_FEATURE_EXTENSION before calling this method.
+  //
+  // The caller must supply user_confirmed_at attesting when the PSU confirmed
+  // continued access (PSD2 RTS Article 10 compliance).
+  //
+  // Returns FAILED_PRECONDITION with ConsentFeatureNotSupportedError if the consent
+  // does not have the Extension feature flag. Clients receiving this error should
+  // route to RecoverConsent instead (full SCA re-authentication).
+  rpc ExtendConsent(ExtendConsentRequest) returns (ExtendConsentResponse) {
+    option (net.pso.sra.provider.common.v1.method_errors) = {
+      errors: [
+        { grpc_code: GRPC_STATUS_CODE_NOT_FOUND, error_type: "net.pso.sra.provider.common.v1.ConsentNotFoundError" },
+        { grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION, error_type: "net.pso.sra.provider.common.v1.InvalidConsentStatus" },
+        { grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION, error_type: "net.pso.sra.provider.common.v1.ConsentFeatureNotSupportedError" },
+        { grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT, error_type: "net.pso.sra.provider.common.v1.InvalidRequestError" },
+        { grpc_code: GRPC_STATUS_CODE_UNIMPLEMENTED, error_type: "net.pso.sra.provider.common.v1.OperationNotSupportedError" }
+      ]
+    };
+  }
 }
 
 message InitializeConsentRequest {
@@ -117,4 +140,22 @@ message RecoverConsentResponse {
   string authorization_url = 2;
   // Authorization URL expiration timestamp.
   optional google.protobuf.Timestamp url_expiration = 3;
+}
+
+message ExtendConsentRequest {
+  // Internal provider-specific consent ID.
+  string consent_id = 1;
+  // Timestamp attesting when the PSU confirmed continued access.
+  // Required for PSD2 RTS Article 10 SCA reconfirmation compliance.
+  // Must not be older than the server's max_confirmation_age_secs config
+  // (default 300 seconds) and must not be more than 30 seconds in the future.
+  google.protobuf.Timestamp user_confirmed_at = 2;
+}
+
+message ExtendConsentResponse {
+  // Internal provider-specific consent ID.
+  string consent_id = 1;
+  // Updated reconfirmation deadline. May be absent if the provider
+  // does not return this field.
+  optional google.protobuf.Timestamp reconfirm_by = 2;
 }

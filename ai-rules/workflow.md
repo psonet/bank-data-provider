@@ -5,6 +5,35 @@ alwaysApply: true
 
 # Development Workflow
 
+## AI Workflow Protocol
+
+**MANDATORY**: Every AI session that involves code changes MUST follow
+these steps in order before writing any code:
+
+1. **Create a branch** following the Branch Naming convention below.
+   Determine the correct prefix (`feat/`, `fix/`, `refactor/`, etc.)
+   based on the task and create the branch from `main`:
+   ```bash
+   git checkout -b <prefix>/<kebab-case-description>
+   ```
+   If running in a worktree, the branch was already created by
+   `claude --worktree <prefix>/<description>`.
+
+2. **Regenerate AI rules** by running:
+   ```bash
+   ai-rules generate
+   ```
+   This ensures `CLAUDE.md` and all agent rule files are up-to-date
+   with the latest source rules in `ai-rules/`.
+   Requires the `ai-rules` CLI to be installed (see project README).
+
+3. **Read and follow the generated rules**. After generation, re-read
+   any rules relevant to the current task (architecture, coding
+   standards, crypto safety, etc.) before making changes.
+
+Do **not** skip or reorder these steps. No code changes may begin
+until the branch exists and the rules have been regenerated.
+
 ## Build Commands
 
 | Command | Purpose |

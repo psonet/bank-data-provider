@@ -312,3 +312,190 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use chrono::Utc;
+
+    use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
+    use bdp_core::integration::error::DomainError;
+    use bdp_kv_store::NamespaceConfig;
+    use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
+    use bdp_store::ConsentStoreKv;
+
+    use crate::integration::{ConsentCallbackParams, YapilyProviderData};
+
+    type TestStore = ConsentStoreKv<InMemoryNamespace>;
+
+    /// Create an in-memory consent store for tests.
+    fn make_store() -> TestStore {
+        let backend = InMemoryBackend::open(&[
+            NamespaceConfig::new("consent_records"),
+            NamespaceConfig::new("pending_index"),
+        ]);
+        ConsentStoreKv::new(
+            backend.namespace("consent_records"),
+            backend.namespace("pending_index"),
+        )
+    }
+
+    /// Create a consent record in AwaitingAuthorization status.
+    fn make_pending_record(
+        consent_id: &str,
+        application_user_id: &str,
+    ) -> ConsentRecord<YapilyProviderData> {
+        ConsentRecord {
+            consent_id: consent_id.to_string(),
+            bank_id: "test-bank".to_string(),
+            installation_id: "inst-1".to_string(),
+            status: ConsentRecordStatus::AwaitingAuthorization,
+            redirect_url: "https://app.example.com/done".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "yapily-uuid-1".to_string(),
+                yapily_consent_request_id: Some("req-1".to_string()),
+                yapily_consent_id: None,
+                application_user_id: application_user_id.to_string(),
+                institution_id: "modelo-sandbox".to_string(),
+                authorization_url: Some("https://bank.example.com/auth".to_string()),
+                consent_token: None,
+                oauth_state: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Build a successful callback params with a consent token.
+    fn make_success_params(application_user_id: &str) -> ConsentCallbackParams {
+        ConsentCallbackParams {
+            consent_token: "consent-token-abc".to_string(),
+            application_user_id: application_user_id.to_string(),
+            user_uuid: Some("user-uuid-1".to_string()),
+            institution: Some("modelo-sandbox".to_string()),
+            error_source: None,
+            consent_id: Some("yapily-consent-id-1".to_string()),
+            consent_request_id: Some("req-1".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_successful_authorization_callback() {
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-1", "app-user-1");
+        ConsentStore::<YapilyProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let handler = YapilyCallbackHandler::new(store.clone());
+        let params = make_success_params("app-user-1");
+        let result = handler.process_callback(params).await.unwrap();
+
+        assert_eq!(result.consent_id, "consent-1");
+        assert!(result.bank_error.is_none());
+        assert_eq!(
+            result.redirect_url.as_deref(),
+            Some("https://app.example.com/done")
+        );
+
+        // Verify the consent is now Authorized with the correct data.
+        let updated: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("consent-1").await.unwrap().unwrap();
+        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(
+            updated.provider_data.consent_token.as_deref(),
+            Some("consent-token-abc"),
+        );
+        assert_eq!(
+            updated.provider_data.yapily_consent_id.as_deref(),
+            Some("yapily-consent-id-1"),
+        );
+    }
+
+    #[tokio::test]
+    async fn test_error_callback_sets_error_status() {
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-err", "app-user-err");
+        ConsentStore::<YapilyProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let handler = YapilyCallbackHandler::new(store.clone());
+        let params = ConsentCallbackParams {
+            consent_token: String::new(),
+            application_user_id: "app-user-err".to_string(),
+            user_uuid: None,
+            institution: None,
+            error_source: Some("USER_CANCELLED".to_string()),
+            consent_id: None,
+            consent_request_id: None,
+        };
+
+        let result = handler.process_callback(params).await.unwrap();
+
+        // The result should indicate a bank error.
+        assert!(result.bank_error.is_some());
+        assert_eq!(result.bank_error.as_deref(), Some("USER_CANCELLED"));
+
+        // The consent should be in Error state.
+        let updated: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("consent-err").await.unwrap().unwrap();
+        assert_eq!(updated.status, ConsentRecordStatus::Error);
+        assert!(updated.error_detail.is_some());
+        assert!(
+            updated.error_detail.unwrap().contains("USER_CANCELLED"),
+            "error_detail should contain the error source"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_missing_consent_returns_not_found() {
+        let store = Arc::new(make_store());
+        // Do not pre-populate any consent record.
+
+        let handler = YapilyCallbackHandler::new(store);
+        let params = make_success_params("nonexistent-user");
+        let result = handler.process_callback(params).await;
+
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DomainError::ConsentNotFound { .. } => {}
+            other => panic!("Expected ConsentNotFound, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_invalid_consent_status_returns_error() {
+        let store = Arc::new(make_store());
+        // Create a consent that is already Authorized (not AwaitingAuthorization).
+        let mut record = make_pending_record("consent-auth", "app-user-auth");
+        record.status = ConsentRecordStatus::Authorized;
+        record.provider_data.consent_token = Some("old-token".to_string());
+        // Save directly to records store (bypass pending index logic by saving
+        // as AwaitingAuthorization first, then updating).
+        let pending_record = make_pending_record("consent-auth", "app-user-auth");
+        ConsentStore::<YapilyProviderData>::save(&*store, pending_record)
+            .await
+            .unwrap();
+        let mut to_update: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("consent-auth").await.unwrap().unwrap();
+        to_update.status = ConsentRecordStatus::Authorized;
+        to_update.provider_data.consent_token = Some("old-token".to_string());
+        store.update(to_update).await.unwrap();
+
+        let handler = YapilyCallbackHandler::new(store);
+        let params = make_success_params("app-user-auth");
+        let result = handler.process_callback(params).await;
+
+        // The find_by predicate filters on AwaitingAuthorization, so this
+        // should result in ConsentNotFound (not InvalidConsentStatus) because
+        // the predicate won't match the Authorized record.
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DomainError::ConsentNotFound { .. } => {}
+            other => panic!("Expected ConsentNotFound, got: {other:?}"),
+        }
+    }
+}

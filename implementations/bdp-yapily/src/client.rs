@@ -28,6 +28,13 @@ pub enum YapilyError {
     /// The requested resource was not found at Yapily (HTTP 404).
     #[error("{message}")]
     NotFound { message: String },
+    /// The consent type does not support this operation (HTTP 400 heuristic).
+    ///
+    /// Returned when Yapily responds with 400 and the error body indicates
+    /// the consent type does not support extension (e.g. EU PSD2 consents).
+    /// The message uses a fixed template; raw error text is only logged.
+    #[error("{message}")]
+    ConsentTypeInvalid { message: String },
     /// Any other API or communication error.
     #[error("{message}")]
     Api { message: String },
@@ -698,6 +705,85 @@ impl YapilyClient {
             institution_id: consent.institution_id,
         })
     }
+
+    /// Extend a consent's reconfirmation deadline.
+    ///
+    /// Calls `POST /consents/{consentId}/extend` (beta, `x-beta: true`).
+    ///
+    /// # Errors
+    ///
+    /// - [`YapilyError::NotFound`] if the consent does not exist at Yapily (404).
+    /// - [`YapilyError::ConsentTypeInvalid`] if Yapily rejects the request with 400
+    ///   indicating the consent type does not support extension.
+    /// - [`YapilyError::Api`] for all other failures.
+    pub async fn extend_consent(
+        &self,
+        yapily_consent_id: &str,
+        user_confirmed_at: DateTime<Utc>,
+    ) -> Result<YapilyExtendResult, YapilyError> {
+        let consent_uuid =
+            uuid::Uuid::parse_str(yapily_consent_id).map_err(|e| YapilyError::Api {
+                message: format!("Invalid yapily_consent_id UUID: {e}"),
+            })?;
+
+        let body = types::ExtendConsentRequest {
+            last_confirmed_at: user_confirmed_at,
+        };
+
+        let response = self
+            .inner
+            .extend_consent(&consent_uuid, &body)
+            .await
+            .map_err(|e| {
+                if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    return YapilyError::NotFound {
+                        message: format!(
+                            "Consent {yapily_consent_id} not found at Yapily"
+                        ),
+                    };
+                }
+                if e.status() == Some(reqwest::StatusCode::BAD_REQUEST) {
+                    let error_text = format!("{e}");
+                    // Defense-in-depth heuristic: detect "Consent type" errors.
+                    // The primary guard is the orchestrator feature-flag check.
+                    if error_text.to_lowercase().contains("consent type") {
+                        tracing::warn!(
+                            yapily_consent_id,
+                            raw_error = %error_text,
+                            "Yapily rejected consent extension: consent type invalid"
+                        );
+                        return YapilyError::ConsentTypeInvalid {
+                            message: format!(
+                                "Consent {yapily_consent_id} is not eligible for extension (consent type invalid)"
+                            ),
+                        };
+                    }
+                }
+                YapilyError::Api {
+                    message: format!("Yapily extend consent error: {e}"),
+                }
+            })?;
+
+        let data = response.into_inner().data.ok_or_else(|| YapilyError::Api {
+            message: "Yapily extend consent response missing data".into(),
+        })?;
+
+        Ok(YapilyExtendResult {
+            reconfirm_by: data.reconfirm_by,
+            last_confirmed_at: data.last_confirmed_at,
+        })
+    }
+}
+
+/// Result of extending a Yapily consent via `POST /consents/{consentId}/extend`.
+///
+/// This endpoint is beta (`x-beta: true`) and subject to change.
+#[derive(Debug, Clone)]
+pub struct YapilyExtendResult {
+    /// Updated reconfirmation deadline from Yapily.
+    pub reconfirm_by: Option<DateTime<Utc>>,
+    /// The timestamp Yapily recorded as the last confirmed date.
+    pub last_confirmed_at: Option<DateTime<Utc>>,
 }
 
 /// Map a generated API account to the simplified local type.

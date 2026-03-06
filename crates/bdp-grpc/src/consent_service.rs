@@ -9,15 +9,19 @@
 use std::sync::Arc;
 
 use crate::google::protobuf::Timestamp;
-use bdp_core::consent::{ConsentErrorCode as DomainErrorCode, ConsentInfo, ConsentOperations};
+use bdp_core::consent::{
+    ConsentErrorCode as DomainErrorCode, ConsentFeature as DomainConsentFeature, ConsentInfo,
+    ConsentOperations,
+};
 use bdp_core::integration::error::DomainError;
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 use volo_grpc::{Request, Response, Status};
 
-use crate::error::{domain_error_to_status, domain_status_to_proto};
+use crate::error::{domain_error_to_status, domain_status_to_proto, invalid_request};
 use crate::net::pso::sra::provider::consent::v1::{
-    Consent, ConsentErrorCode, ConsentIntegrationDetails, GetConsentRequest, GetConsentResponse,
+    Consent, ConsentErrorCode, ConsentFeature as ProtoConsentFeature, ConsentIntegrationDetails,
+    ExtendConsentRequest, ExtendConsentResponse, GetConsentRequest, GetConsentResponse,
     InitializeConsentRequest, InitializeConsentResponse, RecoverConsentRequest,
     RecoverConsentResponse, RevokeConsentRequest, RevokeConsentResponse,
 };
@@ -186,6 +190,42 @@ where
             _unknown_fields: Default::default(),
         }))
     }
+
+    async fn extend_consent(
+        &self,
+        req: Request<ExtendConsentRequest>,
+    ) -> Result<Response<ExtendConsentResponse>, Status> {
+        let req = req.into_inner();
+        info!(consent_id = %req.consent_id, "gRPC ExtendConsent");
+
+        if req.consent_id.is_empty() {
+            return Err(invalid_request("consent_id is required"));
+        }
+
+        let user_confirmed_at = req
+            .user_confirmed_at
+            .ok_or_else(|| invalid_request("user_confirmed_at is required"))
+            .and_then(|ts| {
+                DateTime::from_timestamp(ts.seconds, ts.nanos as u32).ok_or_else(|| {
+                    invalid_request("user_confirmed_at contains an invalid timestamp")
+                })
+            })?;
+
+        let result = self
+            .consent_service
+            .extend_consent(req.consent_id.as_str(), user_confirmed_at)
+            .await
+            .map_err(|e| {
+                warn!(consent_id = %req.consent_id, error = %e, "ExtendConsent failed");
+                domain_error_to_status(e)
+            })?;
+
+        Ok(Response::new(ExtendConsentResponse {
+            consent_id: result.consent_id.into(),
+            reconfirm_by: result.reconfirm_by.map(datetime_to_timestamp),
+            _unknown_fields: Default::default(),
+        }))
+    }
 }
 
 // ── Domain-to-Proto mapping helpers ─────────────────────────────────────────
@@ -200,6 +240,12 @@ fn domain_error_code_to_proto(code: DomainErrorCode) -> ConsentErrorCode {
         DomainErrorCode::UserActionRequired => {
             ConsentErrorCode::CONSENT_ERROR_CODE_USER_ACTION_REQUIRED
         }
+    }
+}
+
+fn domain_feature_to_proto(feature: DomainConsentFeature) -> ProtoConsentFeature {
+    match feature {
+        DomainConsentFeature::Extension => ProtoConsentFeature::CONSENT_FEATURE_EXTENSION,
     }
 }
 
@@ -222,6 +268,11 @@ fn domain_consent_to_proto(info: &ConsentInfo) -> Consent {
         installation_id: info.installation_id.clone().into(),
         status: domain_status_to_proto(info.status),
         integration_details: Some(integration_details),
+        features: info
+            .features
+            .iter()
+            .map(|f| domain_feature_to_proto(*f))
+            .collect(),
         redirect_url: info.redirect_url.clone().into(),
         _unknown_fields: Default::default(),
     }

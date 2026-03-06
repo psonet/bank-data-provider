@@ -66,6 +66,23 @@ pub enum DomainError {
     #[error("Commitment error: {message}")]
     CommitmentError { message: String },
 
+    /// The requested operation is not supported by this provider.
+    ///
+    /// Returned by the default [`ConsentIntegration::extend_consent`](crate::integration::ConsentIntegration::extend_consent)
+    /// implementation for providers that do not support consent extension.
+    /// Maps to gRPC `UNIMPLEMENTED`.
+    #[error("Operation not supported: {message}")]
+    NotSupported { message: String },
+
+    /// The consent does not have the required feature flag.
+    ///
+    /// Returned by `ConsentServiceOrchestrator::extend_consent` when
+    /// [`ConsentRecord::features`](crate::consent::ConsentRecord) does not
+    /// contain the required [`ConsentFeature`](crate::consent::ConsentFeature).
+    /// Maps to gRPC `FAILED_PRECONDITION`.
+    #[error("Consent {consent_id} does not support feature: {feature}")]
+    ConsentFeatureNotSupported { consent_id: String, feature: String },
+
     /// An internal/unexpected error occurred.
     #[error("Internal error: {message}")]
     Internal { message: String },

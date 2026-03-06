@@ -44,6 +44,7 @@ Primary consent record storage.
 | `redirect_url` | Metadata | OAuth callback URL |
 | `error_detail` | Metadata | Error description (if status is `Error`) |
 | `provider_data` | Credentials + Metadata | Provider-specific struct (see below) |
+| `features` | Metadata | `Vec<ConsentFeature>` — capability flags set at initialize time (e.g. `Extension`). Defaults to empty for legacy records. |
 | `created_at` | Metadata | Record creation timestamp |
 | `updated_at` | Metadata | Last modification timestamp |
 
@@ -55,6 +56,8 @@ consent record. Typical contents:
 | Yapily | `yapily_user_uuid` | Metadata |
 | Yapily | `consent_token` | Credentials |
 | Yapily | `institution_id` | Metadata |
+| Yapily | `reconfirm_by` | Metadata |
+| Yapily | `last_confirmed_at` | Metadata |
 | Plaid | `access_token` | Credentials |
 | Plaid | `link_token` | Credentials (cleared after exchange) |
 | Plaid | `item_id` | Metadata |
@@ -262,16 +265,18 @@ sequenceDiagram
     CS->>Store: check pending_index (Metadata)
     Store-->>CS: no duplicate
     CS->>CI: initialize() — call provider API
-    CI-->>CS: ConsentInitResult + ProviderData (Credentials)
-    CS->>Store: save to consent_records CF (Metadata + Credentials)
+    CI-->>CS: ConsentInitResult{features, ...} + ProviderData (Credentials)
+    CS->>Store: save to consent_records CF (Metadata + Credentials + features)
     CS->>Store: save to pending_index CF (Metadata)
-    CS-->>gRPC: ConsentInfo
+    CS-->>gRPC: ConsentInfo{features, ...}
     gRPC-->>Client: authorization_url
 ```
 
 **Data persisted**: `ConsentRecord<D>` with Metadata
-(`installation_id`, `bank_id`, status, timestamps) and Credentials
-(in `provider_data`).
+(`installation_id`, `bank_id`, status, timestamps, `features`) and
+Credentials (in `provider_data`). The `features` field captures
+capability flags determined at initialization time (e.g.
+`ConsentFeature::Extension` for Yapily UK OBIE consents).
 
 ### 4.2 Transaction Sync (Initial Load)
 
@@ -434,6 +439,7 @@ Attestation reports and enclave signatures do not contain PII or PFI:
 | `consent_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index`, `snapshots` key (Path A only) |
 | `bank_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index` key |
 | Consent status | Metadata | Yes | Yes (gRPC) | `consent_records` |
+| `features` (capability flags) | Metadata | Yes | Yes (gRPC) | `consent_records` |
 | Provider tokens | Credentials | Yes | In memory | `consent_records` (`provider_data`) |
 | API keys | Credentials | No* | In memory | Configuration files only |
 | Transaction data | PFI | No | Yes (gRPC stream) | Memory only |
