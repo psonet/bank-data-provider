@@ -4433,7 +4433,7 @@ pub static MCC_TABLE: [MccCode; 726] = [
 ];
 
 /// Number of u64 words needed to cover MCC range 0..=9999.
-const BITSET_WORDS: usize = (10000 + 63) / 64; // = 157
+const BITSET_WORDS: usize = 10000_usize.div_ceil(64); // = 157
 
 /// A compact bitset (1.2 KB) where bit `n` is set iff MCC `n` is consumption.
 ///
@@ -4447,7 +4447,7 @@ static CONSUMPTION_BITSET: LazyLock<[u64; BITSET_WORDS]> = LazyLock::new(|| {
     let mut bits = [0u64; BITSET_WORDS];
     for entry in MCC_TABLE.iter() {
         if entry.is_consumption {
-            let idx = entry.code as usize;
+            let idx = usize::from(entry.code);
             bits[idx / 64] |= 1u64 << (idx % 64);
         }
     }
@@ -4470,7 +4470,7 @@ static CONSUMPTION_BITSET: LazyLock<[u64; BITSET_WORDS]> = LazyLock::new(|| {
 /// ```
 #[inline]
 pub fn is_consumption(code: u16) -> bool {
-    let idx = code as usize;
+    let idx = usize::from(code);
     if idx >= 10000 {
         return false;
     }
@@ -4528,9 +4528,9 @@ pub trait MccQuery {
 impl MccQuery for u16 {
     fn to_mcc_code(&self) -> Result<u16, MccParseError> {
         if *self > 9999 {
-            Err(MccParseError::OutOfRange(*self as i64))
+            Err(MccParseError::OutOfRange(i64::from(*self)))
         } else {
-            Ok(*self as u16)
+            Ok(*self)
         }
     }
 }
@@ -4538,9 +4538,10 @@ impl MccQuery for u16 {
 impl MccQuery for u32 {
     fn to_mcc_code(&self) -> Result<u16, MccParseError> {
         if *self > 9999 {
-            Err(MccParseError::OutOfRange(*self as i64))
+            Err(MccParseError::OutOfRange(i64::from(*self)))
         } else {
-            Ok(*self as u16)
+            // Safe: value is <= 9999, which fits in u16.
+            u16::try_from(*self).map_err(|_| MccParseError::OutOfRange(i64::from(*self)))
         }
     }
 }
@@ -4548,9 +4549,13 @@ impl MccQuery for u32 {
 impl MccQuery for u64 {
     fn to_mcc_code(&self) -> Result<u16, MccParseError> {
         if *self > 9999 {
-            Err(MccParseError::OutOfRange(*self as i64))
+            // Saturate to i64::MAX for values that don't fit in i64.
+            let err_val = i64::try_from(*self).unwrap_or(i64::MAX);
+            Err(MccParseError::OutOfRange(err_val))
         } else {
-            Ok(*self as u16)
+            // Safe: value is <= 9999, which fits in u16.
+            u16::try_from(*self)
+                .map_err(|_| MccParseError::OutOfRange(i64::try_from(*self).unwrap_or(i64::MAX)))
         }
     }
 }
@@ -4558,9 +4563,13 @@ impl MccQuery for u64 {
 impl MccQuery for usize {
     fn to_mcc_code(&self) -> Result<u16, MccParseError> {
         if *self > 9999 {
-            Err(MccParseError::OutOfRange(*self as i64))
+            // Saturate to i64::MAX for values that don't fit in i64.
+            let err_val = i64::try_from(*self).unwrap_or(i64::MAX);
+            Err(MccParseError::OutOfRange(err_val))
         } else {
-            Ok(*self as u16)
+            // Safe: value is <= 9999, which fits in u16.
+            u16::try_from(*self)
+                .map_err(|_| MccParseError::OutOfRange(i64::try_from(*self).unwrap_or(i64::MAX)))
         }
     }
 }
@@ -4568,9 +4577,10 @@ impl MccQuery for usize {
 impl MccQuery for i32 {
     fn to_mcc_code(&self) -> Result<u16, MccParseError> {
         if *self < 0 || *self > 9999 {
-            Err(MccParseError::OutOfRange(*self as i64))
+            Err(MccParseError::OutOfRange(i64::from(*self)))
         } else {
-            Ok(*self as u16)
+            // Safe: value is in 0..=9999, which fits in u16.
+            u16::try_from(*self).map_err(|_| MccParseError::OutOfRange(i64::from(*self)))
         }
     }
 }
@@ -4578,9 +4588,10 @@ impl MccQuery for i32 {
 impl MccQuery for i64 {
     fn to_mcc_code(&self) -> Result<u16, MccParseError> {
         if *self < 0 || *self > 9999 {
-            Err(MccParseError::OutOfRange(*self as i64))
+            Err(MccParseError::OutOfRange(*self))
         } else {
-            Ok(*self as u16)
+            // Safe: value is in 0..=9999, which fits in u16.
+            u16::try_from(*self).map_err(|_| MccParseError::OutOfRange(*self))
         }
     }
 }
@@ -4588,9 +4599,14 @@ impl MccQuery for i64 {
 impl MccQuery for isize {
     fn to_mcc_code(&self) -> Result<u16, MccParseError> {
         if *self < 0 || *self > 9999 {
-            Err(MccParseError::OutOfRange(*self as i64))
+            // Saturate to i64::MAX/MIN for values that don't fit in i64.
+            let err_val =
+                i64::try_from(*self).unwrap_or(if *self < 0 { i64::MIN } else { i64::MAX });
+            Err(MccParseError::OutOfRange(err_val))
         } else {
-            Ok(*self as u16)
+            // Safe: value is in 0..=9999, which fits in u16.
+            u16::try_from(*self)
+                .map_err(|_| MccParseError::OutOfRange(i64::try_from(*self).unwrap_or(i64::MAX)))
         }
     }
 }
@@ -4604,7 +4620,7 @@ impl MccQuery for str {
             .map_err(|_| MccParseError::InvalidFormat(trimmed.to_string()))
             .and_then(|n| {
                 if n > 9999 {
-                    Err(MccParseError::OutOfRange(n as i64))
+                    Err(MccParseError::OutOfRange(i64::from(n)))
                 } else {
                     Ok(n)
                 }
@@ -4628,7 +4644,7 @@ impl MccQuery for [u8] {
     fn to_mcc_code(&self) -> Result<u16, MccParseError> {
         std::str::from_utf8(self)
             .map_err(|_| MccParseError::InvalidFormat("<non-utf8>".into()))
-            .and_then(|s| s.to_mcc_code())
+            .and_then(MccQuery::to_mcc_code)
     }
 }
 
