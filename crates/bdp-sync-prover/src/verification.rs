@@ -127,16 +127,29 @@ pub trait EnclaveVerifier: Send + Sync {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
+/// use bdp_sync_prover::verification::{
+///     EnclaveVerifier, EnclaveVerifierRegistry, EnclaveVerificationError,
+///     EnclaveVerificationPolicy, AcceptedMeasurement,
+/// };
+/// use bdp_sync_prover::attestation::{AttestationReport, TeePlatform};
+///
+/// // A minimal verifier that accepts everything.
+/// struct AcceptAll;
+/// impl EnclaveVerifier for AcceptAll {
+///     fn verify(&self, _report: &AttestationReport) -> Result<(), EnclaveVerificationError> {
+///         Ok(())
+///     }
+/// }
+///
 /// let mut registry = EnclaveVerifierRegistry::new();
 /// registry.register(
 ///     TeePlatform::Local,
 ///     "bdp-sync-prover-local".into(),
-///     Box::new(local_verifier),
+///     Box::new(AcceptAll),
 /// );
 ///
-/// // Later, when an attestation arrives:
-/// registry.verify(&attestation_report)?;
+/// assert_eq!(registry.len(), 1);
 /// ```
 pub struct EnclaveVerifierRegistry {
     verifiers: HashMap<(TeePlatform, String), Box<dyn EnclaveVerifier>>,
