@@ -402,7 +402,6 @@ mod tests {
             callback_listen_address: default_callback_address(),
             callback_url: "https://example.com/callback".to_string(),
             mutability: MutabilityConfig::default(),
-            consent: ConsentConfig::default(),
             institutions: HashMap::new(),
         };
 

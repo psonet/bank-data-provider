@@ -4,6 +4,7 @@
 .config
 .store
 .work
+.serena
 
 # AI Rules - Generated Files
 /.agents/commands/*-ai-rules.md
