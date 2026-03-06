@@ -4461,12 +4461,12 @@ static CONSUMPTION_BITSET: LazyLock<[u64; BITSET_WORDS]> = LazyLock::new(|| {
 ///
 /// # Examples
 ///
-/// ```rust,ignore
-/// use mcc::is_consumption;
+/// ```
+/// use bdp_misc::category::is_consumption;
 ///
-/// assert!(is_consumption(5411));   // grocery
-/// assert!(!is_consumption(6011));  // ATM
-/// assert!(!is_consumption(9999));  // unknown
+/// assert!(is_consumption(&5411_u16));   // grocery
+/// assert!(!is_consumption(&6011_u16));  // ATM
+/// assert!(!is_consumption(&9999_u16));  // unknown
 /// ```
 #[inline]
 pub fn is_consumption(code: u16) -> bool {
@@ -4653,12 +4653,13 @@ impl MccQuery for [u8] {
 /// Look up an MCC entry from any supported input type.
 ///
 /// # Examples
-/// ```rust,ignore
-/// use mcc::query;
-/// assert!(query(5411).unwrap().is_some());      // u16 / integer
-/// assert!(query("5411").unwrap().is_some());     // &str
-/// assert!(query("0742").unwrap().is_some());     // leading zero
-/// assert!(query(" 5812 ").unwrap().is_some());   // whitespace
+/// ```
+/// use bdp_misc::category::query;
+///
+/// assert!(query(&5411_u16).unwrap().is_some());      // u16 / integer
+/// assert!(query("5411").unwrap().is_some());          // &str
+/// assert!(query("0742").unwrap().is_some());          // leading zero
+/// assert!(query(" 5812 ").unwrap().is_some());        // whitespace
 /// ```
 pub fn query<Q: MccQuery + ?Sized>(input: &Q) -> Result<Option<&'static MccCode>, MccParseError> {
     let code = input.to_mcc_code()?;

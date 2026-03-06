@@ -850,11 +850,6 @@ mod tests {
         // Must be the domain consent_id, not "provider-internal-id"
         assert_eq!(result.consent_id, "c-1");
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     // ── record_status_to_domain mapping tests ───────────────────────────
 
@@ -914,6 +909,7 @@ mod tests {
             redirect_url: "https://example.com".to_string(),
             error_detail: Some("login required".to_string()),
             provider_data: (),
+            features: vec![],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -925,17 +921,17 @@ mod tests {
 
     // ── recover_consent status validation tests ─────────────────────────
 
-    // Mock implementations for testing the orchestrator.
+    // Mock implementations for testing the recover_consent orchestrator.
     use std::sync::Mutex;
 
     #[derive(Debug, Clone)]
-    struct TestProviderData;
+    struct RecoverProviderData;
 
-    struct MockProvider {
+    struct RecoverMockProvider {
         recover_called: Mutex<bool>,
     }
 
-    impl MockProvider {
+    impl RecoverMockProvider {
         fn new() -> Self {
             Self {
                 recover_called: Mutex::new(false),
@@ -943,41 +939,52 @@ mod tests {
         }
     }
 
-    impl ConsentIntegration for MockProvider {
-        type ProviderData = TestProviderData;
+    impl ConsentIntegration for RecoverMockProvider {
+        type ProviderData = RecoverProviderData;
 
-        async fn initialize(
+        fn initialize(
             &self,
             _bank_id: &str,
             _installation_id: &str,
             _redirect_url: &str,
             _locale: &str,
-        ) -> Result<(ConsentInitResult, Self::ProviderData), DomainError> {
-            unimplemented!()
+        ) -> impl Future<Output = Result<(ConsentInitResult, Self::ProviderData), DomainError>> + Send
+        {
+            std::future::ready(Err(DomainError::Internal {
+                message: "not implemented in recover mock".to_string(),
+            }))
         }
 
-        async fn refresh_consent_status(
+        fn refresh_consent_status(
             &self,
             _provider_data: &Self::ProviderData,
-        ) -> Result<ConsentRefreshResult<Self::ProviderData>, DomainError> {
-            unimplemented!()
+        ) -> impl Future<Output = Result<ConsentRefreshResult<Self::ProviderData>, DomainError>> + Send
+        {
+            std::future::ready(Err(DomainError::Internal {
+                message: "not implemented in recover mock".to_string(),
+            }))
         }
 
-        async fn revoke(&self, _provider_data: &Self::ProviderData) -> Result<(), DomainError> {
-            unimplemented!()
+        fn revoke(
+            &self,
+            _provider_data: &Self::ProviderData,
+        ) -> impl Future<Output = Result<(), DomainError>> + Send {
+            std::future::ready(Err(DomainError::Internal {
+                message: "not implemented in recover mock".to_string(),
+            }))
         }
 
-        async fn recover(
+        fn recover(
             &self,
             _provider_data: &Self::ProviderData,
             _locale: &str,
-        ) -> Result<ConsentRecoverResult, DomainError> {
-            *self.recover_called.lock().unwrap() = true;
-            Ok(ConsentRecoverResult {
+        ) -> impl Future<Output = Result<ConsentRecoverResult, DomainError>> + Send {
+            *self.recover_called.lock().expect("recover_called lock") = true;
+            std::future::ready(Ok(ConsentRecoverResult {
                 consent_id: "c-1".to_string(),
                 authorization_url: "https://bank.example.com/reauth".to_string(),
                 url_expiration: None,
-            })
+            }))
         }
 
         fn consent_access_token(&self, _provider_data: &Self::ProviderData) -> Option<String> {
@@ -985,55 +992,61 @@ mod tests {
         }
     }
 
-    struct MockStore {
-        record: Mutex<Option<ConsentRecord<TestProviderData>>>,
+    struct RecoverMockStore {
+        record: Mutex<Option<ConsentRecord<RecoverProviderData>>>,
     }
 
-    impl MockStore {
-        fn with_record(record: ConsentRecord<TestProviderData>) -> Self {
+    impl RecoverMockStore {
+        fn with_record(record: ConsentRecord<RecoverProviderData>) -> Self {
             Self {
                 record: Mutex::new(Some(record)),
             }
         }
     }
 
-    impl ConsentStore<TestProviderData> for MockStore {
-        async fn save(&self, _record: ConsentRecord<TestProviderData>) -> Result<(), DomainError> {
+    impl ConsentStore<RecoverProviderData> for RecoverMockStore {
+        async fn save(
+            &self,
+            _record: ConsentRecord<RecoverProviderData>,
+        ) -> Result<(), DomainError> {
             Ok(())
         }
 
         async fn get_by_id(
             &self,
             _consent_id: &str,
-        ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
-            Ok(self.record.lock().unwrap().clone())
+        ) -> Result<Option<ConsentRecord<RecoverProviderData>>, DomainError> {
+            Ok(self.record.lock().expect("record lock").clone())
         }
 
         async fn find_pending_by_installation_and_bank(
             &self,
             _installation_id: &str,
             _bank_id: &str,
-        ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
+        ) -> Result<Option<ConsentRecord<RecoverProviderData>>, DomainError> {
             Ok(None)
         }
 
-        async fn update(&self, record: ConsentRecord<TestProviderData>) -> Result<(), DomainError> {
-            *self.record.lock().unwrap() = Some(record);
+        async fn update(
+            &self,
+            record: ConsentRecord<RecoverProviderData>,
+        ) -> Result<(), DomainError> {
+            *self.record.lock().expect("record lock") = Some(record);
             Ok(())
         }
 
         async fn find_by<F>(
             &self,
             _predicate: F,
-        ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError>
+        ) -> Result<Option<ConsentRecord<RecoverProviderData>>, DomainError>
         where
-            F: Fn(&ConsentRecord<TestProviderData>) -> bool + Send + Sync,
+            F: Fn(&ConsentRecord<RecoverProviderData>) -> bool + Send + Sync,
         {
             Ok(None)
         }
     }
 
-    fn make_record(status: ConsentRecordStatus) -> ConsentRecord<TestProviderData> {
+    fn make_recover_record(status: ConsentRecordStatus) -> ConsentRecord<RecoverProviderData> {
         ConsentRecord {
             consent_id: "c-1".to_string(),
             bank_id: "TESTBANK".to_string(),
@@ -1041,7 +1054,8 @@ mod tests {
             status,
             redirect_url: "https://example.com".to_string(),
             error_detail: None,
-            provider_data: TestProviderData,
+            provider_data: RecoverProviderData,
+            features: vec![],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1049,10 +1063,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_recover_consent_from_reauthentication_required() {
-        let record = make_record(ConsentRecordStatus::ReauthenticationRequired);
-        let provider = Arc::new(MockProvider::new());
-        let store = Arc::new(MockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(Arc::clone(&provider), Arc::clone(&store));
+        let record = make_recover_record(ConsentRecordStatus::ReauthenticationRequired);
+        let provider = Arc::new(RecoverMockProvider::new());
+        let store = Arc::new(RecoverMockStore::with_record(record));
+        let service =
+            ConsentServiceOrchestrator::new(Arc::clone(&provider), Arc::clone(&store), 300);
 
         let result = service.recover_consent("c-1", "en").await;
         assert!(
@@ -1061,7 +1076,7 @@ mod tests {
         );
 
         // Provider's recover() must have been called.
-        assert!(*provider.recover_called.lock().unwrap());
+        assert!(*provider.recover_called.lock().expect("recover_called lock"));
 
         // Status should transition to AwaitingAuthorization.
         let updated = store.get_by_id("c-1").await.unwrap().unwrap();
@@ -1070,10 +1085,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_recover_consent_from_expired() {
-        let record = make_record(ConsentRecordStatus::Expired);
-        let provider = Arc::new(MockProvider::new());
-        let store = Arc::new(MockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(provider, store);
+        let record = make_recover_record(ConsentRecordStatus::Expired);
+        let provider = Arc::new(RecoverMockProvider::new());
+        let store = Arc::new(RecoverMockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(provider, store, 300);
 
         let result = service.recover_consent("c-1", "en").await;
         assert!(
@@ -1084,10 +1099,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_recover_consent_from_error() {
-        let record = make_record(ConsentRecordStatus::Error);
-        let provider = Arc::new(MockProvider::new());
-        let store = Arc::new(MockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(provider, store);
+        let record = make_recover_record(ConsentRecordStatus::Error);
+        let provider = Arc::new(RecoverMockProvider::new());
+        let store = Arc::new(RecoverMockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(provider, store, 300);
 
         let result = service.recover_consent("c-1", "en").await;
         assert!(result.is_ok(), "recover_consent should succeed from Error");
@@ -1095,10 +1110,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_recover_consent_rejects_authorized() {
-        let record = make_record(ConsentRecordStatus::Authorized);
-        let provider = Arc::new(MockProvider::new());
-        let store = Arc::new(MockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(provider, store);
+        let record = make_recover_record(ConsentRecordStatus::Authorized);
+        let provider = Arc::new(RecoverMockProvider::new());
+        let store = Arc::new(RecoverMockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(provider, store, 300);
 
         let err = service.recover_consent("c-1", "en").await.unwrap_err();
         assert!(
@@ -1110,10 +1125,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_recover_consent_rejects_awaiting_authorization() {
-        let record = make_record(ConsentRecordStatus::AwaitingAuthorization);
-        let provider = Arc::new(MockProvider::new());
-        let store = Arc::new(MockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(provider, store);
+        let record = make_recover_record(ConsentRecordStatus::AwaitingAuthorization);
+        let provider = Arc::new(RecoverMockProvider::new());
+        let store = Arc::new(RecoverMockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(provider, store, 300);
 
         let err = service.recover_consent("c-1", "en").await.unwrap_err();
         assert!(
