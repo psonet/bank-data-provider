@@ -91,6 +91,7 @@ async fn run_server<CS, SS, SSS>(
     let consent_service = Arc::new(ConsentServiceOrchestrator::new(
         integration.clone(),
         consent_store.clone(),
+        config.consent.max_confirmation_age_secs,
     ));
 
     // Composable pipeline: raw → changes → proved changes → prover

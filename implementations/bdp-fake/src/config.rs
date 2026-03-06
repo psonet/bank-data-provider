@@ -102,6 +102,18 @@ pub struct FakeConfig {
     #[serde(default)]
     pub supported_banks: Vec<String>,
 
+    /// Consent extension configuration (PSD2 SCA recency validation).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// consent {
+    ///     max_confirmation_age_secs = 300
+    /// }
+    /// ```
+    #[serde(default)]
+    pub consent: ConsentConfig,
+
     /// Data generation configuration.
     #[serde(default)]
     pub generation: DataGenerationConfig,
@@ -172,6 +184,42 @@ impl Default for DataGenerationConfig {
             currency: default_currency(),
         }
     }
+}
+
+// ── Consent config ───────────────────────────────────────────────────
+
+/// Configuration for the consent extension feature (PSD2 SCA).
+///
+/// Controls how the `user_confirmed_at` timestamp in `ExtendConsent`
+/// requests is validated for recency (PSD2 RTS Article 10).
+///
+/// # HOCON
+///
+/// ```hocon
+/// consent {
+///     max_confirmation_age_secs = 300
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConsentConfig {
+    /// Maximum age in seconds for `user_confirmed_at` in `ExtendConsent`
+    /// requests. Requests with older timestamps are rejected.
+    ///
+    /// Default: 300 (5 minutes).
+    #[serde(default = "default_max_confirmation_age_secs")]
+    pub max_confirmation_age_secs: u64,
+}
+
+impl Default for ConsentConfig {
+    fn default() -> Self {
+        Self {
+            max_confirmation_age_secs: default_max_confirmation_age_secs(),
+        }
+    }
+}
+
+fn default_max_confirmation_age_secs() -> u64 {
+    300
 }
 
 // ── Commitment config ─────────────────────────────────────────────────

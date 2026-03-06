@@ -4,6 +4,16 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 
+[features]
+default = ["bindgen-runtime"]
+# Use bindgen-runtime (default) for development on macOS/glibc-Linux.
+# Use bindgen-static for MUSL static builds (e.g. Docker Alpine).
+# These two features are mutually exclusive: build with
+#   --no-default-features --features bindgen-static
+# to switch to static libclang linking.
+bindgen-runtime = ["rocksdb/bindgen-runtime", "bdp-kv-store-rocksdb/bindgen-runtime"]
+bindgen-static = ["rocksdb/bindgen-static", "bdp-kv-store-rocksdb/bindgen-static"]
+
 [dependencies]
 # Workspace crates — domain
 bdp-core.workspace = true
@@ -53,7 +63,9 @@ anyhow.workspace = true
 thiserror.workspace = true
 
 # Persistence — RocksDB embedded database
-rocksdb = "0.24"
+rocksdb = { version = "0.24", default-features = false, features = [
+    "snappy", "lz4", "zstd", "zlib", "bzip2"
+] }
 
 # Fake data generation
 fake = { version = "4", features = ["chrono", "uuid"] }

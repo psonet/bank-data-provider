@@ -25,8 +25,8 @@ use bdp_integration::transaction::TransactionChange;
 use bdp_integration::{BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration};
 use bdp_sync_commitment::{BatchCommitment, CommitmentChange};
 
-use crate::attestation::AttestedBatchCommitment;
-use crate::enclave::EnclaveOperations;
+use crate::attestation::{AttestationReport, AttestedBatchCommitment, EnclaveType, TeePlatform};
+use crate::enclave::{EnclaveError, EnclaveOperations};
 use crate::signing::{signing_payload, SignedChange};
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
@@ -142,5 +142,340 @@ where
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdp_integration::transaction::{After, Transaction, TransactionChange, TransactionStatus};
+    use bdp_integration::types::{Currency, Money};
+    use bdp_integration::{BatchInfo, ChangeBatch};
+    use bdp_sync_commitment::{CommitmentChange, CommitmentProof};
+    use std::sync::Mutex;
+
+    // ── Test fixtures ──────────────────────────────────────────────────
+
+    /// Minimal BatchInfo for testing.
+    #[derive(Debug)]
+    struct TestBatchInfo;
+
+    impl BatchInfo for TestBatchInfo {
+        fn try_from_after(_after: After) -> Result<Self, DomainError> {
+            Ok(TestBatchInfo)
+        }
+    }
+
+    /// Mock inner pipeline that returns pre-built `CommitmentChange` batches.
+    struct MockInner {
+        batch: Mutex<
+            Option<
+                ChangeBatch<
+                    CommitmentChange<TransactionChange>,
+                    TestBatchInfo,
+                    BatchCommitment<Vec<u8>>,
+                >,
+            >,
+        >,
+    }
+
+    impl TransactionSyncIntegration for MockInner {
+        type BatchInfo = TestBatchInfo;
+        type Change = CommitmentChange<TransactionChange>;
+        type Summary = BatchCommitment<Vec<u8>>;
+
+        async fn load_changes(
+            &self,
+            _consent_id: &str,
+            _account_id: &str,
+            _consent_token: &str,
+            _options: LoadingOptions<Self::BatchInfo>,
+        ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>
+        {
+            self.batch
+                .lock()
+                .expect("lock poisoned")
+                .take()
+                .ok_or(DomainError::Internal {
+                    message: "no batch prepared".into(),
+                })
+        }
+    }
+
+    /// Mock enclave that records signed messages and returns fixed values.
+    struct MockEnclave {
+        public_key: [u8; 32],
+        should_fail_sign: bool,
+        should_fail_attestation: bool,
+    }
+
+    impl MockEnclave {
+        fn new() -> Self {
+            Self {
+                public_key: [0x42; 32],
+                should_fail_sign: false,
+                should_fail_attestation: false,
+            }
+        }
+    }
+
+    impl EnclaveOperations for MockEnclave {
+        fn enclave_type(&self) -> EnclaveType {
+            EnclaveType {
+                id: "test-enclave".into(),
+                version: "0.1.0".into(),
+            }
+        }
+
+        fn generate_attestation(
+            &self,
+            report_data: &[u8; 64],
+        ) -> Result<AttestationReport, EnclaveError> {
+            if self.should_fail_attestation {
+                return Err(EnclaveError::Attestation("test failure".into()));
+            }
+            Ok(AttestationReport {
+                platform: TeePlatform::Local,
+                enclave_type: self.enclave_type(),
+                report: vec![0xDE, 0xAD],
+                measurement: [0xAA; 32],
+                report_data: *report_data,
+            })
+        }
+
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveError> {
+            if self.should_fail_sign {
+                return Err(EnclaveError::Signing("test failure".into()));
+            }
+            // Return a deterministic "signature" based on message length.
+            let mut sig = vec![0u8; 64];
+            sig[0] = (message.len() & 0xFF) as u8;
+            Ok(sig)
+        }
+
+        fn public_key(&self) -> [u8; 32] {
+            self.public_key
+        }
+    }
+
+    fn make_tx(id: &str) -> Transaction {
+        Transaction::new(
+            id.into(),
+            "BANKBIC1".into(),
+            Money {
+                currency: Currency::Euro,
+                base: 100,
+                atto: 0,
+            },
+            None,
+            None,
+            "Test".into(),
+            TransactionStatus::TransactionStatusPosted,
+            false, // is_spending
+            true,  // is_mutable
+        )
+    }
+
+    fn make_commitment_change(id: &str) -> CommitmentChange<TransactionChange> {
+        CommitmentChange {
+            change: TransactionChange::Added(make_tx(id)),
+            prev_proof: None,
+            curr_proof: CommitmentProof {
+                proof_data: vec![0xBB; 16],
+            },
+        }
+    }
+
+    fn make_options() -> LoadingOptions<TestBatchInfo> {
+        LoadingOptions {
+            batch_info: TestBatchInfo,
+            end_timestamp: Utc::now(),
+        }
+    }
+
+    // ── Tests ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_has_more_returns_signed_changes() {
+        let changes = vec![
+            make_commitment_change("tx-1"),
+            make_commitment_change("tx-2"),
+        ];
+
+        let mock_inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(ChangeBatch {
+                changes,
+                state: BatchLoadingState::HasMore(TestBatchInfo),
+            })),
+        });
+
+        let enclave = Arc::new(MockEnclave::new());
+        let prover = TransactionSyncProver::new(mock_inner, enclave);
+
+        let result = prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await
+            .expect("load_changes should succeed");
+
+        assert_eq!(result.changes.len(), 2, "should have 2 signed changes");
+        assert!(
+            matches!(result.state, BatchLoadingState::HasMore(_)),
+            "should propagate HasMore state"
+        );
+
+        // Each change should have a 64-byte signature
+        for sc in &result.changes {
+            assert_eq!(sc.signature.len(), 64, "signature must be 64 bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_finished_generates_attestation() {
+        let changes = vec![make_commitment_change("tx-1")];
+        let commitment_root = vec![0x11; 48]; // Simulated KZG root
+
+        let mock_inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(ChangeBatch {
+                changes,
+                state: BatchLoadingState::Finished(BatchCommitment {
+                    next_cursor: "cursor-out".into(),
+                    commitment_root: commitment_root.clone(),
+                    prev_commitment_root: vec![0x00; 48],
+                    transaction_count: 1,
+                }),
+            })),
+        });
+
+        let enclave = Arc::new(MockEnclave::new());
+        let prover = TransactionSyncProver::new(mock_inner, Arc::clone(&enclave));
+
+        let result = prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await
+            .expect("load_changes should succeed");
+
+        let summary = match result.state {
+            BatchLoadingState::Finished(ref s) => s,
+            _ => panic!("expected Finished state"),
+        };
+
+        // Verify attestation was generated
+        assert_eq!(summary.attestation.platform, TeePlatform::Local);
+        assert_eq!(summary.enclave_public_key, [0x42; 32]);
+
+        // Verify report_data layout: [SHA-256(root) | public_key]
+        let expected_root_hash: [u8; 32] = Sha256::digest(&commitment_root).into();
+        assert_eq!(
+            &summary.attestation.report_data[..32],
+            &expected_root_hash,
+            "first 32 bytes of report_data must be SHA-256(commitment_root)"
+        );
+        assert_eq!(
+            &summary.attestation.report_data[32..64],
+            &[0x42; 32],
+            "last 32 bytes of report_data must be the enclave public key"
+        );
+
+        // Verify inner commitment data is preserved
+        assert_eq!(summary.batch.next_cursor, "cursor-out");
+        assert_eq!(summary.batch.transaction_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_signing_failure_propagates_as_domain_error() {
+        let changes = vec![make_commitment_change("tx-1")];
+
+        let mock_inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(ChangeBatch {
+                changes,
+                state: BatchLoadingState::HasMore(TestBatchInfo),
+            })),
+        });
+
+        let enclave = Arc::new(MockEnclave {
+            should_fail_sign: true,
+            ..MockEnclave::new()
+        });
+
+        let prover = TransactionSyncProver::new(mock_inner, enclave);
+
+        let result = prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await;
+
+        assert!(result.is_err(), "should fail when enclave.sign() fails");
+        let err = result.unwrap_err();
+        match err {
+            DomainError::Internal { message } => {
+                assert!(
+                    message.contains("enclave signing"),
+                    "error should mention enclave signing, got: {message}"
+                );
+            }
+            other => panic!("expected DomainError::Internal, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_attestation_failure_propagates_as_domain_error() {
+        let changes = vec![make_commitment_change("tx-1")];
+
+        let mock_inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(ChangeBatch {
+                changes,
+                state: BatchLoadingState::Finished(BatchCommitment {
+                    next_cursor: "cursor-out".into(),
+                    commitment_root: vec![0x11; 48],
+                    prev_commitment_root: vec![0x00; 48],
+                    transaction_count: 1,
+                }),
+            })),
+        });
+
+        let enclave = Arc::new(MockEnclave {
+            should_fail_attestation: true,
+            ..MockEnclave::new()
+        });
+
+        let prover = TransactionSyncProver::new(mock_inner, enclave);
+
+        let result = prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await;
+
+        assert!(result.is_err(), "should fail when attestation fails");
+        let err = result.unwrap_err();
+        match err {
+            DomainError::Internal { message } => {
+                assert!(
+                    message.contains("attestation generation"),
+                    "error should mention attestation, got: {message}"
+                );
+            }
+            other => panic!("expected DomainError::Internal, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_empty_changes_batch() {
+        let mock_inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(ChangeBatch {
+                changes: vec![],
+                state: BatchLoadingState::HasMore(TestBatchInfo),
+            })),
+        });
+
+        let enclave = Arc::new(MockEnclave::new());
+        let prover = TransactionSyncProver::new(mock_inner, enclave);
+
+        let result = prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await
+            .expect("load_changes should succeed with empty changes");
+
+        assert!(
+            result.changes.is_empty(),
+            "should return empty signed changes"
+        );
     }
 }

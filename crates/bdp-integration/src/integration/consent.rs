@@ -7,7 +7,11 @@
 
 use std::future::Future;
 
-use crate::consent::{ConsentInitResult, ConsentRecoverResult, ConsentRefreshResult};
+use chrono::{DateTime, Utc};
+
+use crate::consent::{
+    ConsentExtendResult, ConsentInitResult, ConsentRecoverResult, ConsentRefreshResult,
+};
 use crate::error::DomainError;
 
 /// Provider-specific consent operations — talks to bank/aggregator APIs.
@@ -57,4 +61,25 @@ pub trait ConsentIntegration: Send + Sync {
 
     /// Extract the access token from provider-specific data.
     fn consent_access_token(&self, provider_data: &Self::ProviderData) -> Option<String>;
+
+    /// Extend a consent's reconfirmation deadline at the bank/aggregator.
+    ///
+    /// The `user_confirmed_at` timestamp attests when the PSU confirmed
+    /// continued access (PSD2 RTS Article 10 compliance).
+    ///
+    /// # Default Implementation
+    ///
+    /// Returns `Err(DomainError::NotSupported)`. Providers that do not
+    /// support consent extension (Fake, Plaid) inherit this default.
+    /// Yapily overrides this with the actual `POST /consents/{id}/extend` call.
+    fn extend_consent(
+        &self,
+        _provider_data: &Self::ProviderData,
+        _user_confirmed_at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<(ConsentExtendResult, Self::ProviderData), DomainError>> + Send
+    {
+        std::future::ready(Err(DomainError::NotSupported {
+            message: "Consent extension is not supported by this provider".to_string(),
+        }))
+    }
 }
