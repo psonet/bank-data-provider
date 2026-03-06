@@ -290,6 +290,7 @@ impl ConsentIntegration for PlaidIntegration {
                     consent_id,
                     authorization_url,
                     url_expiration: Some(response.expiration),
+                    features: vec![],
                 },
                 provider_data,
             ))

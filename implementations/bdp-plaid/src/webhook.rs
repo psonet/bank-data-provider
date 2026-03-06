@@ -664,6 +664,7 @@ mod tests {
                 bic: Some("DEUTDEFF".to_string()),
                 consent_id: Some(consent_id.to_string()),
             },
+            features: vec![],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

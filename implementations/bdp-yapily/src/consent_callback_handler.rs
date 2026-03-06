@@ -362,7 +362,10 @@ mod tests {
                 authorization_url: Some("https://bank.example.com/auth".to_string()),
                 consent_token: None,
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
+            features: vec![],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
