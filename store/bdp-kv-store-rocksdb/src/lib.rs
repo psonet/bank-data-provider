@@ -64,7 +64,7 @@ impl RocksDbBackend {
     /// Get a namespace handle by name.
     pub fn namespace(&self, name: &str) -> RocksDbNamespace {
         RocksDbNamespace {
-            db: self.db.clone(),
+            db: Arc::clone(&self.db),
             cf_name: name.to_string(),
         }
     }
@@ -94,6 +94,8 @@ impl RocksDbNamespace {
     }
 }
 
+// rocksdb::Error is passed by value because `map_err` moves the error.
+#[allow(clippy::needless_pass_by_value)]
 fn rocks_err(e: rocksdb::Error) -> KvError {
     KvError::Backend(format!("RocksDB error: {}", e))
 }

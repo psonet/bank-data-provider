@@ -927,6 +927,7 @@ mod tests {
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "https://example.com/callback".into(),
             webhook_url: None,
+            consent: Default::default(),
             institution_mapping: HashMap::new(),
         };
 
@@ -979,6 +980,7 @@ mod tests {
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
+            consent: Default::default(),
             institution_mapping: HashMap::new(),
         };
 
@@ -1047,6 +1049,7 @@ mod tests {
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
+            consent: Default::default(),
             institution_mapping: HashMap::new(),
         };
 

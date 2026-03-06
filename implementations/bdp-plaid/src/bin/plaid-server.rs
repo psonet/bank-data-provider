@@ -101,7 +101,7 @@ async fn run_server<CS, SSS>(
     let consent_service = Arc::new(ConsentServiceOrchestrator::new(
         Arc::clone(&integration),
         Arc::clone(&consent_store),
-        300, // max_confirmation_age_secs (consent extension not supported by Plaid)
+        config.consent.max_confirmation_age_secs,
     ));
 
     // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator
