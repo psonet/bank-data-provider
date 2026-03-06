@@ -265,11 +265,12 @@ where
         record.provider_data.available_account_ids =
             metadata.accounts.iter().map(|a| a.id.clone()).collect();
 
-        // 4. Mark as Authorized
+        // 4. Mark as Authorized and record reconfirmation timestamp.
         let consent_id = record.consent_id.clone();
         let redirect_url = Some(record.redirect_url.clone());
         record.status = ConsentRecordStatus::Authorized;
         record.updated_at = Utc::now();
+        record.provider_data.last_confirmed_at = Some(Utc::now());
         self.store.update(record).await?;
 
         info!(%consent_id, "Plaid consent authorized via callback");
@@ -396,7 +397,10 @@ mod tests {
                 available_account_ids: Vec::new(),
                 bic: bic.map(String::from),
                 consent_id: Some(consent_id.to_string()),
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
+            features: vec![],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

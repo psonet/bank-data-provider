@@ -10,13 +10,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use bdp_integration::account::Account;
 use bdp_integration::consent::{
-    ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult, ConsentRefreshResult,
+    ConsentExtendResult, ConsentFeature, ConsentInitResult, ConsentRecordStatus,
+    ConsentRecoverResult, ConsentRefreshResult,
 };
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{
@@ -67,6 +68,17 @@ pub struct PlaidProviderData {
     /// consent flows — each callback targets a specific consent.
     #[serde(default)]
     pub consent_id: Option<String>,
+    /// Updated reconfirmation deadline from the last extend call.
+    /// For Plaid this is always `None` — Plaid does not provide
+    /// reconfirmation deadlines. Kept for parity with Yapily's
+    /// provider data structure.
+    #[serde(default)]
+    pub reconfirm_by: Option<DateTime<Utc>>,
+    /// Timestamp of the last PSU reconfirmation. Set when the user
+    /// completes reauthorization via the extension/recovery callback.
+    /// Stored for PSD2 RTS Article 10 audit trail purposes.
+    #[serde(default)]
+    pub last_confirmed_at: Option<DateTime<Utc>>,
 }
 
 impl std::fmt::Debug for PlaidProviderData {
@@ -86,6 +98,8 @@ impl std::fmt::Debug for PlaidProviderData {
             .field("available_account_ids", &self.available_account_ids)
             .field("bic", &self.bic)
             .field("consent_id", &self.consent_id)
+            .field("reconfirm_by", &self.reconfirm_by)
+            .field("last_confirmed_at", &self.last_confirmed_at)
             .finish()
     }
 }
@@ -277,7 +291,21 @@ impl ConsentIntegration for PlaidIntegration {
                     None
                 },
                 consent_id: Some(consent_id.clone()),
+                reconfirm_by: None,
+                last_confirmed_at: None,
             };
+
+            // Determine consent features based on region.
+            // Only US region supports consent extension (via reauthorization).
+            // Other regions do not support the Extension feature.
+            let mut features = Vec::new();
+            if config.country_code == "US" {
+                features.push(ConsentFeature::Extension);
+                debug!(
+                    bank_id = %bank_id,
+                    "US region: Extension feature enabled for this consent",
+                );
+            }
 
             info!(
                 %consent_id,
@@ -290,6 +318,7 @@ impl ConsentIntegration for PlaidIntegration {
                     consent_id,
                     authorization_url,
                     url_expiration: Some(response.expiration),
+                    features,
                 },
                 provider_data,
             ))
@@ -447,6 +476,82 @@ impl ConsentIntegration for PlaidIntegration {
                 authorization_url,
                 url_expiration: Some(response.expiration),
             })
+        }
+    }
+
+    /// Extend a consent by initiating reauthorization via Plaid's
+    /// update-mode Link Token flow.
+    ///
+    /// Plaid does not have a dedicated extend API. Extension reuses the
+    /// recovery (reauthorization) flow: a new Link Token is created in
+    /// update mode and the user must complete the Plaid Link redirect.
+    /// The actual token and timestamp updates happen in the callback
+    /// handler once the user completes reauthorization.
+    fn extend_consent(
+        &self,
+        provider_data: &PlaidProviderData,
+        user_confirmed_at: DateTime<Utc>,
+    ) -> impl std::future::Future<
+        Output = Result<(ConsentExtendResult, PlaidProviderData), DomainError>,
+    > + Send {
+        let this_client = Arc::clone(&self.client);
+        let config = self.config.clone();
+        let provider_data = provider_data.clone();
+
+        async move {
+            // Verify access_token exists (consent must be authorized).
+            let access_token = provider_data.access_token.as_deref().ok_or_else(|| {
+                DomainError::InvalidRequest {
+                    message: "Cannot extend consent without access_token; consent not authorized"
+                        .into(),
+                }
+            })?;
+
+            // Build per-consent callback URL.
+            let callback_url = provider_data
+                .consent_id
+                .as_ref()
+                .map(|id| format!("{}/{}", config.callback_url.trim_end_matches('/'), id))
+                .unwrap_or_else(|| config.callback_url.clone());
+
+            // Create link token in update mode (reauthorization).
+            let response = this_client
+                .create_link_token(&CreateLinkTokenRequest {
+                    client_user_id: &provider_data.client_user_id,
+                    products: &[],
+                    country_codes: &[&config.country_code],
+                    language: &config.language,
+                    webhook_url: config.webhook_url.as_deref(),
+                    completion_redirect_uri: Some(&callback_url),
+                    access_token: Some(access_token),
+                })
+                .await
+                .map_err(plaid_to_domain)?;
+
+            let consent_id = provider_data
+                .consent_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+            info!(
+                %consent_id,
+                "Plaid consent extension initiated (update mode)",
+            );
+
+            // Update provider data with confirmation timestamp.
+            let mut updated = provider_data.clone();
+            updated.last_confirmed_at = Some(user_confirmed_at);
+
+            // Plaid does not return reconfirmation deadlines.
+            let result = ConsentExtendResult {
+                consent_id: consent_id.clone(),
+                reconfirm_by: None,
+            };
+
+            // Store the new link_token so the callback handler can use it.
+            updated.link_token = Some(response.link_token);
+
+            Ok((result, updated))
         }
     }
 
@@ -900,6 +1005,8 @@ mod tests {
             available_account_ids: vec!["acct-1".into()],
             bic: Some("DEUTDEFF".into()),
             consent_id: Some("consent-1".into()),
+            reconfirm_by: None,
+            last_confirmed_at: None,
         };
 
         let debug_output = format!("{data:?}");
@@ -1073,5 +1180,273 @@ mod tests {
             }
             other => panic!("expected BankNotSupported, got: {other:?}"),
         }
+    }
+
+    /// US region includes the Extension feature in the consent init result.
+    #[tokio::test]
+    async fn test_initialize_us_region_includes_extension_feature() {
+        use bdp_integration::consent::ConsentFeature;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-test",
+                "expiration": "2099-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=test",
+                "request_id": "req-test-123"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let config = PlaidConfig {
+            client_id: "test".into(),
+            secret: "test".into(),
+            environment: crate::config::PlaidEnvironment::Sandbox,
+            country_code: "US".into(),
+            language: "en".into(),
+            grpc: Default::default(),
+            store: Default::default(),
+            commitment: Default::default(),
+            tee: Default::default(),
+            callback_listen_address: "[::1]:8081".into(),
+            callback_url: "http://localhost:8081/callback".into(),
+            webhook_url: None,
+            institution_mapping: HashMap::new(),
+        };
+        let integration = PlaidIntegration::new(
+            client,
+            config,
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+        );
+
+        let (init_result, _) = integration
+            .initialize("SOME_BIC", "install-1", "http://redirect.example.com", "en")
+            .await
+            .unwrap();
+
+        assert!(
+            init_result.features.contains(&ConsentFeature::Extension),
+            "Extension feature should be present for US region"
+        );
+    }
+
+    /// Non-US region excludes the Extension feature.
+    #[tokio::test]
+    async fn test_initialize_non_us_region_excludes_extension_feature() {
+        use bdp_integration::consent::ConsentFeature;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-test",
+                "expiration": "2099-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=test",
+                "request_id": "req-test-123"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let config = PlaidConfig {
+            client_id: "test".into(),
+            secret: "test".into(),
+            environment: crate::config::PlaidEnvironment::Sandbox,
+            country_code: "GB".into(),
+            language: "en".into(),
+            grpc: Default::default(),
+            store: Default::default(),
+            commitment: Default::default(),
+            tee: Default::default(),
+            callback_listen_address: "[::1]:8081".into(),
+            callback_url: "http://localhost:8081/callback".into(),
+            webhook_url: None,
+            institution_mapping: HashMap::new(),
+        };
+        let integration = PlaidIntegration::new(
+            client,
+            config,
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+        );
+
+        let (init_result, _) = integration
+            .initialize("SOME_BIC", "install-1", "http://redirect.example.com", "en")
+            .await
+            .unwrap();
+
+        assert!(
+            !init_result.features.contains(&ConsentFeature::Extension),
+            "Extension feature should NOT be present for non-US region"
+        );
+    }
+
+    /// Provider data backward compatibility: old records without extension
+    /// fields deserialize with None defaults.
+    #[test]
+    fn test_provider_data_backward_compat_without_extension_fields() {
+        let old_json = r#"{
+            "access_token": "token",
+            "item_id": "item_id",
+            "link_token": null,
+            "client_user_id": "user-1",
+            "institution_id": null,
+            "available_account_ids": [],
+            "bic": null,
+            "consent_id": null
+        }"#;
+
+        let data: PlaidProviderData = serde_json::from_str(old_json).unwrap();
+        assert_eq!(data.reconfirm_by, None);
+        assert_eq!(data.last_confirmed_at, None);
+    }
+
+    /// Provider data with extension fields round-trips through serde.
+    #[test]
+    fn test_provider_data_serialization_with_extension_fields() {
+        let now = Utc::now();
+        let data = PlaidProviderData {
+            access_token: Some("token".into()),
+            item_id: Some("item-1".into()),
+            link_token: None,
+            client_user_id: "user-1".into(),
+            institution_id: None,
+            available_account_ids: vec![],
+            bic: None,
+            consent_id: None,
+            reconfirm_by: None,
+            last_confirmed_at: Some(now),
+        };
+
+        let json = serde_json::to_string(&data).unwrap();
+        let restored: PlaidProviderData = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.last_confirmed_at, Some(now));
+        assert_eq!(restored.reconfirm_by, None);
+    }
+
+    /// extend_consent fails when access_token is missing.
+    #[tokio::test]
+    async fn test_extend_consent_without_access_token_fails() {
+        let client = Arc::new(PlaidClient::new_without_auth("http://unused"));
+        let config = PlaidConfig {
+            client_id: "test".into(),
+            secret: "test".into(),
+            environment: crate::config::PlaidEnvironment::Sandbox,
+            country_code: "US".into(),
+            language: "en".into(),
+            grpc: Default::default(),
+            store: Default::default(),
+            commitment: Default::default(),
+            tee: Default::default(),
+            callback_listen_address: "[::1]:8081".into(),
+            callback_url: "http://localhost:8081/callback".into(),
+            webhook_url: None,
+            institution_mapping: HashMap::new(),
+        };
+        let integration = PlaidIntegration::new(
+            client,
+            config,
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+        );
+
+        let provider_data = PlaidProviderData {
+            access_token: None,
+            item_id: None,
+            link_token: None,
+            client_user_id: "user-1".into(),
+            institution_id: None,
+            available_account_ids: vec![],
+            bic: None,
+            consent_id: None,
+            reconfirm_by: None,
+            last_confirmed_at: None,
+        };
+
+        let result = integration.extend_consent(&provider_data, Utc::now()).await;
+
+        assert!(
+            matches!(result, Err(DomainError::InvalidRequest { .. })),
+            "expected InvalidRequest, got: {result:?}"
+        );
+    }
+
+    /// extend_consent succeeds and returns recovery result with reconfirm_by=None.
+    #[tokio::test]
+    async fn test_extend_consent_success_returns_recovery_url() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-extend",
+                "expiration": "2099-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=extend",
+                "request_id": "req-extend-123"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let config = PlaidConfig {
+            client_id: "test".into(),
+            secret: "test".into(),
+            environment: crate::config::PlaidEnvironment::Sandbox,
+            country_code: "US".into(),
+            language: "en".into(),
+            grpc: Default::default(),
+            store: Default::default(),
+            commitment: Default::default(),
+            tee: Default::default(),
+            callback_listen_address: "[::1]:8081".into(),
+            callback_url: "http://localhost:8081/callback".into(),
+            webhook_url: None,
+            institution_mapping: HashMap::new(),
+        };
+        let integration = PlaidIntegration::new(
+            client,
+            config,
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+        );
+
+        let now = Utc::now();
+        let provider_data = PlaidProviderData {
+            access_token: Some("access-sandbox-test".into()),
+            item_id: Some("item-1".into()),
+            link_token: None,
+            client_user_id: "user-1".into(),
+            institution_id: Some("ins_3".into()),
+            available_account_ids: vec![],
+            bic: Some("DEUTDEFF".into()),
+            consent_id: Some("consent-abc".into()),
+            reconfirm_by: None,
+            last_confirmed_at: None,
+        };
+
+        let (result, updated_data) = integration
+            .extend_consent(&provider_data, now)
+            .await
+            .unwrap();
+
+        assert_eq!(result.consent_id, "consent-abc");
+        assert_eq!(
+            result.reconfirm_by, None,
+            "Plaid does not provide reconfirm_by"
+        );
+        assert_eq!(updated_data.last_confirmed_at, Some(now));
+        assert!(
+            updated_data.link_token.is_some(),
+            "link_token should be set for callback handler"
+        );
     }
 }

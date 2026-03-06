@@ -663,7 +663,10 @@ mod tests {
                 available_account_ids: vec!["acct-1".to_string()],
                 bic: Some("DEUTDEFF".to_string()),
                 consent_id: Some(consent_id.to_string()),
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
+            features: vec![],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
