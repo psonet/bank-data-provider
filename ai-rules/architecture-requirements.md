@@ -753,6 +753,39 @@ Unit and integration tests must not make real network calls. Use
 persistence. Tests requiring a real RocksDB instance must use
 `tempfile::TempDir` for isolation.
 
+### REQ-T7: Prefer `mockall` for pure behavior mocks `[CONVENTION]`
+
+When a test needs a mock that returns canned values or verifies call
+expectations, use `mockall::mock!` to generate the mock. This
+eliminates boilerplate trait implementations and standardizes mock
+setup idioms across the workspace.
+
+**Use `mockall`** for:
+- Mocks that return pre-configured values (canned responses).
+- Mocks that need call-count verification (`times()`).
+- Mocks with conditional behavior per test (`.returning()` closures).
+
+**Keep hand-written** for:
+- **Stateful fakes** (in-memory stores that accumulate data across
+  calls, e.g., `MemSnapshotStore`, `InMemoryConsentStore`).
+- **Public test utilities** shared across crates (e.g.,
+  `AcceptAllVerifier`, `RejectAllVerifier`).
+- **Trivial marker structs** implementing `BatchInfo` or similar
+  (~5 lines, not worth the macro overhead).
+
+Pattern (matches existing usage in `bdp-core/src/account.rs`):
+
+```rust
+mockall::mock! {
+    MyProvider {}
+
+    impl SomeTrait for MyProvider {
+        fn method(&self, arg: &str)
+            -> impl Future<Output = Result<Value, DomainError>> + Send;
+    }
+}
+```
+
 ---
 
 ## 15. Dependency Management
@@ -894,6 +927,8 @@ Before merging new code, verify:
       (REQ-PR5)
 - [ ] Tests use `wiremock` for HTTP mocks, no real network calls
       (REQ-T6)
+- [ ] Pure behavior mocks use `mockall::mock!`, not hand-written impls
+      (REQ-T7)
 - [ ] `Cargo.lock` committed after dependency changes (REQ-DEP1)
 - [ ] `default.conf` and `config.example.conf` updated for config
       changes (REQ-CFG2)
@@ -908,5 +943,5 @@ Before merging new code, verify:
 | `[LINT-DENY]` | 3 | REQ-D4, REQ-D5, REQ-F4 |
 | `[LINT-WARN]` | 1 | REQ-F4 (partial — `panic`/`unwrap`) |
 | `[TEST]` | 4 | REQ-P2, REQ-P5, REQ-S3, REQ-DP6 |
-| `[CONVENTION]` | 48 | REQ-D2, REQ-P1, REQ-DS1–DS3, REQ-F1–F3, REQ-S2, REQ-I2–I4, REQ-C2–C6, REQ-DP1–DP5, REQ-SEC1–SEC6, REQ-RL1–RL3, REQ-PB1–PB5, REQ-ID1–ID4, REQ-PR3–PR6, REQ-T1–T6, REQ-DEP1–DEP5, REQ-CFG1–CFG4 |
+| `[CONVENTION]` | 49 | REQ-D2, REQ-P1, REQ-DS1–DS3, REQ-F1–F3, REQ-S2, REQ-I2–I4, REQ-C2–C6, REQ-DP1–DP5, REQ-SEC1–SEC6, REQ-RL1–RL3, REQ-PB1–PB5, REQ-ID1–ID4, REQ-PR3–PR6, REQ-T1–T7, REQ-DEP1–DEP5, REQ-CFG1–CFG4 |
 | `[NOT ENFORCED]` | 4 | REQ-S1, REQ-S1a, REQ-I5, REQ-O1 |

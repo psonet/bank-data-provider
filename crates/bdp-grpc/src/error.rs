@@ -246,6 +246,143 @@ pub fn internal_error(message: impl Into<String>) -> Status {
 mod tests {
     use super::*;
 
+    // ── domain_error_to_status mapping tests ────────────────────────────
+
+    #[test]
+    fn test_bank_not_supported_maps_to_invalid_argument() {
+        let err = DomainError::BankNotSupported {
+            bank_id: "BAD_BANK".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::InvalidArgument);
+    }
+
+    #[test]
+    fn test_pending_consent_exists_maps_to_already_exists() {
+        let err = DomainError::PendingConsentExists {
+            installation_id: "inst-1".into(),
+            bank_id: "bank-1".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::AlreadyExists);
+    }
+
+    #[test]
+    fn test_consent_not_found_maps_to_not_found() {
+        let err = DomainError::ConsentNotFound {
+            consent_id: "c-1".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::NotFound);
+    }
+
+    #[test]
+    fn test_invalid_consent_status_maps_to_failed_precondition() {
+        let err = DomainError::InvalidConsentStatus {
+            consent_id: "c-1".into(),
+            status: DomainStatus::Revoked,
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn test_consent_token_unavailable_maps_to_unauthenticated() {
+        let err = DomainError::ConsentTokenUnavailable {
+            consent_id: "c-1".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::Unauthenticated);
+    }
+
+    #[test]
+    fn test_reauthentication_required_maps_to_unauthenticated() {
+        let err = DomainError::ReauthenticationRequired {
+            consent_id: "c-1".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::Unauthenticated);
+    }
+
+    #[test]
+    fn test_invalid_cursor_maps_to_invalid_argument() {
+        let err = DomainError::InvalidCursor {
+            message: "bad cursor".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::InvalidArgument);
+    }
+
+    #[test]
+    fn test_invalid_request_maps_to_invalid_argument() {
+        let err = DomainError::InvalidRequest {
+            message: "bad request".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::InvalidArgument);
+    }
+
+    #[test]
+    fn test_commitment_error_maps_to_internal() {
+        let err = DomainError::CommitmentError {
+            message: "tree error".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::Internal);
+    }
+
+    #[test]
+    fn test_provider_error_maps_to_internal() {
+        let err = DomainError::ProviderError {
+            message: "api error".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::Internal);
+    }
+
+    #[test]
+    fn test_internal_error_maps_to_internal() {
+        let err = DomainError::Internal {
+            message: "internal error".into(),
+        };
+        let status = domain_error_to_status(err);
+        assert_eq!(status.code(), Code::Internal);
+    }
+
+    // ── domain_status_to_proto mapping tests ────────────────────────────
+
+    #[test]
+    fn test_domain_status_to_proto_all_variants() {
+        use crate::net::pso::sra::provider::consent::v1::ConsentStatus as ProtoStatus;
+
+        assert_eq!(
+            domain_status_to_proto(DomainStatus::Unspecified),
+            ProtoStatus::CONSENT_STATUS_UNSPECIFIED,
+        );
+        assert_eq!(
+            domain_status_to_proto(DomainStatus::Pending),
+            ProtoStatus::CONSENT_STATUS_PENDING,
+        );
+        assert_eq!(
+            domain_status_to_proto(DomainStatus::Active),
+            ProtoStatus::CONSENT_STATUS_ACTIVE,
+        );
+        assert_eq!(
+            domain_status_to_proto(DomainStatus::Revoked),
+            ProtoStatus::CONSENT_STATUS_REVOKED,
+        );
+        assert_eq!(
+            domain_status_to_proto(DomainStatus::Expired),
+            ProtoStatus::CONSENT_STATUS_EXPIRED,
+        );
+        assert_eq!(
+            domain_status_to_proto(DomainStatus::Error),
+            ProtoStatus::CONSENT_STATUS_ERROR,
+        );
+    }
+
+    // ── ProtoTypeUrl tests ──────────────────────────────────────────────
+
     #[test]
     fn type_url_derived_from_descriptor() {
         assert_eq!(
