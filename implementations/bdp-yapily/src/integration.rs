@@ -1083,12 +1083,13 @@ mod tests {
             mapping,
             callback_url,
             MutabilityConfig::default(),
-            metrics,
+            metrics.clone(),
         ));
         let consent_service = Arc::new(ConsentServiceOrchestrator::new(
             integration.clone(),
             store.clone(),
             300, // max_confirmation_age_secs
+            metrics,
         ));
         (integration, consent_service, store)
     }

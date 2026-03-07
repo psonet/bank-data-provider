@@ -677,9 +677,8 @@ mod tests {
             Arc::clone(&metrics),
         );
 
-        let batch_info =
-            TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(Utc::now()))
-                .expect("try_from_after must succeed");
+        let batch_info = TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(Utc::now()))
+            .expect("try_from_after must succeed");
 
         adapter
             .load_changes(
@@ -719,9 +718,8 @@ mod tests {
             Arc::clone(&metrics),
         );
 
-        let batch_info =
-            TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(Utc::now()))
-                .expect("try_from_after must succeed");
+        let batch_info = TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(Utc::now()))
+            .expect("try_from_after must succeed");
 
         let result = adapter
             .load_changes(
@@ -785,9 +783,8 @@ mod tests {
             Arc::clone(&metrics),
         );
 
-        let batch_info =
-            TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(Utc::now()))
-                .expect("try_from_after must succeed");
+        let batch_info = TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(Utc::now()))
+            .expect("try_from_after must succeed");
 
         let result = adapter
             .load_changes(

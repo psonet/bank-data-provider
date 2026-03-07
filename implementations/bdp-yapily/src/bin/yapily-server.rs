@@ -98,6 +98,7 @@ async fn run_server<CS, SS, SSS>(
         integration.clone(),
         consent_store.clone(),
         config.consent.max_confirmation_age_secs,
+        Arc::clone(&metrics),
     ));
 
     // Composable pipeline: raw → changes → proved changes → prover

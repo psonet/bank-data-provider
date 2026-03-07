@@ -43,6 +43,12 @@ pub struct ProviderReasonLabel {
     pub reason: String,
 }
 
+/// Label for failure reason in consent operations.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct ReasonLabel {
+    pub reason: String,
+}
+
 // ── Metrics Struct ────────────────────────────────────────────────────────
 
 /// Aggregated metrics for the BDP pipeline.
@@ -105,6 +111,14 @@ pub struct Metrics {
     pub provider_auth_failures_total: Family<ProviderReasonLabel, Counter>,
     /// Cursor state transitions
     pub provider_cursor_transitions_total: Counter,
+
+    // ── Consent Service Metrics ──────────────────────────────────────────
+    /// Total extend consent attempts (success + failure)
+    pub consent_extend_total: Counter,
+    /// Time to complete extend consent operation
+    pub consent_extend_duration_seconds: Histogram,
+    /// Extend consent failures by reason
+    pub consent_extend_failures_total: Family<ReasonLabel, Counter>,
 
     // ── Runtime Metrics ────────────────────────────────────────────────
     /// Process resident memory (bytes)
@@ -273,6 +287,28 @@ impl Metrics {
             provider_cursor_transitions_total.clone(),
         );
 
+        // Consent service metrics
+        let consent_extend_total = Counter::default();
+        registry.register(
+            "consent_extend_total",
+            "Total extend consent attempts",
+            consent_extend_total.clone(),
+        );
+
+        let consent_extend_duration_seconds = Histogram::new(exponential_buckets(0.01, 2.0, 12));
+        registry.register(
+            "consent_extend_duration_seconds",
+            "Time to complete extend consent operation",
+            consent_extend_duration_seconds.clone(),
+        );
+
+        let consent_extend_failures_total = Family::<ReasonLabel, Counter>::default();
+        registry.register(
+            "consent_extend_failures_total",
+            "Failures in extend consent operation by reason",
+            consent_extend_failures_total.clone(),
+        );
+
         // Runtime metrics
         let process_resident_memory_bytes: Gauge = Gauge::default();
         registry.register(
@@ -337,6 +373,9 @@ impl Metrics {
             provider_api_latency_seconds,
             provider_auth_failures_total,
             provider_cursor_transitions_total,
+            consent_extend_total,
+            consent_extend_duration_seconds,
+            consent_extend_failures_total,
             process_resident_memory_bytes,
             process_virtual_memory_bytes,
             process_num_threads,
@@ -517,5 +556,127 @@ mod tests {
             .expect("encode should succeed");
 
         assert!(buf.contains("adapter_batches_total"));
+    }
+
+    // ── Phase 1 Tests: Consent Extend Metrics ────────────────────────────
+
+    #[test]
+    fn test_consent_extend_metrics_registered() {
+        let metrics = Metrics::new();
+        // Verify all three metrics are created and accessible
+        assert_eq!(metrics.consent_extend_total.get(), 0);
+        // histogram and family are harder to test directly, but should not panic
+    }
+
+    #[test]
+    fn test_consent_extend_total_increment() {
+        let metrics = Metrics::new();
+        assert_eq!(metrics.consent_extend_total.get(), 0);
+        metrics.consent_extend_total.inc();
+        assert_eq!(metrics.consent_extend_total.get(), 1);
+        metrics.consent_extend_total.inc();
+        assert_eq!(metrics.consent_extend_total.get(), 2);
+    }
+
+    #[test]
+    fn test_consent_extend_duration_observe() {
+        let metrics = Metrics::new();
+        metrics.consent_extend_duration_seconds.observe(0.05);
+        metrics.consent_extend_duration_seconds.observe(0.1);
+        // No panic means success
+    }
+
+    #[test]
+    fn test_consent_extend_failures_reason_label() {
+        let metrics = Metrics::new();
+        let label = ReasonLabel {
+            reason: "not_found".to_string(),
+        };
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label)
+            .inc();
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label)
+                .get(),
+            1
+        );
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label)
+            .inc();
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label)
+                .get(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_consent_extend_failures_multiple_reasons() {
+        let metrics = Metrics::new();
+
+        let label1 = ReasonLabel {
+            reason: "not_found".to_string(),
+        };
+        let label2 = ReasonLabel {
+            reason: "invalid_status".to_string(),
+        };
+        let label3 = ReasonLabel {
+            reason: "feature_not_supported".to_string(),
+        };
+
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label1)
+            .inc();
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label1)
+            .inc();
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label1)
+            .inc();
+
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label2)
+            .inc();
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label2)
+            .inc();
+
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label3)
+            .inc();
+
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label1)
+                .get(),
+            3
+        );
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label2)
+                .get(),
+            2
+        );
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label3)
+                .get(),
+            1
+        );
     }
 }

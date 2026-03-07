@@ -107,6 +107,7 @@ async fn run_server<CS, SSS>(
         Arc::clone(&integration),
         Arc::clone(&consent_store),
         config.consent.max_confirmation_age_secs,
+        Arc::clone(&metrics),
     ));
 
     // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator

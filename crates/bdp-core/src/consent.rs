@@ -10,6 +10,7 @@
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 
@@ -19,6 +20,7 @@ use tracing::{debug, info, warn};
 // `use bdp_core::consent::*` keeps working.
 pub use bdp_integration::consent::*;
 use bdp_integration::{ConsentIntegration, DomainError};
+use bdp_metrics::{Metrics, ReasonLabel};
 
 // ── ConsentStore trait ──────────────────────────────────────────────────────
 
@@ -92,17 +94,24 @@ where
     /// Maximum age in seconds for `user_confirmed_at` in `extend_consent`.
     /// Defaults to 300 seconds (5 minutes). Configurable per provider.
     max_confirmation_age_secs: u64,
+    metrics: Arc<Metrics>,
 }
 
 impl<P, S> ConsentServiceOrchestrator<P, S>
 where
     P: ConsentIntegration,
 {
-    pub fn new(provider: Arc<P>, store: Arc<S>, max_confirmation_age_secs: u64) -> Self {
+    pub fn new(
+        provider: Arc<P>,
+        store: Arc<S>,
+        max_confirmation_age_secs: u64,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             provider,
             store,
             max_confirmation_age_secs,
+            metrics,
         }
     }
 }
@@ -340,72 +349,111 @@ where
         consent_id: &str,
         user_confirmed_at: DateTime<Utc>,
     ) -> Result<ConsentExtendResult, DomainError> {
-        info!(consent_id, "Extending consent");
+        // Start timer at entry
+        let start = Instant::now();
 
-        // 1. Load record
-        let mut record = self.store.get_by_id(consent_id).await?.ok_or_else(|| {
-            DomainError::ConsentNotFound {
-                consent_id: consent_id.to_string(),
+        // Execute business logic
+        let result: Result<ConsentExtendResult, DomainError> = async {
+            info!(consent_id, "Extending consent");
+
+            // 1. Load record
+            let mut record = self.store.get_by_id(consent_id).await?.ok_or_else(|| {
+                DomainError::ConsentNotFound {
+                    consent_id: consent_id.to_string(),
+                }
+            })?;
+
+            // 2. Validate status == Authorized
+            if record.status != ConsentRecordStatus::Authorized {
+                warn!(
+                    consent_id,
+                    status = ?record.status,
+                    "Cannot extend consent in current status"
+                );
+                return Err(DomainError::InvalidConsentStatus {
+                    consent_id: consent_id.to_string(),
+                    status: record_status_to_domain(&record.status),
+                });
             }
-        })?;
 
-        // 2. Validate status == Authorized
-        if record.status != ConsentRecordStatus::Authorized {
-            warn!(
-                consent_id,
-                status = ?record.status,
-                "Cannot extend consent in current status"
-            );
-            return Err(DomainError::InvalidConsentStatus {
-                consent_id: consent_id.to_string(),
-                status: record_status_to_domain(&record.status),
-            });
+            // 3. Check feature flag (after status guard, before provider call)
+            if !record.features.contains(&ConsentFeature::Extension) {
+                info!(consent_id, "Consent does not have Extension feature");
+                return Err(DomainError::ConsentFeatureNotSupported {
+                    consent_id: consent_id.to_string(),
+                    feature: "Extension".to_string(),
+                });
+            }
+
+            // 4. Validate user_confirmed_at recency
+            let now = Utc::now();
+            let age = now.signed_duration_since(user_confirmed_at);
+            if age.num_seconds() > self.max_confirmation_age_secs as i64 {
+                return Err(DomainError::InvalidRequest {
+                    message: format!(
+                        "user_confirmed_at is too old: {}s (max {}s)",
+                        age.num_seconds(),
+                        self.max_confirmation_age_secs
+                    ),
+                });
+            }
+            // Must not be more than 30 seconds in the future
+            if age.num_seconds() < -30 {
+                return Err(DomainError::InvalidRequest {
+                    message: "user_confirmed_at is too far in the future".to_string(),
+                });
+            }
+
+            // 5. Delegate to provider
+            let (mut result, updated_provider_data) = self
+                .provider
+                .extend_consent(&record.provider_data, user_confirmed_at)
+                .await?;
+
+            // Enforce domain consent_id (provider may return its own internal id)
+            result.consent_id = consent_id.to_string();
+
+            // 6. Update provider_data in store
+            record.provider_data = updated_provider_data;
+            record.updated_at = Utc::now();
+            self.store.update(record).await?;
+
+            info!(consent_id, "Consent extended");
+            Ok(result)
+        }
+        .await;
+
+        // ── CENTRALIZED METRICS RECORDING ──
+        let elapsed = start.elapsed().as_secs_f64();
+
+        // Always increment total counter
+        self.metrics.consent_extend_total.inc();
+
+        // Always record latency
+        self.metrics
+            .consent_extend_duration_seconds
+            .observe(elapsed);
+
+        // On error, determine reason and increment failure counter
+        if let Err(ref err) = result {
+            let reason = match err {
+                DomainError::ConsentNotFound { .. } => "not_found",
+                DomainError::InvalidConsentStatus { .. } => "invalid_status",
+                DomainError::ConsentFeatureNotSupported { .. } => "feature_not_supported",
+                DomainError::InvalidRequest { .. } => "timestamp_invalid",
+                DomainError::ProviderError { .. } => "provider_error",
+                _ => "internal_error",
+            };
+
+            self.metrics
+                .consent_extend_failures_total
+                .get_or_create(&ReasonLabel {
+                    reason: reason.to_string(),
+                })
+                .inc();
         }
 
-        // 3. Check feature flag (after status guard, before provider call)
-        if !record.features.contains(&ConsentFeature::Extension) {
-            info!(consent_id, "Consent does not have Extension feature");
-            return Err(DomainError::ConsentFeatureNotSupported {
-                consent_id: consent_id.to_string(),
-                feature: "Extension".to_string(),
-            });
-        }
-
-        // 4. Validate user_confirmed_at recency
-        let now = Utc::now();
-        let age = now.signed_duration_since(user_confirmed_at);
-        if age.num_seconds() > self.max_confirmation_age_secs as i64 {
-            return Err(DomainError::InvalidRequest {
-                message: format!(
-                    "user_confirmed_at is too old: {}s (max {}s)",
-                    age.num_seconds(),
-                    self.max_confirmation_age_secs
-                ),
-            });
-        }
-        // Must not be more than 30 seconds in the future
-        if age.num_seconds() < -30 {
-            return Err(DomainError::InvalidRequest {
-                message: "user_confirmed_at is too far in the future".to_string(),
-            });
-        }
-
-        // 5. Delegate to provider
-        let (mut result, updated_provider_data) = self
-            .provider
-            .extend_consent(&record.provider_data, user_confirmed_at)
-            .await?;
-
-        // Enforce domain consent_id (provider may return its own internal id)
-        result.consent_id = consent_id.to_string();
-
-        // 6. Update provider_data in store
-        record.provider_data = updated_provider_data;
-        record.updated_at = Utc::now();
-        self.store.update(record).await?;
-
-        info!(consent_id, "Consent extended");
-        Ok(result)
+        result
     }
 }
 
@@ -418,6 +466,7 @@ mod tests {
         ConsentExtendResult, ConsentFeature, ConsentInitResult, ConsentRecord, ConsentRecordStatus,
         ConsentRecoverResult, ConsentRefreshResult,
     };
+    use bdp_metrics::Metrics;
     use chrono::{Duration, Utc};
     use std::fmt::Debug;
     use std::future::Future;
@@ -630,7 +679,7 @@ mod tests {
         provider: MockProvider,
         store: Arc<InMemoryConsentStore>,
     ) -> ConsentServiceOrchestrator<MockProvider, InMemoryConsentStore> {
-        ConsentServiceOrchestrator::new(Arc::new(provider), store, 300)
+        ConsentServiceOrchestrator::new(Arc::new(provider), store, 300, Arc::new(Metrics::new()))
     }
 
     // ── extend_consent tests ────────────────────────────────────────────
@@ -797,7 +846,12 @@ mod tests {
         let record = make_authorized_record("c-1", vec![ConsentFeature::Extension]);
         store.seed(record).await;
 
-        let service = ConsentServiceOrchestrator::new(Arc::new(NoExtendProvider), store, 300);
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(NoExtendProvider),
+            store,
+            300,
+            Arc::new(Metrics::new()),
+        );
 
         let result = service.extend_consent("c-1", Utc::now()).await;
         assert!(result.is_err());
@@ -1066,8 +1120,12 @@ mod tests {
         let record = make_recover_record(ConsentRecordStatus::ReauthenticationRequired);
         let provider = Arc::new(RecoverMockProvider::new());
         let store = Arc::new(RecoverMockStore::with_record(record));
-        let service =
-            ConsentServiceOrchestrator::new(Arc::clone(&provider), Arc::clone(&store), 300);
+        let service = ConsentServiceOrchestrator::new(
+            Arc::clone(&provider),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
 
         let result = service.recover_consent("c-1", "en").await;
         assert!(
@@ -1088,7 +1146,8 @@ mod tests {
         let record = make_recover_record(ConsentRecordStatus::Expired);
         let provider = Arc::new(RecoverMockProvider::new());
         let store = Arc::new(RecoverMockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(provider, store, 300);
+        let service =
+            ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
 
         let result = service.recover_consent("c-1", "en").await;
         assert!(
@@ -1102,7 +1161,8 @@ mod tests {
         let record = make_recover_record(ConsentRecordStatus::Error);
         let provider = Arc::new(RecoverMockProvider::new());
         let store = Arc::new(RecoverMockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(provider, store, 300);
+        let service =
+            ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
 
         let result = service.recover_consent("c-1", "en").await;
         assert!(result.is_ok(), "recover_consent should succeed from Error");
@@ -1113,7 +1173,8 @@ mod tests {
         let record = make_recover_record(ConsentRecordStatus::Authorized);
         let provider = Arc::new(RecoverMockProvider::new());
         let store = Arc::new(RecoverMockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(provider, store, 300);
+        let service =
+            ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
 
         let err = service.recover_consent("c-1", "en").await.unwrap_err();
         assert!(
@@ -1128,7 +1189,8 @@ mod tests {
         let record = make_recover_record(ConsentRecordStatus::AwaitingAuthorization);
         let provider = Arc::new(RecoverMockProvider::new());
         let store = Arc::new(RecoverMockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(provider, store, 300);
+        let service =
+            ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
 
         let err = service.recover_consent("c-1", "en").await.unwrap_err();
         assert!(
