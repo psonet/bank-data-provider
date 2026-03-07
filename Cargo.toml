@@ -17,6 +17,7 @@ members = [
     "store/bdp-kv-store",
     "store/bdp-kv-store-inmemory",
     "store/bdp-kv-store-rocksdb",
+    "store/bdp-kv-store-sql",
     "store/bdp-store",
     "implementations/bdp-yapily",
     "implementations/bdp-plaid",
@@ -42,6 +43,7 @@ bdp-sync-prover-local = { version = "0.1", path = "crates/bdp-sync-prover-local"
 # Workspace crates — persistence
 bdp-kv-store = { version = "0.1", path = "store/bdp-kv-store" }
 bdp-kv-store-inmemory = { version = "0.1", path = "store/bdp-kv-store-inmemory" }
+bdp-kv-store-sql = { version = "0.1", path = "store/bdp-kv-store-sql" }
 bdp-kv-store-rocksdb = { version = "0.1", path = "store/bdp-kv-store-rocksdb" }
 bdp-store = { version = "0.1", path = "store/bdp-store" }
 

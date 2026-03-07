@@ -1,0 +1,30 @@
+[package]
+name = "bdp-kv-store-sql"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Storage trait and utilities
+bdp-kv-store = { path = "../bdp-kv-store" }
+
+# SQL abstraction (async, both PostgreSQL and MySQL)
+sqlx = { version = "0.7", features = ["postgres", "mysql", "runtime-tokio"] }
+
+# Async runtime (already in workspace)
+tokio = { version = "1", features = ["sync", "time"] }
+
+# Error handling
+thiserror.workspace = true
+
+# Diagnostics
+tracing.workspace = true
+
+[dev-dependencies]
+# Test database containers
+testcontainers = "0.15"
+testcontainers-modules = { version = "0.3", features = ["postgres", "mysql"] }
+
+# Workspace lints
+[lints]
+workspace = true
