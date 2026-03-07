@@ -212,53 +212,50 @@ where
             record.provider_data.institution_id = Some(inst.institution_id.clone());
 
             // Validate BIC: the selected institution must exist in our mapping.
-            match self.institution_mapping.get_bic(&inst.institution_id) {
-                Some(actual_bic) => {
-                    if record.provider_data.bic.as_deref() != Some(actual_bic) {
-                        warn!(
-                            expected_bic = ?record.provider_data.bic,
-                            actual_bic = %actual_bic,
-                            institution_id = %inst.institution_id,
-                            "BIC changed after Plaid Link (user selected different bank)",
-                        );
-                        record.provider_data.bic = Some(actual_bic.to_string());
-                    }
-                }
-                None => {
-                    // Institution not in our mapping — we cannot serve this
-                    // consent. Revoke the Plaid Item and mark the consent as
-                    // Error so the client knows to retry with a supported bank.
+            if let Some(actual_bic) = self.institution_mapping.get_bic(&inst.institution_id) {
+                if record.provider_data.bic.as_deref() != Some(actual_bic) {
                     warn!(
+                        expected_bic = ?record.provider_data.bic,
+                        actual_bic = %actual_bic,
                         institution_id = %inst.institution_id,
-                        consent_id = %record.consent_id,
-                        "Institution not in BIC mapping, revoking Plaid Item",
+                        "BIC changed after Plaid Link (user selected different bank)",
                     );
-
-                    if let Err(e) = self.client.item_remove(&access_token).await {
-                        warn!(
-                            error = %e,
-                            consent_id = %record.consent_id,
-                            "Failed to revoke Plaid Item after unmapped institution",
-                        );
-                    }
-
-                    let error_detail = format!(
-                        "Institution {} is not supported (no BIC mapping configured)",
-                        inst.institution_id,
-                    );
-                    let consent_id = record.consent_id.clone();
-                    let redirect_url = Some(record.redirect_url.clone());
-                    record.status = ConsentRecordStatus::Error;
-                    record.error_detail = Some(error_detail.clone());
-                    record.updated_at = Utc::now();
-                    self.store.update(record).await?;
-
-                    return Ok(CallbackResult {
-                        consent_id,
-                        redirect_url,
-                        link_error: Some(error_detail),
-                    });
+                    record.provider_data.bic = Some(actual_bic.to_string());
                 }
+            } else {
+                // Institution not in our mapping — we cannot serve this
+                // consent. Revoke the Plaid Item and mark the consent as
+                // Error so the client knows to retry with a supported bank.
+                warn!(
+                    institution_id = %inst.institution_id,
+                    consent_id = %record.consent_id,
+                    "Institution not in BIC mapping, revoking Plaid Item",
+                );
+
+                if let Err(e) = self.client.item_remove(&access_token).await {
+                    warn!(
+                        error = %e,
+                        consent_id = %record.consent_id,
+                        "Failed to revoke Plaid Item after unmapped institution",
+                    );
+                }
+
+                let error_detail = format!(
+                    "Institution {} is not supported (no BIC mapping configured)",
+                    inst.institution_id,
+                );
+                let consent_id = record.consent_id.clone();
+                let redirect_url = Some(record.redirect_url.clone());
+                record.status = ConsentRecordStatus::Error;
+                record.error_detail = Some(error_detail.clone());
+                record.updated_at = Utc::now();
+                self.store.update(record).await?;
+
+                return Ok(CallbackResult {
+                    consent_id,
+                    redirect_url,
+                    link_error: Some(error_detail),
+                });
             }
         }
 
@@ -397,6 +394,7 @@ mod tests {
                 bic: bic.map(String::from),
                 consent_id: Some(consent_id.to_string()),
             },
+            features: vec![],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

@@ -57,6 +57,15 @@ pub struct YapilyProviderData {
     pub consent_token: Option<String>,
     /// OAuth state parameter for correlation.
     pub oauth_state: Option<String>,
+    /// Updated reconfirmation deadline from the last extend call.
+    /// None if the consent has never been extended.
+    #[serde(default)]
+    pub reconfirm_by: Option<DateTime<Utc>>,
+    /// Timestamp of the last PSU reconfirmation recorded by Yapily.
+    /// Set from `user_confirmed_at` during extend. Stored for audit purposes;
+    /// NOT returned in any API response.
+    #[serde(default)]
+    pub last_confirmed_at: Option<DateTime<Utc>>,
 }
 
 // ── Institution Mapping ──────────────────────────────────────────────────────
@@ -222,7 +231,8 @@ impl YapilyIntegration {
                     crate::client::YapilyError::NotFound { .. } => DomainError::ConsentNotFound {
                         consent_id: consent_request_id.to_string(),
                     },
-                    crate::client::YapilyError::Api { message } => {
+                    crate::client::YapilyError::Api { message }
+                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -281,7 +291,8 @@ impl YapilyIntegration {
                     crate::client::YapilyError::NotFound { .. } => DomainError::ConsentNotFound {
                         consent_id: consent_id.to_string(),
                     },
-                    crate::client::YapilyError::Api { message } => {
+                    crate::client::YapilyError::Api { message }
+                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -406,7 +417,8 @@ impl ConsentIntegration for YapilyIntegration {
                     crate::client::YapilyError::NotFound { message } => {
                         DomainError::ProviderError { message }
                     }
-                    crate::client::YapilyError::Api { message } => {
+                    crate::client::YapilyError::Api { message }
+                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -427,10 +439,23 @@ impl ConsentIntegration for YapilyIntegration {
             .authorisation_expires_at
             .map(|dt| chrono::DateTime::<chrono::Utc>::from(dt));
 
+        // Determine consent features based on country_code.
+        // Only UK OBIE consents (country_code == "GB") support lightweight extension.
+        // EU PSD2 consents require full SCA re-authentication and cannot be extended.
+        let mut features = Vec::new();
+        if country_code == "GB" {
+            features.push(bdp_core::consent::ConsentFeature::Extension);
+            debug!(
+                bank_id,
+                "GB institution: Extension feature enabled for this consent"
+            );
+        }
+
         let init_result = ConsentInitResult {
             consent_id,
             authorization_url: hosted_result.hosted_url.clone(),
             url_expiration,
+            features,
         };
 
         let provider_data = YapilyProviderData {
@@ -442,6 +467,8 @@ impl ConsentIntegration for YapilyIntegration {
             authorization_url: Some(hosted_result.hosted_url),
             consent_token: None,
             oauth_state: None,
+            reconfirm_by: None,
+            last_confirmed_at: None,
         };
 
         Ok((init_result, provider_data))
@@ -525,9 +552,10 @@ impl ConsentIntegration for YapilyIntegration {
                 info!(%consent_id, "Yapily consent already deleted (404)");
                 Ok(())
             }
-            Err(crate::client::YapilyError::Api { message }) => {
-                Err(DomainError::ProviderError { message })
-            }
+            Err(
+                crate::client::YapilyError::Api { message }
+                | crate::client::YapilyError::ConsentTypeInvalid { message },
+            ) => Err(DomainError::ProviderError { message }),
         }
     }
 
@@ -543,6 +571,63 @@ impl ConsentIntegration for YapilyIntegration {
     /// Extract the consent token from Yapily provider data.
     fn consent_access_token(&self, provider_data: &YapilyProviderData) -> Option<String> {
         provider_data.consent_token.clone()
+    }
+
+    /// Extend a consent's reconfirmation deadline at Yapily.
+    ///
+    /// Calls `POST /consents/{consentId}/extend` (beta, `x-beta: true`).
+    /// Only valid for UK OBIE consents that have the `Extension` feature flag.
+    ///
+    /// The orchestrator validates the feature flag before calling this method,
+    /// so this method only runs for consents that are known to be extendable.
+    async fn extend_consent(
+        &self,
+        provider_data: &YapilyProviderData,
+        user_confirmed_at: DateTime<Utc>,
+    ) -> Result<(bdp_core::consent::ConsentExtendResult, YapilyProviderData), DomainError> {
+        // 1. Get yapily_consent_id (must be Some — the consent must be authorized)
+        let yapily_consent_id =
+            provider_data
+                .yapily_consent_id
+                .as_deref()
+                .ok_or_else(|| DomainError::Internal {
+                    message: "yapily_consent_id is not set; consent may not be authorized"
+                        .to_string(),
+                })?;
+
+        // 2. Call Yapily extend API
+        let extend_result = self
+            .client
+            .extend_consent(yapily_consent_id, user_confirmed_at)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "Yapily extend consent failed");
+                match e {
+                    crate::client::YapilyError::NotFound { message } => {
+                        DomainError::ConsentNotFound {
+                            consent_id: message,
+                        }
+                    }
+                    crate::client::YapilyError::ConsentTypeInvalid { message } => {
+                        DomainError::NotSupported { message }
+                    }
+                    crate::client::YapilyError::Api { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                }
+            })?;
+
+        // 3. Update provider data with new reconfirm_by and last_confirmed_at
+        let mut updated = provider_data.clone();
+        updated.reconfirm_by = extend_result.reconfirm_by;
+        updated.last_confirmed_at = Some(user_confirmed_at);
+
+        let domain_result = bdp_core::consent::ConsentExtendResult {
+            consent_id: provider_data.application_user_id.clone(),
+            reconfirm_by: extend_result.reconfirm_by,
+        };
+
+        Ok((domain_result, updated))
     }
 }
 
@@ -652,6 +737,7 @@ impl TransactionIntegration for YapilyIntegration {
                                 .inc();
                         }
                     }
+                    crate::client::YapilyError::ConsentTypeInvalid { .. } => {}
                 }
                 match e {
                     crate::client::YapilyError::NotFound { .. } => {
@@ -659,7 +745,8 @@ impl TransactionIntegration for YapilyIntegration {
                             consent_id: consent_id.to_string(),
                         }
                     }
-                    crate::client::YapilyError::Api { message } => {
+                    crate::client::YapilyError::Api { message }
+                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -834,7 +921,8 @@ impl AccountIntegration for YapilyIntegration {
                     crate::client::YapilyError::NotFound { message } => {
                         DomainError::ProviderError { message }
                     }
-                    crate::client::YapilyError::Api { message } => {
+                    crate::client::YapilyError::Api { message }
+                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -1000,6 +1088,7 @@ mod tests {
         let consent_service = Arc::new(ConsentServiceOrchestrator::new(
             integration.clone(),
             store.clone(),
+            300, // max_confirmation_age_secs
         ));
         (integration, consent_service, store)
     }
@@ -1130,9 +1219,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: None,
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(existing).await.unwrap();
 
@@ -1172,9 +1264,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: Some("token-abc".to_string()),
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(record).await.unwrap();
 
@@ -1288,9 +1383,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: Some("my-access-token".to_string()),
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(record).await.unwrap();
 
@@ -1326,9 +1424,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: None,
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(record).await.unwrap();
 
@@ -1423,6 +1524,8 @@ mod tests {
             authorization_url: None,
             consent_token: None,
             oauth_state: None,
+            reconfirm_by: None,
+            last_confirmed_at: None,
         };
 
         mock_get_hosted_consent_status(
@@ -1464,6 +1567,8 @@ mod tests {
             authorization_url: None,
             consent_token: None,
             oauth_state: None,
+            reconfirm_by: None,
+            last_confirmed_at: None,
         };
 
         let real_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -1517,6 +1622,8 @@ mod tests {
             authorization_url: None,
             consent_token: Some("old-token".to_string()),
             oauth_state: None,
+            reconfirm_by: None,
+            last_confirmed_at: None,
         };
 
         // Mock the direct consent endpoint — this should be the one called
@@ -1568,6 +1675,8 @@ mod tests {
             authorization_url: None,
             consent_token: Some("old-token".to_string()),
             oauth_state: None,
+            reconfirm_by: None,
+            last_confirmed_at: None,
         };
 
         mock_get_consent_by_id(&server, real_consent_id, "EXPIRED", None).await;
@@ -1595,6 +1704,8 @@ mod tests {
             authorization_url: None,
             consent_token: None,
             oauth_state: None,
+            reconfirm_by: None,
+            last_confirmed_at: None,
         };
 
         let err = integration
@@ -1799,9 +1910,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: Some("token-abc".to_string()),
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(record).await.unwrap();
 
@@ -1840,9 +1954,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: Some("token-abc".to_string()),
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(record).await.unwrap();
 
@@ -1886,9 +2003,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: None,
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(record).await.unwrap();
 
@@ -1940,9 +2060,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: Some("token-abc".to_string()),
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(record).await.unwrap();
 
@@ -1992,9 +2115,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: None,
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(record).await.unwrap();
 
@@ -2037,9 +2163,12 @@ mod tests {
                 authorization_url: None,
                 consent_token: Some("token-abc".to_string()),
                 oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
             },
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            features: vec![],
         };
         store.save(record).await.unwrap();
 

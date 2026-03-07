@@ -75,7 +75,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consent::{ConsentInfo, ConsentInitResult, ConsentRecoverResult};
+    use crate::consent::{
+        ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult,
+    };
+    use chrono::{DateTime, Utc};
     use std::future::Future;
 
     mockall::mock! {
@@ -106,6 +109,12 @@ mod tests {
                 consent_id: &str,
                 locale: &str,
             ) -> impl Future<Output = Result<ConsentRecoverResult, DomainError>> + Send;
+
+            fn extend_consent(
+                &self,
+                consent_id: &str,
+                user_confirmed_at: DateTime<Utc>,
+            ) -> impl Future<Output = Result<ConsentExtendResult, DomainError>> + Send;
 
             fn get_auth_token(
                 &self,

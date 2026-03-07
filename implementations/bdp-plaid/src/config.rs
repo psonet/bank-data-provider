@@ -265,6 +265,18 @@ pub struct PlaidConfig {
     /// webhooks to this URL. Phase 6 -- deferred.
     pub webhook_url: Option<String>,
 
+    /// Consent service configuration.
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// consent {
+    ///     max_confirmation_age_secs = 300
+    /// }
+    /// ```
+    #[serde(default)]
+    pub consent: ConsentConfig,
+
     /// BIC-to-Plaid institution ID mapping.
     ///
     /// Same pattern as Yapily's institution mapping. When a consent is
@@ -335,9 +347,41 @@ impl std::fmt::Debug for PlaidConfig {
             .field("callback_listen_address", &self.callback_listen_address)
             .field("callback_url", &self.callback_url)
             .field("webhook_url", &self.webhook_url)
+            .field("consent", &self.consent)
             .field("institution_mapping", &self.institution_mapping)
             .finish()
     }
+}
+
+/// Consent service configuration.
+///
+/// # HOCON
+///
+/// ```hocon
+/// consent {
+///     max_confirmation_age_secs = 300
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConsentConfig {
+    /// Maximum age in seconds for `user_confirmed_at` in `ExtendConsent`
+    /// requests. Requests with older timestamps are rejected.
+    ///
+    /// Default: 300 (5 minutes).
+    #[serde(default = "default_max_confirmation_age_secs")]
+    pub max_confirmation_age_secs: u64,
+}
+
+impl Default for ConsentConfig {
+    fn default() -> Self {
+        Self {
+            max_confirmation_age_secs: default_max_confirmation_age_secs(),
+        }
+    }
+}
+
+fn default_max_confirmation_age_secs() -> u64 {
+    300
 }
 
 // ── Default value functions ───────────────────────────────────────────
@@ -491,6 +535,7 @@ mod tests {
             callback_listen_address: "[::1]:8081".to_string(),
             callback_url: callback_url.to_string(),
             webhook_url: webhook_url.map(String::from),
+            consent: ConsentConfig::default(),
             institution_mapping: HashMap::new(),
             management: ManagementConfig::default(),
         }
@@ -565,6 +610,7 @@ mod tests {
             callback_listen_address: "[::1]:8081".to_string(),
             callback_url: "https://example.com/callback".to_string(),
             webhook_url: None,
+            consent: ConsentConfig::default(),
             institution_mapping: HashMap::new(),
             management: ManagementConfig::default(),
         };

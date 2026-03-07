@@ -217,7 +217,7 @@ mod tests {
     use std::sync::Arc;
 
     use bdp_integration::consent::{
-        ConsentInfo, ConsentInitResult, ConsentRecoverResult, ConsentStatus,
+        ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult, ConsentStatus,
     };
     use bdp_integration::error::DomainError;
     use bdp_integration::transaction::{After, Cursor};
@@ -282,6 +282,14 @@ mod tests {
 
         async fn get_auth_token(&self, _consent_id: &str) -> Result<Option<String>, DomainError> {
             Ok(self.token.clone())
+        }
+
+        async fn extend_consent(
+            &self,
+            _consent_id: &str,
+            _user_confirmed_at: chrono::DateTime<Utc>,
+        ) -> Result<ConsentExtendResult, DomainError> {
+            unimplemented!("not needed for orchestrator tests")
         }
     }
 

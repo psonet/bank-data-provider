@@ -244,6 +244,7 @@ impl ConsentIntegration for FakeIntegration {
             consent_id,
             authorization_url,
             url_expiration: None,
+            features: vec![], // Fake provider does not support consent extension
         };
 
         let provider_data = FakeProviderData {

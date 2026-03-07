@@ -15,9 +15,9 @@ use bdp_metrics::{ChangeTypeLabel, Metrics};
 use crate::store::SnapshotStore;
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::transaction::TransactionChange;
-use bdp_core::integration::transaction::{After, Cursor, Snapshot, NO_CURSOR};
+use bdp_core::integration::transaction::{After, Cursor, Snapshot, Transaction, NO_CURSOR};
 use bdp_core::integration::{
-    BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionIntegration,
+    BatchInfo, BatchLoadingState, ChangeBatch, DataBatch, LoadingOptions, TransactionIntegration,
     TransactionSyncIntegration,
 };
 
@@ -266,7 +266,9 @@ fn record_change_counts(metrics: &Metrics, changes: &[TransactionChange]) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
 
     use chrono::Utc;
 
@@ -281,59 +283,29 @@ mod tests {
     };
     use bdp_metrics::{ChangeTypeLabel, Metrics};
 
-    use super::{TrackedBatchInfo, TransactionSyncAdapter};
     use crate::store::SnapshotStore;
 
-    // ── Fixtures ────────────────────────────────────────────────────────
+    // ── Test fixtures ──────────────────────────────────────────────────
 
-    fn make_tx(id: &str) -> Transaction {
-        Transaction::new(
-            id.to_string(),
-            "TESTBIC1".into(),
-            Money {
-                currency: Currency::Euro,
-                base: 10,
-                atto: 0,
-            },
-            None,
-            None,
-            "Test transaction".into(),
-            TransactionStatus::TransactionStatusPosted,
-            false,
-            true, // mutable — included in snapshot
-        )
-    }
-
-    // ── MockBatchInfo ───────────────────────────────────────────────────
-
+    /// Simple BatchInfo for the mock provider.
     #[derive(Debug, Clone)]
-    struct MockBatchInfo;
+    struct TestBI {
+        page: usize,
+    }
 
-    impl BatchInfo for MockBatchInfo {
+    impl BatchInfo for TestBI {
         fn try_from_after(_after: After) -> Result<Self, DomainError> {
-            Ok(MockBatchInfo)
+            Ok(TestBI { page: 0 })
         }
     }
 
-    // ── MockIntegration ─────────────────────────────────────────────────
-
-    /// Returns a fixed list of transactions in a single `Finished` batch.
-    struct MockIntegration {
-        transactions: Vec<Transaction>,
-        cursor: String,
+    /// Mock provider returning pre-configured batches.
+    struct MockProvider {
+        batches: Mutex<Vec<DataBatch<TestBI, Cursor>>>,
     }
 
-    impl MockIntegration {
-        fn new(transactions: Vec<Transaction>) -> Self {
-            Self {
-                transactions,
-                cursor: "out-cursor".to_string(),
-            }
-        }
-    }
-
-    impl TransactionIntegration for MockIntegration {
-        type BatchInfo = MockBatchInfo;
+    impl TransactionIntegration for MockProvider {
+        type BatchInfo = TestBI;
         type Summary = Cursor;
 
         async fn load_batch(
@@ -341,51 +313,364 @@ mod tests {
             _consent_id: &str,
             _account_id: &str,
             _consent_token: &str,
-            _options: LoadingOptions<MockBatchInfo>,
-        ) -> Result<DataBatch<MockBatchInfo, Cursor>, DomainError> {
-            Ok(DataBatch {
-                transactions: self.transactions.clone(),
-                state: BatchLoadingState::Finished(self.cursor.clone()),
-            })
+            _options: LoadingOptions<Self::BatchInfo>,
+        ) -> Result<DataBatch<Self::BatchInfo, Self::Summary>, DomainError> {
+            let mut batches = self.batches.lock().expect("lock poisoned");
+            if batches.is_empty() {
+                return Err(DomainError::Internal {
+                    message: "no batches left".into(),
+                });
+            }
+            Ok(batches.remove(0))
         }
     }
 
-    // ── MockSnapshotStore ───────────────────────────────────────────────
+    /// In-memory snapshot store for testing.
+    struct MemSnapshotStore {
+        data: Mutex<HashMap<String, Snapshot>>,
+    }
 
-    /// In-memory snapshot store that always returns `None` on load
-    /// (simulates initial sync) and discards stores.
-    struct MockSnapshotStore;
-
-    impl SnapshotStore for MockSnapshotStore {
-        async fn load(
-            &self,
-            _consent_id: &str,
-            _account_id: &str,
-            _cursor: &str,
-        ) -> Result<Option<Snapshot>, DomainError> {
-            Ok(None)
+    impl MemSnapshotStore {
+        fn new() -> Self {
+            Self {
+                data: Mutex::new(HashMap::new()),
+            }
         }
 
-        async fn store(
-            &self,
-            _consent_id: &str,
-            _account_id: &str,
-            _cursor: &str,
-            _snapshot: &Snapshot,
-        ) -> Result<(), DomainError> {
-            Ok(())
+        fn with_snapshot(consent_id: &str, account_id: &str, cursor: &str, snap: Snapshot) -> Self {
+            let key = format!("{consent_id}:{account_id}:{cursor}");
+            let mut map = HashMap::new();
+            map.insert(key, snap);
+            Self {
+                data: Mutex::new(map),
+            }
+        }
+
+        fn get_stored(&self, consent_id: &str, account_id: &str, cursor: &str) -> Option<Snapshot> {
+            let key = format!("{consent_id}:{account_id}:{cursor}");
+            self.data.lock().expect("lock poisoned").get(&key).cloned()
         }
     }
 
-    // ── Tests ────────────────────────────────────────────────────────────
+    impl SnapshotStore for MemSnapshotStore {
+        fn load(
+            &self,
+            consent_id: &str,
+            account_id: &str,
+            cursor: &str,
+        ) -> impl std::future::Future<Output = Result<Option<Snapshot>, DomainError>> + Send
+        {
+            let key = format!("{consent_id}:{account_id}:{cursor}");
+            let result = self.data.lock().expect("lock poisoned").get(&key).cloned();
+            async move { Ok(result) }
+        }
+
+        fn store(
+            &self,
+            consent_id: &str,
+            account_id: &str,
+            cursor: &str,
+            snapshot: &Snapshot,
+        ) -> impl std::future::Future<Output = Result<(), DomainError>> + Send {
+            let key = format!("{consent_id}:{account_id}:{cursor}");
+            self.data
+                .lock()
+                .expect("lock poisoned")
+                .insert(key, snapshot.clone());
+            async { Ok(()) }
+        }
+    }
+
+    fn make_tx(id: &str) -> Transaction {
+        Transaction::new(
+            id.into(),
+            "BANKBIC1".into(),
+            Money {
+                currency: Currency::Euro,
+                base: 100,
+                atto: 0,
+            },
+            None,
+            None,
+            "Test".into(),
+            TransactionStatus::TransactionStatusPosted,
+            false, // is_spending
+            true,  // is_mutable
+        )
+    }
+
+    fn make_tracked_info(incoming_cursor: &str) -> TrackedBatchInfo<TestBI> {
+        TrackedBatchInfo {
+            inner: TestBI { page: 0 },
+            incoming_cursor: incoming_cursor.to_string(),
+            previous_snapshot: Snapshot::new(),
+            seen_ids: HashSet::new(),
+            new_snapshot: Snapshot::new(),
+        }
+    }
+
+    fn make_options(bi: TrackedBatchInfo<TestBI>) -> LoadingOptions<TrackedBatchInfo<TestBI>> {
+        LoadingOptions {
+            batch_info: bi,
+            end_timestamp: chrono::Utc::now(),
+        }
+    }
+
+    // ── Tests ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_initial_sync_all_added() {
+        let txs = vec![make_tx("tx-1"), make_tx("tx-2")];
+
+        let provider = Arc::new(MockProvider {
+            batches: Mutex::new(vec![DataBatch {
+                transactions: txs,
+                state: BatchLoadingState::Finished("cursor-out".to_string()),
+            }]),
+        });
+        let store = Arc::new(MemSnapshotStore::new());
+        let metrics = Arc::new(Metrics::new());
+        let adapter =
+            TransactionSyncAdapter::new(provider, Arc::clone(&store), Arc::clone(&metrics));
+
+        let opts = make_options(make_tracked_info(NO_CURSOR));
+        let result = adapter
+            .load_changes("c1", "a1", "token", opts)
+            .await
+            .expect("should succeed");
+
+        // All transactions should be Added (initial sync, no previous snapshot)
+        assert_eq!(result.changes.len(), 2);
+        for change in &result.changes {
+            assert!(
+                matches!(change, TransactionChange::Added(_)),
+                "initial sync changes should all be Added"
+            );
+        }
+
+        // Should be Finished with cursor
+        match &result.state {
+            BatchLoadingState::Finished(cursor) => assert_eq!(cursor, "cursor-out"),
+            _ => panic!("expected Finished state"),
+        }
+
+        // Snapshot should be stored under the outgoing cursor
+        let stored = store.get_stored("c1", "a1", "cursor-out");
+        assert!(stored.is_some(), "snapshot should be persisted");
+        assert_eq!(stored.expect("just checked").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_subsequent_sync_detects_modified_and_removed() {
+        // Build a previous snapshot with tx-1 and tx-2
+        let old_tx1 = make_tx("tx-1");
+        let old_tx2 = make_tx("tx-2");
+        let mut prev_snap = Snapshot::new();
+        prev_snap.insert("tx-1".to_string(), old_tx1.content_hash);
+        prev_snap.insert("tx-2".to_string(), old_tx2.content_hash);
+
+        let store = Arc::new(MemSnapshotStore::with_snapshot(
+            "c1",
+            "a1",
+            "cursor-prev",
+            prev_snap,
+        ));
+
+        // Current data: tx-1 modified (different amount), tx-3 added, tx-2 removed
+        let modified_tx1 = Transaction::new(
+            "tx-1".into(),
+            "BANKBIC1".into(),
+            Money {
+                currency: Currency::Euro,
+                base: 200,
+                atto: 0,
+            },
+            None,
+            None,
+            "Test".into(),
+            TransactionStatus::TransactionStatusPosted,
+            false, // is_spending
+            true,  // is_mutable
+        );
+        let new_tx3 = make_tx("tx-3");
+
+        let provider = Arc::new(MockProvider {
+            batches: Mutex::new(vec![DataBatch {
+                transactions: vec![modified_tx1, new_tx3],
+                state: BatchLoadingState::Finished("cursor-out".to_string()),
+            }]),
+        });
+
+        let metrics = Arc::new(Metrics::new());
+        let adapter =
+            TransactionSyncAdapter::new(provider, Arc::clone(&store), Arc::clone(&metrics));
+
+        let mut tracked = make_tracked_info("cursor-prev");
+        tracked.incoming_cursor = "cursor-prev".to_string();
+        let opts = make_options(tracked);
+
+        let result = adapter
+            .load_changes("c1", "a1", "token", opts)
+            .await
+            .expect("should succeed");
+
+        // Should have: tx-1 Modified, tx-3 Added, tx-2 Removed = 3 changes
+        assert_eq!(
+            result.changes.len(),
+            3,
+            "expected 3 changes (modified + added + removed)"
+        );
+
+        let mut has_modified = false;
+        let mut has_added = false;
+        let mut has_removed = false;
+
+        for change in &result.changes {
+            match change {
+                TransactionChange::Modified(tx) if tx.id == "tx-1" => has_modified = true,
+                TransactionChange::Added(tx) if tx.id == "tx-3" => has_added = true,
+                TransactionChange::Removed { id, .. } if id == "tx-2" => has_removed = true,
+                _ => {}
+            }
+        }
+
+        assert!(has_modified, "tx-1 should be Modified");
+        assert!(has_added, "tx-3 should be Added");
+        assert!(has_removed, "tx-2 should be Removed");
+    }
+
+    #[tokio::test]
+    async fn test_multi_page_pagination() {
+        // Two-page sync: page 1 has tx-1, page 2 has tx-2 (both Added)
+        let provider = Arc::new(MockProvider {
+            batches: Mutex::new(vec![
+                DataBatch {
+                    transactions: vec![make_tx("tx-1")],
+                    state: BatchLoadingState::HasMore(TestBI { page: 1 }),
+                },
+                DataBatch {
+                    transactions: vec![make_tx("tx-2")],
+                    state: BatchLoadingState::Finished("cursor-out".to_string()),
+                },
+            ]),
+        });
+
+        let store = Arc::new(MemSnapshotStore::new());
+        let metrics = Arc::new(Metrics::new());
+        let adapter =
+            TransactionSyncAdapter::new(provider, Arc::clone(&store), Arc::clone(&metrics));
+
+        // Page 1
+        let opts = make_options(make_tracked_info(NO_CURSOR));
+        let result1 = adapter
+            .load_changes("c1", "a1", "token", opts)
+            .await
+            .expect("page 1 should succeed");
+
+        assert_eq!(result1.changes.len(), 1);
+        assert!(matches!(&result1.changes[0], TransactionChange::Added(tx) if tx.id == "tx-1"));
+
+        let next_bi = match result1.state {
+            BatchLoadingState::HasMore(bi) => bi,
+            _ => panic!("expected HasMore after page 1"),
+        };
+
+        // Verify state is carried: seen_ids should contain tx-1
+        assert!(next_bi.seen_ids.contains("tx-1"));
+
+        // Page 2
+        let opts2 = make_options(next_bi);
+        let result2 = adapter
+            .load_changes("c1", "a1", "token", opts2)
+            .await
+            .expect("page 2 should succeed");
+
+        assert_eq!(result2.changes.len(), 1);
+        assert!(matches!(&result2.changes[0], TransactionChange::Added(tx) if tx.id == "tx-2"));
+
+        match &result2.state {
+            BatchLoadingState::Finished(cursor) => assert_eq!(cursor, "cursor-out"),
+            _ => panic!("expected Finished after page 2"),
+        }
+
+        // Snapshot stored under outgoing cursor
+        let stored = store.get_stored("c1", "a1", "cursor-out");
+        assert!(stored.is_some());
+        assert_eq!(
+            stored.expect("checked").len(),
+            2,
+            "snapshot should have both txs"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_try_from_after_cursor() {
+        let bi = TrackedBatchInfo::<TestBI>::try_from_after(After::Cursor("my-cursor".into()))
+            .expect("should succeed");
+        assert_eq!(bi.incoming_cursor, "my-cursor");
+        assert!(bi.seen_ids.is_empty());
+        assert!(bi.new_snapshot.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_try_from_after_start_date() {
+        let dt = chrono::Utc::now();
+        let bi = TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(dt))
+            .expect("should succeed");
+        assert_eq!(bi.incoming_cursor, NO_CURSOR);
+    }
+
+    #[tokio::test]
+    async fn test_unchanged_transactions_produce_no_changes() {
+        let tx = make_tx("tx-1");
+        let mut prev_snap = Snapshot::new();
+        prev_snap.insert("tx-1".to_string(), tx.content_hash);
+
+        let store = Arc::new(MemSnapshotStore::with_snapshot(
+            "c1",
+            "a1",
+            "cursor-prev",
+            prev_snap,
+        ));
+
+        let provider = Arc::new(MockProvider {
+            batches: Mutex::new(vec![DataBatch {
+                transactions: vec![make_tx("tx-1")],
+                state: BatchLoadingState::Finished("cursor-out".to_string()),
+            }]),
+        });
+
+        let metrics = Arc::new(Metrics::new());
+        let adapter = TransactionSyncAdapter::new(provider, store, metrics);
+        let mut tracked = make_tracked_info("cursor-prev");
+        tracked.incoming_cursor = "cursor-prev".to_string();
+        let opts = make_options(tracked);
+
+        let result = adapter
+            .load_changes("c1", "a1", "token", opts)
+            .await
+            .expect("should succeed");
+
+        assert!(
+            result.changes.is_empty(),
+            "unchanged transactions should produce no changes"
+        );
+    }
+
+    // ── Metrics-specific tests ──────────────────────────────────────────
 
     /// After a single `load_changes` call that yields one `Added` transaction,
     /// `adapter_batches_total` must equal 1.
     #[tokio::test]
     async fn test_adapter_metrics_batches_total_incremented() {
         let metrics = Arc::new(Metrics::new());
-        let inner = Arc::new(MockIntegration::new(vec![make_tx("tx-1")]));
-        let store = Arc::new(MockSnapshotStore);
+        let inner = Arc::new(MockProvider {
+            batches: Mutex::new(vec![DataBatch {
+                transactions: vec![make_tx("tx-1")],
+                state: BatchLoadingState::Finished("out-cursor".to_string()),
+            }]),
+        });
+        let store = Arc::new(MemSnapshotStore::new());
         let adapter = TransactionSyncAdapter::new(
             Arc::clone(&inner),
             Arc::clone(&store),
@@ -393,7 +678,7 @@ mod tests {
         );
 
         let batch_info =
-            TrackedBatchInfo::<MockBatchInfo>::try_from_after(After::StartDate(Utc::now()))
+            TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(Utc::now()))
                 .expect("try_from_after must succeed");
 
         adapter
@@ -421,8 +706,13 @@ mod tests {
     #[tokio::test]
     async fn test_adapter_metrics_changes_total_added_incremented() {
         let metrics = Arc::new(Metrics::new());
-        let inner = Arc::new(MockIntegration::new(vec![make_tx("tx-1"), make_tx("tx-2")]));
-        let store = Arc::new(MockSnapshotStore);
+        let inner = Arc::new(MockProvider {
+            batches: Mutex::new(vec![DataBatch {
+                transactions: vec![make_tx("tx-1"), make_tx("tx-2")],
+                state: BatchLoadingState::Finished("out-cursor".to_string()),
+            }]),
+        });
+        let store = Arc::new(MemSnapshotStore::new());
         let adapter = TransactionSyncAdapter::new(
             Arc::clone(&inner),
             Arc::clone(&store),
@@ -430,7 +720,7 @@ mod tests {
         );
 
         let batch_info =
-            TrackedBatchInfo::<MockBatchInfo>::try_from_after(After::StartDate(Utc::now()))
+            TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(Utc::now()))
                 .expect("try_from_after must succeed");
 
         let result = adapter
@@ -470,34 +760,6 @@ mod tests {
     /// the `adapter_changes_total` counter for label `removed` must be > 0.
     #[tokio::test]
     async fn test_adapter_metrics_changes_total_removed_incremented() {
-        use std::collections::HashMap;
-
-        // Snapshot store that returns a pre-existing snapshot with one tx
-        struct SeedSnapshotStore {
-            snapshot: Snapshot,
-        }
-
-        impl SnapshotStore for SeedSnapshotStore {
-            async fn load(
-                &self,
-                _consent_id: &str,
-                _account_id: &str,
-                _cursor: &str,
-            ) -> Result<Option<Snapshot>, DomainError> {
-                Ok(Some(self.snapshot.clone()))
-            }
-
-            async fn store(
-                &self,
-                _consent_id: &str,
-                _account_id: &str,
-                _cursor: &str,
-                _snapshot: &Snapshot,
-            ) -> Result<(), DomainError> {
-                Ok(())
-            }
-        }
-
         // Build a snapshot with one transaction pre-existing
         let tx = make_tx("tx-removed");
         let mut snapshot: HashMap<String, [u8; 32]> = HashMap::new();
@@ -505,8 +767,18 @@ mod tests {
 
         let metrics = Arc::new(Metrics::new());
         // Integration returns no transactions — tx-removed is now gone
-        let inner = Arc::new(MockIntegration::new(vec![]));
-        let store = Arc::new(SeedSnapshotStore { snapshot });
+        let inner = Arc::new(MockProvider {
+            batches: Mutex::new(vec![DataBatch {
+                transactions: vec![],
+                state: BatchLoadingState::Finished("out-cursor".to_string()),
+            }]),
+        });
+        let store = Arc::new(MemSnapshotStore::with_snapshot(
+            "consent-1",
+            "account-1",
+            NO_CURSOR,
+            snapshot,
+        ));
         let adapter = TransactionSyncAdapter::new(
             Arc::clone(&inner),
             Arc::clone(&store),
@@ -514,7 +786,7 @@ mod tests {
         );
 
         let batch_info =
-            TrackedBatchInfo::<MockBatchInfo>::try_from_after(After::StartDate(Utc::now()))
+            TrackedBatchInfo::<TestBI>::try_from_after(After::StartDate(Utc::now()))
                 .expect("try_from_after must succeed");
 
         let result = adapter

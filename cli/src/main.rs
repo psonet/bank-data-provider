@@ -11,9 +11,9 @@ use tokio_stream::StreamExt;
 
 // Consent service types
 use bdp_grpc::net::pso::sra::provider::consent::v1::{
-    Consent, ConsentErrorCode, ConsentIntegrationDetails, ConsentServiceClient,
-    ConsentServiceClientBuilder, ConsentStatus, GetConsentRequest, InitializeConsentRequest,
-    RecoverConsentRequest, RevokeConsentRequest,
+    Consent, ConsentErrorCode, ConsentFeature as ProtoConsentFeature, ConsentIntegrationDetails,
+    ConsentServiceClient, ConsentServiceClientBuilder, ConsentStatus, ExtendConsentRequest,
+    GetConsentRequest, InitializeConsentRequest, RecoverConsentRequest, RevokeConsentRequest,
 };
 
 // Account service types
@@ -38,8 +38,9 @@ use bdp_grpc::net::pso::sra::provider::common::v1::Locale;
 // Error detail types
 use bdp_grpc::error::ProtoTypeUrl;
 use bdp_grpc::net::pso::sra::provider::common::v1::{
-    BankNotSupportedError, ConsentNotFoundError, InvalidConsentStatus, InvalidRequestError,
-    PendingConsentExists, ReauthorizationRequired,
+    BankNotSupportedError, ConsentFeatureNotSupportedError, ConsentNotFoundError,
+    InvalidConsentStatus, InvalidRequestError, OperationNotSupportedError, PendingConsentExists,
+    ReauthorizationRequired,
 };
 use pilota::pb::well_known_types::any::Any;
 
@@ -121,6 +122,12 @@ enum ConsentAction {
         /// Locale for the re-authorization flow
         #[arg(long, value_enum, default_value_t = CliLocale::En)]
         locale: CliLocale,
+    },
+    /// Extend an active consent (PSD2 90-day reconfirmation)
+    Extend {
+        /// Consent ID
+        #[arg(long)]
+        consent: String,
     },
 }
 
@@ -319,6 +326,39 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                     eprintln!(
                         "  URL Expiration:    {}",
                         format_opt_timestamp(&resp.url_expiration)
+                    );
+                }
+                Err(e) => {
+                    print_grpc_error(&e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        ConsentAction::Extend { consent } => {
+            eprintln!("Connecting to {addr} ...");
+            eprintln!("Extending consent {consent}");
+
+            let now = chrono::Utc::now();
+            let req = ExtendConsentRequest {
+                consent_id: consent.into(),
+                user_confirmed_at: Some(Timestamp {
+                    seconds: now.timestamp(),
+                    nanos: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            match client.extend_consent(req).await {
+                Ok(resp) => {
+                    let resp = resp.into_inner();
+                    eprintln!();
+                    eprintln!("--- Consent extended ---");
+                    eprintln!("  Consent ID:    {}", resp.consent_id);
+                    eprintln!(
+                        "  Reconfirm By:  {}",
+                        format_opt_timestamp(&resp.reconfirm_by)
                     );
                 }
                 Err(e) => {
@@ -912,6 +952,13 @@ fn format_status(status: ConsentStatus) -> &'static str {
     }
 }
 
+fn format_feature(feature: ProtoConsentFeature) -> &'static str {
+    match feature {
+        f if f == ProtoConsentFeature::CONSENT_FEATURE_EXTENSION => "EXTENSION",
+        _ => "UNKNOWN",
+    }
+}
+
 fn format_error_code(code: ConsentErrorCode) -> &'static str {
     match code {
         c if c == ConsentErrorCode::CONSENT_ERROR_CODE_UNKNOWN => "UNKNOWN",
@@ -931,6 +978,14 @@ fn print_consent(consent: &Consent) {
     eprintln!("  Installation ID: {}", consent.installation_id);
     eprintln!("  Status:       {}", format_status(consent.status));
     eprintln!("  Redirect URL: {}", consent.redirect_url);
+    if !consent.features.is_empty() {
+        let feature_strs: Vec<&str> = consent
+            .features
+            .iter()
+            .map(|f| format_feature(*f))
+            .collect();
+        eprintln!("  Features:     {}", feature_strs.join(", "));
+    }
     if let Some(details) = &consent.integration_details {
         print_integration_details(details);
     }
@@ -1011,6 +1066,17 @@ fn print_grpc_error(status: &volo_grpc::Status) {
         if let Ok(err) = InvalidRequestError::decode(value) {
             eprintln!("  Error:   InvalidRequest");
             eprintln!("  Detail:  {}", err.message);
+        }
+    } else if type_url == OperationNotSupportedError::type_url() {
+        if let Ok(err) = OperationNotSupportedError::decode(value) {
+            eprintln!("  Error:   OperationNotSupported");
+            eprintln!("  Detail:  {}", err.message);
+        }
+    } else if type_url == ConsentFeatureNotSupportedError::type_url() {
+        if let Ok(err) = ConsentFeatureNotSupportedError::decode(value) {
+            eprintln!("  Error:      ConsentFeatureNotSupported");
+            eprintln!("  Consent ID: {}", err.consent_id);
+            eprintln!("  Feature:    {}", err.feature);
         }
     } else {
         eprintln!("  Detail type: {type_url}");
