@@ -4,14 +4,18 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 
+[features]
+test-postgres = []
+test-mysql = []
+
 [dependencies]
-# Storage trait and utilities
+# Storage trait
 bdp-kv-store = { path = "../bdp-kv-store" }
 
-# SQL abstraction (async, both PostgreSQL and MySQL)
+# SQL abstraction (async, PostgreSQL + MySQL)
 sqlx = { version = "0.7", features = ["postgres", "mysql", "runtime-tokio"] }
 
-# Async runtime (already in workspace)
+# Async runtime
 tokio = { version = "1", features = ["sync", "time"] }
 
 # Error handling
@@ -21,6 +25,12 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Contract test utilities
+bdp-kv-store = { path = "../bdp-kv-store", features = ["test-utils"] }
+
+# Async test runtime
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
 # Test database containers
 testcontainers = "0.15"
 testcontainers-modules = { version = "0.3", features = ["postgres", "mysql"] }
