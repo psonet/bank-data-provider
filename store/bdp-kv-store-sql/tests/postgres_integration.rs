@@ -1,17 +1,17 @@
-#![cfg(feature = "test-postgres")]
+#![cfg(feature = "test-integration")]
 
 //! PostgreSQL integration tests for the SQL KvStore backend.
 //!
 //! Requires Docker. Run with:
 //! ```sh
-//! cargo test -p bdp-kv-store-sql --features test-postgres
+//! cargo test -p bdp-kv-store-sql --features test-integration
 //! ```
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use bdp_kv_store::{KvStore, NamespaceConfig};
-use bdp_kv_store_sql::SqlKvStorePostgres;
+use bdp_kv_store_sql::SqlKvStore;
 use testcontainers::clients::Cli;
 use testcontainers_modules::postgres::Postgres;
 
@@ -45,7 +45,7 @@ async fn test_pg_contract_tests() {
         NamespaceConfig::new("t_list_empty"),
     ];
 
-    let store = SqlKvStorePostgres::open(pool, &configs)
+    let store = SqlKvStore::open(pool, &configs)
         .await
         .expect("Failed to open SQL store");
 
@@ -109,7 +109,7 @@ async fn test_pg_namespace_isolation() {
         NamespaceConfig::new("ns_beta"),
     ];
 
-    let store = SqlKvStorePostgres::open(pool, &configs)
+    let store = SqlKvStore::open(pool, &configs)
         .await
         .expect("Failed to open SQL store");
 
@@ -172,7 +172,7 @@ async fn test_pg_ttl_expiration() {
         NamespaceConfig::new("persistent_ns"),
     ];
 
-    let store = SqlKvStorePostgres::open(pool, &configs)
+    let store = SqlKvStore::open(pool, &configs)
         .await
         .expect("Failed to open SQL store");
 
@@ -241,7 +241,7 @@ async fn test_pg_standard_namespaces() {
         NamespaceConfig::new("sync_state").with_ttl(retention),
     ];
 
-    let store = SqlKvStorePostgres::open(pool, &configs)
+    let store = SqlKvStore::open(pool, &configs)
         .await
         .expect("Failed to open SQL store with standard namespaces");
 
@@ -277,14 +277,14 @@ async fn test_pg_idempotent_open() {
     let configs = vec![NamespaceConfig::new("idem_test")];
 
     // First open: creates tables
-    let store1 = SqlKvStorePostgres::open(pool.clone(), &configs)
+    let store1 = SqlKvStore::open(pool.clone(), &configs)
         .await
         .expect("First open failed");
     let ns1 = store1.namespace("idem_test").unwrap();
     ns1.put(b"key", b"value").await.unwrap();
 
     // Second open: same tables, data persists
-    let store2 = SqlKvStorePostgres::open(pool, &configs)
+    let store2 = SqlKvStore::open(pool, &configs)
         .await
         .expect("Second open failed (not idempotent)");
     let ns2 = store2.namespace("idem_test").unwrap();

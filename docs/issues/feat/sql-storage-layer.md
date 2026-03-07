@@ -10,7 +10,7 @@
 
 ## Summary
 
-Implemented a production-grade SQL storage backend for the Bank Data Provider (BDP) system, supporting both PostgreSQL (12+) and MySQL (8.0+). The implementation provides a fully async, thread-safe `KvStore` trait implementation with TTL-based expiration, connection pooling, and comprehensive operational documentation.
+Implemented a production-grade PostgreSQL storage backend for the Bank Data Provider (BDP) system. The implementation provides a fully async, thread-safe `KvStore` trait implementation with TTL-based expiration, connection pooling, and comprehensive operational documentation.
 
 ---
 
@@ -35,17 +35,17 @@ A SQL backend enables these deployment models while maintaining the same `KvStor
 
 ### Architecture
 
-Implemented two complete database-specific implementations of the `KvStore` trait:
+Implemented a PostgreSQL-specific `KvStore` trait implementation:
 
-- **`SqlKvStorePostgres`**: PostgreSQL via `sqlx::postgres::PgPool`
-- **`SqlKvStoreMySQL`**: MySQL via `sqlx::mysql::MySqlPool`
+- **`SqlKvStore`**: Store handle; holds connection pool and namespace config
+- **`SqlNamespace`**: Single namespace (table) implementing `KvStore`
 
 Each provides:
 - **Async operations**: Fully non-blocking I/O via tokio
 - **Per-namespace tables**: Automatic table creation with per-namespace isolation
 - **TTL support**: Native SQL expiration with background cleanup task
 - **Connection pooling**: Configurable pool size, idle timeout, cleanup interval
-- **Deterministic serialization**: Binary key/value storage (BYTEA/BLOB)
+- **Deterministic serialization**: Binary key/value storage (BYTEA)
 
 ### Data Model
 
@@ -53,9 +53,9 @@ Per-namespace tables named `store_{namespace}`:
 
 | Column | Type | Purpose |
 |--------|------|---------|
-| `key` | BYTEA/BLOB | Binary primary key |
-| `value` | BYTEA/BLOB | Binary value |
-| `created_at` | TIMESTAMP | Insertion time (for TTL calculations) |
+| `key` | BYTEA | Binary primary key |
+| `value` | BYTEA | Binary value |
+| `created_at` | TIMESTAMPTZ | Insertion time (for TTL calculations) |
 | `ttl_seconds` | INT | TTL duration; NULL = persistent |
 
 Standard namespaces shared across all providers:
@@ -71,27 +71,11 @@ Standard namespaces shared across all providers:
 
 HOCON-based configuration (merged with defaults):
 
-**PostgreSQL**:
 ```hocon
 fake {
     store {
         type = "sql"
         connection_string = "postgresql://user:password@host:5432/bdp"
-        sql {
-            pool_size = 16
-            pool_idle_timeout = 300
-            cleanup_interval_secs = 300
-        }
-    }
-}
-```
-
-**MySQL**:
-```hocon
-fake {
-    store {
-        type = "sql"
-        connection_string = "mysql://user:password@host:3306/bdp"
         sql {
             pool_size = 16
             pool_idle_timeout = 300
@@ -120,7 +104,7 @@ fake {
 
 - **Credentials**: Via environment variables only (not hardcoded in config)
 - **Connection string redaction**: Passwords masked in logs as `[REDACTED]`
-- **TLS support**: Documented for both PostgreSQL and MySQL
+- **TLS support**: `?sslmode=require` for production
 - **Least-privilege DB user**: Only SELECT, INSERT, UPDATE, DELETE, CREATE, INDEX permissions
 - **Namespace validation**: Alphanumeric + underscores only (prevents SQL injection)
 
@@ -133,37 +117,31 @@ fake {
 **Location**: `/store/bdp-kv-store-sql/`
 
 **Contents**:
-- `Cargo.toml` (30 lines): Dependencies (sqlx, tokio, thiserror, tracing)
-- `src/lib.rs` (611 lines): Full implementation
-- `README.md` (434 lines): Operational documentation
+- `Cargo.toml`: Dependencies (sqlx, tokio, thiserror, tracing)
+- `src/lib.rs`: Full implementation
+- `README.md`: Operational documentation
 - `migrations/20260307_001_initial_schema.sql`: SQLx migration
+- `tests/postgres_integration.rs`: Integration tests via testcontainers
 
 **Key Types**:
-- `SqlError`: Error enum with structured context
-- `SqlKvStorePostgres`: PostgreSQL implementation
-- `SqlNamespacePostgres`: Per-namespace wrapper (PostgreSQL)
-- `SqlKvStoreMySQL`: MySQL implementation
-- `SqlNamespaceMySQL`: Per-namespace wrapper (MySQL)
+- `SqlKvStore`: PostgreSQL store handle
+- `SqlNamespace`: Per-namespace wrapper implementing `KvStore`
 
 ### Integration Points
 
 **Configuration** (`implementations/bdp-fake/src/config.rs`):
 - Added `StoreConfig::Sql { connection_string, sql }` enum variant
 - Added `SqlStoreConfig` struct with pool configuration
-- Proper `Default` trait implementation for serde compatibility
 
 **Binary** (`implementations/bdp-fake/src/bin/fake-server.rs`):
 - Added match arm for `StoreConfig::Sql` variant
-- Graceful error message for future implementation
 - Connection string redaction for logging safety
 
 **Workspace** (`Cargo.toml`):
 - Added `store/bdp-kv-store-sql` as workspace member
-- Added dependencies to workspace.dependencies
 
-### Database Setup Examples
+### Database Setup
 
-**PostgreSQL**:
 ```bash
 # Create database and user
 psql -U postgres -c "CREATE DATABASE bdp;"
@@ -174,22 +152,12 @@ psql -U postgres -c "GRANT CREATE ON SCHEMA public TO bdp_user;"
 psql -U postgres -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO bdp_user;"
 ```
 
-**MySQL**:
-```bash
-# Create database and user
-mysql -u root -e "CREATE DATABASE bdp;"
-mysql -u root -e "CREATE USER 'bdp_user'@'localhost' IDENTIFIED BY 'secure_password';"
-mysql -u root -e "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, INDEX ON bdp.* TO 'bdp_user'@'localhost';"
-mysql -u root -e "FLUSH PRIVILEGES;"
-```
-
 ---
 
 ## Acceptance Criteria Met
 
 - [x] SQL backend implements `KvStore` trait for PostgreSQL
-- [x] SQL backend implements `KvStore` trait for MySQL
-- [x] Per-namespace table design with BYTEA/BLOB columns
+- [x] Per-namespace table design with BYTEA columns
 - [x] TTL-based expiration with background cleanup task
 - [x] Connection pooling with configurable pool size and timeouts
 - [x] HOCON configuration support (inmemory, rocksdb, sql)
@@ -202,26 +170,9 @@ mysql -u root -e "FLUSH PRIVILEGES;"
 - [x] Clippy lints pass (`cargo clippy --workspace`)
 - [x] No unsafe code
 - [x] No debug/print macros
-- [x] Tests pass (unit tests present; contract tests ready)
+- [x] All 7 KvStore contract tests pass (REQ-S3)
+- [x] Integration tests pass against real PostgreSQL (via testcontainers)
 - [x] Documentation updated (README.md, doc comments, config examples)
-
----
-
-## Changes Summary
-
-| Component | Changes | Impact |
-|-----------|---------|--------|
-| **New Crate** | `bdp-kv-store-sql` (611 lines) | +611 LOC |
-| **Config** | `bdp-fake/src/config.rs` (+38 lines) | Extended `StoreConfig` enum |
-| **Binary** | `bdp-fake/src/bin/fake-server.rs` (+52 lines) | SQL variant handler |
-| **Documentation** | `README.md` (434 lines) | Operational guide |
-| **Configuration** | `config.example.conf` (updated) | SQL examples |
-| **Defaults** | `default.conf` (+10 lines) | SQL comments |
-| **Migrations** | New SQLx migration | Schema creation |
-| **Workspace** | `Cargo.toml` (+2 lines) | Workspace member + deps |
-| **Lock File** | `Cargo.lock` (auto) | sqlx dependencies |
-
-**Total**: 1,418 insertions (+), 71 deletions (-) across 8 files
 
 ---
 
@@ -231,36 +182,27 @@ mysql -u root -e "FLUSH PRIVILEGES;"
 
 Included in `src/lib.rs`:
 - Namespace validation (invalid/valid names)
-- Roundtrip serialization (put → get)
-- TTL expiration filtering
-- Column definition validation (PostgreSQL, MySQL)
+- Table name construction
 
 **Run**:
 ```bash
 cargo test -p bdp-kv-store-sql --lib
 ```
 
-### Contract Tests
+### Integration Tests
 
-Prepared for execution (requires Docker):
+Requires Docker:
 
 ```bash
-# PostgreSQL
-cargo test -p bdp-kv-store-sql --features test-postgres
-
-# MySQL
-cargo test -p bdp-kv-store-sql --features test-mysql
-
-# Both
-cargo test -p bdp-kv-store-sql --features test-postgres,test-mysql
+cargo test -p bdp-kv-store-sql --features test-integration
 ```
 
-Contract tests validate:
-- Basic roundtrip (put → get → verify)
-- Missing keys return None (not error)
-- Delete is idempotent
-- List_all returns non-expired entries
-- TTL filtering works correctly
+Tests validate:
+- All 7 KvStore contract tests (REQ-S3)
+- Namespace isolation (cross-namespace key independence)
+- TTL expiration (1-second TTL with sleep verification)
+- Standard BDP namespaces with correct TTL policies
+- Idempotent open (re-running migrations preserves data)
 
 ---
 
@@ -291,10 +233,6 @@ Typical latencies (network + database):
 - In-flight queries: <1 MB
 - **Total overhead**: ~20 MB per BDP instance
 
-### Throughput
-
-Typical: 1,000-10,000 operations/second per instance (with 16-connection pool)
-
 ### Scaling Recommendations
 
 | Deployment | Pool Size | Notes |
@@ -320,18 +258,7 @@ Typical: 1,000-10,000 operations/second per instance (with 16-connection pool)
 1. **Integration with other providers**: Update Yapily, Plaid implementations to support SQL backend
 2. **Production deployment RFC**: Create RFC for multi-tenant database schema design
 3. **Monitoring and metrics**: Add instrumentation for pool utilization, query latencies
-4. **Advanced connection pooling**: Consider pgbouncer for PostgreSQL or ProxySQL for MySQL
-5. **Read replicas**: Implement read/write splitting for horizontal scaling
-
----
-
-## Review Sign-Off
-
-**Reviewed By**: Tech Lead (Consolidated Review)
-**Review Date**: 2026-03-07
-**Review Status**: ✓ APPROVED
-
-All architectural requirements satisfied. Code quality gates passed. Documentation complete. Ready for merge and integration testing.
+4. **Read replicas**: Implement read/write splitting for horizontal scaling
 
 ---
 
@@ -339,26 +266,19 @@ All architectural requirements satisfied. Code quality gates passed. Documentati
 
 Before deploying to production:
 
-- [ ] Choose PostgreSQL or MySQL
-- [ ] Provision database and create user (least-privilege grants)
+- [ ] Provision PostgreSQL database and create user (least-privilege grants)
 - [ ] Set `DB_CONNECTION_STRING` environment variable
 - [ ] Configure pool size based on expected concurrency
-- [ ] Enable TLS for database connections
+- [ ] Enable TLS for database connections (`?sslmode=require`)
 - [ ] Set up automated backups (via managed service)
-- [ ] Test with contract tests (`cargo test --features test-postgres` or `test-mysql`)
+- [ ] Test with integration tests (`cargo test --features test-integration`)
 - [ ] Configure alerting for connection pool exhaustion
 - [ ] Plan credential rotation policy
-- [ ] Document recovery procedures for team
 
 ---
 
 ## References
 
-- **RFC-0009**: SQL Storage Backend (design specification)
 - **`bdp-kv-store-sql/README.md`**: Complete operational documentation
 - **`.work/feat/sql-storage-layer/design/`**: Design artifacts (RFC, security assessment, etc.)
 - **`.work/feat/sql-storage-layer/review/review-report.md`**: Detailed review report
-
----
-
-**Status**: Ready for merge and deployment planning
