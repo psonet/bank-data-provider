@@ -271,5 +271,32 @@ async fn main() {
             )
             .await;
         }
+        StoreConfig::Sql {
+            ref connection_string,
+            ref sql,
+        } => {
+            info!(
+                connection_string = %redact_connection_string(connection_string),
+                pool_size = sql.pool_size,
+                "SQL backend support is planned for a future release"
+            );
+            eprintln!("error: SQL storage backend is not yet integrated with the fake server");
+            eprintln!("       Please use 'inmemory' or 'rocksdb' for store.type in your config");
+            std::process::exit(1);
+        }
     }
+}
+
+/// Redact sensitive information from a database connection string for logging.
+fn redact_connection_string(s: &str) -> String {
+    // Redact passwords after :// and before @
+    if let Some(at_pos) = s.rfind('@') {
+        if let Some(scheme_pos) = s.find("://") {
+            let scheme_end = scheme_pos + 3;
+            if scheme_end < at_pos {
+                return format!("{}[REDACTED]@{}", &s[..scheme_end], &s[at_pos + 1..]);
+            }
+        }
+    }
+    s.to_string()
 }

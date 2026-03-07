@@ -43,6 +43,16 @@ pub struct SqlStoreConfig {
     pub cleanup_interval_secs: u64,
 }
 
+impl Default for SqlStoreConfig {
+    fn default() -> Self {
+        Self {
+            pool_size: default_pool_size(),
+            pool_idle_timeout: default_pool_idle_timeout(),
+            cleanup_interval_secs: default_cleanup_interval(),
+        }
+    }
+}
+
 fn default_pool_size() -> u32 {
     16
 }
@@ -70,7 +80,7 @@ impl Default for StoreConfig {
 /// fake {
 ///     grpc { ... }
 ///     store { ... }
-///     ...
+///     ...\
 /// }
 /// ```
 #[derive(Debug, Clone, Deserialize)]

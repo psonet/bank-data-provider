@@ -88,10 +88,7 @@ impl SqlKvStorePostgres {
     /// Get a namespace handle by name.
     pub fn namespace(&self, name: &str) -> Result<SqlNamespacePostgres, KvError> {
         // Validate namespace name: alphanumeric + underscores only
-        if !name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_')
-        {
+        if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return Err(KvError::Backend(format!(
                 "Invalid namespace name: '{}' (must be alphanumeric + underscores)",
                 name
@@ -260,10 +257,7 @@ impl SqlKvStoreMySQL {
     /// Get a namespace handle by name.
     pub fn namespace(&self, name: &str) -> Result<SqlNamespaceMySQL, KvError> {
         // Validate namespace name: alphanumeric + underscores only
-        if !name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_')
-        {
+        if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return Err(KvError::Backend(format!(
                 "Invalid namespace name: '{}' (must be alphanumeric + underscores)",
                 name
@@ -389,10 +383,7 @@ async fn create_namespace_table_postgres(
     ttl: Option<Duration>,
 ) -> Result<(), KvError> {
     // Validate namespace name
-    if !namespace
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_')
-    {
+    if !namespace.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return Err(KvError::Backend(format!(
             "Invalid namespace name: '{}'",
             namespace
@@ -445,10 +436,7 @@ async fn create_namespace_table_mysql(
     ttl: Option<Duration>,
 ) -> Result<(), KvError> {
     // Validate namespace name
-    if !namespace
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_')
-    {
+    if !namespace.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return Err(KvError::Backend(format!(
             "Invalid namespace name: '{}'",
             namespace
@@ -521,7 +509,10 @@ async fn cleanup_expired_entries_postgres(pool: Arc<sqlx::postgres::PgPool>) {
                     }
                 }
                 Err(e) => {
-                    warn!("Cleanup failed for {}: {} (will retry next interval)", namespace, e);
+                    warn!(
+                        "Cleanup failed for {}: {} (will retry next interval)",
+                        namespace, e
+                    );
                 }
             }
         }
@@ -557,7 +548,10 @@ async fn cleanup_expired_entries_mysql(pool: Arc<sqlx::mysql::MySqlPool>) {
                     }
                 }
                 Err(e) => {
-                    warn!("Cleanup failed for {}: {} (will retry next interval)", namespace, e);
+                    warn!(
+                        "Cleanup failed for {}: {} (will retry next interval)",
+                        namespace, e
+                    );
                 }
             }
         }
@@ -588,9 +582,7 @@ mod tests {
         let invalid_names = vec!["test-name", "test.sql", "test name", "test@"];
         for name in invalid_names {
             assert!(
-                !name
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_'),
+                !name.chars().all(|c| c.is_alphanumeric() || c == '_'),
                 "Name {} should be invalid",
                 name
             );
@@ -599,10 +591,7 @@ mod tests {
 
     #[test]
     fn test_table_name_construction() {
-        assert_eq!(
-            format!("store_{}", "snapshots"),
-            "store_snapshots"
-        );
+        assert_eq!(format!("store_{}", "snapshots"), "store_snapshots");
         assert_eq!(
             format!("store_{}", "consent_records"),
             "store_consent_records"
