@@ -17,6 +17,7 @@ hex = "0.4"
 
 # Observability
 tracing.workspace = true
+bdp-metrics.workspace = true
 
 # Error handling
 thiserror = { workspace = true }

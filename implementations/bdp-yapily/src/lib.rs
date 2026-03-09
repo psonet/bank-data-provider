@@ -101,6 +101,7 @@ mod tests {
         transaction::After, types::Currency, BatchLoadingState, LoadingOptions,
         TransactionIntegration,
     };
+    use bdp_metrics::Metrics;
     use chrono::{TimeZone, Utc};
     use serde_json::json;
     use wiremock::matchers::{header, method, path, query_param};
@@ -115,11 +116,13 @@ mod tests {
         let client = Arc::new(YapilyClient::new_without_auth(&server.uri()));
         let mapping = Arc::new(InstitutionMapping::new(HashMap::new()));
         let callback_url = format!("{}/callback", server.uri());
+        let metrics = Arc::new(Metrics::new());
         integration::YapilyIntegration::new(
             client,
             mapping,
             callback_url,
             config::MutabilityConfig::default(),
+            metrics,
         )
     }
 
@@ -898,6 +901,7 @@ mod tests {
         let client = Arc::new(YapilyClient::new_without_auth(&server.uri()));
         let mapping = Arc::new(InstitutionMapping::new(HashMap::new()));
         let callback_url = format!("{}/callback", server.uri());
+        let metrics = Arc::new(Metrics::new());
         integration::YapilyIntegration::new(
             client,
             mapping,
@@ -906,6 +910,7 @@ mod tests {
                 strategy,
                 immutable_after_days,
             },
+            metrics,
         )
     }
 

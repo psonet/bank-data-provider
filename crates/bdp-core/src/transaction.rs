@@ -6,6 +6,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tracing::{info, warn};
 
@@ -14,6 +15,7 @@ use bdp_integration::DomainError;
 use bdp_integration::{
     BatchInfo, BatchLoadingState, ConsentOperations, LoadingOptions, TransactionSyncIntegration,
 };
+use bdp_metrics::{Metrics, OutcomeLabel};
 use chrono::{DateTime, Utc};
 
 use tokio::spawn;
@@ -60,13 +62,15 @@ pub struct SyncHandle<C, S> {
 pub struct TransactionSyncOrchestrator<C, P> {
     consent_operations: Arc<C>,
     pipeline: Arc<P>,
+    metrics: Arc<Metrics>,
 }
 
 impl<C, P> TransactionSyncOrchestrator<C, P> {
-    pub fn new(consent_operations: Arc<C>, pipeline: Arc<P>) -> Self {
+    pub fn new(consent_operations: Arc<C>, pipeline: Arc<P>, metrics: Arc<Metrics>) -> Self {
         Self {
             consent_operations,
             pipeline,
+            metrics,
         }
     }
 }
@@ -96,26 +100,52 @@ where
     ) -> Result<SyncHandle<P::Change, P::Summary>, DomainError> {
         info!(consent_id, account_id, "Loading transactions");
 
+        self.metrics.orchestrator_syncs_total.inc();
+
         // Resolve auth once before the pagination loop
-        let consent_token = self
-            .consent_operations
-            .get_auth_token(consent_id)
-            .await?
-            .ok_or_else(|| {
+        let consent_token = match self.consent_operations.get_auth_token(consent_id).await {
+            Ok(Some(token)) => {
+                self.metrics
+                    .orchestrator_auth_total
+                    .get_or_create(&OutcomeLabel {
+                        outcome: "success".to_string(),
+                    })
+                    .inc();
+                token
+            }
+            Ok(None) => {
+                self.metrics
+                    .orchestrator_auth_total
+                    .get_or_create(&OutcomeLabel {
+                        outcome: "failure".to_string(),
+                    })
+                    .inc();
                 warn!(
                     consent_id,
                     "Consent token unavailable for transaction loading"
                 );
-                DomainError::ConsentTokenUnavailable {
+                return Err(DomainError::ConsentTokenUnavailable {
                     consent_id: consent_id.to_string(),
-                }
-            })?;
+                });
+            }
+            Err(e) => {
+                self.metrics
+                    .orchestrator_auth_total
+                    .get_or_create(&OutcomeLabel {
+                        outcome: "failure".to_string(),
+                    })
+                    .inc();
+                return Err(e);
+            }
+        };
 
         let (tx, rx) = mpsc::channel(CHANNEL_BUFFER);
 
         let pipeline = self.pipeline.clone();
+        let metrics = Arc::clone(&self.metrics);
         let consent_id = consent_id.to_string();
         let account_id = account_id.to_string();
+        let sync_start = Instant::now();
 
         let completion = spawn(async move {
             let mut batch_info = P::BatchInfo::try_from_after(after)?;
@@ -147,6 +177,7 @@ where
 
                 // Emit changes through the channel
                 for change in batch.changes {
+                    metrics.orchestrator_transactions_total.inc();
                     if tx.send(change).await.is_err() {
                         warn!(
                             consent_id,
@@ -163,6 +194,9 @@ where
                         batch_info = next_bi;
                     }
                     BatchLoadingState::Finished(summary) => {
+                        metrics
+                            .orchestrator_sync_duration_seconds
+                            .observe(sync_start.elapsed().as_secs_f64());
                         return Ok(summary);
                     }
                 }
@@ -173,5 +207,297 @@ where
             changes: rx,
             completion,
         })
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bdp_integration::consent::{
+        ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult, ConsentStatus,
+    };
+    use bdp_integration::error::DomainError;
+    use bdp_integration::transaction::{After, Cursor};
+    use bdp_integration::{
+        BatchInfo, BatchLoadingState, ChangeBatch, ConsentOperations, LoadingOptions,
+        TransactionSyncIntegration,
+    };
+    use bdp_metrics::{Metrics, OutcomeLabel};
+    use chrono::Utc;
+
+    use super::TransactionSyncOrchestrator;
+
+    // ── MockConsentOperations ───────────────────────────────────────────
+
+    /// Returns a fixed token for all consent IDs.
+    struct MockConsentOps {
+        token: Option<String>,
+    }
+
+    impl MockConsentOps {
+        fn with_token(token: &str) -> Self {
+            Self {
+                token: Some(token.to_string()),
+            }
+        }
+
+        fn without_token() -> Self {
+            Self { token: None }
+        }
+    }
+
+    impl ConsentOperations for MockConsentOps {
+        async fn initialize_consent(
+            &self,
+            _bank_id: &str,
+            _installation_id: &str,
+            _redirect_url: &str,
+            _locale: &str,
+        ) -> Result<ConsentInitResult, DomainError> {
+            unimplemented!("not needed for orchestrator tests")
+        }
+
+        async fn get_consent(
+            &self,
+            _consent_id: &str,
+            _force_refresh: bool,
+        ) -> Result<ConsentInfo, DomainError> {
+            unimplemented!("not needed for orchestrator tests")
+        }
+
+        async fn revoke_consent(&self, _consent_id: &str) -> Result<String, DomainError> {
+            unimplemented!("not needed for orchestrator tests")
+        }
+
+        async fn recover_consent(
+            &self,
+            _consent_id: &str,
+            _locale: &str,
+        ) -> Result<ConsentRecoverResult, DomainError> {
+            unimplemented!("not needed for orchestrator tests")
+        }
+
+        async fn get_auth_token(&self, _consent_id: &str) -> Result<Option<String>, DomainError> {
+            Ok(self.token.clone())
+        }
+
+        async fn extend_consent(
+            &self,
+            _consent_id: &str,
+            _user_confirmed_at: chrono::DateTime<Utc>,
+        ) -> Result<ConsentExtendResult, DomainError> {
+            unimplemented!("not needed for orchestrator tests")
+        }
+    }
+
+    // ── MockBatchInfo ───────────────────────────────────────────────────
+
+    #[derive(Debug, Clone)]
+    struct MockBatchInfo;
+
+    impl BatchInfo for MockBatchInfo {
+        fn try_from_after(_after: After) -> Result<Self, DomainError> {
+            Ok(MockBatchInfo)
+        }
+    }
+
+    // ── MockPipeline ────────────────────────────────────────────────────
+
+    /// Returns a configurable set of changes in a single `Finished` batch.
+    struct MockPipeline {
+        change_count: usize,
+    }
+
+    impl MockPipeline {
+        fn new(change_count: usize) -> Self {
+            Self { change_count }
+        }
+    }
+
+    impl TransactionSyncIntegration for MockPipeline {
+        type BatchInfo = MockBatchInfo;
+        type Change = String;
+        type Summary = Cursor;
+
+        async fn load_changes(
+            &self,
+            _consent_id: &str,
+            _account_id: &str,
+            _consent_token: &str,
+            _options: LoadingOptions<MockBatchInfo>,
+        ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>
+        {
+            let changes: Vec<String> = (0..self.change_count)
+                .map(|i| format!("change-{i}"))
+                .collect();
+            Ok(ChangeBatch {
+                changes,
+                state: BatchLoadingState::Finished("next-cursor".to_string()),
+            })
+        }
+    }
+
+    // ── Tests ────────────────────────────────────────────────────────────
+
+    /// `orchestrator_syncs_total` must be incremented once per
+    /// `load_transactions` call regardless of the change count.
+    #[tokio::test]
+    async fn test_orchestrator_metrics_syncs_total_incremented() {
+        let metrics = Arc::new(Metrics::new());
+        let consent_ops = Arc::new(MockConsentOps::with_token("token-xyz"));
+        let pipeline = Arc::new(MockPipeline::new(2));
+        let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
+            Arc::clone(&consent_ops),
+            Arc::clone(&pipeline),
+            Arc::clone(&metrics),
+        ));
+
+        let mut handle = orchestrator
+            .load_transactions(
+                "consent-1",
+                "account-1",
+                After::StartDate(Utc::now()),
+                Utc::now(),
+            )
+            .await
+            .expect("load_transactions must succeed");
+
+        // Drain the channel to allow the spawned task to complete.
+        while handle.changes.recv().await.is_some() {}
+        handle
+            .completion
+            .await
+            .expect("completion task must not panic")
+            .expect("completion must succeed");
+
+        assert_eq!(
+            metrics.orchestrator_syncs_total.get(),
+            1,
+            "orchestrator_syncs_total must be 1 after one load_transactions call"
+        );
+    }
+
+    /// `orchestrator_transactions_total` must equal the total number of
+    /// changes streamed through the channel.
+    #[tokio::test]
+    async fn test_orchestrator_metrics_transactions_total_incremented() {
+        let metrics = Arc::new(Metrics::new());
+        let consent_ops = Arc::new(MockConsentOps::with_token("token-xyz"));
+        let pipeline = Arc::new(MockPipeline::new(3));
+        let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
+            Arc::clone(&consent_ops),
+            Arc::clone(&pipeline),
+            Arc::clone(&metrics),
+        ));
+
+        let mut handle = orchestrator
+            .load_transactions(
+                "consent-1",
+                "account-1",
+                After::StartDate(Utc::now()),
+                Utc::now(),
+            )
+            .await
+            .expect("load_transactions must succeed");
+
+        // Drain the channel to allow the spawned task to complete.
+        while handle.changes.recv().await.is_some() {}
+        handle
+            .completion
+            .await
+            .expect("completion task must not panic")
+            .expect("completion must succeed");
+
+        assert_eq!(
+            metrics.orchestrator_transactions_total.get(),
+            3,
+            "orchestrator_transactions_total must equal the number of changes streamed"
+        );
+    }
+
+    /// When `get_auth_token` returns `None`, `load_transactions` must return
+    /// `DomainError::ConsentTokenUnavailable` and the auth failure counter
+    /// must be incremented.
+    #[tokio::test]
+    async fn test_orchestrator_metrics_auth_failure_incremented_on_missing_token() {
+        let metrics = Arc::new(Metrics::new());
+        let consent_ops = Arc::new(MockConsentOps::without_token());
+        let pipeline = Arc::new(MockPipeline::new(0));
+        let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
+            Arc::clone(&consent_ops),
+            Arc::clone(&pipeline),
+            Arc::clone(&metrics),
+        ));
+
+        let result = orchestrator
+            .load_transactions(
+                "consent-no-token",
+                "account-1",
+                After::StartDate(Utc::now()),
+                Utc::now(),
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(DomainError::ConsentTokenUnavailable { .. })),
+            "must return ConsentTokenUnavailable when auth token is absent"
+        );
+
+        let failure_count = metrics
+            .orchestrator_auth_total
+            .get_or_create(&OutcomeLabel {
+                outcome: "failure".to_string(),
+            })
+            .get();
+        assert_eq!(
+            failure_count, 1,
+            "orchestrator_auth_total{{outcome=failure}} must be 1 on token unavailable"
+        );
+    }
+
+    /// When `get_auth_token` returns `Some(token)`, the auth success counter
+    /// must be incremented.
+    #[tokio::test]
+    async fn test_orchestrator_metrics_auth_success_incremented() {
+        let metrics = Arc::new(Metrics::new());
+        let consent_ops = Arc::new(MockConsentOps::with_token("valid-token"));
+        let pipeline = Arc::new(MockPipeline::new(0));
+        let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
+            Arc::clone(&consent_ops),
+            Arc::clone(&pipeline),
+            Arc::clone(&metrics),
+        ));
+
+        let mut handle = orchestrator
+            .load_transactions(
+                "consent-1",
+                "account-1",
+                After::StartDate(Utc::now()),
+                Utc::now(),
+            )
+            .await
+            .expect("load_transactions must succeed");
+
+        // Drain and await completion.
+        while handle.changes.recv().await.is_some() {}
+        handle
+            .completion
+            .await
+            .expect("completion task must not panic")
+            .expect("completion must succeed");
+
+        let success_count = metrics
+            .orchestrator_auth_total
+            .get_or_create(&OutcomeLabel {
+                outcome: "success".to_string(),
+            })
+            .get();
+        assert_eq!(
+            success_count, 1,
+            "orchestrator_auth_total{{outcome=success}} must be 1 on successful auth"
+        );
     }
 }

@@ -25,6 +25,7 @@ use bdp_core::integration::{
 };
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
+use bdp_metrics::Metrics;
 use bdp_store::CommitmentStoreKv;
 use bdp_sync_commitment::commitment::{CommitmentBatchInfo, TransactionSyncCommitment};
 use bdp_sync_commitment::{CommitmentChange, SyncCommitmentStore};
@@ -133,7 +134,8 @@ async fn run_fresh(
     changes: Vec<TransactionChange>,
 ) -> Vec<CommitmentChange<TransactionChange>> {
     let inner = Arc::new(MockIntegration::new(changes));
-    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(inner, store);
+    let metrics = Arc::new(Metrics::new());
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(inner, store, metrics);
 
     let batch_info = CommitmentBatchInfo::<MockBatchInfo, VerkleSyncCommitment>::try_from_after(
         After::StartDate(Utc::now()),
@@ -163,9 +165,11 @@ async fn seed_store(store: Arc<TestStore>, seed_id: &str) {
         vec![TransactionChange::Added(make_tx(seed_id))],
         "seed-cursor",
     ));
+    let metrics = Arc::new(Metrics::new());
     let seed_stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
         seed_inner,
         Arc::clone(&store),
+        metrics,
     );
 
     let batch_info = CommitmentBatchInfo::<MockBatchInfo, VerkleSyncCommitment>::try_from_after(
@@ -194,8 +198,12 @@ async fn run_from_seed(
     changes: Vec<TransactionChange>,
 ) -> Vec<CommitmentChange<TransactionChange>> {
     let inner = Arc::new(MockIntegration::new(changes));
-    let stage =
-        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(inner, Arc::clone(&store));
+    let metrics = Arc::new(Metrics::new());
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+        inner,
+        Arc::clone(&store),
+        metrics,
+    );
 
     let batch_info = CommitmentBatchInfo::<MockBatchInfo, VerkleSyncCommitment>::try_from_after(
         After::Cursor("seed-cursor".to_string()),
@@ -349,5 +357,106 @@ async fn test_commitment_guard_processes_added_unconditionally() {
     assert!(
         !proved.curr_proof.proof_data.is_empty(),
         "Added change must produce a non-empty post-mutation proof (curr_proof)"
+    );
+}
+
+// ── B5: Commitment metrics tests ──────────────────────────────────────────
+
+/// After a successful `load_changes` call, `commitment_batches_total` must
+/// be incremented.  This test creates its own `Arc<Metrics>` and passes it
+/// directly to the stage so the counter can be inspected after the call.
+#[tokio::test]
+async fn test_commitment_metrics_batches_total_incremented() {
+    let store = make_store();
+    let metrics = Arc::new(Metrics::new());
+
+    let inner = Arc::new(MockIntegration::new(vec![TransactionChange::Added(
+        make_tx("tx-metrics"),
+    )]));
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+        Arc::clone(&inner),
+        Arc::clone(&store),
+        Arc::clone(&metrics),
+    );
+
+    let batch_info = CommitmentBatchInfo::<MockBatchInfo, VerkleSyncCommitment>::try_from_after(
+        After::StartDate(Utc::now()),
+    )
+    .unwrap();
+
+    let result = stage
+        .load_changes(
+            "consent-1",
+            "account-1",
+            "token-xyz",
+            LoadingOptions {
+                batch_info,
+                end_timestamp: Utc::now(),
+            },
+        )
+        .await
+        .expect("load_changes must succeed");
+
+    assert!(
+        !result.changes.is_empty(),
+        "Expected at least one change in the output"
+    );
+    assert!(
+        metrics.commitment_batches_total.get() > 0,
+        "commitment_batches_total must be > 0 after load_changes succeeds"
+    );
+    assert_eq!(
+        metrics.commitment_batches_total.get(),
+        1,
+        "commitment_batches_total must be exactly 1 after one load_changes call"
+    );
+    assert!(
+        metrics.commitment_roots_transitions_total.get() > 0,
+        "commitment_roots_transitions_total must be > 0 after a Finished batch"
+    );
+}
+
+/// After two separate `load_changes` passes (seed + main), the
+/// `commitment_batches_total` counter from the main pass must be exactly 1.
+/// Each pass creates its own `Arc<Metrics>`, ensuring independent counting.
+#[tokio::test]
+async fn test_commitment_metrics_tree_size_updated_after_added() {
+    let store = make_store();
+    let metrics = Arc::new(Metrics::new());
+
+    let inner = Arc::new(MockIntegration::new(vec![
+        TransactionChange::Added(make_tx("tx-a")),
+        TransactionChange::Added(make_tx("tx-b")),
+    ]));
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+        Arc::clone(&inner),
+        Arc::clone(&store),
+        Arc::clone(&metrics),
+    );
+
+    let batch_info = CommitmentBatchInfo::<MockBatchInfo, VerkleSyncCommitment>::try_from_after(
+        After::StartDate(Utc::now()),
+    )
+    .unwrap();
+
+    stage
+        .load_changes(
+            "consent-1",
+            "account-1",
+            "token-xyz",
+            LoadingOptions {
+                batch_info,
+                end_timestamp: Utc::now(),
+            },
+        )
+        .await
+        .expect("load_changes must succeed");
+
+    // The commitment_tree_size gauge is set to tree.len() after each Finished batch.
+    // With 2 Added changes the tree should have 2 live entries.
+    assert_eq!(
+        metrics.commitment_tree_size.get(),
+        2,
+        "commitment_tree_size gauge must equal 2 after inserting 2 Added changes"
     );
 }

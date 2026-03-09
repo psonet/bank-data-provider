@@ -1,0 +1,25 @@
+[package]
+name = "bdp-metrics"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+prometheus-client = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+chrono = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+volo = { workspace = true }
+volo-http = { workspace = true }
+
+# Runtime metrics
+num_threads = "0.1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+procfs = { version = "0.13" }
+
