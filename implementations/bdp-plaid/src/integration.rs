@@ -319,6 +319,7 @@ impl ConsentIntegration for PlaidIntegration {
                     status: ConsentRecordStatus::AwaitingAuthorization,
                     provider_data,
                     error_detail: None,
+                    expires_at: None,
                 });
             };
 
@@ -332,6 +333,7 @@ impl ConsentIntegration for PlaidIntegration {
                     status: ConsentRecordStatus::Authorized,
                     provider_data,
                     error_detail: None,
+                    expires_at: None,
                 }),
                 Some(err) => {
                     let (status, detail) = match err.error_code.as_str() {
@@ -360,6 +362,7 @@ impl ConsentIntegration for PlaidIntegration {
                         status,
                         provider_data,
                         error_detail: Some(detail),
+                    expires_at: None,
                     })
                 }
             }

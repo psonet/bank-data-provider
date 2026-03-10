@@ -263,6 +263,7 @@ impl YapilyIntegration {
             status,
             provider_data: updated_data,
             error_detail,
+            expires_at: None,
         })
     }
 
@@ -317,6 +318,7 @@ impl YapilyIntegration {
             status,
             provider_data: updated_data,
             error_detail,
+            expires_at: consent_details.expires_at,
         })
     }
 
@@ -625,6 +627,8 @@ impl ConsentIntegration for YapilyIntegration {
         let domain_result = bdp_core::consent::ConsentExtendResult {
             consent_id: provider_data.application_user_id.clone(),
             reconfirm_by: extend_result.reconfirm_by,
+            authorization_url: None,
+            url_expiration: None,
         };
 
         Ok((domain_result, updated))
@@ -1226,7 +1230,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(existing).await.unwrap();
 
         let err = consent_service
@@ -1271,7 +1276,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(record).await.unwrap();
 
         let info = consent_service
@@ -1390,7 +1396,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(record).await.unwrap();
 
         // Provider resolves auth from store — verify token is accessible
@@ -1431,7 +1438,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(record).await.unwrap();
 
         let info = consent_service
@@ -1917,7 +1925,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(record).await.unwrap();
 
         mock_delete_consent(&server, yapily_consent_id, 200).await;
@@ -1961,7 +1970,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(record).await.unwrap();
 
         // Yapily returns 404 — consent already gone
@@ -2010,7 +2020,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(record).await.unwrap();
 
         // Hosted endpoint returns no consent_id (user never authorized at Yapily)
@@ -2067,7 +2078,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(record).await.unwrap();
 
         // Hosted endpoint returns the consent_id
@@ -2122,7 +2134,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(record).await.unwrap();
 
         // No mocks needed — should skip provider-side revoke entirely
@@ -2170,7 +2183,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-        };
+            expires_at: None,
+            };
         store.save(record).await.unwrap();
 
         // Yapily returns 500

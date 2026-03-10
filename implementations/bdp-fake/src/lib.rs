@@ -269,6 +269,7 @@ impl ConsentIntegration for FakeIntegration {
             status,
             provider_data: provider_data.clone(),
             error_detail: None,
+            expires_at: None,
         })
     }
 

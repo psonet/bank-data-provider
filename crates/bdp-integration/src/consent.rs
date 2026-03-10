@@ -84,11 +84,9 @@ pub struct ConsentInfo {
     pub last_failed_transactions_update: Option<DateTime<Utc>>,
     pub redirect_url: String,
     /// Capabilities supported by this consent.
-    ///
-    /// Propagated from [`ConsentRecord::features`]. Clients should check
-    /// this list before attempting feature-specific operations like
-    /// `ExtendConsent`.
     pub features: Vec<ConsentFeature>,
+    /// Consent expiration timestamp, if known.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Result of a successful consent recovery (reauthorization).
@@ -107,6 +105,10 @@ pub struct ConsentExtendResult {
     /// Updated deadline for the next reconfirmation. May be `None` if the
     /// provider does not return this field.
     pub reconfirm_by: Option<DateTime<Utc>>,
+    /// Authorization URL for user reauthentication when silent extension is not possible.
+    pub authorization_url: Option<String>,
+    /// Expiration timestamp for the authorization URL.
+    pub url_expiration: Option<DateTime<Utc>>,
 }
 
 /// Result of refreshing consent status from the downstream provider.
@@ -122,6 +124,8 @@ pub struct ConsentRefreshResult<D> {
     pub provider_data: D,
     /// Optional error detail if the provider reports an error state.
     pub error_detail: Option<String>,
+    /// Consent expiration timestamp, if known.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 // ── ConsentStore types ─────────────────────────────────────────────────────
@@ -186,6 +190,9 @@ pub struct ConsentRecord<D: Clone> {
     /// deserialize to an empty vec (treat as no features supported).
     #[cfg_attr(feature = "serde", serde(default))]
     pub features: Vec<ConsentFeature>,
+    /// Consent expiration timestamp, if known.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub expires_at: Option<DateTime<Utc>>,
     /// When this consent was created.
     pub created_at: DateTime<Utc>,
     /// When this consent was last updated.
