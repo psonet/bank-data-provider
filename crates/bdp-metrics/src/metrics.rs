@@ -1,0 +1,682 @@
+//! Prometheus metrics collection for the BDP pipeline.
+//!
+//! This module defines the [`Metrics`] struct which aggregates all metrics
+//! across the pipeline stages, provider integrations, and runtime health.
+//!
+//! Metrics are collected at each pipeline stage and exposed via the
+//! management HTTP interface (`/metrics` endpoint) in OpenMetrics format.
+
+use std::time::Instant;
+
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
+use prometheus_client::registry::Registry;
+
+// ── Label Types ──────────────────────────────────────────────────────────
+
+/// Label for change type metrics.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct ChangeTypeLabel {
+    pub change_type: String,
+}
+
+/// Label for outcome (success/failure) metrics.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct OutcomeLabel {
+    pub outcome: String,
+}
+
+/// Label for provider operation metrics.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct ProviderOpLabel {
+    pub provider: String,
+    pub operation: String,
+}
+
+/// Label for provider failure reason metrics.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct ProviderReasonLabel {
+    pub provider: String,
+    pub reason: String,
+}
+
+/// Label for failure reason in consent operations.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct ReasonLabel {
+    pub reason: String,
+}
+
+// ── Metrics Struct ────────────────────────────────────────────────────────
+
+/// Aggregated metrics for the BDP pipeline.
+///
+/// All metrics are collected when the management interface is enabled.
+/// The struct is wrapped in `Arc<Metrics>` and passed to each pipeline
+/// stage for metric collection.
+///
+/// Metrics are grouped by origin:
+/// - **Pipeline stage metrics**: adapter, commitment, prover, orchestrator
+/// - **Provider metrics**: Yapily, Plaid, Fake API operations
+/// - **Runtime metrics**: memory, threads, uptime, file descriptors, CPU
+pub struct Metrics {
+    registry: Registry,
+
+    // ── Adapter Stage ────────────────────────────────────────────────────
+    /// Total batches processed by snapshot adapter
+    pub adapter_batches_total: Counter,
+    /// Changes by type (added, modified, removed)
+    pub adapter_changes_total: Family<ChangeTypeLabel, Counter>,
+    /// Duration to load and diff each batch (seconds)
+    pub adapter_load_duration_seconds: Histogram,
+
+    // ── Commitment Stage ─────────────────────────────────────────────────
+    /// Total batches with commitment proofs
+    pub commitment_batches_total: Counter,
+    /// Commitment root state transitions (prev → curr)
+    pub commitment_roots_transitions_total: Counter,
+    /// Duration to load tree and apply changes (seconds)
+    pub commitment_load_duration_seconds: Histogram,
+    /// Current leaf count in commitment tree
+    pub commitment_tree_size: Gauge,
+
+    // ── Prover Stage ────────────────────────────────────────────────────
+    /// Ed25519 signatures generated
+    pub prover_signatures_total: Counter,
+    /// Per-signature generation time (seconds)
+    pub prover_signature_duration_seconds: Histogram,
+    /// Attestation report outcomes (success/failure)
+    pub prover_attestations_total: Family<OutcomeLabel, Counter>,
+    /// Attestation report generation time (seconds)
+    pub prover_attestation_duration_seconds: Histogram,
+
+    // ── Orchestrator Stage ──────────────────────────────────────────────
+    /// Total sync sessions initiated
+    pub orchestrator_syncs_total: Counter,
+    /// Total transaction changes streamed
+    pub orchestrator_transactions_total: Counter,
+    /// Auth resolution outcomes (success/failure)
+    pub orchestrator_auth_total: Family<OutcomeLabel, Counter>,
+    /// Full session duration (seconds)
+    pub orchestrator_sync_duration_seconds: Histogram,
+
+    // ── Provider Metrics ────────────────────────────────────────────────
+    /// API calls by provider and operation
+    pub provider_api_calls_total: Family<ProviderOpLabel, Counter>,
+    /// API call latencies by provider and operation (seconds)
+    pub provider_api_latency_seconds: Family<ProviderOpLabel, Histogram>,
+    /// Auth failures by provider and reason
+    pub provider_auth_failures_total: Family<ProviderReasonLabel, Counter>,
+    /// Cursor state transitions
+    pub provider_cursor_transitions_total: Counter,
+
+    // ── Consent Service Metrics ──────────────────────────────────────────
+    /// Total extend consent attempts (success + failure)
+    pub consent_extend_total: Counter,
+    /// Time to complete extend consent operation
+    pub consent_extend_duration_seconds: Histogram,
+    /// Extend consent failures by reason
+    pub consent_extend_failures_total: Family<ReasonLabel, Counter>,
+
+    // ── Runtime Metrics ────────────────────────────────────────────────
+    /// Process resident memory (bytes)
+    pub process_resident_memory_bytes: Gauge,
+    /// Process virtual memory (bytes)
+    pub process_virtual_memory_bytes: Gauge,
+    /// Number of OS threads
+    pub process_num_threads: Gauge,
+    /// Process uptime in seconds (updated on each /metrics scrape)
+    pub process_uptime_seconds: Counter,
+    /// Open file descriptors
+    pub process_open_fds: Gauge,
+    /// CPU time consumed (user + system) in seconds
+    pub process_cpu_seconds_total: Counter,
+
+    // ── Internal (not exported as metrics) ────────────────────────────
+    /// Monotonic start time of the process, used to compute uptime.
+    start_time: Instant,
+}
+
+impl Metrics {
+    /// Create a new Metrics registry with all metrics initialized.
+    pub fn new() -> Self {
+        let mut registry = Registry::default();
+
+        // Adapter stage
+        let adapter_batches_total = Counter::default();
+        registry.register(
+            "adapter_batches_total",
+            "Total batches processed by snapshot adapter",
+            adapter_batches_total.clone(),
+        );
+
+        let adapter_changes_total = Family::<ChangeTypeLabel, Counter>::default();
+        registry.register(
+            "adapter_changes_total",
+            "Total changes processed, broken down by type",
+            adapter_changes_total.clone(),
+        );
+
+        let adapter_load_duration_seconds = Histogram::new(exponential_buckets(0.001, 2.0, 14));
+        registry.register(
+            "adapter_load_duration_seconds",
+            "Time to load and diff each batch",
+            adapter_load_duration_seconds.clone(),
+        );
+
+        // Commitment stage
+        let commitment_batches_total = Counter::default();
+        registry.register(
+            "commitment_batches_total",
+            "Total batches with commitment proofs",
+            commitment_batches_total.clone(),
+        );
+
+        let commitment_roots_transitions_total = Counter::default();
+        registry.register(
+            "commitment_roots_transitions_total",
+            "Commitment root state transitions",
+            commitment_roots_transitions_total.clone(),
+        );
+
+        let commitment_load_duration_seconds = Histogram::new(exponential_buckets(0.001, 2.0, 14));
+        registry.register(
+            "commitment_load_duration_seconds",
+            "Time to load tree and apply changes",
+            commitment_load_duration_seconds.clone(),
+        );
+
+        let commitment_tree_size: Gauge = Gauge::default();
+        registry.register(
+            "commitment_tree_size",
+            "Current leaf count in commitment tree",
+            commitment_tree_size.clone(),
+        );
+
+        // Prover stage
+        let prover_signatures_total = Counter::default();
+        registry.register(
+            "prover_signatures_total",
+            "Ed25519 signatures generated",
+            prover_signatures_total.clone(),
+        );
+
+        let prover_signature_duration_seconds =
+            Histogram::new(exponential_buckets(0.000001, 5.0, 10));
+        registry.register(
+            "prover_signature_duration_seconds",
+            "Per-signature generation time",
+            prover_signature_duration_seconds.clone(),
+        );
+
+        let prover_attestations_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "prover_attestations_total",
+            "Attestation report outcomes",
+            prover_attestations_total.clone(),
+        );
+
+        let prover_attestation_duration_seconds =
+            Histogram::new(exponential_buckets(0.01, 2.0, 10));
+        registry.register(
+            "prover_attestation_duration_seconds",
+            "Attestation report generation time",
+            prover_attestation_duration_seconds.clone(),
+        );
+
+        // Orchestrator stage
+        let orchestrator_syncs_total = Counter::default();
+        registry.register(
+            "orchestrator_syncs_total",
+            "Total sync sessions initiated",
+            orchestrator_syncs_total.clone(),
+        );
+
+        let orchestrator_transactions_total = Counter::default();
+        registry.register(
+            "orchestrator_transactions_total",
+            "Total transaction changes streamed",
+            orchestrator_transactions_total.clone(),
+        );
+
+        let orchestrator_auth_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "orchestrator_auth_total",
+            "Auth resolution outcomes",
+            orchestrator_auth_total.clone(),
+        );
+
+        let orchestrator_sync_duration_seconds = Histogram::new(exponential_buckets(0.1, 2.0, 12));
+        registry.register(
+            "orchestrator_sync_duration_seconds",
+            "Full session duration",
+            orchestrator_sync_duration_seconds.clone(),
+        );
+
+        // Provider metrics
+        let provider_api_calls_total = Family::<ProviderOpLabel, Counter>::default();
+        registry.register(
+            "provider_api_calls_total",
+            "API calls by provider and operation",
+            provider_api_calls_total.clone(),
+        );
+
+        let provider_api_latency_seconds =
+            Family::<ProviderOpLabel, Histogram>::new_with_constructor(|| {
+                Histogram::new(exponential_buckets(0.01, 2.0, 12))
+            });
+        registry.register(
+            "provider_api_latency_seconds",
+            "API call latencies by provider and operation",
+            provider_api_latency_seconds.clone(),
+        );
+
+        let provider_auth_failures_total = Family::<ProviderReasonLabel, Counter>::default();
+        registry.register(
+            "provider_auth_failures_total",
+            "Auth failures by provider and reason",
+            provider_auth_failures_total.clone(),
+        );
+
+        let provider_cursor_transitions_total = Counter::default();
+        registry.register(
+            "provider_cursor_transitions_total",
+            "Cursor state transitions",
+            provider_cursor_transitions_total.clone(),
+        );
+
+        // Consent service metrics
+        let consent_extend_total = Counter::default();
+        registry.register(
+            "consent_extend_total",
+            "Total extend consent attempts",
+            consent_extend_total.clone(),
+        );
+
+        let consent_extend_duration_seconds = Histogram::new(exponential_buckets(0.01, 2.0, 12));
+        registry.register(
+            "consent_extend_duration_seconds",
+            "Time to complete extend consent operation",
+            consent_extend_duration_seconds.clone(),
+        );
+
+        let consent_extend_failures_total = Family::<ReasonLabel, Counter>::default();
+        registry.register(
+            "consent_extend_failures_total",
+            "Failures in extend consent operation by reason",
+            consent_extend_failures_total.clone(),
+        );
+
+        // Runtime metrics
+        let process_resident_memory_bytes: Gauge = Gauge::default();
+        registry.register(
+            "process_resident_memory_bytes",
+            "Process resident memory in bytes",
+            process_resident_memory_bytes.clone(),
+        );
+
+        let process_virtual_memory_bytes: Gauge = Gauge::default();
+        registry.register(
+            "process_virtual_memory_bytes",
+            "Process virtual memory in bytes",
+            process_virtual_memory_bytes.clone(),
+        );
+
+        let process_num_threads: Gauge = Gauge::default();
+        registry.register(
+            "process_num_threads",
+            "Number of OS threads",
+            process_num_threads.clone(),
+        );
+
+        let process_uptime_seconds = Counter::default();
+        registry.register(
+            "process_uptime_seconds",
+            "Process uptime in seconds",
+            process_uptime_seconds.clone(),
+        );
+
+        let process_open_fds: Gauge = Gauge::default();
+        registry.register(
+            "process_open_fds",
+            "Open file descriptors",
+            process_open_fds.clone(),
+        );
+
+        let process_cpu_seconds_total = Counter::default();
+        registry.register(
+            "process_cpu_seconds_total",
+            "CPU time consumed by process in seconds",
+            process_cpu_seconds_total.clone(),
+        );
+
+        Self {
+            registry,
+            adapter_batches_total,
+            adapter_changes_total,
+            adapter_load_duration_seconds,
+            commitment_batches_total,
+            commitment_roots_transitions_total,
+            commitment_load_duration_seconds,
+            commitment_tree_size,
+            prover_signatures_total,
+            prover_signature_duration_seconds,
+            prover_attestations_total,
+            prover_attestation_duration_seconds,
+            orchestrator_syncs_total,
+            orchestrator_transactions_total,
+            orchestrator_auth_total,
+            orchestrator_sync_duration_seconds,
+            provider_api_calls_total,
+            provider_api_latency_seconds,
+            provider_auth_failures_total,
+            provider_cursor_transitions_total,
+            consent_extend_total,
+            consent_extend_duration_seconds,
+            consent_extend_failures_total,
+            process_resident_memory_bytes,
+            process_virtual_memory_bytes,
+            process_num_threads,
+            process_uptime_seconds,
+            process_open_fds,
+            process_cpu_seconds_total,
+            start_time: Instant::now(),
+        }
+    }
+
+    /// Get a reference to the underlying Prometheus registry.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Returns the number of seconds since this `Metrics` instance was created.
+    pub fn uptime_seconds(&self) -> u64 {
+        self.start_time.elapsed().as_secs()
+    }
+
+    /// Update runtime metrics from process state.
+    ///
+    /// This should be called before encoding metrics for the /metrics endpoint.
+    /// It collects current memory, thread count, file descriptor usage,
+    /// uptime, and CPU time.
+    pub fn update_runtime_metrics(&self) {
+        // Uptime — diff between monotonic counter value and actual elapsed
+        let uptime = self.start_time.elapsed().as_secs();
+        let current = self.process_uptime_seconds.get();
+        if uptime > current {
+            self.process_uptime_seconds.inc_by(uptime - current);
+        }
+
+        update_runtime_metrics_impl(self);
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ── Runtime Metrics Collection ───────────────────────────────────────────
+
+#[cfg(target_os = "linux")]
+fn update_runtime_metrics_impl(metrics: &Metrics) {
+    use procfs::process::Process;
+
+    if let Ok(me) = Process::myself() {
+        if let Ok(stat) = me.stat() {
+            let page_size = 4096i64;
+            #[allow(clippy::cast_possible_wrap)]
+            metrics
+                .process_resident_memory_bytes
+                .set(stat.rss as i64 * page_size);
+            #[allow(clippy::cast_possible_wrap)]
+            metrics.process_num_threads.set(stat.num_threads as i64);
+
+            // CPU time (user + system) in clock ticks → seconds
+            let ticks_per_sec = procfs::ticks_per_second() as u64;
+            #[allow(clippy::cast_sign_loss)]
+            let cpu_secs = (stat.utime + stat.stime) as u64 / ticks_per_sec;
+            let current_cpu = metrics.process_cpu_seconds_total.get();
+            if cpu_secs > current_cpu {
+                metrics
+                    .process_cpu_seconds_total
+                    .inc_by(cpu_secs - current_cpu);
+            }
+        }
+
+        if let Ok(fds) = me.fd_count() {
+            #[allow(clippy::cast_possible_wrap)]
+            metrics.process_open_fds.set(fds as i64);
+        }
+    }
+
+    // Thread count via num_threads as backup
+    if let Some(threads) = num_threads::num_threads() {
+        #[allow(clippy::cast_possible_wrap)]
+        metrics.process_num_threads.set(threads.get() as i64);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn update_runtime_metrics_impl(metrics: &Metrics) {
+    // Fallback for non-Linux: only thread count
+    if let Some(threads) = num_threads::num_threads() {
+        #[allow(clippy::cast_possible_wrap)]
+        metrics.process_num_threads.set(threads.get() as i64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_metrics_new_initializes_all_fields() {
+        let metrics = Metrics::new();
+
+        // Verify counter fields start at zero
+        assert_eq!(metrics.adapter_batches_total.get(), 0);
+        assert_eq!(metrics.commitment_batches_total.get(), 0);
+        assert_eq!(metrics.prover_signatures_total.get(), 0);
+        assert_eq!(metrics.orchestrator_syncs_total.get(), 0);
+    }
+
+    #[test]
+    fn test_metrics_default() {
+        let m1 = Metrics::new();
+        let m2 = Metrics::default();
+
+        assert_eq!(
+            m1.adapter_batches_total.get(),
+            m2.adapter_batches_total.get()
+        );
+    }
+
+    #[test]
+    fn test_update_runtime_metrics_no_panic() {
+        let metrics = Metrics::new();
+        // Should not panic on any platform
+        metrics.update_runtime_metrics();
+    }
+
+    #[test]
+    fn test_counter_increment() {
+        let metrics = Metrics::new();
+        metrics.adapter_batches_total.inc();
+        assert_eq!(metrics.adapter_batches_total.get(), 1);
+        metrics.adapter_batches_total.inc();
+        assert_eq!(metrics.adapter_batches_total.get(), 2);
+    }
+
+    #[test]
+    fn test_family_label_increment() {
+        let metrics = Metrics::new();
+        metrics
+            .adapter_changes_total
+            .get_or_create(&ChangeTypeLabel {
+                change_type: "added".to_string(),
+            })
+            .inc();
+        assert_eq!(
+            metrics
+                .adapter_changes_total
+                .get_or_create(&ChangeTypeLabel {
+                    change_type: "added".to_string(),
+                })
+                .get(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_histogram_observe() {
+        let metrics = Metrics::new();
+        metrics.adapter_load_duration_seconds.observe(0.05);
+        metrics.adapter_load_duration_seconds.observe(0.1);
+        // No panic means success — histogram internals are opaque
+    }
+
+    #[test]
+    fn test_gauge_set() {
+        let metrics = Metrics::new();
+        metrics.commitment_tree_size.set(42);
+        assert_eq!(metrics.commitment_tree_size.get(), 42);
+    }
+
+    #[test]
+    fn test_encode_registry() {
+        let metrics = Metrics::new();
+        metrics.adapter_batches_total.inc();
+
+        let mut buf = String::new();
+        prometheus_client::encoding::text::encode(&mut buf, metrics.registry())
+            .expect("encode should succeed");
+
+        assert!(buf.contains("adapter_batches_total"));
+    }
+
+    // ── Phase 1 Tests: Consent Extend Metrics ────────────────────────────
+
+    #[test]
+    fn test_consent_extend_metrics_registered() {
+        let metrics = Metrics::new();
+        // Verify all three metrics are created and accessible
+        assert_eq!(metrics.consent_extend_total.get(), 0);
+        // histogram and family are harder to test directly, but should not panic
+    }
+
+    #[test]
+    fn test_consent_extend_total_increment() {
+        let metrics = Metrics::new();
+        assert_eq!(metrics.consent_extend_total.get(), 0);
+        metrics.consent_extend_total.inc();
+        assert_eq!(metrics.consent_extend_total.get(), 1);
+        metrics.consent_extend_total.inc();
+        assert_eq!(metrics.consent_extend_total.get(), 2);
+    }
+
+    #[test]
+    fn test_consent_extend_duration_observe() {
+        let metrics = Metrics::new();
+        metrics.consent_extend_duration_seconds.observe(0.05);
+        metrics.consent_extend_duration_seconds.observe(0.1);
+        // No panic means success
+    }
+
+    #[test]
+    fn test_consent_extend_failures_reason_label() {
+        let metrics = Metrics::new();
+        let label = ReasonLabel {
+            reason: "not_found".to_string(),
+        };
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label)
+            .inc();
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label)
+                .get(),
+            1
+        );
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label)
+            .inc();
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label)
+                .get(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_consent_extend_failures_multiple_reasons() {
+        let metrics = Metrics::new();
+
+        let label1 = ReasonLabel {
+            reason: "not_found".to_string(),
+        };
+        let label2 = ReasonLabel {
+            reason: "invalid_status".to_string(),
+        };
+        let label3 = ReasonLabel {
+            reason: "feature_not_supported".to_string(),
+        };
+
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label1)
+            .inc();
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label1)
+            .inc();
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label1)
+            .inc();
+
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label2)
+            .inc();
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label2)
+            .inc();
+
+        metrics
+            .consent_extend_failures_total
+            .get_or_create(&label3)
+            .inc();
+
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label1)
+                .get(),
+            3
+        );
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label2)
+                .get(),
+            2
+        );
+        assert_eq!(
+            metrics
+                .consent_extend_failures_total
+                .get_or_create(&label3)
+                .get(),
+            1
+        );
+    }
+}

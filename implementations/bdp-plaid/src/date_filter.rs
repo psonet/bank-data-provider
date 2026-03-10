@@ -244,8 +244,8 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
                 // Re-call with reduced count to position cursor before
                 // post-end changes
                 // Safe: boundary_count is in [1, SYNC_PAGE_COUNT] which fits i32.
-                #[allow(clippy::cast_possible_wrap)]
-                let boundary_count = raw_total.saturating_sub(post_end_count).max(1) as i32;
+                let boundary_count = i32::try_from(raw_total.saturating_sub(post_end_count).max(1))
+                    .expect("boundary count fits in i32 (bounded by SYNC_PAGE_COUNT)");
 
                 warn!(
                     post_end_count,

@@ -63,6 +63,27 @@ For testing enclave verification dispatch, use the provided stubs:
 - `AcceptAllVerifier` -- accepts any attestation
 - `RejectAllVerifier` -- rejects all attestations
 
+## Behavior Mocking
+
+Use `mockall::mock!` for pure behavior mocks (canned responses,
+call-count verification, per-test conditional behavior). Keep
+hand-written implementations for stateful fakes (in-memory stores),
+public test utilities (`AcceptAllVerifier`, `RejectAllVerifier`),
+and trivial marker structs.
+
+```rust
+mockall::mock! {
+    MyProvider {}
+
+    impl SomeTrait for MyProvider {
+        fn method(&self, arg: &str)
+            -> impl Future<Output = Result<Value, DomainError>> + Send;
+    }
+}
+```
+
+See `bdp-core/src/account.rs` for the canonical usage pattern.
+
 ## HTTP Mocking
 
 Use `wiremock` for mocking external HTTP APIs (Yapily, Plaid):

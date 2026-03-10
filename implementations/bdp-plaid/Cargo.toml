@@ -9,6 +9,7 @@ license.workspace = true
 bdp-integration.workspace = true
 bdp-core.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
+bdp-metrics.workspace = true
 
 # Workspace crates — sync pipeline (Path B: no bdp-sync-adapter)
 bdp-sync-commitment.workspace = true

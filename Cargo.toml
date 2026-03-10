@@ -7,6 +7,7 @@ members = [
     "crates/bdp-grpc",
     "crates/bdp-core",
     "crates/bdp-integration",
+    "crates/bdp-metrics",
     "crates/bdp-misc",
     "crates/bdp-sync-commitment",
     "crates/bdp-sync-commitment-verkle",
@@ -17,6 +18,7 @@ members = [
     "store/bdp-kv-store",
     "store/bdp-kv-store-inmemory",
     "store/bdp-kv-store-rocksdb",
+    "store/bdp-kv-store-sql",
     "store/bdp-store",
     "implementations/bdp-yapily",
     "implementations/bdp-plaid",
@@ -31,6 +33,9 @@ bdp-core = { version = "0.1", path = "crates/bdp-core" }
 bdp-misc = { version = "0.1", path = "crates/bdp-misc" }
 bdp-grpc = { version = "0.1", path = "crates/bdp-grpc" }
 
+# Workspace crates — observability
+bdp-metrics = { version = "0.1", path = "crates/bdp-metrics" }
+
 # Workspace crates — sync pipeline (adapter, commitment, prover)
 bdp-sync-adapter = { version = "0.1", path = "crates/bdp-sync-adapter" }
 bdp-sync-commitment = { version = "0.1", path = "crates/bdp-sync-commitment" }
@@ -42,6 +47,7 @@ bdp-sync-prover-local = { version = "0.1", path = "crates/bdp-sync-prover-local"
 # Workspace crates — persistence
 bdp-kv-store = { version = "0.1", path = "store/bdp-kv-store" }
 bdp-kv-store-inmemory = { version = "0.1", path = "store/bdp-kv-store-inmemory" }
+bdp-kv-store-sql = { version = "0.1", path = "store/bdp-kv-store-sql" }
 bdp-kv-store-rocksdb = { version = "0.1", path = "store/bdp-kv-store-rocksdb" }
 bdp-store = { version = "0.1", path = "store/bdp-store" }
 
@@ -81,6 +87,7 @@ anyhow = "1"
 thiserror = "2"
 
 # Observability
+prometheus-client = "0.24"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -134,7 +141,7 @@ string_add_assign = "warn"
 string_lit_as_bytes = "warn"
 unused_self = "warn"
 useless_let_if_seq = "warn"
-empty_enum = "warn"
+empty_enums = "warn"
 non_ascii_literal = "allow"        # section dividers use unicode em-dashes (──)
 
 # Style consistency

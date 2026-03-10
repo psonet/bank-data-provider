@@ -75,7 +75,12 @@ _Anything deferred, known limitations, or follow-up work._
 
 ## References
 
-- Solution RFC: `.work/{{task_id}}/design/solution-rfc.md`
-- Security Assessment: `.work/{{task_id}}/design/security-assessment.md`
-- Deployment Analysis: `.work/{{task_id}}/design/deployment.md`
-- Review Report: `.work/{{task_id}}/review/review-report.md`
+_The `.work/` directory is gitignored and not committed. The issue
+summary is the committed record of design decisions, assessments, and
+review results. All relevant information from the design artifacts
+must be summarized in the sections above so this document is
+self-contained._
+
+_Design artifacts were produced during development in:_
+_`.work/<type>/<slug>/design/` (solution-rfc, security, legal, deployment)_
+_`.work/<type>/<slug>/review/` (review-report)_

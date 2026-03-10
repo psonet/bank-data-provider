@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::integration::InstitutionEntry;
 use bdp_grpc::config::GrpcServerConfig;
+use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
 /// Configuration for the store backend.
@@ -147,6 +148,19 @@ pub struct YapilyConfig {
     /// ```
     #[serde(default)]
     pub institutions: HashMap<String, InstitutionEntry>,
+
+    /// Management HTTP interface configuration (metrics + health).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// management {
+    ///     enabled = true
+    ///     port = 9090
+    /// }
+    /// ```
+    #[serde(default)]
+    pub management: ManagementConfig,
 }
 
 // ── Consent config ───────────────────────────────────────────────────
@@ -304,7 +318,7 @@ impl Default for CommitmentConfig {
 ///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TeeConfig {
     /// 32-byte sealing key in hexadecimal (64 hex characters).
     ///
@@ -397,7 +411,9 @@ mod tests {
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
             commitment: CommitmentConfig::default(),
+            consent: ConsentConfig::default(),
             tee: TeeConfig::default(),
+            management: ManagementConfig::default(),
             callback_listen_address: default_callback_address(),
             callback_url: "https://example.com/callback".to_string(),
             mutability: MutabilityConfig::default(),
@@ -438,31 +454,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_sealing_key_valid() {
-        let config = TeeConfig::default();
-        let key = config.parse_sealing_key();
-        assert_eq!(key, [0u8; 32]);
-    }
-
-    #[test]
-    #[should_panic(expected = "invalid tee.sealing_key hex")]
-    fn test_parse_sealing_key_invalid_hex() {
-        let config = TeeConfig {
-            sealing_key: "not-valid-hex".to_string(),
-        };
-        config.parse_sealing_key();
-    }
-
-    #[test]
-    #[should_panic(expected = "must be exactly 32 bytes")]
-    fn test_parse_sealing_key_wrong_length() {
-        let config = TeeConfig {
-            sealing_key: "abcdef".to_string(),
-        };
-        config.parse_sealing_key();
-    }
-
-    #[test]
     fn test_parse_sealing_key_valid_hex() {
         let tee = TeeConfig {
             sealing_key: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
@@ -481,7 +472,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "invalid tee.sealing_key hex")]
-    fn test_parse_sealing_key_invalid_hex() {
+    fn test_parse_sealing_key_invalid_hex_special_chars() {
         let tee = TeeConfig {
             sealing_key: "not-valid-hex-chars!!".to_string(),
         };
@@ -490,7 +481,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "must be exactly 32 bytes")]
-    fn test_parse_sealing_key_wrong_length() {
+    fn test_parse_sealing_key_wrong_length_16_bytes() {
         // 16 bytes (32 hex chars) instead of 32 bytes (64 hex chars).
         let tee = TeeConfig {
             sealing_key: "0102030405060708090a0b0c0d0e0f10".to_string(),

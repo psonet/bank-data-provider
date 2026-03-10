@@ -6,12 +6,13 @@
 //! and data generation parameters.
 
 use bdp_grpc::config::GrpcServerConfig;
+use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
 /// Configuration for the store backend.
 ///
-/// Selects between in-memory (default, no persistence) and RocksDB
-/// (persistent, single-node) storage.
+/// Selects between in-memory (default, no persistence), RocksDB
+/// (persistent, single-node), and SQL (PostgreSQL or MySQL).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum StoreConfig {
@@ -19,6 +20,50 @@ pub enum StoreConfig {
     InMemory,
     #[serde(rename = "rocksdb")]
     RocksDb { path: String },
+    #[serde(rename = "sql")]
+    Sql {
+        connection_string: String,
+        #[serde(default)]
+        sql: SqlStoreConfig,
+    },
+}
+
+/// SQL-specific configuration options.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SqlStoreConfig {
+    /// Connection pool size (default: 16).
+    #[serde(default = "default_pool_size")]
+    pub pool_size: u32,
+
+    /// Connection idle timeout in seconds (default: 300).
+    #[serde(default = "default_pool_idle_timeout")]
+    pub pool_idle_timeout: u64,
+
+    /// Background cleanup task interval in seconds (default: 300).
+    #[serde(default = "default_cleanup_interval")]
+    pub cleanup_interval_secs: u64,
+}
+
+impl Default for SqlStoreConfig {
+    fn default() -> Self {
+        Self {
+            pool_size: default_pool_size(),
+            pool_idle_timeout: default_pool_idle_timeout(),
+            cleanup_interval_secs: default_cleanup_interval(),
+        }
+    }
+}
+
+fn default_pool_size() -> u32 {
+    16
+}
+
+fn default_pool_idle_timeout() -> u64 {
+    300
+}
+
+fn default_cleanup_interval() -> u64 {
+    300
 }
 
 impl Default for StoreConfig {
@@ -36,7 +81,7 @@ impl Default for StoreConfig {
 /// fake {
 ///     grpc { ... }
 ///     store { ... }
-///     ...
+///     ...\
 /// }
 /// ```
 #[derive(Debug, Clone, Deserialize)]
@@ -117,6 +162,19 @@ pub struct FakeConfig {
     /// Data generation configuration.
     #[serde(default)]
     pub generation: DataGenerationConfig,
+
+    /// Management HTTP interface configuration (metrics + health).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// management {
+    ///     enabled = true
+    ///     port = 9090
+    /// }
+    /// ```
+    #[serde(default)]
+    pub management: ManagementConfig,
 }
 
 /// Configuration for fake data generation.

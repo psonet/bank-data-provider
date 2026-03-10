@@ -11,6 +11,7 @@ use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi}
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_rocksdb::RocksDbBackend;
+use bdp_metrics::{start_management_server, Metrics};
 use bdp_store::{CommitmentStoreKv, ConsentStoreKv, SnapshotStoreKv};
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment::SyncCommitmentStore;
@@ -84,34 +85,46 @@ async fn run_server<CS, SS, SSS>(
     snapshot_store: Arc<SS>,
     sync_state_store: Arc<SSS>,
     integration: Arc<YapilyIntegration>,
+    metrics: Arc<Metrics>,
 ) where
     CS: ConsentStore<YapilyProviderData> + 'static,
     SS: SnapshotStore + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
 {
+    // ── Management HTTP server (metrics + health) ────────────────────────
+    let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
+
     let consent_service = Arc::new(ConsentServiceOrchestrator::new(
         integration.clone(),
         consent_store.clone(),
         config.consent.max_confirmation_age_secs,
+        Arc::clone(&metrics),
     ));
 
     // Composable pipeline: raw → changes → proved changes → prover
     let tracked_integration = Arc::new(TransactionSyncAdapter::new(
         integration.clone(),
         snapshot_store,
+        Arc::clone(&metrics),
     ));
     let commitment = Arc::new(
         TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
             tracked_integration,
             sync_state_store,
+            Arc::clone(&metrics),
         ),
     );
     let sealing_key = config.tee.parse_sealing_key();
     let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));
-    let prover = Arc::new(TransactionSyncProver::new(commitment.clone(), enclave));
+    let prover = Arc::new(TransactionSyncProver::new(
+        commitment.clone(),
+        enclave,
+        Arc::clone(&metrics),
+    ));
     let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
         consent_service.clone(),
         prover,
+        metrics,
     ));
 
     let account_service = Arc::new(AccountServiceOrchestrator::new(
@@ -166,10 +179,11 @@ async fn run_server<CS, SS, SSS>(
             .expect("HTTP callback server exited with error");
     });
 
-    // Wait for either server to finish (or fail)
+    // Wait for any server to finish (or fail)
     tokio::select! {
         _ = grpc_handle => {},
         _ = http_handle => {},
+        _ = async { if let Some(h) = management_handle { h.await.ok(); } else { std::future::pending::<()>().await; } } => {},
     }
 }
 
@@ -203,12 +217,15 @@ async fn main() {
         "Transaction mutability strategy configured",
     );
 
+    let metrics = Arc::new(Metrics::new());
+
     // Provider (pure API client — no storage access)
     let integration = Arc::new(YapilyIntegration::new(
         api_client,
         institution_mapping,
         config.callback_url.clone(),
         config.mutability.clone(),
+        Arc::clone(&metrics),
     ));
 
     info!(
@@ -237,6 +254,7 @@ async fn main() {
                 snapshot_store,
                 commitment_store,
                 integration,
+                metrics,
             )
             .await;
         }
@@ -258,6 +276,7 @@ async fn main() {
                 snapshot_store,
                 commitment_store,
                 integration,
+                metrics,
             )
             .await;
         }

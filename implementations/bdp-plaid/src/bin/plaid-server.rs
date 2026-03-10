@@ -17,6 +17,7 @@ use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi}
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_rocksdb::RocksDbBackend;
+use bdp_metrics::{start_management_server, Metrics};
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
     callback_router, webhook_router_raw, InstitutionMapping, JwkKeyCache, PlaidCallbackHandler,
@@ -94,14 +95,19 @@ async fn run_server<CS, SSS>(
     integration: Arc<PlaidIntegration>,
     institution_mapping: Arc<InstitutionMapping>,
     client: Arc<PlaidClient>,
+    metrics: Arc<Metrics>,
 ) where
     CS: ConsentStore<PlaidProviderData> + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
 {
+    // ── Management HTTP server (metrics + health) ────────────────────────
+    let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
+
     let consent_service = Arc::new(ConsentServiceOrchestrator::new(
         Arc::clone(&integration),
         Arc::clone(&consent_store),
-        300, // max_confirmation_age_secs
+        config.consent.max_confirmation_age_secs,
+        Arc::clone(&metrics),
     ));
 
     // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator
@@ -109,14 +115,23 @@ async fn run_server<CS, SSS>(
     // and re-call cursor positioning. No TransactionSyncAdapter, no SnapshotStore.
     let date_filter = Arc::new(PlaidDateRangeFilter::new(Arc::clone(&client)));
     let commitment = Arc::new(
-        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(date_filter, sync_state_store),
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+            date_filter,
+            sync_state_store,
+            Arc::clone(&metrics),
+        ),
     );
     let sealing_key = config.tee.parse_sealing_key();
     let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));
-    let prover = Arc::new(TransactionSyncProver::new(Arc::clone(&commitment), enclave));
+    let prover = Arc::new(TransactionSyncProver::new(
+        Arc::clone(&commitment),
+        enclave,
+        Arc::clone(&metrics),
+    ));
     let orchestrator = Arc::new(bdp_core::TransactionSyncOrchestrator::new(
         Arc::clone(&consent_service),
         prover,
+        metrics,
     ));
 
     let account_service = Arc::new(AccountServiceOrchestrator::new(
@@ -189,10 +204,11 @@ async fn run_server<CS, SSS>(
             .expect("HTTP server exited with error");
     });
 
-    // Wait for either server to finish (or fail)
+    // Wait for any server to finish (or fail)
     tokio::select! {
         _ = grpc_handle => {},
         _ = http_handle => {},
+        _ = async { if let Some(h) = management_handle { h.await.ok(); } else { std::future::pending::<()>().await; } } => {},
     }
 }
 
@@ -252,11 +268,14 @@ async fn main() {
         "Plaid client configured",
     );
 
+    let metrics = Arc::new(Metrics::new());
+
     // Provider (pure API client — no storage access)
     let integration = Arc::new(PlaidIntegration::new(
         Arc::clone(&client),
         config.clone(),
         Arc::clone(&institution_mapping),
+        Arc::clone(&metrics),
     ));
 
     info!(
@@ -285,6 +304,7 @@ async fn main() {
                 integration,
                 institution_mapping,
                 client,
+                metrics,
             )
             .await;
         }
@@ -306,6 +326,7 @@ async fn main() {
                 integration,
                 institution_mapping,
                 client,
+                metrics,
             )
             .await;
         }
