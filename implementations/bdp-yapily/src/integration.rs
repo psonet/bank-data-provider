@@ -969,7 +969,7 @@ fn map_hosted_status(status: Option<&str>) -> (ConsentRecordStatus, Option<Strin
             Some("Authorization failed at institution".into()),
         ),
         Some("REVOKED") => (ConsentRecordStatus::Revoked, None),
-        Some("EXPIRED") => (ConsentRecordStatus::Expired, None),
+        Some("EXPIRED") | Some("AWAITING_RE_AUTHORIZATION") => (ConsentRecordStatus::Expired, None),
         Some(other) => (
             ConsentRecordStatus::Error,
             Some(format!("Unknown hosted consent status: {other}")),
@@ -2226,5 +2226,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::ConsentNotFound { .. }));
+    }
+
+    #[test]
+    fn test_map_hosted_status_awaiting_re_authorization() {
+        let (status, detail) = map_hosted_status(Some("AWAITING_RE_AUTHORIZATION"));
+        assert_eq!(status, ConsentRecordStatus::Expired);
+        assert!(detail.is_none());
+    }
+
+    #[test]
+    fn test_map_yapily_status_awaiting_re_authorization() {
+        use crate::client::api_client::types::AuthorisationStatus;
+
+        let (status, detail) =
+            map_yapily_status(Some(AuthorisationStatus::AwaitingReAuthorization));
+        assert_eq!(status, ConsentRecordStatus::Expired);
+        assert!(detail.is_none());
     }
 }
