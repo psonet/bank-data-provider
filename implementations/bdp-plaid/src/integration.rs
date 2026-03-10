@@ -1291,12 +1291,15 @@ mod tests {
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
+            consent: Default::default(),
             institution_mapping: HashMap::new(),
+            management: Default::default(),
         };
         let integration = PlaidIntegration::new(
             client,
             config,
             Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
         );
 
         let (init_result, _) = integration
@@ -1344,12 +1347,15 @@ mod tests {
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
+            consent: Default::default(),
             institution_mapping: HashMap::new(),
+            management: Default::default(),
         };
         let integration = PlaidIntegration::new(
             client,
             config,
             Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
         );
 
         let (init_result, _) = integration
@@ -1424,12 +1430,15 @@ mod tests {
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
+            consent: Default::default(),
             institution_mapping: HashMap::new(),
+            management: Default::default(),
         };
         let integration = PlaidIntegration::new(
             client,
             config,
             Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
         );
 
         let provider_data = PlaidProviderData {
@@ -1486,12 +1495,15 @@ mod tests {
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
+            consent: Default::default(),
             institution_mapping: HashMap::new(),
+            management: Default::default(),
         };
         let integration = PlaidIntegration::new(
             client,
             config,
             Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
         );
 
         let now = Utc::now();
