@@ -9,8 +9,9 @@ default = []
 serde = ["dep:serde", "chrono/serde", "bdp-integration/serde"]
 
 [dependencies]
-# Workspace crates — domain types
+# Workspace crates — domain types and metrics
 bdp-integration.workspace = true
+bdp-metrics.workspace = true
 
 # Async runtime
 tokio.workspace = true

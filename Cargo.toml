@@ -7,6 +7,7 @@ members = [
     "crates/bdp-grpc",
     "crates/bdp-core",
     "crates/bdp-integration",
+    "crates/bdp-metrics",
     "crates/bdp-misc",
     "crates/bdp-sync-commitment",
     "crates/bdp-sync-commitment-verkle",
@@ -31,6 +32,9 @@ bdp-integration = { version = "0.1", path = "crates/bdp-integration" }
 bdp-core = { version = "0.1", path = "crates/bdp-core" }
 bdp-misc = { version = "0.1", path = "crates/bdp-misc" }
 bdp-grpc = { version = "0.1", path = "crates/bdp-grpc" }
+
+# Workspace crates — observability
+bdp-metrics = { version = "0.1", path = "crates/bdp-metrics" }
 
 # Workspace crates — sync pipeline (adapter, commitment, prover)
 bdp-sync-adapter = { version = "0.1", path = "crates/bdp-sync-adapter" }
@@ -83,6 +87,7 @@ anyhow = "1"
 thiserror = "2"
 
 # Observability
+prometheus-client = "0.24"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

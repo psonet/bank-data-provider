@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::integration::InstitutionEntry;
 use bdp_grpc::config::GrpcServerConfig;
+use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
 /// Configuration for the store backend.
@@ -147,6 +148,19 @@ pub struct YapilyConfig {
     /// ```
     #[serde(default)]
     pub institutions: HashMap<String, InstitutionEntry>,
+
+    /// Management HTTP interface configuration (metrics + health).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// management {
+    ///     enabled = true
+    ///     port = 9090
+    /// }
+    /// ```
+    #[serde(default)]
+    pub management: ManagementConfig,
 }
 
 // ── Consent config ───────────────────────────────────────────────────
@@ -399,6 +413,7 @@ mod tests {
             commitment: CommitmentConfig::default(),
             consent: ConsentConfig::default(),
             tee: TeeConfig::default(),
+            management: ManagementConfig::default(),
             callback_listen_address: default_callback_address(),
             callback_url: "https://example.com/callback".to_string(),
             mutability: MutabilityConfig::default(),
@@ -448,9 +463,9 @@ mod tests {
         assert_eq!(
             key,
             [
-                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-                0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a,
-                0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+                0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+                0x1d, 0x1e, 0x1f, 0x20,
             ]
         );
     }

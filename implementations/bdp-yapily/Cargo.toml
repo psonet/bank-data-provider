@@ -7,8 +7,9 @@ license.workspace = true
 [dependencies]
 # Workspace crates — domain
 bdp-core.workspace = true
-bdp-misc.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
+bdp-metrics.workspace = true
+bdp-misc.workspace = true
 
 # Sync pipeline — adapter (snapshot diffing)
 bdp-sync-adapter.workspace = true

@@ -5,8 +5,9 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-# Workspace crates — domain types and commitment tree
+# Workspace crates — domain types, commitment tree, and metrics
 bdp-integration.workspace = true
+bdp-metrics.workspace = true
 bdp-sync-commitment.workspace = true
 
 # Cryptography — hashing
@@ -25,6 +26,7 @@ tracing.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# Async runtime — needed for #[tokio::test]
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
