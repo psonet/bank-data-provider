@@ -1,9 +1,20 @@
 ---
-description: Project architecture, crate boundaries, and pipeline design
+description: Project information
 alwaysApply: true
 ---
 
-# Project Architecture
+# Bank Data Provider
+
+This is rust backend project used for integration mutiple bank data providers into PSO network ecosystem in unified way.
+
+Stack: Rust
+Project type: Backend
+Comment languages: English
+
+Coding standards: `ai-rules/backend/rust/*.md`
+
+
+## Architecture
 
 This is a Rust workspace (edition 2021, resolver v2) implementing a
 bank-data-provider (BDP) system with cryptographic sync integrity.
@@ -67,7 +78,7 @@ store backends are injected via generics at the binary level.
 
 Pipeline stages are composed at the binary entry point using `Arc<T>`:
 
-```rust
+```rust, ignore
 let adapter = Arc::new(TransactionSyncAdapter::new(integration, snapshot_store));
 let commitment = Arc::new(TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(adapter, state_store));
 let prover = Arc::new(TransactionSyncProver::new(commitment, enclave));
