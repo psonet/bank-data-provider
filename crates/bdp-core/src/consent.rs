@@ -515,7 +515,7 @@ mod tests {
                             consent_id: "provider-internal-id".to_string(),
                             reconfirm_by,
                             authorization_url: None,
-                            url_expiration: None,
+                            authorization_url_expires_at: None,
                         },
                         pd.clone(),
                     ))
@@ -1037,7 +1037,7 @@ mod tests {
                 Ok(ConsentRecoverResult {
                     consent_id: "c-1".to_string(),
                     authorization_url: "https://bank.example.com/reauth".to_string(),
-                    url_expiration: None,
+                    authorization_url_expires_at: None,
                 })
             })
         });
@@ -1404,7 +1404,7 @@ mod tests {
         let init_result = ConsentInitResult {
             consent_id: "c-new".to_string(),
             authorization_url: "https://bank.example.com/auth".to_string(),
-            url_expiration: None,
+            authorization_url_expires_at: None,
             features: vec![],
         };
         let store = Arc::new(MockStore::empty());

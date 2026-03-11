@@ -94,7 +94,9 @@ where
         Ok(Response::new(InitializeConsentResponse {
             consent_id: result.consent_id.into(),
             authorization_url: result.authorization_url.into(),
-            url_expiration: result.url_expiration.map(datetime_to_timestamp),
+            authorization_url_expires_at: result
+                .authorization_url_expires_at
+                .map(datetime_to_timestamp),
             _unknown_fields: Default::default(),
         }))
     }
@@ -186,7 +188,9 @@ where
         Ok(Response::new(RecoverConsentResponse {
             consent_id: result.consent_id.into(),
             authorization_url: result.authorization_url.into(),
-            url_expiration: result.url_expiration.map(datetime_to_timestamp),
+            authorization_url_expires_at: result
+                .authorization_url_expires_at
+                .map(datetime_to_timestamp),
             _unknown_fields: Default::default(),
         }))
     }
@@ -224,7 +228,9 @@ where
             consent_id: result.consent_id.into(),
             reconfirm_by: result.reconfirm_by.map(datetime_to_timestamp),
             authorization_url: result.authorization_url.map(|s| s.into()),
-            url_expiration: result.url_expiration.map(datetime_to_timestamp),
+            authorization_url_expires_at: result
+                .authorization_url_expires_at
+                .map(datetime_to_timestamp),
             _unknown_fields: Default::default(),
         }))
     }

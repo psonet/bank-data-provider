@@ -62,7 +62,7 @@ pub struct ConsentInitResult {
     /// Authorization URL the user should be redirected to.
     pub authorization_url: String,
     /// Optional expiration timestamp for the authorization URL.
-    pub url_expiration: Option<DateTime<Utc>>,
+    pub authorization_url_expires_at: Option<DateTime<Utc>>,
     /// Capabilities supported by this consent, determined at initialize time.
     ///
     /// Providers set this based on provider-specific logic (e.g. Yapily sets
@@ -94,7 +94,7 @@ pub struct ConsentInfo {
 pub struct ConsentRecoverResult {
     pub consent_id: String,
     pub authorization_url: String,
-    pub url_expiration: Option<DateTime<Utc>>,
+    pub authorization_url_expires_at: Option<DateTime<Utc>>,
 }
 
 /// Result of a successful consent extension.
@@ -108,7 +108,7 @@ pub struct ConsentExtendResult {
     /// Authorization URL for user reauthentication when silent extension is not possible.
     pub authorization_url: Option<String>,
     /// Expiration timestamp for the authorization URL.
-    pub url_expiration: Option<DateTime<Utc>>,
+    pub authorization_url_expires_at: Option<DateTime<Utc>>,
 }
 
 /// Result of refreshing consent status from the downstream provider.

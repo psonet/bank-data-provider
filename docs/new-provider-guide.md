@@ -237,7 +237,7 @@ impl ConsentIntegration for AcmeIntegration {
         let init_result = ConsentInitResult {
             consent_id: response.consent_id.clone(),
             authorization_url: response.auth_url,
-            url_expiration: None,
+            authorization_url_expires_at: None,
             features,
         };
 
