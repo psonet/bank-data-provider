@@ -61,6 +61,9 @@ message Consent {
 
   // Redirect URL
   string redirect_url = 9;
+
+  // Consent expiration timestamp, if known.
+  optional google.protobuf.Timestamp expires_at = 10;
 }
 
 message ConsentIntegrationDetails {

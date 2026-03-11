@@ -97,7 +97,7 @@ message InitializeConsentResponse {
   // Authorization URL that user should be redirected to in order to finish authorization.
   string authorization_url = 2;
   // Authorization URL expiration timestamp.
-  optional google.protobuf.Timestamp url_expiration = 3;
+  optional google.protobuf.Timestamp authorization_url_expires_at = 3;
 }
 
 message GetConsentRequest {
@@ -139,7 +139,7 @@ message RecoverConsentResponse {
   // Re-authorization URL that user should be redirected to in order to re-authenticate.
   string authorization_url = 2;
   // Authorization URL expiration timestamp.
-  optional google.protobuf.Timestamp url_expiration = 3;
+  optional google.protobuf.Timestamp authorization_url_expires_at = 3;
 }
 
 message ExtendConsentRequest {
@@ -158,4 +158,8 @@ message ExtendConsentResponse {
   // Updated reconfirmation deadline. May be absent if the provider
   // does not return this field.
   optional google.protobuf.Timestamp reconfirm_by = 2;
+  // Authorization URL for user reauthentication when silent extension is not possible.
+  optional string authorization_url = 3;
+  // Expiration timestamp for the authorization URL.
+  optional google.protobuf.Timestamp authorization_url_expires_at = 4;
 }

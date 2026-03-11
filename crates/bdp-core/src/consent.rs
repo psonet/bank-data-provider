@@ -142,6 +142,7 @@ fn record_to_consent_info<D: Clone>(record: &ConsentRecord<D>) -> ConsentInfo {
         last_failed_transactions_update: None,
         redirect_url: record.redirect_url.clone(),
         features: record.features.clone(),
+        expires_at: record.expires_at,
     }
 }
 
@@ -194,6 +195,7 @@ where
             error_detail: None,
             provider_data,
             features: init_result.features.clone(),
+            expires_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -238,12 +240,14 @@ where
                 record.status = refresh.status;
                 record.provider_data = refresh.provider_data;
                 record.error_detail = refresh.error_detail;
+                record.expires_at = refresh.expires_at;
                 record.updated_at = Utc::now();
                 self.store.update(record.clone()).await?;
             } else {
                 // Status matches but provider data may have changed (e.g. token refresh)
                 record.provider_data = refresh.provider_data;
                 record.error_detail = refresh.error_detail;
+                record.expires_at = refresh.expires_at;
                 record.updated_at = Utc::now();
                 self.store.update(record.clone()).await?;
             }
@@ -510,6 +514,8 @@ mod tests {
                         ConsentExtendResult {
                             consent_id: "provider-internal-id".to_string(),
                             reconfirm_by,
+                            authorization_url: None,
+                            authorization_url_expires_at: None,
                         },
                         pd.clone(),
                     ))
@@ -670,6 +676,7 @@ mod tests {
                 token: Some("token-123".to_string()),
             },
             features,
+            expires_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -964,6 +971,7 @@ mod tests {
             error_detail: Some("login required".to_string()),
             provider_data: (),
             features: vec![],
+            expires_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -1029,7 +1037,7 @@ mod tests {
                 Ok(ConsentRecoverResult {
                     consent_id: "c-1".to_string(),
                     authorization_url: "https://bank.example.com/reauth".to_string(),
-                    url_expiration: None,
+                    authorization_url_expires_at: None,
                 })
             })
         });
@@ -1160,6 +1168,7 @@ mod tests {
             error_detail: None,
             provider_data: TestProviderData { token: None },
             features: vec![],
+            expires_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1292,6 +1301,7 @@ mod tests {
             status: ConsentRecordStatus::Expired,
             provider_data: TestProviderData { token: None },
             error_detail: Some("token expired".to_string()),
+            expires_at: None,
         };
         let store = Arc::new(MockStore::with_record(record));
         let service = ConsentServiceOrchestrator::new(
@@ -1319,6 +1329,7 @@ mod tests {
             status: ConsentRecordStatus::Authorized,
             provider_data: TestProviderData { token: None },
             error_detail: None,
+            expires_at: None,
         };
         let store = Arc::new(MockStore::with_record(record));
         let service = ConsentServiceOrchestrator::new(
@@ -1393,7 +1404,7 @@ mod tests {
         let init_result = ConsentInitResult {
             consent_id: "c-new".to_string(),
             authorization_url: "https://bank.example.com/auth".to_string(),
-            url_expiration: None,
+            authorization_url_expires_at: None,
             features: vec![],
         };
         let store = Arc::new(MockStore::empty());

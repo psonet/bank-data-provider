@@ -238,7 +238,7 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                     eprintln!("  Authorization URL: {}", resp.authorization_url);
                     eprintln!(
                         "  URL Expiration:    {}",
-                        format_opt_timestamp(&resp.url_expiration)
+                        format_opt_timestamp(&resp.authorization_url_expires_at)
                     );
                 }
                 Err(e) => {
@@ -325,7 +325,7 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                     eprintln!("  Authorization URL: {}", resp.authorization_url);
                     eprintln!(
                         "  URL Expiration:    {}",
-                        format_opt_timestamp(&resp.url_expiration)
+                        format_opt_timestamp(&resp.authorization_url_expires_at)
                     );
                 }
                 Err(e) => {

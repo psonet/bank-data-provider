@@ -667,6 +667,7 @@ mod tests {
                 last_confirmed_at: None,
             },
             features: vec![],
+            expires_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
