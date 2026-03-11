@@ -280,9 +280,11 @@ impl ConsentIntegration for PlaidIntegration {
                 .await
                 .map_err(plaid_to_domain)?;
 
-            let authorization_url = response
-                .hosted_link_url
-                .unwrap_or_else(|| response.link_token.clone());
+            let authorization_url =
+                response.hosted_link_url.ok_or_else(|| DomainError::Internal {
+                    message: "Plaid did not return hosted_link_url; Hosted Link is not enabled"
+                        .to_string(),
+                })?;
 
             let provider_data = PlaidProviderData {
                 access_token: None,
@@ -471,9 +473,11 @@ impl ConsentIntegration for PlaidIntegration {
             let consent_id = provider_data
                 .consent_id
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let authorization_url = response
-                .hosted_link_url
-                .unwrap_or_else(|| response.link_token.clone());
+            let authorization_url =
+                response.hosted_link_url.ok_or_else(|| DomainError::Internal {
+                    message: "Plaid did not return hosted_link_url; Hosted Link is not enabled"
+                        .to_string(),
+                })?;
 
             info!(
                 client_user_id = %provider_data.client_user_id,
@@ -551,10 +555,18 @@ impl ConsentIntegration for PlaidIntegration {
             let mut updated = provider_data.clone();
             updated.last_confirmed_at = Some(user_confirmed_at);
 
+            let authorization_url =
+                response.hosted_link_url.ok_or_else(|| DomainError::Internal {
+                    message: "Plaid did not return hosted_link_url; Hosted Link is not enabled"
+                        .to_string(),
+                })?;
+
             // Plaid does not return reconfirmation deadlines.
             let result = ConsentExtendResult {
                 consent_id: consent_id.clone(),
                 reconfirm_by: None,
+                authorization_url: Some(authorization_url),
+                authorization_url_expires_at: Some(response.expiration),
             };
 
             // Store the new link_token so the callback handler can use it.
@@ -1532,6 +1544,15 @@ mod tests {
         assert_eq!(
             result.reconfirm_by, None,
             "Plaid does not provide reconfirm_by"
+        );
+        assert_eq!(
+            result.authorization_url.as_deref(),
+            Some("https://hosted.plaid.com/link?token=extend"),
+            "authorization_url should be the hosted link URL"
+        );
+        assert!(
+            result.authorization_url_expires_at.is_some(),
+            "authorization_url_expires_at should be set from link token expiration"
         );
         assert_eq!(updated_data.last_confirmed_at, Some(now));
         assert!(
