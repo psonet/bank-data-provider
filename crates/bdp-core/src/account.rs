@@ -120,6 +120,11 @@ mod tests {
                 &self,
                 consent_id: &str,
             ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send;
+
+            fn delete_consent(
+                &self,
+                consent_id: &str,
+            ) -> impl Future<Output = Result<String, DomainError>> + Send;
         }
     }
 

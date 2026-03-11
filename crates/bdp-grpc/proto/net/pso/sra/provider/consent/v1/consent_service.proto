@@ -78,6 +78,16 @@ service ConsentService {
       ]
     };
   }
+
+  // Deletes a previously revoked consent and all associated provider-side data.
+  rpc DeleteConsent(DeleteConsentRequest) returns (DeleteConsentResponse) {
+    option (net.pso.sra.provider.common.v1.method_errors) = {
+      errors: [
+        { grpc_code: GRPC_STATUS_CODE_NOT_FOUND, error_type: "net.pso.sra.provider.common.v1.ConsentNotFoundError" },
+        { grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION, error_type: "net.pso.sra.provider.common.v1.InvalidConsentStatus" }
+      ]
+    };
+  }
 }
 
 message InitializeConsentRequest {
@@ -162,4 +172,14 @@ message ExtendConsentResponse {
   optional string authorization_url = 3;
   // Expiration timestamp for the authorization URL.
   optional google.protobuf.Timestamp authorization_url_expires_at = 4;
+}
+
+message DeleteConsentRequest {
+  // Internal provider-specific consent ID.
+  string consent_id = 1;
+}
+
+message DeleteConsentResponse {
+  // Internal provider-specific consent ID.
+  string consent_id = 1;
 }

@@ -291,6 +291,10 @@ mod tests {
         ) -> Result<ConsentExtendResult, DomainError> {
             unimplemented!("not needed for orchestrator tests")
         }
+
+        async fn delete_consent(&self, _consent_id: &str) -> Result<String, DomainError> {
+            unimplemented!("not needed for orchestrator tests")
+        }
     }
 
     // ── MockBatchInfo ───────────────────────────────────────────────────
