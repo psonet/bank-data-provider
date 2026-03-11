@@ -295,7 +295,7 @@ impl ConsentIntegration for PlaidIntegration {
                 ConsentInitResult {
                     consent_id,
                     authorization_url,
-                    url_expiration: Some(response.expiration),
+                    authorization_url_expires_at: Some(response.expiration),
                     features: vec![],
                 },
                 provider_data,
@@ -319,6 +319,7 @@ impl ConsentIntegration for PlaidIntegration {
                     status: ConsentRecordStatus::AwaitingAuthorization,
                     provider_data,
                     error_detail: None,
+                    expires_at: None,
                 });
             };
 
@@ -332,6 +333,7 @@ impl ConsentIntegration for PlaidIntegration {
                     status: ConsentRecordStatus::Authorized,
                     provider_data,
                     error_detail: None,
+                    expires_at: None,
                 }),
                 Some(err) => {
                     let (status, detail) = match err.error_code.as_str() {
@@ -360,6 +362,7 @@ impl ConsentIntegration for PlaidIntegration {
                         status,
                         provider_data,
                         error_detail: Some(detail),
+                        expires_at: None,
                     })
                 }
             }
@@ -452,7 +455,7 @@ impl ConsentIntegration for PlaidIntegration {
             Ok(ConsentRecoverResult {
                 consent_id,
                 authorization_url,
-                url_expiration: Some(response.expiration),
+                authorization_url_expires_at: Some(response.expiration),
             })
         }
     }

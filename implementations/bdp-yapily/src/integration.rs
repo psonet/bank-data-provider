@@ -263,6 +263,7 @@ impl YapilyIntegration {
             status,
             provider_data: updated_data,
             error_detail,
+            expires_at: None,
         })
     }
 
@@ -317,6 +318,7 @@ impl YapilyIntegration {
             status,
             provider_data: updated_data,
             error_detail,
+            expires_at: consent_details.expires_at,
         })
     }
 
@@ -435,7 +437,7 @@ impl ConsentIntegration for YapilyIntegration {
             "Yapily hosted consent initialized",
         );
 
-        let url_expiration = hosted_result
+        let authorization_url_expires_at = hosted_result
             .authorisation_expires_at
             .map(|dt| chrono::DateTime::<chrono::Utc>::from(dt));
 
@@ -454,7 +456,7 @@ impl ConsentIntegration for YapilyIntegration {
         let init_result = ConsentInitResult {
             consent_id,
             authorization_url: hosted_result.hosted_url.clone(),
-            url_expiration,
+            authorization_url_expires_at,
             features,
         };
 
@@ -625,6 +627,8 @@ impl ConsentIntegration for YapilyIntegration {
         let domain_result = bdp_core::consent::ConsentExtendResult {
             consent_id: provider_data.application_user_id.clone(),
             reconfirm_by: extend_result.reconfirm_by,
+            authorization_url: None,
+            authorization_url_expires_at: None,
         };
 
         Ok((domain_result, updated))
@@ -965,7 +969,7 @@ fn map_hosted_status(status: Option<&str>) -> (ConsentRecordStatus, Option<Strin
             Some("Authorization failed at institution".into()),
         ),
         Some("REVOKED") => (ConsentRecordStatus::Revoked, None),
-        Some("EXPIRED") => (ConsentRecordStatus::Expired, None),
+        Some("EXPIRED") | Some("AWAITING_RE_AUTHORIZATION") => (ConsentRecordStatus::Expired, None),
         Some(other) => (
             ConsentRecordStatus::Error,
             Some(format!("Unknown hosted consent status: {other}")),
@@ -1226,6 +1230,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(existing).await.unwrap();
 
@@ -1271,6 +1276,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(record).await.unwrap();
 
@@ -1390,6 +1396,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(record).await.unwrap();
 
@@ -1431,6 +1438,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(record).await.unwrap();
 
@@ -1917,6 +1925,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(record).await.unwrap();
 
@@ -1961,6 +1970,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(record).await.unwrap();
 
@@ -2010,6 +2020,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(record).await.unwrap();
 
@@ -2067,6 +2078,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(record).await.unwrap();
 
@@ -2122,6 +2134,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(record).await.unwrap();
 
@@ -2170,6 +2183,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
+            expires_at: None,
         };
         store.save(record).await.unwrap();
 
@@ -2212,5 +2226,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::ConsentNotFound { .. }));
+    }
+
+    #[test]
+    fn test_map_hosted_status_awaiting_re_authorization() {
+        let (status, detail) = map_hosted_status(Some("AWAITING_RE_AUTHORIZATION"));
+        assert_eq!(status, ConsentRecordStatus::Expired);
+        assert!(detail.is_none());
+    }
+
+    #[test]
+    fn test_map_yapily_status_awaiting_re_authorization() {
+        use crate::client::api_client::types::AuthorisationStatus;
+
+        let (status, detail) =
+            map_yapily_status(Some(AuthorisationStatus::AwaitingReAuthorization));
+        assert_eq!(status, ConsentRecordStatus::Expired);
+        assert!(detail.is_none());
     }
 }

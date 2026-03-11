@@ -94,7 +94,9 @@ where
         Ok(Response::new(InitializeConsentResponse {
             consent_id: result.consent_id.into(),
             authorization_url: result.authorization_url.into(),
-            url_expiration: result.url_expiration.map(datetime_to_timestamp),
+            authorization_url_expires_at: result
+                .authorization_url_expires_at
+                .map(datetime_to_timestamp),
             _unknown_fields: Default::default(),
         }))
     }
@@ -186,7 +188,9 @@ where
         Ok(Response::new(RecoverConsentResponse {
             consent_id: result.consent_id.into(),
             authorization_url: result.authorization_url.into(),
-            url_expiration: result.url_expiration.map(datetime_to_timestamp),
+            authorization_url_expires_at: result
+                .authorization_url_expires_at
+                .map(datetime_to_timestamp),
             _unknown_fields: Default::default(),
         }))
     }
@@ -223,6 +227,10 @@ where
         Ok(Response::new(ExtendConsentResponse {
             consent_id: result.consent_id.into(),
             reconfirm_by: result.reconfirm_by.map(datetime_to_timestamp),
+            authorization_url: result.authorization_url.map(|s| s.into()),
+            authorization_url_expires_at: result
+                .authorization_url_expires_at
+                .map(datetime_to_timestamp),
             _unknown_fields: Default::default(),
         }))
     }
@@ -274,6 +282,7 @@ fn domain_consent_to_proto(info: &ConsentInfo) -> Consent {
             .map(|f| domain_feature_to_proto(*f))
             .collect(),
         redirect_url: info.redirect_url.clone().into(),
+        expires_at: info.expires_at.map(datetime_to_timestamp),
         _unknown_fields: Default::default(),
     }
 }

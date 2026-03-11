@@ -654,7 +654,7 @@ classDiagram
     class ConsentInitResult {
         +String consent_id
         +String authorization_url
-        +Option~DateTime~ url_expiration
+        +Option~DateTime~ authorization_url_expires_at
         +Vec~ConsentFeature~ features
     }
 
