@@ -85,9 +85,6 @@ pub trait ConsentIntegration: Send + Sync {
 
     /// Delete provider-side data for a consent.
     ///
-    /// Called after the consent has been revoked. Providers should clean up
-    /// any resources associated with the consent at the aggregator/bank API.
-    ///
     /// # Default Implementation
     ///
     /// Delegates to [`revoke`](Self::revoke) since most providers treat

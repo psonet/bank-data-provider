@@ -1063,6 +1063,11 @@ mod tests {
             ) -> impl Future<
                 Output = Result<(ConsentExtendResult, TestProviderData), DomainError>,
             > + Send;
+
+            fn delete(
+                &self,
+                provider_data: &TestProviderData,
+            ) -> impl Future<Output = Result<(), DomainError>> + Send;
         }
     }
 
@@ -1085,6 +1090,14 @@ mod tests {
     fn mock_provider_for_revoke() -> MockProvider {
         let mut mock = MockProvider::new();
         mock.expect_revoke()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+        mock
+    }
+
+    fn mock_provider_for_delete() -> MockProvider {
+        let mut mock = MockProvider::new();
+        mock.expect_delete()
             .times(1)
             .returning(|_| Box::pin(async { Ok(()) }));
         mock
@@ -1542,6 +1555,57 @@ mod tests {
             ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
 
         let err = service.revoke_consent("c-missing").await.unwrap_err();
+        assert!(
+            matches!(err, DomainError::ConsentNotFound { .. }),
+            "Expected ConsentNotFound, got: {:?}",
+            err,
+        );
+    }
+
+    // ── delete_consent tests ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_delete_consent_revoked() {
+        let record = make_record(ConsentRecordStatus::Revoked);
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_delete()),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let result = service.delete_consent("c-1").await.unwrap();
+        assert_eq!(result, "c-1");
+
+        let stored = store.get_by_id("c-1").await.unwrap();
+        assert!(stored.is_none(), "Record should be deleted from store");
+    }
+
+    #[tokio::test]
+    async fn test_delete_consent_non_revoked_rejected() {
+        let record = make_record(ConsentRecordStatus::Authorized);
+        let provider = Arc::new(MockProvider::new());
+        let store = Arc::new(MockStore::with_record(record));
+        let service =
+            ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
+
+        let err = service.delete_consent("c-1").await.unwrap_err();
+        assert!(
+            matches!(err, DomainError::InvalidConsentStatus { .. }),
+            "Expected InvalidConsentStatus, got: {:?}",
+            err,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_consent_missing() {
+        let provider = Arc::new(MockProvider::new());
+        let store = Arc::new(MockStore::empty());
+        let service =
+            ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
+
+        let err = service.delete_consent("c-missing").await.unwrap_err();
         assert!(
             matches!(err, DomainError::ConsentNotFound { .. }),
             "Expected ConsentNotFound, got: {:?}",
