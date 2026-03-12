@@ -417,9 +417,22 @@ where
             // Enforce domain consent_id (provider may return its own internal id)
             result.consent_id = consent_id.to_string();
 
-            // 6. Update provider_data in store
+            // 6. Update record in store
             record.provider_data = updated_provider_data;
             record.updated_at = Utc::now();
+
+            // If the provider returned an authorization URL, the user must
+            // complete reauthorization via the redirect flow (webhook callback
+            // will finalize). Transition to AwaitingAuthorization so that
+            // the consent is not used for data access in the meantime.
+            if result.authorization_url.is_some() {
+                debug!(
+                    consent_id,
+                    "Extension requires reauthorization; transitioning to AwaitingAuthorization"
+                );
+                record.status = ConsentRecordStatus::AwaitingAuthorization;
+            }
+
             self.store.update(record).await?;
 
             info!(consent_id, "Consent extended");
@@ -516,6 +529,22 @@ mod tests {
                             reconfirm_by,
                             authorization_url: None,
                             authorization_url_expires_at: None,
+                        },
+                        pd.clone(),
+                    ))
+                }),
+            }
+        }
+
+        fn succeeds_with_authorization_url(url: String, expires_at: DateTime<Utc>) -> Self {
+            Self {
+                extend_fn: Box::new(move |pd, _| {
+                    Ok((
+                        ConsentExtendResult {
+                            consent_id: "provider-internal-id".to_string(),
+                            reconfirm_by: None,
+                            authorization_url: Some(url.clone()),
+                            authorization_url_expires_at: Some(expires_at),
                         },
                         pd.clone(),
                     ))
@@ -910,6 +939,59 @@ mod tests {
         let result = service.extend_consent("c-1", Utc::now()).await.unwrap();
         // Must be the domain consent_id, not "provider-internal-id"
         assert_eq!(result.consent_id, "c-1");
+    }
+
+    #[tokio::test]
+    async fn test_extend_consent_with_url_transitions_to_awaiting_authorization() {
+        let store = Arc::new(InMemoryConsentStore::new());
+        let record = make_authorized_record("c-1", vec![ConsentFeature::Extension]);
+        store.seed(record).await;
+
+        let expires_at = Utc::now() + Duration::hours(4);
+        let service = make_service(
+            ExtendMockProvider::succeeds_with_authorization_url(
+                "https://hosted.example.com/link?token=abc".to_string(),
+                expires_at,
+            ),
+            store.clone(),
+        )
+        .await;
+
+        let result = service.extend_consent("c-1", Utc::now()).await;
+        assert!(result.is_ok());
+        let result = result.unwrap();
+        assert_eq!(result.consent_id, "c-1");
+        assert_eq!(
+            result.authorization_url.as_deref(),
+            Some("https://hosted.example.com/link?token=abc")
+        );
+        assert_eq!(result.authorization_url_expires_at, Some(expires_at));
+
+        // Consent should have transitioned to AwaitingAuthorization
+        let updated = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(updated.status, ConsentRecordStatus::AwaitingAuthorization);
+    }
+
+    #[tokio::test]
+    async fn test_extend_consent_without_url_stays_authorized() {
+        let store = Arc::new(InMemoryConsentStore::new());
+        let record = make_authorized_record("c-1", vec![ConsentFeature::Extension]);
+        store.seed(record).await;
+
+        let reconfirm_by = Utc::now() + Duration::days(90);
+        let service = make_service(
+            ExtendMockProvider::succeeds_with(Some(reconfirm_by)),
+            store.clone(),
+        )
+        .await;
+
+        let result = service.extend_consent("c-1", Utc::now()).await.unwrap();
+        assert_eq!(result.consent_id, "c-1");
+        assert!(result.authorization_url.is_none());
+
+        // Consent should remain Authorized (silent extension)
+        let updated = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
     }
 
     // ── record_status_to_domain mapping tests ───────────────────────────
