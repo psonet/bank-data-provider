@@ -255,6 +255,12 @@ pub trait ConsentOperations: Send + Sync {
         consent_id: &str,
         user_confirmed_at: DateTime<Utc>,
     ) -> impl Future<Output = Result<ConsentExtendResult, DomainError>> + Send;
+
+    /// Delete a previously revoked consent and all associated data.
+    fn delete_consent(
+        &self,
+        consent_id: &str,
+    ) -> impl Future<Output = Result<String, DomainError>> + Send;
 }
 
 #[cfg(test)]

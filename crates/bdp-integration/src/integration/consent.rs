@@ -82,4 +82,17 @@ pub trait ConsentIntegration: Send + Sync {
             message: "Consent extension is not supported by this provider".to_string(),
         }))
     }
+
+    /// Delete provider-side data for a consent.
+    ///
+    /// # Default Implementation
+    ///
+    /// Delegates to [`revoke`](Self::revoke) since most providers treat
+    /// delete and revoke identically at the API level.
+    fn delete(
+        &self,
+        provider_data: &Self::ProviderData,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send {
+        self.revoke(provider_data)
+    }
 }

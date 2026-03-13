@@ -153,6 +153,13 @@ where
         Ok(())
     }
 
+    async fn delete(&self, consent_id: &str) -> Result<(), DomainError> {
+        self.records
+            .delete(consent_id.as_bytes())
+            .await
+            .map_err(kv_to_domain)
+    }
+
     async fn find_by<F>(&self, predicate: F) -> Result<Option<ConsentRecord<D>>, DomainError>
     where
         F: Fn(&ConsentRecord<D>) -> bool + Send + Sync,

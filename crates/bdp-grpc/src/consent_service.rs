@@ -21,9 +21,9 @@ use volo_grpc::{Request, Response, Status};
 use crate::error::{domain_error_to_status, domain_status_to_proto, invalid_request};
 use crate::net::pso::sra::provider::consent::v1::{
     Consent, ConsentErrorCode, ConsentFeature as ProtoConsentFeature, ConsentIntegrationDetails,
-    ExtendConsentRequest, ExtendConsentResponse, GetConsentRequest, GetConsentResponse,
-    InitializeConsentRequest, InitializeConsentResponse, RecoverConsentRequest,
-    RecoverConsentResponse, RevokeConsentRequest, RevokeConsentResponse,
+    DeleteConsentRequest, DeleteConsentResponse, ExtendConsentRequest, ExtendConsentResponse,
+    GetConsentRequest, GetConsentResponse, InitializeConsentRequest, InitializeConsentResponse,
+    RecoverConsentRequest, RecoverConsentResponse, RevokeConsentRequest, RevokeConsentResponse,
 };
 
 // ── ConsentServiceGrpc ──────────────────────────────────────────────────────
@@ -231,6 +231,34 @@ where
             authorization_url_expires_at: result
                 .authorization_url_expires_at
                 .map(datetime_to_timestamp),
+            _unknown_fields: Default::default(),
+        }))
+    }
+
+    async fn delete_consent(
+        &self,
+        req: Request<DeleteConsentRequest>,
+    ) -> Result<Response<DeleteConsentResponse>, Status> {
+        let consent_id = req.into_inner().consent_id;
+        info!(consent_id = %consent_id, "gRPC DeleteConsent");
+
+        if consent_id.is_empty() {
+            return Err(domain_error_to_status(DomainError::InvalidRequest {
+                message: "consent_id is required".into(),
+            }));
+        }
+
+        let result_id = self
+            .consent_service
+            .delete_consent(consent_id.as_str())
+            .await
+            .map_err(|e| {
+                warn!(consent_id = %consent_id, error = %e, "DeleteConsent failed");
+                domain_error_to_status(e)
+            })?;
+
+        Ok(Response::new(DeleteConsentResponse {
+            consent_id: result_id.into(),
             _unknown_fields: Default::default(),
         }))
     }
