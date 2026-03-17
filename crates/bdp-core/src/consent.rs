@@ -310,6 +310,7 @@ where
             ConsentRecordStatus::Revoked
                 | ConsentRecordStatus::Expired
                 | ConsentRecordStatus::Error
+                | ConsentRecordStatus::AwaitingAuthorization
         ) {
             warn!(consent_id, status = ?record.status, "Cannot delete consent in current status");
             return Err(DomainError::InvalidConsentStatus {
@@ -1690,6 +1691,24 @@ mod tests {
     #[tokio::test]
     async fn test_delete_consent_error() {
         let record = make_record(ConsentRecordStatus::Error);
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_delete()),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let result = service.delete_consent("c-1").await.unwrap();
+        assert_eq!(result, "c-1");
+
+        let stored = store.get_by_id("c-1").await.unwrap();
+        assert!(stored.is_none(), "Record should be deleted from store");
+    }
+
+    #[tokio::test]
+    async fn test_delete_consent_awaiting_authorization() {
+        let record = make_record(ConsentRecordStatus::AwaitingAuthorization);
         let store = Arc::new(MockStore::with_record(record));
         let service = ConsentServiceOrchestrator::new(
             Arc::new(mock_provider_for_delete()),
