@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Build all provider Docker images in a single job
+  # (fmt, clippy, test run inside the Dockerfile check stage)
+  # ---------------------------------------------------------------------------
+  build-images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build fake-server
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          build-args: |
+            BIN_NAME=fake-server
+            BIN_CRATE=bdp-fake
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/fake-server:sha-${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:buildcache,mode=max
+
+      - name: Build yapily-server
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          build-args: |
+            BIN_NAME=yapily-server
+            BIN_CRATE=bdp-yapily
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/yapily-server:sha-${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:buildcache,mode=max
+
+      - name: Build plaid-server
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          build-args: |
+            BIN_NAME=plaid-server
+            BIN_CRATE=bdp-plaid
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/plaid-server:sha-${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:buildcache,mode=max
+
+  # ---------------------------------------------------------------------------
+  # Release: semantic version tag + update Cargo version + retag images
+  # (main only)
+  # ---------------------------------------------------------------------------
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build-images
+    runs-on: ubuntu-latest
+    outputs:
+      new_tag: ${{ steps.tag.outputs.new_tag }}
+      new_version: ${{ steps.tag.outputs.new_version }}
+      bumped: ${{ steps.tag.outputs.new_tag != steps.tag.outputs.previous_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine semantic version from commits
+        id: tag
+        uses: mathieudutour/github-tag-action@v6.2
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          default_bump: patch
+          tag_prefix: v
+          release_branches: main
+
+      - name: Update Cargo.toml versions and commit
+        if: steps.tag.outputs.new_tag != steps.tag.outputs.previous_tag
+        env:
+          NEW_VERSION: ${{ steps.tag.outputs.new_version }}
+        run: |
+          # Update all crate versions
+          find . -name Cargo.toml -exec \
+            sed -i "s/^version = \".*\"/version = \"${NEW_VERSION}\"/" {} +
+
+          # Update workspace dependency version references
+          sed -i "s/version = \"0\.1\"/version = \"${NEW_VERSION}\"/" Cargo.toml
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: bump version to ${NEW_VERSION}" || echo "No changes to commit"
+          git push
+
+  tag-images:
+    if: needs.release.outputs.bumped == 'true'
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Retag all images with version and latest
+        env:
+          VERSION_TAG: ${{ needs.release.outputs.new_tag }}
+        run: |
+          IMAGES=("fake-server" "yapily-server" "plaid-server")
+          for img in "${IMAGES[@]}"; do
+            FULL="${REGISTRY}/${IMAGE_PREFIX}/${img}"
+            docker pull "${FULL}:sha-${GITHUB_SHA}"
+            docker tag  "${FULL}:sha-${GITHUB_SHA}" "${FULL}:${VERSION_TAG}"
+            docker tag  "${FULL}:sha-${GITHUB_SHA}" "${FULL}:latest"
+            docker push "${FULL}:${VERSION_TAG}"
+            docker push "${FULL}:latest"
+          done
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.release.outputs.new_tag }}
+          generate_release_notes: true

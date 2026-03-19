@@ -281,10 +281,12 @@ impl ConsentIntegration for PlaidIntegration {
                 .map_err(plaid_to_domain)?;
 
             let authorization_url =
-                response.hosted_link_url.ok_or_else(|| DomainError::Internal {
-                    message: "Plaid did not return hosted_link_url; Hosted Link is not enabled"
-                        .to_string(),
-                })?;
+                response
+                    .hosted_link_url
+                    .ok_or_else(|| DomainError::Internal {
+                        message: "Plaid did not return hosted_link_url; Hosted Link is not enabled"
+                            .to_string(),
+                    })?;
 
             let provider_data = PlaidProviderData {
                 access_token: None,
@@ -474,10 +476,12 @@ impl ConsentIntegration for PlaidIntegration {
                 .consent_id
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let authorization_url =
-                response.hosted_link_url.ok_or_else(|| DomainError::Internal {
-                    message: "Plaid did not return hosted_link_url; Hosted Link is not enabled"
-                        .to_string(),
-                })?;
+                response
+                    .hosted_link_url
+                    .ok_or_else(|| DomainError::Internal {
+                        message: "Plaid did not return hosted_link_url; Hosted Link is not enabled"
+                            .to_string(),
+                    })?;
 
             info!(
                 client_user_id = %provider_data.client_user_id,
@@ -556,10 +560,12 @@ impl ConsentIntegration for PlaidIntegration {
             updated.last_confirmed_at = Some(user_confirmed_at);
 
             let authorization_url =
-                response.hosted_link_url.ok_or_else(|| DomainError::Internal {
-                    message: "Plaid did not return hosted_link_url; Hosted Link is not enabled"
-                        .to_string(),
-                })?;
+                response
+                    .hosted_link_url
+                    .ok_or_else(|| DomainError::Internal {
+                        message: "Plaid did not return hosted_link_url; Hosted Link is not enabled"
+                            .to_string(),
+                    })?;
 
             // Plaid does not return reconfirmation deadlines.
             let result = ConsentExtendResult {
