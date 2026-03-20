@@ -1095,6 +1095,8 @@ mod tests {
         use crate::config::{PlaidConfig, PlaidEnvironment};
 
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "client-123".into(),
             secret: "super-secret-value".into(),
             environment: PlaidEnvironment::Sandbox,
@@ -1149,6 +1151,8 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
 
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test-client".into(),
             secret: "test-secret".into(),
             environment: crate::config::PlaidEnvironment::Sandbox,
@@ -1224,6 +1228,8 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth("http://unused"));
 
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test-client".into(),
             secret: "test-secret".into(),
             environment: crate::config::PlaidEnvironment::Sandbox,
@@ -1294,6 +1300,8 @@ mod tests {
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".into(),
             secret: "test".into(),
             environment: crate::config::PlaidEnvironment::Sandbox,
@@ -1350,6 +1358,8 @@ mod tests {
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".into(),
             secret: "test".into(),
             environment: crate::config::PlaidEnvironment::Sandbox,
@@ -1433,6 +1443,8 @@ mod tests {
     async fn test_extend_consent_without_access_token_fails() {
         let client = Arc::new(PlaidClient::new_without_auth("http://unused"));
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".into(),
             secret: "test".into(),
             environment: crate::config::PlaidEnvironment::Sandbox,
@@ -1498,6 +1510,8 @@ mod tests {
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".into(),
             secret: "test".into(),
             environment: crate::config::PlaidEnvironment::Sandbox,

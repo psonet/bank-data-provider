@@ -246,6 +246,16 @@ pub struct ConfigRoot {
 /// Full configuration for the Plaid data provider server.
 #[derive(Clone, Deserialize)]
 pub struct PlaidConfig {
+    /// Plaid API base URL override (devmode only).
+    ///
+    /// When the `devmode` feature is enabled, this field allows
+    /// overriding the environment-derived API URL (e.g. for mock
+    /// servers). When absent or empty, falls back to the URL from
+    /// `environment`. Defaults to `None`.
+    #[cfg(feature = "devmode")]
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+
     /// Plaid API client ID (from the Plaid dashboard).
     pub client_id: String,
 
@@ -253,7 +263,8 @@ pub struct PlaidConfig {
     pub secret: String,
 
     /// Plaid environment: "sandbox" or "production".
-    /// The API base URL is derived automatically from this.
+    /// Determines the API base URL (unless overridden by
+    /// `api_base_url` in devmode).
     #[serde(default)]
     pub environment: PlaidEnvironment,
 
@@ -339,6 +350,21 @@ pub struct PlaidConfig {
 }
 
 impl PlaidConfig {
+    /// Returns the effective API base URL.
+    ///
+    /// In devmode: uses `api_base_url` if set (non-empty), otherwise
+    /// falls back to `environment.base_url()`.
+    /// Without devmode: always returns `environment.base_url()`.
+    pub fn effective_base_url(&self) -> &str {
+        #[cfg(feature = "devmode")]
+        if let Some(ref url) = self.api_base_url {
+            if !url.is_empty() {
+                return url.as_str();
+            }
+        }
+        self.environment.base_url()
+    }
+
     /// Validate the configuration, panicking on invalid values.
     ///
     /// Checks:
@@ -373,8 +399,10 @@ impl PlaidConfig {
 
 impl std::fmt::Debug for PlaidConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PlaidConfig")
-            .field("client_id", &self.client_id)
+        let mut s = f.debug_struct("PlaidConfig");
+        #[cfg(feature = "devmode")]
+        s.field("api_base_url", &self.api_base_url);
+        s.field("client_id", &self.client_id)
             .field("secret", &"[REDACTED]")
             .field("environment", &self.environment)
             .field("country_code", &self.country_code)
@@ -562,6 +590,8 @@ mod tests {
         webhook_url: Option<&str>,
     ) -> PlaidConfig {
         PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".to_string(),
             secret: "test".to_string(),
             environment: env,
@@ -637,6 +667,8 @@ mod tests {
     #[test]
     fn test_plaid_config_debug_redacts_secret() {
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test-client-id".to_string(),
             secret: "super-secret-value".to_string(),
             environment: PlaidEnvironment::default(),

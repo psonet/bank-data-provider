@@ -98,6 +98,15 @@ impl std::fmt::Debug for ConfigRoot {
 /// Full configuration for the Yapily data provider server.
 #[derive(Clone, Deserialize)]
 pub struct YapilyConfig {
+    /// Yapily API base URL override (devmode only).
+    ///
+    /// When the `devmode` feature is enabled, this field allows
+    /// overriding the production API URL (e.g. for mock servers).
+    /// Defaults to `"https://api.yapily.com"`.
+    #[cfg(feature = "devmode")]
+    #[serde(default = "default_api_base_url")]
+    pub api_base_url: String,
+
     /// Yapily API key (from the Yapily dashboard).
     pub api_key: String,
 
@@ -394,6 +403,11 @@ impl TeeConfig {
     }
 }
 
+#[cfg(feature = "devmode")]
+fn default_api_base_url() -> String {
+    "https://api.yapily.com".to_string()
+}
+
 fn default_callback_address() -> String {
     "[::1]:8081".to_string()
 }
@@ -414,8 +428,10 @@ fn default_sealing_key() -> String {
 
 impl std::fmt::Debug for YapilyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("YapilyConfig")
-            .field("api_key", &"[REDACTED]")
+        let mut s = f.debug_struct("YapilyConfig");
+        #[cfg(feature = "devmode")]
+        s.field("api_base_url", &self.api_base_url);
+        s.field("api_key", &"[REDACTED]")
             .field("api_secret", &"[REDACTED]")
             .field("grpc", &self.grpc)
             .field("store", &self.store)
@@ -445,6 +461,8 @@ mod tests {
     #[test]
     fn test_yapily_config_debug_redacts_secrets() {
         let config = YapilyConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: "https://api.yapily.com".to_string(),
             api_key: "super-secret-key".to_string(),
             api_secret: "super-secret-value".to_string(),
             grpc: GrpcServerConfig::default(),
