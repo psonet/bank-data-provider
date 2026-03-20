@@ -11,6 +11,7 @@ use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi}
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_rocksdb::RocksDbBackend;
+use bdp_kv_store_sql::SqlKvStore;
 use bdp_metrics::{start_management_server, Metrics};
 use bdp_store::{CommitmentStoreKv, ConsentStoreKv, SnapshotStoreKv};
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
@@ -269,6 +270,31 @@ async fn main() {
             let snapshot_store = Arc::new(SnapshotStoreKv::new(backend.namespace("snapshots")));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state"),
+            ));
+            run_server(
+                config,
+                consent_store,
+                snapshot_store,
+                commitment_store,
+                integration,
+                metrics,
+            )
+            .await;
+        }
+        StoreConfig::Sql { ref connection_string } => {
+            info!("Using PostgreSQL stores");
+            let backend = SqlKvStore::connect(connection_string, &store_namespaces(retention))
+                .await
+                .expect("failed to initialize SQL store");
+            let consent_store = Arc::new(ConsentStoreKv::new(
+                backend.namespace("consent_records").expect("invalid namespace"),
+                backend.namespace("pending_index").expect("invalid namespace"),
+            ));
+            let snapshot_store = Arc::new(SnapshotStoreKv::new(
+                backend.namespace("snapshots").expect("invalid namespace"),
+            ));
+            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
+                backend.namespace("sync_state").expect("invalid namespace"),
             ));
             run_server(
                 config,

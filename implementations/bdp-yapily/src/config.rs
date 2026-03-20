@@ -23,6 +23,8 @@ pub enum StoreConfig {
     InMemory,
     #[serde(rename = "rocksdb")]
     RocksDb { path: String },
+    #[serde(rename = "sql")]
+    Sql { connection_string: String },
 }
 
 impl Default for StoreConfig {

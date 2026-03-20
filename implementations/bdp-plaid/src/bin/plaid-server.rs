@@ -17,6 +17,7 @@ use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi}
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_rocksdb::RocksDbBackend;
+use bdp_kv_store_sql::SqlKvStore;
 use bdp_metrics::{start_management_server, Metrics};
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
@@ -318,6 +319,29 @@ async fn main() {
             ));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state"),
+            ));
+            run_server(
+                config,
+                consent_store,
+                commitment_store,
+                integration,
+                institution_mapping,
+                client,
+                metrics,
+            )
+            .await;
+        }
+        StoreConfig::Sql { ref connection_string } => {
+            info!("Using PostgreSQL stores");
+            let backend = SqlKvStore::connect(connection_string, &store_namespaces(retention))
+                .await
+                .expect("failed to initialize SQL store");
+            let consent_store = Arc::new(ConsentStoreKv::new(
+                backend.namespace("consent_records").expect("invalid namespace"),
+                backend.namespace("pending_index").expect("invalid namespace"),
+            ));
+            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
+                backend.namespace("sync_state").expect("invalid namespace"),
             ));
             run_server(
                 config,

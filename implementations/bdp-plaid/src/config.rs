@@ -62,6 +62,8 @@ pub enum StoreConfig {
     InMemory,
     #[serde(rename = "rocksdb")]
     RocksDb { path: String },
+    #[serde(rename = "sql")]
+    Sql { connection_string: String },
 }
 
 #[allow(clippy::derivable_impls)] // Default must be InMemory — kept explicit for clarity
