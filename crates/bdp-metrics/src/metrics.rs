@@ -436,7 +436,7 @@ fn update_runtime_metrics_impl(metrics: &Metrics) {
             metrics.process_num_threads.set(stat.num_threads as i64);
 
             // CPU time (user + system) in clock ticks → seconds
-            let ticks_per_sec = procfs::ticks_per_second() as u64;
+            let ticks_per_sec = procfs::ticks_per_second().unwrap_or(100) as u64;
             #[allow(clippy::cast_sign_loss)]
             let cpu_secs = (stat.utime + stat.stime) as u64 / ticks_per_sec;
             let current_cpu = metrics.process_cpu_seconds_total.get();
