@@ -12,6 +12,8 @@
 //!
 //! [`KvStore`]: bdp_kv_store::KvStore
 
+pub use sqlx;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,21 +48,6 @@ pub struct SqlKvStore {
 }
 
 impl SqlKvStore {
-    /// Connect to PostgreSQL by URL, run migrations, and create namespace tables.
-    ///
-    /// Convenience wrapper around [`open`](Self::open) that creates the connection pool.
-    pub async fn connect(
-        url: &str,
-        configs: &[NamespaceConfig],
-    ) -> Result<Self, KvError> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
-            .connect(url)
-            .await
-            .map_err(|e| KvError::Backend(format!("Connection error: {}", e)))?;
-        Self::open(Arc::new(pool), configs).await
-    }
-
     /// Open a PostgreSQL backend, run migrations, and create namespace tables.
     ///
     /// Spawns a background cleanup task for expired entries.

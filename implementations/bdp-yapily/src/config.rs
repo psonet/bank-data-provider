@@ -24,7 +24,44 @@ pub enum StoreConfig {
     #[serde(rename = "rocksdb")]
     RocksDb { path: String },
     #[serde(rename = "sql")]
-    Sql { connection_string: String },
+    Sql {
+        connection_string: String,
+        #[serde(default)]
+        sql: SqlStoreConfig,
+    },
+}
+
+/// SQL-specific configuration options.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SqlStoreConfig {
+    #[serde(default = "default_pool_size")]
+    pub pool_size: u32,
+    #[serde(default = "default_pool_idle_timeout")]
+    pub pool_idle_timeout: u64,
+    #[serde(default = "default_cleanup_interval")]
+    pub cleanup_interval_secs: u64,
+}
+
+impl Default for SqlStoreConfig {
+    fn default() -> Self {
+        Self {
+            pool_size: default_pool_size(),
+            pool_idle_timeout: default_pool_idle_timeout(),
+            cleanup_interval_secs: default_cleanup_interval(),
+        }
+    }
+}
+
+fn default_pool_size() -> u32 {
+    16
+}
+
+fn default_pool_idle_timeout() -> u64 {
+    300
+}
+
+fn default_cleanup_interval() -> u64 {
+    300
 }
 
 impl Default for StoreConfig {
