@@ -12,6 +12,8 @@
 //!
 //! [`KvStore`]: bdp_kv_store::KvStore
 
+pub use sqlx;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

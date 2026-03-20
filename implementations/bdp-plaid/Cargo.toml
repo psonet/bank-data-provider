@@ -21,6 +21,7 @@ bdp-sync-prover-local.workspace = true
 bdp-kv-store.workspace = true
 bdp-kv-store-inmemory.workspace = true
 bdp-kv-store-rocksdb.workspace = true
+bdp-kv-store-sql.workspace = true
 bdp-store.workspace = true
 
 # gRPC transport (Volo framework)
