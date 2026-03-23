@@ -241,12 +241,16 @@ impl YapilyIntegration {
         info!(
             consent_request_id,
             status = ?hosted_status.status,
+            latest_phase = ?hosted_status.latest_phase,
             has_token = hosted_status.consent_token.is_some(),
             consent_id = ?hosted_status.consent_id,
             "Yapily hosted consent request status",
         );
 
-        let (status, error_detail) = map_hosted_status(hosted_status.status.as_deref());
+        let (status, error_detail) = map_hosted_status(
+            hosted_status.status.as_deref(),
+            hosted_status.latest_phase.as_deref(),
+        );
 
         let mut updated_data = provider_data.clone();
         // Store the consent_token when Yapily reports it (AUTHORIZED state).
@@ -954,7 +958,10 @@ impl AccountIntegration for YapilyIntegration {
 /// Hosted consent responses use plain strings like "AUTHORIZED",
 /// "AWAITING_AUTHORIZATION", "REJECTED", etc. — not the
 /// `AuthorisationStatus` enum used by `GET /consents`.
-fn map_hosted_status(status: Option<&str>) -> (ConsentRecordStatus, Option<String>) {
+fn map_hosted_status(
+    status: Option<&str>,
+    phase: Option<&str>,
+) -> (ConsentRecordStatus, Option<String>) {
     match status {
         Some("AUTHORIZED") => (ConsentRecordStatus::Authorized, None),
         Some("AWAITING_AUTHORIZATION") | Some("AWAITING_DECOUPLED_AUTHORIZATION") => {
@@ -974,9 +981,44 @@ fn map_hosted_status(status: Option<&str>) -> (ConsentRecordStatus, Option<Strin
             ConsentRecordStatus::Error,
             Some(format!("Unknown hosted consent status: {other}")),
         ),
-        None => (
+        None => match phase {
+            Some(p) => map_phase_to_status(p),
+            None => (
+                ConsentRecordStatus::Error,
+                Some("No status returned from provider".into()),
+            ),
+        },
+    }
+}
+
+fn map_phase_to_status(phase: &str) -> (ConsentRecordStatus, Option<String>) {
+    match phase {
+        "INITIATED"
+        | "INSTITUTION_SUBMITTED"
+        | "AUTHORISATION_CREATED"
+        | "AUTHORISATION_INITIATED"
+        | "EMBEDDED_CREDENTIAL_REQUESTED"
+        | "EMBEDDED_CODE_REQUESTED"
+        | "EMBEDDED_TYPE_REQUESTED"
+        | "EMBEDDED_CODE_COLLECTED"
+        | "EMBEDDED_TYPE_SELECTED"
+        | "CONSENT_POLLING_STARTED"
+        | "CONSENT_POLLING_ENDED"
+        | "DECOUPLED_AUTHORISATION" => (ConsentRecordStatus::AwaitingAuthorization, None),
+        "AUTHORISATION_FAILED" => (
             ConsentRecordStatus::Error,
-            Some("No status returned from provider".into()),
+            Some("Authorization failed at institution".into()),
+        ),
+        "AUTHORISATION_REJECTED" => (
+            ConsentRecordStatus::Error,
+            Some("Authorization rejected by user or institution".into()),
+        ),
+        "AUTHORISED" => (ConsentRecordStatus::Authorized, None),
+        // FINISHED phase could appear in both successful and unsuccessful authorization cases;
+        // treat unknown phases as errors.
+        other => (
+            ConsentRecordStatus::Error,
+            Some(format!("Unknown consent phase: {other}")),
         ),
     }
 }
@@ -2230,7 +2272,7 @@ mod tests {
 
     #[test]
     fn test_map_hosted_status_awaiting_re_authorization() {
-        let (status, detail) = map_hosted_status(Some("AWAITING_RE_AUTHORIZATION"));
+        let (status, detail) = map_hosted_status(Some("AWAITING_RE_AUTHORIZATION"), None);
         assert_eq!(status, ConsentRecordStatus::Expired);
         assert!(detail.is_none());
     }

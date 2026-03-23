@@ -92,6 +92,8 @@ pub struct HostedConsentRequestStatus {
     pub consent_token: Option<String>,
     /// Status string: AWAITING_AUTHORIZATION, AUTHORIZED, REJECTED, etc.
     pub status: Option<String>,
+    /// The latest consent phase name (by `phaseCreatedAt`), if any phases are present.
+    pub latest_phase: Option<String>,
 }
 
 /// Options for listing transactions from the Yapily API.
@@ -550,6 +552,12 @@ impl YapilyClient {
             message: "Yapily hosted consent request response missing data".into(),
         })?;
 
+        let latest_phase = data
+            .phases
+            .iter()
+            .max_by_key(|p| p.phase_created_at)
+            .and_then(|p| p.phase_name.clone());
+
         Ok(HostedConsentRequestStatus {
             consent_request_id: data
                 .consent_request_id
@@ -557,6 +565,7 @@ impl YapilyClient {
             consent_id: data.consent_id,
             consent_token: data.consent_token,
             status: data.status,
+            latest_phase,
         })
     }
 
