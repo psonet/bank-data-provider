@@ -263,7 +263,7 @@ impl YapilyIntegration {
             status,
             provider_data: updated_data,
             error_detail,
-            expires_at: None,
+            expires_at: hosted_status.authorisation_expires_at,
         })
     }
 

@@ -92,6 +92,8 @@ pub struct HostedConsentRequestStatus {
     pub consent_token: Option<String>,
     /// Status string: AWAITING_AUTHORIZATION, AUTHORIZED, REJECTED, etc.
     pub status: Option<String>,
+    /// When the authorization token expires.
+    pub authorisation_expires_at: Option<DateTime<Utc>>,
 }
 
 /// Options for listing transactions from the Yapily API.
@@ -557,6 +559,7 @@ impl YapilyClient {
             consent_id: data.consent_id,
             consent_token: data.consent_token,
             status: data.status,
+            authorisation_expires_at: data.authorisation_expires_at,
         })
     }
 
