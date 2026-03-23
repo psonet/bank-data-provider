@@ -264,7 +264,6 @@ async fn main() {
     }
 
     info!(
-        environment = ?config.environment,
         base_url = %base_url,
         "Plaid client configured",
     );
