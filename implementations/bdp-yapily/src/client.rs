@@ -710,7 +710,7 @@ impl YapilyClient {
             status: consent.status,
             consent_token: consent.consent_token,
             authorized_at: consent.authorized_at,
-            expires_at: consent.expires_at,
+            expires_at: consent.expires_at.or(consent.reconfirm_by),
             institution_id: consent.institution_id,
         })
     }
