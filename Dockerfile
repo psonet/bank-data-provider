@@ -5,10 +5,15 @@
 # Build args:
 #   BIN_NAME  -- the cargo binary to build (fake-server, yapily-server, plaid-server)
 #   BIN_CRATE -- the crate containing the binary (bdp-fake, bdp-yapily, bdp-plaid)
+#   FEATURES  -- comma-separated cargo features to enable (e.g. "devmode")
 #
 # Usage:
 #   docker build --build-arg BIN_NAME=fake-server --build-arg BIN_CRATE=bdp-fake \
 #                -t bdp-fake-server .
+#
+#   # With devmode (enables configurable API base URLs):
+#   docker build --build-arg BIN_NAME=yapily-server --build-arg BIN_CRATE=bdp-yapily \
+#                --build-arg FEATURES=devmode -t bdp-yapily-server .
 
 # -- Stage 1: chef --
 # Alpine uses MUSL as its native libc, so cargo build on Alpine already
@@ -78,6 +83,7 @@ FROM chef AS builder
 
 ARG BIN_NAME
 ARG BIN_CRATE
+ARG FEATURES=""
 
 COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook \
@@ -88,11 +94,14 @@ COPY . .
 # Re-apply bindgen-static switch (COPY overwrites planner's sed changes).
 RUN find . -name Cargo.toml -exec \
     sed -i 's/default = \["bindgen-runtime"\]/default = ["bindgen-static"]/' {} + \
+    && FEATURES_FLAG="" \
+    && if [ -n "$FEATURES" ]; then FEATURES_FLAG="--features $FEATURES"; fi \
     && cargo build \
     --release \
-    --package "${BIN_CRATE}" \
-    --bin "${BIN_NAME}" \
-    && strip target/release/"${BIN_NAME}"
+    --package "$BIN_CRATE" \
+    --bin "$BIN_NAME" \
+    $FEATURES_FLAG \
+    && strip target/release/"$BIN_NAME"
 
 # Empty directory used to seed the writable /data mount in the scratch image.
 RUN mkdir -p /empty-dir
