@@ -1092,12 +1092,13 @@ mod tests {
 
     #[test]
     fn test_config_debug_redacts_secret() {
-        use crate::config::{PlaidConfig, PlaidEnvironment};
+        use crate::config::PlaidConfig;
 
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "client-123".into(),
             secret: "super-secret-value".into(),
-            environment: PlaidEnvironment::Sandbox,
             country_code: "US".into(),
             language: "en".into(),
             grpc: Default::default(),
@@ -1149,9 +1150,10 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
 
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test-client".into(),
             secret: "test-secret".into(),
-            environment: crate::config::PlaidEnvironment::Sandbox,
             country_code: "US".into(),
             language: "en".into(),
             grpc: Default::default(),
@@ -1224,9 +1226,10 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth("http://unused"));
 
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test-client".into(),
             secret: "test-secret".into(),
-            environment: crate::config::PlaidEnvironment::Sandbox,
             country_code: "US".into(),
             language: "en".into(),
             grpc: Default::default(),
@@ -1294,9 +1297,10 @@ mod tests {
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".into(),
             secret: "test".into(),
-            environment: crate::config::PlaidEnvironment::Sandbox,
             country_code: "US".into(),
             language: "en".into(),
             grpc: Default::default(),
@@ -1350,9 +1354,10 @@ mod tests {
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".into(),
             secret: "test".into(),
-            environment: crate::config::PlaidEnvironment::Sandbox,
             country_code: "GB".into(),
             language: "en".into(),
             grpc: Default::default(),
@@ -1433,9 +1438,10 @@ mod tests {
     async fn test_extend_consent_without_access_token_fails() {
         let client = Arc::new(PlaidClient::new_without_auth("http://unused"));
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".into(),
             secret: "test".into(),
-            environment: crate::config::PlaidEnvironment::Sandbox,
             country_code: "US".into(),
             language: "en".into(),
             grpc: Default::default(),
@@ -1498,9 +1504,10 @@ mod tests {
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".into(),
             secret: "test".into(),
-            environment: crate::config::PlaidEnvironment::Sandbox,
             country_code: "US".into(),
             language: "en".into(),
             grpc: Default::default(),

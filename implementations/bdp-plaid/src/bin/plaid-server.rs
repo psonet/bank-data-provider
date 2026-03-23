@@ -238,7 +238,7 @@ async fn main() {
     let config = root.plaid;
     config.validate();
 
-    let base_url = config.environment.base_url();
+    let base_url = config.effective_base_url();
     let client = Arc::new(PlaidClient::new(
         base_url,
         &config.client_id,
@@ -264,7 +264,6 @@ async fn main() {
     }
 
     info!(
-        environment = ?config.environment,
         base_url = %base_url,
         "Plaid client configured",
     );

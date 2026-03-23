@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 
+[features]
+devmode = []
+
 [dependencies]
 # Workspace crates — domain types and integration traits
 bdp-integration.workspace = true

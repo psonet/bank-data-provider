@@ -209,7 +209,16 @@ async fn main() {
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
     let config = root.yapily;
 
-    let api_client = Arc::new(YapilyClient::new(&config.api_key, &config.api_secret));
+    #[cfg(feature = "devmode")]
+    let api_base_url = config.api_base_url.as_str();
+    #[cfg(not(feature = "devmode"))]
+    let api_base_url = "https://api.yapily.com";
+
+    let api_client = Arc::new(YapilyClient::new_with_base_url(
+        api_base_url,
+        &config.api_key,
+        &config.api_secret,
+    ));
     let institution_mapping = Arc::new(InstitutionMapping::new(config.institutions.clone()));
 
     info!(

@@ -1,9 +1,9 @@
 //! Application configuration for the Plaid data provider.
 //!
 //! Defines [`PlaidConfig`] — the top-level configuration loaded from
-//! a HOCON config file. Covers Plaid API credentials, environment,
-//! gRPC server settings, consent store backend, callback server address,
-//! and BIC-to-institution mappings.
+//! a HOCON config file. Covers Plaid API credentials, gRPC server
+//! settings, consent store backend, callback server address, and
+//! BIC-to-institution mappings.
 
 use std::collections::HashMap;
 
@@ -11,43 +11,11 @@ use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
-// ── Plaid environment ─────────────────────────────────────────────────
-
-/// Plaid environment selector. Determines the API base URL.
+/// Plaid production API base URL.
 ///
-/// Only two valid environments exist: `sandbox` for development/testing
-/// and `production` for live data. The base URL is derived automatically
-/// from the selected environment, eliminating the risk of arbitrary URL
-/// injection.
-///
-/// # HOCON
-///
-/// ```hocon
-/// environment = "sandbox"   # or "production"
-/// ```
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PlaidEnvironment {
-    Sandbox,
-    Production,
-}
-
-impl PlaidEnvironment {
-    /// Returns the Plaid API base URL for this environment.
-    pub fn base_url(&self) -> &'static str {
-        match self {
-            PlaidEnvironment::Sandbox => "https://sandbox.plaid.com",
-            PlaidEnvironment::Production => "https://production.plaid.com",
-        }
-    }
-}
-
-#[allow(clippy::derivable_impls)] // Default must be Sandbox — kept explicit for clarity
-impl Default for PlaidEnvironment {
-    fn default() -> Self {
-        PlaidEnvironment::Sandbox
-    }
-}
+/// This is the only supported API URL in release builds. In devmode
+/// builds, `api_base_url` can override it (e.g. for mock servers).
+const PLAID_PRODUCTION_BASE_URL: &str = "https://production.plaid.com";
 
 // ── Store config ──────────────────────────────────────────────────────
 
@@ -246,16 +214,21 @@ pub struct ConfigRoot {
 /// Full configuration for the Plaid data provider server.
 #[derive(Clone, Deserialize)]
 pub struct PlaidConfig {
+    /// Plaid API base URL override (devmode only).
+    ///
+    /// When the `devmode` feature is enabled, this field allows
+    /// overriding the production API URL (e.g. for mock servers or
+    /// sandbox testing). When absent or empty, falls back to
+    /// [`PLAID_PRODUCTION_BASE_URL`]. Defaults to `None`.
+    #[cfg(feature = "devmode")]
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+
     /// Plaid API client ID (from the Plaid dashboard).
     pub client_id: String,
 
     /// Plaid API secret (from the Plaid dashboard).
     pub secret: String,
-
-    /// Plaid environment: "sandbox" or "production".
-    /// The API base URL is derived automatically from this.
-    #[serde(default)]
-    pub environment: PlaidEnvironment,
 
     /// Default country code for Plaid Link (ISO 3166-1 alpha-2).
     #[serde(default = "default_country_code")]
@@ -339,11 +312,29 @@ pub struct PlaidConfig {
 }
 
 impl PlaidConfig {
+    /// Returns the effective API base URL.
+    ///
+    /// In devmode: uses `api_base_url` if set (non-empty), otherwise
+    /// falls back to [`PLAID_PRODUCTION_BASE_URL`].
+    /// Without devmode: always returns [`PLAID_PRODUCTION_BASE_URL`].
+    pub fn effective_base_url(&self) -> &str {
+        #[cfg(feature = "devmode")]
+        if let Some(ref url) = self.api_base_url {
+            if !url.is_empty() {
+                return url.as_str();
+            }
+        }
+        PLAID_PRODUCTION_BASE_URL
+    }
+
     /// Validate the configuration, panicking on invalid values.
     ///
     /// Checks:
-    /// - `callback_url` must use HTTPS (except in sandbox mode).
-    /// - `webhook_url`, if set, must use HTTPS (except in sandbox mode).
+    /// - `callback_url` must use HTTPS.
+    /// - `webhook_url`, if set, must use HTTPS.
+    ///
+    /// In devmode builds these checks are skipped to allow HTTP URLs
+    /// for local development and testing.
     ///
     /// # Panics
     ///
@@ -354,17 +345,18 @@ impl PlaidConfig {
     // fail fast with a clear error message.
     #[allow(clippy::panic)]
     pub fn validate(&self) {
-        if matches!(self.environment, PlaidEnvironment::Production) {
+        #[cfg(not(feature = "devmode"))]
+        {
             if !self.callback_url.starts_with("https://") {
                 panic!(
-                    "callback_url must use HTTPS in production, got: {}",
+                    "callback_url must use HTTPS, got: {}",
                     self.callback_url
                 );
             }
 
             if let Some(ref url) = self.webhook_url {
                 if !url.starts_with("https://") {
-                    panic!("webhook_url must use HTTPS in production, got: {url}");
+                    panic!("webhook_url must use HTTPS, got: {url}");
                 }
             }
         }
@@ -373,10 +365,11 @@ impl PlaidConfig {
 
 impl std::fmt::Debug for PlaidConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PlaidConfig")
-            .field("client_id", &self.client_id)
+        let mut s = f.debug_struct("PlaidConfig");
+        #[cfg(feature = "devmode")]
+        s.field("api_base_url", &self.api_base_url);
+        s.field("client_id", &self.client_id)
             .field("secret", &"[REDACTED]")
-            .field("environment", &self.environment)
             .field("country_code", &self.country_code)
             .field("language", &self.language)
             .field("grpc", &self.grpc)
@@ -449,36 +442,15 @@ fn default_language() -> String {
 mod tests {
     use super::*;
 
-    // ── PlaidEnvironment ─────────────────────────────────────────────
+    // ── Effective base URL ─────────────────────────────────────────────
 
     #[test]
-    fn test_sandbox_base_url() {
-        let env = PlaidEnvironment::Sandbox;
-        assert_eq!(env.base_url(), "https://sandbox.plaid.com");
-    }
-
-    #[test]
-    fn test_production_base_url() {
-        let env = PlaidEnvironment::Production;
-        assert_eq!(env.base_url(), "https://production.plaid.com");
-    }
-
-    #[test]
-    fn test_environment_default_is_sandbox() {
-        let env = PlaidEnvironment::default();
-        assert_eq!(env.base_url(), "https://sandbox.plaid.com");
-    }
-
-    #[test]
-    fn test_environment_deserialize_sandbox() {
-        let env: PlaidEnvironment = serde_json::from_str("\"sandbox\"").unwrap();
-        assert_eq!(env.base_url(), "https://sandbox.plaid.com");
-    }
-
-    #[test]
-    fn test_environment_deserialize_production() {
-        let env: PlaidEnvironment = serde_json::from_str("\"production\"").unwrap();
-        assert_eq!(env.base_url(), "https://production.plaid.com");
+    fn test_effective_base_url_is_production() {
+        let config = make_config(
+            "https://example.com/callback",
+            None,
+        );
+        assert_eq!(config.effective_base_url(), "https://production.plaid.com");
     }
 
     // ── StoreConfig ──────────────────────────────────────────────────
@@ -557,14 +529,14 @@ mod tests {
     // ── PlaidConfig validation ────────────────────────────────────────
 
     fn make_config(
-        env: PlaidEnvironment,
         callback_url: &str,
         webhook_url: Option<&str>,
     ) -> PlaidConfig {
         PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test".to_string(),
             secret: "test".to_string(),
-            environment: env,
             country_code: "US".to_string(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
@@ -581,19 +553,8 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_sandbox_allows_http() {
+    fn test_validate_https_passes() {
         let config = make_config(
-            PlaidEnvironment::Sandbox,
-            "http://localhost:8081/callback",
-            Some("http://localhost:9090/webhook"),
-        );
-        config.validate(); // should not panic
-    }
-
-    #[test]
-    fn test_validate_production_https_passes() {
-        let config = make_config(
-            PlaidEnvironment::Production,
             "https://my-host.example.com/callback",
             Some("https://my-host.example.com/webhook"),
         );
@@ -601,35 +562,44 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_production_no_webhook_passes() {
+    fn test_validate_no_webhook_passes() {
         let config = make_config(
-            PlaidEnvironment::Production,
             "https://my-host.example.com/callback",
             None,
         );
         config.validate(); // should not panic
     }
 
+    #[cfg(not(feature = "devmode"))]
     #[test]
-    #[should_panic(expected = "callback_url must use HTTPS in production")]
-    fn test_validate_production_http_callback_panics() {
+    #[should_panic(expected = "callback_url must use HTTPS")]
+    fn test_validate_http_callback_panics() {
         let config = make_config(
-            PlaidEnvironment::Production,
             "http://insecure.example.com/callback",
             None,
         );
         config.validate();
     }
 
+    #[cfg(not(feature = "devmode"))]
     #[test]
-    #[should_panic(expected = "webhook_url must use HTTPS in production")]
-    fn test_validate_production_http_webhook_panics() {
+    #[should_panic(expected = "webhook_url must use HTTPS")]
+    fn test_validate_http_webhook_panics() {
         let config = make_config(
-            PlaidEnvironment::Production,
             "https://my-host.example.com/callback",
             Some("http://insecure.example.com/webhook"),
         );
         config.validate();
+    }
+
+    #[cfg(feature = "devmode")]
+    #[test]
+    fn test_validate_devmode_allows_http() {
+        let config = make_config(
+            "http://localhost:8081/callback",
+            Some("http://localhost:9090/webhook"),
+        );
+        config.validate(); // should not panic in devmode
     }
 
     // ── PlaidConfig Debug ────────────────────────────────────────────
@@ -637,9 +607,10 @@ mod tests {
     #[test]
     fn test_plaid_config_debug_redacts_secret() {
         let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
             client_id: "test-client-id".to_string(),
             secret: "super-secret-value".to_string(),
-            environment: PlaidEnvironment::default(),
             country_code: "US".to_string(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
