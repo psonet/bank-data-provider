@@ -259,11 +259,21 @@ impl YapilyIntegration {
             updated_data.yapily_consent_id = Some(consent_id.to_string());
         }
 
+        // When authorization completes and the real consent ID is available,
+        // fetch full consent details (including expires_at) from the direct endpoint.
+        if status == ConsentRecordStatus::Authorized {
+            if let Some(ref consent_id) = updated_data.yapily_consent_id {
+                return self
+                    .refresh_via_consent_endpoint(&updated_data, consent_id)
+                    .await;
+            }
+        }
+
         Ok(ConsentRefreshResult {
             status,
             provider_data: updated_data,
             error_detail,
-            expires_at: hosted_status.authorisation_expires_at,
+            expires_at: None,
         })
     }
 
@@ -1587,6 +1597,16 @@ mod tests {
             consent_request_id,
             "AUTHORIZED",
             Some(real_consent_id),
+            Some("fresh-token-abc"),
+        )
+        .await;
+
+        // After hosted endpoint reports AUTHORIZED, the integration follows up
+        // with the direct consent endpoint to get expires_at.
+        mock_get_consent_by_id(
+            &server,
+            real_consent_id,
+            "AUTHORIZED",
             Some("fresh-token-abc"),
         )
         .await;
