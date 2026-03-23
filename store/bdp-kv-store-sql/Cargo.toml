@@ -12,10 +12,10 @@ test-integration = []
 bdp-kv-store = { path = "../bdp-kv-store" }
 
 # SQL abstraction (async, PostgreSQL)
-sqlx = { version = "0.7", features = ["postgres", "runtime-tokio"] }
+sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "runtime-tokio-rustls"] }
 
 # Async runtime
-tokio = { version = "1", features = ["sync", "time"] }
+tokio.workspace = true
 
 # Error handling
 thiserror.workspace = true
