@@ -263,6 +263,16 @@ impl YapilyIntegration {
             updated_data.yapily_consent_id = Some(consent_id.to_string());
         }
 
+        // When authorized and the real consent ID is available, fetch full
+        // consent details from the direct endpoint to obtain expires_at.
+        if status == ConsentRecordStatus::Authorized {
+            if let Some(ref consent_id) = updated_data.yapily_consent_id {
+                return self
+                    .refresh_via_consent_endpoint(&updated_data, consent_id)
+                    .await;
+            }
+        }
+
         Ok(ConsentRefreshResult {
             status,
             provider_data: updated_data,
