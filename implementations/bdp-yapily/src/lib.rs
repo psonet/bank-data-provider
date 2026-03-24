@@ -217,6 +217,26 @@ mod tests {
             .await;
     }
 
+    /// Like `mock_transactions` but also matches on the `from` query parameter.
+    async fn mock_transactions_with_from(
+        server: &MockServer,
+        account_id: &str,
+        consent_id: &str,
+        offset: i32,
+        from: &str,
+        response_body: serde_json::Value,
+    ) {
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{}/transactions", account_id)))
+            .and(header("consent", consent_id))
+            .and(query_param("offset", offset.to_string()))
+            .and(query_param("from", from))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn test_yapily_batch_info_from_start_date() {
         let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
@@ -1159,5 +1179,144 @@ mod tests {
             !batch.transactions[0].is_mutable,
             "Explicit Immutable flag should be respected"
         );
+    }
+
+    /// Verifies that the `from` date sent to the API remains constant across
+    /// all pages of a multi-page batch load, even when mutable transactions
+    /// cause `oldest_mutable_transaction_date` to be set in the batch info.
+    ///
+    /// The offset is accumulated relative to the original start date, so
+    /// shifting the `from` parameter mid-pagination would create a gap
+    /// (transactions between the original start and the mutable date would
+    /// be skipped on the following pages).
+    #[tokio::test]
+    async fn test_batch_loading_start_date_constant_across_pages() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        // Page 1: 3 txns, has_more = true
+        //   tx-1: BOOKED + Immutable (Jan 10) — NOT mutable
+        //   tx-2: PENDING (Jan 15)            — mutable → sets oldest_mutable = Jan 15
+        //   tx-3: BOOKED + no flag (Jan 16)   — mutable (conservative)
+        let page1 = make_api_response(
+            vec![
+                make_api_transaction_with_mutability(
+                    "tx-1",
+                    10.00,
+                    "BOOKED",
+                    Some("2024-01-10T10:00:00Z"),
+                    Some("2024-01-10T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+                make_api_transaction(
+                    "tx-2",
+                    20.00,
+                    "PENDING",
+                    Some("2024-01-15T10:00:00Z"),
+                    None,
+                ),
+                make_api_transaction(
+                    "tx-3",
+                    30.00,
+                    "BOOKED",
+                    Some("2024-01-16T10:00:00Z"),
+                    Some("2024-01-16T12:00:00Z"),
+                ),
+            ],
+            true,
+            Some(5),
+        );
+        // Page 1 must use from=2024-01-01, offset=0
+        mock_transactions_with_from(&server, account_id, consent_id, 0, "2024-01-01", page1).await;
+
+        // Page 2: 2 txns, final page
+        //   tx-4, tx-5: BOOKED + Immutable — no new mutable transactions
+        let page2 = make_api_response(
+            vec![
+                make_api_transaction_with_mutability(
+                    "tx-4",
+                    40.00,
+                    "BOOKED",
+                    Some("2024-01-17T10:00:00Z"),
+                    Some("2024-01-17T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+                make_api_transaction_with_mutability(
+                    "tx-5",
+                    50.00,
+                    "BOOKED",
+                    Some("2024-01-18T10:00:00Z"),
+                    Some("2024-01-18T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+            ],
+            false,
+            Some(5),
+        );
+        // Page 2 must ALSO use from=2024-01-01, offset=3
+        // With the bug, this would be from=2024-01-15 (oldest_mutable_transaction_date)
+        // causing a wiremock mismatch and API error.
+        mock_transactions_with_from(&server, account_id, consent_id, 3, "2024-01-01", page2).await;
+
+        let provider = mock_integration(&server);
+
+        // Drive the pagination loop.
+        // The wiremock mocks above enforce that EVERY page uses from=2024-01-01.
+        // With the bug, page 2 would send from=2024-01-15 (oldest_mutable_transaction_date)
+        // instead of from=2024-01-01, causing a wiremock mismatch and a failed API call.
+        let after = After::StartDate(start_date);
+        let mut current_batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+        let mut all_transactions = vec![];
+        let mut page_count = 0u32;
+
+        loop {
+            let current_offset = current_batch_info.offset;
+            let current_oldest_mutable = current_batch_info.oldest_mutable_transaction_date;
+            let batch = provider
+                .load_batch(
+                    consent_id,
+                    account_id,
+                    consent_id,
+                    LoadingOptions {
+                        batch_info: current_batch_info,
+                        end_timestamp,
+                    },
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "load_batch page {} failed: {e}. \
+                         The API `from` parameter likely shifted from the original \
+                         start_date ({start_date}) to oldest_mutable_transaction_date \
+                         ({current_oldest_mutable:?}), while offset={current_offset} was \
+                         accumulated against the original start_date — creating a gap.",
+                        page_count + 1,
+                    )
+                });
+
+            page_count += 1;
+            all_transactions.extend(batch.transactions);
+
+            match batch.state {
+                BatchLoadingState::HasMore(next) => {
+                    current_batch_info = next;
+                }
+                BatchLoadingState::Finished(cursor) => {
+                    let decoded = CursorState::decode(&cursor).unwrap();
+                    assert!(decoded.validate_scope(consent_id, account_id));
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(page_count, 2, "Expected exactly 2 pages");
+        assert_eq!(all_transactions.len(), 5, "Expected all 5 transactions");
     }
 }

@@ -685,12 +685,9 @@ impl TransactionIntegration for YapilyIntegration {
             }
         }
 
-        let start_date = batch_info
-            .oldest_mutable_transaction_date
-            .or(batch_info.start_date.clone())
-            .ok_or(DomainError::InvalidRequest {
-                message: "Invalid batch_info: start period cannot be found".to_string(),
-            })?;
+        let start_date = batch_info.start_date.clone().ok_or(DomainError::InvalidRequest {
+            message: "Invalid batch_info: start period cannot be found".to_string(),
+        })?;
 
         info!(
             consent_id,
