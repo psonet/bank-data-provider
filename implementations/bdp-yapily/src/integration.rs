@@ -1643,6 +1643,9 @@ mod tests {
         )
         .await;
 
+        mock_get_consent_by_id(&server, real_consent_id, "AUTHORIZED", Some("fresh-token-abc"))
+            .await;
+
         let result = integration
             .refresh_consent_status(&provider_data)
             .await
