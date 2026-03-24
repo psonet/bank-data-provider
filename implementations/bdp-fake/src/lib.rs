@@ -469,7 +469,7 @@ fn map_to_domain_transaction(
         tx.settlement_date,
         tx.name.clone(),
         status,
-        tx.is_spending,
+        tx.is_spending && !tx.is_pending,
         tx.is_pending,
     ))
 }

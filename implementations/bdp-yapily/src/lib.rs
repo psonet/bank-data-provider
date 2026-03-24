@@ -82,7 +82,7 @@ pub(crate) fn api_to_domain(tx: &client::Transaction) -> anyhow::Result<Transact
         tx.booking_date_time,
         tx.description.clone(),
         status,
-        tx.spending_reference.is_some(),
+        tx.spending_reference.is_some() && tx.status == client::TransactionStatus::Booked,
         tx.is_mutable,
     ))
 }
