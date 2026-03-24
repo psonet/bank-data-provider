@@ -685,7 +685,7 @@ impl TransactionIntegration for YapilyIntegration {
             }
         }
 
-        let start_date = batch_info.start_date.clone().ok_or(DomainError::InvalidRequest {
+        let start_date = batch_info.start_date.ok_or(DomainError::InvalidRequest {
             message: "Invalid batch_info: start period cannot be found".to_string(),
         })?;
 
@@ -1640,8 +1640,13 @@ mod tests {
         )
         .await;
 
-        mock_get_consent_by_id(&server, real_consent_id, "AUTHORIZED", Some("fresh-token-abc"))
-            .await;
+        mock_get_consent_by_id(
+            &server,
+            real_consent_id,
+            "AUTHORIZED",
+            Some("fresh-token-abc"),
+        )
+        .await;
 
         let result = integration
             .refresh_consent_status(&provider_data)

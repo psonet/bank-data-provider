@@ -1215,13 +1215,7 @@ mod tests {
                     Some("2024-01-10T12:00:00Z"),
                     Some("Immutable"),
                 ),
-                make_api_transaction(
-                    "tx-2",
-                    20.00,
-                    "PENDING",
-                    Some("2024-01-15T10:00:00Z"),
-                    None,
-                ),
+                make_api_transaction("tx-2", 20.00, "PENDING", Some("2024-01-15T10:00:00Z"), None),
                 make_api_transaction(
                     "tx-3",
                     30.00,
