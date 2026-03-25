@@ -858,20 +858,22 @@ impl TransactionIntegration for YapilyIntegration {
 
         // Prepare the batch state
         let state = if has_more {
-            let batch_info = YapilyBatchInfo {
+            let next_batch_info = YapilyBatchInfo {
                 current_cursor: after,
                 start_date: batch_info.start_date,
                 oldest_mutable_transaction_date: oldest_mutable_transaction,
                 offset: next_offset,
+                previous_sequence: batch_info.previous_sequence,
             };
 
-            BatchLoadingState::HasMore(batch_info)
+            BatchLoadingState::HasMore(next_batch_info)
         } else {
             let cursor_state = CursorState::new_from_consent(
                 consent_id,
                 account_id,
                 oldest_mutable_transaction,
                 end_timestamp,
+                batch_info.previous_sequence + 1,
             );
 
             let cursor = cursor_state.encode();
