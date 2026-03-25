@@ -70,6 +70,25 @@ pub trait ConsentStore<D: Clone + Send + Sync + Debug>: Send + Sync {
     ) -> impl Future<Output = Result<Option<ConsentRecord<D>>, DomainError>> + Send
     where
         F: Fn(&ConsentRecord<D>) -> bool + Send + Sync;
+
+    /// Store a provider-specific reference that maps to a consent ID.
+    ///
+    /// Used by providers to register a lookup key (e.g. Yapily's
+    /// `consent_request_id`, Plaid's `item_id`) for O(1) retrieval
+    /// in callback/webhook handlers via [`get_by_provider_ref`].
+    fn set_provider_ref(
+        &self,
+        provider_ref: &str,
+        consent_id: &str,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Retrieve a consent record by a provider-specific reference.
+    ///
+    /// Returns `None` if no mapping exists for the given reference.
+    fn get_by_provider_ref(
+        &self,
+        provider_ref: &str,
+    ) -> impl Future<Output = Result<Option<ConsentRecord<D>>, DomainError>> + Send;
 }
 
 // ── ConsentService ──────────────────────────────────────────────────────────
@@ -204,6 +223,13 @@ where
         };
 
         self.store.save(record).await?;
+
+        // Store provider-specific reference for O(1) callback lookup.
+        if let Some(ref provider_ref) = init_result.provider_ref {
+            self.store
+                .set_provider_ref(provider_ref, &consent_id)
+                .await?;
+        }
 
         info!(consent_id, bank_id, installation_id, "Consent initialized");
 
@@ -725,6 +751,21 @@ mod tests {
         {
             let records = self.records.read().await;
             Ok(records.iter().find(|r| predicate(r)).cloned())
+        }
+
+        async fn set_provider_ref(
+            &self,
+            _provider_ref: &str,
+            _consent_id: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn get_by_provider_ref(
+            &self,
+            _provider_ref: &str,
+        ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
+            Ok(None)
         }
     }
 
@@ -1296,6 +1337,21 @@ mod tests {
         {
             Ok(None)
         }
+
+        async fn set_provider_ref(
+            &self,
+            _provider_ref: &str,
+            _consent_id: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn get_by_provider_ref(
+            &self,
+            _provider_ref: &str,
+        ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
+            Ok(None)
+        }
     }
 
     fn make_record(status: ConsentRecordStatus) -> ConsentRecord<TestProviderData> {
@@ -1546,6 +1602,7 @@ mod tests {
             authorization_url: "https://bank.example.com/auth".to_string(),
             authorization_url_expires_at: None,
             features: vec![],
+            provider_ref: None,
         };
         let store = Arc::new(MockStore::empty());
         let service = ConsentServiceOrchestrator::new(

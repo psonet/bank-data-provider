@@ -274,8 +274,7 @@ mod tests {
 
     use bdp_core::integration::error::DomainError;
     use bdp_core::integration::transaction::{
-        After, Cursor, Snapshot, SnapshotEntry, Transaction, TransactionChange,
-        TransactionStatus,
+        After, Cursor, Snapshot, SnapshotEntry, Transaction, TransactionChange, TransactionStatus,
     };
     use bdp_core::integration::types::{Currency, Money};
     use bdp_core::integration::{

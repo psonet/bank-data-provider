@@ -472,6 +472,7 @@ impl ConsentIntegration for YapilyIntegration {
             authorization_url: hosted_result.hosted_url.clone(),
             authorization_url_expires_at,
             features,
+            provider_ref: Some(hosted_result.consent_request_id.to_string()),
         };
 
         let provider_data = YapilyProviderData {
@@ -1126,10 +1127,12 @@ mod tests {
         let backend = InMemoryBackend::open(&[
             NamespaceConfig::new("consent_records"),
             NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
         ]);
         let store = Arc::new(ConsentStoreKv::new(
             backend.namespace("consent_records"),
             backend.namespace("pending_index"),
+            backend.namespace("provider_ref_index"),
         ));
         let callback_url = format!("{}/callback", server.uri());
         let metrics = Arc::new(bdp_metrics::Metrics::new());

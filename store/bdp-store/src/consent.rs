@@ -1,7 +1,9 @@
-//! [`ConsentStore`] adapter backed by two [`KvStore`] namespaces.
+//! [`ConsentStore`] adapter backed by three [`KvStore`] namespaces.
 //!
-//! Uses one namespace for consent records (keyed by `consent_id`) and
-//! another for a secondary pending index (keyed by `{installation_id}:{bank_id}`).
+//! Uses one namespace for consent records (keyed by `consent_id`),
+//! another for a secondary pending index (keyed by `{installation_id}:{bank_id}`),
+//! and a third for provider-specific reference lookups (keyed by a
+//! provider-defined string, e.g. Yapily's `consent_request_id`).
 
 use std::fmt::Debug;
 
@@ -14,21 +16,25 @@ use bdp_kv_store::KvStore;
 
 use crate::{deserialize, kv_to_domain, serialize};
 
-/// [`ConsentStore`] implementation backed by two [`KvStore`] namespaces.
+/// [`ConsentStore`] implementation backed by three [`KvStore`] namespaces.
 ///
 /// - `records`: primary store keyed by `consent_id`
 /// - `pending_index`: secondary index keyed by `{installation_id}:{bank_id}`
 ///   → `consent_id` (for fast pending consent lookup)
+/// - `provider_ref_index`: secondary index keyed by a provider-specific
+///   reference string → `consent_id` (for O(1) callback/webhook lookup)
 pub struct ConsentStoreKv<S> {
     records: S,
     pending_index: S,
+    provider_ref_index: S,
 }
 
 impl<S: KvStore> ConsentStoreKv<S> {
-    pub fn new(records: S, pending_index: S) -> Self {
+    pub fn new(records: S, pending_index: S, provider_ref_index: S) -> Self {
         Self {
             records,
             pending_index,
+            provider_ref_index,
         }
     }
 
@@ -173,6 +179,38 @@ where
         }
         Ok(None)
     }
+
+    async fn set_provider_ref(
+        &self,
+        provider_ref: &str,
+        consent_id: &str,
+    ) -> Result<(), DomainError> {
+        self.provider_ref_index
+            .put(provider_ref.as_bytes(), consent_id.as_bytes())
+            .await
+            .map_err(kv_to_domain)
+    }
+
+    async fn get_by_provider_ref(
+        &self,
+        provider_ref: &str,
+    ) -> Result<Option<ConsentRecord<D>>, DomainError> {
+        match self
+            .provider_ref_index
+            .get(provider_ref.as_bytes())
+            .await
+            .map_err(kv_to_domain)?
+        {
+            Some(consent_id_bytes) => {
+                let consent_id =
+                    String::from_utf8(consent_id_bytes).map_err(|e| DomainError::Internal {
+                        message: format!("invalid consent_id in provider_ref index: {e}"),
+                    })?;
+                self.get_by_id(&consent_id).await
+            }
+            None => Ok(None),
+        }
+    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
@@ -217,10 +255,12 @@ mod tests {
         let backend = InMemoryBackend::open(&[
             NamespaceConfig::new("consent_records"),
             NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
         ]);
         ConsentStoreKv::new(
             backend.namespace("consent_records"),
             backend.namespace("pending_index"),
+            backend.namespace("provider_ref_index"),
         )
     }
 

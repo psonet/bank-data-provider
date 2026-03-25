@@ -1363,7 +1363,10 @@ mod tests {
 
         // ── Sync 1: initial (After::StartDate) ──────────────────────────
         let batch_info = YapilyBatchInfo::try_from_after(After::StartDate(start_date)).unwrap();
-        assert_eq!(batch_info.previous_sequence, 0, "initial sync starts at sequence 0");
+        assert_eq!(
+            batch_info.previous_sequence, 0,
+            "initial sync starts at sequence 0"
+        );
 
         let batch = provider
             .load_batch(
@@ -1454,14 +1457,8 @@ mod tests {
             .unwrap();
 
         // Create a cursor with sequence=5 to simulate a previous sync history
-        let prev_cursor = CursorState::new_from_consent(
-            consent_id,
-            account_id,
-            None,
-            end_timestamp,
-            5,
-        )
-        .encode();
+        let prev_cursor =
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 5).encode();
 
         // Page 1: has more
         let page1 = make_api_response(

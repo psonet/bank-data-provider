@@ -460,12 +460,7 @@ where
         new_status: ConsentRecordStatus,
         error_detail: Option<String>,
     ) -> Result<WebhookAction, WebhookError> {
-        let item_id_owned = item_id.to_string();
-
-        let maybe_record = self
-            .store
-            .find_by(|r| r.provider_data.item_id.as_deref() == Some(&item_id_owned))
-            .await?;
+        let maybe_record = self.store.get_by_provider_ref(item_id).await?;
 
         let Some(mut record) = maybe_record else {
             warn!(
@@ -638,14 +633,31 @@ mod tests {
         let backend = InMemoryBackend::open(&[
             NamespaceConfig::new("consent_records"),
             NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
         ]);
         ConsentStoreKv::new(
             backend.namespace("consent_records"),
             backend.namespace("pending_index"),
+            backend.namespace("provider_ref_index"),
         )
     }
 
     /// Create an Authorized consent record with the given item_id.
+    /// Save a consent record and register its item_id as a provider_ref.
+    async fn save_with_ref(
+        store: &impl ConsentStore<PlaidProviderData>,
+        record: ConsentRecord<PlaidProviderData>,
+    ) {
+        let consent_id = record.consent_id.clone();
+        let item_id = record.provider_data.item_id.clone();
+        ConsentStore::<PlaidProviderData>::save(store, record)
+            .await
+            .unwrap();
+        if let Some(ref item_id) = item_id {
+            store.set_provider_ref(item_id, &consent_id).await.unwrap();
+        }
+    }
+
     fn make_consent_record(consent_id: &str, item_id: &str) -> ConsentRecord<PlaidProviderData> {
         ConsentRecord {
             consent_id: consent_id.to_string(),
@@ -1041,9 +1053,7 @@ mod tests {
     async fn test_dispatch_pending_expiration_updates_consent() {
         let store = Arc::new(make_store());
         let record = make_consent_record("consent-exp", "item-exp");
-        ConsentStore::<PlaidProviderData>::save(&*store, record)
-            .await
-            .unwrap();
+        save_with_ref(&*store, record).await;
 
         let handler = make_handler_for_dispatch(store.clone()).await;
 
@@ -1077,9 +1087,7 @@ mod tests {
     async fn test_dispatch_user_permission_revoked() {
         let store = Arc::new(make_store());
         let record = make_consent_record("consent-rev", "item-rev");
-        ConsentStore::<PlaidProviderData>::save(&*store, record)
-            .await
-            .unwrap();
+        save_with_ref(&*store, record).await;
 
         let handler = make_handler_for_dispatch(store.clone()).await;
 
@@ -1112,9 +1120,7 @@ mod tests {
     async fn test_dispatch_item_error_with_detail() {
         let store = Arc::new(make_store());
         let record = make_consent_record("consent-err", "item-err");
-        ConsentStore::<PlaidProviderData>::save(&*store, record)
-            .await
-            .unwrap();
+        save_with_ref(&*store, record).await;
 
         let handler = make_handler_for_dispatch(store.clone()).await;
 

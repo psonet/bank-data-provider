@@ -69,6 +69,12 @@ pub struct ConsentInitResult {
     /// [`ConsentFeature::Extension`] for UK OBIE consents where
     /// `country_code == "GB"`).
     pub features: Vec<ConsentFeature>,
+    /// Optional provider-specific reference for O(1) lookup in callbacks.
+    ///
+    /// When set, the orchestrator stores a `provider_ref → consent_id`
+    /// mapping so that callback/webhook handlers can locate the consent
+    /// without a full scan. E.g. Yapily's `consent_request_id`.
+    pub provider_ref: Option<String>,
 }
 
 /// Full consent information, returned by `get_consent`.
