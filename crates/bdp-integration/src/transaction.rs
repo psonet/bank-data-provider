@@ -181,14 +181,27 @@ pub enum TransactionChange {
 /// Opaque content hash of a transaction's fields (SHA-256).
 pub type Hash = [u8; 32];
 
-/// Snapshot of the mutable window: maps transaction IDs to their
-/// content hashes.
+/// A single entry in the snapshot: content hash + mutability flag.
+///
+/// Both mutable and immutable transactions are tracked. The `mutable`
+/// flag controls diff behaviour:
+/// - **Mutable entries** participate in full diff: Added, Modified,
+///   and Removed detection.
+/// - **Immutable entries** are tracked only for deduplication — they
+///   prevent the same transaction from being re-emitted as `Added`
+///   on subsequent syncs. They are NOT considered for `Removed`
+///   detection (the query window may shift past them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SnapshotEntry {
+    pub content_hash: Hash,
+    pub mutable: bool,
+}
+
+/// Snapshot of the sync window: maps transaction IDs to their
+/// content hashes and mutability status.
 ///
 /// The snapshot stores **only opaque hashes** — no PII or PFI data
-/// is persisted.  Transaction data is processed in-flight during
+/// is persisted. Transaction data is processed in-flight during
 /// diff computation but never stored.
-///
-/// Only mutable transactions appear in the snapshot. Immutable
-/// transactions are excluded — they were already emitted as `Added`
-/// and are guaranteed by the bank to never change.
-pub type Snapshot = HashMap<String, Hash>;
+pub type Snapshot = HashMap<String, SnapshotEntry>;

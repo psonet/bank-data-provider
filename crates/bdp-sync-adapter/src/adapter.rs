@@ -274,7 +274,8 @@ mod tests {
 
     use bdp_core::integration::error::DomainError;
     use bdp_core::integration::transaction::{
-        After, Cursor, Snapshot, Transaction, TransactionChange, TransactionStatus,
+        After, Cursor, Snapshot, SnapshotEntry, Transaction, TransactionChange,
+        TransactionStatus,
     };
     use bdp_core::integration::types::{Currency, Money};
     use bdp_core::integration::{
@@ -381,7 +382,22 @@ mod tests {
         }
     }
 
+    fn snap_entry(tx: &Transaction) -> SnapshotEntry {
+        SnapshotEntry {
+            content_hash: tx.content_hash,
+            mutable: tx.is_mutable,
+        }
+    }
+
     fn make_tx(id: &str) -> Transaction {
+        make_tx_with_mutability(id, true)
+    }
+
+    fn make_immutable_tx(id: &str) -> Transaction {
+        make_tx_with_mutability(id, false)
+    }
+
+    fn make_tx_with_mutability(id: &str, is_mutable: bool) -> Transaction {
         Transaction::new(
             id.into(),
             "BANKBIC1".into(),
@@ -395,7 +411,7 @@ mod tests {
             "Test".into(),
             TransactionStatus::TransactionStatusPosted,
             false, // is_spending
-            true,  // is_mutable
+            is_mutable,
         )
     }
 
@@ -466,8 +482,8 @@ mod tests {
         let old_tx1 = make_tx("tx-1");
         let old_tx2 = make_tx("tx-2");
         let mut prev_snap = Snapshot::new();
-        prev_snap.insert("tx-1".to_string(), old_tx1.content_hash);
-        prev_snap.insert("tx-2".to_string(), old_tx2.content_hash);
+        prev_snap.insert("tx-1".to_string(), snap_entry(&old_tx1));
+        prev_snap.insert("tx-2".to_string(), snap_entry(&old_tx2));
 
         let store = Arc::new(MemSnapshotStore::with_snapshot(
             "c1",
@@ -624,7 +640,7 @@ mod tests {
     async fn test_unchanged_transactions_produce_no_changes() {
         let tx = make_tx("tx-1");
         let mut prev_snap = Snapshot::new();
-        prev_snap.insert("tx-1".to_string(), tx.content_hash);
+        prev_snap.insert("tx-1".to_string(), snap_entry(&tx));
 
         let store = Arc::new(MemSnapshotStore::with_snapshot(
             "c1",
@@ -760,8 +776,8 @@ mod tests {
     async fn test_adapter_metrics_changes_total_removed_incremented() {
         // Build a snapshot with one transaction pre-existing
         let tx = make_tx("tx-removed");
-        let mut snapshot: HashMap<String, [u8; 32]> = HashMap::new();
-        snapshot.insert(tx.id.clone(), tx.content_hash);
+        let mut snapshot: Snapshot = Snapshot::new();
+        snapshot.insert(tx.id.clone(), snap_entry(&tx));
 
         let metrics = Arc::new(Metrics::new());
         // Integration returns no transactions — tx-removed is now gone
@@ -810,6 +826,156 @@ mod tests {
         assert!(
             removed_count > 0,
             "adapter_changes_total{{change_type=removed}} must be > 0 after Removed changes"
+        );
+    }
+
+    // ── Immutable deduplication tests ───────────────────────────────────
+
+    /// Immutable (booked) transactions that were already seen in a prior
+    /// sync must NOT be re-emitted as `Added` on subsequent syncs.
+    ///
+    /// Scenario: sync-1 returns tx-A (immutable) + tx-B (mutable).
+    /// sync-2 returns the same tx-A (immutable) + tx-B now immutable.
+    /// tx-A must not appear as Added in sync-2.
+    #[tokio::test]
+    async fn test_immutable_tx_not_re_emitted_as_added() {
+        // ── Sync 1: initial ─────────────────────────────────────────────
+        let provider = Arc::new(MockProvider {
+            batches: Mutex::new(vec![
+                // sync 1
+                DataBatch {
+                    transactions: vec![make_immutable_tx("tx-A"), make_tx("tx-B")],
+                    state: BatchLoadingState::Finished("cursor-1".to_string()),
+                },
+                // sync 2
+                DataBatch {
+                    transactions: vec![make_immutable_tx("tx-A"), make_immutable_tx("tx-B")],
+                    state: BatchLoadingState::Finished("cursor-2".to_string()),
+                },
+            ]),
+        });
+        let store = Arc::new(MemSnapshotStore::new());
+        let metrics = Arc::new(Metrics::new());
+        let adapter = TransactionSyncAdapter::new(
+            Arc::clone(&provider),
+            Arc::clone(&store),
+            Arc::clone(&metrics),
+        );
+
+        // Sync 1: both tx-A and tx-B are new → Added
+        let opts = make_options(make_tracked_info(NO_CURSOR));
+        let result = adapter
+            .load_changes("c1", "a1", "token", opts)
+            .await
+            .unwrap();
+
+        assert_eq!(result.changes.len(), 2, "sync-1 should emit 2 Added");
+        for change in &result.changes {
+            assert!(
+                matches!(change, TransactionChange::Added(_)),
+                "sync-1: all changes should be Added"
+            );
+        }
+
+        // Verify snapshot stored under cursor-1 includes BOTH transactions
+        let snap = store.get_stored("c1", "a1", "cursor-1").unwrap();
+        assert_eq!(snap.len(), 2, "snapshot should contain both tx-A and tx-B");
+        assert!(
+            !snap.get("tx-A").unwrap().mutable,
+            "tx-A should be stored as immutable"
+        );
+        assert!(
+            snap.get("tx-B").unwrap().mutable,
+            "tx-B should be stored as mutable"
+        );
+
+        // ── Sync 2: resume from cursor-1 ────────────────────────────────
+        let mut tracked = make_tracked_info("cursor-1");
+        tracked.incoming_cursor = "cursor-1".to_string();
+        let opts = make_options(tracked);
+        let result = adapter
+            .load_changes("c1", "a1", "token", opts)
+            .await
+            .unwrap();
+
+        // tx-A: in previous snapshot (immutable) → NOT Added again
+        // tx-B: was mutable, now immutable with same hash → no change
+        assert!(
+            result.changes.is_empty(),
+            "sync-2 should produce no changes, got: {:?}",
+            result
+                .changes
+                .iter()
+                .map(|c| match c {
+                    TransactionChange::Added(tx) => format!("Added({})", tx.id),
+                    TransactionChange::Modified(tx) => format!("Modified({})", tx.id),
+                    TransactionChange::Removed { id, .. } => format!("Removed({})", id),
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Immutable transactions that fall out of the query window (not in
+    /// the current fetch) must NOT be emitted as `Removed`.
+    #[tokio::test]
+    async fn test_immutable_tx_not_emitted_as_removed_when_out_of_window() {
+        // Previous snapshot has tx-A (immutable) + tx-B (mutable)
+        let tx_a = make_immutable_tx("tx-A");
+        let tx_b = make_tx("tx-B");
+        let mut prev_snap = Snapshot::new();
+        prev_snap.insert("tx-A".to_string(), snap_entry(&tx_a));
+        prev_snap.insert("tx-B".to_string(), snap_entry(&tx_b));
+
+        let store = Arc::new(MemSnapshotStore::with_snapshot(
+            "c1",
+            "a1",
+            "cursor-prev",
+            prev_snap,
+        ));
+
+        // Current fetch: only tx-C (new, mutable).
+        // tx-A fell out of window (immutable), tx-B disappeared (mutable → removed)
+        let provider = Arc::new(MockProvider {
+            batches: Mutex::new(vec![DataBatch {
+                transactions: vec![make_tx("tx-C")],
+                state: BatchLoadingState::Finished("cursor-out".to_string()),
+            }]),
+        });
+
+        let metrics = Arc::new(Metrics::new());
+        let adapter = TransactionSyncAdapter::new(provider, store, metrics);
+
+        let mut tracked = make_tracked_info("cursor-prev");
+        tracked.incoming_cursor = "cursor-prev".to_string();
+        let opts = make_options(tracked);
+
+        let result = adapter
+            .load_changes("c1", "a1", "token", opts)
+            .await
+            .unwrap();
+
+        let added: Vec<_> = result
+            .changes
+            .iter()
+            .filter_map(|c| match c {
+                TransactionChange::Added(tx) => Some(tx.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let removed: Vec<_> = result
+            .changes
+            .iter()
+            .filter_map(|c| match c {
+                TransactionChange::Removed { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(added, vec!["tx-C"], "tx-C should be Added");
+        assert_eq!(
+            removed,
+            vec!["tx-B"],
+            "only mutable tx-B should be Removed (not immutable tx-A)"
         );
     }
 }

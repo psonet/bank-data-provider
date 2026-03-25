@@ -9,22 +9,33 @@ use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
-use bdp_core::integration::transaction::{Hash, Snapshot, Transaction, TransactionChange};
+use bdp_core::integration::transaction::{
+    Hash, Snapshot, SnapshotEntry, Transaction, TransactionChange,
+};
+
+/// Build a [`SnapshotEntry`] for a transaction.
+fn entry_for(tx: &Transaction) -> SnapshotEntry {
+    SnapshotEntry {
+        content_hash: tx.content_hash,
+        mutable: tx.is_mutable,
+    }
+}
 
 /// Diff a previous snapshot against a current set of transactions.
 ///
-/// The previous snapshot contains only opaque content hashes — no
-/// PII or PFI data.  Transaction data is processed in-flight during
+/// The previous snapshot contains content hashes and mutability flags —
+/// no PII or PFI data. Transaction data is processed in-flight during
 /// the diff but never stored.
 ///
-/// Returns the list of changes and a new snapshot containing only the
-/// hashes of current mutable transactions.
+/// Returns the list of changes and a new snapshot containing all current
+/// transactions (mutable and immutable).
 ///
-/// Logic (per RFC-0002):
-/// 1. For each previous snapshot entry, check if the ID exists in the
-///    current fetch — detect Modified and Removed.
+/// Logic:
+/// 1. For each previous **mutable** entry, check if the ID exists in the
+///    current fetch — detect Modified and Removed. Immutable entries that
+///    fall out of the query window are silently dropped (not Removed).
 /// 2. For each current transaction not in the previous snapshot — Added.
-/// 3. Build new snapshot from current mutable transactions (hash only).
+/// 3. Build new snapshot from all current transactions (with mutability flag).
 pub fn diff(
     previous: &Snapshot,
     current_transactions: &[Transaction],
@@ -38,22 +49,20 @@ pub fn diff(
         .map(|tx| (tx.id.as_str(), (tx, tx.content_hash)))
         .collect();
 
-    // Step 1: Check each previous mutable ID against current fetch.
-    // This detects MODIFIED and REMOVED.
-    for (prev_id, prev_hash) in previous.iter() {
+    // Step 1: Check each previous entry against current fetch.
+    for (prev_id, prev_entry) in previous.iter() {
         match current_by_id.get(prev_id.as_str()) {
-            Some((tx, curr_hash)) if *curr_hash != *prev_hash => {
-                // Hash changed — content was modified.
+            Some((tx, curr_hash)) if *curr_hash != prev_entry.content_hash => {
                 changes.push(TransactionChange::Modified((*tx).clone()));
             }
-            None => {
-                // ID absent from current fetch — transaction was removed.
+            None if prev_entry.mutable => {
+                // Mutable entry absent from current fetch — truly removed.
                 changes.push(TransactionChange::Removed {
                     id: prev_id.clone(),
                     id_hash: Sha256::digest(prev_id.as_bytes()).into(),
                 });
             }
-            Some(_) => {} // Unchanged
+            _ => {} // Unchanged, or immutable entry that fell out of window
         }
     }
 
@@ -62,10 +71,7 @@ pub fn diff(
         if !previous.contains_key(&tx.id) {
             changes.push(TransactionChange::Added(tx.clone()));
         }
-        // Only mutable transactions go into the new snapshot (hash only).
-        if tx.is_mutable {
-            new_snapshot.insert(tx.id.clone(), tx.content_hash);
-        }
+        new_snapshot.insert(tx.id.clone(), entry_for(tx));
     }
 
     (changes, new_snapshot)
@@ -80,10 +86,11 @@ pub fn diff(
 ///
 /// The caller maintains `seen_ids` and `new_snapshot` across pages:
 /// - `seen_ids`: tracks which previous-snapshot IDs have been encountered.
-/// - `new_snapshot`: built incrementally from mutable transactions.
+/// - `new_snapshot`: built incrementally from all transactions.
 ///
-/// After the final page, any ID in `previous` that is **not** in `seen_ids`
-/// is a `Removed` transaction.
+/// After the final page, any **mutable** ID in `previous` that is **not**
+/// in `seen_ids` is a `Removed` transaction. Immutable entries that fall
+/// out of the query window are silently dropped.
 pub fn diff_page(
     previous: &Snapshot,
     page_transactions: Vec<Transaction>,
@@ -93,28 +100,20 @@ pub fn diff_page(
     let mut changes = Vec::new();
 
     for tx in page_transactions {
-        // Mark this ID as seen across all pages
         seen_ids.insert(tx.id.clone());
 
-        // Check previous snapshot for Added vs Modified vs unchanged
         match previous.get(&tx.id) {
             None => {
-                if tx.is_mutable {
-                    new_snapshot.insert(tx.id.clone(), tx.content_hash);
-                }
+                new_snapshot.insert(tx.id.clone(), entry_for(&tx));
                 changes.push(TransactionChange::Added(tx));
             }
-            Some(prev_hash) if *prev_hash != tx.content_hash => {
-                if tx.is_mutable {
-                    new_snapshot.insert(tx.id.clone(), tx.content_hash);
-                }
+            Some(prev_entry) if prev_entry.content_hash != tx.content_hash => {
+                new_snapshot.insert(tx.id.clone(), entry_for(&tx));
                 changes.push(TransactionChange::Modified(tx));
             }
             Some(_) => {
-                // Unchanged — still need to update snapshot for mutable txns
-                if tx.is_mutable {
-                    new_snapshot.insert(tx.id.clone(), tx.content_hash);
-                }
+                // Unchanged — still update snapshot entry
+                new_snapshot.insert(tx.id.clone(), entry_for(&tx));
             }
         }
     }
@@ -124,16 +123,17 @@ pub fn diff_page(
 
 /// Compute `Removed` changes after all pages have been processed.
 ///
-/// Any ID in the previous snapshot that was never seen across all pages
-/// is a removed transaction. Only the transaction ID is available —
-/// the snapshot stores hashes, not full transaction data.
+/// Only **mutable** entries in the previous snapshot that were never seen
+/// across all pages are considered removed. Immutable entries that fall
+/// out of the query window are silently dropped — they are permanent in
+/// the commitment tree and should not generate `Removed` events.
 ///
 /// Call this once after the final page of [`diff_page()`].
 pub fn diff_removed(previous: &Snapshot, seen_ids: &HashSet<String>) -> Vec<TransactionChange> {
     previous
-        .keys()
-        .filter(|id| !seen_ids.contains(id.as_str()))
-        .map(|id| TransactionChange::Removed {
+        .iter()
+        .filter(|(id, entry)| entry.mutable && !seen_ids.contains(id.as_str()))
+        .map(|(id, _)| TransactionChange::Removed {
             id: id.clone(),
             id_hash: Sha256::digest(id.as_bytes()).into(),
         })
@@ -161,6 +161,14 @@ mod tests {
         Utc.with_ymd_and_hms(2024, 1, 15, 14, 0, 0)
             .single()
             .unwrap()
+    }
+
+    /// Build a snapshot entry from a transaction (mirrors `entry_for` in production code).
+    fn snap_entry(tx: &Transaction) -> SnapshotEntry {
+        SnapshotEntry {
+            content_hash: tx.content_hash,
+            mutable: tx.is_mutable,
+        }
     }
 
     fn make_tx(id: &str, name: &str, amount_base: u64, is_mutable: bool) -> Transaction {
@@ -338,8 +346,9 @@ mod tests {
         assert!(changes
             .iter()
             .all(|c| matches!(c, TransactionChange::Added(_))));
-        assert_eq!(new_snapshot.len(), 1);
+        assert_eq!(new_snapshot.len(), 2);
         assert!(new_snapshot.contains_key("tx-1"));
+        assert!(new_snapshot.contains_key("tx-2"));
     }
 
     #[test]
@@ -347,8 +356,8 @@ mod tests {
         let mut previous = Snapshot::new();
         let tx1 = make_tx("tx-1", "Coffee", 5, true);
         let tx2 = make_tx("tx-2", "Lunch", 15, true);
-        previous.insert("tx-1".to_string(), tx1.content_hash);
-        previous.insert("tx-2".to_string(), tx2.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx1));
+        previous.insert("tx-2".to_string(), snap_entry(&tx2));
 
         let (changes, new_snapshot) = diff(&previous, &[]);
 
@@ -363,7 +372,7 @@ mod tests {
     fn test_diff_unchanged_no_changes() {
         let tx = make_tx("tx-1", "Coffee", 5, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx));
 
         let (changes, new_snapshot) = diff(&previous, &[tx]);
 
@@ -379,8 +388,8 @@ mod tests {
         let tx1_old = make_tx("tx-1", "Coffee", 5, true);
         let tx2 = make_tx("tx-2", "Lunch", 15, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx1_old.content_hash);
-        previous.insert("tx-2".to_string(), tx2.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx1_old));
+        previous.insert("tx-2".to_string(), snap_entry(&tx2));
 
         let tx1_new = make_tx("tx-1", "Coffee", 10, true);
         let tx3 = make_tx("tx-3", "Dinner", 25, false);
@@ -404,11 +413,12 @@ mod tests {
         assert_eq!(removed_count, 1, "tx-2 should be Removed");
         assert_eq!(added_count, 1, "tx-3 should be Added");
 
-        assert_eq!(new_snapshot.len(), 1);
+        assert_eq!(new_snapshot.len(), 2);
         assert!(new_snapshot.contains_key("tx-1"));
+        assert!(new_snapshot.contains_key("tx-3"));
         assert!(
-            !new_snapshot.contains_key("tx-3"),
-            "Immutable tx-3 should not be in snapshot"
+            !new_snapshot.get("tx-3").unwrap().mutable,
+            "Immutable tx-3 should be stored with mutable=false"
         );
     }
 
@@ -416,16 +426,17 @@ mod tests {
     fn test_diff_mutable_to_immutable_transition() {
         let tx1_old = make_tx("tx-1", "Coffee", 5, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx1_old.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx1_old));
 
         let tx1_now = make_tx("tx-1", "Coffee", 5, false);
 
         let (changes, new_snapshot) = diff(&previous, &[tx1_now]);
 
         assert!(changes.is_empty());
+        assert_eq!(new_snapshot.len(), 1);
         assert!(
-            new_snapshot.is_empty(),
-            "Immutable transaction should not be in snapshot"
+            !new_snapshot.get("tx-1").unwrap().mutable,
+            "Transaction that became immutable should be stored with mutable=false"
         );
     }
 
@@ -433,7 +444,7 @@ mod tests {
     fn test_diff_modified_carries_current_only() {
         let tx_old = make_tx("tx-1", "Coffee", 5, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx_old.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx_old));
 
         let tx_new = make_tx("tx-1", "Coffee Updated", 10, true);
 
@@ -454,7 +465,7 @@ mod tests {
     fn test_diff_removed_carries_id_only() {
         let tx = make_tx("tx-1", "Coffee", 5, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx));
 
         let (changes, _) = diff(&previous, &[]);
 
@@ -486,8 +497,9 @@ mod tests {
         assert!(changes
             .iter()
             .all(|c| matches!(c, TransactionChange::Added(_))));
-        assert_eq!(new_snapshot.len(), 1);
+        assert_eq!(new_snapshot.len(), 2);
         assert!(new_snapshot.contains_key("tx-1"));
+        assert!(new_snapshot.contains_key("tx-2"));
         assert_eq!(seen_ids.len(), 2);
     }
 
@@ -495,7 +507,7 @@ mod tests {
     fn test_diff_page_detects_modified() {
         let tx_old = make_tx("tx-1", "Coffee", 5, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx_old.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx_old));
 
         let mut seen_ids = HashSet::new();
         let mut new_snapshot = Snapshot::new();
@@ -513,7 +525,7 @@ mod tests {
     fn test_diff_page_unchanged_no_changes() {
         let tx = make_tx("tx-1", "Coffee", 5, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx));
 
         let mut seen_ids = HashSet::new();
         let mut new_snapshot = Snapshot::new();
@@ -530,8 +542,8 @@ mod tests {
         let mut previous = Snapshot::new();
         let tx1 = make_tx("tx-1", "Coffee", 5, true);
         let tx2 = make_tx("tx-2", "Lunch", 15, true);
-        previous.insert("tx-1".to_string(), tx1.content_hash);
-        previous.insert("tx-2".to_string(), tx2.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx1));
+        previous.insert("tx-2".to_string(), snap_entry(&tx2));
 
         let mut seen_ids = HashSet::new();
         seen_ids.insert("tx-1".to_string());
@@ -549,7 +561,7 @@ mod tests {
     fn test_diff_removed_empty_when_all_seen() {
         let mut previous = Snapshot::new();
         let tx = make_tx("tx-1", "Coffee", 5, true);
-        previous.insert("tx-1".to_string(), tx.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx));
 
         let mut seen_ids = HashSet::new();
         seen_ids.insert("tx-1".to_string());
@@ -563,8 +575,8 @@ mod tests {
         let tx1_old = make_tx("tx-1", "Coffee", 5, true);
         let tx2 = make_tx("tx-2", "Lunch", 15, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx1_old.content_hash);
-        previous.insert("tx-2".to_string(), tx2.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx1_old));
+        previous.insert("tx-2".to_string(), snap_entry(&tx2));
 
         let mut seen_ids = HashSet::new();
         let mut new_snapshot = Snapshot::new();
@@ -602,10 +614,14 @@ mod tests {
             other => panic!("Expected Removed, got {:?}", other),
         }
 
-        assert_eq!(new_snapshot.len(), 2);
+        assert_eq!(new_snapshot.len(), 3);
         assert!(new_snapshot.contains_key("tx-1"));
         assert!(new_snapshot.contains_key("tx-3"));
-        assert!(!new_snapshot.contains_key("tx-4"));
+        assert!(new_snapshot.contains_key("tx-4"));
+        assert!(
+            !new_snapshot.get("tx-4").unwrap().mutable,
+            "Immutable tx-4 should be stored with mutable=false"
+        );
     }
 
     // ── Equivalence Tests: diff() vs diff_page() + diff_removed() ───────
@@ -657,8 +673,8 @@ mod tests {
         let mut previous = Snapshot::new();
         let tx1 = make_tx("tx-1", "Coffee", 5, true);
         let tx2 = make_tx("tx-2", "Lunch", 15, true);
-        previous.insert("tx-1".to_string(), tx1.content_hash);
-        previous.insert("tx-2".to_string(), tx2.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx1));
+        previous.insert("tx-2".to_string(), snap_entry(&tx2));
 
         let (batch_changes, batch_snap) = diff(&previous, &[]);
         let (stream_changes, stream_snap) = streaming_diff_all(&previous, vec![]);
@@ -675,8 +691,8 @@ mod tests {
         let tx1_old = make_tx("tx-1", "Coffee", 5, true);
         let tx2 = make_tx("tx-2", "Lunch", 15, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx1_old.content_hash);
-        previous.insert("tx-2".to_string(), tx2.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx1_old));
+        previous.insert("tx-2".to_string(), snap_entry(&tx2));
 
         let tx1_new = make_tx("tx-1", "Coffee", 10, true);
         let tx3 = make_tx("tx-3", "Dinner", 25, false);
@@ -696,7 +712,7 @@ mod tests {
     fn test_equivalence_mutable_to_immutable() {
         let tx1_old = make_tx("tx-1", "Coffee", 5, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx1_old.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx1_old));
 
         let tx1_now = make_tx("tx-1", "Coffee", 5, false);
 
@@ -714,7 +730,7 @@ mod tests {
     fn test_equivalence_unchanged() {
         let tx = make_tx("tx-1", "Coffee", 5, true);
         let mut previous = Snapshot::new();
-        previous.insert("tx-1".to_string(), tx.content_hash);
+        previous.insert("tx-1".to_string(), snap_entry(&tx));
 
         let (batch_changes, batch_snap) = diff(&previous, &[tx.clone()]);
         let (stream_changes, stream_snap) = streaming_diff_all(&previous, vec![tx]);
