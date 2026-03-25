@@ -443,6 +443,7 @@ where
             // 3. Check feature flag (after status guard, before provider call)
             if !record.features.contains(&ConsentFeature::Extension) {
                 info!(consent_id, "Consent does not have Extension feature");
+                // TODO: Should we call recover here to extend consent via reauthorization?
                 return Err(DomainError::ConsentFeatureNotSupported {
                     consent_id: consent_id.to_string(),
                     feature: "Extension".to_string(),
