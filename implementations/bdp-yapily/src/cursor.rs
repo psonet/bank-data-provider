@@ -6,22 +6,24 @@ use sha2::Sha256;
 
 // In production, load from config/env.
 const PREFIX: &[u8] = b"bdp-yapily-prefix:";
-const DATA_SIZE: usize = 24;
+const DATA_SIZE: usize = 28;
 const HMAC_SIZE: usize = 16;
 const CURSOR_SIZE: usize = DATA_SIZE + HMAC_SIZE;
 
-/// Compact binary cursor — 40 bytes total, ~54 chars base64url.
+/// Compact binary cursor — 44 bytes total, ~60 chars base58.
 ///
 /// Layout:
 ///   [0..8)   scope_hash     u64 LE - hash(consent_id || account_id)
 ///   [8..16)  oldest_mutable i64 LE - oldest mutable transaction start; 0 = none
 ///   [16..24) end_timestamp  i64 LE - end of period timestamp
-///   [24..40) hmac          [u8;16] - truncated HMAC-SHA256
+///   [24..28) sequence       u32 LE - monotonic sync counter (prevents cursor collisions)
+///   [28..44) hmac          [u8;16] - truncated HMAC-SHA256
 #[derive(Debug, Clone)]
 pub struct CursorState {
     pub scope_hash: u64,
     pub oldest_mutable_tx: Option<DateTime<Utc>>,
     pub end_timestamp: DateTime<Utc>,
+    pub sequence: u32,
 }
 
 impl CursorState {
@@ -29,11 +31,13 @@ impl CursorState {
         scope_hash: u64,
         oldest_mutable_tx: Option<DateTime<Utc>>,
         end_timestamp: DateTime<Utc>,
+        sequence: u32,
     ) -> Self {
         Self {
             scope_hash,
             oldest_mutable_tx,
             end_timestamp,
+            sequence,
         }
     }
     pub fn new_from_consent(
@@ -41,10 +45,11 @@ impl CursorState {
         account_id: &str,
         oldest_mutable_tx: Option<DateTime<Utc>>,
         end_timestamp: DateTime<Utc>,
+        sequence: u32,
     ) -> Self {
         let scope_hash = compute_scope_hash(consent_id, account_id);
 
-        Self::new(scope_hash, oldest_mutable_tx, end_timestamp)
+        Self::new(scope_hash, oldest_mutable_tx, end_timestamp, sequence)
     }
 
     pub fn validate_scope(&self, consent_id: &str, account_id: &str) -> bool {
@@ -61,6 +66,7 @@ impl CursorState {
         buf[0..8].copy_from_slice(&self.scope_hash.to_le_bytes());
         buf[8..16].copy_from_slice(&oldest_mutable_tx_ts.to_le_bytes());
         buf[16..24].copy_from_slice(&self.end_timestamp.timestamp().to_le_bytes());
+        buf[24..28].copy_from_slice(&self.sequence.to_le_bytes());
 
         let mut mac = Hmac::<Sha256>::new_from_slice(PREFIX).expect("valid HMAC key");
         mac.update(&buf[..DATA_SIZE]);
@@ -90,6 +96,7 @@ impl CursorState {
         let scope_hash = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let oldest_mutable_tx_ts = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let end_timestamp_ts = i64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let sequence = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
 
         let end_timestamp = Utc
             .timestamp_opt(end_timestamp_ts, 0)
@@ -105,6 +112,7 @@ impl CursorState {
             scope_hash,
             oldest_mutable_tx,
             end_timestamp,
+            sequence,
         })
     }
 }
@@ -158,12 +166,12 @@ mod tests {
     fn roundtrip() {
         let ts = Utc.timestamp_opt(1671234567, 0).single().unwrap();
 
-        let state = CursorState::new_from_consent("consent-123", "acc-456", Some(ts), ts);
+        let state = CursorState::new_from_consent("consent-123", "acc-456", Some(ts), ts, 0);
 
         let encoded = state.encode();
 
         assert!(
-            encoded.len() <= 56,
+            encoded.len() <= 64,
             "cursor should be compact: {} chars",
             encoded.len()
         );
@@ -173,6 +181,35 @@ mod tests {
         assert_eq!(decoded.scope_hash, state.scope_hash);
         assert_eq!(decoded.oldest_mutable_tx, state.oldest_mutable_tx);
         assert_eq!(decoded.end_timestamp, state.end_timestamp);
+        assert_eq!(decoded.sequence, state.sequence);
+    }
+
+    #[test]
+    fn roundtrip_with_sequence() {
+        let ts = Utc.timestamp_opt(1671234567, 0).single().unwrap();
+
+        let state = CursorState::new_from_consent("consent-123", "acc-456", Some(ts), ts, 42);
+
+        let encoded = state.encode();
+        let decoded = CursorState::decode(&encoded).unwrap();
+
+        assert_eq!(decoded.sequence, 42);
+        assert_eq!(decoded.scope_hash, state.scope_hash);
+        assert_eq!(decoded.oldest_mutable_tx, state.oldest_mutable_tx);
+        assert_eq!(decoded.end_timestamp, state.end_timestamp);
+    }
+
+    #[test]
+    fn different_sequence_produces_different_cursor() {
+        let ts = Utc.timestamp_opt(1671234567, 0).single().unwrap();
+
+        let cursor_a = CursorState::new_from_consent("c-1", "a-1", Some(ts), ts, 0).encode();
+        let cursor_b = CursorState::new_from_consent("c-1", "a-1", Some(ts), ts, 1).encode();
+
+        assert_ne!(
+            cursor_a, cursor_b,
+            "cursors with different sequences must produce different encoded strings"
+        );
     }
 
     #[test]
@@ -182,6 +219,7 @@ mod tests {
             scope_hash: 42,
             oldest_mutable_tx: None,
             end_timestamp: Utc::now(),
+            sequence: 0,
         };
         let mut encoded = state.encode();
         unsafe {

@@ -70,6 +70,25 @@ pub trait ConsentStore<D: Clone + Send + Sync + Debug>: Send + Sync {
     ) -> impl Future<Output = Result<Option<ConsentRecord<D>>, DomainError>> + Send
     where
         F: Fn(&ConsentRecord<D>) -> bool + Send + Sync;
+
+    /// Store a provider-specific reference that maps to a consent ID.
+    ///
+    /// Used by providers to register a lookup key (e.g. Yapily's
+    /// `consent_request_id`, Plaid's `item_id`) for O(1) retrieval
+    /// in callback/webhook handlers via [`get_by_provider_ref`].
+    fn set_provider_ref(
+        &self,
+        provider_ref: &str,
+        consent_id: &str,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Retrieve a consent record by a provider-specific reference.
+    ///
+    /// Returns `None` if no mapping exists for the given reference.
+    fn get_by_provider_ref(
+        &self,
+        provider_ref: &str,
+    ) -> impl Future<Output = Result<Option<ConsentRecord<D>>, DomainError>> + Send;
 }
 
 // ── ConsentService ──────────────────────────────────────────────────────────
@@ -205,6 +224,13 @@ where
 
         self.store.save(record).await?;
 
+        // Store provider-specific reference for O(1) callback lookup.
+        if let Some(ref provider_ref) = init_result.provider_ref {
+            self.store
+                .set_provider_ref(provider_ref, &consent_id)
+                .await?;
+        }
+
         info!(consent_id, bank_id, installation_id, "Consent initialized");
 
         Ok(init_result)
@@ -271,24 +297,20 @@ where
             }
         })?;
 
-        // 2. Validate status
-        if record.status != ConsentRecordStatus::Authorized {
-            warn!(consent_id, status = ?record.status, "Cannot revoke consent in current status");
-            return Err(DomainError::InvalidConsentStatus {
-                consent_id: consent_id.to_string(),
-                status: record_status_to_domain(&record.status),
-            });
+        if record.status != ConsentRecordStatus::Revoked {
+            // 2. Revoke at provider only in Authorized state
+            if record.status == ConsentRecordStatus::Authorized {
+                self.provider.revoke(&record.provider_data).await?;
+            }
+
+            // 3. Update local status
+            record.status = ConsentRecordStatus::Revoked;
+            record.updated_at = Utc::now();
+            self.store.update(record).await?;
+            info!(consent_id, "Consent revoked");
+        } else {
+            info!(consent_id, "Consent already revoked, ignore request");
         }
-
-        // 3. Revoke at provider
-        self.provider.revoke(&record.provider_data).await?;
-
-        // 4. Update local status
-        record.status = ConsentRecordStatus::Revoked;
-        record.updated_at = Utc::now();
-        self.store.update(record).await?;
-
-        info!(consent_id, "Consent revoked");
 
         Ok(consent_id.to_string())
     }
@@ -417,6 +439,7 @@ where
             // 3. Check feature flag (after status guard, before provider call)
             if !record.features.contains(&ConsentFeature::Extension) {
                 info!(consent_id, "Consent does not have Extension feature");
+                // TODO: Should we call recover here to extend consent via reauthorization?
                 return Err(DomainError::ConsentFeatureNotSupported {
                     consent_id: consent_id.to_string(),
                     feature: "Extension".to_string(),
@@ -725,6 +748,21 @@ mod tests {
         {
             let records = self.records.read().await;
             Ok(records.iter().find(|r| predicate(r)).cloned())
+        }
+
+        async fn set_provider_ref(
+            &self,
+            _provider_ref: &str,
+            _consent_id: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn get_by_provider_ref(
+            &self,
+            _provider_ref: &str,
+        ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
+            Ok(None)
         }
     }
 
@@ -1296,6 +1334,21 @@ mod tests {
         {
             Ok(None)
         }
+
+        async fn set_provider_ref(
+            &self,
+            _provider_ref: &str,
+            _consent_id: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn get_by_provider_ref(
+            &self,
+            _provider_ref: &str,
+        ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
+            Ok(None)
+        }
     }
 
     fn make_record(status: ConsentRecordStatus) -> ConsentRecord<TestProviderData> {
@@ -1546,6 +1599,7 @@ mod tests {
             authorization_url: "https://bank.example.com/auth".to_string(),
             authorization_url_expires_at: None,
             features: vec![],
+            provider_ref: None,
         };
         let store = Arc::new(MockStore::empty());
         let service = ConsentServiceOrchestrator::new(

@@ -265,10 +265,16 @@ where
         // 4. Mark as Authorized and record reconfirmation timestamp.
         let consent_id = record.consent_id.clone();
         let redirect_url = Some(record.redirect_url.clone());
+        let item_id = record.provider_data.item_id.clone();
         record.status = ConsentRecordStatus::Authorized;
         record.updated_at = Utc::now();
         record.provider_data.last_confirmed_at = Some(Utc::now());
         self.store.update(record).await?;
+
+        // Register item_id → consent_id for O(1) webhook lookup.
+        if let Some(ref item_id) = item_id {
+            self.store.set_provider_ref(item_id, &consent_id).await?;
+        }
 
         info!(%consent_id, "Plaid consent authorized via callback");
 
@@ -366,10 +372,12 @@ mod tests {
         let backend = InMemoryBackend::open(&[
             NamespaceConfig::new("consent_records"),
             NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
         ]);
         ConsentStoreKv::new(
             backend.namespace("consent_records"),
             backend.namespace("pending_index"),
+            backend.namespace("provider_ref_index"),
         )
     }
 

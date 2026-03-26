@@ -329,6 +329,7 @@ impl ConsentIntegration for PlaidIntegration {
                     authorization_url,
                     authorization_url_expires_at: Some(response.expiration),
                     features,
+                    provider_ref: None, // Plaid's item_id is set during callback
                 },
                 provider_data,
             ))

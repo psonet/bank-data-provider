@@ -57,7 +57,7 @@ impl<S: KvStore> SnapshotStore for SnapshotStoreKv<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bdp_integration::transaction::{Transaction, TransactionStatus, NO_CURSOR};
+    use bdp_integration::transaction::{SnapshotEntry, Transaction, TransactionStatus, NO_CURSOR};
     use bdp_integration::types::{Currency, Money};
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::InMemoryBackend;
@@ -91,7 +91,15 @@ mod tests {
 
     fn make_snapshot(txs: &[Transaction]) -> Snapshot {
         txs.iter()
-            .map(|tx| (tx.id.clone(), tx.content_hash))
+            .map(|tx| {
+                (
+                    tx.id.clone(),
+                    SnapshotEntry {
+                        content_hash: tx.content_hash,
+                        mutable: tx.is_mutable,
+                    },
+                )
+            })
             .collect()
     }
 
