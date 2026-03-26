@@ -297,24 +297,20 @@ where
             }
         })?;
 
-        // 2. Validate status
-        if record.status != ConsentRecordStatus::Authorized {
-            warn!(consent_id, status = ?record.status, "Cannot revoke consent in current status");
-            return Err(DomainError::InvalidConsentStatus {
-                consent_id: consent_id.to_string(),
-                status: record_status_to_domain(&record.status),
-            });
+        if record.status != ConsentRecordStatus::Revoked {
+            // 2. Revoke at provider only in Authorized state
+            if record.status == ConsentRecordStatus::Authorized {
+                self.provider.revoke(&record.provider_data).await?;
+            }
+
+            // 3. Update local status
+            record.status = ConsentRecordStatus::Revoked;
+            record.updated_at = Utc::now();
+            self.store.update(record).await?;
+            info!(consent_id, "Consent revoked");
+        } else {
+            info!(consent_id, "Consent already revoked, ignore request");
         }
-
-        // 3. Revoke at provider
-        self.provider.revoke(&record.provider_data).await?;
-
-        // 4. Update local status
-        record.status = ConsentRecordStatus::Revoked;
-        record.updated_at = Utc::now();
-        self.store.update(record).await?;
-
-        info!(consent_id, "Consent revoked");
 
         Ok(consent_id.to_string())
     }

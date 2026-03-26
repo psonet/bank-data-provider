@@ -1054,7 +1054,9 @@ fn map_yapily_status(
         | Some(AuthorisationStatus::PreAuthorized) => {
             (ConsentRecordStatus::AwaitingAuthorization, None)
         }
-        Some(AuthorisationStatus::AwaitingReAuthorization) => (ConsentRecordStatus::ReauthenticationRequired, None),
+        Some(AuthorisationStatus::AwaitingReAuthorization) => {
+            (ConsentRecordStatus::ReauthenticationRequired, None)
+        }
         Some(AuthorisationStatus::Revoked) => (ConsentRecordStatus::Revoked, None),
         Some(AuthorisationStatus::Rejected) => (
             ConsentRecordStatus::Error,
@@ -1064,7 +1066,9 @@ fn map_yapily_status(
             ConsentRecordStatus::Error,
             Some("Authorization failed at institution".into()),
         ),
-        Some(AuthorisationStatus::Expired) | Some(AuthorisationStatus::Consumed) => (ConsentRecordStatus::Expired, None),
+        Some(AuthorisationStatus::Expired) | Some(AuthorisationStatus::Consumed) => {
+            (ConsentRecordStatus::Expired, None)
+        }
         Some(AuthorisationStatus::Invalid) | Some(AuthorisationStatus::Unknown) | None => (
             ConsentRecordStatus::Error,
             Some("Unknown or invalid status from provider".into()),
