@@ -78,7 +78,7 @@ pub(crate) fn api_to_domain(tx: &client::Transaction) -> anyhow::Result<Transact
         client::TransactionStatus::Pending => TransactionStatus::TransactionStatusPending,
     };
 
-    let amount = Money::from_f64(tx.amount.abs(), &tx.currency)?;
+    let amount: Money = (tx.amount.abs(), tx.currency.clone()).try_into()?;
 
     Ok(Transaction::new(
         tx.id.clone(),

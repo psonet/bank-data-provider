@@ -808,8 +808,9 @@ pub(crate) fn plaid_transaction_to_domain(
         .or(tx.unofficial_currency_code.as_deref())
         .unwrap_or("USD");
 
-    let amount = Money::from_f64(tx.amount.abs(), currency_code)
-        .map_err(|e| DomainError::Internal {
+    let amount: Money = (tx.amount.abs(), currency_code.to_owned())
+        .try_into()
+        .map_err(|e: anyhow::Error| DomainError::Internal {
             message: format!("Failed to parse transaction amount: {e}"),
         })?;
 
