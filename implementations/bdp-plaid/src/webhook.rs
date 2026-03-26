@@ -608,8 +608,6 @@ where
 mod tests {
     use super::*;
 
-    use std::collections::HashMap;
-
     use chrono::Utc;
     use p256::ecdsa::SigningKey as P256SigningKey;
     use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -680,6 +678,8 @@ mod tests {
             },
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

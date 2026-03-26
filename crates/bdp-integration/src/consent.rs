@@ -199,6 +199,16 @@ pub struct ConsentRecord<D: Clone> {
     /// Consent expiration timestamp, if known.
     #[cfg_attr(feature = "serde", serde(default))]
     pub expires_at: Option<DateTime<Utc>>,
+    /// When the authorization URL expires. Set during initialization from
+    /// [`ConsentInitResult::authorization_url_expires_at`]. Used to allow
+    /// creating a new consent when the pending consent's URL has expired.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub authorization_url_expires_at: Option<DateTime<Utc>>,
+    /// Provider-specific reference key stored in the provider_ref index.
+    /// Populated from [`ConsentInitResult::provider_ref`] during initialization.
+    /// Stored here so the index entry can be cleaned up when the consent expires.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub provider_ref: Option<String>,
     /// When this consent was created.
     pub created_at: DateTime<Utc>,
     /// When this consent was last updated.
