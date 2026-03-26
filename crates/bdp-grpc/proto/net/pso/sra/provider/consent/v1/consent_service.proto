@@ -95,7 +95,7 @@ message InitializeConsentRequest {
   string bank_id = 1;
   // Installation identifier — opaque ID segregating consents per app installation.
   string installation_id = 2;
-  // Customer locale.
+  // Locale.
   net.pso.sra.provider.common.v1.Locale locale = 3;
   // Redirect URL.
   string redirect_url = 4;
@@ -139,7 +139,7 @@ message RevokeConsentResponse {
 message RecoverConsentRequest {
   // Internal provider-specific consent ID
   string consent_id = 1;
-  // Customer locale for the re-authentication flow
+  // Locale for the re-authentication flow
   net.pso.sra.provider.common.v1.Locale locale = 2;
 }
 

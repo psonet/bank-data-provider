@@ -211,6 +211,13 @@ where
             None => Ok(None),
         }
     }
+
+    async fn delete_provider_ref(&self, provider_ref: &str) -> Result<(), DomainError> {
+        self.provider_ref_index
+            .delete(provider_ref.as_bytes())
+            .await
+            .map_err(kv_to_domain)
+    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
@@ -248,6 +255,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         }
     }
 
@@ -370,6 +379,61 @@ mod tests {
             .await
             .unwrap();
         assert!(not_found.is_none());
+    }
+
+    /// Verifies that creating a new consent for the same (installation_id, bank_id)
+    /// succeeds when the previous consent has been transitioned to a terminal state.
+    #[tokio::test]
+    async fn test_new_consent_allowed_after_terminal_states() {
+        for terminal_status in [
+            ConsentRecordStatus::Authorized,
+            ConsentRecordStatus::Expired,
+            ConsentRecordStatus::Revoked,
+            ConsentRecordStatus::Error,
+            ConsentRecordStatus::ReauthenticationRequired,
+        ] {
+            let store = make_store();
+
+            // 1. Save the first consent as AwaitingAuthorization
+            let record = make_record("c-old", "installation-1", "bank-1");
+            store.save(record).await.unwrap();
+
+            // Verify the pending index entry exists
+            let found: Option<ConsentRecord<TestProviderData>> = store
+                .find_pending_by_installation_and_bank("installation-1", "bank-1")
+                .await
+                .unwrap();
+            assert!(found.is_some(), "pending index should contain old consent");
+
+            // 2. Transition to terminal state
+            let mut updated: ConsentRecord<TestProviderData> =
+                store.get_by_id("c-old").await.unwrap().unwrap();
+            updated.status = terminal_status.clone();
+            store.update(updated).await.unwrap();
+
+            // 3. Verify the pending check returns None
+            let result: Option<ConsentRecord<TestProviderData>> = store
+                .find_pending_by_installation_and_bank("installation-1", "bank-1")
+                .await
+                .unwrap();
+            assert!(
+                result.is_none(),
+                "pending check should return None for status {:?}",
+                terminal_status,
+            );
+
+            // 4. Save a new consent for the same (installation_id, bank_id)
+            let new_record = make_record("c-new", "installation-1", "bank-1");
+            store.save(new_record).await.unwrap();
+
+            // 5. Verify the new consent is now pending
+            let found: Option<ConsentRecord<TestProviderData>> = store
+                .find_pending_by_installation_and_bank("installation-1", "bank-1")
+                .await
+                .unwrap();
+            assert!(found.is_some(), "new consent should be found as pending");
+            assert_eq!(found.unwrap().consent_id, "c-new");
+        }
     }
 
     #[tokio::test]

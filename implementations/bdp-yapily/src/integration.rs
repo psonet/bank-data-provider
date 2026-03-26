@@ -585,13 +585,11 @@ impl ConsentIntegration for YapilyIntegration {
         provider_data: &YapilyProviderData,
         _locale: &str,
     ) -> Result<ConsentRecoverResult, DomainError> {
-        let consent_token =
-            provider_data
-                .consent_token
-                .as_deref()
-                .ok_or_else(|| DomainError::ConsentTokenUnavailable {
-                    consent_id: provider_data.application_user_id.clone(),
-                })?;
+        let consent_token = provider_data.consent_token.as_deref().ok_or_else(|| {
+            DomainError::ConsentTokenUnavailable {
+                consent_id: provider_data.application_user_id.clone(),
+            }
+        })?;
 
         let result = self
             .client
@@ -1325,6 +1323,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: Some(Utc::now() + chrono::Duration::seconds(300)),
+            provider_ref: None,
         };
         store.save(existing).await.unwrap();
 
@@ -1339,6 +1339,128 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, DomainError::PendingConsentExists { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_allowed_when_pending_url_expired() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        // Pre-populate a pending consent with an expired authorization URL
+        let existing = ConsentRecord {
+            consent_id: "expired-pending".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::AwaitingAuthorization,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "uuid".to_string(),
+                yapily_consent_request_id: Some("old-request-id".to_string()),
+                yapily_consent_id: None,
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: None,
+                oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
+            },
+            created_at: Utc::now() - chrono::Duration::seconds(600),
+            updated_at: Utc::now() - chrono::Duration::seconds(600),
+            features: vec![],
+            expires_at: None,
+            authorization_url_expires_at: Some(Utc::now() - chrono::Duration::seconds(60)),
+            provider_ref: Some("old-request-id".to_string()),
+        };
+        store.save(existing).await.unwrap();
+
+        let consent_request_id = "22222222-3333-4444-5555-666666666666";
+        let user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        mock_hosted_consent_request(
+            &server,
+            consent_request_id,
+            user_id,
+            "https://hosted.yapily.com/consent?authToken=new",
+        )
+        .await;
+
+        let result = consent_service
+            .initialize_consent(
+                "bank-1",
+                "installation-1",
+                "https://example.com/callback",
+                "",
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "should allow new consent when pending URL expired, got: {:?}",
+            result.unwrap_err(),
+        );
+
+        // Old consent should be transitioned to Expired
+        let old: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("expired-pending").await.unwrap().unwrap();
+        assert_eq!(old.status, ConsentRecordStatus::Expired);
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_allowed_when_existing_not_pending() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        // Pre-populate an expired consent for the same (installation_id, bank_id)
+        let existing = ConsentRecord {
+            consent_id: "old-expired".to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Expired,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "uuid".to_string(),
+                yapily_consent_request_id: None,
+                yapily_consent_id: None,
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: None,
+                oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            features: vec![],
+            expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
+        };
+        store.save(existing).await.unwrap();
+
+        let consent_request_id = "33333333-4444-5555-6666-777777777777";
+        let user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        mock_hosted_consent_request(
+            &server,
+            consent_request_id,
+            user_id,
+            "https://hosted.yapily.com/consent?authToken=new2",
+        )
+        .await;
+
+        let result = consent_service
+            .initialize_consent(
+                "bank-1",
+                "installation-1",
+                "https://example.com/callback",
+                "",
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "should allow new consent when existing consent is Expired"
+        );
     }
 
     // ── GetConsent Tests ─────────────────────────────────────────────────
@@ -1371,6 +1493,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         };
         store.save(record).await.unwrap();
 
@@ -1491,6 +1615,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         };
         store.save(record).await.unwrap();
 
@@ -1533,6 +1659,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         };
         store.save(record).await.unwrap();
 
@@ -2028,6 +2156,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         };
         store.save(record).await.unwrap();
 
@@ -2073,6 +2203,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         };
         store.save(record).await.unwrap();
 
@@ -2123,6 +2255,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         };
         store.save(record).await.unwrap();
 
@@ -2181,6 +2315,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         };
         store.save(record).await.unwrap();
 
@@ -2237,6 +2373,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         };
         store.save(record).await.unwrap();
 
@@ -2286,6 +2424,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         };
         store.save(record).await.unwrap();
 
@@ -2357,7 +2497,10 @@ mod tests {
             .await;
     }
 
-    fn expired_consent_record(consent_id: &str, consent_token: Option<&str>) -> ConsentRecord<YapilyProviderData> {
+    fn expired_consent_record(
+        consent_id: &str,
+        consent_token: Option<&str>,
+    ) -> ConsentRecord<YapilyProviderData> {
         ConsentRecord {
             consent_id: consent_id.to_string(),
             bank_id: "bank-1".to_string(),
@@ -2381,6 +2524,8 @@ mod tests {
             updated_at: Utc::now(),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
         }
     }
 
@@ -2407,11 +2552,8 @@ mod tests {
             "https://bank.example.com/reauth?consent=abc"
         );
 
-        let stored: ConsentRecord<YapilyProviderData> = store
-            .get_by_id("test-recover-1")
-            .await
-            .unwrap()
-            .unwrap();
+        let stored: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("test-recover-1").await.unwrap().unwrap();
         assert_eq!(stored.status, ConsentRecordStatus::AwaitingAuthorization);
     }
 

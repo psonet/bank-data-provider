@@ -89,6 +89,15 @@ pub trait ConsentStore<D: Clone + Send + Sync + Debug>: Send + Sync {
         &self,
         provider_ref: &str,
     ) -> impl Future<Output = Result<Option<ConsentRecord<D>>, DomainError>> + Send;
+
+    /// Delete a provider-specific reference from the index.
+    ///
+    /// Called when a consent is expired or cleaned up so that stale
+    /// references do not accumulate.
+    fn delete_provider_ref(
+        &self,
+        provider_ref: &str,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
 }
 
 // ── ConsentService ──────────────────────────────────────────────────────────
@@ -186,17 +195,41 @@ where
         info!(bank_id, installation_id, "Initializing consent");
 
         // 1. Check for duplicate pending consent
-        if self
+        if let Some(mut pending) = self
             .store
             .find_pending_by_installation_and_bank(installation_id, bank_id)
             .await?
-            .is_some()
         {
-            warn!(bank_id, installation_id, "Pending consent already exists");
-            return Err(DomainError::PendingConsentExists {
-                installation_id: installation_id.to_string(),
-                bank_id: bank_id.to_string(),
-            });
+            // If the authorization URL has expired (or was never set), the user
+            // can no longer complete this consent. Transition it to Expired and
+            // allow creating a new one.
+            let url_expired = pending
+                .authorization_url_expires_at
+                .map_or(true, |expires_at| expires_at < Utc::now());
+
+            if !url_expired {
+                warn!(bank_id, installation_id, "Pending consent already exists");
+                return Err(DomainError::PendingConsentExists {
+                    installation_id: installation_id.to_string(),
+                    bank_id: bank_id.to_string(),
+                });
+            }
+
+            info!(
+                bank_id,
+                installation_id,
+                expired_consent_id = %pending.consent_id,
+                "Pending consent has expired authorization URL, transitioning to Expired"
+            );
+
+            // Clean up provider_ref index entry before expiring.
+            if let Some(ref provider_ref) = pending.provider_ref {
+                self.store.delete_provider_ref(provider_ref).await?;
+            }
+
+            pending.status = ConsentRecordStatus::Expired;
+            pending.updated_at = Utc::now();
+            self.store.update(pending).await?;
         }
 
         // 2. Delegate to provider for bank API calls
@@ -218,6 +251,8 @@ where
             provider_data,
             features: init_result.features.clone(),
             expires_at: None,
+            authorization_url_expires_at: init_result.authorization_url_expires_at,
+            provider_ref: init_result.provider_ref.clone(),
             created_at: now,
             updated_at: now,
         };
@@ -764,6 +799,10 @@ mod tests {
         ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
             Ok(None)
         }
+
+        async fn delete_provider_ref(&self, _provider_ref: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
     }
 
     // ── Test helpers ────────────────────────────────────────────────────
@@ -784,6 +823,8 @@ mod tests {
             },
             features,
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1132,6 +1173,8 @@ mod tests {
             provider_data: (),
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -1349,6 +1392,10 @@ mod tests {
         ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
             Ok(None)
         }
+
+        async fn delete_provider_ref(&self, _provider_ref: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
     }
 
     fn make_record(status: ConsentRecordStatus) -> ConsentRecord<TestProviderData> {
@@ -1362,6 +1409,8 @@ mod tests {
             provider_data: TestProviderData { token: None },
             features: vec![],
             expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1630,9 +1679,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_initialize_consent_duplicate_pending_rejected() {
-        let record = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        let mut record = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        record.authorization_url_expires_at = Some(Utc::now() + Duration::seconds(300));
+
+        let store = Arc::new(InMemoryConsentStore::new());
+        store.seed(record).await;
+
         let provider = Arc::new(MockProvider::new());
-        let store = Arc::new(MockStore::with_record(record).with_pending());
         let service =
             ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
 
@@ -1644,6 +1697,204 @@ mod tests {
         assert!(
             matches!(err, DomainError::PendingConsentExists { .. }),
             "Expected PendingConsentExists, got: {:?}",
+            err,
+        );
+    }
+
+    /// Verifies that `initialize_consent` succeeds when an existing consent
+    /// for the same (installation_id, bank_id) is in a non-pending state.
+    /// Only `AwaitingAuthorization` should block new consent creation.
+    #[tokio::test]
+    async fn test_initialize_consent_allowed_when_existing_consent_not_pending() {
+        for status in [
+            ConsentRecordStatus::Authorized,
+            ConsentRecordStatus::Expired,
+            ConsentRecordStatus::Revoked,
+            ConsentRecordStatus::Error,
+            ConsentRecordStatus::ReauthenticationRequired,
+        ] {
+            let existing = ConsentRecord {
+                consent_id: "c-old".to_string(),
+                bank_id: "TESTBANK".to_string(),
+                installation_id: "inst-1".to_string(),
+                status: status.clone(),
+                redirect_url: "https://example.com".to_string(),
+                error_detail: None,
+                provider_data: TestProviderData { token: None },
+                features: vec![],
+                expires_at: None,
+                authorization_url_expires_at: None,
+                provider_ref: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+
+            let store = Arc::new(InMemoryConsentStore::new());
+            store.seed(existing).await;
+
+            let init_result = ConsentInitResult {
+                consent_id: "c-new".to_string(),
+                authorization_url: "https://bank.example.com/auth".to_string(),
+                authorization_url_expires_at: None,
+                features: vec![],
+                provider_ref: None,
+            };
+            let service = ConsentServiceOrchestrator::new(
+                Arc::new(mock_provider_for_init(
+                    init_result,
+                    TestProviderData { token: None },
+                )),
+                Arc::clone(&store),
+                300,
+                Arc::new(Metrics::new()),
+            );
+
+            let result = service
+                .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+                .await;
+            assert!(
+                result.is_ok(),
+                "initialize_consent should succeed when existing consent is {:?}, got: {:?}",
+                status,
+                result.unwrap_err(),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_expires_pending_with_expired_url() {
+        let existing = ConsentRecord {
+            consent_id: "c-old".to_string(),
+            bank_id: "TESTBANK".to_string(),
+            installation_id: "inst-1".to_string(),
+            status: ConsentRecordStatus::AwaitingAuthorization,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: TestProviderData { token: None },
+            features: vec![],
+            expires_at: None,
+            authorization_url_expires_at: Some(Utc::now() - Duration::seconds(60)),
+            provider_ref: None,
+            created_at: Utc::now() - Duration::seconds(600),
+            updated_at: Utc::now() - Duration::seconds(600),
+        };
+
+        let store = Arc::new(InMemoryConsentStore::new());
+        store.seed(existing).await;
+
+        let init_result = ConsentInitResult {
+            consent_id: "c-new".to_string(),
+            authorization_url: "https://bank.example.com/auth".to_string(),
+            authorization_url_expires_at: None,
+            features: vec![],
+            provider_ref: None,
+        };
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_init(
+                init_result,
+                TestProviderData { token: None },
+            )),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let result = service
+            .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+            .await;
+        assert!(
+            result.is_ok(),
+            "should allow new consent when pending consent's URL has expired"
+        );
+
+        // The old pending consent should have been transitioned to Expired.
+        let old = store.get_by_id("c-old").await.unwrap().unwrap();
+        assert_eq!(old.status, ConsentRecordStatus::Expired);
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_expires_pending_with_no_url_expiry() {
+        let existing = ConsentRecord {
+            consent_id: "c-old".to_string(),
+            bank_id: "TESTBANK".to_string(),
+            installation_id: "inst-1".to_string(),
+            status: ConsentRecordStatus::AwaitingAuthorization,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: TestProviderData { token: None },
+            features: vec![],
+            expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
+            created_at: Utc::now() - Duration::seconds(600),
+            updated_at: Utc::now() - Duration::seconds(600),
+        };
+
+        let store = Arc::new(InMemoryConsentStore::new());
+        store.seed(existing).await;
+
+        let init_result = ConsentInitResult {
+            consent_id: "c-new".to_string(),
+            authorization_url: "https://bank.example.com/auth".to_string(),
+            authorization_url_expires_at: None,
+            features: vec![],
+            provider_ref: None,
+        };
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_init(
+                init_result,
+                TestProviderData { token: None },
+            )),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let result = service
+            .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+            .await;
+        assert!(
+            result.is_ok(),
+            "should allow new consent when pending consent has no URL expiry"
+        );
+
+        // The old pending consent should have been transitioned to Expired.
+        let old = store.get_by_id("c-old").await.unwrap().unwrap();
+        assert_eq!(old.status, ConsentRecordStatus::Expired);
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_blocked_when_pending_url_not_expired() {
+        let existing = ConsentRecord {
+            consent_id: "c-old".to_string(),
+            bank_id: "TESTBANK".to_string(),
+            installation_id: "inst-1".to_string(),
+            status: ConsentRecordStatus::AwaitingAuthorization,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: TestProviderData { token: None },
+            features: vec![],
+            expires_at: None,
+            authorization_url_expires_at: Some(Utc::now() + Duration::seconds(300)),
+            provider_ref: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let store = Arc::new(InMemoryConsentStore::new());
+        store.seed(existing).await;
+
+        let provider = Arc::new(MockProvider::new());
+        let service =
+            ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
+
+        let err = service
+            .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::PendingConsentExists { .. }),
+            "should block when pending consent's URL is still valid, got: {:?}",
             err,
         );
     }
@@ -1671,18 +1922,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_revoke_consent_non_authorized_rejected() {
+    async fn test_revoke_consent_non_authorized_transitions_to_revoked() {
         let record = make_record(ConsentRecordStatus::Expired);
+        let provider = Arc::new(MockProvider::new());
+        let store = Arc::new(MockStore::with_record(record));
+        let service =
+            ConsentServiceOrchestrator::new(provider, store.clone(), 300, Arc::new(Metrics::new()));
+
+        let result = service.revoke_consent("c-1").await;
+        assert!(
+            result.is_ok(),
+            "revoke should succeed for non-Authorized states"
+        );
+
+        let stored = store.record.lock().expect("lock poisoned").clone().unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+    }
+
+    #[tokio::test]
+    async fn test_revoke_consent_already_revoked_is_noop() {
+        let record = make_record(ConsentRecordStatus::Revoked);
         let provider = Arc::new(MockProvider::new());
         let store = Arc::new(MockStore::with_record(record));
         let service =
             ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
 
-        let err = service.revoke_consent("c-1").await.unwrap_err();
+        let result = service.revoke_consent("c-1").await;
         assert!(
-            matches!(err, DomainError::InvalidConsentStatus { .. }),
-            "Expected InvalidConsentStatus, got: {:?}",
-            err,
+            result.is_ok(),
+            "revoking an already-revoked consent should succeed"
         );
     }
 
