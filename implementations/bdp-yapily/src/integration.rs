@@ -576,12 +576,49 @@ impl ConsentIntegration for YapilyIntegration {
     }
 
     /// Request reauthorization at Yapily.
+    ///
+    /// Calls `PATCH /account-auth-requests` with the consent token.
+    /// The user will be redirected to complete re-authentication at their bank.
     async fn recover(
         &self,
-        _provider_data: &YapilyProviderData,
+        provider_data: &YapilyProviderData,
         _locale: &str,
     ) -> Result<ConsentRecoverResult, DomainError> {
-        todo!("RecoverConsent at Yapily not yet implemented")
+        let consent_token =
+            provider_data
+                .consent_token
+                .as_deref()
+                .ok_or_else(|| DomainError::ConsentTokenUnavailable {
+                    consent_id: provider_data.application_user_id.clone(),
+                })?;
+
+        let result = self
+            .client
+            .reauthorize_consent(consent_token, &self.callback_url)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "Yapily consent reauthorization failed");
+                match e {
+                    client::YapilyError::NotFound { message } => DomainError::ConsentNotFound {
+                        consent_id: message,
+                    },
+                    client::YapilyError::Api { message }
+                    | client::YapilyError::ConsentTypeInvalid { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                }
+            })?;
+
+        info!(
+            application_user_id = %provider_data.application_user_id,
+            "Yapily consent recovery initiated",
+        );
+
+        Ok(ConsentRecoverResult {
+            consent_id: provider_data.application_user_id.clone(),
+            authorization_url: result.authorization_url,
+            authorization_url_expires_at: result.expires_at,
+        })
     }
 
     /// Extract the consent token from Yapily provider data.
@@ -2281,6 +2318,112 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::ConsentNotFound { .. }));
+    }
+
+    // ── RecoverConsent Tests ─────────────────────────────────────────────
+
+    async fn mock_reauthorize_consent(server: &MockServer, status: u16) {
+        let response = if status == 201 {
+            ResponseTemplate::new(201).set_body_json(json!({
+                "meta": { "tracingId": "test-trace" },
+                "data": {
+                    "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    "status": "AWAITING_RE_AUTHORIZATION",
+                    "authorisationUrl": "https://bank.example.com/reauth?consent=abc",
+                    "consentToken": "token-abc"
+                }
+            }))
+        } else {
+            ResponseTemplate::new(status).set_body_json(json!({
+                "error": { "code": status, "message": "Error" }
+            }))
+        };
+
+        Mock::given(method("PATCH"))
+            .and(path("/account-auth-requests"))
+            .respond_with(response)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn expired_consent_record(consent_id: &str, consent_token: Option<&str>) -> ConsentRecord<YapilyProviderData> {
+        ConsentRecord {
+            consent_id: consent_id.to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Expired,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "user-uuid".to_string(),
+                yapily_consent_request_id: Some("req-uuid".to_string()),
+                yapily_consent_id: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()),
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: consent_token.map(String::from),
+                oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            features: vec![],
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_recover_consent_happy_path() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        store
+            .save(expired_consent_record("test-recover-1", Some("token-abc")))
+            .await
+            .unwrap();
+
+        mock_reauthorize_consent(&server, 201).await;
+
+        let result = consent_service
+            .recover_consent("test-recover-1", "en")
+            .await;
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result);
+
+        let recover_result = result.unwrap();
+        assert_eq!(
+            recover_result.authorization_url,
+            "https://bank.example.com/reauth?consent=abc"
+        );
+
+        let stored: ConsentRecord<YapilyProviderData> = store
+            .get_by_id("test-recover-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::AwaitingAuthorization);
+    }
+
+    #[tokio::test]
+    async fn test_recover_consent_no_token() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        store
+            .save(expired_consent_record("test-recover-no-token", None))
+            .await
+            .unwrap();
+
+        let err = consent_service
+            .recover_consent("test-recover-no-token", "en")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::ConsentTokenUnavailable { .. }),
+            "Expected ConsentTokenUnavailable, got: {:?}",
+            err
+        );
     }
 
     #[test]

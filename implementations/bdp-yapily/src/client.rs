@@ -782,6 +782,80 @@ impl YapilyClient {
             last_confirmed_at: data.last_confirmed_at,
         })
     }
+
+    /// Re-authorise a consent at Yapily.
+    ///
+    /// Calls `PATCH /account-auth-requests` with the consent token.
+    /// The generated client strips all PATCH methods (progenitor limitation),
+    /// so this uses the underlying reqwest client directly.
+    pub async fn reauthorize_consent(
+        &self,
+        consent_token: &str,
+        callback_url: &str,
+    ) -> Result<ReauthorizeResult, YapilyError> {
+        let url = format!("{}/account-auth-requests", self.inner.baseurl);
+
+        let response = self
+            .inner
+            .client
+            .patch(&url)
+            .header("consent", consent_token)
+            .json(&serde_json::json!({ "callback": callback_url }))
+            .send()
+            .await
+            .map_err(|e| YapilyError::Api {
+                message: format!("Yapily reauthorize request failed: {e}"),
+            })?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(YapilyError::NotFound {
+                message: "Consent not found at Yapily for reauthorization".to_string(),
+            });
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(YapilyError::Api {
+                message: format!("Yapily reauthorize failed ({status}): {body}"),
+            });
+        }
+
+        let body: serde_json::Value = response.json().await.map_err(|e| YapilyError::Api {
+            message: format!("Failed to parse Yapily reauthorize response: {e}"),
+        })?;
+
+        let data = body.get("data").ok_or_else(|| YapilyError::Api {
+            message: "Yapily reauthorize response missing data".into(),
+        })?;
+
+        let authorization_url = data
+            .get("authorisationUrl")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| YapilyError::Api {
+                message: "Yapily reauthorize response missing authorisationUrl".into(),
+            })?
+            .to_string();
+
+        let expires_at = data
+            .get("authorisationExpiresAt")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
+        Ok(ReauthorizeResult {
+            authorization_url,
+            expires_at,
+        })
+    }
+}
+
+/// Result of re-authorising a consent via `PATCH /account-auth-requests`.
+#[derive(Debug, Clone)]
+pub struct ReauthorizeResult {
+    /// URL the user should be redirected to for bank re-authentication.
+    pub authorization_url: String,
+    /// When the authorization URL expires, if provided.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Result of extending a Yapily consent via `POST /consents/{consentId}/extend`.
