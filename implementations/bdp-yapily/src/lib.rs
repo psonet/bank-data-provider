@@ -15,6 +15,7 @@ pub use integration::{
 use bdp_core::integration::{
     error::DomainError,
     transaction::{After, Transaction, TransactionStatus},
+    types::Money,
     BatchInfo,
 };
 use chrono::{DateTime, Utc};
@@ -31,23 +32,27 @@ pub struct YapilyBatchInfo {
     pub(crate) start_date: Option<DateTime<Utc>>,
     pub(crate) oldest_mutable_transaction_date: Option<DateTime<Utc>>,
     pub(crate) offset: u32,
+    /// Sequence number from the incoming cursor (0 for initial sync).
+    /// Incremented by 1 when producing the outgoing cursor.
+    pub(crate) previous_sequence: u32,
 }
 
 impl BatchInfo for YapilyBatchInfo {
     fn try_from_after(after: After) -> Result<Self, DomainError> {
-        let oldest_mutable_transaction = match after {
+        let (oldest_mutable_transaction, previous_sequence) = match after {
             After::Cursor(ref cursor) => {
                 let cursor =
                     CursorState::decode(cursor).map_err(|e| DomainError::InvalidCursor {
                         message: format!("{}", e),
                     })?;
 
-                match cursor.oldest_mutable_tx {
+                let start = match cursor.oldest_mutable_tx {
                     None => cursor.end_timestamp,
                     Some(tx) => tx,
-                }
+                };
+                (start, cursor.sequence)
             }
-            After::StartDate(ref start_date) => start_date.clone(),
+            After::StartDate(ref start_date) => (start_date.clone(), 0),
         };
 
         Ok(Self {
@@ -55,6 +60,7 @@ impl BatchInfo for YapilyBatchInfo {
             start_date: Some(oldest_mutable_transaction),
             oldest_mutable_transaction_date: None,
             offset: 0,
+            previous_sequence,
         })
     }
 }
@@ -72,7 +78,7 @@ pub(crate) fn api_to_domain(tx: &client::Transaction) -> anyhow::Result<Transact
         client::TransactionStatus::Pending => TransactionStatus::TransactionStatusPending,
     };
 
-    let amount = (tx.amount.abs(), tx.currency.to_string()).try_into()?;
+    let amount: Money = (tx.amount.abs(), tx.currency.clone()).try_into()?;
 
     Ok(Transaction::new(
         tx.id.clone(),
@@ -82,7 +88,7 @@ pub(crate) fn api_to_domain(tx: &client::Transaction) -> anyhow::Result<Transact
         tx.booking_date_time,
         tx.description.clone(),
         status,
-        false,
+        tx.spending_reference.is_some() && tx.status == client::TransactionStatus::Booked,
         tx.is_mutable,
     ))
 }
@@ -217,6 +223,26 @@ mod tests {
             .await;
     }
 
+    /// Like `mock_transactions` but also matches on the `from` query parameter.
+    async fn mock_transactions_with_from(
+        server: &MockServer,
+        account_id: &str,
+        consent_id: &str,
+        offset: i32,
+        from: &str,
+        response_body: serde_json::Value,
+    ) {
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{}/transactions", account_id)))
+            .and(header("consent", consent_id))
+            .and(query_param("offset", offset.to_string()))
+            .and(query_param("from", from))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn test_yapily_batch_info_from_start_date() {
         let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
@@ -247,6 +273,7 @@ mod tests {
             account_id,
             Some(pending_tx_date),
             end_timestamp,
+            1,
         );
         let cursor = cursor_state.encode();
 
@@ -266,7 +293,7 @@ mod tests {
             .unwrap();
 
         let cursor_state =
-            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp);
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 1);
         let cursor = cursor_state.encode();
 
         let after = After::Cursor(cursor);
@@ -295,7 +322,7 @@ mod tests {
             .unwrap();
 
         let cursor_state =
-            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp);
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 1);
 
         assert!(cursor_state.validate_scope(consent_id, account_id));
         assert!(!cursor_state.validate_scope(consent_id, wrong_account_id));
@@ -687,7 +714,7 @@ mod tests {
 
         // Create a cursor as if from a previous sync
         let cursor_state =
-            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp);
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 1);
         let cursor = cursor_state.encode();
 
         let response = make_api_response(
@@ -741,7 +768,7 @@ mod tests {
 
         // Create cursor scoped to account-456
         let cursor_state =
-            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp);
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 1);
         let cursor = cursor_state.encode();
 
         let provider = mock_integration(&server);
@@ -1159,5 +1186,370 @@ mod tests {
             !batch.transactions[0].is_mutable,
             "Explicit Immutable flag should be respected"
         );
+    }
+
+    /// Verifies that the `from` date sent to the API remains constant across
+    /// all pages of a multi-page batch load, even when mutable transactions
+    /// cause `oldest_mutable_transaction_date` to be set in the batch info.
+    ///
+    /// The offset is accumulated relative to the original start date, so
+    /// shifting the `from` parameter mid-pagination would create a gap
+    /// (transactions between the original start and the mutable date would
+    /// be skipped on the following pages).
+    #[tokio::test]
+    async fn test_batch_loading_start_date_constant_across_pages() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        // Page 1: 3 txns, has_more = true
+        //   tx-1: BOOKED + Immutable (Jan 10) — NOT mutable
+        //   tx-2: PENDING (Jan 15)            — mutable → sets oldest_mutable = Jan 15
+        //   tx-3: BOOKED + no flag (Jan 16)   — mutable (conservative)
+        let page1 = make_api_response(
+            vec![
+                make_api_transaction_with_mutability(
+                    "tx-1",
+                    10.00,
+                    "BOOKED",
+                    Some("2024-01-10T10:00:00Z"),
+                    Some("2024-01-10T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+                make_api_transaction("tx-2", 20.00, "PENDING", Some("2024-01-15T10:00:00Z"), None),
+                make_api_transaction(
+                    "tx-3",
+                    30.00,
+                    "BOOKED",
+                    Some("2024-01-16T10:00:00Z"),
+                    Some("2024-01-16T12:00:00Z"),
+                ),
+            ],
+            true,
+            Some(5),
+        );
+        // Page 1 must use from=2024-01-01, offset=0
+        mock_transactions_with_from(&server, account_id, consent_id, 0, "2024-01-01", page1).await;
+
+        // Page 2: 2 txns, final page
+        //   tx-4, tx-5: BOOKED + Immutable — no new mutable transactions
+        let page2 = make_api_response(
+            vec![
+                make_api_transaction_with_mutability(
+                    "tx-4",
+                    40.00,
+                    "BOOKED",
+                    Some("2024-01-17T10:00:00Z"),
+                    Some("2024-01-17T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+                make_api_transaction_with_mutability(
+                    "tx-5",
+                    50.00,
+                    "BOOKED",
+                    Some("2024-01-18T10:00:00Z"),
+                    Some("2024-01-18T12:00:00Z"),
+                    Some("Immutable"),
+                ),
+            ],
+            false,
+            Some(5),
+        );
+        // Page 2 must ALSO use from=2024-01-01, offset=3
+        // With the bug, this would be from=2024-01-15 (oldest_mutable_transaction_date)
+        // causing a wiremock mismatch and API error.
+        mock_transactions_with_from(&server, account_id, consent_id, 3, "2024-01-01", page2).await;
+
+        let provider = mock_integration(&server);
+
+        // Drive the pagination loop.
+        // The wiremock mocks above enforce that EVERY page uses from=2024-01-01.
+        // With the bug, page 2 would send from=2024-01-15 (oldest_mutable_transaction_date)
+        // instead of from=2024-01-01, causing a wiremock mismatch and a failed API call.
+        let after = After::StartDate(start_date);
+        let mut current_batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+        let mut all_transactions = vec![];
+        let mut page_count = 0u32;
+
+        loop {
+            let current_offset = current_batch_info.offset;
+            let current_oldest_mutable = current_batch_info.oldest_mutable_transaction_date;
+            let batch = provider
+                .load_batch(
+                    consent_id,
+                    account_id,
+                    consent_id,
+                    LoadingOptions {
+                        batch_info: current_batch_info,
+                        end_timestamp,
+                    },
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "load_batch page {} failed: {e}. \
+                         The API `from` parameter likely shifted from the original \
+                         start_date ({start_date}) to oldest_mutable_transaction_date \
+                         ({current_oldest_mutable:?}), while offset={current_offset} was \
+                         accumulated against the original start_date — creating a gap.",
+                        page_count + 1,
+                    )
+                });
+
+            page_count += 1;
+            all_transactions.extend(batch.transactions);
+
+            match batch.state {
+                BatchLoadingState::HasMore(next) => {
+                    current_batch_info = next;
+                }
+                BatchLoadingState::Finished(cursor) => {
+                    let decoded = CursorState::decode(&cursor).unwrap();
+                    assert!(decoded.validate_scope(consent_id, account_id));
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(page_count, 2, "Expected exactly 2 pages");
+        assert_eq!(all_transactions.len(), 5, "Expected all 5 transactions");
+    }
+
+    /// Verifies that the cursor sequence increments on each sync, so that
+    /// repeated syncs with identical data produce distinct cursors and
+    /// don't overwrite each other's snapshots in the store.
+    #[tokio::test]
+    async fn test_cursor_sequence_increments_across_syncs() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        // Single-page response with one immutable transaction (no mutable → oldest_mutable = None).
+        // Identical data on every call so the only varying cursor field is sequence.
+        let response = make_api_response(
+            vec![make_api_transaction_with_mutability(
+                "tx-1",
+                10.00,
+                "BOOKED",
+                Some("2024-01-15T10:00:00Z"),
+                Some("2024-01-15T12:00:00Z"),
+                Some("Immutable"),
+            )],
+            false,
+            Some(1),
+        );
+
+        // Allow this mock to be called multiple times (one per sync).
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{}/transactions", account_id)))
+            .and(header("consent", consent_id))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let provider = mock_integration(&server);
+
+        // ── Sync 1: initial (After::StartDate) ──────────────────────────
+        let batch_info = YapilyBatchInfo::try_from_after(After::StartDate(start_date)).unwrap();
+        assert_eq!(
+            batch_info.previous_sequence, 0,
+            "initial sync starts at sequence 0"
+        );
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        let cursor_1 = match batch.state {
+            BatchLoadingState::Finished(c) => c,
+            _ => panic!("Expected Finished"),
+        };
+        let decoded_1 = CursorState::decode(&cursor_1).unwrap();
+        assert_eq!(decoded_1.sequence, 1, "first sync must produce sequence 1");
+
+        // ── Sync 2: resume from cursor_1 (same end_timestamp, same data) ──
+        let batch_info = YapilyBatchInfo::try_from_after(After::Cursor(cursor_1.clone())).unwrap();
+        assert_eq!(batch_info.previous_sequence, 1);
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        let cursor_2 = match batch.state {
+            BatchLoadingState::Finished(c) => c,
+            _ => panic!("Expected Finished"),
+        };
+        let decoded_2 = CursorState::decode(&cursor_2).unwrap();
+        assert_eq!(decoded_2.sequence, 2, "second sync must produce sequence 2");
+
+        // ── Sync 3: resume from cursor_2 ────────────────────────────────
+        let batch_info = YapilyBatchInfo::try_from_after(After::Cursor(cursor_2.clone())).unwrap();
+        assert_eq!(batch_info.previous_sequence, 2);
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        let cursor_3 = match batch.state {
+            BatchLoadingState::Finished(c) => c,
+            _ => panic!("Expected Finished"),
+        };
+        let decoded_3 = CursorState::decode(&cursor_3).unwrap();
+        assert_eq!(decoded_3.sequence, 3, "third sync must produce sequence 3");
+
+        // Core assertion: all three cursors must be distinct even though
+        // the underlying data and end_timestamp are identical.
+        assert_ne!(cursor_1, cursor_2, "cursor 1 and 2 must differ");
+        assert_ne!(cursor_2, cursor_3, "cursor 2 and 3 must differ");
+        assert_ne!(cursor_1, cursor_3, "cursor 1 and 3 must differ");
+    }
+
+    /// Verifies that the sequence is preserved through multi-page pagination
+    /// (carried in batch_info) and only incremented in the final cursor.
+    #[tokio::test]
+    async fn test_cursor_sequence_preserved_during_pagination() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        // Create a cursor with sequence=5 to simulate a previous sync history
+        let prev_cursor =
+            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 5).encode();
+
+        // Page 1: has more
+        let page1 = make_api_response(
+            vec![make_api_transaction(
+                "tx-1",
+                10.00,
+                "BOOKED",
+                Some("2024-02-01T10:00:00Z"),
+                Some("2024-02-01T12:00:00Z"),
+            )],
+            true,
+            Some(2),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, page1).await;
+
+        // Page 2: final
+        let page2 = make_api_response(
+            vec![make_api_transaction(
+                "tx-2",
+                20.00,
+                "BOOKED",
+                Some("2024-02-02T10:00:00Z"),
+                Some("2024-02-02T12:00:00Z"),
+            )],
+            false,
+            Some(2),
+        );
+        mock_transactions(&server, account_id, consent_id, 1, page2).await;
+
+        let provider = mock_integration(&server);
+
+        let new_end = Utc
+            .with_ymd_and_hms(2024, 2, 28, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        // Page 1
+        let batch_info = YapilyBatchInfo::try_from_after(After::Cursor(prev_cursor)).unwrap();
+        assert_eq!(
+            batch_info.previous_sequence, 5,
+            "sequence from cursor must be extracted"
+        );
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp: new_end,
+                },
+            )
+            .await
+            .unwrap();
+
+        let next_batch_info = match batch.state {
+            BatchLoadingState::HasMore(info) => {
+                assert_eq!(
+                    info.previous_sequence, 5,
+                    "sequence must be carried unchanged during pagination"
+                );
+                info
+            }
+            _ => panic!("Expected HasMore"),
+        };
+
+        // Page 2 (final)
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info: next_batch_info,
+                    end_timestamp: new_end,
+                },
+            )
+            .await
+            .unwrap();
+
+        match batch.state {
+            BatchLoadingState::Finished(cursor) => {
+                let decoded = CursorState::decode(&cursor).unwrap();
+                assert_eq!(
+                    decoded.sequence, 6,
+                    "final cursor must increment sequence from 5 to 6"
+                );
+            }
+            _ => panic!("Expected Finished"),
+        }
     }
 }

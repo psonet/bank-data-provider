@@ -241,12 +241,16 @@ impl YapilyIntegration {
         info!(
             consent_request_id,
             status = ?hosted_status.status,
+            latest_phase = ?hosted_status.latest_phase,
             has_token = hosted_status.consent_token.is_some(),
             consent_id = ?hosted_status.consent_id,
             "Yapily hosted consent request status",
         );
 
-        let (status, error_detail) = map_hosted_status(hosted_status.status.as_deref());
+        let (status, error_detail) = map_hosted_status(
+            hosted_status.status.as_deref(),
+            hosted_status.latest_phase.as_deref(),
+        );
 
         let mut updated_data = provider_data.clone();
         // Store the consent_token when Yapily reports it (AUTHORIZED state).
@@ -257,6 +261,16 @@ impl YapilyIntegration {
         // which becomes available once the user has authorized.
         if let Some(consent_id) = hosted_status.consent_id {
             updated_data.yapily_consent_id = Some(consent_id.to_string());
+        }
+
+        // When authorized and the real consent ID is available, fetch full
+        // consent details from the direct endpoint to obtain expires_at.
+        if status == ConsentRecordStatus::Authorized {
+            if let Some(ref consent_id) = updated_data.yapily_consent_id {
+                return self
+                    .refresh_via_consent_endpoint(&updated_data, consent_id)
+                    .await;
+            }
         }
 
         Ok(ConsentRefreshResult {
@@ -458,6 +472,7 @@ impl ConsentIntegration for YapilyIntegration {
             authorization_url: hosted_result.hosted_url.clone(),
             authorization_url_expires_at,
             features,
+            provider_ref: Some(hosted_result.consent_request_id.to_string()),
         };
 
         let provider_data = YapilyProviderData {
@@ -562,12 +577,49 @@ impl ConsentIntegration for YapilyIntegration {
     }
 
     /// Request reauthorization at Yapily.
+    ///
+    /// Calls `PATCH /account-auth-requests` with the consent token.
+    /// The user will be redirected to complete re-authentication at their bank.
     async fn recover(
         &self,
-        _provider_data: &YapilyProviderData,
+        provider_data: &YapilyProviderData,
         _locale: &str,
     ) -> Result<ConsentRecoverResult, DomainError> {
-        todo!("RecoverConsent at Yapily not yet implemented")
+        let consent_token =
+            provider_data
+                .consent_token
+                .as_deref()
+                .ok_or_else(|| DomainError::ConsentTokenUnavailable {
+                    consent_id: provider_data.application_user_id.clone(),
+                })?;
+
+        let result = self
+            .client
+            .reauthorize_consent(consent_token, &self.callback_url)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "Yapily consent reauthorization failed");
+                match e {
+                    client::YapilyError::NotFound { message } => DomainError::ConsentNotFound {
+                        consent_id: message,
+                    },
+                    client::YapilyError::Api { message }
+                    | client::YapilyError::ConsentTypeInvalid { message } => {
+                        DomainError::ProviderError { message }
+                    }
+                }
+            })?;
+
+        info!(
+            application_user_id = %provider_data.application_user_id,
+            "Yapily consent recovery initiated",
+        );
+
+        Ok(ConsentRecoverResult {
+            consent_id: provider_data.application_user_id.clone(),
+            authorization_url: result.authorization_url,
+            authorization_url_expires_at: result.expires_at,
+        })
     }
 
     /// Extract the consent token from Yapily provider data.
@@ -671,12 +723,9 @@ impl TransactionIntegration for YapilyIntegration {
             }
         }
 
-        let start_date = batch_info
-            .oldest_mutable_transaction_date
-            .or(batch_info.start_date.clone())
-            .ok_or(DomainError::InvalidRequest {
-                message: "Invalid batch_info: start period cannot be found".to_string(),
-            })?;
+        let start_date = batch_info.start_date.ok_or(DomainError::InvalidRequest {
+            message: "Invalid batch_info: start period cannot be found".to_string(),
+        })?;
 
         info!(
             consent_id,
@@ -847,20 +896,22 @@ impl TransactionIntegration for YapilyIntegration {
 
         // Prepare the batch state
         let state = if has_more {
-            let batch_info = YapilyBatchInfo {
+            let next_batch_info = YapilyBatchInfo {
                 current_cursor: after,
                 start_date: batch_info.start_date,
                 oldest_mutable_transaction_date: oldest_mutable_transaction,
                 offset: next_offset,
+                previous_sequence: batch_info.previous_sequence,
             };
 
-            BatchLoadingState::HasMore(batch_info)
+            BatchLoadingState::HasMore(next_batch_info)
         } else {
             let cursor_state = CursorState::new_from_consent(
                 consent_id,
                 account_id,
                 oldest_mutable_transaction,
                 end_timestamp,
+                batch_info.previous_sequence + 1,
             );
 
             let cursor = cursor_state.encode();
@@ -954,7 +1005,10 @@ impl AccountIntegration for YapilyIntegration {
 /// Hosted consent responses use plain strings like "AUTHORIZED",
 /// "AWAITING_AUTHORIZATION", "REJECTED", etc. — not the
 /// `AuthorisationStatus` enum used by `GET /consents`.
-fn map_hosted_status(status: Option<&str>) -> (ConsentRecordStatus, Option<String>) {
+fn map_hosted_status(
+    status: Option<&str>,
+    phase: Option<&str>,
+) -> (ConsentRecordStatus, Option<String>) {
     match status {
         Some("AUTHORIZED") => (ConsentRecordStatus::Authorized, None),
         Some("AWAITING_AUTHORIZATION") | Some("AWAITING_DECOUPLED_AUTHORIZATION") => {
@@ -974,9 +1028,44 @@ fn map_hosted_status(status: Option<&str>) -> (ConsentRecordStatus, Option<Strin
             ConsentRecordStatus::Error,
             Some(format!("Unknown hosted consent status: {other}")),
         ),
-        None => (
+        None => match phase {
+            Some(p) => map_phase_to_status(p),
+            None => (
+                ConsentRecordStatus::Error,
+                Some("No status returned from provider".into()),
+            ),
+        },
+    }
+}
+
+fn map_phase_to_status(phase: &str) -> (ConsentRecordStatus, Option<String>) {
+    match phase {
+        "INITIATED"
+        | "INSTITUTION_SUBMITTED"
+        | "AUTHORISATION_CREATED"
+        | "AUTHORISATION_INITIATED"
+        | "EMBEDDED_CREDENTIAL_REQUESTED"
+        | "EMBEDDED_CODE_REQUESTED"
+        | "EMBEDDED_TYPE_REQUESTED"
+        | "EMBEDDED_CODE_COLLECTED"
+        | "EMBEDDED_TYPE_SELECTED"
+        | "CONSENT_POLLING_STARTED"
+        | "CONSENT_POLLING_ENDED"
+        | "DECOUPLED_AUTHORISATION" => (ConsentRecordStatus::AwaitingAuthorization, None),
+        "AUTHORISATION_FAILED" => (
             ConsentRecordStatus::Error,
-            Some("No status returned from provider".into()),
+            Some("Authorization failed at institution".into()),
+        ),
+        "AUTHORISATION_REJECTED" => (
+            ConsentRecordStatus::Error,
+            Some("Authorization rejected by user or institution".into()),
+        ),
+        "AUTHORISED" => (ConsentRecordStatus::Authorized, None),
+        // FINISHED phase could appear in both successful and unsuccessful authorization cases;
+        // treat unknown phases as errors.
+        other => (
+            ConsentRecordStatus::Error,
+            Some(format!("Unknown consent phase: {other}")),
         ),
     }
 }
@@ -1002,8 +1091,9 @@ fn map_yapily_status(
         | Some(AuthorisationStatus::PreAuthorized) => {
             (ConsentRecordStatus::AwaitingAuthorization, None)
         }
-        Some(AuthorisationStatus::AwaitingReAuthorization)
-        | Some(AuthorisationStatus::Consumed) => (ConsentRecordStatus::Expired, None),
+        Some(AuthorisationStatus::AwaitingReAuthorization) => {
+            (ConsentRecordStatus::ReauthenticationRequired, None)
+        }
         Some(AuthorisationStatus::Revoked) => (ConsentRecordStatus::Revoked, None),
         Some(AuthorisationStatus::Rejected) => (
             ConsentRecordStatus::Error,
@@ -1013,7 +1103,9 @@ fn map_yapily_status(
             ConsentRecordStatus::Error,
             Some("Authorization failed at institution".into()),
         ),
-        Some(AuthorisationStatus::Expired) => (ConsentRecordStatus::Expired, None),
+        Some(AuthorisationStatus::Expired) | Some(AuthorisationStatus::Consumed) => {
+            (ConsentRecordStatus::Expired, None)
+        }
         Some(AuthorisationStatus::Invalid) | Some(AuthorisationStatus::Unknown) | None => (
             ConsentRecordStatus::Error,
             Some("Unknown or invalid status from provider".into()),
@@ -1075,10 +1167,12 @@ mod tests {
         let backend = InMemoryBackend::open(&[
             NamespaceConfig::new("consent_records"),
             NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
         ]);
         let store = Arc::new(ConsentStoreKv::new(
             backend.namespace("consent_records"),
             backend.namespace("pending_index"),
+            backend.namespace("provider_ref_index"),
         ));
         let callback_url = format!("{}/callback", server.uri());
         let metrics = Arc::new(bdp_metrics::Metrics::new());
@@ -1587,6 +1681,14 @@ mod tests {
             consent_request_id,
             "AUTHORIZED",
             Some(real_consent_id),
+            Some("fresh-token-abc"),
+        )
+        .await;
+
+        mock_get_consent_by_id(
+            &server,
+            real_consent_id,
+            "AUTHORIZED",
             Some("fresh-token-abc"),
         )
         .await;
@@ -2228,9 +2330,115 @@ mod tests {
         assert!(matches!(err, DomainError::ConsentNotFound { .. }));
     }
 
+    // ── RecoverConsent Tests ─────────────────────────────────────────────
+
+    async fn mock_reauthorize_consent(server: &MockServer, status: u16) {
+        let response = if status == 201 {
+            ResponseTemplate::new(201).set_body_json(json!({
+                "meta": { "tracingId": "test-trace" },
+                "data": {
+                    "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    "status": "AWAITING_RE_AUTHORIZATION",
+                    "authorisationUrl": "https://bank.example.com/reauth?consent=abc",
+                    "consentToken": "token-abc"
+                }
+            }))
+        } else {
+            ResponseTemplate::new(status).set_body_json(json!({
+                "error": { "code": status, "message": "Error" }
+            }))
+        };
+
+        Mock::given(method("PATCH"))
+            .and(path("/account-auth-requests"))
+            .respond_with(response)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn expired_consent_record(consent_id: &str, consent_token: Option<&str>) -> ConsentRecord<YapilyProviderData> {
+        ConsentRecord {
+            consent_id: consent_id.to_string(),
+            bank_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            status: ConsentRecordStatus::Expired,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: None,
+            provider_data: YapilyProviderData {
+                yapily_user_uuid: "user-uuid".to_string(),
+                yapily_consent_request_id: Some("req-uuid".to_string()),
+                yapily_consent_id: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()),
+                application_user_id: "installation-1".to_string(),
+                institution_id: "yapily-mock".to_string(),
+                authorization_url: None,
+                consent_token: consent_token.map(String::from),
+                oauth_state: None,
+                reconfirm_by: None,
+                last_confirmed_at: None,
+            },
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            features: vec![],
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_recover_consent_happy_path() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        store
+            .save(expired_consent_record("test-recover-1", Some("token-abc")))
+            .await
+            .unwrap();
+
+        mock_reauthorize_consent(&server, 201).await;
+
+        let result = consent_service
+            .recover_consent("test-recover-1", "en")
+            .await;
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result);
+
+        let recover_result = result.unwrap();
+        assert_eq!(
+            recover_result.authorization_url,
+            "https://bank.example.com/reauth?consent=abc"
+        );
+
+        let stored: ConsentRecord<YapilyProviderData> = store
+            .get_by_id("test-recover-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::AwaitingAuthorization);
+    }
+
+    #[tokio::test]
+    async fn test_recover_consent_no_token() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        store
+            .save(expired_consent_record("test-recover-no-token", None))
+            .await
+            .unwrap();
+
+        let err = consent_service
+            .recover_consent("test-recover-no-token", "en")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::ConsentTokenUnavailable { .. }),
+            "Expected ConsentTokenUnavailable, got: {:?}",
+            err
+        );
+    }
+
     #[test]
     fn test_map_hosted_status_awaiting_re_authorization() {
-        let (status, detail) = map_hosted_status(Some("AWAITING_RE_AUTHORIZATION"));
+        let (status, detail) = map_hosted_status(Some("AWAITING_RE_AUTHORIZATION"), None);
         assert_eq!(status, ConsentRecordStatus::Expired);
         assert!(detail.is_none());
     }
@@ -2241,7 +2449,7 @@ mod tests {
 
         let (status, detail) =
             map_yapily_status(Some(AuthorisationStatus::AwaitingReAuthorization));
-        assert_eq!(status, ConsentRecordStatus::Expired);
+        assert_eq!(status, ConsentRecordStatus::ReauthenticationRequired);
         assert!(detail.is_none());
     }
 }

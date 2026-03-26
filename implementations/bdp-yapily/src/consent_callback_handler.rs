@@ -149,9 +149,19 @@ where
     ) -> Result<CallbackResult, DomainError> {
         info!(
             application_user_id = %params.application_user_id,
+            consent_request_id = ?params.consent_request_id,
             has_error = params.error_source.is_some(),
             "Processing consent callback",
         );
+
+        // Resolve the consent record via the provider_ref index (O(1) lookup).
+        // Falls back to the consent_request_id from the callback query params.
+        let provider_ref = params.consent_request_id.as_deref().unwrap_or_default();
+        let record = if !provider_ref.is_empty() {
+            self.store.get_by_provider_ref(provider_ref).await?
+        } else {
+            None
+        };
 
         // 1. Check for authorization failure
         if let Some(ref error_source) = params.error_source {
@@ -160,20 +170,14 @@ where
                 error_source,
                 "Bank authorization failed",
             );
-            // Try to find the consent and mark it as error
-            let app_user_id = params.application_user_id.clone();
-            if let Some(mut record) = self
-                .store
-                .find_by(|r| {
-                    r.provider_data.application_user_id == app_user_id
-                        && r.status == ConsentRecordStatus::AwaitingAuthorization
-                })
-                .await?
-            {
-                record.status = ConsentRecordStatus::Error;
-                record.error_detail = Some(format!("Authorization failed: {}", error_source));
-                record.updated_at = Utc::now();
-                self.store.update(record).await?;
+            if let Some(mut record) = record {
+                // We can't receive error in Authorized state, realy?
+                if record.status == ConsentRecordStatus::AwaitingAuthorization {
+                    record.status = ConsentRecordStatus::Error;
+                    record.error_detail = Some(format!("Authorization failed: {}", error_source));
+                    record.updated_at = Utc::now();
+                    self.store.update(record).await?;
+                }
             }
 
             return Ok(CallbackResult {
@@ -195,20 +199,25 @@ where
             });
         }
 
-        // 3. Find the consent awaiting authorization
-        let app_user_id = params.application_user_id.clone();
-        let mut record = self
-            .store
-            .find_by(|r| {
-                r.provider_data.application_user_id == app_user_id
-                    && r.status == ConsentRecordStatus::AwaitingAuthorization
-            })
-            .await?
-            .ok_or_else(|| DomainError::ConsentNotFound {
-                consent_id: format!("application-user-id:{}", params.application_user_id),
-            })?;
+        // 3. Locate the consent record
+        let mut record = record.ok_or_else(|| DomainError::ConsentNotFound {
+            consent_id: format!("consent-request-id:{}", provider_ref),
+        })?;
 
-        // 4. Verify consent is in the correct state
+        // 4. If already authorized (duplicate callback / page refresh), return redirect
+        if record.status == ConsentRecordStatus::Authorized {
+            info!(
+                consent_id = %record.consent_id,
+                "Consent already authorized — returning existing redirect",
+            );
+            return Ok(CallbackResult {
+                consent_id: record.consent_id,
+                redirect_url: Some(record.redirect_url),
+                bank_error: None,
+            });
+        }
+
+        // 5. Verify consent is in the expected state
         if record.status != ConsentRecordStatus::AwaitingAuthorization {
             return Err(DomainError::InvalidConsentStatus {
                 consent_id: record.consent_id.clone(),
@@ -216,7 +225,7 @@ where
             });
         }
 
-        // 5. Update with consent token, consent IDs, and mark as authorized
+        // 6. Update with consent token, consent IDs, and mark as authorized
         let consent_id = record.consent_id.clone();
         let redirect_url = Some(record.redirect_url.clone());
         record.provider_data.consent_token = Some(params.consent_token);
@@ -334,10 +343,12 @@ mod tests {
         let backend = InMemoryBackend::open(&[
             NamespaceConfig::new("consent_records"),
             NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
         ]);
         ConsentStoreKv::new(
             backend.namespace("consent_records"),
             backend.namespace("pending_index"),
+            backend.namespace("provider_ref_index"),
         )
     }
 
@@ -385,13 +396,26 @@ mod tests {
         }
     }
 
+    /// Helper: save a pending consent and register its provider_ref index.
+    async fn save_with_ref(
+        store: &impl ConsentStore<YapilyProviderData>,
+        record: ConsentRecord<YapilyProviderData>,
+    ) {
+        let consent_id = record.consent_id.clone();
+        let provider_ref = record.provider_data.yapily_consent_request_id.clone();
+        ConsentStore::<YapilyProviderData>::save(store, record)
+            .await
+            .unwrap();
+        if let Some(ref pr) = provider_ref {
+            store.set_provider_ref(pr, &consent_id).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn test_successful_authorization_callback() {
         let store = Arc::new(make_store());
         let record = make_pending_record("consent-1", "app-user-1");
-        ConsentStore::<YapilyProviderData>::save(&*store, record)
-            .await
-            .unwrap();
+        save_with_ref(&*store, record).await;
 
         let handler = YapilyCallbackHandler::new(store.clone());
         let params = make_success_params("app-user-1");
@@ -422,9 +446,7 @@ mod tests {
     async fn test_error_callback_sets_error_status() {
         let store = Arc::new(make_store());
         let record = make_pending_record("consent-err", "app-user-err");
-        ConsentStore::<YapilyProviderData>::save(&*store, record)
-            .await
-            .unwrap();
+        save_with_ref(&*store, record).await;
 
         let handler = YapilyCallbackHandler::new(store.clone());
         let params = ConsentCallbackParams {
@@ -434,16 +456,14 @@ mod tests {
             institution: None,
             error_source: Some("USER_CANCELLED".to_string()),
             consent_id: None,
-            consent_request_id: None,
+            consent_request_id: Some("req-1".to_string()),
         };
 
         let result = handler.process_callback(params).await.unwrap();
 
-        // The result should indicate a bank error.
         assert!(result.bank_error.is_some());
         assert_eq!(result.bank_error.as_deref(), Some("USER_CANCELLED"));
 
-        // The consent should be in Error state.
         let updated: ConsentRecord<YapilyProviderData> =
             store.get_by_id("consent-err").await.unwrap().unwrap();
         assert_eq!(updated.status, ConsentRecordStatus::Error);
@@ -457,7 +477,6 @@ mod tests {
     #[tokio::test]
     async fn test_missing_consent_returns_not_found() {
         let store = Arc::new(make_store());
-        // Do not pre-populate any consent record.
 
         let handler = YapilyCallbackHandler::new(store);
         let params = make_success_params("nonexistent-user");
@@ -470,19 +489,16 @@ mod tests {
         }
     }
 
+    /// When the callback arrives for an already-authorized consent
+    /// (e.g. duplicate callback or page refresh), return the redirect
+    /// URL instead of an error.
     #[tokio::test]
-    async fn test_invalid_consent_status_returns_error() {
+    async fn test_already_authorized_returns_redirect() {
         let store = Arc::new(make_store());
-        // Create a consent that is already Authorized (not AwaitingAuthorization).
-        let mut record = make_pending_record("consent-auth", "app-user-auth");
-        record.status = ConsentRecordStatus::Authorized;
-        record.provider_data.consent_token = Some("old-token".to_string());
-        // Save directly to records store (bypass pending index logic by saving
-        // as AwaitingAuthorization first, then updating).
-        let pending_record = make_pending_record("consent-auth", "app-user-auth");
-        ConsentStore::<YapilyProviderData>::save(&*store, pending_record)
-            .await
-            .unwrap();
+
+        // Save as pending, register provider_ref, then authorize.
+        let record = make_pending_record("consent-auth", "app-user-auth");
+        save_with_ref(&*store, record).await;
         let mut to_update: ConsentRecord<YapilyProviderData> =
             store.get_by_id("consent-auth").await.unwrap().unwrap();
         to_update.status = ConsentRecordStatus::Authorized;
@@ -491,15 +507,14 @@ mod tests {
 
         let handler = YapilyCallbackHandler::new(store);
         let params = make_success_params("app-user-auth");
-        let result = handler.process_callback(params).await;
+        let result = handler.process_callback(params).await.unwrap();
 
-        // The find_by predicate filters on AwaitingAuthorization, so this
-        // should result in ConsentNotFound (not InvalidConsentStatus) because
-        // the predicate won't match the Authorized record.
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            DomainError::ConsentNotFound { .. } => {}
-            other => panic!("Expected ConsentNotFound, got: {other:?}"),
-        }
+        // Should succeed with the existing consent_id and redirect URL.
+        assert_eq!(result.consent_id, "consent-auth");
+        assert!(result.bank_error.is_none());
+        assert_eq!(
+            result.redirect_url.as_deref(),
+            Some("https://app.example.com/done"),
+        );
     }
 }

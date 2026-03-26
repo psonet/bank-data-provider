@@ -63,17 +63,21 @@ impl TryFrom<(f64, String)> for Money {
         let units = amount.trunc();
         let frac = amount - units;
 
-        // Convert fractional part to atto (10^-18) units
-        const ATTO_SCALE_F: f64 = 1_000_000_000_000_000_000.0; // 1e18
+        // Convert fractional part to atto (10^-18) units in two steps to
+        // stay within f64's exact-integer range (2^53 ≈ 9 × 10^15):
+        //   1. Round to 10 decimal places via f64 multiply (max ~10^10, safe)
+        //   2. Scale the remaining 10^8 in integer arithmetic (exact)
+        const FRAC_SCALE: f64 = 10_000_000_000.0; // 1e10
+        const ATTO_REMAINDER: u64 = 100_000_000; // 1e8  (1e18 / 1e10)
 
-        let atto_raw = (frac * ATTO_SCALE_F).round() as u64;
+        let frac_10 = (frac * FRAC_SCALE).round() as u64;
 
-        // Handle rounding overflow: e.g. frac ~ 0.9999999999999999
-        // could round atto to exactly 1e18, which must carry into units
-        let (units, atto) = if atto_raw >= ATTO_SCALE_F as u64 {
+        // Handle rounding overflow: frac ~ 0.9999999999999999 could
+        // round frac_10 to exactly 1e10, which must carry into units
+        let (units, atto) = if frac_10 >= FRAC_SCALE as u64 {
             (units as u64 + 1, 0u64)
         } else {
-            (units as u64, atto_raw)
+            (units as u64, frac_10 * ATTO_REMAINDER)
         };
 
         Ok(Self {
@@ -325,6 +329,46 @@ mod tests {
             m.base,
             m.atto
         );
+    }
+
+    #[test]
+    fn try_from_inexact_f64_no_precision_loss() {
+        // These values are NOT exactly representable in f64.
+        // The two-step conversion should recover the intended decimal.
+        for (amount, expected_base, expected_atto) in [
+            (100.23, 100, 230_000_000_000_000_000_u64),
+            (0.01, 0, 10_000_000_000_000_000),
+            (9.995, 9, 995_000_000_000_000_000),
+            (0.1, 0, 100_000_000_000_000_000),
+        ] {
+            let m: Money = (amount, "USD".to_string()).try_into().unwrap();
+            assert_eq!(m.base, expected_base, "base mismatch for {amount}");
+            assert_eq!(m.atto, expected_atto, "atto mismatch for {amount}");
+        }
+    }
+
+    #[test]
+    fn try_from_ten_decimal_precision() {
+        // The two-step conversion preserves up to 10 fractional decimal
+        // places (f64 multiply by 1e10 then integer multiply by 1e8).
+        let m: Money = (1.2345678901, "USD".to_string()).try_into().unwrap();
+        assert_eq!(m.base, 1);
+        assert_eq!(m.atto, 234_567_890_100_000_000);
+    }
+
+    #[test]
+    fn try_from_common_bank_amounts_are_exact() {
+        // Exhaustive check: all cent values 0.01..0.99 produce clean atto
+        for cents in 1..100_u64 {
+            let amount = cents as f64 / 100.0;
+            let m: Money = (amount, "USD".to_string()).try_into().unwrap();
+            let expected_atto = cents * 10_000_000_000_000_000;
+            assert_eq!(
+                m.atto, expected_atto,
+                "0.{cents:02} → expected atto {expected_atto}, got {}",
+                m.atto,
+            );
+        }
     }
 
     // ── Add ─────────────────────────────────────────────────────────────

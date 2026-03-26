@@ -348,10 +348,7 @@ impl PlaidConfig {
         #[cfg(not(feature = "devmode"))]
         {
             if !self.callback_url.starts_with("https://") {
-                panic!(
-                    "callback_url must use HTTPS, got: {}",
-                    self.callback_url
-                );
+                panic!("callback_url must use HTTPS, got: {}", self.callback_url);
             }
 
             if let Some(ref url) = self.webhook_url {
@@ -446,10 +443,7 @@ mod tests {
 
     #[test]
     fn test_effective_base_url_is_production() {
-        let config = make_config(
-            "https://example.com/callback",
-            None,
-        );
+        let config = make_config("https://example.com/callback", None);
         assert_eq!(config.effective_base_url(), "https://production.plaid.com");
     }
 
@@ -528,10 +522,7 @@ mod tests {
 
     // ── PlaidConfig validation ────────────────────────────────────────
 
-    fn make_config(
-        callback_url: &str,
-        webhook_url: Option<&str>,
-    ) -> PlaidConfig {
+    fn make_config(callback_url: &str, webhook_url: Option<&str>) -> PlaidConfig {
         PlaidConfig {
             #[cfg(feature = "devmode")]
             api_base_url: None,
@@ -563,10 +554,7 @@ mod tests {
 
     #[test]
     fn test_validate_no_webhook_passes() {
-        let config = make_config(
-            "https://my-host.example.com/callback",
-            None,
-        );
+        let config = make_config("https://my-host.example.com/callback", None);
         config.validate(); // should not panic
     }
 
@@ -574,10 +562,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "callback_url must use HTTPS")]
     fn test_validate_http_callback_panics() {
-        let config = make_config(
-            "http://insecure.example.com/callback",
-            None,
-        );
+        let config = make_config("http://insecure.example.com/callback", None);
         config.validate();
     }
 

@@ -69,6 +69,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
     vec![
         NamespaceConfig::new("consent_records"),
         NamespaceConfig::new("pending_index"),
+        NamespaceConfig::new("provider_ref_index"),
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
     ]
@@ -253,6 +254,7 @@ async fn main() {
             let consent_store = Arc::new(ConsentStoreKv::new(
                 backend.namespace("consent_records"),
                 backend.namespace("pending_index"),
+                backend.namespace("provider_ref_index"),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(backend.namespace("snapshots")));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
@@ -275,6 +277,7 @@ async fn main() {
             let consent_store = Arc::new(ConsentStoreKv::new(
                 backend.namespace("consent_records"),
                 backend.namespace("pending_index"),
+                backend.namespace("provider_ref_index"),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(backend.namespace("snapshots")));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
