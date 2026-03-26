@@ -58,10 +58,7 @@ pub trait ConsentStore<D: Clone + Send + Sync + Debug>: Send + Sync {
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
 
     /// Delete a consent record by its internal ID.
-    fn delete(
-        &self,
-        consent_id: &str,
-    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+    fn delete(&self, consent_id: &str) -> impl Future<Output = Result<(), DomainError>> + Send;
 
     /// Find a consent record matching a predicate (full scan).
     ///

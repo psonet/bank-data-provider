@@ -290,7 +290,10 @@ async fn main() {
             )
             .await;
         }
-        StoreConfig::Sql { ref connection_string, ref sql } => {
+        StoreConfig::Sql {
+            ref connection_string,
+            ref sql,
+        } => {
             info!(pool_size = sql.pool_size, "Using PostgreSQL stores");
             let pool = bdp_kv_store_sql::sqlx::postgres::PgPoolOptions::new()
                 .max_connections(sql.pool_size)
@@ -302,8 +305,12 @@ async fn main() {
                 .await
                 .expect("failed to initialize SQL store");
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records").expect("invalid namespace"),
-                backend.namespace("pending_index").expect("invalid namespace"),
+                backend
+                    .namespace("consent_records")
+                    .expect("invalid namespace"),
+                backend
+                    .namespace("pending_index")
+                    .expect("invalid namespace"),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(
                 backend.namespace("snapshots").expect("invalid namespace"),

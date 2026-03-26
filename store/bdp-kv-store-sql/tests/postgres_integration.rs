@@ -21,10 +21,7 @@ async fn test_pg_contract_tests() {
     let docker = Cli::default();
     let container = docker.run(Postgres::default());
     let port = container.get_host_port_ipv4(5432);
-    let url = format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        port
-    );
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
 
     let pool = Arc::new(
         sqlx::postgres::PgPoolOptions::new()
@@ -49,40 +46,23 @@ async fn test_pg_contract_tests() {
         .await
         .expect("Failed to open SQL store");
 
-    bdp_kv_store::test_utils::test_basic_roundtrip(
-        &store.namespace("t_roundtrip").unwrap(),
-    )
-    .await;
+    bdp_kv_store::test_utils::test_basic_roundtrip(&store.namespace("t_roundtrip").unwrap()).await;
 
-    bdp_kv_store::test_utils::test_get_missing_returns_none(
-        &store.namespace("t_missing").unwrap(),
-    )
-    .await;
+    bdp_kv_store::test_utils::test_get_missing_returns_none(&store.namespace("t_missing").unwrap())
+        .await;
 
-    bdp_kv_store::test_utils::test_put_overwrites(
-        &store.namespace("t_overwrite").unwrap(),
-    )
-    .await;
+    bdp_kv_store::test_utils::test_put_overwrites(&store.namespace("t_overwrite").unwrap()).await;
 
-    bdp_kv_store::test_utils::test_delete(
-        &store.namespace("t_delete").unwrap(),
-    )
-    .await;
+    bdp_kv_store::test_utils::test_delete(&store.namespace("t_delete").unwrap()).await;
 
     bdp_kv_store::test_utils::test_delete_missing_is_noop(
         &store.namespace("t_delete_noop").unwrap(),
     )
     .await;
 
-    bdp_kv_store::test_utils::test_list_all(
-        &store.namespace("t_list").unwrap(),
-    )
-    .await;
+    bdp_kv_store::test_utils::test_list_all(&store.namespace("t_list").unwrap()).await;
 
-    bdp_kv_store::test_utils::test_list_all_empty(
-        &store.namespace("t_list_empty").unwrap(),
-    )
-    .await;
+    bdp_kv_store::test_utils::test_list_all_empty(&store.namespace("t_list_empty").unwrap()).await;
 }
 
 /// Verify that separate namespaces are isolated from each other.
@@ -91,10 +71,7 @@ async fn test_pg_namespace_isolation() {
     let docker = Cli::default();
     let container = docker.run(Postgres::default());
     let port = container.get_host_port_ipv4(5432);
-    let url = format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        port
-    );
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
 
     let pool = Arc::new(
         sqlx::postgres::PgPoolOptions::new()
@@ -154,10 +131,7 @@ async fn test_pg_ttl_expiration() {
     let docker = Cli::default();
     let container = docker.run(Postgres::default());
     let port = container.get_host_port_ipv4(5432);
-    let url = format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        port
-    );
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
 
     let pool = Arc::new(
         sqlx::postgres::PgPoolOptions::new()
@@ -220,10 +194,7 @@ async fn test_pg_standard_namespaces() {
     let docker = Cli::default();
     let container = docker.run(Postgres::default());
     let port = container.get_host_port_ipv4(5432);
-    let url = format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        port
-    );
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
 
     let pool = Arc::new(
         sqlx::postgres::PgPoolOptions::new()
@@ -261,10 +232,7 @@ async fn test_pg_idempotent_open() {
     let docker = Cli::default();
     let container = docker.run(Postgres::default());
     let port = container.get_host_port_ipv4(5432);
-    let url = format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        port
-    );
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
 
     let pool = Arc::new(
         sqlx::postgres::PgPoolOptions::new()
