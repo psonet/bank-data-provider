@@ -15,6 +15,7 @@ pub use integration::{
 use bdp_core::integration::{
     error::DomainError,
     transaction::{After, Transaction, TransactionStatus},
+    types::Money,
     BatchInfo,
 };
 use chrono::{DateTime, Utc};
@@ -77,7 +78,7 @@ pub(crate) fn api_to_domain(tx: &client::Transaction) -> anyhow::Result<Transact
         client::TransactionStatus::Pending => TransactionStatus::TransactionStatusPending,
     };
 
-    let amount = (tx.amount.abs(), tx.currency.to_string()).try_into()?;
+    let amount = Money::from_f64(tx.amount.abs(), &tx.currency)?;
 
     Ok(Transaction::new(
         tx.id.clone(),

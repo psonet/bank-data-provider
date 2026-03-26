@@ -44,6 +44,29 @@ impl Money {
             atto,
         })
     }
+
+    /// Create `Money` from an `f64` amount via shortest-representation
+    /// string formatting, avoiding IEEE 754 precision loss.
+    ///
+    /// Rust's `Display` for `f64` produces the shortest decimal that
+    /// round-trips to the same `f64`, recovering the original JSON value
+    /// (e.g. `100.23`, not `100.230000000000003979`).
+    pub fn from_f64(amount: f64, currency_code: &str) -> Result<Self, anyhow::Error> {
+        if amount < 0.0 || !amount.is_finite() {
+            anyhow::bail!("amount must be a non-negative finite number, got {amount}");
+        }
+        let currency = Currency::from_str_slice(currency_code)
+            .map_err(|_| anyhow!("invalid ISO 4217 currency code '{currency_code}'"))?;
+
+        let formatted = format!("{amount}");
+        let (int_part, frac_part) = formatted.split_once('.').unwrap_or((&formatted, "0"));
+
+        let base: u64 = int_part.parse()?;
+        let frac_padded = format!("{frac_part:0<18}");
+        let atto: u64 = frac_padded[..18].parse()?;
+
+        Self::new(currency, base, atto)
+    }
 }
 
 // ── Conversions ─────────────────────────────────────────────────────────────
@@ -325,6 +348,124 @@ mod tests {
             m.base,
             m.atto
         );
+    }
+
+    // ── Money::from_f64 ──────────────────────────────────────────────────
+
+    #[test]
+    fn from_f64_exact_decimal() {
+        // 100.23 is the value that triggered the original bug
+        let m = Money::from_f64(100.23, "EUR").unwrap();
+        assert_eq!(m.base, 100);
+        assert_eq!(m.atto, 230_000_000_000_000_000);
+        assert_atto_invariant(&m);
+    }
+
+    #[test]
+    fn from_f64_half() {
+        let m = Money::from_f64(200.5, "USD").unwrap();
+        assert_eq!(m.base, 200);
+        assert_eq!(m.atto, 500_000_000_000_000_000);
+    }
+
+    #[test]
+    fn from_f64_integer() {
+        let m = Money::from_f64(42.0, "USD").unwrap();
+        assert_eq!(m.base, 42);
+        assert_eq!(m.atto, 0);
+    }
+
+    #[test]
+    fn from_f64_one_cent() {
+        let m = Money::from_f64(0.01, "EUR").unwrap();
+        assert_eq!(m.base, 0);
+        assert_eq!(m.atto, 10_000_000_000_000_000);
+    }
+
+    #[test]
+    fn from_f64_three_decimals() {
+        let m = Money::from_f64(9.995, "GBP").unwrap();
+        assert_eq!(m.base, 9);
+        assert_eq!(m.atto, 995_000_000_000_000_000);
+    }
+
+    #[test]
+    fn from_f64_negative_fails() {
+        assert!(Money::from_f64(-1.0, "USD").is_err());
+    }
+
+    #[test]
+    fn from_f64_nan_fails() {
+        assert!(Money::from_f64(f64::NAN, "USD").is_err());
+    }
+
+    #[test]
+    fn from_f64_matches_try_from_for_exact_values() {
+        // For values exactly representable in f64, both paths should agree
+        for amount in [0.0, 0.5, 1.0, 10.25, 100.0, 999.75] {
+            let from_f64 = Money::from_f64(amount, "USD").unwrap();
+            let try_from: Money = (amount, "USD".to_string()).try_into().unwrap();
+            assert_eq!(from_f64.base, try_from.base, "base mismatch for {amount}");
+            assert_eq!(from_f64.atto, try_from.atto, "atto mismatch for {amount}");
+        }
+    }
+
+    #[test]
+    fn from_f64_fixes_precision_for_inexact_values() {
+        // These values are NOT exactly representable in f64.
+        // from_f64 should recover the intended decimal; try_from may not.
+        for (amount, expected_base, expected_atto) in [
+            (100.23, 100, 230_000_000_000_000_000_u64),
+            (0.01, 0, 10_000_000_000_000_000),
+            (9.995, 9, 995_000_000_000_000_000),
+            (0.1, 0, 100_000_000_000_000_000),
+        ] {
+            let m = Money::from_f64(amount, "USD").unwrap();
+            assert_eq!(m.base, expected_base, "base mismatch for {amount}");
+            assert_eq!(m.atto, expected_atto, "atto mismatch for {amount}");
+        }
+    }
+
+    #[test]
+    fn from_f64_max_f64_precision() {
+        // f64 has ~15.9 significant decimal digits. These tests verify
+        // from_f64 recovers the exact decimal at the precision boundary.
+
+        // 15 significant digits — should be exact
+        let m = Money::from_f64(1.23456789012345, "USD").unwrap();
+        assert_eq!(m.base, 1);
+        assert_eq!(m.atto, 234_567_890_123_450_000);
+
+        // 16 significant digits — at the f64 limit, may lose the last digit
+        let m = Money::from_f64(1.234567890123456, "USD").unwrap();
+        assert_eq!(m.base, 1);
+        // f64 can represent this: verify we get a clean atto (no garbage tail)
+        assert!(
+            m.atto.to_string().ends_with("000"),
+            "atto should not have garbage trailing digits, got {}",
+            m.atto,
+        );
+
+        // 15 zeros then a 1 — tests precision near the f64 limit
+        let m = Money::from_f64(1.000000000000001, "USD").unwrap();
+        assert_eq!(m.base, 1);
+        // "1.000000000000001" → frac "000000000000001" padded → 000000000000001000
+        assert_eq!(m.atto, 1_000);
+    }
+
+    #[test]
+    fn from_f64_common_bank_amounts_are_exact() {
+        // Exhaustive check: all cent values 0.01..0.99 produce clean atto
+        for cents in 1..100_u64 {
+            let amount = cents as f64 / 100.0;
+            let m = Money::from_f64(amount, "USD").unwrap();
+            let expected_atto = cents * 10_000_000_000_000_000;
+            assert_eq!(
+                m.atto, expected_atto,
+                "0.{cents:02} → expected atto {expected_atto}, got {}",
+                m.atto,
+            );
+        }
     }
 
     // ── Add ─────────────────────────────────────────────────────────────

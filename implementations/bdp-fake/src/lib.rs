@@ -29,7 +29,7 @@ use bdp_core::consent::{
 };
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::transaction::{After, Transaction, TransactionStatus};
-use bdp_core::integration::types::Money;
+use bdp_core::integration::types::{Currency, Money};
 use bdp_core::integration::{
     AccountIntegration, BatchInfo, BatchLoadingState, ConsentIntegration, DataBatch,
     LoadingOptions, TransactionIntegration,
@@ -451,10 +451,12 @@ fn map_to_domain_transaction(
     tx: &SerializableTransaction,
     currency: &str,
 ) -> Result<Transaction, anyhow::Error> {
-    let money = Money::try_from((
-        tx.amount_base as f64 + tx.amount_atto as f64 / 1_000_000_000_000_000_000.0,
-        currency.to_string(),
-    ))?;
+    let money = Money::new(
+        Currency::from_str_slice(currency)
+            .map_err(|_| anyhow::anyhow!("invalid currency: {currency}"))?,
+        tx.amount_base,
+        tx.amount_atto,
+    )?;
 
     let status = if tx.is_pending {
         TransactionStatus::TransactionStatusPending
