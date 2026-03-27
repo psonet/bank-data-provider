@@ -117,18 +117,40 @@ pub fn generate_accounts(
 
 /// Spending merchant names used for debit transactions.
 const SPENDING_MERCHANTS: &[&str] = &[
-    "Tesco Express", "Costa Coffee", "Amazon UK", "TfL Contactless",
-    "Uber Eats", "Netflix", "Spotify", "Shell Fuel", "Sainsbury's",
-    "Marks & Spencer", "Deliveroo", "Apple Store", "Google Cloud",
-    "Nando's", "Pret A Manger", "Greggs", "Starbucks", "IKEA",
-    "Waterstones", "John Lewis",
+    "Tesco Express",
+    "Costa Coffee",
+    "Amazon UK",
+    "TfL Contactless",
+    "Uber Eats",
+    "Netflix",
+    "Spotify",
+    "Shell Fuel",
+    "Sainsbury's",
+    "Marks & Spencer",
+    "Deliveroo",
+    "Apple Store",
+    "Google Cloud",
+    "Nando's",
+    "Pret A Manger",
+    "Greggs",
+    "Starbucks",
+    "IKEA",
+    "Waterstones",
+    "John Lewis",
 ];
 
 /// Funding source names used for credit (income) transactions.
 const FUNDING_SOURCES: &[&str] = &[
-    "Employer Salary", "HMRC Tax Refund", "Bank Interest",
-    "Freelance Payment", "Cashback Reward", "Refund - Return",
-    "Dividend Payment", "Rental Income", "Insurance Payout", "Gift Transfer",
+    "Employer Salary",
+    "HMRC Tax Refund",
+    "Bank Interest",
+    "Freelance Payment",
+    "Cashback Reward",
+    "Refund - Return",
+    "Dividend Payment",
+    "Rental Income",
+    "Insurance Payout",
+    "Gift Transfer",
 ];
 
 /// Generate a transaction name.
@@ -136,11 +158,19 @@ fn generate_tx_name(rng: &mut StdRng, is_funding: bool) -> String {
     if is_funding {
         let source = FUNDING_SOURCES[rng.random_range(0..FUNDING_SOURCES.len())];
         let company_suffix: String = CompanyName().fake_with_rng(rng);
-        if rng.random::<bool>() { source.to_string() } else { format!("{} - {}", source, company_suffix) }
+        if rng.random::<bool>() {
+            source.to_string()
+        } else {
+            format!("{} - {}", source, company_suffix)
+        }
     } else {
         let merchant = SPENDING_MERCHANTS[rng.random_range(0..SPENDING_MERCHANTS.len())];
         let company_suffix: String = CompanyName().fake_with_rng(rng);
-        if rng.random::<bool>() { merchant.to_string() } else { format!("{} - {}", merchant, company_suffix) }
+        if rng.random::<bool>() {
+            merchant.to_string()
+        } else {
+            format!("{} - {}", merchant, company_suffix)
+        }
     }
 }
 
@@ -189,7 +219,8 @@ pub fn generate_transactions(
             cumulative_secs += delay;
             let tx_date = start_date + Duration::seconds(cumulative_secs.min(total_seconds));
 
-            let (amount_base, amount_atto) = generate_amount(&mut rng, config.min_amount, config.max_amount);
+            let (amount_base, amount_atto) =
+                generate_amount(&mut rng, config.min_amount, config.max_amount);
             let name = generate_tx_name(&mut rng, is_funding);
 
             let settlement_days =
@@ -245,8 +276,7 @@ pub fn generate_hourly_transactions(
     }
 
     let bic = generate_bic(&mut rng);
-    let hour_start = DateTime::from_timestamp(epoch_hour * 3600, 0)
-        .unwrap_or_else(|| Utc::now());
+    let hour_start = DateTime::from_timestamp(epoch_hour * 3600, 0).unwrap_or_else(|| Utc::now());
 
     (0..hourly_count)
         .map(|_| {
@@ -254,7 +284,8 @@ pub fn generate_hourly_transactions(
             let offset_secs = rng.random_range(0..3600i64);
             let tx_date = hour_start + Duration::seconds(offset_secs);
 
-            let (amount_base, amount_atto) = generate_amount(&mut rng, config.min_amount, config.max_amount);
+            let (amount_base, amount_atto) =
+                generate_amount(&mut rng, config.min_amount, config.max_amount);
             let name = generate_tx_name(&mut rng, is_funding);
             let tx_id = deterministic_uuid_v7(tx_date, &mut rng);
 
@@ -340,8 +371,22 @@ mod tests {
         let config = test_config();
         let ref_time = test_reference_time();
         let start = ref_time - Duration::days(30);
-        let t1 = generate_transactions(test_consent_id(), test_account_id(), &config, start, ref_time, ref_time);
-        let t2 = generate_transactions(test_consent_id(), test_account_id(), &config, start, ref_time, ref_time);
+        let t1 = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            ref_time,
+            ref_time,
+        );
+        let t2 = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            ref_time,
+            ref_time,
+        );
         assert_eq!(t1.len(), t2.len());
         for (tx1, tx2) in t1.iter().zip(t2.iter()) {
             assert_eq!(tx1.id, tx2.id);
@@ -354,7 +399,14 @@ mod tests {
         let config = test_config();
         let ref_time = test_reference_time();
         let start = ref_time - Duration::days(30);
-        let txs = generate_transactions(test_consent_id(), test_account_id(), &config, start, ref_time, ref_time);
+        let txs = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            ref_time,
+            ref_time,
+        );
         for tx in &txs {
             assert_eq!(tx.id.get_version(), Some(uuid::Version::SortRand));
         }
@@ -365,7 +417,14 @@ mod tests {
         let config = test_config();
         let ref_time = test_reference_time();
         let start = ref_time - Duration::days(30);
-        let txs = generate_transactions(test_consent_id(), test_account_id(), &config, start, ref_time, ref_time);
+        let txs = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            ref_time,
+            ref_time,
+        );
         for window in txs.windows(2) {
             if let (Some(a), Some(b)) = (window[0].initiation_date, window[1].initiation_date) {
                 assert!(a <= b, "Dates not in order: {} > {}", a, b);
@@ -379,16 +438,31 @@ mod tests {
         let now: DateTime<Utc> = "2025-01-15T12:00:00Z".parse().unwrap();
         let start = now - Duration::days(21);
         let end = now + Duration::days(2);
-        let txs = generate_transactions(test_consent_id(), test_account_id(), &config, start, end, now);
+        let txs = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            end,
+            now,
+        );
 
-        let future_txs: Vec<_> = txs.iter().filter(|tx| tx.initiation_date.map_or(false, |d| d > now)).collect();
+        let future_txs: Vec<_> = txs
+            .iter()
+            .filter(|tx| tx.initiation_date.map_or(false, |d| d > now))
+            .collect();
         for tx in &future_txs {
             assert!(tx.is_pending, "Future tx should be pending");
         }
 
-        let old_past: Vec<_> = txs.iter().filter(|tx| {
-            tx.initiation_date.map_or(false, |d| d < now - Duration::days(config.max_settlement_days as i64))
-        }).collect();
+        let old_past: Vec<_> = txs
+            .iter()
+            .filter(|tx| {
+                tx.initiation_date.map_or(false, |d| {
+                    d < now - Duration::days(config.max_settlement_days as i64)
+                })
+            })
+            .collect();
         for tx in &old_past {
             assert!(!tx.is_pending, "Old past tx should be posted");
         }
@@ -398,7 +472,8 @@ mod tests {
     fn test_hourly_generation() {
         let config = test_config();
         let epoch_hour = 482000i64; // some hour
-        let txs = generate_hourly_transactions(test_consent_id(), test_account_id(), &config, epoch_hour);
+        let txs =
+            generate_hourly_transactions(test_consent_id(), test_account_id(), &config, epoch_hour);
         assert!(!txs.is_empty());
         for tx in &txs {
             assert!(tx.is_pending);
@@ -410,8 +485,10 @@ mod tests {
     fn test_hourly_generation_deterministic() {
         let config = test_config();
         let epoch_hour = 482000i64;
-        let t1 = generate_hourly_transactions(test_consent_id(), test_account_id(), &config, epoch_hour);
-        let t2 = generate_hourly_transactions(test_consent_id(), test_account_id(), &config, epoch_hour);
+        let t1 =
+            generate_hourly_transactions(test_consent_id(), test_account_id(), &config, epoch_hour);
+        let t2 =
+            generate_hourly_transactions(test_consent_id(), test_account_id(), &config, epoch_hour);
         assert_eq!(t1.len(), t2.len());
         for (tx1, tx2) in t1.iter().zip(t2.iter()) {
             assert_eq!(tx1.id, tx2.id);

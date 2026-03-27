@@ -192,7 +192,11 @@ where
         Ok(u) => u,
         Err(e) => {
             warn!(consent_id, error = %e, "Invalid consent_id UUID");
-            return (StatusCode::BAD_REQUEST, format!("Invalid consent_id: {}", e)).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid consent_id: {}", e),
+            )
+                .into_response();
         }
     };
 

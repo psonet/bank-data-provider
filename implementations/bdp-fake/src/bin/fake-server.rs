@@ -355,15 +355,23 @@ async fn main() {
                 .await
                 .expect("failed to initialize SQL KV store");
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records").expect("consent_records namespace"),
-                backend.namespace("pending_index").expect("pending_index namespace"),
-                backend.namespace("provider_ref_index").expect("provider_ref_index namespace"),
+                backend
+                    .namespace("consent_records")
+                    .expect("consent_records namespace"),
+                backend
+                    .namespace("pending_index")
+                    .expect("pending_index namespace"),
+                backend
+                    .namespace("provider_ref_index")
+                    .expect("provider_ref_index namespace"),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(
                 backend.namespace("snapshots").expect("snapshots namespace"),
             ));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
-                backend.namespace("sync_state").expect("sync_state namespace"),
+                backend
+                    .namespace("sync_state")
+                    .expect("sync_state namespace"),
             ));
             run_server(
                 config,

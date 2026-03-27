@@ -256,7 +256,11 @@ where
             account_id,
             change_count,
             proof_ms = proof_elapsed.as_millis(),
-            per_change_ms = if change_count > 0 { proof_elapsed.as_millis() / change_count as u128 } else { 0 },
+            per_change_ms = if change_count > 0 {
+                proof_elapsed.as_millis() / change_count as u128
+            } else {
+                0
+            },
             "Commitment proofs generated",
         );
 

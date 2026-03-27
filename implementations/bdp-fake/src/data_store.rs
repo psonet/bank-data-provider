@@ -108,16 +108,12 @@ impl FakeBankDataStore {
     }
 
     /// Look up consent_id from consent_token.
-    pub async fn resolve_consent_id(
-        &self,
-        consent_token: &str,
-    ) -> anyhow::Result<Option<Uuid>> {
-        let row: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT consent_id FROM fake_consent_state WHERE consent_token = $1",
-        )
-        .bind(consent_token)
-        .fetch_optional(self.pool.as_ref())
-        .await?;
+    pub async fn resolve_consent_id(&self, consent_token: &str) -> anyhow::Result<Option<Uuid>> {
+        let row: Option<(Uuid,)> =
+            sqlx::query_as("SELECT consent_id FROM fake_consent_state WHERE consent_token = $1")
+                .bind(consent_token)
+                .fetch_optional(self.pool.as_ref())
+                .await?;
         Ok(row.map(|r| r.0))
     }
 
@@ -126,12 +122,11 @@ impl FakeBankDataStore {
         &self,
         consent_id: Uuid,
     ) -> anyhow::Result<Option<DateTime<Utc>>> {
-        let row: Option<(Option<DateTime<Utc>>,)> = sqlx::query_as(
-            "SELECT expires_at FROM fake_consent_state WHERE consent_id = $1",
-        )
-        .bind(consent_id)
-        .fetch_optional(self.pool.as_ref())
-        .await?;
+        let row: Option<(Option<DateTime<Utc>>,)> =
+            sqlx::query_as("SELECT expires_at FROM fake_consent_state WHERE consent_id = $1")
+                .bind(consent_id)
+                .fetch_optional(self.pool.as_ref())
+                .await?;
         Ok(row.and_then(|r| r.0))
     }
 
@@ -160,12 +155,11 @@ impl FakeBankDataStore {
 
     /// Check if accounts have been generated for the given consent.
     pub async fn has_accounts(&self, consent_id: Uuid) -> anyhow::Result<bool> {
-        let row: (bool,) = sqlx::query_as(
-            "SELECT EXISTS(SELECT 1 FROM fake_accounts WHERE consent_id = $1)",
-        )
-        .bind(consent_id)
-        .fetch_one(self.pool.as_ref())
-        .await?;
+        let row: (bool,) =
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM fake_accounts WHERE consent_id = $1)")
+                .bind(consent_id)
+                .fetch_one(self.pool.as_ref())
+                .await?;
         Ok(row.0)
     }
 
@@ -198,16 +192,21 @@ impl FakeBankDataStore {
         &self,
         consent_id: Uuid,
     ) -> anyhow::Result<Vec<SerializableAccount>> {
-        let rows: Vec<(Uuid, Option<String>, Option<String>, Option<String>, Option<String>)> =
-            sqlx::query_as(
-                "SELECT account_id, name, official_name, mask, urn
+        let rows: Vec<(
+            Uuid,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT account_id, name, official_name, mask, urn
                  FROM fake_accounts
                  WHERE consent_id = $1
                  ORDER BY account_id",
-            )
-            .bind(consent_id)
-            .fetch_all(self.pool.as_ref())
-            .await?;
+        )
+        .bind(consent_id)
+        .fetch_all(self.pool.as_ref())
+        .await?;
 
         Ok(rows
             .into_iter()
@@ -279,15 +278,17 @@ impl FakeBankDataStore {
         limit: i64,
     ) -> anyhow::Result<Vec<SerializableTransaction>> {
         let rows: Vec<(
-            Uuid,            // id
-            String,          // bic
-            String,          // currency
-            i64,             // amount_base
-            i64,             // amount_atto
+            Uuid,   // id
+            String, // bic
+            String, // currency
+            i64,    // amount_base
+            i64,    // amount_atto
             Option<DateTime<Utc>>,
             Option<DateTime<Utc>>,
-            String,          // name
-            bool, bool, bool,
+            String, // name
+            bool,
+            bool,
+            bool,
         )> = sqlx::query_as(
             "SELECT id, bic, currency, amount_base, amount_atto,
                     initiation_date, settlement_date, name,
@@ -349,9 +350,17 @@ impl FakeBankDataStore {
         account_id: Uuid,
     ) -> anyhow::Result<Vec<SerializableTransaction>> {
         let rows: Vec<(
-            Uuid, String, String, i64, i64,
-            Option<DateTime<Utc>>, Option<DateTime<Utc>>,
-            String, bool, bool, bool,
+            Uuid,
+            String,
+            String,
+            i64,
+            i64,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            String,
+            bool,
+            bool,
+            bool,
         )> = sqlx::query_as(
             "SELECT id, bic, currency, amount_base, amount_atto,
                     initiation_date, settlement_date, name,
@@ -450,9 +459,17 @@ impl FakeBankDataStore {
 
     fn row_to_transaction(
         row: (
-            Uuid, String, String, i64, i64,
-            Option<DateTime<Utc>>, Option<DateTime<Utc>>,
-            String, bool, bool, bool,
+            Uuid,
+            String,
+            String,
+            i64,
+            i64,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            String,
+            bool,
+            bool,
+            bool,
         ),
     ) -> SerializableTransaction {
         SerializableTransaction {

@@ -218,13 +218,15 @@ fn deserialize_srs_blst(data: &[u8]) -> BlstSrs {
 
     let convert_g1 = |p: &ark_bls12_381::G1Affine| -> blst_p1_affine {
         let mut bytes = [0u8; 48];
-        p.serialize_compressed(&mut bytes[..]).expect("G1 serialize");
+        p.serialize_compressed(&mut bytes[..])
+            .expect("G1 serialize");
         g1_affine_from_bytes(&bytes).expect("blst G1 deserialize")
     };
 
     let convert_g2 = |p: &ark_bls12_381::G2Affine| -> blst_p2_affine {
         let mut bytes = [0u8; 96];
-        p.serialize_compressed(&mut bytes[..]).expect("G2 serialize");
+        p.serialize_compressed(&mut bytes[..])
+            .expect("G2 serialize");
         g2_affine_from_bytes(&bytes).expect("blst G2 deserialize")
     };
 

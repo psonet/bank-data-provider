@@ -66,7 +66,9 @@ pub struct FakeBatchInfo {
 }
 
 impl BatchInfo for FakeBatchInfo {
-    fn try_from_after(after: bdp_core::integration::transaction::After) -> Result<Self, DomainError> {
+    fn try_from_after(
+        after: bdp_core::integration::transaction::After,
+    ) -> Result<Self, DomainError> {
         let start_date = match after {
             bdp_core::integration::transaction::After::Cursor(ref cursor) => {
                 let state = FakeCursorState::decode(cursor)?;
@@ -74,7 +76,10 @@ impl BatchInfo for FakeBatchInfo {
             }
             bdp_core::integration::transaction::After::StartDate(dt) => Some(dt),
         };
-        Ok(Self { offset: 0, start_date })
+        Ok(Self {
+            offset: 0,
+            start_date,
+        })
     }
 }
 
@@ -232,7 +237,12 @@ impl ConsentIntegration for FakeIntegration {
         };
 
         // Check revocation
-        if self.data_store.is_consent_revoked(consent_id).await.unwrap_or(false) {
+        if self
+            .data_store
+            .is_consent_revoked(consent_id)
+            .await
+            .unwrap_or(false)
+        {
             return Ok(ConsentRefreshResult {
                 status: ConsentRecordStatus::Revoked,
                 provider_data: provider_data.clone(),
@@ -242,7 +252,8 @@ impl ConsentIntegration for FakeIntegration {
         }
 
         // Check expiration
-        let expires_at = self.data_store
+        let expires_at = self
+            .data_store
             .get_consent_expires_at(consent_id)
             .await
             .map_err(|e| DomainError::Internal {
@@ -340,14 +351,23 @@ impl TransactionIntegration for FakeIntegration {
         let start_date = batch_info.start_date;
         let offset = batch_info.offset;
 
-        let page = self.data_store
-            .load_transactions_page(cid, aid, start_date, end_timestamp, offset as i64, PAGE_SIZE as i64)
+        let page = self
+            .data_store
+            .load_transactions_page(
+                cid,
+                aid,
+                start_date,
+                end_timestamp,
+                offset as i64,
+                PAGE_SIZE as i64,
+            )
             .await
             .map_err(|e| DomainError::Internal {
                 message: format!("Failed to load transactions: {}", e),
             })?;
 
-        let total = self.data_store
+        let total = self
+            .data_store
             .count_transactions(cid, aid, start_date, end_timestamp)
             .await
             .map_err(|e| DomainError::Internal {
@@ -417,17 +437,21 @@ impl AccountIntegration for FakeIntegration {
             .inc();
 
         // Resolve consent_id from consent_token
-        let consent_id = self.data_store
+        let consent_id = self
+            .data_store
             .resolve_consent_id(consent_token)
             .await
             .map_err(|e| DomainError::Internal {
                 message: format!("Failed to resolve consent_id: {}", e),
             })?
             .ok_or_else(|| DomainError::Internal {
-                message: format!("No consent found for token: consent not yet authorized or data not generated"),
+                message: format!(
+                    "No consent found for token: consent not yet authorized or data not generated"
+                ),
             })?;
 
-        let accounts = self.data_store
+        let accounts = self
+            .data_store
             .load_accounts(consent_id)
             .await
             .map_err(|e| DomainError::Internal {
@@ -442,7 +466,11 @@ impl AccountIntegration for FakeIntegration {
             })
             .observe(api_start.elapsed().as_secs_f64());
 
-        info!(consent_token, count = accounts.len(), "Fake accounts loaded");
+        info!(
+            consent_token,
+            count = accounts.len(),
+            "Fake accounts loaded"
+        );
 
         Ok(accounts.into_iter().map(Account::from).collect())
     }

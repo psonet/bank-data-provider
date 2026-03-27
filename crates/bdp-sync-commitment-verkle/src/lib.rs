@@ -136,13 +136,12 @@ impl NodeState {
 
         let csvec = CsVec::new(256, self.indices.clone(), field_values);
 
-        let commitment =
-            <BlsVC as VectorCommitment<BlsFr>>::Commitment::deserialize_from(
-                std::io::Cursor::new(&self.commitment),
-            )
-            .map_err(|e| {
-                SyncCommitmentError::DeserializationFailed(format!("Invalid commitment: {}", e))
-            })?;
+        let commitment = <BlsVC as VectorCommitment<BlsFr>>::Commitment::deserialize_from(
+            std::io::Cursor::new(&self.commitment),
+        )
+        .map_err(|e| {
+            SyncCommitmentError::DeserializationFailed(format!("Invalid commitment: {}", e))
+        })?;
 
         Ok(Node {
             values: csvec,
