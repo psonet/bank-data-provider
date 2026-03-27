@@ -208,7 +208,7 @@ use std::marker::PhantomData;
 use std::sync::LazyLock;
 
 /// Width of each node (number of slots per commitment).
-const NODE_WIDTH: usize = 256;
+pub(crate) const NODE_WIDTH: usize = 256;
 
 /// Threshold: when ≤ this many non-zero values, use manual loop instead of MSM.
 /// For very sparse vectors (1-4 non-zero), individual scalar-muls are faster
@@ -281,11 +281,11 @@ pub struct KzgSrs<P: Pairing> {
 // To regenerate: `cargo run --bin generate-srs --release`
 
 #[cfg(feature = "bls12_381")]
-static BLS12_381_SRS_BYTES: &[u8] = include_bytes!("../data/bls12_381_srs.bin");
+pub(crate) static BLS12_381_SRS_BYTES: &[u8] = include_bytes!("../data/bls12_381_srs.bin");
 #[cfg(feature = "bn254")]
 static BN254_SRS_BYTES: &[u8] = include_bytes!("../data/bn254_srs.bin");
 #[cfg(feature = "bls12_381")]
-static BLS12_381_WEIGHTS_BYTES: &[u8] = include_bytes!("../data/bls12_381_weights.bin");
+pub(crate) static BLS12_381_WEIGHTS_BYTES: &[u8] = include_bytes!("../data/bls12_381_weights.bin");
 #[cfg(feature = "bn254")]
 static BN254_WEIGHTS_BYTES: &[u8] = include_bytes!("../data/bn254_weights.bin");
 
@@ -382,7 +382,7 @@ pub fn serialize_weights<F: PrimeField>(weights: &[F]) -> Vec<u8> {
 }
 
 /// Deserialize an SRS from bytes produced by [`serialize_srs`].
-fn deserialize_srs<P: Pairing>(bytes: &[u8]) -> KzgSrs<P> {
+pub(crate) fn deserialize_srs<P: Pairing>(bytes: &[u8]) -> KzgSrs<P> {
     let mut cursor = std::io::Cursor::new(bytes);
 
     let mut g1_powers = Vec::with_capacity(NODE_WIDTH);
@@ -413,7 +413,7 @@ fn deserialize_srs<P: Pairing>(bytes: &[u8]) -> KzgSrs<P> {
 }
 
 /// Deserialize Lagrange weights from bytes produced by [`serialize_weights`].
-fn deserialize_weights<F: PrimeField>(bytes: &[u8]) -> Vec<F> {
+pub(crate) fn deserialize_weights<F: PrimeField>(bytes: &[u8]) -> Vec<F> {
     let mut cursor = std::io::Cursor::new(bytes);
     let mut weights = Vec::with_capacity(NODE_WIDTH);
     for _ in 0..NODE_WIDTH {

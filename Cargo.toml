@@ -58,7 +58,7 @@ tokio-stream = "0.1"
 # Cryptography — KZG polynomial commitments over BLS12-381
 ark-bls12-381 = "0.5"
 ark-ec = "0.5"
-ark-ff = "0.5"
+ark-ff = { version = "0.5", features = ["asm"] }
 ark-serialize = "0.5"
 
 # Cryptography — per-change signing, key derivation, attestation
@@ -154,3 +154,11 @@ similar_names = "allow"
 inline_always = "allow"
 wildcard_imports = "warn"          # warn — generated code (proto, codegen) may trigger
 enum_glob_use = "warn"
+
+# ── Release profile ─────────────────────────────────────────────────────
+# LTO + single codegen unit for maximum optimisation of crypto-heavy code.
+# Increases compile time but gives 10-30% speedup for MSM/pairing ops.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3

@@ -4,6 +4,7 @@ use std::time::Duration;
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::ConsentStore;
+use bdp_fake::background_jobs;
 use bdp_fake::config::{ConfigRoot, FakeConfig, StoreConfig};
 use bdp_fake::consent_page::{consent_page_router, ConsentPageState};
 use bdp_fake::data_store::FakeBankDataStore;
@@ -15,6 +16,7 @@ use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi}
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_rocksdb::RocksDbBackend;
+use bdp_kv_store_sql::SqlKvStore;
 use bdp_metrics::{start_management_server, Metrics};
 use bdp_store::{CommitmentStoreKv, ConsentStoreKv, SnapshotStoreKv};
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
@@ -25,6 +27,7 @@ use bdp_sync_prover::TransactionSyncProver;
 use bdp_sync_prover_local::LocalEnclave;
 use clap::Parser;
 use hocon::HoconLoader;
+use sqlx::postgres::PgPoolOptions;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use volo_http::server::Server as HttpServer;
@@ -85,6 +88,7 @@ async fn run_server<CS, SS, SSS>(
     snapshot_store: Arc<SS>,
     sync_state_store: Arc<SSS>,
     integration: Arc<FakeIntegration>,
+    bank_data_store: Arc<FakeBankDataStore>,
     metrics: Arc<Metrics>,
 ) where
     CS: ConsentStore<FakeProviderData> + 'static,
@@ -171,6 +175,9 @@ async fn run_server<CS, SS, SSS>(
 
     let consent_state = Arc::new(ConsentPageState {
         store: consent_store,
+        data_store: Arc::clone(&bank_data_store),
+        generation_config: config.generation.clone(),
+        consent_config: config.consent.clone(),
         bank_name: config.bank_name.clone(),
         consent_listen_address: config.consent_listen_address.clone(),
     });
@@ -183,10 +190,27 @@ async fn run_server<CS, SS, SSS>(
             .expect("HTTP consent page server exited with error");
     });
 
+    // ── Background jobs ──────────────────────────────────────────────────
+    let gen_store = Arc::clone(&bank_data_store);
+    let gen_config = config.generation.clone();
+    let gen_interval = Duration::from_secs(config.generation_job_interval_secs);
+    let gen_handle = tokio::spawn(async move {
+        background_jobs::run_transaction_generation_job(gen_store, gen_config, gen_interval).await;
+    });
+
+    let settle_store = Arc::clone(&bank_data_store);
+    let settle_config = config.generation.clone();
+    let settle_interval = Duration::from_secs(config.settlement_job_interval_secs);
+    let settle_handle = tokio::spawn(async move {
+        background_jobs::run_settlement_job(settle_store, settle_config, settle_interval).await;
+    });
+
     // Wait for any server to finish (or fail)
     tokio::select! {
         _ = grpc_handle => {},
         _ = http_handle => {},
+        _ = gen_handle => {},
+        _ = settle_handle => {},
         _ = async { if let Some(h) = management_handle { h.await.ok(); } else { std::future::pending::<()>().await; } } => {},
     }
 }
@@ -212,9 +236,14 @@ async fn main() {
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
     let config = root.fake;
 
+    // Eagerly deserialize the KZG SRS so the first request isn't penalized.
+    info!("Warming up KZG SRS ...");
+    bdp_sync_commitment_verkle::warmup_srs();
+    info!("KZG SRS ready");
+
     info!(
         bank_name = %config.bank_name,
-        bank_data_path = %config.bank_data_path,
+        bank_data_connection = %redact_connection_string(&config.bank_data_connection_string),
         min_accounts = config.generation.min_accounts,
         max_accounts = config.generation.max_accounts,
         min_transactions = config.generation.min_transactions,
@@ -222,18 +251,28 @@ async fn main() {
         "Fake bank data provider configured",
     );
 
-    // Open separate RocksDB for generated bank data
+    // Open PostgreSQL pool for generated bank data
+    let bank_data_pool = PgPoolOptions::new()
+        .max_connections(config.bank_data_sql.pool_size)
+        .idle_timeout(Duration::from_secs(config.bank_data_sql.pool_idle_timeout))
+        .connect(&config.bank_data_connection_string)
+        .await
+        .expect("failed to connect to bank data PostgreSQL");
+
     let bank_data_store = Arc::new(
-        FakeBankDataStore::open(&config.bank_data_path).expect("failed to open bank data RocksDB"),
+        FakeBankDataStore::open(Arc::new(bank_data_pool))
+            .await
+            .expect("failed to initialize bank data store"),
     );
 
     let metrics = Arc::new(Metrics::new());
 
-    // Build integration
+    // Build integration (read-only, no generation)
     let integration = Arc::new(FakeIntegration::new(
-        bank_data_store,
-        config.generation.clone(),
+        Arc::clone(&bank_data_store),
+        config.generation.currency.clone(),
         config.consent_listen_address.clone(),
+        config.consent.clone(),
         config.bank_name.clone(),
         config.supported_banks.clone(),
         Arc::clone(&metrics),
@@ -266,6 +305,7 @@ async fn main() {
                 snapshot_store,
                 commitment_store,
                 integration,
+                bank_data_store,
                 metrics,
             )
             .await;
@@ -289,6 +329,7 @@ async fn main() {
                 snapshot_store,
                 commitment_store,
                 integration,
+                bank_data_store,
                 metrics,
             )
             .await;
@@ -300,11 +341,40 @@ async fn main() {
             info!(
                 connection_string = %redact_connection_string(connection_string),
                 pool_size = sql.pool_size,
-                "SQL backend support is planned for a future release"
+                "Using SQL (PostgreSQL) persistent stores",
             );
-            eprintln!("error: SQL storage backend is not yet integrated with the fake server");
-            eprintln!("       Please use 'inmemory' or 'rocksdb' for store.type in your config");
-            std::process::exit(1);
+            let store_pool = Arc::new(
+                PgPoolOptions::new()
+                    .max_connections(sql.pool_size)
+                    .idle_timeout(Duration::from_secs(sql.pool_idle_timeout))
+                    .connect(connection_string)
+                    .await
+                    .expect("failed to connect to store PostgreSQL"),
+            );
+            let backend = SqlKvStore::open(Arc::clone(&store_pool), &store_namespaces(retention))
+                .await
+                .expect("failed to initialize SQL KV store");
+            let consent_store = Arc::new(ConsentStoreKv::new(
+                backend.namespace("consent_records").expect("consent_records namespace"),
+                backend.namespace("pending_index").expect("pending_index namespace"),
+                backend.namespace("provider_ref_index").expect("provider_ref_index namespace"),
+            ));
+            let snapshot_store = Arc::new(SnapshotStoreKv::new(
+                backend.namespace("snapshots").expect("snapshots namespace"),
+            ));
+            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
+                backend.namespace("sync_state").expect("sync_state namespace"),
+            ));
+            run_server(
+                config,
+                consent_store,
+                snapshot_store,
+                commitment_store,
+                integration,
+                bank_data_store,
+                metrics,
+            )
+            .await;
         }
     }
 }

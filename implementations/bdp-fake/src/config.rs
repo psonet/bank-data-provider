@@ -135,9 +135,13 @@ pub struct FakeConfig {
     #[serde(default = "default_consent_address")]
     pub consent_listen_address: String,
 
-    /// Path to the separate RocksDB instance for generated bank data.
-    #[serde(default = "default_bank_data_path")]
-    pub bank_data_path: String,
+    /// PostgreSQL connection string for generated bank data storage.
+    #[serde(default = "default_bank_data_connection_string")]
+    pub bank_data_connection_string: String,
+
+    /// SQL pool configuration for bank data store.
+    #[serde(default)]
+    pub bank_data_sql: SqlStoreConfig,
 
     /// Display name for the fake bank.
     #[serde(default = "default_bank_name")]
@@ -162,6 +166,14 @@ pub struct FakeConfig {
     /// Data generation configuration.
     #[serde(default)]
     pub generation: DataGenerationConfig,
+
+    /// Interval in seconds between transaction generation background job runs.
+    #[serde(default = "default_generation_job_interval_secs")]
+    pub generation_job_interval_secs: u64,
+
+    /// Interval in seconds between settlement background job runs.
+    #[serde(default = "default_settlement_job_interval_secs")]
+    pub settlement_job_interval_secs: u64,
 
     /// Management HTTP interface configuration (metrics + health).
     ///
@@ -225,6 +237,34 @@ pub struct DataGenerationConfig {
     /// ISO 4217 currency code for generated transactions.
     #[serde(default = "default_currency")]
     pub currency: String,
+
+    /// Minimum number of days for a pending transaction to settle.
+    #[serde(default = "default_min_settlement_days")]
+    pub min_settlement_days: u32,
+
+    /// Maximum number of days for a pending transaction to settle.
+    #[serde(default = "default_max_settlement_days")]
+    pub max_settlement_days: u32,
+
+    /// Probability that a pending transaction gets cancelled instead of posted (0.0 to 1.0).
+    #[serde(default = "default_cancel_probability")]
+    pub cancel_probability: f64,
+
+    /// Minimum number of transactions to generate per account per day (ongoing generation).
+    #[serde(default = "default_min_transactions_per_day")]
+    pub min_transactions_per_day: u32,
+
+    /// Maximum number of transactions to generate per account per day (ongoing generation).
+    #[serde(default = "default_max_transactions_per_day")]
+    pub max_transactions_per_day: u32,
+
+    /// Number of days of historical transactions to generate when a consent is authorized.
+    #[serde(default = "default_initial_history_days")]
+    pub initial_history_days: u32,
+
+    /// Number of days of future transactions to generate when a consent is authorized.
+    #[serde(default = "default_initial_future_days")]
+    pub initial_future_days: u32,
 }
 
 impl Default for DataGenerationConfig {
@@ -240,6 +280,13 @@ impl Default for DataGenerationConfig {
             pending_ratio: default_pending_ratio(),
             funding_ratio: default_funding_ratio(),
             currency: default_currency(),
+            min_settlement_days: default_min_settlement_days(),
+            max_settlement_days: default_max_settlement_days(),
+            cancel_probability: default_cancel_probability(),
+            min_transactions_per_day: default_min_transactions_per_day(),
+            max_transactions_per_day: default_max_transactions_per_day(),
+            initial_history_days: default_initial_history_days(),
+            initial_future_days: default_initial_future_days(),
         }
     }
 }
@@ -266,18 +313,32 @@ pub struct ConsentConfig {
     /// Default: 300 (5 minutes).
     #[serde(default = "default_max_confirmation_age_secs")]
     pub max_confirmation_age_secs: u64,
+
+    /// How many days a consent is valid for after authorization.
+    ///
+    /// After this period, the consent expires and must be recovered
+    /// (reauthorized) to resume data generation.
+    ///
+    /// Default: 30 days.
+    #[serde(default = "default_consent_duration_days")]
+    pub consent_duration_days: u32,
 }
 
 impl Default for ConsentConfig {
     fn default() -> Self {
         Self {
             max_confirmation_age_secs: default_max_confirmation_age_secs(),
+            consent_duration_days: default_consent_duration_days(),
         }
     }
 }
 
 fn default_max_confirmation_age_secs() -> u64 {
     300
+}
+
+fn default_consent_duration_days() -> u32 {
+    30
 }
 
 // ── Commitment config ─────────────────────────────────────────────────
@@ -371,8 +432,16 @@ fn default_consent_address() -> String {
     "[::1]:8081".to_string()
 }
 
-fn default_bank_data_path() -> String {
-    "/tmp/fake-bank-data".to_string()
+fn default_bank_data_connection_string() -> String {
+    "postgresql://localhost:5432/fake_bank".to_string()
+}
+
+fn default_generation_job_interval_secs() -> u64 {
+    3600
+}
+
+fn default_settlement_job_interval_secs() -> u64 {
+    3600
 }
 
 fn default_bank_name() -> String {
@@ -417,6 +486,34 @@ fn default_funding_ratio() -> f64 {
 
 fn default_currency() -> String {
     "GBP".to_string()
+}
+
+fn default_min_settlement_days() -> u32 {
+    1
+}
+
+fn default_max_settlement_days() -> u32 {
+    5
+}
+
+fn default_cancel_probability() -> f64 {
+    0.05
+}
+
+fn default_min_transactions_per_day() -> u32 {
+    3
+}
+
+fn default_max_transactions_per_day() -> u32 {
+    12
+}
+
+fn default_initial_history_days() -> u32 {
+    21
+}
+
+fn default_initial_future_days() -> u32 {
+    2
 }
 
 fn default_commitment_retention_days() -> u32 {

@@ -9,6 +9,7 @@ license.workspace = true
 default = ["bls12_381"]
 bn254 = ["dep:ark-bn254"]
 bls12_381 = ["dep:ark-bls12-381"]
+blst = ["bls12_381", "dep:blst"]
 
 [dependencies]
 # Workspace crates — commitment tree traits
@@ -21,6 +22,9 @@ ark-ff = { workspace = true, features = ["parallel"] }
 ark-ec = { workspace = true, features = ["parallel"] }
 ark-serialize = { workspace = true }
 sha2 = { workspace = true }
+
+# BLST — optimised BLS12-381 (optional, enabled by `blst` feature)
+blst = { version = "0.3", optional = true }
 
 # Sparse matrix operations — verkle tree structure
 sprs = "0.11"

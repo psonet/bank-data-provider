@@ -197,6 +197,9 @@ where
             .as_mut()
             .expect("tree must exist after lazy init");
 
+        let proof_start = Instant::now();
+        let change_count = inner_batch.changes.len();
+
         let proved_changes: Result<Vec<CommitmentChange<TransactionChange>>, DomainError> =
             inner_batch
                 .changes
@@ -246,6 +249,16 @@ where
                 })
                 .filter_map(|r| r.transpose())
                 .collect();
+
+        let proof_elapsed = proof_start.elapsed();
+        info!(
+            consent_id,
+            account_id,
+            change_count,
+            proof_ms = proof_elapsed.as_millis(),
+            per_change_ms = if change_count > 0 { proof_elapsed.as_millis() / change_count as u128 } else { 0 },
+            "Commitment proofs generated",
+        );
 
         let proved_changes = proved_changes?;
 

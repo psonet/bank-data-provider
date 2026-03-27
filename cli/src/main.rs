@@ -2,6 +2,7 @@
 // CLI binary — stdout/stderr output and process::exit are the intended interface
 
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use pilota::pb::Message as _;
@@ -495,6 +496,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         ..Default::default()
     };
 
+    let rpc_start = Instant::now();
+
     let response = match client.list_transactions(req).await {
         Ok(r) => r,
         Err(e) => {
@@ -503,12 +506,18 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         }
     };
 
+    let rpc_connect_elapsed = rpc_start.elapsed();
     let mut stream = response.into_inner();
     let mut count = 0u64;
     let mut next_cursor = String::new();
     let mut commitment_root = Vec::new();
     let mut prev_commitment_root = Vec::new();
     let mut commitment_tx_count = 0u64;
+
+    // Timing accumulators.
+    let mut time_first_change: Option<std::time::Duration> = None;
+    let stream_start = Instant::now();
+    let mut hash_duration = std::time::Duration::ZERO;
 
     // Buffered changes for deferred signature verification.
     let mut buffered_changes: Vec<BufferedChange> = Vec::new();
@@ -529,7 +538,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         id_display: String,
         amount_str: String,
         status: &'static str,
-        date: String,
+        init_date: String,
+        settle_date: String,
+        is_consumption: bool,
         proof_str: String,
         name: String,
     }
@@ -571,8 +582,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
                     if let Some(tx) = change.transaction.as_ref() {
                         count += 1;
+                        if time_first_change.is_none() {
+                            time_first_change = Some(stream_start.elapsed());
+                        }
 
                         // Compute id_hash and content_hash from proto fields.
+                        let hash_start = Instant::now();
                         let tx_id: &str = tx.id.as_ref();
                         let id_hash = compute_id_hash(tx_id);
 
@@ -616,6 +631,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             )
                         };
 
+                        hash_duration += hash_start.elapsed();
+
                         // Buffer for deferred verification.
                         buffered_changes.push(BufferedChange {
                             change_type: change_type_byte,
@@ -626,12 +643,17 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             signature,
                         });
 
-                        let date = tx
-                            .settlement_timestamp
+                        let init_date = tx
+                            .initialization_timestamp
                             .as_ref()
-                            .or(tx.initialization_timestamp.as_ref())
                             .map(format_timestamp)
                             .unwrap_or_else(|| "N/A".to_string());
+
+                        let settle_date = tx
+                            .settlement_timestamp
+                            .as_ref()
+                            .map(format_timestamp)
+                            .unwrap_or_else(|| "-".to_string());
 
                         let status = match tx.status {
                             s if s == TransactionStatus::TRANSACTION_STATUS_POSTED => "POSTED",
@@ -659,7 +681,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             id_display,
                             amount_str,
                             status,
-                            date,
+                            init_date,
+                            settle_date,
+                            is_consumption: tx.is_consumption,
                             proof_str,
                             name: tx.name.to_string(),
                         });
@@ -713,8 +737,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         }
     }
 
+    let stream_elapsed = stream_start.elapsed();
+
     // -- Verify signatures --
 
+    let sig_verify_start = Instant::now();
     let mut sig_results: Vec<bool> = Vec::with_capacity(buffered_changes.len());
 
     if let Some(ref pubkey) = enclave_public_key {
@@ -741,10 +768,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         // No public key — mark all as unverified.
         sig_results.resize(buffered_changes.len(), false);
     }
+    let sig_verify_elapsed = sig_verify_start.elapsed();
 
     // -- Print table with SIG column --
 
-    let mut table = Table::new("{:>}  {:<}  {:<}  {:>}  {:<}  {:<}  {:>}  {:<}  {:<}");
+    let mut table = Table::new("{:>}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}");
     table.add_row(
         Row::new()
             .with_cell("#")
@@ -752,7 +780,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             .with_cell("ID")
             .with_cell("AMOUNT")
             .with_cell("STATUS")
-            .with_cell("DATE")
+            .with_cell("INITIATED")
+            .with_cell("SETTLED")
+            .with_cell("CONS")
             .with_cell("PROOF")
             .with_cell("NAME")
             .with_cell("SIG"),
@@ -764,6 +794,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         } else {
             "\u{2717}" // ✗
         };
+        let tx_type = if row.is_consumption { "\u{2713}" } else { "" };
 
         table.add_row(
             Row::new()
@@ -772,7 +803,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 .with_cell(&row.id_display)
                 .with_cell(&row.amount_str)
                 .with_cell(row.status)
-                .with_cell(&row.date)
+                .with_cell(&row.init_date)
+                .with_cell(&row.settle_date)
+                .with_cell(tx_type)
                 .with_cell(&row.proof_str)
                 .with_cell(&row.name)
                 .with_cell(sig_icon),
@@ -792,6 +825,10 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     // -- Verify attestation and print verification summary --
 
+    let attestation_start = Instant::now();
+    let mut report_data_ok = false;
+    let mut attestation_ok = false;
+
     if enclave_public_key.is_some() || attestation_report_data.is_some() {
         eprintln!();
         eprintln!("--- Verification (RFC-0004) ---");
@@ -808,7 +845,10 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         // Report-data binding.
         if let (Some(ref rd), Some(ref pk)) = (&attestation_report_data, &enclave_public_key) {
             match verify_report_data_binding(&commitment_root, pk, rd) {
-                Ok(()) => eprintln!("  Report data:    root + pubkey binding verified \u{2713}"),
+                Ok(()) => {
+                    report_data_ok = true;
+                    eprintln!("  Report data:    root + pubkey binding verified \u{2713}");
+                }
                 Err(e) => eprintln!("  Report data:    FAILED \u{2717} ({e})"),
             }
         } else {
@@ -843,6 +883,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     pk,
                 ) {
                     Ok(()) => {
+                        attestation_ok = true;
                         eprintln!("  Attestation:    Local TEE COSE_Sign1 verified \u{2713}");
                         eprintln!("  Measurement:    {enclave_label}@{version} \u{2713}");
                     }
@@ -862,6 +903,24 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             eprintln!("  Enclave key:    {}", hex::encode(pk));
         }
     }
+    let attestation_elapsed = attestation_start.elapsed();
+    let total_elapsed = rpc_start.elapsed();
+
+    // -- Timing summary --
+    eprintln!();
+    eprintln!("--- Timing ---");
+    eprintln!("  RPC connect:          {:>8.2?}", rpc_connect_elapsed);
+    if let Some(ttfc) = time_first_change {
+        eprintln!("  First change:         {:>8.2?}", ttfc);
+    }
+    eprintln!("  Stream (all changes): {:>8.2?}", stream_elapsed);
+    eprintln!("  Hashing ({count} tx):     {:>8.2?}", hash_duration);
+    eprintln!("  Sig verify ({count} tx):  {:>8.2?}", sig_verify_elapsed);
+    if report_data_ok || attestation_ok {
+        eprintln!("  Attestation verify:   {:>8.2?}", attestation_elapsed);
+    }
+    eprintln!("  ─────────────────────────────");
+    eprintln!("  Total:                {:>8.2?}", total_elapsed);
 
     if !next_cursor.is_empty() {
         eprintln!();

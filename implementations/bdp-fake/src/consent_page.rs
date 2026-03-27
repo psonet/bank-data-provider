@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use serde::Deserialize;
 use tracing::{info, warn};
 use volo_http::http::StatusCode;
@@ -23,6 +23,9 @@ use volo_http::utils::Extension;
 use bdp_core::consent::ConsentRecordStatus;
 use bdp_core::ConsentStore;
 
+use crate::config::{ConsentConfig, DataGenerationConfig};
+use crate::data_lifecycle;
+use crate::data_store::FakeBankDataStore;
 use crate::FakeProviderData;
 
 // ── Shared state ───────────────────────────────────────────────────────
@@ -30,6 +33,9 @@ use crate::FakeProviderData;
 /// Shared state for the consent page HTTP handler.
 pub struct ConsentPageState<S> {
     pub store: Arc<S>,
+    pub data_store: Arc<FakeBankDataStore>,
+    pub generation_config: DataGenerationConfig,
+    pub consent_config: ConsentConfig,
     pub bank_name: String,
     pub consent_listen_address: String,
 }
@@ -112,6 +118,10 @@ where
 
 /// Processes the authorization: generates a consent token, updates the
 /// consent record, and redirects to the caller's redirect_url.
+///
+/// Handles both initial authorization and re-authorization (recovery).
+/// On re-authorization, the consent token is reused and the expiration
+/// is extended by `consent_duration_days`.
 async fn handle_authorize<S>(
     Extension(state): Extension<Arc<ConsentPageState<S>>>,
     Query(query): Query<AuthorizeQuery>,
@@ -147,14 +157,26 @@ where
             .into_response();
     }
 
-    // Generate a deterministic consent token
-    let consent_token = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let expires_at = now + Duration::days(state.consent_config.consent_duration_days as i64);
+
+    // Determine if this is initial auth or re-auth (recovery)
+    let is_reauth = record.provider_data.consent_token.is_some();
+    let consent_token = if is_reauth {
+        // Re-authorization: keep existing token
+        record.provider_data.consent_token.clone().unwrap()
+    } else {
+        // Initial authorization: generate new token
+        uuid::Uuid::new_v4().to_string()
+    };
 
     // Update the consent record
     let mut updated = record.clone();
     updated.provider_data.consent_token = Some(consent_token.clone());
+    updated.provider_data.consent_id = Some(consent_id.to_string());
     updated.status = ConsentRecordStatus::Authorized;
-    updated.updated_at = Utc::now();
+    updated.expires_at = Some(expires_at);
+    updated.updated_at = now;
 
     if let Err(e) = state.store.update(updated).await {
         warn!(consent_id, error = %e, "Failed to update consent record");
@@ -165,11 +187,49 @@ where
             .into_response();
     }
 
-    info!(
-        consent_id,
-        consent_token = %consent_token,
-        "Fake bank consent authorized",
-    );
+    // Parse consent_id as UUID for data store operations
+    let consent_uuid = match uuid::Uuid::parse_str(consent_id) {
+        Ok(u) => u,
+        Err(e) => {
+            warn!(consent_id, error = %e, "Invalid consent_id UUID");
+            return (StatusCode::BAD_REQUEST, format!("Invalid consent_id: {}", e)).into_response();
+        }
+    };
+
+    // Save consent state (expiration) in bank data store
+    let ds = Arc::clone(&state.data_store);
+    let ds2 = Arc::clone(&state.data_store);
+    let cfg = state.generation_config.clone();
+
+    if let Err(e) = ds
+        .save_consent_state(consent_uuid, &consent_token, Some(expires_at))
+        .await
+    {
+        warn!(consent_id, error = %e, "Failed to save consent state");
+    }
+
+    if is_reauth {
+        info!(
+            consent_id,
+            consent_token = %consent_token,
+            %expires_at,
+            "Fake bank consent re-authorized (recovery), expiration extended",
+        );
+    } else {
+        info!(
+            consent_id,
+            consent_token = %consent_token,
+            %expires_at,
+            "Fake bank consent authorized",
+        );
+
+        // Spawn initial data generation only on first authorization
+        tokio::spawn(async move {
+            if let Err(e) = data_lifecycle::generate_initial_data(&ds2, consent_uuid, &cfg).await {
+                warn!(consent_id = %consent_uuid, error = %e, "Failed to generate initial bank data");
+            }
+        });
+    }
 
     // Redirect to the redirect_url with status
     let redirect_url = &record.redirect_url;

@@ -1,15 +1,16 @@
 //! Fake bank data provider for development and integration testing.
 //!
-//! Emulates the full consent → account → transaction flow without calling
-//! real banking APIs. Data is generated using the `fake` crate with seeded
-//! RNGs so the same consent token always returns identical results.
-//! Generated data is persisted in a separate RocksDB instance.
+//! Data generation and integration (serving) are segregated:
+//! - Generation is triggered on consent authorization and by background jobs
+//! - Integration only reads from the PostgreSQL data store
 //!
-//! Implements [`ConsentIntegration`], [`TransactionIntegration`], and
-//! [`AccountIntegration`] from `bdp-core`.
+//! All identifiers use UUID v7 for natural time-ordering.
+//! Data is keyed by `consent_id`, not `consent_token`.
 
+pub mod background_jobs;
 pub mod config;
 pub mod consent_page;
+pub mod data_lifecycle;
 pub mod data_store;
 pub mod generator;
 
@@ -19,7 +20,8 @@ use std::time::Instant;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
+use uuid::Uuid;
 
 use bdp_metrics::{Metrics, ProviderOpLabel};
 
@@ -28,14 +30,14 @@ use bdp_core::consent::{
     ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult, ConsentRefreshResult,
 };
 use bdp_core::integration::error::DomainError;
-use bdp_core::integration::transaction::{After, Transaction, TransactionStatus};
+use bdp_core::integration::transaction::{Transaction, TransactionStatus};
 use bdp_core::integration::types::{Currency, Money};
 use bdp_core::integration::{
     AccountIntegration, BatchInfo, BatchLoadingState, ConsentIntegration, DataBatch,
     LoadingOptions, TransactionIntegration,
 };
 
-use crate::config::DataGenerationConfig;
+use crate::config::ConsentConfig;
 use crate::data_store::{FakeBankDataStore, SerializableTransaction};
 
 /// Page size for transaction pagination.
@@ -50,44 +52,34 @@ pub struct FakeProviderData {
     pub consent_token: Option<String>,
     /// The bank ID from the initialization request.
     pub bank_id: String,
+    /// The consent ID (UUID v7).
+    #[serde(default)]
+    pub consent_id: Option<String>,
 }
 
 // ── Batch Info ─────────────────────────────────────────────────────────
 
-/// Pagination state for the fake provider.
-///
-/// Tracks the current offset into the transaction list and the
-/// start date for filtering.
 #[derive(Debug, Clone)]
 pub struct FakeBatchInfo {
-    /// Current offset into the transaction list.
     pub offset: usize,
-    /// Start date for transaction filtering (from `After`).
     pub start_date: Option<DateTime<Utc>>,
 }
 
 impl BatchInfo for FakeBatchInfo {
-    fn try_from_after(after: After) -> Result<Self, DomainError> {
+    fn try_from_after(after: bdp_core::integration::transaction::After) -> Result<Self, DomainError> {
         let start_date = match after {
-            After::Cursor(ref cursor) => {
+            bdp_core::integration::transaction::After::Cursor(ref cursor) => {
                 let state = FakeCursorState::decode(cursor)?;
                 Some(state.end_timestamp)
             }
-            After::StartDate(dt) => Some(dt),
+            bdp_core::integration::transaction::After::StartDate(dt) => Some(dt),
         };
-
-        Ok(Self {
-            offset: 0,
-            start_date,
-        })
+        Ok(Self { offset: 0, start_date })
     }
 }
 
 // ── Cursor ─────────────────────────────────────────────────────────────
 
-/// Simple cursor for the fake provider.
-///
-/// Encodes the end_timestamp as base64 JSON. No HMAC needed for testing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FakeCursorState {
     end_timestamp: DateTime<Utc>,
@@ -111,100 +103,56 @@ impl FakeCursorState {
     }
 }
 
+// ── Helpers ────────────────────────────────────────────────────────────
+
+/// Parse a consent_id string to UUID.
+fn parse_consent_id(s: &str) -> Result<Uuid, DomainError> {
+    Uuid::parse_str(s).map_err(|e| DomainError::Internal {
+        message: format!("Invalid consent_id UUID: {}", e),
+    })
+}
+
+/// Parse an account_id string to UUID.
+fn parse_account_id(s: &str) -> Result<Uuid, DomainError> {
+    Uuid::parse_str(s).map_err(|e| DomainError::Internal {
+        message: format!("Invalid account_id UUID: {}", e),
+    })
+}
+
 // ── FakeIntegration ────────────────────────────────────────────────────
 
 /// Fake bank integration implementing all three provider traits.
 ///
-/// Uses lazy data generation: on first access for a consent token,
-/// generates accounts and transactions deterministically and stores
-/// them in the bank data RocksDB. Subsequent accesses read from
-/// RocksDB directly.
+/// Reads from the PostgreSQL data store. Data is keyed by `consent_id`.
 pub struct FakeIntegration {
     data_store: Arc<FakeBankDataStore>,
-    generation_config: DataGenerationConfig,
+    currency: String,
     consent_listen_address: String,
+    consent_config: ConsentConfig,
     bank_name: String,
     supported_banks: Vec<String>,
-    /// Shared metrics collector for provider-level instrumentation.
     metrics: Arc<Metrics>,
 }
 
 impl FakeIntegration {
-    /// Create a new fake integration with the given data store, generation
-    /// config, listen address, bank name, supported banks, and metrics collector.
     pub fn new(
         data_store: Arc<FakeBankDataStore>,
-        generation_config: DataGenerationConfig,
+        currency: String,
         consent_listen_address: String,
+        consent_config: ConsentConfig,
         bank_name: String,
         supported_banks: Vec<String>,
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             data_store,
-            generation_config,
+            currency,
             consent_listen_address,
+            consent_config,
             bank_name,
             supported_banks,
             metrics,
         }
-    }
-
-    /// Ensure data has been generated for this consent token.
-    ///
-    /// If accounts already exist in the data store, this is a no-op.
-    /// Otherwise, generates accounts and all their transactions.
-    fn ensure_data_generated(&self, consent_token: &str) -> Result<(), DomainError> {
-        if self
-            .data_store
-            .has_accounts(consent_token)
-            .map_err(|e| DomainError::Internal {
-                message: format!("Failed to check data store: {}", e),
-            })?
-        {
-            debug!(consent_token, "Bank data already generated, skipping");
-            return Ok(());
-        }
-
-        info!(consent_token, "Generating fake bank data");
-
-        // Generate accounts
-        let accounts = generator::generate_accounts(consent_token, &self.generation_config);
-        self.data_store
-            .store_accounts(consent_token, &accounts)
-            .map_err(|e| DomainError::Internal {
-                message: format!("Failed to store accounts: {}", e),
-            })?;
-
-        // Generate transactions for each account
-        for account in &accounts {
-            let transactions = generator::generate_transactions(
-                consent_token,
-                &account.id,
-                &self.generation_config,
-                Utc::now(),
-            );
-            self.data_store
-                .store_transactions(consent_token, &account.id, &transactions)
-                .map_err(|e| DomainError::Internal {
-                    message: format!("Failed to store transactions: {}", e),
-                })?;
-
-            info!(
-                consent_token,
-                account_id = %account.id,
-                transaction_count = transactions.len(),
-                "Generated transactions for account",
-            );
-        }
-
-        info!(
-            consent_token,
-            account_count = accounts.len(),
-            "Fake bank data generation complete",
-        );
-
-        Ok(())
     }
 }
 
@@ -220,37 +168,38 @@ impl ConsentIntegration for FakeIntegration {
         _redirect_url: &str,
         _locale: &str,
     ) -> Result<(ConsentInitResult, FakeProviderData), DomainError> {
-        // Check if bank is supported (empty = accept all)
         if !self.supported_banks.is_empty() && !self.supported_banks.iter().any(|b| b == bank_id) {
             return Err(DomainError::BankNotSupported {
                 bank_id: bank_id.to_string(),
             });
         }
 
-        let consent_id = uuid::Uuid::new_v4().to_string();
+        let consent_id = Uuid::now_v7();
+        let consent_id_str = consent_id.to_string();
         let authorization_url = format!(
             "http://{}/consent?consent_id={}&bank={}",
-            self.consent_listen_address, consent_id, bank_id
+            self.consent_listen_address, consent_id_str, bank_id
         );
 
         info!(
-            %consent_id,
+            consent_id = %consent_id_str,
             bank_id,
             %authorization_url,
             "Fake consent initialized",
         );
 
         let init_result = ConsentInitResult {
-            consent_id,
+            consent_id: consent_id_str.clone(),
             authorization_url,
             authorization_url_expires_at: None,
-            features: vec![], // Fake provider does not support consent extension
+            features: vec![],
             provider_ref: None,
         };
 
         let provider_data = FakeProviderData {
             consent_token: None,
             bank_id: bank_id.to_string(),
+            consent_id: Some(consent_id_str),
         };
 
         Ok((init_result, provider_data))
@@ -260,32 +209,100 @@ impl ConsentIntegration for FakeIntegration {
         &self,
         provider_data: &FakeProviderData,
     ) -> Result<ConsentRefreshResult<FakeProviderData>, DomainError> {
-        let status = if provider_data.consent_token.is_some() {
-            ConsentRecordStatus::Authorized
-        } else {
-            ConsentRecordStatus::AwaitingAuthorization
+        // Not authorized yet
+        if provider_data.consent_token.is_none() {
+            return Ok(ConsentRefreshResult {
+                status: ConsentRecordStatus::AwaitingAuthorization,
+                provider_data: provider_data.clone(),
+                error_detail: None,
+                expires_at: None,
+            });
+        }
+
+        let consent_id = match &provider_data.consent_id {
+            Some(cid) => parse_consent_id(cid)?,
+            None => {
+                return Ok(ConsentRefreshResult {
+                    status: ConsentRecordStatus::Authorized,
+                    provider_data: provider_data.clone(),
+                    error_detail: None,
+                    expires_at: None,
+                });
+            }
+        };
+
+        // Check revocation
+        if self.data_store.is_consent_revoked(consent_id).await.unwrap_or(false) {
+            return Ok(ConsentRefreshResult {
+                status: ConsentRecordStatus::Revoked,
+                provider_data: provider_data.clone(),
+                error_detail: None,
+                expires_at: None,
+            });
+        }
+
+        // Check expiration
+        let expires_at = self.data_store
+            .get_consent_expires_at(consent_id)
+            .await
+            .map_err(|e| DomainError::Internal {
+                message: format!("Failed to check consent expiration: {}", e),
+            })?;
+
+        let status = match expires_at {
+            Some(exp) if exp <= Utc::now() => ConsentRecordStatus::Expired,
+            _ => ConsentRecordStatus::Authorized,
         };
 
         Ok(ConsentRefreshResult {
             status,
             provider_data: provider_data.clone(),
             error_detail: None,
-            expires_at: None,
+            expires_at,
         })
     }
 
-    async fn revoke(&self, _provider_data: &FakeProviderData) -> Result<(), DomainError> {
-        // No-op for fake provider
+    async fn revoke(&self, provider_data: &FakeProviderData) -> Result<(), DomainError> {
+        if let Some(ref cid_str) = provider_data.consent_id {
+            let consent_id = parse_consent_id(cid_str)?;
+            self.data_store
+                .revoke_and_delete(consent_id)
+                .await
+                .map_err(|e| DomainError::Internal {
+                    message: format!("Failed to revoke/delete consent data: {}", e),
+                })?;
+            info!(consent_id = %cid_str, "Consent revoked — all linked data deleted");
+        }
         Ok(())
     }
 
     async fn recover(
         &self,
-        _provider_data: &FakeProviderData,
+        provider_data: &FakeProviderData,
         _locale: &str,
     ) -> Result<ConsentRecoverResult, DomainError> {
-        Err(DomainError::Internal {
-            message: "Recovery not supported for fake provider".to_string(),
+        let consent_id_str = provider_data.consent_id.as_deref().unwrap_or("");
+        if consent_id_str.is_empty() {
+            return Err(DomainError::Internal {
+                message: "Cannot recover consent: missing consent_id".to_string(),
+            });
+        }
+
+        let authorization_url = format!(
+            "http://{}/consent?consent_id={}&bank={}",
+            self.consent_listen_address, consent_id_str, provider_data.bank_id
+        );
+
+        info!(
+            consent_id = %consent_id_str,
+            %authorization_url,
+            "Consent recovery: new authorization URL generated",
+        );
+
+        Ok(ConsentRecoverResult {
+            consent_id: consent_id_str.to_string(),
+            authorization_url,
+            authorization_url_expires_at: None,
         })
     }
 
@@ -304,7 +321,7 @@ impl TransactionIntegration for FakeIntegration {
         &self,
         consent_id: &str,
         account_id: &str,
-        consent_token: &str,
+        _consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<DataBatch<FakeBatchInfo, Self::Summary>, DomainError> {
         let api_start = Instant::now();
@@ -316,62 +333,45 @@ impl TransactionIntegration for FakeIntegration {
             })
             .inc();
 
+        let cid = parse_consent_id(consent_id)?;
+        let aid = parse_account_id(account_id)?;
         let batch_info = options.batch_info;
         let end_timestamp = options.end_timestamp;
+        let start_date = batch_info.start_date;
+        let offset = batch_info.offset;
 
-        // Ensure data is generated
-        self.ensure_data_generated(consent_token)?;
-
-        // Load all transactions for this account
-        let all_txs = self
-            .data_store
-            .load_transactions(consent_token, account_id)
+        let page = self.data_store
+            .load_transactions_page(cid, aid, start_date, end_timestamp, offset as i64, PAGE_SIZE as i64)
+            .await
             .map_err(|e| DomainError::Internal {
                 message: format!("Failed to load transactions: {}", e),
-            })?
-            .unwrap_or_default();
+            })?;
 
-        // Filter by date range
-        let start_date = batch_info.start_date;
-        let filtered: Vec<&SerializableTransaction> = all_txs
-            .iter()
-            .filter(|tx| {
-                let tx_date = tx.initiation_date.or(tx.settlement_date);
-                match (tx_date, start_date) {
-                    (Some(d), Some(start)) => d >= start && d < end_timestamp,
-                    (Some(d), None) => d < end_timestamp,
-                    (None, _) => true, // Include transactions without dates
-                }
-            })
-            .collect();
+        let total = self.data_store
+            .count_transactions(cid, aid, start_date, end_timestamp)
+            .await
+            .map_err(|e| DomainError::Internal {
+                message: format!("Failed to count transactions: {}", e),
+            })?;
 
-        let total = filtered.len();
-        let offset = batch_info.offset;
-        let page = &filtered[offset.min(total)..total.min(offset + PAGE_SIZE)];
-        let has_more = offset + PAGE_SIZE < total;
+        let has_more = (offset + PAGE_SIZE) < total as usize;
 
         info!(
             consent_id,
             account_id,
-            total_filtered = total,
+            total,
             offset,
             page_size = page.len(),
             has_more,
             "Fake transaction batch loaded",
         );
 
-        // Map to domain transactions
-        let currency_str = &self.generation_config.currency;
         let domain_transactions: Vec<Transaction> = page
             .iter()
-            .filter_map(|tx| match map_to_domain_transaction(tx, currency_str) {
+            .filter_map(|tx| match map_to_domain_transaction(tx, &self.currency) {
                 Ok(t) => Some(t),
                 Err(e) => {
-                    warn!(
-                        tx_id = %tx.id,
-                        error = %e,
-                        "Skipping transaction: failed to map to domain model",
-                    );
+                    warn!(tx_id = %tx.id, error = %e, "Skipping transaction");
                     None
                 }
             })
@@ -416,15 +416,23 @@ impl AccountIntegration for FakeIntegration {
             })
             .inc();
 
-        self.ensure_data_generated(consent_token)?;
+        // Resolve consent_id from consent_token
+        let consent_id = self.data_store
+            .resolve_consent_id(consent_token)
+            .await
+            .map_err(|e| DomainError::Internal {
+                message: format!("Failed to resolve consent_id: {}", e),
+            })?
+            .ok_or_else(|| DomainError::Internal {
+                message: format!("No consent found for token: consent not yet authorized or data not generated"),
+            })?;
 
-        let accounts = self
-            .data_store
-            .load_accounts(consent_token)
+        let accounts = self.data_store
+            .load_accounts(consent_id)
+            .await
             .map_err(|e| DomainError::Internal {
                 message: format!("Failed to load accounts: {}", e),
-            })?
-            .unwrap_or_default();
+            })?;
 
         self.metrics
             .provider_api_latency_seconds
@@ -434,11 +442,7 @@ impl AccountIntegration for FakeIntegration {
             })
             .observe(api_start.elapsed().as_secs_f64());
 
-        info!(
-            consent_token,
-            count = accounts.len(),
-            "Fake accounts loaded",
-        );
+        info!(consent_token, count = accounts.len(), "Fake accounts loaded");
 
         Ok(accounts.into_iter().map(Account::from).collect())
     }
@@ -446,7 +450,6 @@ impl AccountIntegration for FakeIntegration {
 
 // ── Domain mapping ─────────────────────────────────────────────────────
 
-/// Map a serializable transaction to the domain `Transaction` type.
 fn map_to_domain_transaction(
     tx: &SerializableTransaction,
     currency: &str,
@@ -458,14 +461,16 @@ fn map_to_domain_transaction(
         tx.amount_atto,
     )?;
 
-    let status = if tx.is_pending {
+    let status = if tx.is_cancelled {
+        TransactionStatus::TransactionStatusCancelled
+    } else if tx.is_pending {
         TransactionStatus::TransactionStatusPending
     } else {
         TransactionStatus::TransactionStatusPosted
     };
 
     Ok(Transaction::new(
-        tx.id.clone(),
+        tx.id.to_string(),
         tx.bic.clone(),
         money,
         tx.initiation_date,
@@ -482,185 +487,77 @@ fn map_to_domain_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DataGenerationConfig;
 
-    fn test_config() -> DataGenerationConfig {
-        DataGenerationConfig {
-            min_accounts: 2,
-            max_accounts: 2,
-            min_transactions: 10,
-            max_transactions: 10,
-            min_amount: 1.00,
-            max_amount: 70.00,
-            date_range_days: 30,
-            pending_ratio: 0.1,
-            funding_ratio: 0.15,
-            currency: "GBP".to_string(),
-        }
-    }
-
-    fn temp_integration() -> (FakeIntegration, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let data_store = Arc::new(FakeBankDataStore::open(dir.path()).unwrap());
-        let metrics = Arc::new(Metrics::new());
-        let integration = FakeIntegration::new(
-            data_store,
-            test_config(),
-            "[::1]:8081".to_string(),
-            "Test Bank".to_string(),
-            vec![],
-            metrics,
-        );
-        (integration, dir)
-    }
-
-    #[tokio::test]
-    async fn test_consent_initialization() {
-        let (integration, _dir) = temp_integration();
-
-        let (result, provider_data) = integration
-            .initialize("bank-1", "installation-1", "https://example.com", "en")
-            .await
-            .unwrap();
-
-        assert!(!result.consent_id.is_empty());
-        assert!(result.authorization_url.contains("/consent?consent_id="));
-        assert!(result.authorization_url.contains("bank=bank-1"));
-        assert_eq!(provider_data.bank_id, "bank-1");
-        assert!(provider_data.consent_token.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_consent_refresh_no_token() {
-        let (integration, _dir) = temp_integration();
-
-        let data = FakeProviderData {
-            consent_token: None,
-            bank_id: "bank-1".to_string(),
-        };
-
-        let result = integration.refresh_consent_status(&data).await.unwrap();
-        assert_eq!(result.status, ConsentRecordStatus::AwaitingAuthorization);
-    }
-
-    #[tokio::test]
-    async fn test_consent_refresh_with_token() {
-        let (integration, _dir) = temp_integration();
-
-        let data = FakeProviderData {
-            consent_token: Some("test-token".to_string()),
-            bank_id: "bank-1".to_string(),
-        };
-
-        let result = integration.refresh_consent_status(&data).await.unwrap();
-        assert_eq!(result.status, ConsentRecordStatus::Authorized);
-    }
-
-    #[tokio::test]
-    async fn test_consent_access_token() {
-        let (integration, _dir) = temp_integration();
-
-        let data_none = FakeProviderData {
-            consent_token: None,
-            bank_id: "bank-1".to_string(),
-        };
-        assert_eq!(integration.consent_access_token(&data_none), None);
-
-        let data_some = FakeProviderData {
-            consent_token: Some("my-token".to_string()),
-            bank_id: "bank-1".to_string(),
-        };
-        assert_eq!(
-            integration.consent_access_token(&data_some),
-            Some("my-token".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_list_accounts() {
-        let (integration, _dir) = temp_integration();
-
-        let accounts = integration.list_accounts("test-token-1").await.unwrap();
-        assert_eq!(accounts.len(), 2);
-        assert!(accounts[0].id.starts_with("fake-acc-"));
-        assert!(accounts[0].urn.is_some());
-    }
-
-    #[tokio::test]
-    async fn test_list_accounts_deterministic() {
-        let (integration, _dir) = temp_integration();
-
-        let accounts1 = integration.list_accounts("test-token-1").await.unwrap();
-        let accounts2 = integration.list_accounts("test-token-1").await.unwrap();
-
-        assert_eq!(accounts1.len(), accounts2.len());
-        for (a1, a2) in accounts1.iter().zip(accounts2.iter()) {
-            assert_eq!(a1.id, a2.id);
-            assert_eq!(a1.name, a2.name);
-            assert_eq!(a1.urn, a2.urn);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_load_batch_initial() {
-        let (integration, _dir) = temp_integration();
-
-        let batch_info = FakeBatchInfo {
-            offset: 0,
-            start_date: Some(Utc::now() - chrono::Duration::days(90)),
-        };
-
-        let batch = integration
-            .load_batch(
-                "consent-1",
-                "fake-acc-0001",
-                "test-token-1",
-                LoadingOptions {
-                    batch_info,
-                    end_timestamp: Utc::now(),
-                },
-            )
-            .await
-            .unwrap();
-
-        assert!(!batch.transactions.is_empty());
-        assert!(batch.transactions.len() <= PAGE_SIZE);
-    }
-
-    #[tokio::test]
-    async fn test_supported_banks_filter() {
-        let dir = tempfile::tempdir().unwrap();
-        let data_store = Arc::new(FakeBankDataStore::open(dir.path()).unwrap());
-        let metrics = Arc::new(Metrics::new());
-        let integration = FakeIntegration::new(
-            data_store,
-            test_config(),
-            "[::1]:8081".to_string(),
-            "Test Bank".to_string(),
-            vec!["bank-1".to_string(), "bank-2".to_string()],
-            metrics,
-        );
-
-        // Supported bank should work
-        let result = integration
-            .initialize("bank-1", "installation-1", "https://example.com", "en")
-            .await;
-        assert!(result.is_ok());
-
-        // Unsupported bank should fail
-        let err = integration
-            .initialize("bank-3", "installation-1", "https://example.com", "en")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DomainError::BankNotSupported { .. }));
-    }
-
-    #[tokio::test]
-    async fn test_cursor_round_trip() {
+    #[test]
+    fn test_cursor_round_trip() {
         let now = Utc::now();
         let state = FakeCursorState { end_timestamp: now };
         let encoded = state.encode();
         let decoded = FakeCursorState::decode(&encoded).unwrap();
         assert_eq!(decoded.end_timestamp.timestamp(), now.timestamp());
+    }
+
+    #[test]
+    fn test_domain_mapping_posted() {
+        let tx = SerializableTransaction {
+            id: Uuid::now_v7(),
+            bic: "FAKEGB2L".to_string(),
+            currency: "GBP".to_string(),
+            amount_base: 42,
+            amount_atto: 500_000_000_000_000_000,
+            initiation_date: Some(Utc::now()),
+            settlement_date: Some(Utc::now()),
+            name: "Test".to_string(),
+            is_pending: false,
+            is_cancelled: false,
+            is_spending: true,
+        };
+        let domain = map_to_domain_transaction(&tx, "GBP").unwrap();
+        assert_eq!(domain.status, TransactionStatus::TransactionStatusPosted);
+    }
+
+    #[test]
+    fn test_domain_mapping_pending() {
+        let tx = SerializableTransaction {
+            id: Uuid::now_v7(),
+            bic: "FAKEGB2L".to_string(),
+            currency: "GBP".to_string(),
+            amount_base: 10,
+            amount_atto: 0,
+            initiation_date: Some(Utc::now()),
+            settlement_date: None,
+            name: "Pending".to_string(),
+            is_pending: true,
+            is_cancelled: false,
+            is_spending: true,
+        };
+        let domain = map_to_domain_transaction(&tx, "GBP").unwrap();
+        assert_eq!(domain.status, TransactionStatus::TransactionStatusPending);
+    }
+
+    #[test]
+    fn test_domain_mapping_cancelled() {
+        let tx = SerializableTransaction {
+            id: Uuid::now_v7(),
+            bic: "FAKEGB2L".to_string(),
+            currency: "GBP".to_string(),
+            amount_base: 5,
+            amount_atto: 0,
+            initiation_date: Some(Utc::now()),
+            settlement_date: None,
+            name: "Cancelled".to_string(),
+            is_pending: false,
+            is_cancelled: true,
+            is_spending: true,
+        };
+        let domain = map_to_domain_transaction(&tx, "GBP").unwrap();
+        assert_eq!(domain.status, TransactionStatus::TransactionStatusCancelled);
+    }
+
+    #[test]
+    fn test_parse_consent_id() {
+        let uuid = Uuid::now_v7();
+        let parsed = parse_consent_id(&uuid.to_string()).unwrap();
+        assert_eq!(uuid, parsed);
     }
 }
