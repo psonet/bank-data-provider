@@ -129,11 +129,18 @@ pub struct FakeConfig {
     #[serde(default)]
     pub tee: TeeConfig,
 
-    /// Address for the HTTP consent page server.
+    /// Address for the HTTP consent page server to bind to.
     ///
     /// Defaults to `[::1]:8081`.
     #[serde(default = "default_consent_address")]
     pub consent_listen_address: String,
+
+    /// Public base URL where the consent page is reachable by the user's browser.
+    ///
+    /// Used to construct `authorization_url` values returned to clients.
+    /// When not set, falls back to `http://{consent_listen_address}`.
+    #[serde(default)]
+    pub consent_public_url: Option<String>,
 
     /// PostgreSQL connection string for generated bank data storage.
     #[serde(default = "default_bank_data_connection_string")]
@@ -187,6 +194,19 @@ pub struct FakeConfig {
     /// ```
     #[serde(default)]
     pub management: ManagementConfig,
+}
+
+impl FakeConfig {
+    /// Returns the public base URL for the consent page.
+    ///
+    /// If `consent_public_url` is set, returns it (with any trailing `/` stripped).
+    /// Otherwise falls back to `http://{consent_listen_address}`.
+    pub fn effective_consent_url(&self) -> String {
+        match &self.consent_public_url {
+            Some(url) => url.trim_end_matches('/').to_string(),
+            None => format!("http://{}", self.consent_listen_address),
+        }
+    }
 }
 
 /// Configuration for fake data generation.

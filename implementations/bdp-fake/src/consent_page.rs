@@ -37,7 +37,7 @@ pub struct ConsentPageState<S> {
     pub generation_config: DataGenerationConfig,
     pub consent_config: ConsentConfig,
     pub bank_name: String,
-    pub consent_listen_address: String,
+    pub consent_public_url: String,
 }
 
 // ── Query parameters ───────────────────────────────────────────────────
@@ -93,8 +93,8 @@ where
     };
 
     let authorize_url = format!(
-        "http://{}/consent/authorize?consent_id={}",
-        state.consent_listen_address, consent_id
+        "{}/consent/authorize?consent_id={}",
+        state.consent_public_url, consent_id
     );
 
     let html = CONSENT_PAGE_TEMPLATE

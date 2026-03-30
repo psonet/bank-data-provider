@@ -141,6 +141,16 @@ async fn run_server<CS, SS, SSS>(
     let account_grpc = AccountServiceGrpcApi::new(account_service);
     let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
 
+    // ── Extract config values before grpc moves config.grpc ────────────
+    let consent_addr: std::net::SocketAddr = config
+        .consent_listen_address
+        .parse()
+        .expect("invalid consent_listen_address");
+    let consent_public_url = config.effective_consent_url();
+    let consent_generation_config = config.generation.clone();
+    let consent_consent_config = config.consent.clone();
+    let consent_bank_name = config.bank_name.clone();
+
     // ── gRPC server ──────────────────────────────────────────────────────
     let grpc_addr = config.grpc.socket_addr();
     info!(%grpc_addr, "Fake bank gRPC server starting");
@@ -166,20 +176,15 @@ async fn run_server<CS, SS, SSS>(
     });
 
     // ── HTTP consent page server ─────────────────────────────────────────
-    let consent_addr: std::net::SocketAddr = config
-        .consent_listen_address
-        .parse()
-        .expect("invalid consent_listen_address");
-
-    info!(%consent_addr, bank_name = %config.bank_name, "Fake bank consent page HTTP server starting");
+    info!(%consent_addr, bank_name = %consent_bank_name, "Fake bank consent page HTTP server starting");
 
     let consent_state = Arc::new(ConsentPageState {
         store: consent_store,
         data_store: Arc::clone(&bank_data_store),
-        generation_config: config.generation.clone(),
-        consent_config: config.consent.clone(),
-        bank_name: config.bank_name.clone(),
-        consent_listen_address: config.consent_listen_address.clone(),
+        generation_config: consent_generation_config,
+        consent_config: consent_consent_config,
+        bank_name: consent_bank_name,
+        consent_public_url: consent_public_url.clone(),
     });
     let consent_app = consent_page_router(consent_state);
 
@@ -271,7 +276,7 @@ async fn main() {
     let integration = Arc::new(FakeIntegration::new(
         Arc::clone(&bank_data_store),
         config.generation.currency.clone(),
-        config.consent_listen_address.clone(),
+        config.effective_consent_url(),
         config.consent.clone(),
         config.bank_name.clone(),
         config.supported_banks.clone(),

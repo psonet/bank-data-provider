@@ -132,7 +132,7 @@ fn parse_account_id(s: &str) -> Result<Uuid, DomainError> {
 pub struct FakeIntegration {
     data_store: Arc<FakeBankDataStore>,
     currency: String,
-    consent_listen_address: String,
+    consent_public_url: String,
     consent_config: ConsentConfig,
     bank_name: String,
     supported_banks: Vec<String>,
@@ -143,7 +143,7 @@ impl FakeIntegration {
     pub fn new(
         data_store: Arc<FakeBankDataStore>,
         currency: String,
-        consent_listen_address: String,
+        consent_public_url: String,
         consent_config: ConsentConfig,
         bank_name: String,
         supported_banks: Vec<String>,
@@ -152,7 +152,7 @@ impl FakeIntegration {
         Self {
             data_store,
             currency,
-            consent_listen_address,
+            consent_public_url,
             consent_config,
             bank_name,
             supported_banks,
@@ -182,8 +182,8 @@ impl ConsentIntegration for FakeIntegration {
         let consent_id = Uuid::now_v7();
         let consent_id_str = consent_id.to_string();
         let authorization_url = format!(
-            "http://{}/consent?consent_id={}&bank={}",
-            self.consent_listen_address, consent_id_str, bank_id
+            "{}/consent?consent_id={}&bank={}",
+            self.consent_public_url, consent_id_str, bank_id
         );
 
         info!(
@@ -300,8 +300,8 @@ impl ConsentIntegration for FakeIntegration {
         }
 
         let authorization_url = format!(
-            "http://{}/consent?consent_id={}&bank={}",
-            self.consent_listen_address, consent_id_str, provider_data.bank_id
+            "{}/consent?consent_id={}&bank={}",
+            self.consent_public_url, consent_id_str, provider_data.bank_id
         );
 
         info!(
