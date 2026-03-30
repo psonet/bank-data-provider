@@ -10,6 +10,7 @@
 pub mod background_jobs;
 pub mod config;
 pub mod consent_page;
+pub mod consent_url;
 pub mod data_lifecycle;
 pub mod data_store;
 pub mod generator;
@@ -137,6 +138,7 @@ pub struct FakeIntegration {
     bank_name: String,
     supported_banks: Vec<String>,
     metrics: Arc<Metrics>,
+    url_signing_key: [u8; 32],
 }
 
 impl FakeIntegration {
@@ -148,6 +150,7 @@ impl FakeIntegration {
         bank_name: String,
         supported_banks: Vec<String>,
         metrics: Arc<Metrics>,
+        url_signing_key: [u8; 32],
     ) -> Self {
         Self {
             data_store,
@@ -157,6 +160,7 @@ impl FakeIntegration {
             bank_name,
             supported_banks,
             metrics,
+            url_signing_key,
         }
     }
 }
@@ -181,9 +185,10 @@ impl ConsentIntegration for FakeIntegration {
 
         let consent_id = Uuid::now_v7();
         let consent_id_str = consent_id.to_string();
+        let sig = consent_url::sign(&self.url_signing_key, "consent", &[&consent_id_str, bank_id]);
         let authorization_url = format!(
-            "{}/consent?consent_id={}&bank={}",
-            self.consent_public_url, consent_id_str, bank_id
+            "{}/consent?consent_id={}&bank={}&sig={}",
+            self.consent_public_url, consent_id_str, bank_id, sig
         );
 
         info!(
@@ -302,9 +307,14 @@ impl ConsentIntegration for FakeIntegration {
             });
         }
 
+        let sig = consent_url::sign(
+            &self.url_signing_key,
+            "consent",
+            &[consent_id_str, &provider_data.bank_id],
+        );
         let authorization_url = format!(
-            "{}/consent?consent_id={}&bank={}",
-            self.consent_public_url, consent_id_str, provider_data.bank_id
+            "{}/consent?consent_id={}&bank={}&sig={}",
+            self.consent_public_url, consent_id_str, provider_data.bank_id, sig
         );
 
         info!(

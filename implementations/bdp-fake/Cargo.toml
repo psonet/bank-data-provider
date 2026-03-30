@@ -49,8 +49,9 @@ volo-http.workspace = true
 # Async runtime
 tokio.workspace = true
 
-# Cryptography — hashing
+# Cryptography — hashing & MAC
 sha2.workspace = true
+hmac.workspace = true
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

@@ -24,6 +24,7 @@ use bdp_core::consent::ConsentRecordStatus;
 use bdp_core::ConsentStore;
 
 use crate::config::{ConsentConfig, DataGenerationConfig};
+use crate::consent_url;
 use crate::data_lifecycle;
 use crate::data_store::FakeBankDataStore;
 use crate::FakeProviderData;
@@ -38,6 +39,7 @@ pub struct ConsentPageState<S> {
     pub consent_config: ConsentConfig,
     pub bank_name: String,
     pub consent_public_url: String,
+    pub url_signing_key: [u8; 32],
 }
 
 // ── Query parameters ───────────────────────────────────────────────────
@@ -48,12 +50,16 @@ pub struct ConsentPageQuery {
     pub consent_id: String,
     #[serde(default)]
     pub bank: String,
+    #[serde(default)]
+    pub sig: String,
 }
 
 /// Query parameters for the authorize endpoint.
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
     pub consent_id: String,
+    #[serde(default)]
+    pub sig: String,
 }
 
 // ── Router ─────────────────────────────────────────────────────────────
@@ -86,21 +92,42 @@ where
     S: ConsentStore<FakeProviderData> + 'static,
 {
     let consent_id = &query.consent_id;
-    let bank_name = if query.bank.is_empty() {
+    let bank = &query.bank;
+
+    // Verify URL signature to prevent tampering
+    if !consent_url::verify(
+        &state.url_signing_key,
+        "consent",
+        &[consent_id, bank],
+        &query.sig,
+    ) {
+        warn!(consent_id, "Invalid consent page URL signature");
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("content-type", "text/plain")
+            .body("Invalid or missing URL signature".to_string())
+            .unwrap();
+    }
+
+    let bank_name = if bank.is_empty() {
         &state.bank_name
     } else {
-        &query.bank
+        bank
     };
 
+    // Sign the authorize URL with its own scope
+    let authorize_sig =
+        consent_url::sign(&state.url_signing_key, "authorize", &[consent_id]);
     let authorize_url = format!(
-        "{}/consent/authorize?consent_id={}",
-        state.consent_public_url, consent_id
+        "{}/consent/authorize?consent_id={}&sig={}",
+        state.consent_public_url, consent_id, authorize_sig
     );
 
+    // HTML-escape all user-controlled values before template substitution
     let html = CONSENT_PAGE_TEMPLATE
-        .replace("{bank_name}", bank_name)
-        .replace("{authorize_url}", &authorize_url)
-        .replace("{consent_id}", consent_id);
+        .replace("{bank_name}", &consent_url::html_escape(bank_name))
+        .replace("{authorize_url}", &consent_url::html_escape(&authorize_url))
+        .replace("{consent_id}", &consent_url::html_escape(consent_id));
 
     Response::builder()
         .status(StatusCode::OK)
@@ -130,6 +157,21 @@ where
     S: ConsentStore<FakeProviderData> + 'static,
 {
     let consent_id = &query.consent_id;
+
+    // Verify URL signature to prevent tampering
+    if !consent_url::verify(
+        &state.url_signing_key,
+        "authorize",
+        &[consent_id],
+        &query.sig,
+    ) {
+        warn!(consent_id, "Invalid authorize URL signature");
+        return (
+            StatusCode::FORBIDDEN,
+            "Invalid or missing URL signature".to_string(),
+        )
+            .into_response();
+    }
 
     // Look up the consent record
     let record = match state.store.get_by_id(consent_id).await {

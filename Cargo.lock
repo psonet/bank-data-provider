@@ -496,6 +496,7 @@ dependencies = [
  "clap",
  "fake",
  "hex",
+ "hmac",
  "hocon",
  "pilota",
  "rand 0.9.2",

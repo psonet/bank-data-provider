@@ -150,6 +150,7 @@ async fn run_server<CS, SS, SSS>(
     let consent_generation_config = config.generation.clone();
     let consent_consent_config = config.consent.clone();
     let consent_bank_name = config.bank_name.clone();
+    let url_signing_key = config.tee.parse_sealing_key();
 
     // ── gRPC server ──────────────────────────────────────────────────────
     let grpc_addr = config.grpc.socket_addr();
@@ -185,6 +186,7 @@ async fn run_server<CS, SS, SSS>(
         consent_config: consent_consent_config,
         bank_name: consent_bank_name,
         consent_public_url: consent_public_url.clone(),
+        url_signing_key,
     });
     let consent_app = consent_page_router(consent_state);
 
@@ -273,6 +275,7 @@ async fn main() {
     let metrics = Arc::new(Metrics::new());
 
     // Build integration (read-only, no generation)
+    let url_signing_key = config.tee.parse_sealing_key();
     let integration = Arc::new(FakeIntegration::new(
         Arc::clone(&bank_data_store),
         config.generation.currency.clone(),
@@ -281,6 +284,7 @@ async fn main() {
         config.bank_name.clone(),
         config.supported_banks.clone(),
         Arc::clone(&metrics),
+        url_signing_key,
     ));
 
     info!(
