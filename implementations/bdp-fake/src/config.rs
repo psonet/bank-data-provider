@@ -342,6 +342,15 @@ pub struct ConsentConfig {
     /// Default: 30 days.
     #[serde(default = "default_consent_duration_days")]
     pub consent_duration_days: u32,
+
+    /// How many minutes an authorization URL is valid for.
+    ///
+    /// After this period, the URL expires and a new consent must be
+    /// initialized (or recovered) to get a fresh URL.
+    ///
+    /// Default: 30 minutes.
+    #[serde(default = "default_authorization_url_expiration_mins")]
+    pub authorization_url_expiration_mins: u64,
 }
 
 impl Default for ConsentConfig {
@@ -349,6 +358,7 @@ impl Default for ConsentConfig {
         Self {
             max_confirmation_age_secs: default_max_confirmation_age_secs(),
             consent_duration_days: default_consent_duration_days(),
+            authorization_url_expiration_mins: default_authorization_url_expiration_mins(),
         }
     }
 }
@@ -358,6 +368,10 @@ fn default_max_confirmation_age_secs() -> u64 {
 }
 
 fn default_consent_duration_days() -> u32 {
+    30
+}
+
+fn default_authorization_url_expiration_mins() -> u64 {
     30
 }
 

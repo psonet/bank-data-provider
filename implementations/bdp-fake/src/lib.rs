@@ -193,10 +193,13 @@ impl ConsentIntegration for FakeIntegration {
             "Fake consent initialized",
         );
 
+        let authorization_url_expires_at = Utc::now()
+            + chrono::Duration::minutes(self.consent_config.authorization_url_expiration_mins as i64);
+
         let init_result = ConsentInitResult {
             consent_id: consent_id_str.clone(),
             authorization_url,
-            authorization_url_expires_at: None,
+            authorization_url_expires_at: Some(authorization_url_expires_at),
             features: vec![],
             provider_ref: None,
         };
@@ -310,10 +313,13 @@ impl ConsentIntegration for FakeIntegration {
             "Consent recovery: new authorization URL generated",
         );
 
+        let authorization_url_expires_at = Utc::now()
+            + chrono::Duration::minutes(self.consent_config.authorization_url_expiration_mins as i64);
+
         Ok(ConsentRecoverResult {
             consent_id: consent_id_str.to_string(),
             authorization_url,
-            authorization_url_expires_at: None,
+            authorization_url_expires_at: Some(authorization_url_expires_at),
         })
     }
 
