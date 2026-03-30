@@ -1,0 +1,86 @@
+app:
+  serviceMonitor:
+    enabled: true
+    path: /metrics
+
+  prometheusRules:
+    labels:
+      release: prometheus
+    groups:
+      BankDataProviderAlerts:
+        rules:
+          ServiceDown:
+            alert: true
+            annotations:
+              summary: "Psonet BDP is down"
+              description: "Target unreachable for 2 minutes"
+            expr: up{job=~".*psonet-bank-data-provider.*"} == 0
+            for: 2m
+            labels:
+              severity: critical
+
+          ProviderAuthFailures:
+            alert: true
+            annotations:
+              summary: "BDP provider auth failures"
+              description: "Provider auth failures persisting for 5 minutes"
+            expr: sum(rate(provider_auth_failures_total[5m])) > 0
+            for: 5m
+            labels:
+              severity: critical
+
+          OrchestratorAuthFailures:
+            alert: true
+            annotations:
+              summary: "BDP sync auth resolution failures > 20%"
+              description: "Auth resolution failure rate high for 5 minutes"
+            expr: >
+              sum(rate(orchestrator_auth_total{outcome="failure"}[5m]))
+              / sum(rate(orchestrator_auth_total[5m])) > 0.2
+            for: 5m
+            labels:
+              severity: critical
+
+          CommitmentProofSlow:
+            alert: true
+            annotations:
+              summary: "BDP commitment proof generation slow"
+              description: "Commitment load p95 > 10s for 5 minutes"
+            expr: >
+              histogram_quantile(0.95, rate(commitment_load_duration_seconds_bucket[5m])) > 10
+            for: 5m
+            labels:
+              severity: warning
+
+          NoSyncActivity:
+            alert: true
+            annotations:
+              summary: "BDP no sync sessions"
+              description: "No sync sessions for 30 minutes"
+            expr: increase(orchestrator_syncs_total[30m]) == 0
+            for: 5m
+            labels:
+              severity: warning
+
+          ConsentExtendFailures:
+            alert: true
+            annotations:
+              summary: "BDP consent extension failures"
+              description: "Consent extension failures persisting for 10 minutes"
+            expr: >
+              sum(rate(consent_extend_failures_total[10m])) > 0
+              and rate(consent_extend_total[10m]) > 0
+            for: 10m
+            labels:
+              severity: warning
+
+          PodRestarting:
+            alert: true
+            annotations:
+              summary: "BDP pod restarting"
+              description: "More than 3 restarts in 15 minutes"
+            expr: >
+              increase(kube_pod_container_status_restarts_total{container=~".*bank-data-provider.*"}[15m]) > 3
+            for: 0m
+            labels:
+              severity: critical

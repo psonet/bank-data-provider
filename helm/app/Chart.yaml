@@ -1,0 +1,11 @@
+apiVersion: "v2"
+name: psonet-bank-data-provider
+type: "application"
+version: 1.0.0
+appVersion: 1.0.0
+description: Psonet Bank Data Provider
+dependencies:
+  - name: generic-app-template
+    version: 3.7.*
+    repository: "oci://helm-registry.base.our-own.cloud/base/tools"
+    alias: app
