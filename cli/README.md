@@ -10,12 +10,10 @@ full consent, account, and transaction APIs.
 graph TD
     CLI["CLI<br/><i>cli</i>"]
     GRPC["gRPC Client Stubs<br/><i>bdp-grpc</i>"]
-    SERVER["Provider Server<br/><i>bdp-yapily / bdp-fake / bdp-plaid</i>"]
+    SERVER["Provider Server<br/><i>bdp-yapily / bdp-mock / bdp-plaid</i>"]
 
     CLI -->|"gRPC"| GRPC
     GRPC -->|"HTTP/2"| SERVER
-
-    style CLI fill:#e1f5fe,stroke:#0288d1
 ```
 
 ## Usage

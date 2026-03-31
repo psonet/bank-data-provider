@@ -1,8 +1,8 @@
 # Build and run BDP server images.
 #
 # Build all:     docker compose build
-# Build one:     docker compose build fake-server
-# Run fake:      docker compose up fake-server
+# Build one:     docker compose build mock-server
+# Run mock:      docker compose up mock-server
 #
 # Note: The embedded defaults bind to [::1] (loopback only).
 # For container connectivity, provide a config override that binds to
@@ -23,14 +23,14 @@ services:
       timeout: 5s
       retries: 10
 
-  fake-server:
+  mock-server:
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        BIN_NAME: fake-server
-        BIN_CRATE: bdp-fake
-    image: bdp-fake-server:latest
+        BIN_NAME: mock-server
+        BIN_CRATE: bdp-mock
+    image: bdp-mock-server:latest
     ports:
       - "8080:8080"
       - "8081:8081"
@@ -38,7 +38,7 @@ services:
       postgres:
         condition: service_healthy
     volumes:
-      - fake-server-data:/data
+      - mock-server-data:/data
 
   yapily-server:
     build:
@@ -70,6 +70,6 @@ services:
 
 volumes:
   postgres-data:
-  fake-server-data:
+  mock-server-data:
   yapily-server-data:
   plaid-server-data:

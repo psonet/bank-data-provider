@@ -3,13 +3,13 @@
 # Produces a statically linked MUSL binary in a FROM scratch image.
 #
 # Build args:
-#   BIN_NAME  -- the cargo binary to build (fake-server, yapily-server, plaid-server)
-#   BIN_CRATE -- the crate containing the binary (bdp-fake, bdp-yapily, bdp-plaid)
+#   BIN_NAME  -- the cargo binary to build (mock-server, yapily-server, plaid-server)
+#   BIN_CRATE -- the crate containing the binary (bdp-mock, bdp-yapily, bdp-plaid)
 #   FEATURES  -- comma-separated cargo features to enable (e.g. "devmode")
 #
 # Usage:
-#   docker build --build-arg BIN_NAME=fake-server --build-arg BIN_CRATE=bdp-fake \
-#                -t bdp-fake-server .
+#   docker build --build-arg BIN_NAME=mock-server --build-arg BIN_CRATE=bdp-mock \
+#                -t bdp-mock-server .
 #
 #   # With devmode (enables configurable API base URLs):
 #   docker build --build-arg BIN_NAME=yapily-server --build-arg BIN_CRATE=bdp-yapily \

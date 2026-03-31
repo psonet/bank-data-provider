@@ -14,14 +14,14 @@ use tracing::{error, info};
 
 use crate::config::DataGenerationConfig;
 use crate::data_lifecycle;
-use crate::data_store::FakeBankDataStore;
+use crate::data_store::MockBankDataStore;
 
 /// Run the transaction generation background job.
 ///
 /// Every `interval`, generates new transactions for the next hour
 /// for all known consent/account pairs.
 pub async fn run_transaction_generation_job(
-    data_store: Arc<FakeBankDataStore>,
+    data_store: Arc<MockBankDataStore>,
     config: DataGenerationConfig,
     interval: Duration,
 ) {
@@ -44,7 +44,7 @@ pub async fn run_transaction_generation_job(
 /// Every `interval`, settles pending transactions that have passed
 /// their settlement window, marking them as posted or cancelled.
 pub async fn run_settlement_job(
-    data_store: Arc<FakeBankDataStore>,
+    data_store: Arc<MockBankDataStore>,
     config: DataGenerationConfig,
     interval: Duration,
 ) {

@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::config::DataGenerationConfig;
-use crate::data_store::FakeBankDataStore;
+use crate::data_store::MockBankDataStore;
 use crate::generator;
 
 /// Generate and store initial data for a newly authorized consent.
@@ -22,7 +22,7 @@ use crate::generator;
 /// Creates accounts and transactions spanning from
 /// `-initial_history_days` to `+initial_future_days` relative to now.
 pub async fn generate_initial_data(
-    data_store: &FakeBankDataStore,
+    data_store: &MockBankDataStore,
     consent_id: Uuid,
     config: &DataGenerationConfig,
 ) -> anyhow::Result<()> {
@@ -59,7 +59,7 @@ pub async fn generate_initial_data(
     info!(
         %consent_id,
         account_count = accounts.len(),
-        "Initial fake bank data generation complete",
+        "Initial mock bank data generation complete",
     );
 
     Ok(())
@@ -71,7 +71,7 @@ pub async fn generate_initial_data(
 /// generates transactions for the next hour, and advances the state.
 /// This prevents gaps and overlaps between generation runs.
 pub async fn generate_hourly_for_all(
-    data_store: &Arc<FakeBankDataStore>,
+    data_store: &Arc<MockBankDataStore>,
     config: &DataGenerationConfig,
 ) -> anyhow::Result<()> {
     let current_epoch_hour = Utc::now().timestamp() / 3600;
@@ -133,7 +133,7 @@ pub async fn generate_hourly_for_all(
 /// For each pending transaction whose initiation_date + settlement_days
 /// has passed, marks it as posted or cancelled based on `cancel_probability`.
 pub async fn settle_pending_for_all(
-    data_store: &Arc<FakeBankDataStore>,
+    data_store: &Arc<MockBankDataStore>,
     config: &DataGenerationConfig,
 ) -> anyhow::Result<()> {
     let now = Utc::now();

@@ -4,11 +4,6 @@ use std::time::Duration;
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::ConsentStore;
-use bdp_fake::background_jobs;
-use bdp_fake::config::{ConfigRoot, FakeConfig, StoreConfig};
-use bdp_fake::consent_page::{consent_page_router, ConsentPageState};
-use bdp_fake::data_store::FakeBankDataStore;
-use bdp_fake::{FakeIntegration, FakeProviderData};
 use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
 use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
 use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer;
@@ -18,6 +13,11 @@ use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_rocksdb::RocksDbBackend;
 use bdp_kv_store_sql::SqlKvStore;
 use bdp_metrics::{start_management_server, Metrics};
+use bdp_mock::background_jobs;
+use bdp_mock::config::{ConfigRoot, MockConfig, StoreConfig};
+use bdp_mock::consent_page::{consent_page_router, ConsentPageState};
+use bdp_mock::data_store::MockBankDataStore;
+use bdp_mock::{MockIntegration, MockProviderData};
 use bdp_store::{CommitmentStoreKv, ConsentStoreKv, SnapshotStoreKv};
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment::SyncCommitmentStore;
@@ -35,9 +35,9 @@ use volo_http::server::Server as HttpServer;
 /// Default configuration embedded into the binary at compile time.
 const DEFAULT_CONFIG: &str = include_str!("../../resources/default.conf");
 
-/// Fake bank-data-provider gRPC server.
+/// Mock bank-data-provider gRPC server.
 #[derive(Parser)]
-#[command(about = "Fake bank-data-provider gRPC server for development and testing")]
+#[command(about = "Mock bank-data-provider gRPC server for development and testing")]
 struct Cli {
     /// Increase logging verbosity (-v = warn, -vv = info, -vvv = debug, -vvvv = trace).
     /// Default (no flag) is error only.
@@ -83,15 +83,15 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
 /// Generic over the consent store (`CS`), snapshot store (`SS`), and
 /// sync state store (`SSS`), allowing both in-memory and RocksDB backends.
 async fn run_server<CS, SS, SSS>(
-    config: FakeConfig,
+    config: MockConfig,
     consent_store: Arc<CS>,
     snapshot_store: Arc<SS>,
     sync_state_store: Arc<SSS>,
-    integration: Arc<FakeIntegration>,
-    bank_data_store: Arc<FakeBankDataStore>,
+    integration: Arc<MockIntegration>,
+    bank_data_store: Arc<MockBankDataStore>,
     metrics: Arc<Metrics>,
 ) where
-    CS: ConsentStore<FakeProviderData> + 'static,
+    CS: ConsentStore<MockProviderData> + 'static,
     SS: SnapshotStore + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
 {
@@ -154,7 +154,7 @@ async fn run_server<CS, SS, SSS>(
 
     // ── gRPC server ──────────────────────────────────────────────────────
     let grpc_addr = config.grpc.socket_addr();
-    info!(%grpc_addr, "Fake bank gRPC server starting");
+    info!(%grpc_addr, "Mock bank gRPC server starting");
 
     let transaction_grpc =
         volo_grpc::server::ServiceBuilder::new(TransactionServiceServer::new(transaction_grpc))
@@ -177,7 +177,7 @@ async fn run_server<CS, SS, SSS>(
     });
 
     // ── HTTP consent page server ─────────────────────────────────────────
-    info!(%consent_addr, bank_name = %consent_bank_name, "Fake bank consent page HTTP server starting");
+    info!(%consent_addr, bank_name = %consent_bank_name, "Mock bank consent page HTTP server starting");
 
     let consent_state = Arc::new(ConsentPageState {
         store: consent_store,
@@ -241,7 +241,7 @@ async fn main() {
     }
 
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
-    let config = root.fake;
+    let config = root.mock;
 
     // Eagerly deserialize the KZG SRS so the first request isn't penalized.
     info!("Warming up KZG SRS ...");
@@ -255,7 +255,7 @@ async fn main() {
         max_accounts = config.generation.max_accounts,
         min_transactions = config.generation.min_transactions,
         max_transactions = config.generation.max_transactions,
-        "Fake bank data provider configured",
+        "Mock bank data provider configured",
     );
 
     // Open PostgreSQL pool for generated bank data
@@ -267,7 +267,7 @@ async fn main() {
         .expect("failed to connect to bank data PostgreSQL");
 
     let bank_data_store = Arc::new(
-        FakeBankDataStore::open(Arc::new(bank_data_pool))
+        MockBankDataStore::open(Arc::new(bank_data_pool))
             .await
             .expect("failed to initialize bank data store"),
     );
@@ -276,7 +276,7 @@ async fn main() {
 
     // Build integration (read-only, no generation)
     let url_signing_key = config.tee.parse_sealing_key();
-    let integration = Arc::new(FakeIntegration::new(
+    let integration = Arc::new(MockIntegration::new(
         Arc::clone(&bank_data_store),
         config.generation.currency.clone(),
         config.effective_consent_url(),

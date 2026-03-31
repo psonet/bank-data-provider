@@ -70,7 +70,7 @@ pub trait ConsentIntegration: Send + Sync {
     /// # Default Implementation
     ///
     /// Returns `Err(DomainError::NotSupported)`. Providers that do not
-    /// support consent extension (Fake, Plaid) inherit this default.
+    /// support consent extension (Mock, Plaid) inherit this default.
     /// Yapily overrides this with the actual `POST /consents/{id}/extend` call.
     fn extend_consent(
         &self,

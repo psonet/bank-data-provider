@@ -120,9 +120,9 @@ of transaction content hashes.
 
 **Serialization**: bincode.
 
-### 2.2 FakeBankDataStore (Development Only)
+### 2.2 MockBankDataStore (Development Only)
 
-A separate RocksDB instance used exclusively by the fake provider for
+A separate RocksDB instance used exclusively by the mock provider for
 generated test data. **Not present in production deployments.**
 
 | Column Family | Key | Value | Classification |

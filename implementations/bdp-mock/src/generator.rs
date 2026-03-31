@@ -26,7 +26,7 @@ pub fn seeded_rng(seed: &str) -> StdRng {
     StdRng::from_seed(seed_bytes)
 }
 
-/// Generate a fake IBAN (plausible-looking GB IBAN, not checksummed).
+/// Generate a mock IBAN (plausible-looking GB IBAN, not checksummed).
 fn generate_iban(rng: &mut StdRng) -> String {
     let bank_code: u32 = rng.random_range(1000..9999);
     let sort_code: u32 = rng.random_range(100000..999999);
@@ -40,7 +40,7 @@ fn generate_iban(rng: &mut StdRng) -> String {
     )
 }
 
-/// Generate a fake BIC.
+/// Generate a mock BIC.
 fn generate_bic(rng: &mut StdRng) -> String {
     let letters: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect();
     let bank: String = (0..4)

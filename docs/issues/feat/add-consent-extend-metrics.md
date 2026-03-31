@@ -49,7 +49,7 @@ graph TD
 | `crates/bdp-metrics/src/metrics.rs` | Modify | Added `ReasonLabel` type, 3 new metric fields, registration in `Metrics::new()`, 5 unit tests |
 | `crates/bdp-metrics/src/lib.rs` | Modify | Export `ReasonLabel` via pub use |
 | `crates/bdp-core/src/consent.rs` | Modify | Added `metrics: Arc<Metrics>` field, updated constructor, instrumented `extend_consent` with centralized pattern, updated 7 test instantiations |
-| `implementations/bdp-fake/src/bin/fake-server.rs` | Modify | Pass `Arc<Metrics>` to `ConsentServiceOrchestrator::new()` |
+| `implementations/bdp-mock/src/bin/mock-server.rs` | Modify | Pass `Arc<Metrics>` to `ConsentServiceOrchestrator::new()` |
 | `implementations/bdp-yapily/src/bin/yapily-server.rs` | Modify | Pass `Arc<Metrics>` to `ConsentServiceOrchestrator::new()` |
 | `implementations/bdp-plaid/src/bin/plaid-server.rs` | Modify | Pass `Arc<Metrics>` to `ConsentServiceOrchestrator::new()` |
 | `implementations/bdp-yapily/src/integration.rs` | Modify | Fixed metrics `Arc` move ownership for `ConsentServiceOrchestrator` |

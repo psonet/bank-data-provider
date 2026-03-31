@@ -22,7 +22,7 @@ members = [
     "store/bdp-store",
     "implementations/bdp-yapily",
     "implementations/bdp-plaid",
-    "implementations/bdp-fake",
+    "implementations/bdp-mock",
 ]
 resolver = "2"
 

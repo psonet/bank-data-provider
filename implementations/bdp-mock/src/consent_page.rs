@@ -1,4 +1,4 @@
-//! HTML consent page and authorization handler for the fake bank provider.
+//! HTML consent page and authorization handler for the mock bank provider.
 //!
 //! Serves a simple HTML page where the user clicks "Authorize" to complete
 //! the consent flow. Displays the PSO Network logo and bank name.
@@ -26,15 +26,15 @@ use bdp_core::ConsentStore;
 use crate::config::{ConsentConfig, DataGenerationConfig};
 use crate::consent_url;
 use crate::data_lifecycle;
-use crate::data_store::FakeBankDataStore;
-use crate::FakeProviderData;
+use crate::data_store::MockBankDataStore;
+use crate::MockProviderData;
 
 // ── Shared state ───────────────────────────────────────────────────────
 
 /// Shared state for the consent page HTTP handler.
 pub struct ConsentPageState<S> {
     pub store: Arc<S>,
-    pub data_store: Arc<FakeBankDataStore>,
+    pub data_store: Arc<MockBankDataStore>,
     pub generation_config: DataGenerationConfig,
     pub consent_config: ConsentConfig,
     pub bank_name: String,
@@ -67,7 +67,7 @@ pub struct AuthorizeQuery {
 /// Creates a volo-http `Router` for the consent page endpoints.
 pub fn consent_page_router<S>(state: Arc<ConsentPageState<S>>) -> Router
 where
-    S: ConsentStore<FakeProviderData> + 'static,
+    S: ConsentStore<MockProviderData> + 'static,
 {
     Router::new()
         .route("/consent", get(handle_consent_page::<S>))
@@ -89,7 +89,7 @@ async fn handle_consent_page<S>(
     Query(query): Query<ConsentPageQuery>,
 ) -> impl IntoResponse
 where
-    S: ConsentStore<FakeProviderData> + 'static,
+    S: ConsentStore<MockProviderData> + 'static,
 {
     let consent_id = &query.consent_id;
     let bank = &query.bank;
@@ -116,8 +116,7 @@ where
     };
 
     // Sign the authorize URL with its own scope
-    let authorize_sig =
-        consent_url::sign(&state.url_signing_key, "authorize", &[consent_id]);
+    let authorize_sig = consent_url::sign(&state.url_signing_key, "authorize", &[consent_id]);
     let authorize_url = format!(
         "{}/consent/authorize?consent_id={}&sig={}",
         state.consent_public_url, consent_id, authorize_sig
@@ -154,7 +153,7 @@ async fn handle_authorize<S>(
     Query(query): Query<AuthorizeQuery>,
 ) -> impl IntoResponse
 where
-    S: ConsentStore<FakeProviderData> + 'static,
+    S: ConsentStore<MockProviderData> + 'static,
 {
     let consent_id = &query.consent_id;
 
@@ -259,14 +258,14 @@ where
             consent_id,
             consent_token = %consent_token,
             %expires_at,
-            "Fake bank consent re-authorized (recovery), expiration extended",
+            "Mock bank consent re-authorized (recovery), expiration extended",
         );
     } else {
         info!(
             consent_id,
             consent_token = %consent_token,
             %expires_at,
-            "Fake bank consent authorized",
+            "Mock bank consent authorized",
         );
 
         // Spawn initial data generation only on first authorization

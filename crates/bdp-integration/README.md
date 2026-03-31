@@ -13,7 +13,7 @@ graph TD
     INT["Integration Traits + Domain Models<br/><i>bdp-integration</i>"]
     YAPILY["YapilyIntegration<br/><i>bdp-yapily</i>"]
     PLAID["PlaidIntegration<br/><i>bdp-plaid</i>"]
-    FAKE["FakeIntegration<br/><i>bdp-fake</i>"]
+    FAKE["MockIntegration<br/><i>bdp-mock</i>"]
 
     CORE --> INT
     INT -.->|"implemented by"| YAPILY
