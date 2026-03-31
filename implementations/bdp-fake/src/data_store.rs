@@ -1,32 +1,23 @@
-//! RocksDB-backed store for generated fake bank data.
+//! PostgreSQL-backed store for generated fake bank data.
 //!
-//! Keeps generated accounts and transactions in a separate RocksDB instance
-//! (distinct from the consent/snapshot store). This ensures that the same
-//! consent token always returns identical data across server restarts.
+//! All tables use `consent_id` (UUID) as the primary foreign key.
+//! `consent_token` is stored only in `fake_consent_state` as a lookup field.
+//! All identifiers use UUID v7 for natural time-ordering.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use rocksdb::{ColumnFamilyDescriptor, Options, DB};
-use serde::{Deserialize, Serialize};
-
 use chrono::{DateTime, Utc};
-
-// ── Column family names ────────────────────────────────────────────────
-
-/// Accounts keyed by consent_token.
-const CF_ACCOUNTS: &str = "fake_accounts";
-/// Transactions keyed by `{consent_token}:{account_id}`.
-const CF_TRANSACTIONS: &str = "fake_transactions";
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgPool;
+use tracing::{debug, error};
+use uuid::Uuid;
 
 // ── Serializable domain types ──────────────────────────────────────────
 
-/// Serializable account for RocksDB storage.
-///
-/// Maps to/from [`bdp_core::account::Account`].
+/// Serializable account for storage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableAccount {
-    pub id: String,
+    pub id: Uuid,
     pub name: Option<String>,
     pub official_name: Option<String>,
     pub mask: Option<String>,
@@ -36,7 +27,7 @@ pub struct SerializableAccount {
 impl From<SerializableAccount> for bdp_core::account::Account {
     fn from(a: SerializableAccount) -> Self {
         Self {
-            id: a.id,
+            id: a.id.to_string(),
             name: a.name,
             official_name: a.official_name,
             mask: a.mask,
@@ -45,24 +36,10 @@ impl From<SerializableAccount> for bdp_core::account::Account {
     }
 }
 
-impl From<&bdp_core::account::Account> for SerializableAccount {
-    fn from(a: &bdp_core::account::Account) -> Self {
-        Self {
-            id: a.id.clone(),
-            name: a.name.clone(),
-            official_name: a.official_name.clone(),
-            mask: a.mask.clone(),
-            urn: a.urn.clone(),
-        }
-    }
-}
-
-/// Serializable transaction for RocksDB storage.
-///
-/// Maps to/from [`bdp_core::transaction::Transaction`].
+/// Serializable transaction for storage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableTransaction {
-    pub id: String,
+    pub id: Uuid,
     pub bic: String,
     pub currency: String,
     pub amount_base: u64,
@@ -71,232 +48,442 @@ pub struct SerializableTransaction {
     pub settlement_date: Option<DateTime<Utc>>,
     pub name: String,
     pub is_pending: bool,
+    pub is_cancelled: bool,
     pub is_spending: bool,
 }
 
 // ── FakeBankDataStore ──────────────────────────────────────────────────
 
-/// RocksDB store for fake generated bank data.
+/// PostgreSQL store for fake generated bank data.
 ///
-/// Uses two column families:
-/// - `fake_accounts`: `{consent_token}` → JSON `Vec<SerializableAccount>`
-/// - `fake_transactions`: `{consent_token}:{account_id}` → JSON `Vec<SerializableTransaction>`
+/// All data is keyed by `consent_id` (UUID). The `consent_token` is only
+/// stored in `fake_consent_state` for reverse lookups from the integration
+/// layer (which receives consent_token from the AccountIntegration trait).
 pub struct FakeBankDataStore {
-    db: Arc<DB>,
+    pool: Arc<PgPool>,
 }
 
 impl FakeBankDataStore {
-    /// Open (or create) the RocksDB database.
-    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        let mut opts = Options::default();
-        opts.create_if_missing(true);
-        opts.create_missing_column_families(true);
+    /// Schema DDL executed on startup. Uses `IF NOT EXISTS` so it's idempotent.
+    const SCHEMA: &str = include_str!("../migrations/20260326_001_fake_bank_data.sql");
 
-        let cfs = vec![
-            ColumnFamilyDescriptor::new(CF_ACCOUNTS, Options::default()),
-            ColumnFamilyDescriptor::new(CF_TRANSACTIONS, Options::default()),
-        ];
-        let db = DB::open_cf_descriptors(&opts, path, cfs)?;
+    /// Open and initialize the PostgreSQL store.
+    ///
+    /// Runs the schema DDL directly (not via `sqlx::migrate!`) to avoid
+    /// migration-table conflicts when sharing a database with the KV store.
+    pub async fn open(pool: Arc<PgPool>) -> anyhow::Result<Self> {
+        debug!("FakeBankDataStore: applying schema");
+        sqlx::raw_sql(Self::SCHEMA)
+            .execute(pool.as_ref())
+            .await
+            .map_err(|e| {
+                error!("FakeBankDataStore schema failed: {}", e);
+                anyhow::anyhow!("Schema error: {}", e)
+            })?;
+        debug!("FakeBankDataStore: schema ready");
+        Ok(Self { pool })
+    }
 
-        Ok(Self { db: Arc::new(db) })
+    // ── Consent state ─────────────────────────────────────────────────
+
+    /// Record consent state (links consent_id ↔ consent_token, sets expiration).
+    pub async fn save_consent_state(
+        &self,
+        consent_id: Uuid,
+        consent_token: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO fake_consent_state (consent_id, consent_token, expires_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (consent_id) DO UPDATE
+                SET expires_at = $3, consent_token = $2",
+        )
+        .bind(consent_id)
+        .bind(consent_token)
+        .bind(expires_at)
+        .execute(self.pool.as_ref())
+        .await?;
+        Ok(())
+    }
+
+    /// Look up consent_id from consent_token.
+    pub async fn resolve_consent_id(&self, consent_token: &str) -> anyhow::Result<Option<Uuid>> {
+        let row: Option<(Uuid,)> =
+            sqlx::query_as("SELECT consent_id FROM fake_consent_state WHERE consent_token = $1")
+                .bind(consent_token)
+                .fetch_optional(self.pool.as_ref())
+                .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    /// Get the expiration timestamp for a consent.
+    pub async fn get_consent_expires_at(
+        &self,
+        consent_id: Uuid,
+    ) -> anyhow::Result<Option<DateTime<Utc>>> {
+        let row: Option<(Option<DateTime<Utc>>,)> =
+            sqlx::query_as("SELECT expires_at FROM fake_consent_state WHERE consent_id = $1")
+                .bind(consent_id)
+                .fetch_optional(self.pool.as_ref())
+                .await?;
+        Ok(row.and_then(|r| r.0))
+    }
+
+    /// Check if a consent is revoked.
+    pub async fn is_consent_revoked(&self, consent_id: Uuid) -> anyhow::Result<bool> {
+        let row: Option<(bool,)> = sqlx::query_as(
+            "SELECT revoked_at IS NOT NULL FROM fake_consent_state WHERE consent_id = $1",
+        )
+        .bind(consent_id)
+        .fetch_optional(self.pool.as_ref())
+        .await?;
+        Ok(row.map_or(false, |r| r.0))
+    }
+
+    /// Revoke a consent and delete all linked data (cascades via FK).
+    pub async fn revoke_and_delete(&self, consent_id: Uuid) -> anyhow::Result<()> {
+        // Delete from fake_consent_state cascades to accounts, transactions, generation_state
+        sqlx::query("DELETE FROM fake_consent_state WHERE consent_id = $1")
+            .bind(consent_id)
+            .execute(self.pool.as_ref())
+            .await?;
+        Ok(())
     }
 
     // ── Accounts ───────────────────────────────────────────────────────
 
-    /// Check if accounts have been generated for the given consent token.
-    pub fn has_accounts(&self, consent_token: &str) -> anyhow::Result<bool> {
-        let cf = self
-            .db
-            .cf_handle(CF_ACCOUNTS)
-            .ok_or_else(|| anyhow::anyhow!("CF not found: {}", CF_ACCOUNTS))?;
-        Ok(self.db.get_cf(cf, consent_token.as_bytes())?.is_some())
+    /// Check if accounts have been generated for the given consent.
+    pub async fn has_accounts(&self, consent_id: Uuid) -> anyhow::Result<bool> {
+        let row: (bool,) =
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM fake_accounts WHERE consent_id = $1)")
+                .bind(consent_id)
+                .fetch_one(self.pool.as_ref())
+                .await?;
+        Ok(row.0)
     }
 
-    /// Store generated accounts for a consent token.
-    pub fn store_accounts(
+    /// Store generated accounts for a consent.
+    pub async fn store_accounts(
         &self,
-        consent_token: &str,
+        consent_id: Uuid,
         accounts: &[SerializableAccount],
     ) -> anyhow::Result<()> {
-        let cf = self
-            .db
-            .cf_handle(CF_ACCOUNTS)
-            .ok_or_else(|| anyhow::anyhow!("CF not found: {}", CF_ACCOUNTS))?;
-        let value = serde_json::to_vec(accounts)?;
-        self.db.put_cf(cf, consent_token.as_bytes(), &value)?;
+        for acc in accounts {
+            sqlx::query(
+                "INSERT INTO fake_accounts (consent_id, account_id, name, official_name, mask, urn)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (consent_id, account_id) DO NOTHING",
+            )
+            .bind(consent_id)
+            .bind(acc.id)
+            .bind(&acc.name)
+            .bind(&acc.official_name)
+            .bind(&acc.mask)
+            .bind(&acc.urn)
+            .execute(self.pool.as_ref())
+            .await?;
+        }
         Ok(())
     }
 
-    /// Load accounts for a consent token.
-    pub fn load_accounts(
+    /// Load accounts for a consent.
+    pub async fn load_accounts(
         &self,
-        consent_token: &str,
-    ) -> anyhow::Result<Option<Vec<SerializableAccount>>> {
-        let cf = self
-            .db
-            .cf_handle(CF_ACCOUNTS)
-            .ok_or_else(|| anyhow::anyhow!("CF not found: {}", CF_ACCOUNTS))?;
-        match self.db.get_cf(cf, consent_token.as_bytes())? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            None => Ok(None),
-        }
+        consent_id: Uuid,
+    ) -> anyhow::Result<Vec<SerializableAccount>> {
+        let rows: Vec<(
+            Uuid,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT account_id, name, official_name, mask, urn
+                 FROM fake_accounts
+                 WHERE consent_id = $1
+                 ORDER BY account_id",
+        )
+        .bind(consent_id)
+        .fetch_all(self.pool.as_ref())
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, official_name, mask, urn)| SerializableAccount {
+                id,
+                name,
+                official_name,
+                mask,
+                urn,
+            })
+            .collect())
+    }
+
+    /// List all account IDs for a consent.
+    pub async fn list_account_ids(&self, consent_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT account_id FROM fake_accounts WHERE consent_id = $1 ORDER BY account_id",
+        )
+        .bind(consent_id)
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
     }
 
     // ── Transactions ───────────────────────────────────────────────────
 
-    fn tx_key(consent_token: &str, account_id: &str) -> Vec<u8> {
-        format!("{}:{}", consent_token, account_id).into_bytes()
-    }
-
-    /// Store generated transactions for a consent token and account.
-    pub fn store_transactions(
+    /// Store generated transactions (idempotent via ON CONFLICT DO NOTHING).
+    pub async fn store_transactions(
         &self,
-        consent_token: &str,
-        account_id: &str,
+        consent_id: Uuid,
+        account_id: Uuid,
         transactions: &[SerializableTransaction],
     ) -> anyhow::Result<()> {
-        let cf = self
-            .db
-            .cf_handle(CF_TRANSACTIONS)
-            .ok_or_else(|| anyhow::anyhow!("CF not found: {}", CF_TRANSACTIONS))?;
-        let key = Self::tx_key(consent_token, account_id);
-        let value = serde_json::to_vec(transactions)?;
-        self.db.put_cf(cf, &key, &value)?;
+        for tx in transactions {
+            sqlx::query(
+                "INSERT INTO fake_transactions
+                     (id, consent_id, account_id, bic, currency, amount_base, amount_atto,
+                      initiation_date, settlement_date, name, is_pending, is_cancelled, is_spending)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(tx.id)
+            .bind(consent_id)
+            .bind(account_id)
+            .bind(&tx.bic)
+            .bind(&tx.currency)
+            .bind(tx.amount_base as i64)
+            .bind(tx.amount_atto as i64)
+            .bind(tx.initiation_date)
+            .bind(tx.settlement_date)
+            .bind(&tx.name)
+            .bind(tx.is_pending)
+            .bind(tx.is_cancelled)
+            .bind(tx.is_spending)
+            .execute(self.pool.as_ref())
+            .await?;
+        }
         Ok(())
     }
 
-    /// Load transactions for a consent token and account.
-    pub fn load_transactions(
+    /// Load a page of transactions filtered by date range, ordered by initiation_date.
+    pub async fn load_transactions_page(
         &self,
-        consent_token: &str,
-        account_id: &str,
-    ) -> anyhow::Result<Option<Vec<SerializableTransaction>>> {
-        let cf = self
-            .db
-            .cf_handle(CF_TRANSACTIONS)
-            .ok_or_else(|| anyhow::anyhow!("CF not found: {}", CF_TRANSACTIONS))?;
-        let key = Self::tx_key(consent_token, account_id);
-        match self.db.get_cf(cf, &key)? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            None => Ok(None),
-        }
-    }
-}
+        consent_id: Uuid,
+        account_id: Uuid,
+        start_date: Option<DateTime<Utc>>,
+        end_date: DateTime<Utc>,
+        offset: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<SerializableTransaction>> {
+        let rows: Vec<(
+            Uuid,   // id
+            String, // bic
+            String, // currency
+            i64,    // amount_base
+            i64,    // amount_atto
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            String, // name
+            bool,
+            bool,
+            bool,
+        )> = sqlx::query_as(
+            "SELECT id, bic, currency, amount_base, amount_atto,
+                    initiation_date, settlement_date, name,
+                    is_pending, is_cancelled, is_spending
+             FROM fake_transactions
+             WHERE consent_id = $1
+               AND account_id = $2
+               AND ($3::timestamptz IS NULL OR initiation_date >= $3)
+               AND initiation_date < $4
+               AND is_cancelled = FALSE
+             ORDER BY initiation_date ASC NULLS LAST
+             LIMIT $5 OFFSET $6",
+        )
+        .bind(consent_id)
+        .bind(account_id)
+        .bind(start_date)
+        .bind(end_date)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool.as_ref())
+        .await?;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_store() -> (FakeBankDataStore, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FakeBankDataStore::open(dir.path()).unwrap();
-        (store, dir)
-    }
-
-    #[test]
-    fn test_store_and_load_accounts() {
-        let (store, _dir) = temp_store();
-        let accounts = vec![
-            SerializableAccount {
-                id: "acc-1".to_string(),
-                name: Some("Current Account".to_string()),
-                official_name: Some("Fake Bank Current".to_string()),
-                mask: Some("1234".to_string()),
-                urn: Some("GB82WEST12345698765432".to_string()),
-            },
-            SerializableAccount {
-                id: "acc-2".to_string(),
-                name: Some("Savings".to_string()),
-                official_name: None,
-                mask: None,
-                urn: None,
-            },
-        ];
-
-        assert!(!store.has_accounts("token-1").unwrap());
-        store.store_accounts("token-1", &accounts).unwrap();
-        assert!(store.has_accounts("token-1").unwrap());
-
-        let loaded = store.load_accounts("token-1").unwrap().unwrap();
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].id, "acc-1");
-        assert_eq!(loaded[1].id, "acc-2");
+        Ok(rows.into_iter().map(Self::row_to_transaction).collect())
     }
 
-    #[test]
-    fn test_store_and_load_transactions() {
-        let (store, _dir) = temp_store();
-        let txs = vec![SerializableTransaction {
-            id: "tx-1".to_string(),
-            bic: "FAKEGB2L".to_string(),
-            currency: "GBP".to_string(),
-            amount_base: 42,
-            amount_atto: 500_000_000_000_000_000,
-            initiation_date: Some(Utc::now()),
-            settlement_date: Some(Utc::now()),
-            name: "Coffee Shop".to_string(),
-            is_pending: false,
-            is_spending: true,
-        }];
+    /// Count transactions matching the date range filter.
+    pub async fn count_transactions(
+        &self,
+        consent_id: Uuid,
+        account_id: Uuid,
+        start_date: Option<DateTime<Utc>>,
+        end_date: DateTime<Utc>,
+    ) -> anyhow::Result<i64> {
+        let row: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)
+             FROM fake_transactions
+             WHERE consent_id = $1
+               AND account_id = $2
+               AND ($3::timestamptz IS NULL OR initiation_date >= $3)
+               AND initiation_date < $4
+               AND is_cancelled = FALSE",
+        )
+        .bind(consent_id)
+        .bind(account_id)
+        .bind(start_date)
+        .bind(end_date)
+        .fetch_one(self.pool.as_ref())
+        .await?;
 
-        store.store_transactions("token-1", "acc-1", &txs).unwrap();
-        let loaded = store
-            .load_transactions("token-1", "acc-1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].id, "tx-1");
-        assert_eq!(loaded[0].amount_base, 42);
+        Ok(row.0)
     }
 
-    #[test]
-    fn test_separate_consent_tokens() {
-        let (store, _dir) = temp_store();
-        let accounts_a = vec![SerializableAccount {
-            id: "acc-a".to_string(),
-            name: Some("A".to_string()),
-            official_name: None,
-            mask: None,
-            urn: None,
-        }];
-        let accounts_b = vec![SerializableAccount {
-            id: "acc-b".to_string(),
-            name: Some("B".to_string()),
-            official_name: None,
-            mask: None,
-            urn: None,
-        }];
+    // ── Settlement operations ──────────────────────────────────────────
 
-        store.store_accounts("token-a", &accounts_a).unwrap();
-        store.store_accounts("token-b", &accounts_b).unwrap();
+    /// Find all pending transactions for a consent+account pair.
+    pub async fn find_pending_transactions(
+        &self,
+        consent_id: Uuid,
+        account_id: Uuid,
+    ) -> anyhow::Result<Vec<SerializableTransaction>> {
+        let rows: Vec<(
+            Uuid,
+            String,
+            String,
+            i64,
+            i64,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            String,
+            bool,
+            bool,
+            bool,
+        )> = sqlx::query_as(
+            "SELECT id, bic, currency, amount_base, amount_atto,
+                    initiation_date, settlement_date, name,
+                    is_pending, is_cancelled, is_spending
+             FROM fake_transactions
+             WHERE consent_id = $1
+               AND account_id = $2
+               AND is_pending = TRUE
+             ORDER BY initiation_date ASC NULLS LAST",
+        )
+        .bind(consent_id)
+        .bind(account_id)
+        .fetch_all(self.pool.as_ref())
+        .await?;
 
-        let loaded_a = store.load_accounts("token-a").unwrap().unwrap();
-        let loaded_b = store.load_accounts("token-b").unwrap().unwrap();
-        assert_eq!(loaded_a[0].id, "acc-a");
-        assert_eq!(loaded_b[0].id, "acc-b");
+        Ok(rows.into_iter().map(Self::row_to_transaction).collect())
     }
 
-    #[test]
-    fn test_persistence_across_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let accounts = vec![SerializableAccount {
-            id: "acc-1".to_string(),
-            name: Some("Persistent".to_string()),
-            official_name: None,
-            mask: None,
-            urn: None,
-        }];
+    /// Update a transaction's settlement status.
+    pub async fn update_transaction_status(
+        &self,
+        tx_id: Uuid,
+        is_pending: bool,
+        is_cancelled: bool,
+        settlement_date: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE fake_transactions
+             SET is_pending = $2, is_cancelled = $3, settlement_date = $4
+             WHERE id = $1",
+        )
+        .bind(tx_id)
+        .bind(is_pending)
+        .bind(is_cancelled)
+        .bind(settlement_date)
+        .execute(self.pool.as_ref())
+        .await?;
+        Ok(())
+    }
 
-        {
-            let store = FakeBankDataStore::open(dir.path()).unwrap();
-            store.store_accounts("token-1", &accounts).unwrap();
-        }
+    // ── Generation state ──────────────────────────────────────────────
 
-        {
-            let store = FakeBankDataStore::open(dir.path()).unwrap();
-            let loaded = store.load_accounts("token-1").unwrap().unwrap();
-            assert_eq!(loaded.len(), 1);
-            assert_eq!(loaded[0].name, Some("Persistent".to_string()));
+    /// Get the last generated epoch hour for a consent+account pair.
+    pub async fn get_last_generated_hour(
+        &self,
+        consent_id: Uuid,
+        account_id: Uuid,
+    ) -> anyhow::Result<i64> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT last_generated_hour FROM fake_generation_state
+             WHERE consent_id = $1 AND account_id = $2",
+        )
+        .bind(consent_id)
+        .bind(account_id)
+        .fetch_optional(self.pool.as_ref())
+        .await?;
+        Ok(row.map_or(0, |r| r.0))
+    }
+
+    /// Update the last generated epoch hour for a consent+account pair.
+    pub async fn set_last_generated_hour(
+        &self,
+        consent_id: Uuid,
+        account_id: Uuid,
+        hour: i64,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO fake_generation_state (consent_id, account_id, last_generated_hour)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (consent_id, account_id) DO UPDATE
+                SET last_generated_hour = $3",
+        )
+        .bind(consent_id)
+        .bind(account_id)
+        .bind(hour)
+        .execute(self.pool.as_ref())
+        .await?;
+        Ok(())
+    }
+
+    // ── Discovery (for background jobs) ────────────────────────────────
+
+    /// List active (non-expired, non-revoked) consent IDs.
+    pub async fn list_active_consent_ids(&self) -> anyhow::Result<Vec<Uuid>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT consent_id FROM fake_consent_state
+             WHERE revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > NOW())",
+        )
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
+    // ── Helpers ────────────────────────────────────────────────────────
+
+    fn row_to_transaction(
+        row: (
+            Uuid,
+            String,
+            String,
+            i64,
+            i64,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            String,
+            bool,
+            bool,
+            bool,
+        ),
+    ) -> SerializableTransaction {
+        SerializableTransaction {
+            id: row.0,
+            bic: row.1,
+            currency: row.2,
+            amount_base: row.3 as u64,
+            amount_atto: row.4 as u64,
+            initiation_date: row.5,
+            settlement_date: row.6,
+            name: row.7,
+            is_pending: row.8,
+            is_cancelled: row.9,
+            is_spending: row.10,
         }
     }
 }

@@ -1,0 +1,66 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# mise — Local Development Environment
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# Start everything:   mise run fake:up
+# Stop everything:    mise run fake:down
+# Run fake-server:    mise run fake:run
+# View logs:          mise run fake:logs
+
+[tools]
+rust = "1.94"
+
+[env]
+DATABASE_URL = "postgresql://bdp:bdp@localhost:5488/bdp"
+
+# ── Tasks ────────────────────────────────────────────────────────────────
+
+[tasks."fake:up"]
+description = "Start PostgreSQL and run the fake-server"
+depends = ["fake:deps", "fake:run"]
+
+[tasks."fake:deps"]
+description = "Start PostgreSQL via docker compose"
+run = "docker compose -f docker-compose.dev.yml up -d postgres"
+
+[tasks."fake:run"]
+description = "Build and run fake-server against local PostgreSQL"
+env = { RUST_LOG = "debug,sqlx::query=warn,h2=warn" }
+run = "cargo run --release -p bdp-fake --bin fake-server -- -vvv -c dev/fake-local.conf"
+
+[tasks."fake:down"]
+description = "Stop local development services"
+run = "docker compose -f docker-compose.dev.yml down"
+
+[tasks."fake:logs"]
+description = "Follow PostgreSQL logs"
+run = "docker compose -f docker-compose.dev.yml logs -f postgres"
+
+[tasks."fake:psql"]
+description = "Open psql shell"
+run = "docker compose -f docker-compose.dev.yml exec postgres psql -U bdp"
+
+[tasks."fake:reset"]
+description = "Recreate the database (destructive)"
+run = """
+docker compose -f docker-compose.dev.yml exec postgres dropdb -U bdp --if-exists bdp
+docker compose -f docker-compose.dev.yml exec postgres createdb -U bdp bdp
+echo "Database reset complete"
+"""
+
+[tasks."fake:cli"]
+description = "Run CLI against the local fake-server"
+run = "cargo run --release -p cli -- $@"
+raw = true
+
+[tasks.build]
+description = "Build the entire workspace"
+run = "cargo build"
+
+[tasks.test]
+description = "Run all tests"
+run = "cargo test"
+
+[tasks.check]
+description = "Check workspace for compilation errors"
+run = "cargo check"

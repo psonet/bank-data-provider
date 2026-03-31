@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use serde::Deserialize;
 use tracing::{info, warn};
 use volo_http::http::StatusCode;
@@ -23,6 +23,10 @@ use volo_http::utils::Extension;
 use bdp_core::consent::ConsentRecordStatus;
 use bdp_core::ConsentStore;
 
+use crate::config::{ConsentConfig, DataGenerationConfig};
+use crate::consent_url;
+use crate::data_lifecycle;
+use crate::data_store::FakeBankDataStore;
 use crate::FakeProviderData;
 
 // ── Shared state ───────────────────────────────────────────────────────
@@ -30,8 +34,12 @@ use crate::FakeProviderData;
 /// Shared state for the consent page HTTP handler.
 pub struct ConsentPageState<S> {
     pub store: Arc<S>,
+    pub data_store: Arc<FakeBankDataStore>,
+    pub generation_config: DataGenerationConfig,
+    pub consent_config: ConsentConfig,
     pub bank_name: String,
-    pub consent_listen_address: String,
+    pub consent_public_url: String,
+    pub url_signing_key: [u8; 32],
 }
 
 // ── Query parameters ───────────────────────────────────────────────────
@@ -42,12 +50,16 @@ pub struct ConsentPageQuery {
     pub consent_id: String,
     #[serde(default)]
     pub bank: String,
+    #[serde(default)]
+    pub sig: String,
 }
 
 /// Query parameters for the authorize endpoint.
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
     pub consent_id: String,
+    #[serde(default)]
+    pub sig: String,
 }
 
 // ── Router ─────────────────────────────────────────────────────────────
@@ -80,21 +92,42 @@ where
     S: ConsentStore<FakeProviderData> + 'static,
 {
     let consent_id = &query.consent_id;
-    let bank_name = if query.bank.is_empty() {
+    let bank = &query.bank;
+
+    // Verify URL signature to prevent tampering
+    if !consent_url::verify(
+        &state.url_signing_key,
+        "consent",
+        &[consent_id, bank],
+        &query.sig,
+    ) {
+        warn!(consent_id, "Invalid consent page URL signature");
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("content-type", "text/plain")
+            .body("Invalid or missing URL signature".to_string())
+            .unwrap();
+    }
+
+    let bank_name = if bank.is_empty() {
         &state.bank_name
     } else {
-        &query.bank
+        bank
     };
 
+    // Sign the authorize URL with its own scope
+    let authorize_sig =
+        consent_url::sign(&state.url_signing_key, "authorize", &[consent_id]);
     let authorize_url = format!(
-        "http://{}/consent/authorize?consent_id={}",
-        state.consent_listen_address, consent_id
+        "{}/consent/authorize?consent_id={}&sig={}",
+        state.consent_public_url, consent_id, authorize_sig
     );
 
+    // HTML-escape all user-controlled values before template substitution
     let html = CONSENT_PAGE_TEMPLATE
-        .replace("{bank_name}", bank_name)
-        .replace("{authorize_url}", &authorize_url)
-        .replace("{consent_id}", consent_id);
+        .replace("{bank_name}", &consent_url::html_escape(bank_name))
+        .replace("{authorize_url}", &consent_url::html_escape(&authorize_url))
+        .replace("{consent_id}", &consent_url::html_escape(consent_id));
 
     Response::builder()
         .status(StatusCode::OK)
@@ -112,6 +145,10 @@ where
 
 /// Processes the authorization: generates a consent token, updates the
 /// consent record, and redirects to the caller's redirect_url.
+///
+/// Handles both initial authorization and re-authorization (recovery).
+/// On re-authorization, the consent token is reused and the expiration
+/// is extended by `consent_duration_days`.
 async fn handle_authorize<S>(
     Extension(state): Extension<Arc<ConsentPageState<S>>>,
     Query(query): Query<AuthorizeQuery>,
@@ -120,6 +157,21 @@ where
     S: ConsentStore<FakeProviderData> + 'static,
 {
     let consent_id = &query.consent_id;
+
+    // Verify URL signature to prevent tampering
+    if !consent_url::verify(
+        &state.url_signing_key,
+        "authorize",
+        &[consent_id],
+        &query.sig,
+    ) {
+        warn!(consent_id, "Invalid authorize URL signature");
+        return (
+            StatusCode::FORBIDDEN,
+            "Invalid or missing URL signature".to_string(),
+        )
+            .into_response();
+    }
 
     // Look up the consent record
     let record = match state.store.get_by_id(consent_id).await {
@@ -147,14 +199,26 @@ where
             .into_response();
     }
 
-    // Generate a deterministic consent token
-    let consent_token = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let expires_at = now + Duration::days(state.consent_config.consent_duration_days as i64);
+
+    // Determine if this is initial auth or re-auth (recovery)
+    let is_reauth = record.provider_data.consent_token.is_some();
+    let consent_token = if is_reauth {
+        // Re-authorization: keep existing token
+        record.provider_data.consent_token.clone().unwrap()
+    } else {
+        // Initial authorization: generate new token
+        uuid::Uuid::new_v4().to_string()
+    };
 
     // Update the consent record
     let mut updated = record.clone();
     updated.provider_data.consent_token = Some(consent_token.clone());
+    updated.provider_data.consent_id = Some(consent_id.to_string());
     updated.status = ConsentRecordStatus::Authorized;
-    updated.updated_at = Utc::now();
+    updated.expires_at = Some(expires_at);
+    updated.updated_at = now;
 
     if let Err(e) = state.store.update(updated).await {
         warn!(consent_id, error = %e, "Failed to update consent record");
@@ -165,11 +229,53 @@ where
             .into_response();
     }
 
-    info!(
-        consent_id,
-        consent_token = %consent_token,
-        "Fake bank consent authorized",
-    );
+    // Parse consent_id as UUID for data store operations
+    let consent_uuid = match uuid::Uuid::parse_str(consent_id) {
+        Ok(u) => u,
+        Err(e) => {
+            warn!(consent_id, error = %e, "Invalid consent_id UUID");
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid consent_id: {}", e),
+            )
+                .into_response();
+        }
+    };
+
+    // Save consent state (expiration) in bank data store
+    let ds = Arc::clone(&state.data_store);
+    let ds2 = Arc::clone(&state.data_store);
+    let cfg = state.generation_config.clone();
+
+    if let Err(e) = ds
+        .save_consent_state(consent_uuid, &consent_token, Some(expires_at))
+        .await
+    {
+        warn!(consent_id, error = %e, "Failed to save consent state");
+    }
+
+    if is_reauth {
+        info!(
+            consent_id,
+            consent_token = %consent_token,
+            %expires_at,
+            "Fake bank consent re-authorized (recovery), expiration extended",
+        );
+    } else {
+        info!(
+            consent_id,
+            consent_token = %consent_token,
+            %expires_at,
+            "Fake bank consent authorized",
+        );
+
+        // Spawn initial data generation only on first authorization
+        tokio::spawn(async move {
+            if let Err(e) = data_lifecycle::generate_initial_data(&ds2, consent_uuid, &cfg).await {
+                warn!(consent_id = %consent_uuid, error = %e, "Failed to generate initial bank data");
+            }
+        });
+    }
 
     // Redirect to the redirect_url with status
     let redirect_url = &record.redirect_url;

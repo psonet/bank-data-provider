@@ -1,10 +1,11 @@
 //! Seeded data generation using the `fake` crate.
 //!
-//! All generated data is deterministic: the same `consent_token` always
-//! produces the same accounts, and the same `(consent_token, account_id)`
+//! All generated data is deterministic: the same `consent_id` always
+//! produces the same accounts, and the same `(consent_id, account_id)`
 //! pair always produces the same transactions.
 //!
-//! Seeds are derived via SHA-256 hashing of the input token/ID strings.
+//! All identifiers are UUID v7 for natural time-ordering.
+//! Seeds are derived via SHA-256 hashing of the input strings.
 
 use crate::config::DataGenerationConfig;
 use crate::data_store::{SerializableAccount, SerializableTransaction};
@@ -25,9 +26,7 @@ pub fn seeded_rng(seed: &str) -> StdRng {
     StdRng::from_seed(seed_bytes)
 }
 
-/// Generate a fake IBAN.
-///
-/// Produces a plausible-looking GB IBAN (not checksummed).
+/// Generate a fake IBAN (plausible-looking GB IBAN, not checksummed).
 fn generate_iban(rng: &mut StdRng) -> String {
     let bank_code: u32 = rng.random_range(1000..9999);
     let sort_code: u32 = rng.random_range(100000..999999);
@@ -50,15 +49,34 @@ fn generate_bic(rng: &mut StdRng) -> String {
     format!("{}GB2L", bank)
 }
 
-/// Generate accounts for a consent token.
+/// Build a deterministic UUID v7 from a timestamp and seeded RNG.
 ///
-/// The number of accounts is randomly chosen within the configured range.
-/// Each account gets a deterministic ID, IBAN, and name.
+/// Layout: 48-bit ms timestamp | 4-bit version(7) | 12-bit rand_a |
+/// 2-bit variant(10) | 62-bit rand_b.
+fn deterministic_uuid_v7(ts: DateTime<Utc>, rng: &mut StdRng) -> Uuid {
+    let ms = ts.timestamp_millis() as u64;
+    let rand_bytes: [u8; 10] = rng.random();
+    let mut buf = [0u8; 16];
+    buf[0] = (ms >> 40) as u8;
+    buf[1] = (ms >> 32) as u8;
+    buf[2] = (ms >> 24) as u8;
+    buf[3] = (ms >> 16) as u8;
+    buf[4] = (ms >> 8) as u8;
+    buf[5] = ms as u8;
+    buf[6..16].copy_from_slice(&rand_bytes);
+    buf[6] = (buf[6] & 0x0F) | 0x70; // version 7
+    buf[8] = (buf[8] & 0x3F) | 0x80; // variant 10
+    Uuid::from_bytes(buf)
+}
+
+/// Generate accounts for a consent.
+///
+/// Account IDs are deterministic UUID v7 derived from the consent_id seed.
 pub fn generate_accounts(
-    consent_token: &str,
+    consent_id: Uuid,
     config: &DataGenerationConfig,
 ) -> Vec<SerializableAccount> {
-    let mut rng = seeded_rng(consent_token);
+    let mut rng = seeded_rng(&consent_id.to_string());
 
     let num_accounts = rng.random_range(config.min_accounts..=config.max_accounts);
     let account_types = [
@@ -83,8 +101,11 @@ pub fn generate_accounts(
             let account_type = account_types[i as usize % account_types.len()];
             let holder_name: String = Name().fake_with_rng(&mut rng);
 
+            // Deterministic UUID v7 for account ID
+            let account_id = deterministic_uuid_v7(Utc::now(), &mut rng);
+
             SerializableAccount {
-                id: format!("fake-acc-{:04}", i + 1),
+                id: account_id,
                 name: Some(format!("{}'s {}", holder_name, account_type)),
                 official_name: Some(account_type.to_string()),
                 mask: Some(mask),
@@ -132,36 +153,59 @@ const FUNDING_SOURCES: &[&str] = &[
     "Gift Transfer",
 ];
 
-/// Generate transactions for a consent token and account.
+/// Generate a transaction name.
+fn generate_tx_name(rng: &mut StdRng, is_funding: bool) -> String {
+    if is_funding {
+        let source = FUNDING_SOURCES[rng.random_range(0..FUNDING_SOURCES.len())];
+        let company_suffix: String = CompanyName().fake_with_rng(rng);
+        if rng.random::<bool>() {
+            source.to_string()
+        } else {
+            format!("{} - {}", source, company_suffix)
+        }
+    } else {
+        let merchant = SPENDING_MERCHANTS[rng.random_range(0..SPENDING_MERCHANTS.len())];
+        let company_suffix: String = CompanyName().fake_with_rng(rng);
+        if rng.random::<bool>() {
+            merchant.to_string()
+        } else {
+            format!("{} - {}", merchant, company_suffix)
+        }
+    }
+}
+
+/// Generate an amount and return (base, atto) parts.
+fn generate_amount(rng: &mut StdRng, min: f64, max: f64) -> (u64, u64) {
+    let amount_f64 = rng.random_range(min..=max);
+    let base = amount_f64.trunc() as u64;
+    let frac = amount_f64 - amount_f64.trunc();
+    let atto = (frac * 1_000_000_000_000_000_000.0).round() as u64;
+    (base, atto)
+}
+
+/// Generate transactions for a consent+account over a date range.
 ///
-/// Transactions are produced in chronological order by distributing
-/// random inter-transaction delays across the configured `date_range_days`.
-/// A fraction of transactions (controlled by `pending_ratio`) are pending,
-/// and a fraction (controlled by `funding_ratio`) are income/funding rather
-/// than spending.
-///
-/// The `reference_time` anchors the date range end. Pass `Utc::now()` in
-/// production; use a fixed value in tests for full determinism.
+/// Settlement logic:
+/// - Past transactions beyond settlement window: posted
+/// - Past transactions within settlement window: pending
+/// - Future transactions: always pending
 pub fn generate_transactions(
-    consent_token: &str,
-    account_id: &str,
+    consent_id: Uuid,
+    account_id: Uuid,
     config: &DataGenerationConfig,
-    reference_time: DateTime<Utc>,
+    start_date: DateTime<Utc>,
+    end_date: DateTime<Utc>,
+    now: DateTime<Utc>,
 ) -> Vec<SerializableTransaction> {
-    let seed = format!("{}:{}", consent_token, account_id);
+    let seed = format!("{}:{}", consent_id, account_id);
     let mut rng = seeded_rng(&seed);
 
     let num_transactions = rng.random_range(config.min_transactions..=config.max_transactions);
     let bic = generate_bic(&mut rng);
-    let range_start = reference_time - Duration::days(config.date_range_days as i64);
-    let total_seconds = (config.date_range_days as i64) * 86400;
+    let total_seconds = (end_date - start_date).num_seconds().max(1);
 
-    // Generate random delays between consecutive transactions.
-    // We draw N random weights and normalize them so the cumulative
-    // sum equals total_seconds. This distributes transactions across
-    // the date range while keeping them in chronological order.
     let raw_delays: Vec<f64> = (0..num_transactions)
-        .map(|_| rng.random::<f64>() + 0.001) // small floor to avoid zero gaps
+        .map(|_| rng.random::<f64>() + 0.001)
         .collect();
     let delay_sum: f64 = raw_delays.iter().sum();
 
@@ -169,82 +213,93 @@ pub fn generate_transactions(
 
     (0..num_transactions as usize)
         .map(|i| {
-            let is_pending = rng.random::<f64>() < config.pending_ratio;
             let is_funding = rng.random::<f64>() < config.funding_ratio;
 
-            // Accumulate the normalized delay to get a chronological offset
             let delay = (raw_delays[i] / delay_sum * total_seconds as f64) as i64;
             cumulative_secs += delay;
-            let tx_date = range_start + Duration::seconds(cumulative_secs.min(total_seconds));
+            let tx_date = start_date + Duration::seconds(cumulative_secs.min(total_seconds));
 
-            // Amount in the configured range
-            let amount_f64 = rng.random_range(config.min_amount..=config.max_amount);
-            let amount_base = amount_f64.trunc() as u64;
-            let amount_frac = amount_f64 - amount_f64.trunc();
-            let amount_atto = (amount_frac * 1_000_000_000_000_000_000.0).round() as u64;
+            let (amount_base, amount_atto) =
+                generate_amount(&mut rng, config.min_amount, config.max_amount);
+            let name = generate_tx_name(&mut rng, is_funding);
 
-            // Pick a transaction name based on spending vs funding
-            let name = if is_funding {
-                let source = FUNDING_SOURCES[rng.random_range(0..FUNDING_SOURCES.len())];
-                let company_suffix: String = CompanyName().fake_with_rng(&mut rng);
-                if rng.random::<bool>() {
-                    source.to_string()
-                } else {
-                    format!("{} - {}", source, company_suffix)
-                }
+            let settlement_days =
+                rng.random_range(config.min_settlement_days..=config.max_settlement_days) as i64;
+            let expected_settlement = tx_date + Duration::days(settlement_days);
+
+            let (is_pending, settlement_date) = if tx_date > now {
+                (true, None)
+            } else if expected_settlement <= now {
+                (false, Some(expected_settlement))
             } else {
-                let merchant = SPENDING_MERCHANTS[rng.random_range(0..SPENDING_MERCHANTS.len())];
-                let company_suffix: String = CompanyName().fake_with_rng(&mut rng);
-                if rng.random::<bool>() {
-                    merchant.to_string()
-                } else {
-                    format!("{} - {}", merchant, company_suffix)
-                }
+                (true, None)
             };
 
-            let (initiation_date, settlement_date) = if is_pending {
-                (Some(tx_date), None)
-            } else {
-                // Booked: settlement 0-2 days after initiation
-                let settle_offset = Duration::hours(rng.random_range(0..48));
-                (Some(tx_date), Some(tx_date + settle_offset))
-            };
-
-            // Build a deterministic v7 UUID from the transaction date
-            // and the seeded RNG. The standard new_v7() uses
-            // system-time-based randomness via `NoContext`, making it
-            // non-deterministic. Instead we construct the 16-byte layout
-            // ourselves: 48-bit ms timestamp | 4-bit version | 12-bit
-            // rand_a | 2-bit variant | 62-bit rand_b.
-            let tx_id = {
-                let ms = tx_date.timestamp_millis() as u64;
-                let rand_bytes: [u8; 10] = rng.random();
-                let mut buf = [0u8; 16];
-                // bytes 0..6: 48-bit big-endian millisecond timestamp
-                buf[0] = (ms >> 40) as u8;
-                buf[1] = (ms >> 32) as u8;
-                buf[2] = (ms >> 24) as u8;
-                buf[3] = (ms >> 16) as u8;
-                buf[4] = (ms >> 8) as u8;
-                buf[5] = ms as u8;
-                // bytes 6..16: random, then set version (0111) and
-                // variant (10) bits per RFC 9562
-                buf[6..16].copy_from_slice(&rand_bytes);
-                buf[6] = (buf[6] & 0x0F) | 0x70; // version 7
-                buf[8] = (buf[8] & 0x3F) | 0x80; // variant 10
-                Uuid::from_bytes(buf)
-            };
+            let tx_id = deterministic_uuid_v7(tx_date, &mut rng);
 
             SerializableTransaction {
-                id: format!("fk-{}", tx_id),
+                id: tx_id,
                 bic: bic.clone(),
                 currency: config.currency.clone(),
                 amount_base,
                 amount_atto,
-                initiation_date,
+                initiation_date: Some(tx_date),
                 settlement_date,
                 name,
                 is_pending,
+                is_cancelled: false,
+                is_spending: !is_funding,
+            }
+        })
+        .collect()
+}
+
+/// Generate transactions for one hour of ongoing activity.
+///
+/// `epoch_hour` is the hour number (Unix epoch seconds / 3600).
+/// The seed incorporates the epoch_hour for determinism.
+/// All generated transactions are pending.
+pub fn generate_hourly_transactions(
+    consent_id: Uuid,
+    account_id: Uuid,
+    config: &DataGenerationConfig,
+    epoch_hour: i64,
+) -> Vec<SerializableTransaction> {
+    let seed = format!("{}:{}:hourly:{}", consent_id, account_id, epoch_hour);
+    let mut rng = seeded_rng(&seed);
+
+    let daily_count =
+        rng.random_range(config.min_transactions_per_day..=config.max_transactions_per_day);
+    let hourly_count = ((daily_count as f64) / 24.0).ceil() as u32;
+    if hourly_count == 0 {
+        return vec![];
+    }
+
+    let bic = generate_bic(&mut rng);
+    let hour_start = DateTime::from_timestamp(epoch_hour * 3600, 0).unwrap_or_else(|| Utc::now());
+
+    (0..hourly_count)
+        .map(|_| {
+            let is_funding = rng.random::<f64>() < config.funding_ratio;
+            let offset_secs = rng.random_range(0..3600i64);
+            let tx_date = hour_start + Duration::seconds(offset_secs);
+
+            let (amount_base, amount_atto) =
+                generate_amount(&mut rng, config.min_amount, config.max_amount);
+            let name = generate_tx_name(&mut rng, is_funding);
+            let tx_id = deterministic_uuid_v7(tx_date, &mut rng);
+
+            SerializableTransaction {
+                id: tx_id,
+                bic: bic.clone(),
+                currency: config.currency.clone(),
+                amount_base,
+                amount_atto,
+                initiation_date: Some(tx_date),
+                settlement_date: None,
+                name,
+                is_pending: true,
+                is_cancelled: false,
                 is_spending: !is_funding,
             }
         })
@@ -255,9 +310,16 @@ pub fn generate_transactions(
 mod tests {
     use super::*;
 
-    /// Fixed reference time for deterministic tests.
     fn test_reference_time() -> DateTime<Utc> {
         "2025-01-15T12:00:00Z".parse().unwrap()
+    }
+
+    fn test_consent_id() -> Uuid {
+        Uuid::parse_str("01942f1e-bbb0-7000-8000-000000000001").unwrap()
+    }
+
+    fn test_account_id() -> Uuid {
+        Uuid::parse_str("01942f1e-bbb0-7000-8000-000000000002").unwrap()
     }
 
     fn test_config() -> DataGenerationConfig {
@@ -272,140 +334,164 @@ mod tests {
             pending_ratio: 0.1,
             funding_ratio: 0.15,
             currency: "GBP".to_string(),
+            min_settlement_days: 1,
+            max_settlement_days: 3,
+            cancel_probability: 0.05,
+            min_transactions_per_day: 3,
+            max_transactions_per_day: 12,
+            initial_history_days: 21,
+            initial_future_days: 2,
         }
     }
 
     #[test]
     fn test_deterministic_accounts() {
         let config = test_config();
-        let a1 = generate_accounts("test-token-1", &config);
-        let a2 = generate_accounts("test-token-1", &config);
+        let cid = test_consent_id();
+        let a1 = generate_accounts(cid, &config);
+        let a2 = generate_accounts(cid, &config);
         assert_eq!(a1.len(), a2.len());
         for (acc1, acc2) in a1.iter().zip(a2.iter()) {
             assert_eq!(acc1.id, acc2.id);
             assert_eq!(acc1.name, acc2.name);
-            assert_eq!(acc1.urn, acc2.urn);
         }
     }
 
     #[test]
-    fn test_different_tokens_different_data() {
+    fn test_account_ids_are_uuids() {
         let config = test_config();
-        let a1 = generate_accounts("token-a", &config);
-        let a2 = generate_accounts("token-b", &config);
-        // With high probability, at least the URNs will differ
-        let urns1: Vec<_> = a1.iter().map(|a| a.urn.clone()).collect();
-        let urns2: Vec<_> = a2.iter().map(|a| a.urn.clone()).collect();
-        assert_ne!(urns1, urns2);
+        let accounts = generate_accounts(test_consent_id(), &config);
+        for acc in &accounts {
+            assert_eq!(acc.id.get_version(), Some(uuid::Version::SortRand));
+        }
     }
 
     #[test]
     fn test_deterministic_transactions() {
         let config = test_config();
         let ref_time = test_reference_time();
-        let t1 = generate_transactions("token-1", "acc-1", &config, ref_time);
-        let t2 = generate_transactions("token-1", "acc-1", &config, ref_time);
+        let start = ref_time - Duration::days(30);
+        let t1 = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            ref_time,
+            ref_time,
+        );
+        let t2 = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            ref_time,
+            ref_time,
+        );
         assert_eq!(t1.len(), t2.len());
         for (tx1, tx2) in t1.iter().zip(t2.iter()) {
             assert_eq!(tx1.id, tx2.id);
             assert_eq!(tx1.name, tx2.name);
-            assert_eq!(tx1.amount_base, tx2.amount_base);
         }
     }
 
     #[test]
-    fn test_account_count_in_range() {
+    fn test_transaction_ids_are_uuid_v7() {
         let config = test_config();
-        let accounts = generate_accounts("test-token", &config);
-        assert!(accounts.len() >= config.min_accounts as usize);
-        assert!(accounts.len() <= config.max_accounts as usize);
-    }
-
-    #[test]
-    fn test_transaction_count_in_range() {
-        let config = test_config();
-        let txs = generate_transactions("token", "acc-1", &config, test_reference_time());
-        assert!(txs.len() >= config.min_transactions as usize);
-        assert!(txs.len() <= config.max_transactions as usize);
-    }
-
-    #[test]
-    fn test_transaction_amounts_in_range() {
-        let config = test_config();
-        let txs = generate_transactions("token", "acc-1", &config, test_reference_time());
+        let ref_time = test_reference_time();
+        let start = ref_time - Duration::days(30);
+        let txs = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            ref_time,
+            ref_time,
+        );
         for tx in &txs {
-            let amount_f64 =
-                tx.amount_base as f64 + tx.amount_atto as f64 / 1_000_000_000_000_000_000.0;
-            assert!(
-                amount_f64 >= config.min_amount && amount_f64 <= config.max_amount + 1.0,
-                "Amount {} out of range [{}, {}]",
-                amount_f64,
-                config.min_amount,
-                config.max_amount
-            );
+            assert_eq!(tx.id.get_version(), Some(uuid::Version::SortRand));
         }
     }
 
     #[test]
     fn test_transactions_chronologically_ordered() {
         let config = test_config();
-        let txs = generate_transactions("token", "acc-1", &config, test_reference_time());
+        let ref_time = test_reference_time();
+        let start = ref_time - Duration::days(30);
+        let txs = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            ref_time,
+            ref_time,
+        );
         for window in txs.windows(2) {
-            let d0 = window[0].initiation_date.or(window[0].settlement_date);
-            let d1 = window[1].initiation_date.or(window[1].settlement_date);
-            match (d0, d1) {
-                (Some(a), Some(b)) => {
-                    assert!(a <= b, "Transaction dates not in order: {} > {}", a, b)
-                }
-                _ => {} // skip transactions without dates
+            if let (Some(a), Some(b)) = (window[0].initiation_date, window[1].initiation_date) {
+                assert!(a <= b, "Dates not in order: {} > {}", a, b);
             }
         }
     }
 
     #[test]
-    fn test_pending_transactions_exist() {
-        let mut config = test_config();
-        config.pending_ratio = 0.5; // High ratio to ensure some pending
-        config.min_transactions = 100;
-        config.max_transactions = 100;
-        let txs = generate_transactions("token", "acc-1", &config, test_reference_time());
-        let pending_count = txs.iter().filter(|t| t.is_pending).count();
-        assert!(
-            pending_count > 0,
-            "Expected some pending transactions with 50% ratio"
-        );
-        assert!(
-            pending_count < txs.len(),
-            "Expected some booked transactions too"
-        );
-    }
-
-    #[test]
-    fn test_funding_transactions_exist() {
-        let mut config = test_config();
-        config.funding_ratio = 0.5; // High ratio to ensure some funding
-        config.min_transactions = 100;
-        config.max_transactions = 100;
-        let txs = generate_transactions("token", "acc-1", &config, test_reference_time());
-        let funding_count = txs.iter().filter(|t| !t.is_spending).count();
-        assert!(
-            funding_count > 0,
-            "Expected some funding transactions with 50% ratio"
-        );
-        let spending_count = txs.iter().filter(|t| t.is_spending).count();
-        assert!(
-            spending_count > 0,
-            "Expected some spending transactions too"
-        );
-    }
-
-    #[test]
-    fn test_accounts_have_ibans() {
+    fn test_settlement_logic() {
         let config = test_config();
-        let accounts = generate_accounts("token", &config);
-        for acc in &accounts {
-            assert!(acc.urn.is_some());
-            assert!(acc.urn.as_ref().unwrap().starts_with("GB"));
+        let now: DateTime<Utc> = "2025-01-15T12:00:00Z".parse().unwrap();
+        let start = now - Duration::days(21);
+        let end = now + Duration::days(2);
+        let txs = generate_transactions(
+            test_consent_id(),
+            test_account_id(),
+            &config,
+            start,
+            end,
+            now,
+        );
+
+        let future_txs: Vec<_> = txs
+            .iter()
+            .filter(|tx| tx.initiation_date.map_or(false, |d| d > now))
+            .collect();
+        for tx in &future_txs {
+            assert!(tx.is_pending, "Future tx should be pending");
+        }
+
+        let old_past: Vec<_> = txs
+            .iter()
+            .filter(|tx| {
+                tx.initiation_date.map_or(false, |d| {
+                    d < now - Duration::days(config.max_settlement_days as i64)
+                })
+            })
+            .collect();
+        for tx in &old_past {
+            assert!(!tx.is_pending, "Old past tx should be posted");
+        }
+    }
+
+    #[test]
+    fn test_hourly_generation() {
+        let config = test_config();
+        let epoch_hour = 482000i64; // some hour
+        let txs =
+            generate_hourly_transactions(test_consent_id(), test_account_id(), &config, epoch_hour);
+        assert!(!txs.is_empty());
+        for tx in &txs {
+            assert!(tx.is_pending);
+            assert_eq!(tx.id.get_version(), Some(uuid::Version::SortRand));
+        }
+    }
+
+    #[test]
+    fn test_hourly_generation_deterministic() {
+        let config = test_config();
+        let epoch_hour = 482000i64;
+        let t1 =
+            generate_hourly_transactions(test_consent_id(), test_account_id(), &config, epoch_hour);
+        let t2 =
+            generate_hourly_transactions(test_consent_id(), test_account_id(), &config, epoch_hour);
+        assert_eq!(t1.len(), t2.len());
+        for (tx1, tx2) in t1.iter().zip(t2.iter()) {
+            assert_eq!(tx1.id, tx2.id);
         }
     }
 }

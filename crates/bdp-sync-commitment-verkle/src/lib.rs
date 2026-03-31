@@ -11,7 +11,27 @@
 pub mod kzg;
 pub mod tree;
 
+#[cfg(feature = "blst")]
+#[allow(unsafe_code)]
+pub mod blst_backend;
+
 pub use bdp_sync_commitment::*;
+
+/// Eagerly initialize the KZG SRS and Lagrange weights.
+///
+/// Deserializes BLS12-381 curve points from the embedded binary data.
+/// Call at server startup to avoid the latency on the first request.
+pub fn warmup_srs() {
+    #[cfg(not(feature = "blst"))]
+    {
+        let _ = &*kzg::BLS12_381_SRS;
+        let _ = &*kzg::BLS12_381_WEIGHTS;
+    }
+    #[cfg(feature = "blst")]
+    {
+        blst_backend::warmup();
+    }
+}
 
 use ark_bls12_381::Bls12_381;
 use ark_ec::CurveGroup;
@@ -21,11 +41,17 @@ use serde::{Deserialize, Serialize};
 use sprs::CsVec;
 
 use kzg::{KZGCommitment, KzgVectorCommitment};
-use tree::{BytesElement, Node, Proof, VerkleTree};
+use tree::{BytesElement, Node, Proof, Serializable, VectorCommitment, VerkleTree};
 
 type BlsFr = ark_bls12_381::Fr;
-type BlsTree = VerkleTree<BlsFr, KzgVectorCommitment<Bls12_381>>;
-type BlsProof = Proof<BlsFr, KzgVectorCommitment<Bls12_381>>;
+
+#[cfg(not(feature = "blst"))]
+type BlsVC = KzgVectorCommitment<Bls12_381>;
+#[cfg(feature = "blst")]
+type BlsVC = blst_backend::BlstVectorCommitment;
+
+type BlsTree = VerkleTree<BlsFr, BlsVC>;
+type BlsProof = Proof<BlsFr, BlsVC>;
 
 /// Public type alias for downstream code that references `VerkleSyncCommitment`.
 pub type VerkleSyncCommitment = BlsTree;
@@ -77,7 +103,7 @@ struct NodeState {
 }
 
 impl NodeState {
-    fn from_node(node: &Node<BlsFr, KzgVectorCommitment<Bls12_381>>) -> Self {
+    fn from_node(node: &Node<BlsFr, BlsVC>) -> Self {
         let mut indices = Vec::with_capacity(node.values.nnz());
         let mut values = Vec::with_capacity(node.values.nnz());
         for (idx, &val) in node.values.iter() {
@@ -101,7 +127,7 @@ impl NodeState {
         }
     }
 
-    fn to_node(&self) -> Result<Node<BlsFr, KzgVectorCommitment<Bls12_381>>, SyncCommitmentError> {
+    fn to_node(&self) -> Result<Node<BlsFr, BlsVC>, SyncCommitmentError> {
         let field_values: Vec<BlsFr> = self
             .values
             .iter()
@@ -110,10 +136,12 @@ impl NodeState {
 
         let csvec = CsVec::new(256, self.indices.clone(), field_values);
 
-        let commitment = KZGCommitment::deserialize_from(std::io::Cursor::new(&self.commitment))
-            .map_err(|e| {
-                SyncCommitmentError::DeserializationFailed(format!("Invalid commitment: {}", e))
-            })?;
+        let commitment = <BlsVC as VectorCommitment<BlsFr>>::Commitment::deserialize_from(
+            std::io::Cursor::new(&self.commitment),
+        )
+        .map_err(|e| {
+            SyncCommitmentError::DeserializationFailed(format!("Invalid commitment: {}", e))
+        })?;
 
         Ok(Node {
             values: csvec,
@@ -141,10 +169,10 @@ impl SyncCommitment for BlsTree {
     }
 
     fn root(&self) -> [u8; 48] {
-        let affine = self.root.commitment.inner().into_affine();
         let mut bytes = [0u8; 48];
-        affine
-            .serialize_compressed(&mut bytes[..])
+        self.root
+            .commitment
+            .serialize_to(&mut bytes[..])
             .expect("G1 compressed serialization to 48 bytes cannot fail");
         bytes
     }
@@ -179,11 +207,12 @@ impl SyncCommitment for BlsTree {
             Ok(p) => p,
             Err(_) => return false,
         };
-        let root_affine = match ark_bls12_381::G1Affine::deserialize_compressed(&root[..]) {
-            Ok(a) => a,
+        let root_commitment = match <BlsVC as VectorCommitment<BlsFr>>::Commitment::deserialize_from(
+            std::io::Cursor::new(&root[..]),
+        ) {
+            Ok(c) => c,
             Err(_) => return false,
         };
-        let root_commitment = KZGCommitment::new(root_affine.into());
 
         // For absence (value = None), verify against the zero field element.
         let elem_value = value.copied().unwrap_or(BlsFr::zero());
