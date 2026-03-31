@@ -7,7 +7,7 @@ Throughout the guide, replace `acme` with your provider name.
 
 > **Reference implementations:**
 >
-> - **Path A (date-range):** `bdp-fake` and `bdp-yapily` — fully working
+> - **Path A (date-range):** `bdp-mock` and `bdp-yapily` — fully working
 >   providers using `TransactionIntegration` + `TransactionSyncAdapter` with
 >   snapshot-based delta sync. Use as a template for providers that return
 >   raw transaction lists.

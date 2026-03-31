@@ -37,7 +37,7 @@ graph TD
     MS --> EP1[GET /metrics OpenMetrics format]
     MS --> EP2[GET /health JSON status]
 
-    SB1[bdp-fake binary] --> MS
+    SB1[bdp-mock binary] --> MS
     SB2[bdp-yapily binary] --> MS
     SB3[bdp-plaid binary] --> MS
 ```
@@ -72,12 +72,12 @@ graph TD
 | `crates/bdp-sync-prover/src/prover.rs` | Modify | Added `metrics: Arc<Metrics>` field; instrument signatures, signature duration, attestation outcomes and duration; 3 tests |
 | `crates/bdp-core/Cargo.toml` | Modify | Added bdp-metrics dependency |
 | `crates/bdp-core/src/transaction.rs` | Modify | Added `metrics: Arc<Metrics>` field; instrument sync totals, transaction counts, auth outcomes, sync duration; 4 tests |
-| `implementations/bdp-fake/Cargo.toml` | Modify | Added bdp-metrics dependency |
-| `implementations/bdp-fake/src/config.rs` | Modify | Added `management: ManagementConfig` field |
-| `implementations/bdp-fake/src/lib.rs` | Modify | Added `metrics: Arc<Metrics>` to FakeIntegration; instrumented API calls, latency, cursor transitions |
-| `implementations/bdp-fake/src/bin/fake-server.rs` | Modify | Wired `Arc<Metrics>` through pipeline; called `start_management_server` |
-| `implementations/bdp-fake/resources/default.conf` | Modify | Added `management { enabled = true, port = 9090 }` section |
-| `implementations/bdp-fake/config.example.conf` | Modify | Added documented `management` config section |
+| `implementations/bdp-mock/Cargo.toml` | Modify | Added bdp-metrics dependency |
+| `implementations/bdp-mock/src/config.rs` | Modify | Added `management: ManagementConfig` field |
+| `implementations/bdp-mock/src/lib.rs` | Modify | Added `metrics: Arc<Metrics>` to MockIntegration; instrumented API calls, latency, cursor transitions |
+| `implementations/bdp-mock/src/bin/mock-server.rs` | Modify | Wired `Arc<Metrics>` through pipeline; called `start_management_server` |
+| `implementations/bdp-mock/resources/default.conf` | Modify | Added `management { enabled = true, port = 9090 }` section |
+| `implementations/bdp-mock/config.example.conf` | Modify | Added documented `management` config section |
 | `implementations/bdp-yapily/Cargo.toml` | Modify | Added bdp-metrics dependency |
 | `implementations/bdp-yapily/src/config.rs` | Modify | Added `management: ManagementConfig` field |
 | `implementations/bdp-yapily/src/integration.rs` | Modify | Added `metrics: Arc<Metrics>` to YapilyIntegration; instrumented API calls, latency, auth failures, cursor transitions |

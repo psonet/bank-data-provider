@@ -1,6 +1,6 @@
-//! Application configuration for the fake bank data provider.
+//! Application configuration for the mock bank data provider.
 //!
-//! Defines [`FakeConfig`] — the top-level configuration loaded from
+//! Defines [`MockConfig`] — the top-level configuration loaded from
 //! a HOCON config file. Covers gRPC server settings, consent/snapshot
 //! store backend, consent page server address, bank data RocksDB path,
 //! and data generation parameters.
@@ -74,11 +74,11 @@ impl Default for StoreConfig {
 
 /// Root configuration wrapper.
 ///
-/// The HOCON file is expected to have a single top-level key `fake`
-/// containing the full [`FakeConfig`].
+/// The HOCON file is expected to have a single top-level key `mock`
+/// containing the full [`MockConfig`].
 ///
 /// ```hocon
-/// fake {
+/// mock {
 ///     grpc { ... }
 ///     store { ... }
 ///     ...\
@@ -86,12 +86,12 @@ impl Default for StoreConfig {
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConfigRoot {
-    pub fake: FakeConfig,
+    pub mock: MockConfig,
 }
 
-/// Full configuration for the fake bank data provider server.
+/// Full configuration for the mock bank data provider server.
 #[derive(Debug, Clone, Deserialize)]
-pub struct FakeConfig {
+pub struct MockConfig {
     /// gRPC server configuration (listen address, HTTP/2 tuning, etc.).
     #[serde(default)]
     pub grpc: GrpcServerConfig,
@@ -150,7 +150,7 @@ pub struct FakeConfig {
     #[serde(default)]
     pub bank_data_sql: SqlStoreConfig,
 
-    /// Display name for the fake bank.
+    /// Display name for the mock bank.
     #[serde(default = "default_bank_name")]
     pub bank_name: String,
 
@@ -196,7 +196,7 @@ pub struct FakeConfig {
     pub management: ManagementConfig,
 }
 
-impl FakeConfig {
+impl MockConfig {
     /// Returns the public base URL for the consent page.
     ///
     /// If `consent_public_url` is set, returns it (with any trailing `/` stripped).
@@ -209,7 +209,7 @@ impl FakeConfig {
     }
 }
 
-/// Configuration for fake data generation.
+/// Configuration for mock data generation.
 ///
 /// Controls the ranges for randomly generated accounts, transactions,
 /// amounts, dates, and pending transaction ratios.
@@ -467,7 +467,7 @@ fn default_consent_address() -> String {
 }
 
 fn default_bank_data_connection_string() -> String {
-    "postgresql://localhost:5432/fake_bank".to_string()
+    "postgresql://localhost:5432/mock_bank".to_string()
 }
 
 fn default_generation_job_interval_secs() -> u64 {
@@ -479,7 +479,7 @@ fn default_settlement_job_interval_secs() -> u64 {
 }
 
 fn default_bank_name() -> String {
-    "Fake Bank".to_string()
+    "Mock Bank".to_string()
 }
 
 fn default_min_accounts() -> u32 {

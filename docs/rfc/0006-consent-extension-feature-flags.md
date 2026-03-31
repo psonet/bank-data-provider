@@ -117,7 +117,7 @@ stateDiagram-v2
 
 4. **Default trait implementation.** `ConsentIntegration::extend_consent`
    returns `Err(DomainError::NotSupported)` by default. Providers that
-   do not support extension (Fake, Plaid) inherit this default.
+   do not support extension (Mock, Plaid) inherit this default.
 
 5. **Legacy consent backward compatibility.** `ConsentRecord.features`
    uses `#[serde(default)]`. Legacy records deserialize to `features: []`
@@ -139,7 +139,7 @@ graph TD
     CLI[CLI Client] -->|gRPC| GRPC[ConsentServiceGrpcApi]
     GRPC -->|ConsentOperations| ORCH[ConsentServiceOrchestrator]
     ORCH -->|ConsentIntegration| YAPILY[YapilyIntegration]
-    ORCH -->|ConsentIntegration| FAKE[FakeIntegration]
+    ORCH -->|ConsentIntegration| FAKE[MockIntegration]
     ORCH -->|ConsentIntegration| PLAID[PlaidIntegration - WIP]
     ORCH -->|ConsentStore| STORE[ConsentStoreKv]
     YAPILY -->|HTTP/TLS| YAPI[Yapily API]
@@ -488,7 +488,7 @@ message ConsentFeatureNotSupportedError {
 |---|---|---|
 | `consent.max_confirmation_age_secs` | `300` (5 min) | PSD2 SCA compliance: max age of `user_confirmed_at` timestamp. Requests with older timestamps are rejected. |
 
-Added to both `bdp-yapily` and `bdp-fake` in `resources/default.conf`
+Added to both `bdp-yapily` and `bdp-mock` in `resources/default.conf`
 and `config.example.conf`. Wired into server binaries via `ConsentConfig`
 struct with `#[serde(default)]`.
 
@@ -629,7 +629,7 @@ graph BT
     GRPC --> INT
     YAP["bdp-yapily<br/>(YapilyIntegration)"] --> CORE
     YAP --> INT
-    FAKE["bdp-fake<br/>(FakeIntegration)"] --> CORE
+    FAKE["bdp-mock<br/>(MockIntegration)"] --> CORE
     FAKE --> INT
     STORE["bdp-store<br/>(ConsentStoreKv)"] --> INT
     STORE --> KV["bdp-kv-store"]
@@ -712,7 +712,7 @@ classDiagram
 | 1 | Domain Foundation | `bdp-integration` |
 | 2 | Proto Definitions | `bdp-grpc` (proto files) |
 | 3 | Orchestrator | `bdp-core` |
-| 4 | Provider Implementations | `bdp-fake`, `bdp-yapily` |
+| 4 | Provider Implementations | `bdp-mock`, `bdp-yapily` |
 | 5 | gRPC Server Layer | `bdp-grpc` (Rust sources) |
 | 6 | CLI | `cli` |
 
@@ -730,11 +730,11 @@ classDiagram
 | `implementations/bdp-yapily/src/bin/yapily-server.rs` | Config wiring for `max_confirmation_age_secs` |
 | `implementations/bdp-yapily/resources/default.conf` | `consent.max_confirmation_age_secs` |
 | `implementations/bdp-yapily/config.example.conf` | Documented config key |
-| `implementations/bdp-fake/src/lib.rs` | `features: vec![]` in `initialize` |
-| `implementations/bdp-fake/src/config.rs` | `ConsentConfig` struct |
-| `implementations/bdp-fake/src/bin/fake-server.rs` | Config wiring |
-| `implementations/bdp-fake/resources/default.conf` | `consent.max_confirmation_age_secs` |
-| `implementations/bdp-fake/config.example.conf` | Documented config key |
+| `implementations/bdp-mock/src/lib.rs` | `features: vec![]` in `initialize` |
+| `implementations/bdp-mock/src/config.rs` | `ConsentConfig` struct |
+| `implementations/bdp-mock/src/bin/mock-server.rs` | Config wiring |
+| `implementations/bdp-mock/resources/default.conf` | `consent.max_confirmation_age_secs` |
+| `implementations/bdp-mock/config.example.conf` | Documented config key |
 | `crates/bdp-grpc/proto/.../consent.proto` | `ConsentFeature` enum, `features` field on `Consent` |
 | `crates/bdp-grpc/proto/.../consent_service.proto` | `ExtendConsent` RPC + messages |
 | `crates/bdp-grpc/proto/.../errors.proto` | `OperationNotSupportedError`, `ConsentFeatureNotSupportedError` |

@@ -104,6 +104,6 @@ mod tests {
 
     #[test]
     fn html_escape_plain_text_unchanged() {
-        assert_eq!(html_escape("Fake Bank"), "Fake Bank");
+        assert_eq!(html_escape("Mock Bank"), "Mock Bank");
     }
 }

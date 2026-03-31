@@ -111,7 +111,7 @@ fake {
 Then set at runtime:
 ```bash
 export DB_CONNECTION_STRING="postgresql://bdp_user:password@localhost/bdp"
-./fake-server --config config.conf
+./mock-server --config config.conf
 ```
 
 ## Credential Management

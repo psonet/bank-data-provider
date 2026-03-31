@@ -1,4 +1,4 @@
-//! Fake bank data provider for development and integration testing.
+//! Mock bank data provider for development and integration testing.
 //!
 //! Data generation and integration (serving) are segregated:
 //! - Generation is triggered on consent authorization and by background jobs
@@ -39,16 +39,16 @@ use bdp_core::integration::{
 };
 
 use crate::config::ConsentConfig;
-use crate::data_store::{FakeBankDataStore, SerializableTransaction};
+use crate::data_store::{MockBankDataStore, SerializableTransaction};
 
 /// Page size for transaction pagination.
 const PAGE_SIZE: usize = 100;
 
 // ── Provider Data ──────────────────────────────────────────────────────
 
-/// Fake provider-specific data stored alongside consent records.
+/// Mock provider-specific data stored alongside consent records.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FakeProviderData {
+pub struct MockProviderData {
     /// Consent token (generated when user clicks "Authorize").
     pub consent_token: Option<String>,
     /// The bank ID from the initialization request.
@@ -61,18 +61,18 @@ pub struct FakeProviderData {
 // ── Batch Info ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-pub struct FakeBatchInfo {
+pub struct MockBatchInfo {
     pub offset: usize,
     pub start_date: Option<DateTime<Utc>>,
 }
 
-impl BatchInfo for FakeBatchInfo {
+impl BatchInfo for MockBatchInfo {
     fn try_from_after(
         after: bdp_core::integration::transaction::After,
     ) -> Result<Self, DomainError> {
         let start_date = match after {
             bdp_core::integration::transaction::After::Cursor(ref cursor) => {
-                let state = FakeCursorState::decode(cursor)?;
+                let state = MockCursorState::decode(cursor)?;
                 Some(state.end_timestamp)
             }
             bdp_core::integration::transaction::After::StartDate(dt) => Some(dt),
@@ -87,11 +87,11 @@ impl BatchInfo for FakeBatchInfo {
 // ── Cursor ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FakeCursorState {
+struct MockCursorState {
     end_timestamp: DateTime<Utc>,
 }
 
-impl FakeCursorState {
+impl MockCursorState {
     fn encode(&self) -> String {
         let json = serde_json::to_string(self).expect("cursor serialization");
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes())
@@ -125,13 +125,13 @@ fn parse_account_id(s: &str) -> Result<Uuid, DomainError> {
     })
 }
 
-// ── FakeIntegration ────────────────────────────────────────────────────
+// ── MockIntegration ────────────────────────────────────────────────────
 
-/// Fake bank integration implementing all three provider traits.
+/// Mock bank integration implementing all three provider traits.
 ///
 /// Reads from the PostgreSQL data store. Data is keyed by `consent_id`.
-pub struct FakeIntegration {
-    data_store: Arc<FakeBankDataStore>,
+pub struct MockIntegration {
+    data_store: Arc<MockBankDataStore>,
     currency: String,
     consent_public_url: String,
     consent_config: ConsentConfig,
@@ -141,9 +141,9 @@ pub struct FakeIntegration {
     url_signing_key: [u8; 32],
 }
 
-impl FakeIntegration {
+impl MockIntegration {
     pub fn new(
-        data_store: Arc<FakeBankDataStore>,
+        data_store: Arc<MockBankDataStore>,
         currency: String,
         consent_public_url: String,
         consent_config: ConsentConfig,
@@ -167,8 +167,8 @@ impl FakeIntegration {
 
 // ── ConsentIntegration ─────────────────────────────────────────────────
 
-impl ConsentIntegration for FakeIntegration {
-    type ProviderData = FakeProviderData;
+impl ConsentIntegration for MockIntegration {
+    type ProviderData = MockProviderData;
 
     async fn initialize(
         &self,
@@ -176,7 +176,7 @@ impl ConsentIntegration for FakeIntegration {
         _installation_id: &str,
         _redirect_url: &str,
         _locale: &str,
-    ) -> Result<(ConsentInitResult, FakeProviderData), DomainError> {
+    ) -> Result<(ConsentInitResult, MockProviderData), DomainError> {
         if !self.supported_banks.is_empty() && !self.supported_banks.iter().any(|b| b == bank_id) {
             return Err(DomainError::BankNotSupported {
                 bank_id: bank_id.to_string(),
@@ -185,7 +185,11 @@ impl ConsentIntegration for FakeIntegration {
 
         let consent_id = Uuid::now_v7();
         let consent_id_str = consent_id.to_string();
-        let sig = consent_url::sign(&self.url_signing_key, "consent", &[&consent_id_str, bank_id]);
+        let sig = consent_url::sign(
+            &self.url_signing_key,
+            "consent",
+            &[&consent_id_str, bank_id],
+        );
         let authorization_url = format!(
             "{}/consent?consent_id={}&bank={}&sig={}",
             self.consent_public_url, consent_id_str, bank_id, sig
@@ -195,11 +199,13 @@ impl ConsentIntegration for FakeIntegration {
             consent_id = %consent_id_str,
             bank_id,
             %authorization_url,
-            "Fake consent initialized",
+            "Mock consent initialized",
         );
 
         let authorization_url_expires_at = Utc::now()
-            + chrono::Duration::minutes(self.consent_config.authorization_url_expiration_mins as i64);
+            + chrono::Duration::minutes(
+                self.consent_config.authorization_url_expiration_mins as i64,
+            );
 
         let init_result = ConsentInitResult {
             consent_id: consent_id_str.clone(),
@@ -209,7 +215,7 @@ impl ConsentIntegration for FakeIntegration {
             provider_ref: None,
         };
 
-        let provider_data = FakeProviderData {
+        let provider_data = MockProviderData {
             consent_token: None,
             bank_id: bank_id.to_string(),
             consent_id: Some(consent_id_str),
@@ -220,8 +226,8 @@ impl ConsentIntegration for FakeIntegration {
 
     async fn refresh_consent_status(
         &self,
-        provider_data: &FakeProviderData,
-    ) -> Result<ConsentRefreshResult<FakeProviderData>, DomainError> {
+        provider_data: &MockProviderData,
+    ) -> Result<ConsentRefreshResult<MockProviderData>, DomainError> {
         // Not authorized yet
         if provider_data.consent_token.is_none() {
             return Ok(ConsentRefreshResult {
@@ -281,7 +287,7 @@ impl ConsentIntegration for FakeIntegration {
         })
     }
 
-    async fn revoke(&self, provider_data: &FakeProviderData) -> Result<(), DomainError> {
+    async fn revoke(&self, provider_data: &MockProviderData) -> Result<(), DomainError> {
         if let Some(ref cid_str) = provider_data.consent_id {
             let consent_id = parse_consent_id(cid_str)?;
             self.data_store
@@ -297,7 +303,7 @@ impl ConsentIntegration for FakeIntegration {
 
     async fn recover(
         &self,
-        provider_data: &FakeProviderData,
+        provider_data: &MockProviderData,
         _locale: &str,
     ) -> Result<ConsentRecoverResult, DomainError> {
         let consent_id_str = provider_data.consent_id.as_deref().unwrap_or("");
@@ -324,7 +330,9 @@ impl ConsentIntegration for FakeIntegration {
         );
 
         let authorization_url_expires_at = Utc::now()
-            + chrono::Duration::minutes(self.consent_config.authorization_url_expiration_mins as i64);
+            + chrono::Duration::minutes(
+                self.consent_config.authorization_url_expiration_mins as i64,
+            );
 
         Ok(ConsentRecoverResult {
             consent_id: consent_id_str.to_string(),
@@ -333,15 +341,15 @@ impl ConsentIntegration for FakeIntegration {
         })
     }
 
-    fn consent_access_token(&self, provider_data: &FakeProviderData) -> Option<String> {
+    fn consent_access_token(&self, provider_data: &MockProviderData) -> Option<String> {
         provider_data.consent_token.clone()
     }
 }
 
 // ── TransactionIntegration ─────────────────────────────────────────────
 
-impl TransactionIntegration for FakeIntegration {
-    type BatchInfo = FakeBatchInfo;
+impl TransactionIntegration for MockIntegration {
+    type BatchInfo = MockBatchInfo;
     type Summary = bdp_core::integration::transaction::Cursor;
 
     async fn load_batch(
@@ -350,12 +358,12 @@ impl TransactionIntegration for FakeIntegration {
         account_id: &str,
         _consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
-    ) -> Result<DataBatch<FakeBatchInfo, Self::Summary>, DomainError> {
+    ) -> Result<DataBatch<MockBatchInfo, Self::Summary>, DomainError> {
         let api_start = Instant::now();
         self.metrics
             .provider_api_calls_total
             .get_or_create(&ProviderOpLabel {
-                provider: "fake".to_string(),
+                provider: "mock".to_string(),
                 operation: "load_batch".to_string(),
             })
             .inc();
@@ -399,7 +407,7 @@ impl TransactionIntegration for FakeIntegration {
             offset,
             page_size = page.len(),
             has_more,
-            "Fake transaction batch loaded",
+            "Mock transaction batch loaded",
         );
 
         let domain_transactions: Vec<Transaction> = page
@@ -414,12 +422,12 @@ impl TransactionIntegration for FakeIntegration {
             .collect();
 
         let state = if has_more {
-            BatchLoadingState::HasMore(FakeBatchInfo {
+            BatchLoadingState::HasMore(MockBatchInfo {
                 offset: offset + PAGE_SIZE,
                 start_date,
             })
         } else {
-            let cursor = FakeCursorState { end_timestamp }.encode();
+            let cursor = MockCursorState { end_timestamp }.encode();
             self.metrics.provider_cursor_transitions_total.inc();
             BatchLoadingState::Finished(cursor)
         };
@@ -427,7 +435,7 @@ impl TransactionIntegration for FakeIntegration {
         self.metrics
             .provider_api_latency_seconds
             .get_or_create(&ProviderOpLabel {
-                provider: "fake".to_string(),
+                provider: "mock".to_string(),
                 operation: "load_batch".to_string(),
             })
             .observe(api_start.elapsed().as_secs_f64());
@@ -441,13 +449,13 @@ impl TransactionIntegration for FakeIntegration {
 
 // ── AccountIntegration ─────────────────────────────────────────────────
 
-impl AccountIntegration for FakeIntegration {
+impl AccountIntegration for MockIntegration {
     async fn list_accounts(&self, consent_token: &str) -> Result<Vec<Account>, DomainError> {
         let api_start = Instant::now();
         self.metrics
             .provider_api_calls_total
             .get_or_create(&ProviderOpLabel {
-                provider: "fake".to_string(),
+                provider: "mock".to_string(),
                 operation: "list_accounts".to_string(),
             })
             .inc();
@@ -477,7 +485,7 @@ impl AccountIntegration for FakeIntegration {
         self.metrics
             .provider_api_latency_seconds
             .get_or_create(&ProviderOpLabel {
-                provider: "fake".to_string(),
+                provider: "mock".to_string(),
                 operation: "list_accounts".to_string(),
             })
             .observe(api_start.elapsed().as_secs_f64());
@@ -485,7 +493,7 @@ impl AccountIntegration for FakeIntegration {
         info!(
             consent_token,
             count = accounts.len(),
-            "Fake accounts loaded"
+            "Mock accounts loaded"
         );
 
         Ok(accounts.into_iter().map(Account::from).collect())
@@ -521,7 +529,7 @@ fn map_to_domain_transaction(
         tx.settlement_date,
         tx.name.clone(),
         status,
-        tx.is_spending && !tx.is_pending,
+        tx.is_spending,
         tx.is_pending,
     ))
 }
@@ -535,9 +543,9 @@ mod tests {
     #[test]
     fn test_cursor_round_trip() {
         let now = Utc::now();
-        let state = FakeCursorState { end_timestamp: now };
+        let state = MockCursorState { end_timestamp: now };
         let encoded = state.encode();
-        let decoded = FakeCursorState::decode(&encoded).unwrap();
+        let decoded = MockCursorState::decode(&encoded).unwrap();
         assert_eq!(decoded.end_timestamp.timestamp(), now.timestamp());
     }
 
@@ -545,7 +553,7 @@ mod tests {
     fn test_domain_mapping_posted() {
         let tx = SerializableTransaction {
             id: Uuid::now_v7(),
-            bic: "FAKEGB2L".to_string(),
+            bic: "MOCKGB2L".to_string(),
             currency: "GBP".to_string(),
             amount_base: 42,
             amount_atto: 500_000_000_000_000_000,
@@ -564,7 +572,7 @@ mod tests {
     fn test_domain_mapping_pending() {
         let tx = SerializableTransaction {
             id: Uuid::now_v7(),
-            bic: "FAKEGB2L".to_string(),
+            bic: "MOCKGB2L".to_string(),
             currency: "GBP".to_string(),
             amount_base: 10,
             amount_atto: 0,
@@ -583,7 +591,7 @@ mod tests {
     fn test_domain_mapping_cancelled() {
         let tx = SerializableTransaction {
             id: Uuid::now_v7(),
-            bic: "FAKEGB2L".to_string(),
+            bic: "MOCKGB2L".to_string(),
             currency: "GBP".to_string(),
             amount_base: 5,
             amount_atto: 0,

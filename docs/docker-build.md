@@ -14,11 +14,11 @@ images with no runtime OS dependencies beyond CA certificates.
 Build a single image directly with `docker build`:
 
 ```sh
-# fake-server (synthetic data provider)
+# mock-server (synthetic data provider)
 docker build \
-  --build-arg BIN_NAME=fake-server \
-  --build-arg BIN_CRATE=bdp-fake \
-  -t bdp-fake-server \
+  --build-arg BIN_NAME=mock-server \
+  --build-arg BIN_CRATE=bdp-mock \
+  -t bdp-mock-server \
   .
 
 # yapily-server (Yapily bank aggregator)
@@ -39,7 +39,7 @@ docker build \
 Run a built image:
 
 ```sh
-docker run --rm -p 8080:8080 -p 8081:8081 bdp-fake-server
+docker run --rm -p 8080:8080 -p 8081:8081 bdp-mock-server
 ```
 
 ## Docker Compose
@@ -51,20 +51,20 @@ docker run --rm -p 8080:8080 -p 8081:8081 bdp-fake-server
 docker compose build
 
 # Build a single image
-docker compose build fake-server
+docker compose build mock-server
 
 # Start a service (builds first if not already built)
-docker compose up fake-server
+docker compose up mock-server
 
 # Start in detached mode
-docker compose up -d fake-server
+docker compose up -d mock-server
 ```
 
 Port assignments:
 
 | Service | gRPC (host) | HTTP callback (host) | Container port |
 |---|---|---|---|
-| fake-server | 8080 | 8081 | 8080 / 8081 |
+| mock-server | 8080 | 8081 | 8080 / 8081 |
 | yapily-server | 8082 | 8083 | 8080 / 8081 |
 | plaid-server | 8084 | 8085 | 8080 / 8081 |
 
@@ -74,8 +74,8 @@ The Dockerfile is parameterized with two required build arguments:
 
 | Argument | Purpose | Values |
 |---|---|---|
-| `BIN_NAME` | Cargo binary target name | `fake-server`, `yapily-server`, `plaid-server` |
-| `BIN_CRATE` | Workspace crate containing the binary | `bdp-fake`, `bdp-yapily`, `bdp-plaid` |
+| `BIN_NAME` | Cargo binary target name | `mock-server`, `yapily-server`, `plaid-server` |
+| `BIN_CRATE` | Workspace crate containing the binary | `bdp-mock`, `bdp-yapily`, `bdp-plaid` |
 
 Both arguments must be provided together. `BIN_CRATE` is passed to
 `cargo build --package` to explicitly select the workspace crate. `BIN_NAME`
@@ -110,7 +110,7 @@ the argument (replaces the default ENTRYPOINT args):
 docker run --rm \
   -p 8080:8080 -p 8081:8081 \
   -v ./my-override.conf:/config/override.conf:ro \
-  bdp-fake-server \
+  bdp-mock-server \
   -vv -c /config/override.conf
 ```
 
@@ -124,11 +124,11 @@ For persistent storage, mount a named volume at `/data`:
 ```sh
 docker run --rm \
   -p 8080:8080 -p 8081:8081 \
-  -v bdp-fake-data:/data \
-  bdp-fake-server
+  -v bdp-mock-data:/data \
+  bdp-mock-server
 ```
 
-Docker Compose already includes named volumes per service (`fake-server-data`,
+Docker Compose already includes named volumes per service (`mock-server-data`,
 `yapily-server-data`, `plaid-server-data`). Data survives `docker compose down`
 and is only removed with `docker compose down -v`.
 
@@ -189,7 +189,7 @@ from the builder into an empty `FROM scratch` image.
 RocksDB uses `bindgen` to generate Rust bindings for its C++ API. Under MUSL
 (Alpine / static linking), `bindgen` must link `libclang` statically rather than
 loading it at runtime via `dlopen`. Two feature flags control this behavior in
-`bdp-kv-store-rocksdb` and `bdp-fake`:
+`bdp-kv-store-rocksdb` and `bdp-mock`:
 
 | Feature | Behavior | Use when |
 |---|---|---|

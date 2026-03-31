@@ -840,7 +840,7 @@ Key dependency relationships:
 - `bdp-sync-validator` depends on `bdp-sync-commitment` (for traits),
   `bdp-sync-commitment-verkle` (for `VerkleSyncCommitment`), `ed25519-dalek`
   (signature verification), `p384` + `ciborium` (attestation verification)
-- Implementation crates (`bdp-fake`, `bdp-yapily`) depend on
+- Implementation crates (`bdp-mock`, `bdp-yapily`) depend on
   `bdp-sync-commitment-verkle` for the concrete `VerkleSyncCommitment` type
 
 ## Verkle Tree Optimizations

@@ -202,7 +202,7 @@ ExtendConsent(consent_id, user_confirmed_at)
 `GetConsent` returns a `features` list indicating which optional
 operations the consent supports. Clients must check for
 `CONSENT_FEATURE_EXTENSION` before calling `ExtendConsent`. Providers
-that do not support extension (Fake, Plaid) omit the feature flag; only
+that do not support extension (Mock, Plaid) omit the feature flag; only
 Yapily UK OBIE consents include it.
 
 ### 2. Account Discovery
@@ -394,7 +394,7 @@ contains only `transaction_id → content_hash` maps.
 |-------|-------------|
 | [`bdp-yapily`](implementations/bdp-yapily/) | Yapily bank aggregator integration (Path A — date-range, snapshot diff) |
 | [`bdp-plaid`](implementations/bdp-plaid/) | Plaid bank aggregator integration (Path B — native sync via `/transactions/sync`) |
-| [`bdp-fake`](implementations/bdp-fake/) | Demo provider for development and testing |
+| [`bdp-mock`](implementations/bdp-mock/) | Demo provider for development and testing |
 
 ### Tools
 
@@ -423,11 +423,11 @@ ai-rules generate
 cargo build
 
 # Run the demo bank server (in-memory store, gRPC on [::1]:8080)
-cargo run -p bdp-fake --bin fake-server -- -vvv
+cargo run -p bdp-mock --bin mock-server -- -vvv
 
 # In another terminal, use the CLI to interact with the server
 cargo run -p cli -- consent init \
-    --bank fake-bank \
+    --bank mock-bank \
     --installation my-app-01 \
     --redirect-url http://localhost:8081/callback
 
@@ -451,20 +451,20 @@ static linking and `FROM scratch`:
 ```bash
 # Build a single image
 docker build \
-  --build-arg BIN_NAME=fake-server \
-  --build-arg BIN_CRATE=bdp-fake \
-  -t bdp-fake-server .
+  --build-arg BIN_NAME=mock-server \
+  --build-arg BIN_CRATE=bdp-mock \
+  -t bdp-mock-server .
 
 # Or build all three via Docker Compose
 docker compose build
 
 # Run
-docker compose up fake-server
+docker compose up mock-server
 ```
 
 | Service | Build args | Ports (host) |
 |---------|-----------|--------------|
-| fake-server | `BIN_NAME=fake-server BIN_CRATE=bdp-fake` | 8080, 8081 |
+| mock-server | `BIN_NAME=mock-server BIN_CRATE=bdp-mock` | 8080, 8081 |
 | yapily-server | `BIN_NAME=yapily-server BIN_CRATE=bdp-yapily` | 8082, 8083 |
 | plaid-server | `BIN_NAME=plaid-server BIN_CRATE=bdp-plaid` | 8084 |
 
@@ -521,7 +521,7 @@ cargo test
 # Run tests for a specific crate
 cargo test -p bdp-core
 cargo test -p bdp-store
-cargo test -p bdp-fake
+cargo test -p bdp-mock
 ```
 
 ## AI-Assisted Development

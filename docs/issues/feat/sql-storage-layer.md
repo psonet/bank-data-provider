@@ -129,11 +129,11 @@ fake {
 
 ### Integration Points
 
-**Configuration** (`implementations/bdp-fake/src/config.rs`):
+**Configuration** (`implementations/bdp-mock/src/config.rs`):
 - Added `StoreConfig::Sql { connection_string, sql }` enum variant
 - Added `SqlStoreConfig` struct with pool configuration
 
-**Binary** (`implementations/bdp-fake/src/bin/fake-server.rs`):
+**Binary** (`implementations/bdp-mock/src/bin/mock-server.rs`):
 - Added match arm for `StoreConfig::Sql` variant
 - Connection string redaction for logging safety
 

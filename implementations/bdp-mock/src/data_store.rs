@@ -1,7 +1,7 @@
-//! PostgreSQL-backed store for generated fake bank data.
+//! PostgreSQL-backed store for generated mock bank data.
 //!
 //! All tables use `consent_id` (UUID) as the primary foreign key.
-//! `consent_token` is stored only in `fake_consent_state` as a lookup field.
+//! `consent_token` is stored only in `mock_consent_state` as a lookup field.
 //! All identifiers use UUID v7 for natural time-ordering.
 
 use std::sync::Arc;
@@ -52,35 +52,35 @@ pub struct SerializableTransaction {
     pub is_spending: bool,
 }
 
-// ── FakeBankDataStore ──────────────────────────────────────────────────
+// ── MockBankDataStore ──────────────────────────────────────────────────
 
-/// PostgreSQL store for fake generated bank data.
+/// PostgreSQL store for mock generated bank data.
 ///
 /// All data is keyed by `consent_id` (UUID). The `consent_token` is only
-/// stored in `fake_consent_state` for reverse lookups from the integration
+/// stored in `mock_consent_state` for reverse lookups from the integration
 /// layer (which receives consent_token from the AccountIntegration trait).
-pub struct FakeBankDataStore {
+pub struct MockBankDataStore {
     pool: Arc<PgPool>,
 }
 
-impl FakeBankDataStore {
+impl MockBankDataStore {
     /// Schema DDL executed on startup. Uses `IF NOT EXISTS` so it's idempotent.
-    const SCHEMA: &str = include_str!("../migrations/20260326_001_fake_bank_data.sql");
+    const SCHEMA: &str = include_str!("../migrations/20260326_001_mock_bank_data.sql");
 
     /// Open and initialize the PostgreSQL store.
     ///
     /// Runs the schema DDL directly (not via `sqlx::migrate!`) to avoid
     /// migration-table conflicts when sharing a database with the KV store.
     pub async fn open(pool: Arc<PgPool>) -> anyhow::Result<Self> {
-        debug!("FakeBankDataStore: applying schema");
+        debug!("MockBankDataStore: applying schema");
         sqlx::raw_sql(Self::SCHEMA)
             .execute(pool.as_ref())
             .await
             .map_err(|e| {
-                error!("FakeBankDataStore schema failed: {}", e);
+                error!("MockBankDataStore schema failed: {}", e);
                 anyhow::anyhow!("Schema error: {}", e)
             })?;
-        debug!("FakeBankDataStore: schema ready");
+        debug!("MockBankDataStore: schema ready");
         Ok(Self { pool })
     }
 
@@ -94,7 +94,7 @@ impl FakeBankDataStore {
         expires_at: Option<DateTime<Utc>>,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO fake_consent_state (consent_id, consent_token, expires_at)
+            "INSERT INTO mock_consent_state (consent_id, consent_token, expires_at)
              VALUES ($1, $2, $3)
              ON CONFLICT (consent_id) DO UPDATE
                 SET expires_at = $3, consent_token = $2",
@@ -110,7 +110,7 @@ impl FakeBankDataStore {
     /// Look up consent_id from consent_token.
     pub async fn resolve_consent_id(&self, consent_token: &str) -> anyhow::Result<Option<Uuid>> {
         let row: Option<(Uuid,)> =
-            sqlx::query_as("SELECT consent_id FROM fake_consent_state WHERE consent_token = $1")
+            sqlx::query_as("SELECT consent_id FROM mock_consent_state WHERE consent_token = $1")
                 .bind(consent_token)
                 .fetch_optional(self.pool.as_ref())
                 .await?;
@@ -123,7 +123,7 @@ impl FakeBankDataStore {
         consent_id: Uuid,
     ) -> anyhow::Result<Option<DateTime<Utc>>> {
         let row: Option<(Option<DateTime<Utc>>,)> =
-            sqlx::query_as("SELECT expires_at FROM fake_consent_state WHERE consent_id = $1")
+            sqlx::query_as("SELECT expires_at FROM mock_consent_state WHERE consent_id = $1")
                 .bind(consent_id)
                 .fetch_optional(self.pool.as_ref())
                 .await?;
@@ -133,7 +133,7 @@ impl FakeBankDataStore {
     /// Check if a consent is revoked.
     pub async fn is_consent_revoked(&self, consent_id: Uuid) -> anyhow::Result<bool> {
         let row: Option<(bool,)> = sqlx::query_as(
-            "SELECT revoked_at IS NOT NULL FROM fake_consent_state WHERE consent_id = $1",
+            "SELECT revoked_at IS NOT NULL FROM mock_consent_state WHERE consent_id = $1",
         )
         .bind(consent_id)
         .fetch_optional(self.pool.as_ref())
@@ -143,8 +143,8 @@ impl FakeBankDataStore {
 
     /// Revoke a consent and delete all linked data (cascades via FK).
     pub async fn revoke_and_delete(&self, consent_id: Uuid) -> anyhow::Result<()> {
-        // Delete from fake_consent_state cascades to accounts, transactions, generation_state
-        sqlx::query("DELETE FROM fake_consent_state WHERE consent_id = $1")
+        // Delete from mock_consent_state cascades to accounts, transactions, generation_state
+        sqlx::query("DELETE FROM mock_consent_state WHERE consent_id = $1")
             .bind(consent_id)
             .execute(self.pool.as_ref())
             .await?;
@@ -156,7 +156,7 @@ impl FakeBankDataStore {
     /// Check if accounts have been generated for the given consent.
     pub async fn has_accounts(&self, consent_id: Uuid) -> anyhow::Result<bool> {
         let row: (bool,) =
-            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM fake_accounts WHERE consent_id = $1)")
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM mock_accounts WHERE consent_id = $1)")
                 .bind(consent_id)
                 .fetch_one(self.pool.as_ref())
                 .await?;
@@ -171,7 +171,7 @@ impl FakeBankDataStore {
     ) -> anyhow::Result<()> {
         for acc in accounts {
             sqlx::query(
-                "INSERT INTO fake_accounts (consent_id, account_id, name, official_name, mask, urn)
+                "INSERT INTO mock_accounts (consent_id, account_id, name, official_name, mask, urn)
                  VALUES ($1, $2, $3, $4, $5, $6)
                  ON CONFLICT (consent_id, account_id) DO NOTHING",
             )
@@ -200,7 +200,7 @@ impl FakeBankDataStore {
             Option<String>,
         )> = sqlx::query_as(
             "SELECT account_id, name, official_name, mask, urn
-                 FROM fake_accounts
+                 FROM mock_accounts
                  WHERE consent_id = $1
                  ORDER BY account_id",
         )
@@ -223,7 +223,7 @@ impl FakeBankDataStore {
     /// List all account IDs for a consent.
     pub async fn list_account_ids(&self, consent_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
         let rows: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT account_id FROM fake_accounts WHERE consent_id = $1 ORDER BY account_id",
+            "SELECT account_id FROM mock_accounts WHERE consent_id = $1 ORDER BY account_id",
         )
         .bind(consent_id)
         .fetch_all(self.pool.as_ref())
@@ -242,7 +242,7 @@ impl FakeBankDataStore {
     ) -> anyhow::Result<()> {
         for tx in transactions {
             sqlx::query(
-                "INSERT INTO fake_transactions
+                "INSERT INTO mock_transactions
                      (id, consent_id, account_id, bic, currency, amount_base, amount_atto,
                       initiation_date, settlement_date, name, is_pending, is_cancelled, is_spending)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
@@ -293,7 +293,7 @@ impl FakeBankDataStore {
             "SELECT id, bic, currency, amount_base, amount_atto,
                     initiation_date, settlement_date, name,
                     is_pending, is_cancelled, is_spending
-             FROM fake_transactions
+             FROM mock_transactions
              WHERE consent_id = $1
                AND account_id = $2
                AND ($3::timestamptz IS NULL OR initiation_date >= $3)
@@ -324,7 +324,7 @@ impl FakeBankDataStore {
     ) -> anyhow::Result<i64> {
         let row: (i64,) = sqlx::query_as(
             "SELECT COUNT(*)
-             FROM fake_transactions
+             FROM mock_transactions
              WHERE consent_id = $1
                AND account_id = $2
                AND ($3::timestamptz IS NULL OR initiation_date >= $3)
@@ -365,7 +365,7 @@ impl FakeBankDataStore {
             "SELECT id, bic, currency, amount_base, amount_atto,
                     initiation_date, settlement_date, name,
                     is_pending, is_cancelled, is_spending
-             FROM fake_transactions
+             FROM mock_transactions
              WHERE consent_id = $1
                AND account_id = $2
                AND is_pending = TRUE
@@ -388,7 +388,7 @@ impl FakeBankDataStore {
         settlement_date: Option<DateTime<Utc>>,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE fake_transactions
+            "UPDATE mock_transactions
              SET is_pending = $2, is_cancelled = $3, settlement_date = $4
              WHERE id = $1",
         )
@@ -410,7 +410,7 @@ impl FakeBankDataStore {
         account_id: Uuid,
     ) -> anyhow::Result<i64> {
         let row: Option<(i64,)> = sqlx::query_as(
-            "SELECT last_generated_hour FROM fake_generation_state
+            "SELECT last_generated_hour FROM mock_generation_state
              WHERE consent_id = $1 AND account_id = $2",
         )
         .bind(consent_id)
@@ -428,7 +428,7 @@ impl FakeBankDataStore {
         hour: i64,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO fake_generation_state (consent_id, account_id, last_generated_hour)
+            "INSERT INTO mock_generation_state (consent_id, account_id, last_generated_hour)
              VALUES ($1, $2, $3)
              ON CONFLICT (consent_id, account_id) DO UPDATE
                 SET last_generated_hour = $3",
@@ -446,7 +446,7 @@ impl FakeBankDataStore {
     /// List active (non-expired, non-revoked) consent IDs.
     pub async fn list_active_consent_ids(&self) -> anyhow::Result<Vec<Uuid>> {
         let rows: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT consent_id FROM fake_consent_state
+            "SELECT consent_id FROM mock_consent_state
              WHERE revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > NOW())",
         )
