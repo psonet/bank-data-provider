@@ -73,14 +73,3 @@ app:
             for: 10m
             labels:
               severity: warning
-
-          PodRestarting:
-            alert: true
-            annotations:
-              summary: "BDP pod restarting"
-              description: "More than 3 restarts in 15 minutes"
-            expr: >
-              increase(kube_pod_container_status_restarts_total{container=~".*bank-data-provider.*"}[15m]) > 3
-            for: 0m
-            labels:
-              severity: critical
