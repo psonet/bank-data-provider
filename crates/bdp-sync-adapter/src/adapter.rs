@@ -126,8 +126,10 @@ where
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
         let start = Instant::now();
-        let mut tracked_info = options.batch_info;
         let end_timestamp = options.end_timestamp;
+        let processing_version = options.processing_version;
+        let bank_identifier = options.bank_identifier;
+        let mut tracked_info = options.batch_info;
 
         // Load previous snapshot on first page (when seen_ids is empty).
         if tracked_info.seen_ids.is_empty() {
@@ -148,6 +150,8 @@ where
                 LoadingOptions {
                     batch_info: tracked_info.inner,
                     end_timestamp,
+                    processing_version,
+                    bank_identifier,
                 },
             )
             .await?;
@@ -273,6 +277,7 @@ mod tests {
     use chrono::Utc;
 
     use bdp_core::integration::error::DomainError;
+    use bdp_core::integration::processing_version::ProcessingVersion;
     use bdp_core::integration::transaction::{
         After, Cursor, Snapshot, SnapshotEntry, Transaction, TransactionChange, TransactionStatus,
     };
@@ -428,6 +433,8 @@ mod tests {
         LoadingOptions {
             batch_info: bi,
             end_timestamp: chrono::Utc::now(),
+            processing_version: ProcessingVersion::default(),
+            bank_identifier: None,
         }
     }
 
@@ -703,6 +710,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: Utc::now(),
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -744,6 +753,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: Utc::now(),
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -809,6 +820,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: Utc::now(),
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await

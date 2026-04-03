@@ -78,6 +78,8 @@ mod tests {
     use crate::consent::{
         ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult,
     };
+    use bdp_integration::bank_identifier::BankIdentifier;
+    use bdp_integration::processing_version::ProcessingVersion;
     use chrono::{DateTime, Utc};
     use std::future::Future;
 
@@ -120,6 +122,17 @@ mod tests {
                 &self,
                 consent_id: &str,
             ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send;
+
+            fn get_bank_identifier(
+                &self,
+                consent_id: &str,
+                account_id: &str,
+            ) -> impl Future<Output = Result<Option<BankIdentifier>, DomainError>> + Send;
+
+            fn get_processing_version(
+                &self,
+                consent_id: &str,
+            ) -> impl Future<Output = Result<ProcessingVersion, DomainError>> + Send;
 
             fn delete_consent(
                 &self,

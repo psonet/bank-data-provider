@@ -122,7 +122,7 @@ pub fn compute_id_hash(tx_id: &str) -> [u8; 32] {
 ///
 /// ```text
 /// SHA-256(
-///   id_bytes || bic_bytes || name_bytes
+///   id_bytes || bank_identifier_bytes || name_bytes
 ///   || [status: 1 byte]
 ///   || [currency: 2 bytes LE]
 ///   || [base: 8 bytes LE]
@@ -143,7 +143,7 @@ pub fn compute_id_hash(tx_id: &str) -> [u8; 32] {
 #[allow(clippy::too_many_arguments)] // mirrors Transaction::new() field list
 pub fn compute_content_hash(
     id: &str,
-    bic: &str,
+    bank_identifier: &str,
     name: &str,
     status: u8,
     currency: u16,
@@ -155,7 +155,7 @@ pub fn compute_content_hash(
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(id);
-    hasher.update(bic);
+    hasher.update(bank_identifier);
     hasher.update(name);
     hasher.update([status]);
     hasher.update(currency.to_le_bytes());

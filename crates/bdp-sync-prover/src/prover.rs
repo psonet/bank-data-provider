@@ -187,6 +187,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    use bdp_integration::processing_version::ProcessingVersion;
     use bdp_integration::transaction::{After, Transaction, TransactionChange, TransactionStatus};
     use bdp_integration::types::{Currency, Money};
     use bdp_integration::{BatchInfo, ChangeBatch};
@@ -330,6 +331,8 @@ mod tests {
         LoadingOptions {
             batch_info: TestBatchInfo,
             end_timestamp: Utc::now(),
+            processing_version: ProcessingVersion::default(),
+            bank_identifier: None,
         }
     }
 
@@ -559,6 +562,8 @@ mod tests {
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                processing_version: ProcessingVersion::default(),
+                bank_identifier: None,
             },
         )
         .await
@@ -606,6 +611,8 @@ mod tests {
             LoadingOptions {
                 batch_info: TestBatchInfo,
                 end_timestamp: Utc::now(),
+                processing_version: ProcessingVersion::default(),
+                bank_identifier: None,
             },
         )
         .await
@@ -650,6 +657,8 @@ mod tests {
             LoadingOptions {
                 batch_info: TestBatchInfo,
                 end_timestamp: Utc::now(),
+                processing_version: ProcessingVersion::default(),
+                bank_identifier: None,
             },
         )
         .await

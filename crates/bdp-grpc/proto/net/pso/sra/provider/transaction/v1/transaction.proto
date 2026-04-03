@@ -34,11 +34,11 @@ message Transaction {
   // The status of the transaction. This will be either POSTED or PENDING.
   TransactionStatus status = 5;
 
-  // Bank Identifier Code (ISO 9362) of the originating institution.
+  // Bank identifier string (scheme-prefixed, e.g. "bic:NWBKGB2L").
   // The transaction processor uses this field (along with amount,
   // currency, and datetime) to compute the fingerprint for cross-SRA
   // deduplication.
-  string bic = 6;
+  string bank_identifier = 6;
 
   // The transaction amount and currency.
   // Positive values when money moves out of the account; negative values when money moves in.

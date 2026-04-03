@@ -30,7 +30,9 @@ use bdp_core::account::Account;
 use bdp_core::consent::{
     ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult, ConsentRefreshResult,
 };
+use bdp_core::integration::bank_identifier::BankIdentifierScheme;
 use bdp_core::integration::error::DomainError;
+use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::transaction::{Transaction, TransactionStatus};
 use bdp_core::integration::types::{Currency, Money};
 use bdp_core::integration::{
@@ -213,6 +215,8 @@ impl ConsentIntegration for MockIntegration {
             authorization_url_expires_at: Some(authorization_url_expires_at),
             features: vec![],
             provider_ref: None,
+            processing_version: ProcessingVersion::current(),
+            bank_identifier_scheme: Some(BankIdentifierScheme::Bic),
         };
 
         let provider_data = MockProviderData {
@@ -523,7 +527,7 @@ fn map_to_domain_transaction(
 
     Ok(Transaction::new(
         tx.id.to_string(),
-        tx.bic.clone(),
+        tx.bank_identifier.clone(),
         money,
         tx.initiation_date,
         tx.settlement_date,
@@ -553,7 +557,7 @@ mod tests {
     fn test_domain_mapping_posted() {
         let tx = SerializableTransaction {
             id: Uuid::now_v7(),
-            bic: "MOCKGB2L".to_string(),
+            bank_identifier: "bic:MOCKGB2L".to_string(),
             currency: "GBP".to_string(),
             amount_base: 42,
             amount_atto: 500_000_000_000_000_000,
@@ -572,7 +576,7 @@ mod tests {
     fn test_domain_mapping_pending() {
         let tx = SerializableTransaction {
             id: Uuid::now_v7(),
-            bic: "MOCKGB2L".to_string(),
+            bank_identifier: "bic:MOCKGB2L".to_string(),
             currency: "GBP".to_string(),
             amount_base: 10,
             amount_atto: 0,
@@ -591,7 +595,7 @@ mod tests {
     fn test_domain_mapping_cancelled() {
         let tx = SerializableTransaction {
             id: Uuid::now_v7(),
-            bic: "MOCKGB2L".to_string(),
+            bank_identifier: "bic:MOCKGB2L".to_string(),
             currency: "GBP".to_string(),
             amount_base: 5,
             amount_atto: 0,

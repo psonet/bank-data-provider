@@ -237,6 +237,7 @@ async fn main() {
         config.callback_url.clone(),
         config.mutability.clone(),
         Arc::clone(&metrics),
+        config.bank_identifier_scheme,
     ));
 
     info!(

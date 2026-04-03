@@ -95,4 +95,24 @@ pub trait ConsentIntegration: Send + Sync {
     ) -> impl Future<Output = Result<(), DomainError>> + Send {
         self.revoke(provider_data)
     }
+
+    /// Resolve the bank identifier value for a given consent and account.
+    ///
+    /// `bank_id` is the SRA bank identifier (config key, e.g. the BIC for
+    /// Yapily). Providers use this plus provider data to determine the value.
+    /// This may involve calling the provider API (e.g. loading account
+    /// details to extract IBAN and derive BIC).
+    ///
+    /// # Default Implementation
+    ///
+    /// Returns `Ok(None)`. Providers that support bank identifier resolution
+    /// override this.
+    fn resolve_bank_identifier(
+        &self,
+        _provider_data: &Self::ProviderData,
+        _bank_id: &str,
+        _account_id: &str,
+    ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send {
+        std::future::ready(Ok(None))
+    }
 }

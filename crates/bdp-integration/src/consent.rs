@@ -7,7 +7,9 @@ use std::future::Future;
 
 use chrono::{DateTime, Utc};
 
+use crate::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use crate::error::DomainError;
+use crate::processing_version::ProcessingVersion;
 
 // ── Domain types ────────────────────────────────────────────────────────────
 
@@ -75,6 +77,11 @@ pub struct ConsentInitResult {
     /// mapping so that callback/webhook handlers can locate the consent
     /// without a full scan. E.g. Yapily's `consent_request_id`.
     pub provider_ref: Option<String>,
+    /// Processing version for this consent. Controls behavioral changes
+    /// in the sync pipeline (e.g. bank identifier hash format).
+    pub processing_version: ProcessingVersion,
+    /// Bank identifier scheme configured for this consent's deployment.
+    pub bank_identifier_scheme: Option<BankIdentifierScheme>,
 }
 
 /// Full consent information, returned by `get_consent`.
@@ -93,6 +100,8 @@ pub struct ConsentInfo {
     pub features: Vec<ConsentFeature>,
     /// Consent expiration timestamp, if known.
     pub expires_at: Option<DateTime<Utc>>,
+    /// Bank identifier scheme configured for this consent.
+    pub bank_identifier_scheme: Option<BankIdentifierScheme>,
 }
 
 /// Result of a successful consent recovery (reauthorization).
@@ -213,6 +222,16 @@ pub struct ConsentRecord<D: Clone> {
     pub created_at: DateTime<Utc>,
     /// When this consent was last updated.
     pub updated_at: DateTime<Utc>,
+    /// Processing version controlling behavioral changes in the pipeline.
+    /// Legacy records without this field deserialize to `V0`.
+    /// MUST remain after `updated_at` — bincode is positional, so appending
+    /// new fields at the end preserves backward compatibility with old records.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub processing_version: ProcessingVersion,
+    /// Bank identifier scheme configured for this consent's deployment.
+    /// `None` for legacy consents that predate multi-scheme support.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bank_identifier_scheme: Option<BankIdentifierScheme>,
 }
 
 // ── ConsentOperations trait ─────────────────────────────────────────────────
@@ -256,6 +275,24 @@ pub trait ConsentOperations: Send + Sync {
         &self,
         consent_id: &str,
     ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send;
+
+    /// Resolve the bank identifier for a specific account under a consent.
+    ///
+    /// Returns `None` for legacy consents (V0) or when the provider does
+    /// not support bank identifier resolution.
+    fn get_bank_identifier(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+    ) -> impl Future<Output = Result<Option<BankIdentifier>, DomainError>> + Send;
+
+    /// Retrieve the processing version for a consent.
+    ///
+    /// Returns `ProcessingVersion::V0` for legacy consents.
+    fn get_processing_version(
+        &self,
+        consent_id: &str,
+    ) -> impl Future<Output = Result<ProcessingVersion, DomainError>> + Send;
 
     /// Extend a consent's reconfirmation deadline.
     ///

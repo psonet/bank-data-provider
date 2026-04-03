@@ -116,7 +116,7 @@ fn domain_tx_to_proto(tx: &DomainTransaction) -> ProtoTransaction {
 
     ProtoTransaction {
         id: tx.id.clone().into(),
-        bic: tx.bic.clone().into(),
+        bank_identifier: tx.bank_identifier.clone().into(),
         name: tx.name.clone().into(),
         initialization_timestamp,
         settlement_timestamp,

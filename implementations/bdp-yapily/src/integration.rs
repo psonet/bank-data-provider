@@ -24,6 +24,8 @@ use bdp_core::account::Account;
 use bdp_core::consent::{
     ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult, ConsentRefreshResult,
 };
+use bdp_core::integration::bank_identifier::BankIdentifierScheme;
+use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::{
     error::DomainError, transaction::After, AccountIntegration, BatchLoadingState,
     ConsentIntegration, DataBatch, LoadingOptions, TransactionIntegration,
@@ -140,17 +142,21 @@ pub struct YapilyIntegration {
     mutability_config: MutabilityConfig,
     /// Shared metrics collector for provider-level instrumentation.
     metrics: Arc<Metrics>,
+    /// Bank identifier scheme for this deployment.
+    bank_identifier_scheme: BankIdentifierScheme,
 }
 
 impl YapilyIntegration {
     /// Create a new Yapily integration with the given API client, institution
-    /// mapping, callback URL, mutability config, and metrics collector.
+    /// mapping, callback URL, mutability config, metrics collector, and bank
+    /// identifier scheme.
     pub fn new(
         client: Arc<YapilyClient>,
         institution_mapping: Arc<InstitutionMapping>,
         callback_url: String,
         mutability_config: MutabilityConfig,
         metrics: Arc<Metrics>,
+        bank_identifier_scheme: BankIdentifierScheme,
     ) -> Self {
         Self {
             client,
@@ -158,6 +164,7 @@ impl YapilyIntegration {
             callback_url,
             mutability_config,
             metrics,
+            bank_identifier_scheme,
         }
     }
 }
@@ -473,6 +480,8 @@ impl ConsentIntegration for YapilyIntegration {
             authorization_url_expires_at,
             features,
             provider_ref: Some(hosted_result.consent_request_id.to_string()),
+            processing_version: ProcessingVersion::current(),
+            bank_identifier_scheme: Some(self.bank_identifier_scheme),
         };
 
         let provider_data = YapilyProviderData {
@@ -683,6 +692,91 @@ impl ConsentIntegration for YapilyIntegration {
 
         Ok((domain_result, updated))
     }
+
+    async fn resolve_bank_identifier(
+        &self,
+        provider_data: &Self::ProviderData,
+        bank_id: &str,
+        account_id: &str,
+    ) -> Result<Option<String>, DomainError> {
+        if bank_id.is_empty() {
+            return Ok(None);
+        }
+
+        // If the scheme is BIC and the account has an IBAN, extract the
+        // country code from the IBAN to verify it matches the institution's
+        // country. The bank_id (config key) is the BIC.
+        let consent_token = match &provider_data.consent_token {
+            Some(t) => t,
+            None => return Ok(Some(bank_id.to_string())),
+        };
+
+        let account = self
+            .client
+            .get_account(account_id, consent_token)
+            .await
+            .map_err(|e| {
+                warn!(account_id, error = %e, "Failed to load account for bank identifier resolution");
+                DomainError::ProviderError {
+                    message: format!("Failed to load account {account_id}: {e}"),
+                }
+            })?;
+
+        // Find the IBAN in account identifications
+        let iban_str = account
+            .identifications
+            .iter()
+            .find(|id| id.identification_type == "Iban")
+            .map(|id| &id.identification);
+
+        let iban_str = match iban_str {
+            Some(s) => s,
+            None => {
+                debug!(account_id, "No IBAN found for account, using bank_id as BIC");
+                return Ok(Some(bank_id.to_string()));
+            }
+        };
+
+        // Parse IBAN and extract country code and bank identifier
+        match iban_str.parse::<iban::Iban>() {
+            Ok(iban) => {
+                let country_code = iban.country_code();
+                let bban = iban.bban();
+                let bank_id_part = bban.bank_identifier();
+                let branch_id_part = bban.branch_identifier();
+
+                // TODO: add mapping to the BIC from the bank_id_part / branch_id_part from BBAN
+                info!(
+                    account_id,
+                    iban = %iban_str,
+                    country_code,
+                    bank_identifier = bank_id_part.unwrap_or("N/A"),
+                    branch_identifier = branch_id_part.unwrap_or("N/A"),
+                    "Resolved IBAN for bank identifier",
+                );
+
+                // Look up institution entry to check if the IBAN country matches
+                let entry = self.institution_mapping.resolve(bank_id);
+                if let Some(entry) = entry {
+                    if entry.country_code != country_code {
+                        info!(
+                            account_id,
+                            bank_id,
+                            iban_country = country_code,
+                            institution_country = %entry.country_code,
+                            "IBAN country differs from institution country, using bank_id as BIC",
+                        );
+                    }
+                }
+                // bank_id is the BIC regardless of country mismatch
+                Ok(Some(bank_id.to_string()))
+            }
+            Err(e) => {
+                warn!(account_id, iban = %iban_str, error = %e, "Failed to parse IBAN");
+                Ok(Some(bank_id.to_string()))
+            }
+        }
+    }
 }
 
 // ── TransactionIntegration trait implementation ──────────────────────────────
@@ -702,6 +796,15 @@ impl TransactionIntegration for YapilyIntegration {
         consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<DataBatch<YapilyBatchInfo, Self::Summary>, DomainError> {
+        let bank_identifier = match options.processing_version {
+            ProcessingVersion::V0 => String::new(),
+            ProcessingVersion::V1 => options
+                .bank_identifier
+                .as_ref()
+                .map(|bi| bi.to_wire_string())
+                .unwrap_or_default()
+        };
+
         let (batch_info, end_timestamp) = (options.batch_info, options.end_timestamp);
 
         let offset = batch_info.offset;
@@ -846,7 +949,7 @@ impl TransactionIntegration for YapilyIntegration {
         let domain_transactions: Vec<bdp_core::integration::transaction::Transaction> =
             transactions
                 .iter()
-                .filter_map(|tx| match api_to_domain(tx) {
+                .filter_map(|tx| match api_to_domain(tx, &bank_identifier) {
                     Ok(domain_tx) => Some(domain_tx),
                     Err(e) => {
                         skipped_count += 1;
@@ -1180,6 +1283,7 @@ mod tests {
             callback_url,
             MutabilityConfig::default(),
             metrics.clone(),
+            BankIdentifierScheme::Bic,
         ));
         let consent_service = Arc::new(ConsentServiceOrchestrator::new(
             integration.clone(),
@@ -1318,7 +1422,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -1365,7 +1471,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now() - chrono::Duration::seconds(600),
             updated_at: Utc::now() - chrono::Duration::seconds(600),
             features: vec![],
@@ -1429,7 +1537,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -1488,7 +1598,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -1610,7 +1722,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -1654,7 +1768,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -2151,7 +2267,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -2198,7 +2316,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -2250,7 +2370,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -2310,7 +2432,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -2368,7 +2492,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -2419,7 +2545,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
@@ -2519,7 +2647,9 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-            },
+                },
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],

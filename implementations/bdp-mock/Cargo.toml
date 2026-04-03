@@ -70,6 +70,9 @@ thiserror.workspace = true
 # Persistence — PostgreSQL for bank data
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "runtime-tokio-rustls", "chrono", "uuid"] }
 
+# IBAN generation / validation
+iban = { version = "0.2", features = ["rand_0_9"] }
+
 # Fake data generation
 fake = { version = "4", features = ["chrono", "uuid"] }
 rand = "0.9"

@@ -143,6 +143,9 @@ where
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
         let start = Instant::now();
+        let end_timestamp = options.end_timestamp;
+        let processing_version = options.processing_version;
+        let bank_identifier = options.bank_identifier;
         let mut commitment_info = options.batch_info;
 
         // Lazy-initialise tree on first call, loading from cursor-keyed store.
@@ -186,7 +189,9 @@ where
                 consent_token,
                 LoadingOptions {
                     batch_info: commitment_info.inner,
-                    end_timestamp: options.end_timestamp,
+                    end_timestamp,
+                    processing_version,
+                    bank_identifier,
                 },
             )
             .await?;

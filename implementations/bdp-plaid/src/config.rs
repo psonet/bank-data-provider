@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use bdp_grpc::config::GrpcServerConfig;
+use bdp_integration::bank_identifier::BankIdentifierScheme;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
@@ -297,6 +298,12 @@ pub struct PlaidConfig {
     #[serde(default)]
     pub institution_mapping: HashMap<String, InstitutionMappingEntry>,
 
+    /// Bank identifier scheme for this deployment.
+    ///
+    /// Determines how bank identifiers are resolved for transactions.
+    /// Set in `resources/default.conf` (Plaid defaults to `aba`).
+    pub bank_identifier_scheme: BankIdentifierScheme,
+
     /// Management HTTP interface configuration (metrics + health).
     ///
     /// # HOCON
@@ -539,6 +546,7 @@ mod tests {
             webhook_url: webhook_url.map(String::from),
             consent: ConsentConfig::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: ManagementConfig::default(),
         }
     }
@@ -607,6 +615,7 @@ mod tests {
             webhook_url: None,
             consent: ConsentConfig::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: ManagementConfig::default(),
         };
 

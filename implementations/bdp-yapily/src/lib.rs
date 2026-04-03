@@ -72,7 +72,10 @@ impl BatchInfo for YapilyBatchInfo {
 /// - `date` → `initiation_date`
 /// - `status` (Booked/Pending) → domain `TransactionStatus`
 /// - `amount` → split into `amount_base` and `amount_atto`
-pub(crate) fn api_to_domain(tx: &client::Transaction) -> anyhow::Result<Transaction> {
+pub(crate) fn api_to_domain(
+    tx: &client::Transaction,
+    bank_identifier: &str,
+) -> anyhow::Result<Transaction> {
     let status = match tx.status {
         client::TransactionStatus::Booked => TransactionStatus::TransactionStatusPosted,
         client::TransactionStatus::Pending => TransactionStatus::TransactionStatusPending,
@@ -82,7 +85,7 @@ pub(crate) fn api_to_domain(tx: &client::Transaction) -> anyhow::Result<Transact
 
     Ok(Transaction::new(
         tx.id.clone(),
-        String::new(),
+        bank_identifier.to_string(),
         amount,
         tx.date,
         tx.booking_date_time,
@@ -104,6 +107,7 @@ mod tests {
     use crate::cursor::CursorState;
     use crate::integration::InstitutionMapping;
     use bdp_core::integration::{
+        bank_identifier::BankIdentifierScheme, processing_version::ProcessingVersion,
         transaction::After, types::Currency, BatchLoadingState, LoadingOptions,
         TransactionIntegration,
     };
@@ -129,6 +133,7 @@ mod tests {
             callback_url,
             config::MutabilityConfig::default(),
             metrics,
+            BankIdentifierScheme::Bic,
         )
     }
 
@@ -379,6 +384,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -475,6 +482,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -498,6 +507,8 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -541,6 +552,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -637,6 +650,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -681,6 +696,8 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -747,6 +764,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: new_end,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -785,6 +804,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await;
@@ -836,6 +857,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await;
@@ -868,7 +891,7 @@ mod tests {
             inner: Default::default(),
         };
 
-        let domain = api_to_domain(&tx).unwrap();
+        let domain = api_to_domain(&tx, "").unwrap();
 
         assert_eq!(domain.id, "tx-123");
         assert_eq!(domain.amount.base, 42);
@@ -898,7 +921,7 @@ mod tests {
             inner: Default::default(),
         };
 
-        let domain = api_to_domain(&tx).unwrap();
+        let domain = api_to_domain(&tx, "").unwrap();
 
         assert_eq!(domain.id, "tx-pending");
         assert_eq!(domain.amount.base, 99);
@@ -938,6 +961,7 @@ mod tests {
                 immutable_after_days,
             },
             metrics,
+            BankIdentifierScheme::Bic,
         )
     }
 
@@ -997,6 +1021,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -1067,6 +1093,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -1126,6 +1154,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -1177,6 +1207,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -1288,6 +1320,8 @@ mod tests {
                     LoadingOptions {
                         batch_info: current_batch_info,
                         end_timestamp,
+                        processing_version: ProcessingVersion::default(),
+                        bank_identifier: None,
                     },
                 )
                 .await
@@ -1377,6 +1411,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -1401,6 +1437,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -1425,6 +1463,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -1511,6 +1551,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: new_end,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -1536,6 +1578,8 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp: new_end,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
