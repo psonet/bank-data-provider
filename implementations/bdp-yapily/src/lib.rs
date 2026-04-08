@@ -1235,7 +1235,7 @@ mod tests {
             Some(5),
         );
         // Page 1 must use from=2024-01-01, offset=0
-        mock_transactions_with_from(&server, account_id, consent_id, 0, "2024-01-01", page1).await;
+        mock_transactions_with_from(&server, account_id, consent_id, 0, "2024-01-01T00:00:00.000Z", page1).await;
 
         // Page 2: 2 txns, final page
         //   tx-4, tx-5: BOOKED + Immutable — no new mutable transactions
@@ -1264,7 +1264,7 @@ mod tests {
         // Page 2 must ALSO use from=2024-01-01, offset=3
         // With the bug, this would be from=2024-01-15 (oldest_mutable_transaction_date)
         // causing a wiremock mismatch and API error.
-        mock_transactions_with_from(&server, account_id, consent_id, 3, "2024-01-01", page2).await;
+        mock_transactions_with_from(&server, account_id, consent_id, 3, "2024-01-01T00:00:00.000Z", page2).await;
 
         let provider = mock_integration(&server);
 
