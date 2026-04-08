@@ -147,14 +147,14 @@ impl Metrics {
         // Adapter stage
         let adapter_batches_total = Counter::default();
         registry.register(
-            "adapter_batches_total",
+            "adapter_batches",
             "Total batches processed by snapshot adapter",
             adapter_batches_total.clone(),
         );
 
         let adapter_changes_total = Family::<ChangeTypeLabel, Counter>::default();
         registry.register(
-            "adapter_changes_total",
+            "adapter_changes",
             "Total changes processed, broken down by type",
             adapter_changes_total.clone(),
         );
@@ -169,14 +169,14 @@ impl Metrics {
         // Commitment stage
         let commitment_batches_total = Counter::default();
         registry.register(
-            "commitment_batches_total",
+            "commitment_batches",
             "Total batches with commitment proofs",
             commitment_batches_total.clone(),
         );
 
         let commitment_roots_transitions_total = Counter::default();
         registry.register(
-            "commitment_roots_transitions_total",
+            "commitment_roots_transitions",
             "Commitment root state transitions",
             commitment_roots_transitions_total.clone(),
         );
@@ -198,7 +198,7 @@ impl Metrics {
         // Prover stage
         let prover_signatures_total = Counter::default();
         registry.register(
-            "prover_signatures_total",
+            "prover_signatures",
             "Ed25519 signatures generated",
             prover_signatures_total.clone(),
         );
@@ -213,7 +213,7 @@ impl Metrics {
 
         let prover_attestations_total = Family::<OutcomeLabel, Counter>::default();
         registry.register(
-            "prover_attestations_total",
+            "prover_attestations",
             "Attestation report outcomes",
             prover_attestations_total.clone(),
         );
@@ -229,21 +229,21 @@ impl Metrics {
         // Orchestrator stage
         let orchestrator_syncs_total = Counter::default();
         registry.register(
-            "orchestrator_syncs_total",
+            "orchestrator_syncs",
             "Total sync sessions initiated",
             orchestrator_syncs_total.clone(),
         );
 
         let orchestrator_transactions_total = Counter::default();
         registry.register(
-            "orchestrator_transactions_total",
+            "orchestrator_transactions",
             "Total transaction changes streamed",
             orchestrator_transactions_total.clone(),
         );
 
         let orchestrator_auth_total = Family::<OutcomeLabel, Counter>::default();
         registry.register(
-            "orchestrator_auth_total",
+            "orchestrator_auth",
             "Auth resolution outcomes",
             orchestrator_auth_total.clone(),
         );
@@ -258,7 +258,7 @@ impl Metrics {
         // Provider metrics
         let provider_api_calls_total = Family::<ProviderOpLabel, Counter>::default();
         registry.register(
-            "provider_api_calls_total",
+            "provider_api_calls",
             "API calls by provider and operation",
             provider_api_calls_total.clone(),
         );
@@ -275,14 +275,14 @@ impl Metrics {
 
         let provider_auth_failures_total = Family::<ProviderReasonLabel, Counter>::default();
         registry.register(
-            "provider_auth_failures_total",
+            "provider_auth_failures",
             "Auth failures by provider and reason",
             provider_auth_failures_total.clone(),
         );
 
         let provider_cursor_transitions_total = Counter::default();
         registry.register(
-            "provider_cursor_transitions_total",
+            "provider_cursor_transitions",
             "Cursor state transitions",
             provider_cursor_transitions_total.clone(),
         );
@@ -290,7 +290,7 @@ impl Metrics {
         // Consent service metrics
         let consent_extend_total = Counter::default();
         registry.register(
-            "consent_extend_total",
+            "consent_extend",
             "Total extend consent attempts",
             consent_extend_total.clone(),
         );
@@ -304,7 +304,7 @@ impl Metrics {
 
         let consent_extend_failures_total = Family::<ReasonLabel, Counter>::default();
         registry.register(
-            "consent_extend_failures_total",
+            "consent_extend_failures",
             "Failures in extend consent operation by reason",
             consent_extend_failures_total.clone(),
         );
@@ -347,7 +347,7 @@ impl Metrics {
 
         let process_cpu_seconds_total = Counter::default();
         registry.register(
-            "process_cpu_seconds_total",
+            "process_cpu_seconds",
             "CPU time consumed by process in seconds",
             process_cpu_seconds_total.clone(),
         );
@@ -556,6 +556,10 @@ mod tests {
             .expect("encode should succeed");
 
         assert!(buf.contains("adapter_batches_total"));
+        assert!(
+            !buf.contains("_total_total"),
+            "counter names must not have duplicated _total suffix"
+        );
     }
 
     // ── Phase 1 Tests: Consent Extend Metrics ────────────────────────────
