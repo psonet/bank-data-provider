@@ -294,8 +294,8 @@ impl YapilyClient {
         T: AsRef<str>,
         Id: AsRef<str> + std::fmt::Debug,
     {
-        let from_str = options.from.map(|d| d.format("%Y-%m-%d").to_string());
-        let before_str = options.before.map(|d| d.format("%Y-%m-%d").to_string());
+        let from_str = options.from.map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+        let before_str = options.before.map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
         let limit = options.limit.or(Some(DEFAULT_PAGE_LIMIT));
 
         let response = self
