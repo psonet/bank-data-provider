@@ -37,7 +37,11 @@ pub enum YapilyError {
     ConsentTypeInvalid { message: String },
     /// Any other API or communication error.
     #[error("{message}")]
-    Api { message: String },
+    Api {
+        message: String,
+        /// HTTP status code from the provider response, if available.
+        http_status: Option<u16>,
+    },
 }
 
 // ── Consent-related types ────────────────────────────────────────────────────
@@ -330,6 +334,7 @@ impl YapilyClient {
                 }
                 YapilyError::Api {
                     message: format!("Yapily list transactions error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
 
@@ -369,12 +374,14 @@ impl YapilyClient {
             }
             YapilyError::Api {
                 message: format!("Yapily create user error: {e}"),
+                http_status: e.status().map(|s| s.as_u16()),
             }
         })?;
 
         let user = response.into_inner();
         let uuid = user.uuid.ok_or_else(|| YapilyError::Api {
             message: "Yapily user response missing uuid".into(),
+            http_status: None,
         })?;
         let application_user_id = user
             .application_user_id
@@ -428,19 +435,23 @@ impl YapilyClient {
                 }
                 YapilyError::Api {
                     message: format!("Yapily account auth request error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
 
         let data = response.into_inner().data.ok_or_else(|| YapilyError::Api {
             message: "Yapily auth response missing data".into(),
+            http_status: None,
         })?;
 
         let consent_id = data.id.ok_or_else(|| YapilyError::Api {
             message: "Yapily auth response missing consent id".into(),
+            http_status: None,
         })?;
 
         let authorization_url = data.authorisation_url.ok_or_else(|| YapilyError::Api {
             message: "Yapily auth response missing authorisation_url".into(),
+            http_status: None,
         })?;
 
         Ok(AuthorizationResult {
@@ -496,23 +507,28 @@ impl YapilyClient {
                 }
                 YapilyError::Api {
                     message: format!("Yapily hosted consent request error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
 
         let data = response.into_inner().data.ok_or_else(|| YapilyError::Api {
             message: "Yapily hosted consent response missing data".into(),
+            http_status: None,
         })?;
 
         let consent_request_id = data.consent_request_id.ok_or_else(|| YapilyError::Api {
             message: "Yapily hosted consent response missing consent_request_id".into(),
+            http_status: None,
         })?;
 
         let user_id = data.user_id.ok_or_else(|| YapilyError::Api {
             message: "Yapily hosted consent response missing user_id".into(),
+            http_status: None,
         })?;
 
         let hosted_url = data.hosted_url.ok_or_else(|| YapilyError::Api {
             message: "Yapily hosted consent response missing hosted_url".into(),
+            http_status: None,
         })?;
 
         Ok(HostedConsentResult {
@@ -549,11 +565,13 @@ impl YapilyClient {
                 }
                 YapilyError::Api {
                     message: format!("Yapily get hosted consent request error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
 
         let data = response.into_inner().data.ok_or_else(|| YapilyError::Api {
             message: "Yapily hosted consent request response missing data".into(),
+            http_status: None,
         })?;
 
         let latest_phase = data
@@ -586,6 +604,7 @@ impl YapilyClient {
             }
             YapilyError::Api {
                 message: format!("Yapily list institutions error: {e}"),
+                http_status: e.status().map(|s| s.as_u16()),
             }
         })?;
 
@@ -639,6 +658,7 @@ impl YapilyClient {
                 }
                 YapilyError::Api {
                     message: format!("Yapily list accounts error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
 
@@ -670,6 +690,7 @@ impl YapilyClient {
                 }
                 YapilyError::Api {
                     message: format!("Yapily delete consent error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
 
@@ -702,11 +723,13 @@ impl YapilyClient {
                 }
                 YapilyError::Api {
                     message: format!("Yapily get consent error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
 
         let consent = response.into_inner().data.ok_or_else(|| YapilyError::Api {
             message: "Yapily consent response missing data".into(),
+            http_status: None,
         })?;
 
         Ok(YapilyConsentDetails {
@@ -737,6 +760,7 @@ impl YapilyClient {
         let consent_uuid =
             uuid::Uuid::parse_str(yapily_consent_id).map_err(|e| YapilyError::Api {
                 message: format!("Invalid yapily_consent_id UUID: {e}"),
+                http_status: None,
             })?;
 
         let body = types::ExtendConsentRequest {
@@ -774,11 +798,13 @@ impl YapilyClient {
                 }
                 YapilyError::Api {
                     message: format!("Yapily extend consent error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
 
         let data = response.into_inner().data.ok_or_else(|| YapilyError::Api {
             message: "Yapily extend consent response missing data".into(),
+            http_status: None,
         })?;
 
         Ok(YapilyExtendResult {
@@ -809,6 +835,7 @@ impl YapilyClient {
             .await
             .map_err(|e| YapilyError::Api {
                 message: format!("Yapily reauthorize request failed: {e}"),
+                http_status: e.status().map(|s| s.as_u16()),
             })?;
 
         let status = response.status();
@@ -821,15 +848,18 @@ impl YapilyClient {
             let body = response.text().await.unwrap_or_default();
             return Err(YapilyError::Api {
                 message: format!("Yapily reauthorize failed ({status}): {body}"),
+                http_status: Some(status.as_u16()),
             });
         }
 
         let body: serde_json::Value = response.json().await.map_err(|e| YapilyError::Api {
             message: format!("Failed to parse Yapily reauthorize response: {e}"),
+            http_status: None,
         })?;
 
         let data = body.get("data").ok_or_else(|| YapilyError::Api {
             message: "Yapily reauthorize response missing data".into(),
+            http_status: None,
         })?;
 
         let authorization_url = data
@@ -837,6 +867,7 @@ impl YapilyClient {
             .and_then(|v| v.as_str())
             .ok_or_else(|| YapilyError::Api {
                 message: "Yapily reauthorize response missing authorisationUrl".into(),
+                http_status: None,
             })?
             .to_string();
 
