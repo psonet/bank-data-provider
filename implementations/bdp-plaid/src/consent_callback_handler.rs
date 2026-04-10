@@ -104,6 +104,7 @@ pub struct PlaidCallbackHandler<S> {
     client: Arc<PlaidClient>,
     store: Arc<S>,
     institution_mapping: Arc<InstitutionMapping>,
+    default_consent_expiration_days: u64,
 }
 
 impl<S> PlaidCallbackHandler<S>
@@ -115,11 +116,13 @@ where
         client: Arc<PlaidClient>,
         store: Arc<S>,
         institution_mapping: Arc<InstitutionMapping>,
+        default_consent_expiration_days: u64,
     ) -> Self {
         Self {
             client,
             store,
             institution_mapping,
+            default_consent_expiration_days,
         }
     }
 
@@ -261,6 +264,26 @@ where
 
         record.provider_data.available_account_ids =
             metadata.accounts.iter().map(|a| a.id.clone()).collect();
+
+        // 3b. Fetch consent expiration from Plaid.
+        //     Some institutions (mostly European) return a concrete expiration;
+        //     when absent we fall back to the configured default.
+        let item_response =
+            self.client
+                .item_get(&access_token)
+                .await
+                .map_err(|e| DomainError::ProviderError {
+                    message: format!("Failed to get item details: {e}"),
+                })?;
+
+        record.expires_at = Some(
+            item_response
+                .item
+                .consent_expiration_time
+                .unwrap_or_else(|| {
+                    Utc::now() + chrono::Duration::days(self.default_consent_expiration_days as i64)
+                }),
+        );
 
         // 4. Mark as Authorized and record reconfirmation timestamp.
         let consent_id = record.consent_id.clone();
@@ -471,6 +494,29 @@ mod tests {
             .await;
     }
 
+    const TEST_EXPIRATION_DAYS: u64 = 180;
+
+    /// Mount a /item/get mock returning the given consent_expiration_time.
+    async fn mount_item_get(server: &MockServer, consent_expiration_time: serde_json::Value) {
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "item": {
+                    "item_id": "item-sandbox-123",
+                    "institution_id": "ins_3",
+                    "error": null,
+                    "available_products": [],
+                    "billed_products": ["transactions"],
+                    "update_type": "background",
+                    "consent_expiration_time": consent_expiration_time,
+                    "webhook": null
+                },
+                "request_id": "req-789"
+            })))
+            .mount(server)
+            .await;
+    }
+
     /// Build an institution mapping from a list of (BIC, institution_id) pairs.
     fn make_mapping(entries: &[(&str, &str)]) -> Arc<InstitutionMapping> {
         let mut map = HashMap::new();
@@ -493,6 +539,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_link_token_get(&server, "ins_3").await;
         mount_exchange(&server).await;
+        mount_item_get(&server, serde_json::Value::Null).await;
 
         let store = Arc::new(make_store());
         let record = make_pending_record("consent-1", Some("DEUTDEFF"));
@@ -503,7 +550,8 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
 
-        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        let handler =
+            PlaidCallbackHandler::new(client, store.clone(), mapping, TEST_EXPIRATION_DAYS);
         let result = handler.process_callback("consent-1").await.unwrap();
 
         assert_eq!(result.consent_id, "consent-1");
@@ -541,6 +589,7 @@ mod tests {
         // but the client initialized with BIC "DEUTDEFF" (mapped to ins_3).
         mount_link_token_get(&server, "ins_5").await;
         mount_exchange(&server).await;
+        mount_item_get(&server, serde_json::Value::Null).await;
 
         let store = Arc::new(make_store());
         let record = make_pending_record("consent-mismatch", Some("DEUTDEFF"));
@@ -551,7 +600,8 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let mapping = make_mapping(&[("DEUTDEFF", "ins_3"), ("COBADEFF", "ins_5")]);
 
-        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        let handler =
+            PlaidCallbackHandler::new(client, store.clone(), mapping, TEST_EXPIRATION_DAYS);
         let result = handler.process_callback("consent-mismatch").await.unwrap();
 
         assert_eq!(result.consent_id, "consent-mismatch");
@@ -604,7 +654,8 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
 
-        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        let handler =
+            PlaidCallbackHandler::new(client, store.clone(), mapping, TEST_EXPIRATION_DAYS);
         let result = handler
             .process_callback("consent-unknown-inst")
             .await
@@ -657,7 +708,7 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let mapping = make_mapping(&[]);
 
-        let handler = PlaidCallbackHandler::new(client, store, mapping);
+        let handler = PlaidCallbackHandler::new(client, store, mapping, TEST_EXPIRATION_DAYS);
         let result = handler.process_callback("nonexistent-consent").await;
 
         assert!(result.is_err());
@@ -708,7 +759,7 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let mapping = make_mapping(&[]);
 
-        let handler = PlaidCallbackHandler::new(client, store, mapping);
+        let handler = PlaidCallbackHandler::new(client, store, mapping, TEST_EXPIRATION_DAYS);
         let result = handler.process_callback("consent-abandoned").await.unwrap();
 
         assert!(
@@ -725,6 +776,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_link_token_get(&server, "ins_3").await;
         mount_exchange(&server).await;
+        mount_item_get(&server, serde_json::Value::Null).await;
 
         let store = Arc::new(make_store());
         let record = make_pending_record("consent-clear-token", Some("DEUTDEFF"));
@@ -735,7 +787,8 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
 
-        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        let handler =
+            PlaidCallbackHandler::new(client, store.clone(), mapping, TEST_EXPIRATION_DAYS);
         handler
             .process_callback("consent-clear-token")
             .await
@@ -759,6 +812,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_link_token_get(&server, "ins_3").await;
         mount_exchange(&server).await;
+        mount_item_get(&server, serde_json::Value::Null).await;
 
         let store = Arc::new(make_store());
         let record = make_pending_record("consent-accounts", Some("DEUTDEFF"));
@@ -769,11 +823,116 @@ mod tests {
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
 
-        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping);
+        let handler =
+            PlaidCallbackHandler::new(client, store.clone(), mapping, TEST_EXPIRATION_DAYS);
         handler.process_callback("consent-accounts").await.unwrap();
 
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-accounts").await.unwrap().unwrap();
         assert_eq!(updated.provider_data.available_account_ids, vec!["acct-1"]);
+    }
+
+    // ── Consent expiration ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_callback_sets_default_expires_at() {
+        let server = MockServer::start().await;
+        mount_link_token_get(&server, "ins_3").await;
+        mount_exchange(&server).await;
+        mount_item_get(&server, serde_json::Value::Null).await;
+
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-expiry", Some("DEUTDEFF"));
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
+
+        let handler =
+            PlaidCallbackHandler::new(client, store.clone(), mapping, TEST_EXPIRATION_DAYS);
+        handler.process_callback("consent-expiry").await.unwrap();
+
+        let updated: ConsentRecord<PlaidProviderData> =
+            store.get_by_id("consent-expiry").await.unwrap().unwrap();
+        assert!(updated.expires_at.is_some(), "expires_at should be set");
+
+        let expires = updated.expires_at.unwrap();
+        let expected = Utc::now() + chrono::Duration::days(TEST_EXPIRATION_DAYS as i64);
+        let diff = (expires - expected).num_seconds().abs();
+        assert!(
+            diff < 5,
+            "expires_at should be ~{TEST_EXPIRATION_DAYS} days from now, diff was {diff}s"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_callback_uses_plaid_expiration_when_present() {
+        let server = MockServer::start().await;
+        mount_link_token_get(&server, "ins_3").await;
+        mount_exchange(&server).await;
+        mount_item_get(&server, serde_json::json!("2026-09-15T12:00:00Z")).await;
+
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-plaid-exp", Some("DEUTDEFF"));
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
+
+        let handler =
+            PlaidCallbackHandler::new(client, store.clone(), mapping, TEST_EXPIRATION_DAYS);
+        handler.process_callback("consent-plaid-exp").await.unwrap();
+
+        let updated: ConsentRecord<PlaidProviderData> =
+            store.get_by_id("consent-plaid-exp").await.unwrap().unwrap();
+        let expires = updated.expires_at.unwrap();
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-09-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            expires, expected,
+            "expires_at should match the Plaid-provided consent_expiration_time"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_callback_respects_custom_expiration_days() {
+        let server = MockServer::start().await;
+        mount_link_token_get(&server, "ins_3").await;
+        mount_exchange(&server).await;
+        mount_item_get(&server, serde_json::Value::Null).await;
+
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-custom-exp", Some("DEUTDEFF"));
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[("DEUTDEFF", "ins_3")]);
+
+        let custom_days: u64 = 30;
+        let handler = PlaidCallbackHandler::new(client, store.clone(), mapping, custom_days);
+        handler
+            .process_callback("consent-custom-exp")
+            .await
+            .unwrap();
+
+        let updated: ConsentRecord<PlaidProviderData> = store
+            .get_by_id("consent-custom-exp")
+            .await
+            .unwrap()
+            .unwrap();
+        let expires = updated.expires_at.unwrap();
+        let expected = Utc::now() + chrono::Duration::days(custom_days as i64);
+        let diff = (expires - expected).num_seconds().abs();
+        assert!(
+            diff < 5,
+            "expires_at should be ~{custom_days} days from now, diff was {diff}s"
+        );
     }
 }

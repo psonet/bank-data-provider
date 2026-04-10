@@ -366,7 +366,7 @@ impl ConsentIntegration for PlaidIntegration {
                     status: ConsentRecordStatus::Authorized,
                     provider_data,
                     error_detail: None,
-                    expires_at: None,
+                    expires_at: response.item.consent_expiration_time,
                 }),
                 Some(err) => {
                     let (status, detail) = match err.error_code.as_str() {
