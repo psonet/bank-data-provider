@@ -182,6 +182,7 @@ async fn run_server<CS, SSS>(
         Arc::clone(&client),
         Arc::clone(&consent_store),
         institution_mapping,
+        config.consent.default_consent_expiration_days,
     ));
     let callback_app = callback_router(callback_handler);
 

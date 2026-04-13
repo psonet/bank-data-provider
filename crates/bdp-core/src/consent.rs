@@ -304,14 +304,18 @@ where
                 record.status = refresh.status;
                 record.provider_data = refresh.provider_data;
                 record.error_detail = refresh.error_detail;
-                record.expires_at = refresh.expires_at;
+                if refresh.expires_at.is_some() {
+                    record.expires_at = refresh.expires_at;
+                }
                 record.updated_at = Utc::now();
                 self.store.update(record.clone()).await?;
             } else {
                 // Status matches but provider data may have changed (e.g. token refresh)
                 record.provider_data = refresh.provider_data;
                 record.error_detail = refresh.error_detail;
-                record.expires_at = refresh.expires_at;
+                if refresh.expires_at.is_some() {
+                    record.expires_at = refresh.expires_at;
+                }
                 record.updated_at = Utc::now();
                 self.store.update(record.clone()).await?;
             }
@@ -1589,6 +1593,65 @@ mod tests {
         // Store should still be updated (provider_data may have changed).
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
         assert_eq!(stored.status, ConsentRecordStatus::Authorized);
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_preserves_expires_at_when_provider_returns_none() {
+        let original_expiry = Utc::now() + chrono::Duration::days(90);
+        let mut record = make_record(ConsentRecordStatus::Authorized);
+        record.expires_at = Some(original_expiry);
+
+        let refresh = ConsentRefreshResult {
+            status: ConsentRecordStatus::Authorized,
+            provider_data: TestProviderData { token: None },
+            error_detail: None,
+            expires_at: None,
+        };
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_refresh(refresh)),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        service.get_consent("c-1", true).await.unwrap();
+
+        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(
+            stored.expires_at, Some(original_expiry),
+            "expires_at should be preserved when provider returns None"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_updates_expires_at_when_provider_returns_some() {
+        let original_expiry = Utc::now() + chrono::Duration::days(90);
+        let new_expiry = Utc::now() + chrono::Duration::days(180);
+        let mut record = make_record(ConsentRecordStatus::Authorized);
+        record.expires_at = Some(original_expiry);
+
+        let refresh = ConsentRefreshResult {
+            status: ConsentRecordStatus::Authorized,
+            provider_data: TestProviderData { token: None },
+            error_detail: None,
+            expires_at: Some(new_expiry),
+        };
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_refresh(refresh)),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        service.get_consent("c-1", true).await.unwrap();
+
+        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(
+            stored.expires_at, Some(new_expiry),
+            "expires_at should be updated when provider returns a value"
+        );
     }
 
     // ── get_auth_token tests ────────────────────────────────────────────
