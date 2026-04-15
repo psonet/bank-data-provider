@@ -154,9 +154,8 @@ fn record_status_to_domain(status: &ConsentRecordStatus) -> ConsentStatus {
         ConsentRecordStatus::AwaitingAuthorization => ConsentStatus::Pending,
         ConsentRecordStatus::Authorized => ConsentStatus::Active,
         ConsentRecordStatus::Revoked => ConsentStatus::Revoked,
-        ConsentRecordStatus::Expired | ConsentRecordStatus::ReauthenticationRequired => {
-            ConsentStatus::Expired
-        }
+        ConsentRecordStatus::Expired => ConsentStatus::Expired,
+        ConsentRecordStatus::ReauthenticationRequired => ConsentStatus::ReauthenticationRequired,
         ConsentRecordStatus::Error => ConsentStatus::Error,
     }
 }
@@ -287,37 +286,57 @@ where
         if force_refresh {
             debug!(consent_id, "Force-refreshing consent status from provider");
 
-            let refresh = self
+            match self
                 .provider
                 .refresh_consent_status(&record.provider_data)
-                .await?;
+                .await
+            {
+                Ok(refresh) => {
+                    // Only update if provider reports a different status or provider data changed
+                    if refresh.status != record.status {
+                        info!(
+                            consent_id,
+                            old_status = ?record.status,
+                            new_status = ?refresh.status,
+                            "Consent status reconciled from provider",
+                        );
 
-            // Only update if provider reports a different status or provider data changed
-            if refresh.status != record.status {
-                info!(
-                    consent_id,
-                    old_status = ?record.status,
-                    new_status = ?refresh.status,
-                    "Consent status reconciled from provider",
-                );
-
-                record.status = refresh.status;
-                record.provider_data = refresh.provider_data;
-                record.error_detail = refresh.error_detail;
-                if refresh.expires_at.is_some() {
-                    record.expires_at = refresh.expires_at;
+                        record.status = refresh.status;
+                        record.provider_data = refresh.provider_data;
+                        record.error_detail = refresh.error_detail;
+                        if refresh.expires_at.is_some() {
+                            record.expires_at = refresh.expires_at;
+                        }
+                        record.updated_at = Utc::now();
+                        self.store.update(record.clone()).await?;
+                    } else {
+                        // Status matches but provider data may have changed (e.g. token refresh)
+                        record.provider_data = refresh.provider_data;
+                        record.error_detail = refresh.error_detail;
+                        if refresh.expires_at.is_some() {
+                            record.expires_at = refresh.expires_at;
+                        }
+                        record.updated_at = Utc::now();
+                        self.store.update(record.clone()).await?;
+                    }
                 }
-                record.updated_at = Utc::now();
-                self.store.update(record.clone()).await?;
-            } else {
-                // Status matches but provider data may have changed (e.g. token refresh)
-                record.provider_data = refresh.provider_data;
-                record.error_detail = refresh.error_detail;
-                if refresh.expires_at.is_some() {
-                    record.expires_at = refresh.expires_at;
+                // Translate reauth signals (Plaid ITEM_LOGIN_REQUIRED, Yapily missing token)
+                // into a status transition instead of propagating as a gRPC error.
+                Err(
+                    err @ (DomainError::ReauthenticationRequired { .. }
+                    | DomainError::ConsentTokenUnavailable { .. }),
+                ) => {
+                    info!(
+                        consent_id,
+                        old_status = ?record.status,
+                        "Provider signalled reauthentication required",
+                    );
+                    record.status = ConsentRecordStatus::ReauthenticationRequired;
+                    record.error_detail = Some(err.to_string());
+                    record.updated_at = Utc::now();
+                    self.store.update(record.clone()).await?;
                 }
-                record.updated_at = Utc::now();
-                self.store.update(record.clone()).await?;
+                Err(err) => return Err(err),
             }
         }
 
@@ -1121,10 +1140,10 @@ mod tests {
     // ── record_status_to_domain mapping tests ───────────────────────────
 
     #[test]
-    fn test_record_status_to_domain_reauthentication_required_maps_to_expired() {
+    fn test_record_status_to_domain_reauthentication_required_maps_to_own_variant() {
         assert_eq!(
             record_status_to_domain(&ConsentRecordStatus::ReauthenticationRequired),
-            ConsentStatus::Expired,
+            ConsentStatus::ReauthenticationRequired,
         );
     }
 
@@ -1156,7 +1175,7 @@ mod tests {
         );
         assert_eq!(
             record_status_to_domain(&ConsentRecordStatus::ReauthenticationRequired),
-            ConsentStatus::Expired,
+            ConsentStatus::ReauthenticationRequired,
         );
         assert_eq!(
             record_status_to_domain(&ConsentRecordStatus::Error),
@@ -1185,7 +1204,7 @@ mod tests {
         };
         let info = record_to_consent_info(&record);
         assert_eq!(info.consent_id, "c-1");
-        assert_eq!(info.status, ConsentStatus::Expired);
+        assert_eq!(info.status, ConsentStatus::ReauthenticationRequired);
         assert_eq!(info.error_detail, Some("login required".to_string()));
     }
 
@@ -1282,6 +1301,18 @@ mod tests {
             .returning(move |_| {
                 let r = result.clone();
                 Box::pin(async move { Ok(r) })
+            });
+        mock
+    }
+
+    /// Creates a `MockProvider` whose `refresh_consent_status()` returns the given error.
+    fn mock_provider_for_refresh_err(err: DomainError) -> MockProvider {
+        let mut mock = MockProvider::new();
+        mock.expect_refresh_consent_status()
+            .times(1)
+            .returning(move |_| {
+                let e = err.clone();
+                Box::pin(async move { Err(e) })
             });
         mock
     }
@@ -1660,6 +1691,55 @@ mod tests {
             Some(new_expiry),
             "expires_at should be updated when provider returns a value"
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_reauth_error_transitions_to_reauth_status() {
+        let record = make_record(ConsentRecordStatus::Authorized);
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_refresh_err(
+                DomainError::ReauthenticationRequired {
+                    consent_id: "c-1".to_string(),
+                },
+            )),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let info = service
+            .get_consent("c-1", true)
+            .await
+            .expect("reauth error should be translated to status, not propagated");
+        assert_eq!(info.status, ConsentStatus::ReauthenticationRequired);
+
+        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::ReauthenticationRequired);
+        assert!(stored.error_detail.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_consent_token_unavailable_transitions_to_reauth_status()
+    {
+        let record = make_record(ConsentRecordStatus::Authorized);
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_refresh_err(
+                DomainError::ConsentTokenUnavailable {
+                    consent_id: "c-1".to_string(),
+                },
+            )),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let info = service.get_consent("c-1", true).await.unwrap();
+        assert_eq!(info.status, ConsentStatus::ReauthenticationRequired);
+
+        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::ReauthenticationRequired);
     }
 
     // ── get_auth_token tests ────────────────────────────────────────────

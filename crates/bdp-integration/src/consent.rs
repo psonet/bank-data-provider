@@ -20,6 +20,7 @@ pub enum ConsentStatus {
     Revoked,
     Expired,
     Error,
+    ReauthenticationRequired,
 }
 
 /// A capability feature that a consent may support.

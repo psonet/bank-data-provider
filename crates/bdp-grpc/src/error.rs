@@ -158,6 +158,9 @@ pub fn domain_status_to_proto(
         DomainStatus::Error => {
             crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_ERROR
         }
+        DomainStatus::ReauthenticationRequired => {
+            crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_REAUTHORIZATION_REQUIRED
+        }
     }
 }
 
@@ -378,6 +381,10 @@ mod tests {
         assert_eq!(
             domain_status_to_proto(DomainStatus::Error),
             ProtoStatus::CONSENT_STATUS_ERROR,
+        );
+        assert_eq!(
+            domain_status_to_proto(DomainStatus::ReauthenticationRequired),
+            ProtoStatus::CONSENT_STATUS_REAUTHORIZATION_REQUIRED,
         );
     }
 
