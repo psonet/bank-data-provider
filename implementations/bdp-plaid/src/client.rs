@@ -164,8 +164,12 @@ pub struct PlaidTransaction {
     pub unofficial_currency_code: Option<String>,
     /// Date the transaction was posted (YYYY-MM-DD).
     pub date: String,
+    /// Date and time when the transaction was posted (ISO 8601), if available.
+    pub datetime: Option<String>,
     /// Date the transaction was authorized (YYYY-MM-DD), if available.
     pub authorized_date: Option<String>,
+    /// Date and time when the transaction was authorized (ISO 8601), if available.
+    pub authorized_datetime: Option<String>,
     /// Transaction name/description.
     pub name: String,
     /// Whether this transaction is pending.
@@ -669,13 +673,17 @@ impl PlaidClient {
             .and_then(|n| NonZeroU64::new(u64::try_from(n.max(1)).unwrap_or(1)))
             .unwrap_or(NonZeroU64::new(100).expect("100 > 0"));
 
+        let mut options = api_client::types::TransactionsSyncRequestOptions::default();
+        options.personal_finance_category_version =
+            Some(api_client::types::PersonalFinanceCategoryVersion::V2);
+
         let body = api_client::types::TransactionsSyncRequest {
             access_token: access_token.to_string().into(),
             cursor: cursor.map(String::from),
             count: page_count,
             client_id: None,
             secret: None,
-            options: None,
+            options: Some(options),
         };
 
         let response = self
@@ -714,7 +722,9 @@ impl PlaidClient {
             iso_currency_code: tx.iso_currency_code,
             unofficial_currency_code: tx.unofficial_currency_code,
             date: tx.date.to_string(),
+            datetime: tx.datetime.map(|dt| dt.to_rfc3339()),
             authorized_date: tx.authorized_date.map(|d| d.to_string()),
+            authorized_datetime: tx.authorized_datetime.map(|dt| dt.to_rfc3339()),
             name: tx.name,
             pending: tx.pending,
             pending_transaction_id: tx.pending_transaction_id,
