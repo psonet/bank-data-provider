@@ -7,8 +7,8 @@
 //! endpoint. This bypasses `TransactionSyncAdapter` and eliminates the
 //! need for `SnapshotStore`.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -814,20 +814,26 @@ pub(crate) fn plaid_transaction_to_domain(
             message: format!("Failed to parse transaction amount: {e}"),
         })?;
 
-    let settlement_date = parse_date(&tx.date)?;
-    let initiation_date = tx.authorized_date.as_deref().map(parse_date).transpose()?;
+    let settlement_date = match tx.datetime.as_deref() {
+        Some(dt) => parse_datetime(dt)?,
+        None => parse_date(&tx.date)?,
+    };
+    let initiation_date = match tx.authorized_datetime.as_deref() {
+        Some(dt) => Some(parse_datetime(dt)?),
+        None => tx.authorized_date.as_deref().map(parse_date).transpose()?,
+    };
 
     // Plaid native sync: all transactions are mutable since the provider
     // manages change tracking via cursors.
     let is_mutable = true;
 
-    // Determine if this is a spending transaction (only for posted transactions)
-    let is_spending = !tx.pending
-        && tx
-            .personal_finance_category
-            .as_ref()
-            .map(|c| !c.primary.eq_ignore_ascii_case("INCOME"))
-            .unwrap_or(false);
+    // Determine if this is a spending transaction. When a personal finance
+    // category is present, check the allowlist; otherwise fall back to
+    // merchant_name presence as a heuristic.
+    let is_spending = match &tx.personal_finance_category {
+        Some(cat) => is_spending_category(&cat.primary),
+        None => tx.merchant_name.as_ref().is_some_and(|name| !name.is_empty()),
+    };
 
     Ok(Transaction::new(
         tx.transaction_id.clone(),
@@ -853,6 +859,40 @@ fn parse_date(date_str: &str) -> Result<chrono::DateTime<Utc>, DomainError> {
         .and_hms_opt(0, 0, 0)
         .expect("midnight is valid")
         .and_utc())
+}
+
+/// Parse an ISO 8601 datetime string into a DateTime<Utc>.
+fn parse_datetime(dt_str: &str) -> Result<DateTime<Utc>, DomainError> {
+    DateTime::parse_from_rfc3339(dt_str)
+        .map(|dt| dt.to_utc())
+        .map_err(|e| DomainError::Internal {
+            message: format!("Failed to parse datetime '{dt_str}': {e}"),
+        })
+}
+
+/// PFC v2 primary categories that represent consumer spending (allowlist).
+/// Lookup is O(1) via `HashSet`.
+static SPENDING_CATEGORIES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "LOAN_PAYMENTS",
+        "BANK_FEES",
+        "ENTERTAINMENT",
+        "FOOD_AND_DRINK",
+        "GENERAL_MERCHANDISE",
+        "HOME_IMPROVEMENT",
+        "MEDICAL",
+        "PERSONAL_CARE",
+        "GENERAL_SERVICES",
+        "GOVERNMENT_AND_NON_PROFIT",
+        "TRANSPORTATION",
+        "TRAVEL",
+        "RENT_AND_UTILITIES",
+    ])
+});
+
+/// Returns `true` if the given PFC primary category represents spending.
+fn is_spending_category(primary: &str) -> bool {
+    SPENDING_CATEGORIES.contains(primary)
 }
 
 // ── Error mapping ─────────────────────────────────────────────────────
@@ -887,6 +927,7 @@ pub(crate) fn plaid_to_domain(err: PlaidError) -> DomainError {
 mod tests {
     use super::*;
     use crate::client::PersonalFinanceCategory;
+    use chrono::Timelike;
     use bdp_metrics::ManagementConfig;
 
     /// Create a test PlaidTransaction with sensible defaults.
@@ -898,7 +939,9 @@ mod tests {
             iso_currency_code: Some("USD".to_string()),
             unofficial_currency_code: None,
             date: "2025-01-15".to_string(),
+            datetime: None,
             authorized_date: Some("2025-01-14".to_string()),
+            authorized_datetime: None,
             name: "Coffee Shop".to_string(),
             pending,
             pending_transaction_id: None,
@@ -931,6 +974,10 @@ mod tests {
 
         assert_eq!(result.status, TransactionStatus::TransactionStatusPending);
         assert!(result.is_mutable);
+        assert!(
+            result.is_spending,
+            "Pending status should not affect spending classification"
+        );
     }
 
     #[test]
@@ -972,12 +1019,132 @@ mod tests {
     }
 
     #[test]
-    fn test_no_category_is_not_spending() {
+    fn test_no_category_with_merchant_is_spending() {
         let mut tx = make_tx("tx-nocat", 10.0, false);
         tx.personal_finance_category = None;
+        // make_tx sets merchant_name = Some("Starbucks")
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        assert!(result.is_spending);
+    }
+
+    #[test]
+    fn test_no_category_no_merchant_is_not_spending() {
+        let mut tx = make_tx("tx-nocat-nomerch", 10.0, false);
+        tx.personal_finance_category = None;
+        tx.merchant_name = None;
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        assert!(!result.is_spending);
+    }
+
+    #[test]
+    fn test_no_category_empty_merchant_is_not_spending() {
+        let mut tx = make_tx("tx-nocat-empty", 10.0, false);
+        tx.personal_finance_category = None;
+        tx.merchant_name = Some("".to_string());
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        assert!(!result.is_spending);
+    }
+
+    #[test]
+    fn test_non_spending_categories() {
+        for category in [
+            "INCOME",
+            "TRANSFER_IN",
+            "TRANSFER_OUT",
+            "OTHER",
+            "LOAN_DISBURSEMENTS",
+        ] {
+            let mut tx = make_tx("tx-non-spending", 50.0, false);
+            tx.personal_finance_category = Some(PersonalFinanceCategory {
+                primary: category.to_string(),
+                detailed: format!("{category}_DETAIL"),
+            });
+
+            let result = plaid_transaction_to_domain(&tx, "").unwrap();
+            assert!(
+                !result.is_spending,
+                "{category} should not be classified as spending"
+            );
+        }
+    }
+
+    #[test]
+    fn test_empty_primary_is_not_spending() {
+        let mut tx = make_tx("tx-empty", 10.0, false);
+        tx.personal_finance_category = Some(PersonalFinanceCategory {
+            primary: "".to_string(),
+            detailed: "".to_string(),
+        });
 
         let result = plaid_transaction_to_domain(&tx, "").unwrap();
         assert!(!result.is_spending);
+    }
+
+    #[test]
+    fn test_loan_payments_is_spending() {
+        let mut tx = make_tx("tx-loan", 100.0, false);
+        tx.personal_finance_category = Some(PersonalFinanceCategory {
+            primary: "LOAN_PAYMENTS".to_string(),
+            detailed: "LOAN_PAYMENTS_MORTGAGE".to_string(),
+        });
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        assert!(result.is_spending);
+    }
+
+    #[test]
+    fn test_all_spending_categories() {
+        for category in [
+            "LOAN_PAYMENTS",
+            "BANK_FEES",
+            "ENTERTAINMENT",
+            "FOOD_AND_DRINK",
+            "GENERAL_MERCHANDISE",
+            "HOME_IMPROVEMENT",
+            "MEDICAL",
+            "PERSONAL_CARE",
+            "GENERAL_SERVICES",
+            "GOVERNMENT_AND_NON_PROFIT",
+            "TRANSPORTATION",
+            "TRAVEL",
+            "RENT_AND_UTILITIES",
+        ] {
+            let mut tx = make_tx("tx-spending", 50.0, false);
+            tx.personal_finance_category = Some(PersonalFinanceCategory {
+                primary: category.to_string(),
+                detailed: format!("{category}_DETAIL"),
+            });
+            let result = plaid_transaction_to_domain(&tx, "").unwrap();
+            assert!(
+                result.is_spending,
+                "{category} should be classified as spending"
+            );
+        }
+    }
+
+    #[test]
+    fn test_datetime_preferred_over_date() {
+        let mut tx = make_tx("tx-dt", 5.0, false);
+        tx.datetime = Some("2025-01-15T14:30:00Z".to_string());
+        tx.authorized_datetime = Some("2025-01-14T09:00:00Z".to_string());
+
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        let settlement = result.settlement_date.unwrap();
+        assert_eq!(settlement.hour(), 14);
+        assert_eq!(settlement.minute(), 30);
+
+        let initiation = result.initiation_date.unwrap();
+        assert_eq!(initiation.hour(), 9);
+        assert_eq!(initiation.minute(), 0);
+    }
+
+    #[test]
+    fn test_date_fallback_when_datetime_absent() {
+        let tx = make_tx("tx-fallback", 5.0, false);
+        // datetime and authorized_datetime are None by default in make_tx
+
+        let result = plaid_transaction_to_domain(&tx, "").unwrap();
+        let settlement = result.settlement_date.unwrap();
+        assert_eq!(settlement.hour(), 0, "date fallback should use midnight");
     }
 
     #[test]
