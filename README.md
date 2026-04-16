@@ -419,6 +419,12 @@ ai-rules generate
 ## Quick Start
 
 ```bash
+# Clone with submodules (if cloning fresh)
+git clone --recurse-submodules <repo-url>
+
+# Or initialize submodules after cloning
+git submodule update --init --recursive
+
 # Build the entire workspace
 cargo build
 
@@ -535,21 +541,6 @@ directory and automatically generated into agent-specific formats.
 | Agent | Rule File | Format |
 |-------|-----------|--------|
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | `CLAUDE.md` (symlink) | Markdown |
-| [Cursor](https://www.cursor.com/) | `.cursor/rules/*.mdc` | MDC |
-
-### Rule Files
-
-Source rules live in `ai-rules/` as Markdown files with YAML frontmatter:
-
-| File | Scope | Description |
-|------|-------|-------------|
-| `architecture.md` | Always | Crate map, pipeline stages, dependency direction, composition patterns |
-| `coding-standards.md` | Always | Naming conventions, async traits (RPITIT), error handling, import order |
-| `testing.md` | Always | Test placement, naming, fixtures, contract tests, RocksDB isolation |
-| `workflow.md` | Always | Build commands, conventional commits, RFC process, change completeness |
-| `crypto-safety.md` | Conditional | Conservative rules for cryptographic code (applies only to crypto-related crates) |
-
-Configuration is in `ai-rules/ai-rules-config.yaml`.
 
 ### Setup
 
