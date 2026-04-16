@@ -48,14 +48,14 @@ pub enum DomainError {
     #[error("{message}")]
     InvalidRequest { message: String },
 
-    /// The user must re-authenticate at the institution.
+    /// The user must re-authorize the consent at the institution.
     ///
     /// Returned when a provider detects that the user's credentials are no
     /// longer valid (e.g. Plaid `ITEM_LOGIN_REQUIRED`). The caller should
-    /// transition the consent to `ReauthenticationRequired` and prompt the
+    /// transition the consent to `ReauthorizationRequired` and prompt the
     /// user to recover via a new authorization flow.
-    #[error("Reauthentication required for consent {consent_id}")]
-    ReauthenticationRequired { consent_id: String },
+    #[error("Reauthorization required for consent {consent_id}")]
+    ReauthorizationRequired { consent_id: String },
 
     /// The bank/aggregator API returned an error.
     #[error("Provider error: {message}")]
@@ -101,23 +101,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_reauthentication_required_display() {
-        let err = DomainError::ReauthenticationRequired {
+    fn test_reauthorization_required_display() {
+        let err = DomainError::ReauthorizationRequired {
             consent_id: "consent-42".to_string(),
         };
         assert_eq!(
             err.to_string(),
-            "Reauthentication required for consent consent-42"
+            "Reauthorization required for consent consent-42"
         );
     }
 
     #[test]
-    fn test_reauthentication_required_debug() {
-        let err = DomainError::ReauthenticationRequired {
+    fn test_reauthorization_required_debug() {
+        let err = DomainError::ReauthorizationRequired {
             consent_id: "c-1".to_string(),
         };
         let debug = format!("{:?}", err);
-        assert!(debug.contains("ReauthenticationRequired"));
+        assert!(debug.contains("ReauthorizationRequired"));
         assert!(debug.contains("c-1"));
     }
 
@@ -157,7 +157,7 @@ mod tests {
             DomainError::InvalidRequest {
                 message: "bad".into(),
             },
-            DomainError::ReauthenticationRequired {
+            DomainError::ReauthorizationRequired {
                 consent_id: "c".into(),
             },
             DomainError::ProviderError {

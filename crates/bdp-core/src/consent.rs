@@ -155,7 +155,7 @@ fn record_status_to_domain(status: &ConsentRecordStatus) -> ConsentStatus {
         ConsentRecordStatus::Authorized => ConsentStatus::Active,
         ConsentRecordStatus::Revoked => ConsentStatus::Revoked,
         ConsentRecordStatus::Expired => ConsentStatus::Expired,
-        ConsentRecordStatus::ReauthenticationRequired => ConsentStatus::ReauthenticationRequired,
+        ConsentRecordStatus::ReauthorizationRequired => ConsentStatus::ReauthorizationRequired,
         ConsentRecordStatus::Error => ConsentStatus::Error,
     }
 }
@@ -323,15 +323,15 @@ where
                 // Translate reauth signals (Plaid ITEM_LOGIN_REQUIRED, Yapily missing token)
                 // into a status transition instead of propagating as a gRPC error.
                 Err(
-                    err @ (DomainError::ReauthenticationRequired { .. }
+                    err @ (DomainError::ReauthorizationRequired { .. }
                     | DomainError::ConsentTokenUnavailable { .. }),
                 ) => {
                     info!(
                         consent_id,
                         old_status = ?record.status,
-                        "Provider signalled reauthentication required",
+                        "Provider signalled reauthorization required",
                     );
-                    record.status = ConsentRecordStatus::ReauthenticationRequired;
+                    record.status = ConsentRecordStatus::ReauthorizationRequired;
                     record.error_detail = Some(err.to_string());
                     record.updated_at = Utc::now();
                     self.store.update(record.clone()).await?;
@@ -421,7 +421,7 @@ where
         // 2. Validate status (must be expired, reauth required, error, or active)
         match record.status {
             ConsentRecordStatus::Expired
-            | ConsentRecordStatus::ReauthenticationRequired
+            | ConsentRecordStatus::ReauthorizationRequired
             | ConsentRecordStatus::Error
             | ConsentRecordStatus::Authorized => {}
             _ => {
@@ -1140,10 +1140,10 @@ mod tests {
     // ── record_status_to_domain mapping tests ───────────────────────────
 
     #[test]
-    fn test_record_status_to_domain_reauthentication_required_maps_to_own_variant() {
+    fn test_record_status_to_domain_reauthorization_required_maps_to_own_variant() {
         assert_eq!(
-            record_status_to_domain(&ConsentRecordStatus::ReauthenticationRequired),
-            ConsentStatus::ReauthenticationRequired,
+            record_status_to_domain(&ConsentRecordStatus::ReauthorizationRequired),
+            ConsentStatus::ReauthorizationRequired,
         );
     }
 
@@ -1174,8 +1174,8 @@ mod tests {
             ConsentStatus::Expired,
         );
         assert_eq!(
-            record_status_to_domain(&ConsentRecordStatus::ReauthenticationRequired),
-            ConsentStatus::ReauthenticationRequired,
+            record_status_to_domain(&ConsentRecordStatus::ReauthorizationRequired),
+            ConsentStatus::ReauthorizationRequired,
         );
         assert_eq!(
             record_status_to_domain(&ConsentRecordStatus::Error),
@@ -1186,12 +1186,12 @@ mod tests {
     // ── record_to_consent_info tests ────────────────────────────────────
 
     #[test]
-    fn test_record_to_consent_info_reauthentication_required() {
+    fn test_record_to_consent_info_reauthorization_required() {
         let record = ConsentRecord {
             consent_id: "c-1".to_string(),
             bank_id: "TESTBANK".to_string(),
             installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::ReauthenticationRequired,
+            status: ConsentRecordStatus::ReauthorizationRequired,
             redirect_url: "https://example.com".to_string(),
             error_detail: Some("login required".to_string()),
             provider_data: (),
@@ -1204,7 +1204,7 @@ mod tests {
         };
         let info = record_to_consent_info(&record);
         assert_eq!(info.consent_id, "c-1");
-        assert_eq!(info.status, ConsentStatus::ReauthenticationRequired);
+        assert_eq!(info.status, ConsentStatus::ReauthorizationRequired);
         assert_eq!(info.error_detail, Some("login required".to_string()));
     }
 
@@ -1455,8 +1455,8 @@ mod tests {
     // ── recover_consent tests ───────────────────────────────────────────
 
     #[tokio::test]
-    async fn test_recover_consent_from_reauthentication_required() {
-        let record = make_record(ConsentRecordStatus::ReauthenticationRequired);
+    async fn test_recover_consent_from_reauthorization_required() {
+        let record = make_record(ConsentRecordStatus::ReauthorizationRequired);
         let store = Arc::new(MockStore::with_record(record));
         // mockall verifies recover() is called exactly once (times(1)).
         let service = ConsentServiceOrchestrator::new(
@@ -1469,7 +1469,7 @@ mod tests {
         let result = service.recover_consent("c-1", "en").await;
         assert!(
             result.is_ok(),
-            "recover_consent should succeed from ReauthenticationRequired"
+            "recover_consent should succeed from ReauthorizationRequired"
         );
 
         // Status should transition to AwaitingAuthorization.
@@ -1699,7 +1699,7 @@ mod tests {
         let store = Arc::new(MockStore::with_record(record));
         let service = ConsentServiceOrchestrator::new(
             Arc::new(mock_provider_for_refresh_err(
-                DomainError::ReauthenticationRequired {
+                DomainError::ReauthorizationRequired {
                     consent_id: "c-1".to_string(),
                 },
             )),
@@ -1712,10 +1712,10 @@ mod tests {
             .get_consent("c-1", true)
             .await
             .expect("reauth error should be translated to status, not propagated");
-        assert_eq!(info.status, ConsentStatus::ReauthenticationRequired);
+        assert_eq!(info.status, ConsentStatus::ReauthorizationRequired);
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::ReauthenticationRequired);
+        assert_eq!(stored.status, ConsentRecordStatus::ReauthorizationRequired);
         assert!(stored.error_detail.is_some());
     }
 
@@ -1736,10 +1736,10 @@ mod tests {
         );
 
         let info = service.get_consent("c-1", true).await.unwrap();
-        assert_eq!(info.status, ConsentStatus::ReauthenticationRequired);
+        assert_eq!(info.status, ConsentStatus::ReauthorizationRequired);
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::ReauthenticationRequired);
+        assert_eq!(stored.status, ConsentRecordStatus::ReauthorizationRequired);
     }
 
     // ── get_auth_token tests ────────────────────────────────────────────
@@ -1862,7 +1862,7 @@ mod tests {
             ConsentRecordStatus::Expired,
             ConsentRecordStatus::Revoked,
             ConsentRecordStatus::Error,
-            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::ReauthorizationRequired,
         ] {
             let existing = ConsentRecord {
                 consent_id: "c-old".to_string(),

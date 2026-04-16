@@ -1135,7 +1135,7 @@ fn map_yapily_status(
             (ConsentRecordStatus::AwaitingAuthorization, None)
         }
         Some(AuthorisationStatus::AwaitingReAuthorization) => {
-            (ConsentRecordStatus::ReauthenticationRequired, None)
+            (ConsentRecordStatus::ReauthorizationRequired, None)
         }
         Some(AuthorisationStatus::Revoked) => (ConsentRecordStatus::Revoked, None),
         Some(AuthorisationStatus::Rejected) => (
@@ -2636,7 +2636,7 @@ mod tests {
 
         let (status, detail) =
             map_yapily_status(Some(AuthorisationStatus::AwaitingReAuthorization));
-        assert_eq!(status, ConsentRecordStatus::ReauthenticationRequired);
+        assert_eq!(status, ConsentRecordStatus::ReauthorizationRequired);
         assert!(detail.is_none());
     }
 }
