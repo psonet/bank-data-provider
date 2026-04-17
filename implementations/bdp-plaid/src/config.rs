@@ -406,18 +406,33 @@ pub struct ConsentConfig {
     /// Default: 300 (5 minutes).
     #[serde(default = "default_max_confirmation_age_secs")]
     pub max_confirmation_age_secs: u64,
+
+    /// Default consent expiration period in days.
+    ///
+    /// Applied when Plaid does not return a `consent_expiration_time`
+    /// for the Item. Most Plaid institutions do not provide this field;
+    /// this fallback is applied at authorization.
+    ///
+    /// Default: 180 days.
+    #[serde(default = "default_consent_expiration_days")]
+    pub default_consent_expiration_days: u64,
 }
 
 impl Default for ConsentConfig {
     fn default() -> Self {
         Self {
             max_confirmation_age_secs: default_max_confirmation_age_secs(),
+            default_consent_expiration_days: default_consent_expiration_days(),
         }
     }
 }
 
 fn default_max_confirmation_age_secs() -> u64 {
     300
+}
+
+fn default_consent_expiration_days() -> u64 {
+    180
 }
 
 // ── Default value functions ───────────────────────────────────────────

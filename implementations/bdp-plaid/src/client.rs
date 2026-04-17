@@ -164,8 +164,12 @@ pub struct PlaidTransaction {
     pub unofficial_currency_code: Option<String>,
     /// Date the transaction was posted (YYYY-MM-DD).
     pub date: String,
+    /// Date and time when the transaction was posted (ISO 8601), if available.
+    pub datetime: Option<String>,
     /// Date the transaction was authorized (YYYY-MM-DD), if available.
     pub authorized_date: Option<String>,
+    /// Date and time when the transaction was authorized (ISO 8601), if available.
+    pub authorized_datetime: Option<String>,
     /// Transaction name/description.
     pub name: String,
     /// Whether this transaction is pending.
@@ -228,6 +232,11 @@ pub struct PlaidItem {
     pub institution_id: Option<String>,
     /// Error state of the Item, if any.
     pub error: Option<PlaidItemError>,
+    /// The date and time at which the Item's access consent will expire.
+    ///
+    /// `None` when the institution does not provide consent expiration.
+    /// Currently only some European and a few US institutions return this.
+    pub consent_expiration_time: Option<DateTime<Utc>>,
 }
 
 /// Error state of a Plaid Item.
@@ -664,13 +673,17 @@ impl PlaidClient {
             .and_then(|n| NonZeroU64::new(u64::try_from(n.max(1)).unwrap_or(1)))
             .unwrap_or(NonZeroU64::new(100).expect("100 > 0"));
 
+        let mut options = api_client::types::TransactionsSyncRequestOptions::default();
+        options.personal_finance_category_version =
+            Some(api_client::types::PersonalFinanceCategoryVersion::V2);
+
         let body = api_client::types::TransactionsSyncRequest {
             access_token: access_token.to_string().into(),
             cursor: cursor.map(String::from),
             count: page_count,
             client_id: None,
             secret: None,
-            options: None,
+            options: Some(options),
         };
 
         let response = self
@@ -709,7 +722,9 @@ impl PlaidClient {
             iso_currency_code: tx.iso_currency_code,
             unofficial_currency_code: tx.unofficial_currency_code,
             date: tx.date.to_string(),
+            datetime: tx.datetime.map(|dt| dt.to_rfc3339()),
             authorized_date: tx.authorized_date.map(|d| d.to_string()),
+            authorized_datetime: tx.authorized_datetime.map(|dt| dt.to_rfc3339()),
             name: tx.name,
             pending: tx.pending,
             pending_transaction_id: tx.pending_transaction_id,
@@ -779,6 +794,7 @@ impl PlaidClient {
                 item_id: response.item.item_id,
                 institution_id: response.item.institution_id,
                 error: item_error,
+                consent_expiration_time: response.item.consent_expiration_time,
             },
         })
     }
@@ -1338,6 +1354,45 @@ mod tests {
         assert_eq!(result.item.item_id, "item-1");
         assert_eq!(result.item.institution_id.as_deref(), Some("ins_3"));
         assert!(result.item.error.is_none());
+        assert!(
+            result.item.consent_expiration_time.is_none(),
+            "consent_expiration_time should be None when null"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_item_get_with_consent_expiration() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "item": {
+                    "item_id": "item-1",
+                    "institution_id": "ins_3",
+                    "error": null,
+                    "available_products": [],
+                    "billed_products": ["transactions"],
+                    "update_type": "background",
+                    "consent_expiration_time": "2026-09-15T12:00:00Z",
+                    "webhook": null
+                },
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.item_get("access-token").await.unwrap();
+
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-09-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            result.item.consent_expiration_time,
+            Some(expected),
+            "consent_expiration_time should be parsed from ISO 8601"
+        );
     }
 
     #[tokio::test]

@@ -208,6 +208,10 @@ mod tests {
             buf.contains("adapter_batches_total"),
             "encoded output must contain adapter_batches_total"
         );
+        assert!(
+            !buf.contains("_total_total"),
+            "counter names must not have duplicated _total suffix"
+        );
     }
 
     /// `management_router` can be constructed without panicking.

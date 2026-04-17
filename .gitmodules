@@ -1,0 +1,3 @@
+[submodule ".ai-dev"]
+	path = .ai-dev
+	url = git@github.com:psonet/ai-dev-common.git
