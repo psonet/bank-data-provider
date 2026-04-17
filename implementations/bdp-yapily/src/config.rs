@@ -488,7 +488,7 @@ mod tests {
             callback_url: "https://example.com/callback".to_string(),
             mutability: MutabilityConfig::default(),
             institutions: HashMap::new(),
-            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            bank_identifier_scheme: BankIdentifierScheme::Dbc,
         };
 
         let debug_output = format!("{config:?}");

@@ -84,15 +84,17 @@ each consent at initialization time.
 | `twncc` | National clearing code              | Taiwan              | 7 digits        |
 | `clabe` | CLABE                               | Mexico              | 18 digits       |
 | `cbu`   | CBU (Clave Bancaria Uniforme)       | Argentina           | 22 digits       |
+| `dbc`   | Domestic bank code (from IBAN BBAN) | IBAN countries       | `CC:bank_id`    |
 
-Countries that support IBAN/BIC (EU, UK, Middle East, etc.) use the `bic`
-scheme. Countries without IBAN use their national clearing code.
+Countries that support IBAN/BIC (EU, UK, Middle East, etc.) can use the `dbc`
+scheme (derived from the IBAN's BBAN segment) or the `bic` scheme.
+Countries without IBAN use their national clearing code.
 
 ### Provider Defaults
 
 | Provider | Default Scheme | Source                                  |
 |----------|---------------|-----------------------------------------|
-| Yapily   | `bic`         | `resources/default.conf`                |
+| Yapily   | `dbc`         | `resources/default.conf`                |
 | Plaid    | `aba`         | `resources/default.conf`                |
 | Mock     | `bic`         | Hardcoded                               |
 
@@ -118,22 +120,19 @@ stage.
 
 ### Yapily
 
-1. `resolve_bank_identifier` receives the consent token from provider data.
-2. Calls `YapilyClient::get_account(account_id, consent_token)` to load the
+Uses the `dbc` (Domestic Bank Code) scheme. The identifier value is derived
+directly from the account's IBAN, not from the institution mapping.
+
+1. `list_accounts` filters out accounts without a valid IBAN or where the
+   BBAN bank identifier cannot be extracted. A warning is logged for each
+   skipped account.
+2. `resolve_bank_identifier` receives the consent token from provider data.
+3. Calls `YapilyClient::get_account(account_id, consent_token)` to load the
    specific account from the Yapily API.
-3. Extracts the IBAN from account identifications.
-4. Parses the IBAN using the `iban` crate to extract country code and BBAN
-   bank identifier/branch code (logged for diagnostic visibility).
-5. Returns `bank_id` (the config key, which IS the BIC) as the value.
-
-The `bank_id` serves as the BIC because the Yapily institution mapping uses
-BIC codes as keys:
-
-```hocon
-institutions {
-    "NWBKGB2L" { institution_id = "natwest", country_code = "GB" }
-}
-```
+4. Extracts the IBAN from account identifications.
+5. Parses the IBAN using the `iban` crate to extract `country_code` and
+   `bban.bank_identifier()`.
+6. Returns `"{country_code}:{bank_identifier}"` (e.g. `"GB:NWBK"`).
 
 ### Plaid
 
@@ -159,6 +158,7 @@ pipeline.
 The bank identifier is serialized as a single string in `{scheme}:{value}`
 format:
 
+- `dbc:GB:NWBK` — Domestic bank code for NatWest UK (from IBAN BBAN)
 - `bic:NWBKGB2L` — SWIFT/BIC for NatWest UK
 - `aba:021000021` — ABA routing for JPMorgan Chase
 - `infsc:SBIN0001234` — IFSC for State Bank of India
@@ -203,7 +203,7 @@ optional string bank_identifier_scheme = 11;
 ### Yapily (`resources/default.conf`)
 
 ```hocon
-bank_identifier_scheme = "bic"
+bank_identifier_scheme = "dbc"
 ```
 
 ### Plaid (`resources/default.conf`)
@@ -227,11 +227,17 @@ INFO bdp_store::consent: Migrated legacy consent record to current layout (proce
 ### Transaction Sync Context
 
 ```
-INFO bdp_core::transaction: Transaction sync context resolved consent_id=... account_id=... processing_version=v1 bank_identifier=Some(BankIdentifier { scheme: Bic, value: "NWBKGB2L" })
+INFO bdp_core::transaction: Transaction sync context resolved consent_id=... account_id=... processing_version=v1 bank_identifier=Some(BankIdentifier { scheme: Dbc, value: "GB:NWBK" })
 ```
 
-### Yapily IBAN Resolution
+### Yapily Domestic Bank Code Resolution
 
 ```
-INFO bdp_yapily::integration: Resolved IBAN for bank identifier account_id=... iban=GB29NWBK60161331926819 country_code=GB bank_identifier=NWBK branch_identifier=601613
+INFO bdp_yapily::integration: Resolved domestic bank code from IBAN account_id=... iban=GB29NWBK60161331926819 country_code=GB bank_identifier=NWBK
+```
+
+### Yapily Account Filtering
+
+```
+WARN bdp_yapily::integration: Skipping account without IBAN or extractable bank identifier account_id=...
 ```

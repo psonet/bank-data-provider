@@ -133,7 +133,7 @@ mod tests {
             callback_url,
             config::MutabilityConfig::default(),
             metrics,
-            BankIdentifierScheme::Bic,
+            BankIdentifierScheme::Dbc,
         )
     }
 
@@ -961,7 +961,7 @@ mod tests {
                 immutable_after_days,
             },
             metrics,
-            BankIdentifierScheme::Bic,
+            BankIdentifierScheme::Dbc,
         )
     }
 

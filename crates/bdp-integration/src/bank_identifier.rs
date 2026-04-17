@@ -50,6 +50,10 @@ pub enum BankIdentifierScheme {
     Clabe,
     /// Argentina CBU — Clave Bancaria Uniforme (22 digits).
     Cbu,
+    /// Domestic bank code derived from IBAN's BBAN segment.
+    /// Value format: `"{country_code}:{bank_identifier}"`.
+    #[cfg_attr(feature = "serde", serde(rename = "dbc"))]
+    Dbc,
 }
 
 impl fmt::Display for BankIdentifierScheme {
@@ -70,6 +74,7 @@ impl fmt::Display for BankIdentifierScheme {
             Self::Twncc => "twncc",
             Self::Clabe => "clabe",
             Self::Cbu => "cbu",
+            Self::Dbc => "dbc",
         };
         f.write_str(s)
     }
@@ -107,6 +112,7 @@ impl FromStr for BankIdentifierScheme {
             "twncc" => Ok(Self::Twncc),
             "clabe" => Ok(Self::Clabe),
             "cbu" => Ok(Self::Cbu),
+            "dbc" => Ok(Self::Dbc),
             other => Err(UnknownScheme(other.to_string())),
         }
     }
@@ -179,6 +185,7 @@ mod tests {
             BankIdentifierScheme::Twncc,
             BankIdentifierScheme::Clabe,
             BankIdentifierScheme::Cbu,
+            BankIdentifierScheme::Dbc,
         ];
         for scheme in schemes {
             let s = scheme.to_string();
@@ -208,6 +215,17 @@ mod tests {
         let parsed = BankIdentifier::parse("aba:021000021").unwrap();
         assert_eq!(parsed.scheme, BankIdentifierScheme::Aba);
         assert_eq!(parsed.value, "021000021");
+    }
+
+    #[test]
+    fn test_bank_identifier_wire_roundtrip_dbc() {
+        let bi = BankIdentifier::new(BankIdentifierScheme::Dbc, "GB:NWBK".into());
+        let wire = bi.to_wire_string();
+        assert_eq!(wire, "dbc:GB:NWBK");
+
+        let parsed = BankIdentifier::parse(&wire).unwrap();
+        assert_eq!(parsed.scheme, BankIdentifierScheme::Dbc);
+        assert_eq!(parsed.value, "GB:NWBK");
     }
 
     #[test]

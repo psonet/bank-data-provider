@@ -696,19 +696,12 @@ impl ConsentIntegration for YapilyIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &Self::ProviderData,
-        bank_id: &str,
+        _bank_id: &str,
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
-        if bank_id.is_empty() {
-            return Ok(None);
-        }
-
-        // If the scheme is BIC and the account has an IBAN, extract the
-        // country code from the IBAN to verify it matches the institution's
-        // country. The bank_id (config key) is the BIC.
         let consent_token = match &provider_data.consent_token {
             Some(t) => t,
-            None => return Ok(Some(bank_id.to_string())),
+            None => return Ok(None),
         };
 
         let account = self
@@ -722,60 +715,46 @@ impl ConsentIntegration for YapilyIntegration {
                 }
             })?;
 
-        // Find the IBAN in account identifications
+        // Extract domestic bank code from IBAN's BBAN segment.
+        // Accounts without IBAN should have been filtered by list_accounts,
+        // so this is a defensive check.
         let iban_str = account
             .identifications
             .iter()
             .find(|id| id.identification_type == "Iban")
-            .map(|id| &id.identification);
-
-        let iban_str = match iban_str {
-            Some(s) => s,
-            None => {
-                debug!(account_id, "No IBAN found for account, using bank_id as BIC");
-                return Ok(Some(bank_id.to_string()));
-            }
-        };
-
-        // Parse IBAN and extract country code and bank identifier
-        match iban_str.parse::<iban::Iban>() {
-            Ok(iban) => {
-                let country_code = iban.country_code();
-                let bban = iban.bban();
-                let bank_id_part = bban.bank_identifier();
-                let branch_id_part = bban.branch_identifier();
-
-                // TODO: add mapping to the BIC from the bank_id_part / branch_id_part from BBAN
-                info!(
-                    account_id,
-                    iban = %iban_str,
-                    country_code,
-                    bank_identifier = bank_id_part.unwrap_or("N/A"),
-                    branch_identifier = branch_id_part.unwrap_or("N/A"),
-                    "Resolved IBAN for bank identifier",
-                );
-
-                // Look up institution entry to check if the IBAN country matches
-                let entry = self.institution_mapping.resolve(bank_id);
-                if let Some(entry) = entry {
-                    if entry.country_code != country_code {
-                        info!(
-                            account_id,
-                            bank_id,
-                            iban_country = country_code,
-                            institution_country = %entry.country_code,
-                            "IBAN country differs from institution country, using bank_id as BIC",
-                        );
-                    }
+            .map(|id| &id.identification)
+            .ok_or_else(|| {
+                warn!(account_id, "No IBAN found for account during bank identifier resolution");
+                DomainError::ProviderError {
+                    message: format!("Account {account_id} has no IBAN"),
                 }
-                // bank_id is the BIC regardless of country mismatch
-                Ok(Some(bank_id.to_string()))
+            })?;
+
+        let iban = iban_str.parse::<iban::Iban>().map_err(|e| {
+            warn!(account_id, iban = %iban_str, error = %e, "Failed to parse IBAN");
+            DomainError::ProviderError {
+                message: format!("Account {account_id}: invalid IBAN: {e}"),
             }
-            Err(e) => {
-                warn!(account_id, iban = %iban_str, error = %e, "Failed to parse IBAN");
-                Ok(Some(bank_id.to_string()))
+        })?;
+
+        let country_code = iban.country_code();
+        let bban = iban.bban();
+        let bank_id_part = bban.bank_identifier().ok_or_else(|| {
+            warn!(account_id, iban = %iban_str, "BBAN bank identifier unavailable for country");
+            DomainError::ProviderError {
+                message: format!("Account {account_id}: BBAN bank identifier unavailable"),
             }
-        }
+        })?;
+
+        info!(
+            account_id,
+            iban = %iban_str,
+            country_code,
+            bank_identifier = bank_id_part,
+            "Resolved domestic bank code from IBAN",
+        );
+
+        Ok(Some(format!("{country_code}:{bank_id_part}")))
     }
 }
 
@@ -1092,12 +1071,24 @@ impl AccountIntegration for YapilyIntegration {
             })
             .observe(api_start.elapsed().as_secs_f64());
 
-        debug!(count = yapily_accounts.len(), "Yapily accounts fetched");
+        let total = yapily_accounts.len();
 
-        Ok(yapily_accounts
+        let accounts: Vec<Account> = yapily_accounts
             .iter()
+            .filter(|a| {
+                if has_extractable_bank_code(a) {
+                    true
+                } else {
+                    warn!(account_id = %a.id, "Skipping account without IBAN or extractable bank identifier");
+                    false
+                }
+            })
             .map(yapily_account_to_domain)
-            .collect())
+            .collect();
+
+        debug!(total, included = accounts.len(), "Yapily accounts fetched");
+
+        Ok(accounts)
     }
 }
 
@@ -1214,6 +1205,24 @@ fn map_yapily_status(
     }
 }
 
+/// Check whether a Yapily account has an IBAN from which a domestic bank code
+/// can be extracted. Accounts that fail this check are excluded from
+/// `list_accounts` so that downstream `resolve_bank_identifier` always succeeds.
+fn has_extractable_bank_code(a: &crate::client::YapilyAccount) -> bool {
+    let iban_str = match a
+        .identifications
+        .iter()
+        .find(|id| id.identification_type == "Iban")
+    {
+        Some(id) => &id.identification,
+        None => return false,
+    };
+    match iban_str.parse::<iban::Iban>() {
+        Ok(iban) => iban.bban().bank_identifier().is_some(),
+        Err(_) => false,
+    }
+}
+
 /// Map a Yapily account to the domain `Account` type.
 fn yapily_account_to_domain(a: &crate::client::YapilyAccount) -> Account {
     // Extract IBAN for URN (globally unique identifier)
@@ -1283,7 +1292,7 @@ mod tests {
             callback_url,
             MutabilityConfig::default(),
             metrics.clone(),
-            BankIdentifierScheme::Bic,
+            BankIdentifierScheme::Dbc,
         ));
         let consent_service = Arc::new(ConsentServiceOrchestrator::new(
             integration.clone(),
@@ -2135,7 +2144,8 @@ mod tests {
 
         let accounts = integration.list_accounts(consent_token).await.unwrap();
 
-        assert_eq!(accounts.len(), 2);
+        // Second account (acc-002) has no IBAN and is filtered out
+        assert_eq!(accounts.len(), 1);
 
         // First account — has IBAN and SORT_CODE
         assert_eq!(accounts[0].id, "acc-001");
@@ -2146,16 +2156,6 @@ mod tests {
         );
         assert_eq!(accounts[0].urn, Some("GB29NWBK60161331926819".to_string()));
         assert_eq!(accounts[0].mask, Some("6819".to_string()));
-
-        // Second account — no identifications
-        assert_eq!(accounts[1].id, "acc-002");
-        assert_eq!(accounts[1].name, Some("Savings".to_string()));
-        assert_eq!(
-            accounts[1].official_name,
-            Some("ISA Savings Account".to_string())
-        );
-        assert_eq!(accounts[1].urn, None);
-        assert_eq!(accounts[1].mask, None);
     }
 
     #[tokio::test]
