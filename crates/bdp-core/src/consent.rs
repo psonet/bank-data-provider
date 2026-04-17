@@ -399,11 +399,12 @@ where
             }
         })?;
 
-        // 2. Validate status (must be expired, reauth required, or error)
+        // 2. Validate status (must be expired, reauth required, error, or active)
         match record.status {
             ConsentRecordStatus::Expired
             | ConsentRecordStatus::ReauthenticationRequired
-            | ConsentRecordStatus::Error => {}
+            | ConsentRecordStatus::Error
+            | ConsentRecordStatus::Authorized => {}
             _ => {
                 warn!(consent_id, status = ?record.status, "Cannot recover consent in current status");
                 return Err(DomainError::InvalidConsentStatus {
@@ -1479,19 +1480,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_recover_consent_rejects_authorized() {
+    async fn test_recover_consent_from_authorized() {
         let record = make_record(ConsentRecordStatus::Authorized);
-        let provider = Arc::new(MockProvider::new());
         let store = Arc::new(MockStore::with_record(record));
-        let service =
-            ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
-
-        let err = service.recover_consent("c-1", "en").await.unwrap_err();
-        assert!(
-            matches!(err, DomainError::InvalidConsentStatus { .. }),
-            "Expected InvalidConsentStatus, got: {:?}",
-            err,
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_recover()),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
         );
+
+        let result = service.recover_consent("c-1", "en").await;
+        assert!(
+            result.is_ok(),
+            "recover_consent should succeed from Authorized"
+        );
+
+        let updated = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(updated.status, ConsentRecordStatus::AwaitingAuthorization);
     }
 
     #[tokio::test]
