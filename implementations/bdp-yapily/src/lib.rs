@@ -452,7 +452,7 @@ mod tests {
                 Some("2024-01-17T12:00:00Z"),
             )],
             false,
-            Some(3),
+            None,
         );
         mock_transactions(&server, account_id, consent_id, 2, page2).await;
 
@@ -512,6 +512,92 @@ mod tests {
             }
             BatchLoadingState::HasMore(_) => panic!("Expected Finished, got HasMore"),
         }
+    }
+
+    /// Verifies the `totalCount`-based has-more heuristic: when Yapily omits
+    /// the `next` pointer but `totalCount` still exceeds the page's returned
+    /// count, the loader must continue paginating.
+    #[tokio::test]
+    async fn test_has_more_by_total_count_without_next() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // Page 1: no `next`, but totalCount=2 > returned=1 → has_more=true
+        let page1 = make_api_response(
+            vec![make_api_transaction(
+                "tx-1",
+                10.00,
+                "BOOKED",
+                Some("2024-01-15T10:00:00Z"),
+                Some("2024-01-15T12:00:00Z"),
+            )],
+            false,
+            Some(2),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, page1).await;
+
+        // Page 2: totalCount matches returned → has_more=false
+        let page2 = make_api_response(
+            vec![make_api_transaction(
+                "tx-2",
+                20.00,
+                "BOOKED",
+                Some("2024-01-16T10:00:00Z"),
+                Some("2024-01-16T12:00:00Z"),
+            )],
+            false,
+            None,
+        );
+        mock_transactions(&server, account_id, consent_id, 1, page2).await;
+
+        let provider = mock_integration(&server);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let after = After::StartDate(start_date);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        let next_batch_info = match batch.state {
+            BatchLoadingState::HasMore(info) => {
+                assert_eq!(info.offset, 1);
+                info
+            }
+            BatchLoadingState::Finished(_) => {
+                panic!("Expected HasMore (signalled by totalCount > returned), got Finished")
+            }
+        };
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info: next_batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(batch.state, BatchLoadingState::Finished(_)));
     }
 
     #[tokio::test]
@@ -614,7 +700,7 @@ mod tests {
                 ),
             ],
             false,
-            Some(5),
+            None,
         );
         mock_transactions(&server, account_id, consent_id, 3, page2).await;
 
@@ -1267,7 +1353,7 @@ mod tests {
                 ),
             ],
             false,
-            Some(5),
+            None,
         );
         // Page 2 must ALSO use from=2024-01-01, offset=3
         // With the bug, this would be from=2024-01-15 (oldest_mutable_transaction_date)
@@ -1501,7 +1587,7 @@ mod tests {
                 Some("2024-02-02T12:00:00Z"),
             )],
             false,
-            Some(2),
+            None,
         );
         mock_transactions(&server, account_id, consent_id, 1, page2).await;
 
