@@ -908,9 +908,8 @@ impl YapilyClient {
 
 /// Determine whether there are more pages of transactions to fetch.
 ///
-/// Checks the Yapily pagination metadata first (`meta.pagination.next` or
-/// `meta.pagination.totalCount`), then falls back to a count-based heuristic
-/// (returned count >= limit).
+/// Checks the Yapily pagination metadata first (`meta.pagination.totalCount`),
+/// then falls back to a count-based heuristic (returned count >= limit).
 fn has_more_pages(
     response: &types::ApiListResponseOfTransaction,
     returned_count: u32,
@@ -918,10 +917,11 @@ fn has_more_pages(
 ) -> bool {
     if let Some(ref meta) = response.meta {
         if let Some(ref pagination) = meta.pagination {
-            return pagination.next.is_some()
-                || pagination
-                    .total_count
-                    .map_or(false, |tc| tc > returned_count.into());
+            if let Some(ref self_) = pagination.self_ {
+                if let Some((total_count, offset)) = pagination.total_count.zip(self_.offset) {
+                    return total_count > i64::from(returned_count) + i64::from(offset);
+                }
+            }
         }
     }
 
