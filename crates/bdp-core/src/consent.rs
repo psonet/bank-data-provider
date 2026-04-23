@@ -283,7 +283,11 @@ where
             }
         })?;
 
-        if force_refresh {
+        // Skip provider refresh while the user is mid-authorization.
+        // The provider (e.g. Plaid) has no concept of this transient state
+        // and would report "Authorized" based on the still-valid access_token,
+        // overwriting the AwaitingAuthorization status set by extend/recover.
+        if force_refresh && record.status != ConsentRecordStatus::AwaitingAuthorization {
             debug!(consent_id, "Force-refreshing consent status from provider");
 
             match self
@@ -338,6 +342,11 @@ where
                 }
                 Err(err) => return Err(err),
             }
+        } else if force_refresh {
+            debug!(
+                consent_id,
+                "Skipping force-refresh: consent is awaiting authorization"
+            );
         }
 
         debug!(consent_id, status = ?record.status, "Consent retrieved");
@@ -1740,6 +1749,26 @@ mod tests {
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
         assert_eq!(stored.status, ConsentRecordStatus::ReauthorizationRequired);
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_skipped_when_awaiting_authorization() {
+        let record = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        // MockProvider with no expectations — mockall panics if refresh_consent_status is called.
+        let provider = Arc::new(MockProvider::new());
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            provider,
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let info = service.get_consent("c-1", true).await.unwrap();
+        assert_eq!(info.status, ConsentStatus::Pending);
+
+        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(stored.status, ConsentRecordStatus::AwaitingAuthorization);
     }
 
     // ── get_auth_token tests ────────────────────────────────────────────
