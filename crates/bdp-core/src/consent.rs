@@ -324,12 +324,9 @@ where
                         self.store.update(record.clone()).await?;
                     }
                 }
-                // Translate reauth signals (Plaid ITEM_LOGIN_REQUIRED, Yapily missing token)
-                // into a status transition instead of propagating as a gRPC error.
-                Err(
-                    err @ (DomainError::ReauthorizationRequired { .. }
-                    | DomainError::ConsentTokenUnavailable { .. }),
-                ) => {
+                // Translate reauth signals into a status transition instead of
+                // propagating as a gRPC error.
+                Err(err @ DomainError::ReauthorizationRequired { .. }) => {
                     info!(
                         consent_id,
                         old_status = ?record.status,
@@ -442,7 +439,20 @@ where
             }
         }
 
-        // 3. Request reauthorization at provider
+        // 3. Verify the consent has an access token (required for reauthorization).
+        //    Without a token, the provider cannot initiate recovery.
+        if self
+            .provider
+            .consent_access_token(&record.provider_data)
+            .is_none()
+        {
+            warn!(consent_id, "Cannot recover consent: no access token");
+            return Err(DomainError::Internal {
+                message: "Cannot recover consent: no access token".to_string(),
+            });
+        }
+
+        // 4. Request reauthorization at provider
         let result = self.provider.recover(&record.provider_data, locale).await?;
 
         // 4. Update status back to awaiting authorization
@@ -1273,6 +1283,8 @@ mod tests {
     /// Creates a `MockProvider` expecting a single `recover()` call returning success.
     fn mock_provider_for_recover() -> MockProvider {
         let mut mock = MockProvider::new();
+        mock.expect_consent_access_token()
+            .returning(|_| Some("token".to_string()));
         mock.expect_recover().times(1).returning(|_, _| {
             Box::pin(async {
                 Ok(ConsentRecoverResult {
@@ -1556,6 +1568,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_recover_consent_rejects_missing_access_token() {
+        let record = make_record(ConsentRecordStatus::Expired);
+        let mut provider = MockProvider::new();
+        // consent_access_token returns None — no token available.
+        provider.expect_consent_access_token().returning(|_| None);
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(provider),
+            store,
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let err = service.recover_consent("c-1", "en").await.unwrap_err();
+        assert!(
+            matches!(err, DomainError::InvalidConsentStatus { .. }),
+            "Expected InvalidConsentStatus, got: {:?}",
+            err,
+        );
+    }
+
     // ── get_consent tests ───────────────────────────────────────────────
 
     #[tokio::test]
@@ -1726,29 +1760,6 @@ mod tests {
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
         assert_eq!(stored.status, ConsentRecordStatus::ReauthorizationRequired);
         assert!(stored.error_detail.is_some());
-    }
-
-    #[tokio::test]
-    async fn test_get_consent_force_refresh_consent_token_unavailable_transitions_to_reauth_status()
-    {
-        let record = make_record(ConsentRecordStatus::Authorized);
-        let store = Arc::new(MockStore::with_record(record));
-        let service = ConsentServiceOrchestrator::new(
-            Arc::new(mock_provider_for_refresh_err(
-                DomainError::ConsentTokenUnavailable {
-                    consent_id: "c-1".to_string(),
-                },
-            )),
-            Arc::clone(&store),
-            300,
-            Arc::new(Metrics::new()),
-        );
-
-        let info = service.get_consent("c-1", true).await.unwrap();
-        assert_eq!(info.status, ConsentStatus::ReauthorizationRequired);
-
-        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::ReauthorizationRequired);
     }
 
     #[tokio::test]

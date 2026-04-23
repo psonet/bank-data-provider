@@ -36,10 +36,6 @@ pub enum DomainError {
         status: ConsentStatus,
     },
 
-    /// The consent token is not available (user has not completed authorization).
-    #[error("Consent token unavailable for consent {consent_id}")]
-    ConsentTokenUnavailable { consent_id: String },
-
     /// The cursor is malformed or does not match the request scope.
     #[error("Invalid cursor: {message}")]
     InvalidCursor { message: String },
@@ -147,9 +143,6 @@ mod tests {
             DomainError::InvalidConsentStatus {
                 consent_id: "c".into(),
                 status: ConsentStatus::Pending,
-            },
-            DomainError::ConsentTokenUnavailable {
-                consent_id: "c".into(),
             },
             DomainError::InvalidCursor {
                 message: "bad".into(),

@@ -84,14 +84,6 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
                 ..Default::default()
             },
         ),
-        DomainError::ConsentTokenUnavailable { consent_id } => build_status_typed(
-            Code::Unauthenticated,
-            &format!("Consent token unavailable for consent {consent_id}"),
-            &ReauthorizationRequired {
-                consent_id: FastStr::from(consent_id),
-                ..Default::default()
-            },
-        ),
         DomainError::ReauthorizationRequired { consent_id } => build_status_typed(
             Code::Unauthenticated,
             &format!("Reauthorization required for consent {consent_id}"),
@@ -287,15 +279,6 @@ mod tests {
         };
         let status = domain_error_to_status(err);
         assert_eq!(status.code(), Code::FailedPrecondition);
-    }
-
-    #[test]
-    fn test_consent_token_unavailable_maps_to_unauthenticated() {
-        let err = DomainError::ConsentTokenUnavailable {
-            consent_id: "c-1".into(),
-        };
-        let status = domain_error_to_status(err);
-        assert_eq!(status.code(), Code::Unauthenticated);
     }
 
     #[test]

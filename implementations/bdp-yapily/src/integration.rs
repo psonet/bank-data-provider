@@ -585,9 +585,13 @@ impl ConsentIntegration for YapilyIntegration {
         provider_data: &YapilyProviderData,
         _locale: &str,
     ) -> Result<ConsentRecoverResult, DomainError> {
+        // Core layer validates token presence; this is a defensive guard.
         let consent_token = provider_data.consent_token.as_deref().ok_or_else(|| {
-            DomainError::ConsentTokenUnavailable {
-                consent_id: provider_data.application_user_id.clone(),
+            DomainError::Internal {
+                message: format!(
+                    "consent_token missing in provider_data for {}",
+                    provider_data.application_user_id
+                ),
             }
         })?;
 
@@ -2617,8 +2621,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, DomainError::ConsentTokenUnavailable { .. }),
-            "Expected ConsentTokenUnavailable, got: {:?}",
+            matches!(err, DomainError::InvalidConsentStatus { .. }),
+            "Expected InvalidConsentStatus, got: {:?}",
             err
         );
     }
