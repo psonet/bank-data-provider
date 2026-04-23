@@ -832,7 +832,10 @@ pub(crate) fn plaid_transaction_to_domain(
     // merchant_name presence as a heuristic.
     let is_spending = match &tx.personal_finance_category {
         Some(cat) => is_spending_category(&cat.primary),
-        None => tx.merchant_name.as_ref().is_some_and(|name| !name.is_empty()),
+        None => tx
+            .merchant_name
+            .as_ref()
+            .is_some_and(|name| !name.is_empty()),
     };
 
     Ok(Transaction::new(
@@ -927,8 +930,8 @@ pub(crate) fn plaid_to_domain(err: PlaidError) -> DomainError {
 mod tests {
     use super::*;
     use crate::client::PersonalFinanceCategory;
-    use chrono::Timelike;
     use bdp_metrics::ManagementConfig;
+    use chrono::Timelike;
 
     /// Create a test PlaidTransaction with sensible defaults.
     fn make_tx(id: &str, amount: f64, pending: bool) -> PlaidTransaction {

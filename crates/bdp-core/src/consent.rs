@@ -1625,7 +1625,8 @@ mod tests {
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
         assert_eq!(
-            stored.expires_at, Some(original_expiry),
+            stored.expires_at,
+            Some(original_expiry),
             "expires_at should be preserved when provider returns None"
         );
     }
@@ -1655,7 +1656,8 @@ mod tests {
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
         assert_eq!(
-            stored.expires_at, Some(new_expiry),
+            stored.expires_at,
+            Some(new_expiry),
             "expires_at should be updated when provider returns a value"
         );
     }

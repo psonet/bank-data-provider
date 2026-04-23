@@ -1,0 +1,73 @@
+name: Build binaries
+description: >-
+  Build server binaries natively on the runner in two variants:
+  non-dev (default features) for all three servers, and devmode for plaid
+  and yapily. Outputs are placed under dist/<variant>/<bin>.
+
+inputs:
+  cache-key:
+    description: Shared cache key for Swatinem/rust-cache.
+    required: false
+    default: "build"
+
+outputs:
+  dist-path:
+    description: Path to the directory containing the built binaries.
+    value: dist
+
+runs:
+  using: composite
+  steps:
+    - name: Install libclang (for rocksdb's bindgen-runtime)
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y libclang-dev
+
+    - name: Install Rust (from rust-toolchain.toml)
+      shell: bash
+      run: rustup show active-toolchain || rustup toolchain install
+
+    # IMPORTANT: cache step must come before any `cargo` command so that the
+    # caches (registry, git, target/) are restored before the build starts.
+    # Only main and tag builds write to the cache; PR builds read-only against
+    # the main cache to avoid branch-scoped entries evicting each other.
+    - name: Rust cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.cache-key }}
+        save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+
+    - name: Build non-dev binaries
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build --release \
+          --bin plaid-server \
+          --bin yapily-server \
+          --bin mock-server
+
+        mkdir -p dist/nondev
+        for bin in plaid-server yapily-server mock-server; do
+          strip "target/release/${bin}"
+          cp "target/release/${bin}" "dist/nondev/${bin}"
+        done
+
+    - name: Build devmode binaries
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build --release \
+          -p bdp-plaid  --bin plaid-server  --features devmode \
+          -p bdp-yapily --bin yapily-server
+        # Note: --features applies to all -p packages in the invocation, and
+        # both bdp-plaid and bdp-yapily define `devmode`, so a single build
+        # covers both.
+
+        mkdir -p dist/dev
+        for bin in plaid-server yapily-server; do
+          strip "target/release/${bin}"
+          cp "target/release/${bin}" "dist/dev/${bin}"
+        done
+
+    - name: List built binaries
+      shell: bash
+      run: find dist -type f | sort
