@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.2.1 - 2026-04-24
+#### Bug Fixes
+- Fix release process. - (21d9791) - Rodion Goritskov
+#### Continuous Integration
+- Unify main workflow. - (98651cd) - Rodion Goritskov
+- Add workflow for main to maintain cache, enable caching for PR. - (6aef1ee) - Rodion Goritskov
+
+- - -
+
 ## v1.2.0 - 2026-04-24
 #### Continuous Integration
 - Publish image on PR. - (01ddb5a) - Rodion Goritskov
