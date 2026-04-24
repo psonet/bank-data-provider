@@ -61,7 +61,7 @@ bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
 # Store abstraction
 bdp-kv-store.workspace = true
 bdp-kv-store-inmemory.workspace = true
-bdp-kv-store-rocksdb.workspace = true
+bdp-kv-store-sql.workspace = true
 bdp-store.workspace = true
 
 # Sync pipeline (commitment + attestation)
@@ -601,7 +601,7 @@ use bdp_core::consent::{ConsentServiceOrchestrator, ConsentStore};
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
-use bdp_kv_store_rocksdb::RocksDbBackend;
+use bdp_kv_store_sql::SqlKvStore;
 use bdp_store::{ConsentStoreKv, SnapshotStoreKv, CommitmentStoreKv};
 use bdp_sync_prover::TransactionSyncProver;
 use bdp_sync_prover_local::LocalEnclave;
@@ -737,18 +737,24 @@ async fn main() {
             ));
             run_server(config, consent_store, snapshot_store, commitment_store, integration).await;
         }
-        "rocksdb" => {
-            let backend = RocksDbBackend::open(&config.store_path, &store_namespaces(retention))
-                .expect("failed to open RocksDB");
+        "sql" => {
+            let pool = bdp_kv_store_sql::sqlx::postgres::PgPoolOptions::new()
+                .max_connections(config.sql_pool_size)
+                .connect(&config.sql_connection_string)
+                .await
+                .expect("failed to connect to PostgreSQL");
+            let backend = SqlKvStore::open(Arc::new(pool), &store_namespaces(retention))
+                .await
+                .expect("failed to initialize SQL store");
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records"),
-                backend.namespace("pending_index"),
+                backend.namespace("consent_records").expect("ns"),
+                backend.namespace("pending_index").expect("ns"),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(
-                backend.namespace("snapshots"),
+                backend.namespace("snapshots").expect("ns"),
             ));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
-                backend.namespace("sync_state"),
+                backend.namespace("sync_state").expect("ns"),
             ));
             run_server(config, consent_store, snapshot_store, commitment_store, integration).await;
         }
@@ -771,8 +777,8 @@ async fn main() {
   (RFC-0004). The `LocalEnclave` is used for development; production
   deployments will use a platform-specific enclave implementation.
 - Store backends are selected via HOCON config: `InMemoryBackend` for
-  testing, `RocksDbBackend` for production (with native per-CF TTL for
-  automatic retention cleanup).
+  testing, `SqlKvStore` (Postgres-backed) for production (with
+  per-namespace TTL for automatic retention cleanup).
 
 **Wiring diagram (Path A):**
 
@@ -786,7 +792,7 @@ graph TD
     CS["ConsentService"]
     AS["AccountService"]
     STORES["ConsentStoreKv / SnapshotStoreKv / CommitmentStoreKv<br/><i>bdp-store</i>"]
-    KV["KvStore<br/><i>InMemoryBackend or RocksDbBackend</i>"]
+    KV["KvStore<br/><i>InMemoryBackend or SqlKvStore</i>"]
 
     CLIENT --> INT
     INT --> CS
@@ -811,7 +817,7 @@ graph TD
     CS["ConsentService"]
     AS["AccountService"]
     STORES["ConsentStoreKv / CommitmentStoreKv<br/><i>bdp-store</i>"]
-    KV["KvStore<br/><i>InMemoryBackend or RocksDbBackend</i>"]
+    KV["KvStore<br/><i>InMemoryBackend or SqlKvStore</i>"]
 
     CLIENT --> INT
     INT --> CS

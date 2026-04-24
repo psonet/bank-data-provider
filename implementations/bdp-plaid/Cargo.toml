@@ -23,7 +23,6 @@ bdp-sync-prover-local.workspace = true
 # Workspace crates — store layer
 bdp-kv-store.workspace = true
 bdp-kv-store-inmemory.workspace = true
-bdp-kv-store-rocksdb.workspace = true
 bdp-kv-store-sql.workspace = true
 bdp-store.workspace = true
 

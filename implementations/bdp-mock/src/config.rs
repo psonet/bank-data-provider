@@ -2,8 +2,8 @@
 //!
 //! Defines [`MockConfig`] — the top-level configuration loaded from
 //! a HOCON config file. Covers gRPC server settings, consent/snapshot
-//! store backend, consent page server address, bank data RocksDB path,
-//! and data generation parameters.
+//! store backend, consent page server address, bank data store
+//! connection settings, and data generation parameters.
 
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
@@ -11,15 +11,13 @@ use serde::Deserialize;
 
 /// Configuration for the store backend.
 ///
-/// Selects between in-memory (default, no persistence), RocksDB
-/// (persistent, single-node), and SQL (PostgreSQL or MySQL).
+/// Selects between in-memory (default, no persistence) and SQL
+/// (PostgreSQL or MySQL).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum StoreConfig {
     #[serde(rename = "inmemory")]
     InMemory,
-    #[serde(rename = "rocksdb")]
-    RocksDb { path: String },
     #[serde(rename = "sql")]
     Sql {
         connection_string: String,

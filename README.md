@@ -63,7 +63,7 @@ graph TD
 
     KV["KvStore trait"]
     INMEM["InMemoryBackend"]
-    ROCKS["RocksDbBackend"]
+    SQL["SqlKvStore"]
 
     CLIENT --> TX_SVC
     CLIENT --> CONSENT_SVC
@@ -98,7 +98,7 @@ graph TD
     SNAPSHOT_KV --> KV
     COMMITMENT_KV --> KV
     KV --> INMEM
-    KV --> ROCKS
+    KV --> SQL
 ```
 
 ### Sync Pipeline
@@ -167,7 +167,8 @@ trait. No domain crate depends on a concrete storage backend.
 | `CommitmentStoreKv` | Serialized Verkle tree state | `{consent}:{account}:{cursor}` | `sync_state` |
 
 Backends are swappable at startup: `InMemoryBackend` for development
-and tests, `RocksDbBackend` with per-namespace TTL for production.
+and tests, `SqlKvStore` (Postgres-backed, with per-namespace TTL) for
+production.
 
 ## Client Integration
 
@@ -385,7 +386,7 @@ contains only `transaction_id → content_hash` maps.
 |-------|-------------|
 | [`bdp-kv-store`](store/bdp-kv-store/) | Backend-agnostic `KvStore` trait with namespace + TTL support |
 | [`bdp-kv-store-inmemory`](store/bdp-kv-store-inmemory/) | In-memory `KvStore` backend for testing and development |
-| [`bdp-kv-store-rocksdb`](store/bdp-kv-store-rocksdb/) | RocksDB `KvStore` backend with native per-column-family TTL |
+| [`bdp-kv-store-sql`](store/bdp-kv-store-sql/) | Postgres-backed `KvStore` backend with per-namespace TTL |
 | [`bdp-store`](store/bdp-store/) | Domain store adapters: `ConsentStoreKv`, `SnapshotStoreKv`, `CommitmentStoreKv` |
 
 ### Provider Implementations
@@ -474,12 +475,12 @@ docker compose up mock-server
 | yapily-server | `BIN_NAME=yapily-server BIN_CRATE=bdp-yapily` | 8082, 8083 |
 | plaid-server | `BIN_NAME=plaid-server BIN_CRATE=bdp-plaid` | 8084 |
 
-The images are `FROM scratch` with only the statically linked binary
-and CA certificates (~30-60 MB). The embedded HOCON defaults bind to
-`[::1]` (loopback) -- for container connectivity, provide a config
-override binding to `[::]` or `0.0.0.0`. See the
-[Docker Build Guide](docs/docker-build.md) for configuration, RocksDB
-persistence, and MUSL build details.
+The images are `FROM scratch` with only the statically linked MUSL binary,
+CA certificates, and the embedded docker config (~10-30 MB). The embedded
+HOCON defaults bind to `[::1]` (loopback) -- for container connectivity,
+provide a config override binding to `[::]` or `0.0.0.0`. See the
+[Docker Build Guide](docs/docker-build.md) for configuration and build
+details.
 
 ## Documentation
 
