@@ -22,20 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-
-      - name: Install Rust (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-test
         with:
-          shared-key: host-test
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
-
-      - name: cargo test --workspace
-        run: cargo test --workspace --no-fail-fast
-
-      - name: cargo test (SQL integration, testcontainers)
-        run: cargo test -p bdp-kv-store-sql --features test-integration --no-fail-fast
+          # Tag-ref cache entries are unreachable from branches, so saving
+          # them just churns the repo's cache quota for no benefit.
+          save-cache: "false"
 
   build:
     name: Build server binaries (non-dev + devmode)
@@ -46,6 +37,8 @@ jobs:
 
       - name: Build server binaries
         uses: ./.github/actions/build-binaries
+        with:
+          save-cache: "false"
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4

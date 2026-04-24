@@ -22,42 +22,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-
-      - name: Install Rust (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: host-check
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
-
-      - name: cargo fmt --check
-        run: cargo fmt --all -- --check
-
-      - name: cargo clippy
-        # Warnings are informational for now; existing lint debt prevents
-        # `-D warnings` enforcement. Tighten once the debt is paid down.
-        run: cargo clippy --workspace --all-targets
+      - uses: ./.github/actions/rust-check
 
   test:
     name: Unit & integration tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-
-      - name: Install Rust (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: host-test
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
-
-      - name: cargo test --workspace
-        run: cargo test --workspace --no-fail-fast
-
-      - name: cargo test (SQL integration, testcontainers)
-        run: cargo test -p bdp-kv-store-sql --features test-integration --no-fail-fast
+      - uses: ./.github/actions/rust-test
 
   build:
     name: Build server binaries (non-dev + devmode)

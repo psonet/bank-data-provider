@@ -1,0 +1,42 @@
+name: Main
+
+# Runs on every push to main. The point is not to gate merges (PRs already
+# do that) but to populate the rust-cache entries that every downstream PR
+# falls back to. Without this, caches that were written by PR #N only live
+# under that PR's ref and disappear the moment the PR is closed, leaving new
+# PRs with nothing to warm up from.
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: main-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format & lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/rust-check
+
+  test:
+    name: Unit & integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/rust-test
+
+  build:
+    name: Build server binaries (non-dev + devmode)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build server binaries
+        uses: ./.github/actions/build-binaries
