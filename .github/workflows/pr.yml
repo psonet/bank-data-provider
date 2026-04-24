@@ -62,5 +62,3 @@ jobs:
 
       - name: Build server binaries
         uses: ./.github/actions/build-binaries
-        with:
-          cache-key: build

@@ -46,8 +46,6 @@ jobs:
 
       - name: Build server binaries
         uses: ./.github/actions/build-binaries
-        with:
-          cache-key: build
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
