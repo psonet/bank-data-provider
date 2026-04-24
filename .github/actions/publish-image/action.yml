@@ -1,0 +1,68 @@
+name: Publish server image
+description: >-
+  Stage a prebuilt server binary from the `bins` artifact, then build and push
+  a runtime image to GHCR. Expects the caller to have uploaded dist/ via the
+  build-binaries action and to have logged in (or to pass credentials below).
+
+inputs:
+  bin:
+    description: Binary name (plaid-server, yapily-server, mock-server).
+    required: true
+  variant:
+    description: Build variant directory inside the artifact (nondev or dev).
+    required: true
+  tags:
+    description: >-
+      Newline-separated list of fully-qualified image tags to push. The caller
+      owns the tag scheme (release vs. PR).
+    required: true
+  registry:
+    description: Container registry hostname.
+    required: false
+    default: ghcr.io
+  registry-username:
+    description: Registry login user.
+    required: true
+  registry-password:
+    description: Registry login token.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Download binaries
+      uses: actions/download-artifact@v4
+      with:
+        name: bins
+        path: artifact/
+
+    - name: Stage binary for this image
+      shell: bash
+      run: |
+        set -euo pipefail
+        # The Dockerfile expects dist/${BIN_NAME}. Pick the right variant's
+        # binary out of the unified artifact.
+        mkdir -p dist
+        cp "artifact/${{ inputs.variant }}/${{ inputs.bin }}" "dist/${{ inputs.bin }}"
+        ls -la dist/
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ inputs.registry }}
+        username: ${{ inputs.registry-username }}
+        password: ${{ inputs.registry-password }}
+
+    - name: Build & push image
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: Dockerfile
+        push: true
+        platforms: linux/amd64
+        build-args: |
+          BIN_NAME=${{ inputs.bin }}
+        tags: ${{ inputs.tags }}

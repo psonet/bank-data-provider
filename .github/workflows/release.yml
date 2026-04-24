@@ -83,48 +83,21 @@ jobs:
       - name: Resolve version from tag
         id: version
         run: |
-          # GITHUB_REF is e.g. refs/tags/v1.2.3; strip to 1.2.3.
+          # GITHUB_REF is e.g. refs/tags/v1.2.3; strip the refs/tags/ prefix
+          # and the leading v to produce 1.2.3 for the image tag.
           tag="${GITHUB_REF#refs/tags/}"
           version="${tag#v}"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Download binaries
-        uses: actions/download-artifact@v4
+      - name: Publish image
+        uses: ./.github/actions/publish-image
         with:
-          name: bins
-          path: artifact/
-
-      - name: Stage binary for this matrix entry
-        run: |
-          set -euo pipefail
-          # The Dockerfile expects dist/${BIN_NAME}. Pick the right variant's
-          # binary out of the unified artifact.
-          mkdir -p dist
-          cp "artifact/${{ matrix.variant }}/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          ls -la dist/
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
+          bin: ${{ matrix.bin }}
+          variant: ${{ matrix.variant }}
           registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build & push image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          push: true
-          platforms: linux/amd64
-          build-args: |
-            BIN_NAME=${{ matrix.bin }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
           tags: |
-            ${{ env.IMAGE_REPO }}:${{ steps.version.outputs.tag }}-${{ matrix.tag_suffix }}
             ${{ env.IMAGE_REPO }}:${{ steps.version.outputs.version }}-${{ matrix.tag_suffix }}
 
   github-release:
@@ -137,15 +110,16 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF#refs/tags/}"
+          version="${tag#v}"
           {
             echo "## Container images"
             echo
             echo '```bash'
-            echo "docker pull ${IMAGE_REPO}:${tag}-plaid-server"
-            echo "docker pull ${IMAGE_REPO}:${tag}-yapily-server"
-            echo "docker pull ${IMAGE_REPO}:${tag}-mock-server"
-            echo "docker pull ${IMAGE_REPO}:${tag}-dev-plaid-server"
-            echo "docker pull ${IMAGE_REPO}:${tag}-dev-yapily-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-plaid-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-yapily-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-mock-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-dev-plaid-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-dev-yapily-server"
             echo '```'
           } > body.md
           cat body.md
