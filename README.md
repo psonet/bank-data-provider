@@ -475,12 +475,12 @@ docker compose up mock-server
 | yapily-server | `BIN_NAME=yapily-server BIN_CRATE=bdp-yapily` | 8082, 8083 |
 | plaid-server | `BIN_NAME=plaid-server BIN_CRATE=bdp-plaid` | 8084 |
 
-The images are distroless-based (`gcr.io/distroless/cc-debian12:nonroot`)
-with only the prebuilt binary and the embedded docker config (~20-40 MB).
-The embedded HOCON defaults bind to `[::1]` (loopback) -- for container
-connectivity, provide a config override binding to `[::]` or `0.0.0.0`.
-See the [Docker Build Guide](docs/docker-build.md) for configuration and
-build details.
+The images are `FROM scratch` with only the statically linked MUSL binary,
+CA certificates, and the embedded docker config (~10-30 MB). The embedded
+HOCON defaults bind to `[::1]` (loopback) -- for container connectivity,
+provide a config override binding to `[::]` or `0.0.0.0`. See the
+[Docker Build Guide](docs/docker-build.md) for configuration and build
+details.
 
 ## Documentation
 

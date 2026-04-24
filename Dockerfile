@@ -1,17 +1,26 @@
 # Slim runtime image for BDP server binaries.
 #
-# Expects a prebuilt binary under dist/${BIN_NAME} (glibc, x86_64). Binaries
-# are produced by the build-binaries composite action
-# (.github/actions/build-binaries), which runs `cargo build --release`
-# natively on an Ubuntu runner.
+# Expects a prebuilt, statically linked MUSL binary under dist/${BIN_NAME}.
+# Binaries are produced by the build-binaries composite action
+# (.github/actions/build-binaries), which cross-compiles via cargo-zigbuild
+# to x86_64-unknown-linux-musl on an Ubuntu runner.
 #
 # Build args:
 #   BIN_NAME -- the binary file name under dist/ (mock-server, yapily-server, plaid-server)
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+# Stage a CA bundle. A MUSL-static binary carries its own libc, but it still
+# needs the system trust store to verify TLS certificates when calling
+# upstream bank APIs.
+FROM alpine:3.21 AS certs
+RUN apk add --no-cache ca-certificates
+
+FROM scratch AS runtime
 ARG BIN_NAME
 
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY dist/${BIN_NAME} /usr/local/bin/server
 COPY docker/docker.conf /etc/server/docker.conf
+
+USER 65534
 
 ENTRYPOINT ["/usr/local/bin/server", "-vv", "-c", "/etc/server/docker.conf"]

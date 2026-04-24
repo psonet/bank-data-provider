@@ -1,8 +1,9 @@
 # Docker Build Guide
 
 This guide covers building and running BDP server binaries as Docker images.
-Images are produced by CI (GitHub Actions) from natively-built glibc
-binaries and packaged on top of `gcr.io/distroless/cc-debian12:nonroot`.
+Images are produced by CI (GitHub Actions) from statically linked MUSL
+binaries (cross-compiled via `cargo-zigbuild`) and packaged on a
+`FROM scratch` base.
 
 ## Prerequisites
 
@@ -93,15 +94,16 @@ history of the RocksDB backend (replaced by SQL).
 
 | Property | Value |
 |---|---|
-| Base image | `gcr.io/distroless/cc-debian12:nonroot` |
-| Libc | glibc |
-| Binary | Stripped release build (host-native x86_64 glibc) |
+| Base image | `FROM scratch` |
+| Libc | MUSL, statically linked into the binary |
+| Binary | Stripped release build, `x86_64-unknown-linux-musl` |
 | Docker config | `/etc/server/docker.conf` (baked in from `docker/docker.conf`) |
-| Process user | UID 65532 (`nonroot`) |
+| CA certificates | `/etc/ssl/certs/ca-certificates.crt` (copied from an Alpine staging stage) |
+| Process user | UID 65534 (`nobody`) |
 | Entrypoint | `/usr/local/bin/server -vv -c /etc/server/docker.conf` |
 
-The images contain only the server binary and the embedded docker config.
-No shell, no package manager, no OS userland.
+The images contain only the server binary, the embedded docker config, and
+a CA bundle for TLS. No shell, no package manager, no OS userland.
 
 ## Build architecture
 
@@ -111,15 +113,18 @@ image. The actual compilation happens outside Docker:
 
 ```mermaid
 graph LR
-    A[Ubuntu runner: cargo build --release] --> B[dist/*/bin]
+    A[Ubuntu runner: cargo zigbuild --target x86_64-unknown-linux-musl] --> B[dist/*/bin]
     B --> C[docker build -t ... --build-arg BIN_NAME=...]
     C --> D[ghcr.io/psonet/bank-data-provider:...]
 ```
 
-The reusable composite action `.github/actions/build-binaries` compiles the
-server binaries for both non-dev and devmode variants, stages them under
+The reusable composite action `.github/actions/build-binaries` uses zig
+(via `cargo-zigbuild`) as the C toolchain and linker to cross-compile every
+binary for `x86_64-unknown-linux-musl`, staging them under
 `dist/<variant>/<bin>`, and hands them to the `docker/build-push-action`
-matrix in `.github/workflows/release.yml`.
+matrix in `.github/workflows/release.yml`. Using zig avoids installing
+`musl-tools` on the runner and handles C dependencies (aws-lc-sys, etc.)
+that ship in the transitive graph.
 
 ## Plaid server requires API credentials
 
