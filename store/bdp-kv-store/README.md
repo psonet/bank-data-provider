@@ -1,9 +1,9 @@
 # bdp-kv-store
 
 Backend-agnostic key-value store trait. Defines the `KvStore` interface that
-all persistence backends (in-memory, RocksDB, future Redis) implement. Domain
-stores (consent, snapshot, commitment) depend only on this trait, never on a
-specific backend.
+all persistence backends (in-memory, SQL/Postgres, and any future backends)
+implement. Domain stores (consent, snapshot, commitment) depend only on this
+trait, never on a specific backend.
 
 ## Architecture
 
@@ -12,12 +12,12 @@ graph TD
     DOMAIN["Domain Adapters<br/><i>bdp-store</i>"]
     KV["KvStore trait<br/><i>bdp-kv-store</i>"]
     MEM["InMemoryBackend<br/><i>bdp-kv-store-inmemory</i>"]
-    ROCKS["RocksDbBackend<br/><i>bdp-kv-store-rocksdb</i>"]
+    SQL["SqlKvStore<br/><i>bdp-kv-store-sql</i>"]
     FUTURE["Future backends<br/><i>Redis, S3, ...</i>"]
 
     DOMAIN --> KV
     KV --> MEM
-    KV --> ROCKS
+    KV --> SQL
     KV --> FUTURE
 
     style KV fill:#e1f5fe,stroke:#0288d1
@@ -48,8 +48,8 @@ keeps the trait minimal and backend-independent.
 
 ### `NamespaceConfig`
 
-Each namespace maps to a backend-specific isolation unit: a RocksDB column
-family, a Redis key prefix, or a separate `HashMap`.
+Each namespace maps to a backend-specific isolation unit: a SQL table
+(one per namespace), a Redis key prefix, or a separate `HashMap`.
 
 ```rust
 let configs = vec![

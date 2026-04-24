@@ -16,7 +16,6 @@ use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer
 use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi};
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
-use bdp_kv_store_rocksdb::RocksDbBackend;
 use bdp_kv_store_sql::SqlKvStore;
 use bdp_metrics::{start_management_server, Metrics};
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
@@ -292,29 +291,6 @@ async fn main() {
         StoreConfig::InMemory => {
             info!("Using in-memory stores (data will not persist across restarts)");
             let backend = InMemoryBackend::open(&store_namespaces(retention));
-            let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records"),
-                backend.namespace("pending_index"),
-                backend.namespace("provider_ref_index"),
-            ));
-            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
-                backend.namespace("sync_state"),
-            ));
-            run_server(
-                config,
-                consent_store,
-                commitment_store,
-                integration,
-                institution_mapping,
-                client,
-                metrics,
-            )
-            .await;
-        }
-        StoreConfig::RocksDb { ref path } => {
-            info!(path = %path, "Using RocksDB persistent stores");
-            let backend = RocksDbBackend::open(path, &store_namespaces(retention))
-                .expect("failed to open RocksDB store");
             let consent_store = Arc::new(ConsentStoreKv::new(
                 backend.namespace("consent_records"),
                 backend.namespace("pending_index"),

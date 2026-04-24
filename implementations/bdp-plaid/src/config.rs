@@ -21,15 +21,13 @@ const PLAID_PRODUCTION_BASE_URL: &str = "https://production.plaid.com";
 
 /// Configuration for the store backend.
 ///
-/// Selects between in-memory (default, no persistence) and RocksDB
-/// (persistent, single-node) storage.
+/// Selects between in-memory (default, no persistence) and SQL
+/// (persistent, Postgres-backed) storage.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum StoreConfig {
     #[serde(rename = "inmemory")]
     InMemory,
-    #[serde(rename = "rocksdb")]
-    RocksDb { path: String },
     #[serde(rename = "sql")]
     Sql {
         connection_string: String,
@@ -468,16 +466,6 @@ mod tests {
     fn test_store_config_default_is_inmemory() {
         let store = StoreConfig::default();
         assert!(matches!(store, StoreConfig::InMemory));
-    }
-
-    #[test]
-    fn test_store_config_deserialize_rocksdb() {
-        let store: StoreConfig =
-            serde_json::from_str(r#"{"type": "rocksdb", "path": "/data/plaid"}"#).unwrap();
-        match store {
-            StoreConfig::RocksDb { path } => assert_eq!(path, "/data/plaid"),
-            other => panic!("expected RocksDb, got: {other:?}"),
-        }
     }
 
     // ── CommitmentConfig ─────────────────────────────────────────────

@@ -1,45 +1,32 @@
 # Docker Build Guide
 
 This guide covers building and running BDP server binaries as Docker images.
-The build produces fully statically linked MUSL binaries packaged in `FROM scratch`
-images with no runtime OS dependencies beyond CA certificates.
+Images are produced by CI (GitHub Actions) from natively-built glibc
+binaries and packaged on top of `gcr.io/distroless/cc-debian12:nonroot`.
 
 ## Prerequisites
 
 - Docker 24+ with BuildKit enabled (default since Docker 23)
 - Docker Compose v2 (`docker compose`, not `docker-compose`)
 
-## Quick Start
+## Runtime images
 
-Build a single image directly with `docker build`:
+CI publishes one image per server binary to
+`ghcr.io/psonet/bank-data-provider`. Tag suffix identifies the binary and,
+for plaid/yapily, the devmode variant:
 
-```sh
-# mock-server (synthetic data provider)
-docker build \
-  --build-arg BIN_NAME=mock-server \
-  --build-arg BIN_CRATE=bdp-mock \
-  -t bdp-mock-server \
-  .
+| Binary | Non-dev tag | Devmode tag |
+|---|---|---|
+| `plaid-server` | `vX.Y.Z-plaid-server` | `vX.Y.Z-dev-plaid-server` |
+| `yapily-server` | `vX.Y.Z-yapily-server` | `vX.Y.Z-dev-yapily-server` |
+| `mock-server` | `vX.Y.Z-mock-server` | — |
 
-# yapily-server (Yapily bank aggregator)
-docker build \
-  --build-arg BIN_NAME=yapily-server \
-  --build-arg BIN_CRATE=bdp-yapily \
-  -t bdp-yapily-server \
-  .
-
-# plaid-server (Plaid bank aggregator)
-docker build \
-  --build-arg BIN_NAME=plaid-server \
-  --build-arg BIN_CRATE=bdp-plaid \
-  -t bdp-plaid-server \
-  .
-```
-
-Run a built image:
+Pull and run:
 
 ```sh
-docker run --rm -p 8080:8080 -p 8081:8081 bdp-mock-server
+docker pull ghcr.io/psonet/bank-data-provider:vX.Y.Z-mock-server
+docker run --rm -p 8080:8080 -p 8081:8081 \
+  ghcr.io/psonet/bank-data-provider:vX.Y.Z-mock-server
 ```
 
 ## Docker Compose
@@ -47,17 +34,7 @@ docker run --rm -p 8080:8080 -p 8081:8081 bdp-mock-server
 `docker-compose.yml` defines all three services with their port mappings.
 
 ```sh
-# Build all images
-docker compose build
-
-# Build a single image
-docker compose build mock-server
-
-# Start a service (builds first if not already built)
 docker compose up mock-server
-
-# Start in detached mode
-docker compose up -d mock-server
 ```
 
 Port assignments:
@@ -68,22 +45,9 @@ Port assignments:
 | yapily-server | 8082 | 8083 | 8080 / 8081 |
 | plaid-server | 8084 | 8085 | 8080 / 8081 |
 
-## Build Arguments
+## Embedded configuration
 
-The Dockerfile is parameterized with two required build arguments:
-
-| Argument | Purpose | Values |
-|---|---|---|
-| `BIN_NAME` | Cargo binary target name | `mock-server`, `yapily-server`, `plaid-server` |
-| `BIN_CRATE` | Workspace crate containing the binary | `bdp-mock`, `bdp-yapily`, `bdp-plaid` |
-
-Both arguments must be provided together. `BIN_CRATE` is passed to
-`cargo build --package` to explicitly select the workspace crate. `BIN_NAME`
-selects the binary within that crate via `cargo build --bin`.
-
-## Runtime Defaults
-
-Each image ships with a built-in Docker config at `/etc/server/docker.conf`
+Each image ships with a built-in docker config at `/etc/server/docker.conf`
 (source: `docker/docker.conf`). The ENTRYPOINT loads it automatically:
 
 ```
@@ -96,135 +60,70 @@ This overlay changes three things from the embedded developer defaults:
 |---|---|---|
 | gRPC / HTTP listen address | `[::1]` (loopback) | `[::]` (all interfaces) |
 | Log level | error | info (`-vv`) |
-| Store type & data paths | in-memory | RocksDB under `/data` (`/data/store`, `/data/bank-data`) |
+| Store backend | in-memory | SQL (Postgres at `postgres:5432`) |
 
-No manual config file is needed to start a container — `docker run` works
-out of the box.
+The docker-compose stack provides the Postgres instance the override points
+at. For standalone `docker run`, supply your own Postgres and a custom
+config (see below).
 
-## Custom Configuration
+## Custom configuration
 
-To override the Docker defaults, mount your own HOCON file and pass it as
-the argument (replaces the default ENTRYPOINT args):
+Override the docker defaults by mounting your own HOCON file and passing
+it as the argument list (replaces the default ENTRYPOINT args):
 
 ```sh
 docker run --rm \
   -p 8080:8080 -p 8081:8081 \
   -v ./my-override.conf:/config/override.conf:ro \
-  bdp-mock-server \
+  ghcr.io/psonet/bank-data-provider:vX.Y.Z-mock-server \
   -vv -c /config/override.conf
 ```
 
-## RocksDB Persistence
+## Store persistence
 
-The Docker config writes RocksDB data under `/data`. Without a volume mount
-this data is lost when the container stops.
+The embedded config uses the SQL (Postgres) backend. All durable state
+(consents, snapshots, commitment tree) lives in Postgres — the image
+itself is stateless and carries no writable volume. Ephemeral testing can
+override to `type = "inmemory"` in a custom config.
 
-For persistent storage, mount a named volume at `/data`:
+See [RFC-0007](rfc/0007-remove-rocksdb-backend.md) for the removal
+history of the RocksDB backend (replaced by SQL).
 
-```sh
-docker run --rm \
-  -p 8080:8080 -p 8081:8081 \
-  -v bdp-mock-data:/data \
-  bdp-mock-server
-```
-
-Docker Compose already includes named volumes per service (`mock-server-data`,
-`yapily-server-data`, `plaid-server-data`). Data survives `docker compose down`
-and is only removed with `docker compose down -v`.
-
-## Image Details
+## Image details
 
 | Property | Value |
 |---|---|
-| Builder base | `rust:1.93-alpine3.21` |
-| Runtime base | `FROM scratch` (empty filesystem) |
-| Libc | MUSL (statically linked) |
-| Binary | Stripped release build (native Alpine MUSL) |
-| CA certificates | `/etc/ssl/certs/ca-certificates.crt` (copied from builder) |
+| Base image | `gcr.io/distroless/cc-debian12:nonroot` |
+| Libc | glibc |
+| Binary | Stripped release build (host-native x86_64 glibc) |
 | Docker config | `/etc/server/docker.conf` (baked in from `docker/docker.conf`) |
-| Data directory | `/data` (owned by UID 65534, writable) |
-| Process user | UID 65534 (`nobody`) |
+| Process user | UID 65532 (`nonroot`) |
 | Entrypoint | `/usr/local/bin/server -vv -c /etc/server/docker.conf` |
 
-The images contain only the server binary, CA certificates, the Docker config
-overlay, and an empty `/data` directory. There is no shell, package manager,
-or OS userland.
+The images contain only the server binary and the embedded docker config.
+No shell, no package manager, no OS userland.
 
-## Build Architecture
+## Build architecture
 
-The Dockerfile uses four stages with `cargo-chef` for dependency layer caching:
+The `Dockerfile` at the repo root is a minimal packaging step — it expects
+a prebuilt binary under `dist/${BIN_NAME}` and copies it into the runtime
+image. The actual compilation happens outside Docker:
 
 ```mermaid
-graph TD
-    A[Stage 1: chef - Install cargo-chef and Alpine build tools]
-    B[Stage 2: planner - COPY source, generate recipe.json]
-    C[Stage 3: builder - Cook dependencies, then build binary]
-    D[Stage 4: runtime - FROM scratch, copy binary and CA certs]
-
-    A --> B
-    B --> C
-    C --> D
+graph LR
+    A[Ubuntu runner: cargo build --release] --> B[dist/*/bin]
+    B --> C[docker build -t ... --build-arg BIN_NAME=...]
+    C --> D[ghcr.io/psonet/bank-data-provider:...]
 ```
 
-**Stage 1 (chef):** Installs Alpine build dependencies (clang 19, LLVM 19,
-cmake, musl-dev) and `cargo-chef` into the base Rust image. This layer is
-shared between the planner and builder stages.
+The reusable composite action `.github/actions/build-binaries` compiles the
+server binaries for both non-dev and devmode variants, stages them under
+`dist/<variant>/<bin>`, and hands them to the `docker/build-push-action`
+matrix in `.github/workflows/release.yml`.
 
-**Stage 2 (planner):** Copies the entire source tree and runs
-`cargo chef prepare` to produce `recipe.json`, a dependency skeleton that
-captures all transitive dependency metadata without the application source.
-
-**Stage 3 (builder):** Runs `cargo chef cook` with `recipe.json` to compile
-all dependencies. This layer is cached by Docker and only invalidated when
-`Cargo.toml` or `Cargo.lock` changes, not when application source changes.
-Then copies source, re-applies the `bindgen-static` feature switch, and runs
-`cargo build --release --package $BIN_CRATE --bin $BIN_NAME`, followed by
-`strip` to reduce binary size.
-
-**Stage 4 (runtime):** Copies only the stripped binary and CA certificate bundle
-from the builder into an empty `FROM scratch` image.
-
-## MUSL Considerations
-
-RocksDB uses `bindgen` to generate Rust bindings for its C++ API. Under MUSL
-(Alpine / static linking), `bindgen` must link `libclang` statically rather than
-loading it at runtime via `dlopen`. Two feature flags control this behavior in
-`bdp-kv-store-rocksdb` and `bdp-mock`:
-
-| Feature | Behavior | Use when |
-|---|---|---|
-| `bindgen-runtime` (default) | Loads `libclang` dynamically at build time | macOS, glibc Linux (local dev) |
-| `bindgen-static` | Links `libclang` statically at build time | MUSL targets (Docker Alpine) |
-
-The two features are mutually exclusive. The Dockerfile switches from
-`bindgen-runtime` to `bindgen-static` via `sed` in both the planner and
-builder stages (the planner switch ensures `cargo-chef` captures the correct
-feature set; the builder switch is re-applied because `COPY .` overwrites it).
-
-Static linking of `libclang` pulls in the full LLVM library, which introduces
-several Alpine-specific challenges that the Dockerfile addresses:
-
-1. **Merged LLVM archive.** Alpine's LLVM packages provide individual component
-   `.a` files but no monolithic `libLLVM-19.a`. The `clang-sys` crate expects
-   the monolithic name, so the Dockerfile merges all component archives into
-   `libLLVM-19.a` using `ar -M`.
-
-2. **llvm-config wrapper.** Alpine's `llvm-config --shared-mode` returns
-   `"shared"` (it was built with shared libs). This causes `clang-sys` to emit
-   wrong linker flags. A wrapper script intercepts `--shared-mode` and returns
-   `"static"` instead.
-
-3. **ZSTD linkage.** LLVM's static archives reference `zstd` symbols, but
-   `clang-sys` does not emit `cargo:rustc-link-lib=zstd`. The Dockerfile sets
-   `RUSTFLAGS="-C link-arg=-Wl,-Bstatic,-lzstd,-Bdynamic"` to inject a
-   statically-resolved `-lzstd` into all link commands. The `-Bstatic`/
-   `-Bdynamic` wrapper is required because a bare `-lzstd` resolves to the
-   shared library, producing a dynamically linked build-script binary that
-   cannot execute under MUSL's static linking model.
-
-## Note: Plaid Server Requires API Credentials
+## Plaid server requires API credentials
 
 The `plaid-server` binary requires Plaid API credentials (`client_id` and
 `secret`) to operate. Pass them via a custom config file mounted into the
-container (see [Custom Configuration](#custom-configuration)). Without
+container (see [Custom configuration](#custom-configuration)). Without
 valid credentials, the server will start but API calls will fail.
