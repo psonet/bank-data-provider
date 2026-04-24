@@ -3,12 +3,13 @@ branch_whitelist = ["main"]
 ignore_merge_commits = true
 generate_mono_repository_global_tag = false
 
-[git_hooks]
-
-[commit_types]
+# Push the bump commit and its tag as soon as cog creates them. Without this,
+# CI has to push manually
+post_bump_hooks = [
+    "git push origin HEAD:main",
+    "git push origin v{{version}}",
+]
 
 [changelog]
 path = "CHANGELOG.md"
 authors = []
-
-[bump_profiles]

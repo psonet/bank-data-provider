@@ -1,0 +1,34 @@
+name: Rust format & lint
+description: >-
+  Run cargo fmt --check and cargo clippy against the workspace, with a
+  shared rust-cache entry so PRs warm up from main.
+
+inputs:
+  save-cache:
+    description: >-
+      Whether to save the rust-cache entry after the run. Set to "false" for
+      tag/release builds; leave as "true" for main and PR runs.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust (from rust-toolchain.toml)
+      shell: bash
+      run: rustup show active-toolchain || rustup toolchain install
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: host-check
+        save-if: ${{ inputs.save-cache }}
+
+    - name: cargo fmt --check
+      shell: bash
+      run: cargo fmt --all -- --check
+
+    - name: cargo clippy
+      shell: bash
+      # Warnings are informational for now; existing lint debt prevents
+      # `-D warnings` enforcement. Tighten once the debt is paid down.
+      run: cargo clippy --workspace --all-targets

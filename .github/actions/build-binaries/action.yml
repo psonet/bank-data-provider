@@ -10,6 +10,13 @@ inputs:
     description: Shared cache key for Swatinem/rust-cache.
     required: false
     default: "build-musl"
+  save-cache:
+    description: >-
+      Whether to save the rust-cache entry after the build. Set to "false"
+      for tag/release builds (entries scoped to a tag ref are unreachable
+      from any branch); leave as "true" for main and PR runs.
+    required: false
+    default: "true"
 
 outputs:
   dist-path:
@@ -30,13 +37,11 @@ runs:
 
     # IMPORTANT: cache step must come before any `cargo` command so that the
     # caches (registry, git, target/) are restored before the build starts.
-    # Only main and tag builds write to the cache; PR builds read-only against
-    # the main cache to avoid branch-scoped entries evicting each other.
     - name: Rust cache
       uses: Swatinem/rust-cache@v2
       with:
         shared-key: ${{ inputs.cache-key }}
-        save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+        save-if: ${{ inputs.save-cache }}
 
     - name: Install cargo-zigbuild
       shell: bash
