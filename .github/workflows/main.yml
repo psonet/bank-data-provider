@@ -61,8 +61,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      # cog.toml's post_bump_hooks push the bump commit and tag; pushing the
-      # tag triggers release.yml, which restores the caches just saved above.
+      # cog.toml's post_bump_hooks push the bump commit and tag.
       - name: Cocogitto bump
         uses: cocogitto/cocogitto-action@v4
         with:
@@ -70,3 +69,20 @@ jobs:
           args: --auto
           git-user: "github-actions[bot]"
           git-user-email: "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Trigger release workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # If cog didn't create a tag this run (only chore/docs commits),
+          # there's nothing to release.
+          tag="$(git tag --points-at HEAD | grep '^v' | head -n1 || true)"
+          if [ -z "${tag}" ]; then
+            echo "No tag created — skipping release dispatch."
+            exit 0
+          fi
+          echo "Dispatching release.yml for ${tag}."
+          # GITHUB_TOKEN cannot trigger downstream `push` events, but it
+          # can trigger workflow_dispatch
+          gh workflow run release.yml --ref "${tag}" --field "tag=${tag}"
