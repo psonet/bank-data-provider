@@ -43,6 +43,15 @@ pub struct ProviderReasonLabel {
     pub reason: String,
 }
 
+/// Label for provider API error metrics, classified by HTTP status class.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct ProviderErrorLabel {
+    pub provider: String,
+    pub operation: String,
+    /// HTTP status class: `"4xx"` or `"5xx"`.
+    pub status_class: String,
+}
+
 /// Label for failure reason in consent operations.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
 pub struct ReasonLabel {
@@ -109,6 +118,8 @@ pub struct Metrics {
     pub provider_api_latency_seconds: Family<ProviderOpLabel, Histogram>,
     /// Auth failures by provider and reason
     pub provider_auth_failures_total: Family<ProviderReasonLabel, Counter>,
+    /// Provider API errors by status class (4xx, 5xx)
+    pub provider_api_errors_total: Family<ProviderErrorLabel, Counter>,
     /// Cursor state transitions
     pub provider_cursor_transitions_total: Counter,
 
@@ -280,6 +291,13 @@ impl Metrics {
             provider_auth_failures_total.clone(),
         );
 
+        let provider_api_errors_total = Family::<ProviderErrorLabel, Counter>::default();
+        registry.register(
+            "provider_api_errors",
+            "Provider API errors by status class",
+            provider_api_errors_total.clone(),
+        );
+
         let provider_cursor_transitions_total = Counter::default();
         registry.register(
             "provider_cursor_transitions",
@@ -372,6 +390,7 @@ impl Metrics {
             provider_api_calls_total,
             provider_api_latency_seconds,
             provider_auth_failures_total,
+            provider_api_errors_total,
             provider_cursor_transitions_total,
             consent_extend_total,
             consent_extend_duration_seconds,
@@ -682,5 +701,70 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    // ── Provider API Error Metrics ───────────────────────────────────────
+
+    #[test]
+    fn test_provider_api_errors_by_status_class() {
+        let metrics = Metrics::new();
+
+        let label_4xx = ProviderErrorLabel {
+            provider: "yapily".to_string(),
+            operation: "load_batch".to_string(),
+            status_class: "4xx".to_string(),
+        };
+        let label_5xx = ProviderErrorLabel {
+            provider: "yapily".to_string(),
+            operation: "load_batch".to_string(),
+            status_class: "5xx".to_string(),
+        };
+
+        metrics
+            .provider_api_errors_total
+            .get_or_create(&label_4xx)
+            .inc();
+        metrics
+            .provider_api_errors_total
+            .get_or_create(&label_5xx)
+            .inc();
+        metrics
+            .provider_api_errors_total
+            .get_or_create(&label_5xx)
+            .inc();
+
+        assert_eq!(
+            metrics
+                .provider_api_errors_total
+                .get_or_create(&label_4xx)
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .provider_api_errors_total
+                .get_or_create(&label_5xx)
+                .get(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_provider_api_errors_in_registry() {
+        let metrics = Metrics::new();
+        metrics
+            .provider_api_errors_total
+            .get_or_create(&ProviderErrorLabel {
+                provider: "plaid".to_string(),
+                operation: "list_accounts".to_string(),
+                status_class: "5xx".to_string(),
+            })
+            .inc();
+
+        let mut buf = String::new();
+        prometheus_client::encoding::text::encode(&mut buf, metrics.registry())
+            .expect("encode should succeed");
+
+        assert!(buf.contains("provider_api_errors_total"));
     }
 }

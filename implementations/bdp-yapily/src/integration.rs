@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use chrono::{DateTime, Utc};
 
-use bdp_metrics::{Metrics, ProviderOpLabel, ProviderReasonLabel};
+use bdp_metrics::{Metrics, ProviderErrorLabel, ProviderOpLabel, ProviderReasonLabel};
 
 use crate::client::{self, YapilyClient};
 use crate::config::{MutabilityConfig, MutabilityStrategy};
@@ -231,7 +231,7 @@ impl YapilyIntegration {
                     crate::client::YapilyError::NotFound { .. } => DomainError::ConsentNotFound {
                         consent_id: consent_request_id.to_string(),
                     },
-                    crate::client::YapilyError::Api { message }
+                    crate::client::YapilyError::Api { message, .. }
                     | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
@@ -306,7 +306,7 @@ impl YapilyIntegration {
                     crate::client::YapilyError::NotFound { .. } => DomainError::ConsentNotFound {
                         consent_id: consent_id.to_string(),
                     },
-                    crate::client::YapilyError::Api { message }
+                    crate::client::YapilyError::Api { message, .. }
                     | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
@@ -433,7 +433,7 @@ impl ConsentIntegration for YapilyIntegration {
                     crate::client::YapilyError::NotFound { message } => {
                         DomainError::ProviderError { message }
                     }
-                    crate::client::YapilyError::Api { message }
+                    crate::client::YapilyError::Api { message, .. }
                     | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
@@ -570,7 +570,7 @@ impl ConsentIntegration for YapilyIntegration {
                 Ok(())
             }
             Err(
-                crate::client::YapilyError::Api { message }
+                crate::client::YapilyError::Api { message, .. }
                 | crate::client::YapilyError::ConsentTypeInvalid { message },
             ) => Err(DomainError::ProviderError { message }),
         }
@@ -601,7 +601,7 @@ impl ConsentIntegration for YapilyIntegration {
                     client::YapilyError::NotFound { message } => DomainError::ConsentNotFound {
                         consent_id: message,
                     },
-                    client::YapilyError::Api { message }
+                    client::YapilyError::Api { message, .. }
                     | client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
@@ -663,7 +663,7 @@ impl ConsentIntegration for YapilyIntegration {
                     crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::NotSupported { message }
                     }
-                    crate::client::YapilyError::Api { message } => {
+                    crate::client::YapilyError::Api { message, .. } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -777,7 +777,7 @@ impl TransactionIntegration for YapilyIntegration {
                             })
                             .inc();
                     }
-                    crate::client::YapilyError::Api { message } => {
+                    crate::client::YapilyError::Api { message, .. } => {
                         if message.contains("401") || message.contains("403") {
                             self.metrics
                                 .provider_auth_failures_total
@@ -790,13 +790,23 @@ impl TransactionIntegration for YapilyIntegration {
                     }
                     crate::client::YapilyError::ConsentTypeInvalid { .. } => {}
                 }
+                if let Some(class) = yapily_error_status_class(&e) {
+                    self.metrics
+                        .provider_api_errors_total
+                        .get_or_create(&ProviderErrorLabel {
+                            provider: "yapily".to_string(),
+                            operation: "load_batch".to_string(),
+                            status_class: class.to_string(),
+                        })
+                        .inc();
+                }
                 match e {
                     crate::client::YapilyError::NotFound { .. } => {
                         DomainError::ConsentNotFound {
                             consent_id: consent_id.to_string(),
                         }
                     }
-                    crate::client::YapilyError::Api { message }
+                    crate::client::YapilyError::Api { message, .. }
                     | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
@@ -959,7 +969,7 @@ impl AccountIntegration for YapilyIntegration {
                     .observe(api_start.elapsed().as_secs_f64());
 
                 warn!(error = %e, "Yapily list accounts API call failed");
-                if let crate::client::YapilyError::Api { ref message } = e {
+                if let crate::client::YapilyError::Api { ref message, .. } = e {
                     if message.contains("401") || message.contains("403") {
                         self.metrics
                             .provider_auth_failures_total
@@ -970,11 +980,21 @@ impl AccountIntegration for YapilyIntegration {
                             .inc();
                     }
                 }
+                if let Some(class) = yapily_error_status_class(&e) {
+                    self.metrics
+                        .provider_api_errors_total
+                        .get_or_create(&ProviderErrorLabel {
+                            provider: "yapily".to_string(),
+                            operation: "list_accounts".to_string(),
+                            status_class: class.to_string(),
+                        })
+                        .inc();
+                }
                 match e {
                     crate::client::YapilyError::NotFound { message } => {
                         DomainError::ProviderError { message }
                     }
-                    crate::client::YapilyError::Api { message }
+                    crate::client::YapilyError::Api { message, .. }
                     | crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::ProviderError { message }
                     }
@@ -995,6 +1015,31 @@ impl AccountIntegration for YapilyIntegration {
             .iter()
             .map(yapily_account_to_domain)
             .collect())
+    }
+}
+
+/// Classify a `YapilyError` into an HTTP status class (`"4xx"` or `"5xx"`).
+///
+/// Returns `None` for errors without an HTTP status (missing fields, parse errors).
+fn yapily_error_status_class(err: &crate::client::YapilyError) -> Option<&'static str> {
+    match err {
+        crate::client::YapilyError::NotFound { .. } => Some("4xx"),
+        crate::client::YapilyError::ConsentTypeInvalid { .. } => Some("4xx"),
+        crate::client::YapilyError::Api {
+            http_status: Some(s),
+            ..
+        } => {
+            if (400..500).contains(s) {
+                Some("4xx")
+            } else if (500..600).contains(s) {
+                Some("5xx")
+            } else {
+                None
+            }
+        }
+        crate::client::YapilyError::Api {
+            http_status: None, ..
+        } => None,
     }
 }
 
