@@ -16,6 +16,10 @@ concurrency:
 
 permissions:
   contents: write
+  # Required for the `tag` job to dispatch release.yml via GITHUB_TOKEN.
+  # Without this, gh workflow run returns HTTP 403 ("Resource not accessible
+  # by integration").
+  actions: write
 
 jobs:
   check:
