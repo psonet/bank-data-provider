@@ -43,6 +43,13 @@ runs:
         shared-key: ${{ inputs.cache-key }}
         save-if: ${{ inputs.save-cache }}
 
+    # sccache caches per-rustc-invocation outputs in the GHA cache. It
+    # complements rust-cache (which caches target/ as a whole) by giving us
+    # cross-branch hits: two PRs touching the same crate share rustc output
+    # even though their target/ caches are ref-scoped.
+    - name: Install sccache
+      uses: Mozilla-Actions/sccache-action@v0.0.10
+
     - name: Install cargo-zigbuild
       shell: bash
       run: |
@@ -52,6 +59,12 @@ runs:
 
     - name: Build non-dev binaries (MUSL static)
       shell: bash
+      env:
+        RUSTC_WRAPPER: sccache
+        # When save-cache=false (tag builds), disable the sccache GHA backend
+        # entirely. Tag-ref entries are unreachable from any branch, same as
+        # for rust-cache.
+        SCCACHE_GHA_ENABLED: ${{ inputs.save-cache }}
       run: |
         set -euo pipefail
         cargo zigbuild --release --target x86_64-unknown-linux-musl \
@@ -67,6 +80,9 @@ runs:
 
     - name: Build devmode binaries (MUSL static)
       shell: bash
+      env:
+        RUSTC_WRAPPER: sccache
+        SCCACHE_GHA_ENABLED: ${{ inputs.save-cache }}
       run: |
         set -euo pipefail
         cargo zigbuild --release --target x86_64-unknown-linux-musl \
@@ -81,6 +97,10 @@ runs:
           strip "target/x86_64-unknown-linux-musl/release/${bin}"
           cp "target/x86_64-unknown-linux-musl/release/${bin}" "dist/dev/${bin}"
         done
+
+    - name: sccache stats
+      shell: bash
+      run: sccache --show-stats
 
     - name: List built binaries
       shell: bash
