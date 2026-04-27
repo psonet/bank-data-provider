@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.2.2 - 2026-04-27
+#### Bug Fixes
+- Correct release process. - (15b917f) - Rodion Goritskov
+
+- - -
+
 ## v1.2.1 - 2026-04-24
 #### Bug Fixes
 - Fix release process. - (21d9791) - Rodion Goritskov
