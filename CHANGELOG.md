@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.3.0 - 2026-04-27
+#### Features
+- add provider HTTP error metrics and runbooks - (082607c) - Eduard Ruzsa
+
+- - -
+
 ## v1.2.3 - 2026-04-27
 #### Bug Fixes
 - Correct rights for release token. - (e2d564d) - Rodion Goritskov
