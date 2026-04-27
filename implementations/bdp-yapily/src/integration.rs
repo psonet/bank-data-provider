@@ -584,16 +584,18 @@ impl ConsentIntegration for YapilyIntegration {
         &self,
         provider_data: &YapilyProviderData,
         _locale: &str,
-    ) -> Result<ConsentRecoverResult, DomainError> {
+    ) -> Result<(ConsentRecoverResult, YapilyProviderData), DomainError> {
         // Core layer validates token presence; this is a defensive guard.
-        let consent_token = provider_data.consent_token.as_deref().ok_or_else(|| {
-            DomainError::Internal {
-                message: format!(
-                    "consent_token missing in provider_data for {}",
-                    provider_data.application_user_id
-                ),
-            }
-        })?;
+        let consent_token =
+            provider_data
+                .consent_token
+                .as_deref()
+                .ok_or_else(|| DomainError::Internal {
+                    message: format!(
+                        "consent_token missing in provider_data for {}",
+                        provider_data.application_user_id
+                    ),
+                })?;
 
         let result = self
             .client
@@ -617,11 +619,16 @@ impl ConsentIntegration for YapilyIntegration {
             "Yapily consent recovery initiated",
         );
 
-        Ok(ConsentRecoverResult {
-            consent_id: provider_data.application_user_id.clone(),
-            authorization_url: result.authorization_url,
-            authorization_url_expires_at: result.expires_at,
-        })
+        // Yapily reuses the existing consent_token; nothing in provider_data
+        // needs to change for the post-redirect callback to work.
+        Ok((
+            ConsentRecoverResult {
+                consent_id: provider_data.application_user_id.clone(),
+                authorization_url: result.authorization_url,
+                authorization_url_expires_at: result.expires_at,
+            },
+            provider_data.clone(),
+        ))
     }
 
     /// Extract the consent token from Yapily provider data.

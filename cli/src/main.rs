@@ -1007,7 +1007,9 @@ fn format_status(status: ConsentStatus) -> &'static str {
         s if s == ConsentStatus::CONSENT_STATUS_REVOKED => "REVOKED",
         s if s == ConsentStatus::CONSENT_STATUS_EXPIRED => "EXPIRED",
         s if s == ConsentStatus::CONSENT_STATUS_ERROR => "ERROR",
-        s if s == ConsentStatus::CONSENT_STATUS_REAUTHORIZATION_REQUIRED => "REAUTHORIZATION_REQUIRED",
+        s if s == ConsentStatus::CONSENT_STATUS_REAUTHORIZATION_REQUIRED => {
+            "REAUTHORIZATION_REQUIRED"
+        }
         _ => "UNSPECIFIED",
     }
 }

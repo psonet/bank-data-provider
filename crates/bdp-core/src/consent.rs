@@ -440,22 +440,28 @@ where
         }
 
         // 3. Verify the consent has an access token (required for reauthorization).
-        //    Without a token, the provider cannot initiate recovery.
+        //    A consent in a recoverable status without a token never reached the
+        //    authorized state, so recovery is not applicable in this status.
         if self
             .provider
             .consent_access_token(&record.provider_data)
             .is_none()
         {
             warn!(consent_id, "Cannot recover consent: no access token");
-            return Err(DomainError::Internal {
-                message: "Cannot recover consent: no access token".to_string(),
+            return Err(DomainError::InvalidConsentStatus {
+                consent_id: consent_id.to_string(),
+                status: record_status_to_domain(&record.status),
             });
         }
 
-        // 4. Request reauthorization at provider
-        let result = self.provider.recover(&record.provider_data, locale).await?;
+        // 4. Request reauthorization at provider; provider may return updated
+        //    provider_data carrying per-reauthorization state (e.g. a fresh
+        //    Plaid link_token needed by the post-redirect callback).
+        let (result, updated_provider_data) =
+            self.provider.recover(&record.provider_data, locale).await?;
 
-        // 4. Update status back to awaiting authorization
+        // 5. Persist updated provider_data and transition to AwaitingAuthorization.
+        record.provider_data = updated_provider_data;
         record.status = ConsentRecordStatus::AwaitingAuthorization;
         record.updated_at = Utc::now();
         self.store.update(record).await?;
@@ -727,7 +733,8 @@ mod tests {
             &self,
             _provider_data: &Self::ProviderData,
             _locale: &str,
-        ) -> impl Future<Output = Result<ConsentRecoverResult, DomainError>> + Send {
+        ) -> impl Future<Output = Result<(ConsentRecoverResult, Self::ProviderData), DomainError>> + Send
+        {
             std::future::ready(Err(DomainError::Internal {
                 message: "not implemented in mock".to_string(),
             }))
@@ -1027,8 +1034,8 @@ mod tests {
                 &self,
                 _: &Self::ProviderData,
                 _: &str,
-            ) -> impl Future<Output = Result<ConsentRecoverResult, DomainError>> + Send
-            {
+            ) -> impl Future<Output = Result<(ConsentRecoverResult, Self::ProviderData), DomainError>>
+                   + Send {
                 std::future::ready(Err(DomainError::Internal {
                     message: "unused".to_string(),
                 }))
@@ -1261,7 +1268,9 @@ mod tests {
                 &self,
                 provider_data: &TestProviderData,
                 locale: &str,
-            ) -> impl Future<Output = Result<ConsentRecoverResult, DomainError>> + Send;
+            ) -> impl Future<
+                Output = Result<(ConsentRecoverResult, TestProviderData), DomainError>,
+            > + Send;
 
             fn consent_access_token(&self, provider_data: &TestProviderData) -> Option<String>;
 
@@ -1285,15 +1294,21 @@ mod tests {
         let mut mock = MockProvider::new();
         mock.expect_consent_access_token()
             .returning(|_| Some("token".to_string()));
-        mock.expect_recover().times(1).returning(|_, _| {
-            Box::pin(async {
-                Ok(ConsentRecoverResult {
-                    consent_id: "c-1".to_string(),
-                    authorization_url: "https://bank.example.com/reauth".to_string(),
-                    authorization_url_expires_at: None,
+        mock.expect_recover()
+            .times(1)
+            .returning(|provider_data, _| {
+                let updated = provider_data.clone();
+                Box::pin(async move {
+                    Ok((
+                        ConsentRecoverResult {
+                            consent_id: "c-1".to_string(),
+                            authorization_url: "https://bank.example.com/reauth".to_string(),
+                            authorization_url_expires_at: None,
+                        },
+                        updated,
+                    ))
                 })
-            })
-        });
+            });
         mock
     }
 
