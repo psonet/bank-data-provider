@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.2.3 - 2026-04-27
+#### Bug Fixes
+- Correct rights for release token. - (e2d564d) - Rodion Goritskov
+#### Continuous Integration
+- Try sccache. - (0a1e87e) - Rodion Goritskov
+
+- - -
+
 ## v1.2.2 - 2026-04-27
 #### Bug Fixes
 - Correct release process. - (15b917f) - Rodion Goritskov
