@@ -1,0 +1,93 @@
+name: PR
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_REPO: ghcr.io/psonet/bank-data-provider
+
+jobs:
+  check:
+    name: Format & lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/rust-check
+
+  test:
+    name: Unit & integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/rust-test
+
+  build:
+    name: Build server binaries (non-dev + devmode)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build server binaries
+        uses: ./.github/actions/build-binaries
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bins
+          path: dist/
+          retention-days: 7
+
+  images:
+    name: Build & push PR images
+    runs-on: ubuntu-latest
+    needs: build
+    # Skip pushing for PRs from forks: GITHUB_TOKEN is read-only in that case
+    # and GHCR login/push would fail. Same-repo PRs (incl. Dependabot on this
+    # repo) have write access and proceed normally.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - bin: plaid-server
+            variant: dev
+            tag_suffix: dev-plaid-server
+          - bin: yapily-server
+            variant: dev
+            tag_suffix: dev-yapily-server
+          - bin: mock-server
+            variant: nondev
+            tag_suffix: mock-server
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Compute image tag prefix
+        id: tags
+        run: |
+          set -euo pipefail
+          # Use the PR head SHA (not GITHUB_SHA, which points at the merge
+          # commit on pull_request events) so the tag matches what developers
+          # see in the PR UI. 7 chars matches GitHub's default short-SHA.
+          sha="$(echo '${{ github.event.pull_request.head.sha }}' | cut -c1-7)"
+          echo "prefix=pr-${{ github.event.pull_request.number }}-${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish image
+        uses: ./.github/actions/publish-image
+        with:
+          bin: ${{ matrix.bin }}
+          variant: ${{ matrix.variant }}
+          registry: ${{ env.REGISTRY }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          tags: |
+            ${{ env.IMAGE_REPO }}:${{ steps.tags.outputs.prefix }}-${{ matrix.tag_suffix }}

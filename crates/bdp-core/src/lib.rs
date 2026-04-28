@@ -7,6 +7,8 @@
 //! - [`ConsentService`](consent::ConsentServiceOrchestrator) — consent lifecycle orchestration
 //! - [`AccountService`](account::AccountServiceOrchestrator) — account listing orchestration
 
+#![cfg_attr(test, allow(clippy::unimplemented))]
+
 // ── Local modules with orchestration services ──────────────────────────────
 
 pub mod account;

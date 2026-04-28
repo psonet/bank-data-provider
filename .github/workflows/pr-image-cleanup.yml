@@ -1,0 +1,36 @@
+name: PR image cleanup
+
+# Deletes GHCR image tags produced by PR builds (tag prefix `pr-`) that are
+# older than one week. Runs weekly on Monday and on demand.
+#
+# The age cutoff protects images from actively iterated PRs: as long as a PR
+# has seen a push within the last week, its images stay. Abandoned and merged
+# PR branches age out naturally.
+
+on:
+  schedule:
+    # Monday 03:17 UTC — off-peak, avoids top-of-hour contention.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: pr-image-cleanup
+  cancel-in-progress: false
+
+permissions:
+  packages: write
+
+jobs:
+  cleanup:
+    name: Delete PR-tagged image versions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete versions with pr-* tags
+        uses: snok/container-retention-policy@v3.0.0
+        with:
+          account: psonet
+          token: ${{ secrets.GITHUB_TOKEN }}
+          image-names: bank-data-provider
+          image-tags: "pr-*"
+          tag-selection: tagged
+          cut-off: 1w

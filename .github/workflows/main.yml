@@ -1,0 +1,92 @@
+name: Main
+
+# Runs on every push to main. Does the full verification pipeline (check,
+# test, build) and then, only if everything passes, asks cocogitto whether
+# the accumulated conventional commits warrant a version bump. If so, it
+# pushes a new tag, which triggers release.yml. The release then inherits
+# the rust-cache entries this workflow just saved on refs/heads/main.
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: main-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  # Required for the `tag` job to dispatch release.yml via GITHUB_TOKEN.
+  # Without this, gh workflow run returns HTTP 403 ("Resource not accessible
+  # by integration").
+  actions: write
+
+jobs:
+  check:
+    name: Format & lint
+    runs-on: ubuntu-latest
+    # Skip the bot's own version-bump commits, otherwise every bump would
+    # queue another full pipeline run (which might bump again, and so on).
+    if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/rust-check
+
+  test:
+    name: Unit & integration tests
+    runs-on: ubuntu-latest
+    if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/rust-test
+
+  build:
+    name: Build server binaries (non-dev + devmode)
+    runs-on: ubuntu-latest
+    if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build server binaries
+        uses: ./.github/actions/build-binaries
+
+  tag:
+    name: Bump version & tag
+    runs-on: ubuntu-latest
+    needs: [check, test, build]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # cog.toml's post_bump_hooks push the bump commit and tag.
+      - name: Cocogitto bump
+        uses: cocogitto/cocogitto-action@v4
+        with:
+          command: bump
+          args: --auto
+          git-user: "github-actions[bot]"
+          git-user-email: "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Trigger release workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # If cog didn't create a tag this run (only chore/docs commits),
+          # there's nothing to release.
+          tag="$(git tag --points-at HEAD | grep '^v' | head -n1 || true)"
+          if [ -z "${tag}" ]; then
+            echo "No tag created — skipping release dispatch."
+            exit 0
+          fi
+          echo "Dispatching release.yml for ${tag}."
+          # GITHUB_TOKEN cannot trigger downstream `push` events, but it
+          # can trigger workflow_dispatch
+          gh workflow run release.yml --ref "${tag}" --field "tag=${tag}"

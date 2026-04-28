@@ -13,7 +13,7 @@ graph TD
     YI["YapilyIntegration<br/><i>bdp-yapily</i>"]
     STORES["ConsentStoreKv / SnapshotStoreKv / CommitmentStoreKv<br/><i>bdp-store</i>"]
     KV["KvStore trait<br/><i>bdp-kv-store</i>"]
-    BACKENDS["InMemoryBackend / RocksDbBackend"]
+    BACKENDS["InMemoryBackend / SqlKvStore"]
     API["Yapily REST API"]
 
     GRPC --> YI
@@ -71,7 +71,7 @@ cargo run -p bdp-yapily --bin yapily-server -- -c my-config.conf -vvv
 The server binary composes the full pipeline: `YapilyIntegration` ->
 `TransactionSyncAdapter` -> `TransactionSyncCommitment` ->
 `TransactionSyncOrchestrator` -> gRPC, backed by `KvStore`-based
-persistence (`InMemoryBackend` or `RocksDbBackend`).
+persistence (`InMemoryBackend` or `SqlKvStore`).
 
 ## Dependencies
 
@@ -79,7 +79,7 @@ persistence (`InMemoryBackend` or `RocksDbBackend`).
 |------------|---------|
 | `bdp-core` | Domain traits and types |
 | `bdp-kv-store` / `bdp-store` | KvStore trait and domain store adapters |
-| `bdp-kv-store-inmemory` / `bdp-kv-store-rocksdb` | Storage backends |
+| `bdp-kv-store-inmemory` / `bdp-kv-store-sql` | Storage backends |
 | `bdp-grpc` | gRPC transport layer |
 | `bdp-sync-adapter` / `bdp-sync-commitment` | Sync pipeline and commitment proofs |
 | `progenitor-client` / `reqwest` | Generated API client + HTTP runtime |

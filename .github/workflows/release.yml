@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  # Manual/external tag pushes (e.g. a maintainer running `git push origin
+  # v1.2.3` from their laptop) trigger this workflow directly.
+  push:
+    tags: ["v*"]
+  # main.yml dispatches us after cog creates a tag, because GITHUB_TOKEN-
+  # authored pushes do not fire downstream `push` events. workflow_dispatch
+  # *is* triggerable by GITHUB_TOKEN as of GitHub's 2022-09-08 change.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag name to release, e.g. "v1.2.3".
+        required: true
+        type: string
+
+concurrency:
+  # Group on the tag itself so manual and workflow_call invocations of the
+  # same release coalesce instead of running twice.
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_REPO: ghcr.io/psonet/bank-data-provider
+  # Source of truth for which tag to release. `inputs.tag` is set when
+  # main.yml calls us; `github.ref_name` is the tag name on direct
+  # `push: tags` runs. Used by every job below.
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build server binaries (non-dev + devmode)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Build server binaries
+        uses: ./.github/actions/build-binaries
+        with:
+          save-cache: "false"
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bins
+          path: dist/
+          retention-days: 7
+
+  images:
+    name: Build & push images
+    runs-on: ubuntu-latest
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - bin: plaid-server
+            variant: nondev
+            tag_suffix: plaid-server
+          - bin: plaid-server
+            variant: dev
+            tag_suffix: dev-plaid-server
+          - bin: yapily-server
+            variant: nondev
+            tag_suffix: yapily-server
+          - bin: yapily-server
+            variant: dev
+            tag_suffix: dev-yapily-server
+          - bin: mock-server
+            variant: nondev
+            tag_suffix: mock-server
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Resolve version from tag
+        id: version
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          version="${TAG#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish image
+        uses: ./.github/actions/publish-image
+        with:
+          bin: ${{ matrix.bin }}
+          variant: ${{ matrix.variant }}
+          registry: ${{ env.REGISTRY }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          tags: |
+            ${{ env.IMAGE_REPO }}:${{ steps.version.outputs.version }}-${{ matrix.tag_suffix }}
+
+  github-release:
+    name: Create GitHub release
+    runs-on: ubuntu-latest
+    needs: images
+    steps:
+      - name: Compose release body
+        id: body
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          {
+            echo "## Container images"
+            echo
+            echo '```bash'
+            echo "docker pull ${IMAGE_REPO}:${version}-plaid-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-yapily-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-mock-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-dev-plaid-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-dev-yapily-server"
+            echo '```'
+          } > body.md
+          cat body.md
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          body_path: body.md
+          generate_release_notes: true

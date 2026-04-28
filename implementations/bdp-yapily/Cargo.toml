@@ -30,7 +30,6 @@ bdp-sync-prover-local.workspace = true
 # Store abstraction
 bdp-kv-store.workspace = true
 bdp-kv-store-inmemory.workspace = true
-bdp-kv-store-rocksdb.workspace = true
 bdp-kv-store-sql.workspace = true
 bdp-store.workspace = true
 

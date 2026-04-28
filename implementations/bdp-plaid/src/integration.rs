@@ -15,7 +15,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
-use bdp_metrics::{Metrics, ProviderOpLabel, ProviderReasonLabel};
+use bdp_metrics::{Metrics, ProviderErrorLabel, ProviderOpLabel, ProviderReasonLabel};
 
 use bdp_integration::account::Account;
 use bdp_integration::bank_identifier::BankIdentifierScheme;
@@ -659,6 +659,16 @@ impl AccountIntegration for PlaidIntegration {
                         })
                         .inc();
                 }
+                if let Some(class) = plaid_error_status_class(&e) {
+                    metrics
+                        .provider_api_errors_total
+                        .get_or_create(&ProviderErrorLabel {
+                            provider: "plaid".into(),
+                            operation: "list_accounts".into(),
+                            status_class: class.to_string(),
+                        })
+                        .inc();
+                }
                 plaid_to_domain(e)
             })?;
 
@@ -746,6 +756,16 @@ impl TransactionSyncIntegration for PlaidIntegration {
                 .observe(api_elapsed);
 
             let sync_response = sync_result.map_err(|e| {
+                if let Some(class) = plaid_error_status_class(&e) {
+                    metrics
+                        .provider_api_errors_total
+                        .get_or_create(&ProviderErrorLabel {
+                            provider: "plaid".into(),
+                            operation: "load_changes".into(),
+                            status_class: class.to_string(),
+                        })
+                        .inc();
+                }
                 if e.is_item_login_required() {
                     metrics
                         .provider_auth_failures_total
@@ -868,7 +888,10 @@ pub(crate) fn plaid_transaction_to_domain(
     // merchant_name presence as a heuristic.
     let is_spending = match &tx.personal_finance_category {
         Some(cat) => is_spending_category(&cat.primary),
-        None => tx.merchant_name.as_ref().is_some_and(|name| !name.is_empty()),
+        None => tx
+            .merchant_name
+            .as_ref()
+            .is_some_and(|name| !name.is_empty()),
     };
 
     Ok(Transaction::new(
@@ -937,6 +960,25 @@ fn is_spending_category(primary: &str) -> bool {
 ///
 /// Ensures that sensitive information (access tokens, client secrets)
 /// is not leaked through error messages.
+/// Classify a `PlaidError` into an HTTP status class (`"4xx"` or `"5xx"`).
+///
+/// Returns `None` for errors without an HTTP status (transport, deserialization).
+fn plaid_error_status_class(err: &PlaidError) -> Option<&'static str> {
+    match err {
+        PlaidError::Api { http_status, .. } => {
+            if (400..500).contains(http_status) {
+                Some("4xx")
+            } else if (500..600).contains(http_status) {
+                Some("5xx")
+            } else {
+                None
+            }
+        }
+        PlaidError::RateLimited => Some("4xx"),
+        PlaidError::Transport(_) | PlaidError::Deserialization(_) => None,
+    }
+}
+
 pub(crate) fn plaid_to_domain(err: PlaidError) -> DomainError {
     match err {
         PlaidError::Api {
@@ -964,8 +1006,8 @@ mod tests {
     use super::*;
     use crate::client::PersonalFinanceCategory;
     use bdp_integration::bank_identifier::BankIdentifierScheme;
-    use chrono::Timelike;
     use bdp_metrics::ManagementConfig;
+    use chrono::Timelike;
 
     /// Create a test PlaidTransaction with sensible defaults.
     fn make_tx(id: &str, amount: f64, pending: bool) -> PlaidTransaction {

@@ -15,15 +15,13 @@ use serde::Deserialize;
 
 /// Configuration for the store backend.
 ///
-/// Selects between in-memory (default, no persistence) and RocksDB
-/// (persistent, single-node) storage.
+/// Selects between in-memory (default, no persistence) and SQL
+/// (persistent, Postgres-backed) storage.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum StoreConfig {
     #[serde(rename = "inmemory")]
     InMemory,
-    #[serde(rename = "rocksdb")]
-    RocksDb { path: String },
     #[serde(rename = "sql")]
     Sql {
         connection_string: String,

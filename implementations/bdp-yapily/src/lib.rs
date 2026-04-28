@@ -177,32 +177,38 @@ mod tests {
     }
 
     /// Build a Yapily API list response JSON.
+    ///
+    /// `offset` is echoed back as `meta.pagination.self.offset` — required
+    /// by `has_more_pages`, which decides whether to paginate via
+    /// `totalCount > returned + self.offset`.
+    ///
+    /// When `has_next` is true, `total_count` defaults to a value large
+    /// enough to signal "more pages remain"; when false, it defaults to
+    /// the offset plus the number of returned rows so the check resolves
+    /// to "no more pages".
     fn make_api_response(
         transactions: Vec<serde_json::Value>,
+        offset: i32,
         has_next: bool,
         total_count: Option<i64>,
     ) -> serde_json::Value {
-        let meta = if has_next {
-            json!({
-                "count": transactions.len(),
-                "pagination": {
-                    "totalCount": total_count.unwrap_or(1000),
-                    "next": {
-                        "limit": 100
-                    }
-                }
-            })
+        let total = if has_next {
+            total_count.unwrap_or(1000)
         } else {
-            json!({
-                "count": transactions.len(),
-                "pagination": {
-                    "totalCount": total_count.unwrap_or(transactions.len() as i64)
-                }
-            })
+            total_count.unwrap_or(i64::from(offset) + transactions.len() as i64)
         };
 
         json!({
-            "meta": meta,
+            "meta": {
+                "count": transactions.len(),
+                "pagination": {
+                    "totalCount": total,
+                    "self": {
+                        "offset": offset,
+                        "limit": 100,
+                    },
+                },
+            },
             "data": transactions,
             "links": {},
             "forwardedData": [],
@@ -360,6 +366,7 @@ mod tests {
                 ),
                 make_api_transaction("tx-3", 5.99, "PENDING", Some("2024-01-17T10:00:00Z"), None),
             ],
+            0,
             false,
             Some(3),
         );
@@ -444,6 +451,7 @@ mod tests {
                     Some("2024-01-16T12:00:00Z"),
                 ),
             ],
+            0,
             true,
             Some(3),
         );
@@ -458,8 +466,9 @@ mod tests {
                 Some("2024-01-17T10:00:00Z"),
                 Some("2024-01-17T12:00:00Z"),
             )],
+            2,
             false,
-            Some(3),
+            None,
         );
         mock_transactions(&server, account_id, consent_id, 2, page2).await;
 
@@ -525,13 +534,101 @@ mod tests {
         }
     }
 
+    /// Verifies the `totalCount`-based has-more heuristic: when
+    /// `totalCount` exceeds the returned count plus `self.offset`, the
+    /// loader must continue paginating.
+    #[tokio::test]
+    async fn test_has_more_by_total_count() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // Page 1: totalCount=2 > returned=1 + self.offset=0 → has_more=true
+        let page1 = make_api_response(
+            vec![make_api_transaction(
+                "tx-1",
+                10.00,
+                "BOOKED",
+                Some("2024-01-15T10:00:00Z"),
+                Some("2024-01-15T12:00:00Z"),
+            )],
+            0,
+            false,
+            Some(2),
+        );
+        mock_transactions(&server, account_id, consent_id, 0, page1).await;
+
+        // Page 2: totalCount=2 == returned=1 + self.offset=1 → has_more=false
+        let page2 = make_api_response(
+            vec![make_api_transaction(
+                "tx-2",
+                20.00,
+                "BOOKED",
+                Some("2024-01-16T10:00:00Z"),
+                Some("2024-01-16T12:00:00Z"),
+            )],
+            1,
+            false,
+            Some(2),
+        );
+        mock_transactions(&server, account_id, consent_id, 1, page2).await;
+
+        let provider = mock_integration(&server);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let after = After::StartDate(start_date);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        let next_batch_info = match batch.state {
+            BatchLoadingState::HasMore(info) => {
+                assert_eq!(info.offset, 1);
+                info
+            }
+            BatchLoadingState::Finished(_) => {
+                panic!("Expected HasMore (signalled by totalCount > returned), got Finished")
+            }
+        };
+
+        let batch = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info: next_batch_info,
+                    end_timestamp,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(batch.state, BatchLoadingState::Finished(_)));
+    }
+
     #[tokio::test]
     async fn test_empty_batch() {
         let server = MockServer::start().await;
         let consent_id = "consent-123";
         let account_id = "account-456";
 
-        let response = make_api_response(vec![], false, Some(0));
+        let response = make_api_response(vec![], 0, false, Some(0));
         mock_transactions(&server, account_id, consent_id, 0, response).await;
 
         let provider = mock_integration(&server);
@@ -599,6 +696,7 @@ mod tests {
                     Some("2024-01-16T12:00:00Z"),
                 ),
             ],
+            0,
             true,
             Some(5),
         );
@@ -626,8 +724,9 @@ mod tests {
                     Some("Immutable"),
                 ),
             ],
+            3,
             false,
-            Some(5),
+            None,
         );
         mock_transactions(&server, account_id, consent_id, 3, page2).await;
 
@@ -742,6 +841,7 @@ mod tests {
                 Some("2024-02-01T10:00:00Z"),
                 Some("2024-02-01T12:00:00Z"),
             )],
+            0,
             false,
             Some(1),
         );
@@ -998,6 +1098,7 @@ mod tests {
                     None,
                 ),
             ],
+            0,
             false,
             Some(3),
         );
@@ -1072,6 +1173,7 @@ mod tests {
                 Some("2024-01-01T10:00:00Z"),
                 Some("2024-01-01T12:00:00Z"),
             )],
+            0,
             false,
             Some(1),
         );
@@ -1131,6 +1233,7 @@ mod tests {
                 Some("2024-01-26T10:00:00Z"),
                 Some("2024-01-26T12:00:00Z"),
             )],
+            0,
             false,
             Some(1),
         );
@@ -1184,6 +1287,7 @@ mod tests {
                 Some("2024-01-26T12:00:00Z"),
                 Some("Immutable"),
             )],
+            0,
             false,
             Some(1),
         );
@@ -1263,6 +1367,7 @@ mod tests {
                     Some("2024-01-16T12:00:00Z"),
                 ),
             ],
+            0,
             true,
             Some(5),
         );
@@ -1298,8 +1403,9 @@ mod tests {
                     Some("Immutable"),
                 ),
             ],
+            3,
             false,
-            Some(5),
+            None,
         );
         // Page 2 must ALSO use from=2024-01-01, offset=3
         // With the bug, this would be from=2024-01-15 (oldest_mutable_transaction_date)
@@ -1397,6 +1503,7 @@ mod tests {
                 Some("2024-01-15T12:00:00Z"),
                 Some("Immutable"),
             )],
+            0,
             false,
             Some(1),
         );
@@ -1526,6 +1633,7 @@ mod tests {
                 Some("2024-02-01T10:00:00Z"),
                 Some("2024-02-01T12:00:00Z"),
             )],
+            0,
             true,
             Some(2),
         );
@@ -1540,8 +1648,9 @@ mod tests {
                 Some("2024-02-02T10:00:00Z"),
                 Some("2024-02-02T12:00:00Z"),
             )],
+            1,
             false,
-            Some(2),
+            None,
         );
         mock_transactions(&server, account_id, consent_id, 1, page2).await;
 

@@ -1,0 +1,32 @@
+name: Rust unit & integration tests
+description: >-
+  Run the workspace's unit tests plus the SQL integration tests
+  (testcontainers), with a shared rust-cache entry so PRs warm up from main.
+
+inputs:
+  save-cache:
+    description: >-
+      Whether to save the rust-cache entry after the run. Set to "false" for
+      tag/release builds; leave as "true" for main and PR runs.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust (from rust-toolchain.toml)
+      shell: bash
+      run: rustup show active-toolchain || rustup toolchain install
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: host-test
+        save-if: ${{ inputs.save-cache }}
+
+    - name: cargo test --workspace
+      shell: bash
+      run: cargo test --workspace --no-fail-fast
+
+    - name: cargo test (SQL integration, testcontainers)
+      shell: bash
+      run: cargo test -p bdp-kv-store-sql --features test-integration --no-fail-fast
