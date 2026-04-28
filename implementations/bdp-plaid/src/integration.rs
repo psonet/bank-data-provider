@@ -426,6 +426,52 @@ impl ConsentIntegration for PlaidIntegration {
         }
     }
 
+    /// Plaid uses `/item/remove` for both revoke and delete. By the time the
+    /// deletion-cleanup workflow runs, the item has already been removed at
+    /// revocation, so `/item/remove` returns `INVALID_ACCESS_TOKEN` (or
+    /// `ITEM_NOT_FOUND`) — which the default `delete = revoke` impl would
+    /// surface as a `ProviderError`, failing the workflow.
+    ///
+    /// Override `delete` to be idempotent: still attempt `/item/remove` for
+    /// non-revoked terminal states (Expired/Error, where the Item may still
+    /// be alive at Plaid), but tolerate the "already gone" responses.
+    fn delete(
+        &self,
+        provider_data: &PlaidProviderData,
+    ) -> impl std::future::Future<Output = Result<(), DomainError>> + Send {
+        let client = Arc::clone(&self.client);
+        let provider_data = provider_data.clone();
+
+        async move {
+            let Some(access_token) = provider_data.access_token.as_deref() else {
+                // Consent never reached the authorized state — nothing at Plaid.
+                info!(
+                    consent_id = ?provider_data.consent_id,
+                    "Plaid delete: no access_token, nothing to remove",
+                );
+                return Ok(());
+            };
+
+            match client.item_remove(access_token).await {
+                Ok(()) => {
+                    info!(item_id = ?provider_data.item_id, "Plaid Item removed (delete)");
+                    Ok(())
+                }
+                Err(PlaidError::Api { ref error_code, .. })
+                    if error_code == "INVALID_ACCESS_TOKEN" || error_code == "ITEM_NOT_FOUND" =>
+                {
+                    info!(
+                        item_id = ?provider_data.item_id,
+                        %error_code,
+                        "Plaid Item already gone; treating delete as success",
+                    );
+                    Ok(())
+                }
+                Err(e) => Err(plaid_to_domain(e)),
+            }
+        }
+    }
+
     fn recover(
         &self,
         provider_data: &PlaidProviderData,
@@ -1879,5 +1925,199 @@ mod tests {
             Some("access-sandbox-existing"),
             "existing access_token must be preserved across reauthorization",
         );
+    }
+
+    // ── delete() idempotency ────────────────────────────────────────────────
+
+    fn delete_test_config() -> PlaidConfig {
+        PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
+            client_id: "test".into(),
+            secret: "test".into(),
+            country_code: "US".into(),
+            language: "en".into(),
+            grpc: Default::default(),
+            store: Default::default(),
+            commitment: Default::default(),
+            tee: Default::default(),
+            callback_listen_address: "[::1]:8081".into(),
+            callback_url: "http://localhost:8081/callback".into(),
+            webhook_url: None,
+            consent: Default::default(),
+            institution_mapping: HashMap::new(),
+            management: Default::default(),
+        }
+    }
+
+    fn authorized_provider_data() -> PlaidProviderData {
+        PlaidProviderData {
+            access_token: Some("access-sandbox-existing".into()),
+            item_id: Some("item-1".into()),
+            link_token: None,
+            client_user_id: "user-1".into(),
+            institution_id: Some("ins_3".into()),
+            available_account_ids: vec![],
+            bic: Some("DEUTDEFF".into()),
+            consent_id: Some("consent-delete".into()),
+            reconfirm_by: None,
+            last_confirmed_at: None,
+        }
+    }
+
+    /// Happy path: Plaid Item is still alive (e.g. consent expired without
+    /// being explicitly revoked). delete() removes it via /item/remove.
+    #[tokio::test]
+    async fn test_delete_removes_item_when_alive() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "request_id": "req-del" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let integration = PlaidIntegration::new(
+            client,
+            delete_test_config(),
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
+        );
+
+        integration
+            .delete(&authorized_provider_data())
+            .await
+            .expect("delete should succeed when item is alive");
+    }
+
+    /// After revocation, /item/remove returns INVALID_ACCESS_TOKEN. delete()
+    /// must treat that as success so the cleanup workflow can proceed.
+    /// This is the bug that broke consent-deletion-cleanup-schedule for Plaid.
+    #[tokio::test]
+    async fn test_delete_tolerates_invalid_access_token_after_revoke() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error_type": "INVALID_INPUT",
+                "error_code": "INVALID_ACCESS_TOKEN",
+                "error_message": "provided access token is in an invalid format",
+                "display_message": null,
+                "request_id": "req-stale"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let integration = PlaidIntegration::new(
+            client,
+            delete_test_config(),
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
+        );
+
+        integration
+            .delete(&authorized_provider_data())
+            .await
+            .expect("delete must be idempotent against INVALID_ACCESS_TOKEN");
+    }
+
+    /// /item/remove returning ITEM_NOT_FOUND must also be tolerated.
+    #[tokio::test]
+    async fn test_delete_tolerates_item_not_found() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error_type": "ITEM_ERROR",
+                "error_code": "ITEM_NOT_FOUND",
+                "error_message": "the item does not exist",
+                "display_message": null,
+                "request_id": "req-gone"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let integration = PlaidIntegration::new(
+            client,
+            delete_test_config(),
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
+        );
+
+        integration
+            .delete(&authorized_provider_data())
+            .await
+            .expect("delete must be idempotent against ITEM_NOT_FOUND");
+    }
+
+    /// Other Plaid API errors must still surface — only the "already gone"
+    /// error codes are tolerated.
+    #[tokio::test]
+    async fn test_delete_propagates_unexpected_api_error() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                "error_type": "API_ERROR",
+                "error_code": "INTERNAL_SERVER_ERROR",
+                "error_message": "internal Plaid error",
+                "display_message": null,
+                "request_id": "req-500"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let integration = PlaidIntegration::new(
+            client,
+            delete_test_config(),
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
+        );
+
+        let result = integration.delete(&authorized_provider_data()).await;
+        assert!(result.is_err(), "non-tolerated errors must propagate");
+    }
+
+    /// Consents that never reached Authorized have no access_token. delete()
+    /// must no-op rather than error or attempt the call.
+    #[tokio::test]
+    async fn test_delete_noop_when_no_access_token() {
+        let client = Arc::new(PlaidClient::new_without_auth("http://unused"));
+        let integration = PlaidIntegration::new(
+            client,
+            delete_test_config(),
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
+        );
+
+        let mut data = authorized_provider_data();
+        data.access_token = None;
+
+        integration
+            .delete(&data)
+            .await
+            .expect("delete must be a no-op when access_token is absent");
     }
 }
