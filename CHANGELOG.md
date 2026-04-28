@@ -2,6 +2,22 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.4.0 - 2026-04-28
+#### Features
+- add REAUTHORIZATION_REQUIRED consent status - (c6eefef) - Eduard Ruzsa
+#### Bug Fixes
+- make mock account IDs fully deterministic - (ba04ec0) - Eduard Ruzsa
+- Add executable bit on binaries in Dockerfile. - (073a63d) - Rodion Goritskov
+- return InvalidConsentStatus when recover lacks access token - (94bbd24) - Eduard Ruzsa
+- generate PATCH methods in Yapily codegen - (5cb70e7) - Eduard Ruzsa
+- skip force-refresh when consent is awaiting authorization - (9fae581) - Eduard Ruzsa
+- Update NoSyncActivity runbook to reflect configurable alert window - (3607a0f) - Eduard Ruzsa
+#### Refactoring
+- remove ConsentTokenUnavailable, unify reauth errors - (2ae3875) - Eduard Ruzsa
+- align internal naming to Reauthorization across all layers - (6010dd2) - Eduard Ruzsa
+
+- - -
+
 ## v1.3.0 - 2026-04-27
 #### Features
 - add provider HTTP error metrics and runbooks - (082607c) - Eduard Ruzsa
