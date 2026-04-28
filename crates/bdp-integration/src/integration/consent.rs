@@ -53,11 +53,16 @@ pub trait ConsentIntegration: Send + Sync {
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
 
     /// Request reauthorization for an expired or unauthorized consent.
+    ///
+    /// Returns the recovery result alongside updated `ProviderData` so the
+    /// orchestrator can persist any new per-reauthorization state (e.g. a
+    /// freshly minted Plaid `link_token` needed by the callback handler).
+    /// Providers without per-reauth state should return `provider_data.clone()`.
     fn recover(
         &self,
         provider_data: &Self::ProviderData,
         locale: &str,
-    ) -> impl Future<Output = Result<ConsentRecoverResult, DomainError>> + Send;
+    ) -> impl Future<Output = Result<(ConsentRecoverResult, Self::ProviderData), DomainError>> + Send;
 
     /// Extract the access token from provider-specific data.
     fn consent_access_token(&self, provider_data: &Self::ProviderData) -> Option<String>;

@@ -20,6 +20,7 @@ pub enum ConsentStatus {
     Revoked,
     Expired,
     Error,
+    ReauthorizationRequired,
 }
 
 /// A capability feature that a consent may support.
@@ -148,13 +149,13 @@ pub enum ConsentRecordStatus {
     Revoked,
     /// Consent has expired and requires reauthorization.
     Expired,
-    /// Provider credentials have changed; user must re-authenticate.
+    /// Provider credentials have changed; user must re-authorize.
     ///
     /// Distinct from `Expired` (time-based expiry): this status indicates the
     /// user's credentials at the institution are no longer valid (e.g. password
-    /// reset, MFA update) and the user must complete a new authentication flow.
+    /// reset, MFA update) and the user must complete a new authorization flow.
     /// Used by Plaid's `ITEM_LOGIN_REQUIRED` error.
-    ReauthenticationRequired,
+    ReauthorizationRequired,
     /// An error occurred during the consent lifecycle.
     Error,
 }
@@ -284,31 +285,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_consent_record_status_reauthentication_required_eq() {
+    fn test_consent_record_status_reauthorization_required_eq() {
         assert_eq!(
-            ConsentRecordStatus::ReauthenticationRequired,
-            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::ReauthorizationRequired,
+            ConsentRecordStatus::ReauthorizationRequired,
         );
         assert_ne!(
-            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::ReauthorizationRequired,
             ConsentRecordStatus::Expired,
         );
         assert_ne!(
-            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::ReauthorizationRequired,
             ConsentRecordStatus::Error,
         );
     }
 
     #[test]
     fn test_consent_record_status_debug() {
-        let status = ConsentRecordStatus::ReauthenticationRequired;
+        let status = ConsentRecordStatus::ReauthorizationRequired;
         let debug = format!("{:?}", status);
-        assert!(debug.contains("ReauthenticationRequired"));
+        assert!(debug.contains("ReauthorizationRequired"));
     }
 
     #[test]
     fn test_consent_record_status_clone() {
-        let original = ConsentRecordStatus::ReauthenticationRequired;
+        let original = ConsentRecordStatus::ReauthorizationRequired;
         let cloned = original.clone();
         assert_eq!(original, cloned);
     }
@@ -320,7 +321,7 @@ mod tests {
             ConsentRecordStatus::Authorized,
             ConsentRecordStatus::Revoked,
             ConsentRecordStatus::Expired,
-            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::ReauthorizationRequired,
             ConsentRecordStatus::Error,
         ];
         // Each status must be distinct from all others.

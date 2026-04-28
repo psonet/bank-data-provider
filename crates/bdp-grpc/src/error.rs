@@ -84,17 +84,9 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
                 ..Default::default()
             },
         ),
-        DomainError::ConsentTokenUnavailable { consent_id } => build_status_typed(
+        DomainError::ReauthorizationRequired { consent_id } => build_status_typed(
             Code::Unauthenticated,
-            &format!("Consent token unavailable for consent {consent_id}"),
-            &ReauthorizationRequired {
-                consent_id: FastStr::from(consent_id),
-                ..Default::default()
-            },
-        ),
-        DomainError::ReauthenticationRequired { consent_id } => build_status_typed(
-            Code::Unauthenticated,
-            &format!("Reauthentication required for consent {consent_id}"),
+            &format!("Reauthorization required for consent {consent_id}"),
             &ReauthorizationRequired {
                 consent_id: FastStr::from(consent_id),
                 ..Default::default()
@@ -157,6 +149,9 @@ pub fn domain_status_to_proto(
         }
         DomainStatus::Error => {
             crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_ERROR
+        }
+        DomainStatus::ReauthorizationRequired => {
+            crate::net::pso::sra::provider::consent::v1::ConsentStatus::CONSENT_STATUS_REAUTHORIZATION_REQUIRED
         }
     }
 }
@@ -287,17 +282,8 @@ mod tests {
     }
 
     #[test]
-    fn test_consent_token_unavailable_maps_to_unauthenticated() {
-        let err = DomainError::ConsentTokenUnavailable {
-            consent_id: "c-1".into(),
-        };
-        let status = domain_error_to_status(err);
-        assert_eq!(status.code(), Code::Unauthenticated);
-    }
-
-    #[test]
-    fn test_reauthentication_required_maps_to_unauthenticated() {
-        let err = DomainError::ReauthenticationRequired {
+    fn test_reauthorization_required_maps_to_unauthenticated() {
+        let err = DomainError::ReauthorizationRequired {
             consent_id: "c-1".into(),
         };
         let status = domain_error_to_status(err);
@@ -378,6 +364,10 @@ mod tests {
         assert_eq!(
             domain_status_to_proto(DomainStatus::Error),
             ProtoStatus::CONSENT_STATUS_ERROR,
+        );
+        assert_eq!(
+            domain_status_to_proto(DomainStatus::ReauthorizationRequired),
+            ProtoStatus::CONSENT_STATUS_REAUTHORIZATION_REQUIRED,
         );
     }
 

@@ -373,13 +373,13 @@ impl ConsentIntegration for PlaidIntegration {
                         // ITEM_LOGIN_REQUIRED means the user's credentials at the
                         // institution have changed (password reset, MFA update, etc.)
                         // and Plaid can no longer access the account.  We map this to
-                        // `ReauthenticationRequired` because it is recoverable: the
-                        // user can re-authenticate via a new Plaid Link session
+                        // `ReauthorizationRequired` because it is recoverable: the
+                        // user can re-authorize via a new Plaid Link session
                         // (update mode).  This is distinct from `Expired` (time-based
                         // expiry) — see RFC-0002 Section 3.2.
                         "ITEM_LOGIN_REQUIRED" => (
-                            ConsentRecordStatus::ReauthenticationRequired,
-                            format!("Re-authentication required: {}", err.error_message),
+                            ConsentRecordStatus::ReauthorizationRequired,
+                            format!("Reauthorization required: {}", err.error_message),
                         ),
                         "ITEM_LOCKED" | "ACCESS_NOT_GRANTED" => (
                             ConsentRecordStatus::Error,
@@ -430,7 +430,9 @@ impl ConsentIntegration for PlaidIntegration {
         &self,
         provider_data: &PlaidProviderData,
         locale: &str,
-    ) -> impl std::future::Future<Output = Result<ConsentRecoverResult, DomainError>> + Send {
+    ) -> impl std::future::Future<
+        Output = Result<(ConsentRecoverResult, PlaidProviderData), DomainError>,
+    > + Send {
         let client = Arc::clone(&self.client);
         let config = self.config.clone();
         let provider_data = provider_data.clone();
@@ -472,10 +474,6 @@ impl ConsentIntegration for PlaidIntegration {
                 .await
                 .map_err(plaid_to_domain)?;
 
-            // For recovery, reuse the original consent_id from provider_data.
-            let consent_id = provider_data
-                .consent_id
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let authorization_url =
                 response
                     .hosted_link_url
@@ -484,16 +482,30 @@ impl ConsentIntegration for PlaidIntegration {
                             .to_string(),
                     })?;
 
+            // For recovery, reuse the original consent_id from provider_data.
+            let consent_id = provider_data
+                .consent_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
             info!(
                 client_user_id = %provider_data.client_user_id,
                 "Plaid consent recovery initiated (update mode)",
             );
 
-            Ok(ConsentRecoverResult {
-                consent_id,
-                authorization_url,
-                authorization_url_expires_at: Some(response.expiration),
-            })
+            // Persist the new link_token so the callback handler can exchange
+            // it for a public_token once the user finishes Plaid Link.
+            let mut updated = provider_data;
+            updated.link_token = Some(response.link_token);
+
+            Ok((
+                ConsentRecoverResult {
+                    consent_id,
+                    authorization_url,
+                    authorization_url_expires_at: Some(response.expiration),
+                },
+                updated,
+            ))
         }
     }
 
@@ -735,7 +747,7 @@ impl TransactionSyncIntegration for PlaidIntegration {
                             reason: "item_login_required".into(),
                         })
                         .inc();
-                    DomainError::ReauthenticationRequired {
+                    DomainError::ReauthorizationRequired {
                         consent_id: consent_id.clone(),
                     }
                 } else {
@@ -1782,6 +1794,90 @@ mod tests {
         assert!(
             updated_data.link_token.is_some(),
             "link_token should be set for callback handler"
+        );
+    }
+
+    /// Reauthorization (`recover`) must persist the freshly minted `link_token`
+    /// in the returned `PlaidProviderData`. Without it, the post-redirect
+    /// callback fails with `"Consent <id> has no link_token"` because the
+    /// original token is cleared after the first authorization for data
+    /// minimization.
+    #[tokio::test]
+    async fn test_recover_persists_new_link_token() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-recover",
+                "expiration": "2099-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=recover",
+                "request_id": "req-recover-123"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let config = PlaidConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: None,
+            client_id: "test".into(),
+            secret: "test".into(),
+            country_code: "US".into(),
+            language: "en".into(),
+            grpc: Default::default(),
+            store: Default::default(),
+            commitment: Default::default(),
+            tee: Default::default(),
+            callback_listen_address: "[::1]:8081".into(),
+            callback_url: "http://localhost:8081/callback".into(),
+            webhook_url: None,
+            consent: Default::default(),
+            institution_mapping: HashMap::new(),
+            management: Default::default(),
+        };
+        let integration = PlaidIntegration::new(
+            client,
+            config,
+            Arc::new(InstitutionMapping::new(HashMap::new())),
+            Arc::new(Metrics::default()),
+        );
+
+        // Provider data simulating an authorized consent whose link_token was
+        // cleared after the original authorization (the realistic state at
+        // reauthorization time).
+        let provider_data = PlaidProviderData {
+            access_token: Some("access-sandbox-existing".into()),
+            item_id: Some("item-1".into()),
+            link_token: None,
+            client_user_id: "user-1".into(),
+            institution_id: Some("ins_3".into()),
+            available_account_ids: vec![],
+            bic: Some("DEUTDEFF".into()),
+            consent_id: Some("consent-recover".into()),
+            reconfirm_by: None,
+            last_confirmed_at: None,
+        };
+
+        let (result, updated_data) = integration.recover(&provider_data, "en").await.unwrap();
+
+        assert_eq!(result.consent_id, "consent-recover");
+        assert_eq!(
+            result.authorization_url, "https://hosted.plaid.com/link?token=recover",
+            "authorization_url should be the hosted link URL from /link/token/create",
+        );
+        assert_eq!(
+            updated_data.link_token.as_deref(),
+            Some("link-sandbox-recover"),
+            "recover must persist the freshly minted link_token so the callback handler can exchange it",
+        );
+        assert_eq!(
+            updated_data.access_token.as_deref(),
+            Some("access-sandbox-existing"),
+            "existing access_token must be preserved across reauthorization",
         );
     }
 }

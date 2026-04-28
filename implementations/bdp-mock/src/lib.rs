@@ -305,7 +305,7 @@ impl ConsentIntegration for MockIntegration {
         &self,
         provider_data: &MockProviderData,
         _locale: &str,
-    ) -> Result<ConsentRecoverResult, DomainError> {
+    ) -> Result<(ConsentRecoverResult, MockProviderData), DomainError> {
         let consent_id_str = provider_data.consent_id.as_deref().unwrap_or("");
         if consent_id_str.is_empty() {
             return Err(DomainError::Internal {
@@ -334,11 +334,15 @@ impl ConsentIntegration for MockIntegration {
                 self.consent_config.authorization_url_expiration_mins as i64,
             );
 
-        Ok(ConsentRecoverResult {
-            consent_id: consent_id_str.to_string(),
-            authorization_url,
-            authorization_url_expires_at: Some(authorization_url_expires_at),
-        })
+        // Mock provider has no per-reauthorization state to update.
+        Ok((
+            ConsentRecoverResult {
+                consent_id: consent_id_str.to_string(),
+                authorization_url,
+                authorization_url_expires_at: Some(authorization_url_expires_at),
+            },
+            provider_data.clone(),
+        ))
     }
 
     fn consent_access_token(&self, provider_data: &MockProviderData) -> Option<String> {
