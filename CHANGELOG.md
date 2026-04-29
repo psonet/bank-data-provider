@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.4.1 - 2026-04-29
+#### Bug Fixes
+- make Plaid delete idempotent against already-removed Items - (e01b875) - Eduard Ruzsa
+
+- - -
+
 ## v1.4.0 - 2026-04-28
 #### Features
 - add REAUTHORIZATION_REQUIRED consent status - (c6eefef) - Eduard Ruzsa
