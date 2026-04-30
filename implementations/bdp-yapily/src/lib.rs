@@ -591,6 +591,8 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await
@@ -614,6 +616,8 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
                 },
             )
             .await

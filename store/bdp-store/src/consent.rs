@@ -12,9 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tracing::info;
 
-use bdp_core::consent::{
-    ConsentFeature, ConsentRecord, ConsentRecordStatus, ConsentStore,
-};
+use bdp_core::consent::{ConsentFeature, ConsentRecord, ConsentRecordStatus, ConsentStore};
 use bdp_integration::error::DomainError;
 use bdp_integration::processing_version::ProcessingVersion;
 use bdp_kv_store::KvStore;
@@ -273,7 +271,10 @@ where
             let (record, migrated) = deserialize_consent::<D>(&value)?;
             if migrated {
                 let new_value = serialize(&record)?;
-                self.records.put(&key, &new_value).await.map_err(kv_to_domain)?;
+                self.records
+                    .put(&key, &new_value)
+                    .await
+                    .map_err(kv_to_domain)?;
             }
             if predicate(&record) {
                 return Ok(Some(record));

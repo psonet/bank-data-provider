@@ -32,8 +32,12 @@ pub enum ProcessingVersion {
 }
 
 impl ProcessingVersion {
-    pub fn current() -> Self { Self::V1 }
-    pub fn previous() -> Self { Self::V0 }
+    pub fn current() -> Self {
+        Self::V1
+    }
+    pub fn previous() -> Self {
+        Self::V0
+    }
 }
 
 impl fmt::Display for ProcessingVersion {

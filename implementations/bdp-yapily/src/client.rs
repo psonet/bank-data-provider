@@ -700,11 +700,13 @@ impl YapilyClient {
                 }
                 YapilyError::Api {
                     message: format!("Yapily get account error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
 
         let account = response.into_inner().data.ok_or_else(|| YapilyError::Api {
             message: format!("Yapily get account response has no data for {account_id}"),
+            http_status: None,
         })?;
 
         Ok(map_account(&account))

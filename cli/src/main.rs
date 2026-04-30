@@ -774,7 +774,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     // -- Print table with SIG column --
 
-    let mut table = Table::new("{:>}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}");
+    let mut table =
+        Table::new("{:>}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}");
     table.add_row(
         Row::new()
             .with_cell("#")

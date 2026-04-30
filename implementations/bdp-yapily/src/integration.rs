@@ -724,7 +724,10 @@ impl ConsentIntegration for YapilyIntegration {
             .find(|id| id.identification_type == "Iban")
             .map(|id| &id.identification)
             .ok_or_else(|| {
-                warn!(account_id, "No IBAN found for account during bank identifier resolution");
+                warn!(
+                    account_id,
+                    "No IBAN found for account during bank identifier resolution"
+                );
                 DomainError::ProviderError {
                     message: format!("Account {account_id} has no IBAN"),
                 }
@@ -781,7 +784,7 @@ impl TransactionIntegration for YapilyIntegration {
                 .bank_identifier
                 .as_ref()
                 .map(|bi| bi.to_wire_string())
-                .unwrap_or_default()
+                .unwrap_or_default(),
         };
 
         let (batch_info, end_timestamp) = (options.batch_info, options.end_timestamp);
@@ -1476,7 +1479,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -1525,7 +1528,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now() - chrono::Duration::seconds(600),
@@ -1591,7 +1594,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -1652,7 +1655,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -1776,7 +1779,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -1822,7 +1825,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -2312,7 +2315,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -2361,7 +2364,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -2415,7 +2418,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -2477,7 +2480,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -2537,7 +2540,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -2590,7 +2593,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),
@@ -2692,7 +2695,7 @@ mod tests {
                 oauth_state: None,
                 reconfirm_by: None,
                 last_confirmed_at: None,
-                },
+            },
             processing_version: Default::default(),
             bank_identifier_scheme: None,
             created_at: Utc::now(),

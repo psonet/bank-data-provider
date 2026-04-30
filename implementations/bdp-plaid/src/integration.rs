@@ -607,16 +607,13 @@ impl ConsentIntegration for PlaidIntegration {
     ) -> Result<Option<String>, DomainError> {
         // For EU: bic from provider data (set during init from config key).
         // Fall back to bank_id itself if bic wasn't stored.
-        Ok(provider_data
-            .bic
-            .clone()
-            .or_else(|| {
-                if bank_id.is_empty() {
-                    None
-                } else {
-                    Some(bank_id.to_string())
-                }
-            }))
+        Ok(provider_data.bic.clone().or_else(|| {
+            if bank_id.is_empty() {
+                None
+            } else {
+                Some(bank_id.to_string())
+            }
+        }))
     }
 }
 
