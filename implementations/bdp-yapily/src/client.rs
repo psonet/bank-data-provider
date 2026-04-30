@@ -855,71 +855,42 @@ impl YapilyClient {
 
     /// Re-authorise a consent at Yapily.
     ///
-    /// Calls `PATCH /account-auth-requests` with the consent token.
-    /// The generated client strips all PATCH methods (progenitor limitation),
-    /// so this uses the underlying reqwest client directly.
+    /// Calls `PATCH /account-auth-requests` with the consent token via the
+    /// generated `re_authorise_account` method.
     pub async fn reauthorize_consent(
         &self,
         consent_token: &str,
-        callback_url: &str,
+        _callback_url: &str,
     ) -> Result<ReauthorizeResult, YapilyError> {
-        let url = format!("{}/account-auth-requests", self.inner.baseurl);
-
         let response = self
             .inner
-            .client
-            .patch(&url)
-            .header("consent", consent_token)
-            .json(&serde_json::json!({ "callback": callback_url }))
-            .send()
+            .re_authorise_account(consent_token, None, None, None, None)
             .await
-            .map_err(|e| YapilyError::Api {
-                message: format!("Yapily reauthorize request failed: {e}"),
-                http_status: e.status().map(|s| s.as_u16()),
+            .map_err(|e| {
+                if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    return YapilyError::NotFound {
+                        message: "Consent not found at Yapily for reauthorization".into(),
+                    };
+                }
+                YapilyError::Api {
+                    message: format!("Yapily reauthorize request failed: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
+                }
             })?;
 
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(YapilyError::NotFound {
-                message: "Consent not found at Yapily for reauthorization".to_string(),
-            });
-        }
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(YapilyError::Api {
-                message: format!("Yapily reauthorize failed ({status}): {body}"),
-                http_status: Some(status.as_u16()),
-            });
-        }
-
-        let body: serde_json::Value = response.json().await.map_err(|e| YapilyError::Api {
-            message: format!("Failed to parse Yapily reauthorize response: {e}"),
-            http_status: None,
-        })?;
-
-        let data = body.get("data").ok_or_else(|| YapilyError::Api {
+        let data = response.into_inner().data.ok_or_else(|| YapilyError::Api {
             message: "Yapily reauthorize response missing data".into(),
             http_status: None,
         })?;
 
-        let authorization_url = data
-            .get("authorisationUrl")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| YapilyError::Api {
-                message: "Yapily reauthorize response missing authorisationUrl".into(),
-                http_status: None,
-            })?
-            .to_string();
-
-        let expires_at = data
-            .get("authorisationExpiresAt")
-            .and_then(|v| v.as_str())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
+        let authorization_url = data.authorisation_url.ok_or_else(|| YapilyError::Api {
+            message: "Yapily reauthorize response missing authorisationUrl".into(),
+            http_status: None,
+        })?;
 
         Ok(ReauthorizeResult {
             authorization_url,
-            expires_at,
+            expires_at: data.expires_at,
         })
     }
 }

@@ -593,12 +593,18 @@ impl ConsentIntegration for YapilyIntegration {
         &self,
         provider_data: &YapilyProviderData,
         _locale: &str,
-    ) -> Result<ConsentRecoverResult, DomainError> {
-        let consent_token = provider_data.consent_token.as_deref().ok_or_else(|| {
-            DomainError::ConsentTokenUnavailable {
-                consent_id: provider_data.application_user_id.clone(),
-            }
-        })?;
+    ) -> Result<(ConsentRecoverResult, YapilyProviderData), DomainError> {
+        // Core layer validates token presence; this is a defensive guard.
+        let consent_token =
+            provider_data
+                .consent_token
+                .as_deref()
+                .ok_or_else(|| DomainError::Internal {
+                    message: format!(
+                        "consent_token missing in provider_data for {}",
+                        provider_data.application_user_id
+                    ),
+                })?;
 
         let result = self
             .client
@@ -622,11 +628,16 @@ impl ConsentIntegration for YapilyIntegration {
             "Yapily consent recovery initiated",
         );
 
-        Ok(ConsentRecoverResult {
-            consent_id: provider_data.application_user_id.clone(),
-            authorization_url: result.authorization_url,
-            authorization_url_expires_at: result.expires_at,
-        })
+        // Yapily reuses the existing consent_token; nothing in provider_data
+        // needs to change for the post-redirect callback to work.
+        Ok((
+            ConsentRecoverResult {
+                consent_id: provider_data.application_user_id.clone(),
+                authorization_url: result.authorization_url,
+                authorization_url_expires_at: result.expires_at,
+            },
+            provider_data.clone(),
+        ))
     }
 
     /// Extract the consent token from Yapily provider data.
@@ -1232,7 +1243,7 @@ fn map_yapily_status(
             (ConsentRecordStatus::AwaitingAuthorization, None)
         }
         Some(AuthorisationStatus::AwaitingReAuthorization) => {
-            (ConsentRecordStatus::ReauthenticationRequired, None)
+            (ConsentRecordStatus::ReauthorizationRequired, None)
         }
         Some(AuthorisationStatus::Revoked) => (ConsentRecordStatus::Revoked, None),
         Some(AuthorisationStatus::Rejected) => (
@@ -2750,8 +2761,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, DomainError::ConsentTokenUnavailable { .. }),
-            "Expected ConsentTokenUnavailable, got: {:?}",
+            matches!(err, DomainError::InvalidConsentStatus { .. }),
+            "Expected InvalidConsentStatus, got: {:?}",
             err
         );
     }
@@ -2769,7 +2780,7 @@ mod tests {
 
         let (status, detail) =
             map_yapily_status(Some(AuthorisationStatus::AwaitingReAuthorization));
-        assert_eq!(status, ConsentRecordStatus::ReauthenticationRequired);
+        assert_eq!(status, ConsentRecordStatus::ReauthorizationRequired);
         assert!(detail.is_none());
     }
 }

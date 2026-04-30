@@ -495,7 +495,7 @@ mod tests {
             ConsentRecordStatus::Expired,
             ConsentRecordStatus::Revoked,
             ConsentRecordStatus::Error,
-            ConsentRecordStatus::ReauthenticationRequired,
+            ConsentRecordStatus::ReauthorizationRequired,
         ] {
             let store = make_store();
 

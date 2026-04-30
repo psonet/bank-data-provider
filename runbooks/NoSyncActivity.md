@@ -5,7 +5,7 @@
 
 ## What this alert means
 
-No sync sessions have been observed for 30 minutes. The BDP is not syncing any account or transaction data.
+No sync sessions have been observed within the configured alert window. The BDP is not syncing any account or transaction data. The window is configured per provider via `no_sync_alert_window` in the environment values (e.g. `7h` for providers syncing every 6 hours, `25h` for daily syncs).
 
 ## Impact
 

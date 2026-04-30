@@ -94,8 +94,11 @@ pub fn generate_accounts(
             let account_type = account_types[i as usize % account_types.len()];
             let holder_name: String = Name().fake_with_rng(&mut rng);
 
-            // Deterministic UUID v7 for account ID
-            let account_id = deterministic_uuid_v7(Utc::now(), &mut rng);
+            // Deterministic UUID v7 for account ID. Use UNIX_EPOCH so the ID
+            // depends only on the seeded RNG state (not the wall clock):
+            // `Utc::now()` made test_deterministic_accounts flaky when the
+            // two calls landed in different milliseconds.
+            let account_id = deterministic_uuid_v7(DateTime::<Utc>::UNIX_EPOCH, &mut rng);
 
             SerializableAccount {
                 id: account_id,

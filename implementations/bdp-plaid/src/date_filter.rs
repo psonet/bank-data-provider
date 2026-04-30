@@ -173,7 +173,7 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
                 .await
                 .map_err(|e| {
                     if e.is_item_login_required() {
-                        DomainError::ReauthenticationRequired {
+                        DomainError::ReauthorizationRequired {
                             consent_id: consent_id.clone(),
                         }
                     } else {
@@ -261,7 +261,7 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
                     .await
                     .map_err(|e| {
                         if e.is_item_login_required() {
-                            DomainError::ReauthenticationRequired {
+                            DomainError::ReauthorizationRequired {
                                 consent_id: consent_id.clone(),
                             }
                         } else {

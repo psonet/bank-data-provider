@@ -89,11 +89,20 @@ fn remove_unsupported_paths(spec: &mut serde_json::Value) {
     // Binary-only response (application/pdf)
     paths.remove("/accounts/{accountId}/statements/{statementId}/file");
 
-    // PATCH methods use optional JSON Patch bodies which trigger an unreachable!()
-    // in progenitor's builder generation. Remove the `patch` method from any path.
+    // PATCH methods with JSON Patch bodies (application/json-patch+json) trigger
+    // an unreachable!() in progenitor's builder generation. Remove only those;
+    // body-less PATCH endpoints (like reAuthoriseAccount) are generated normally.
     for (_path, methods) in paths.iter_mut() {
         if let serde_json::Value::Object(m) = methods {
-            m.remove("patch");
+            let has_json_patch_body = m
+                .get("patch")
+                .and_then(|op| op.get("requestBody"))
+                .and_then(|rb| rb.get("content"))
+                .and_then(|c| c.as_object())
+                .is_some_and(|content| content.keys().any(|k| k.contains("json-patch")));
+            if has_json_patch_body {
+                m.remove("patch");
+            }
         }
     }
 }

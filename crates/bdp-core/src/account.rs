@@ -55,7 +55,7 @@ where
             .await?
             .ok_or_else(|| {
                 warn!(consent_id, "Consent token unavailable for account listing");
-                DomainError::ConsentTokenUnavailable {
+                DomainError::ReauthorizationRequired {
                     consent_id: consent_id.to_string(),
                 }
             })?;
@@ -228,8 +228,8 @@ mod tests {
 
         let err = service.list_accounts("pending-consent").await.unwrap_err();
         assert!(
-            matches!(err, DomainError::ConsentTokenUnavailable { ref consent_id } if consent_id == "pending-consent"),
-            "Expected ConsentTokenUnavailable, got: {:?}",
+            matches!(err, DomainError::ReauthorizationRequired { ref consent_id } if consent_id == "pending-consent"),
+            "Expected ReauthorizationRequired, got: {:?}",
             err
         );
     }

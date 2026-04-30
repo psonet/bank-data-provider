@@ -124,7 +124,7 @@ where
                     consent_id,
                     "Consent token unavailable for transaction loading"
                 );
-                return Err(DomainError::ConsentTokenUnavailable {
+                return Err(DomainError::ReauthorizationRequired {
                     consent_id: consent_id.to_string(),
                 });
             }
@@ -463,7 +463,7 @@ mod tests {
     }
 
     /// When `get_auth_token` returns `None`, `load_transactions` must return
-    /// `DomainError::ConsentTokenUnavailable` and the auth failure counter
+    /// `DomainError::ReauthorizationRequired` and the auth failure counter
     /// must be incremented.
     #[tokio::test]
     async fn test_orchestrator_metrics_auth_failure_incremented_on_missing_token() {
@@ -486,8 +486,8 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(DomainError::ConsentTokenUnavailable { .. })),
-            "must return ConsentTokenUnavailable when auth token is absent"
+            matches!(result, Err(DomainError::ReauthorizationRequired { .. })),
+            "must return ReauthorizationRequired when auth token is absent"
         );
 
         let failure_count = metrics
