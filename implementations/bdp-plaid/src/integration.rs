@@ -1924,6 +1924,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -1987,6 +1988,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: Default::default(),
         }
     }
