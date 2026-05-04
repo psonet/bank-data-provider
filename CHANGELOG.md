@@ -2,6 +2,18 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.5.0 - 2026-05-04
+#### Features
+- add domestic bank code scheme for the IBAN countries. - (2ca8817) - Anton Velichko
+- add processing version to consent for beckward compatibility. Add parsing and loading IBAN to map to the BIC later on. Rename field in BDP APi to express that transaction have not BIC but bank identifier. Add 15 different bank identifiers schemas to support. - (9b7691f) - Anton Velichko
+#### Bug Fixes
+- ci build after merge main branch - (ef3413c) - Anton Velichko
+#### Miscellaneous Chores
+- resolve warnings in CI build - (369fac7) - Anton Velichko
+- add documentation for the issue and changes. - (e923730) - Anton Velichko
+
+- - -
+
 ## v1.4.1 - 2026-04-29
 #### Bug Fixes
 - make Plaid delete idempotent against already-removed Items - (e01b875) - Eduard Ruzsa
