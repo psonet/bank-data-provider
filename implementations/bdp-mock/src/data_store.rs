@@ -40,7 +40,10 @@ impl From<SerializableAccount> for bdp_core::account::Account {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableTransaction {
     pub id: Uuid,
-    pub bic: String,
+    /// Bank identifier in `{scheme}:{value}` format (e.g. `"bic:MOCKGB2L"`).
+    /// Accepts legacy field name `bic` for backward-compatible deserialization.
+    #[serde(alias = "bic")]
+    pub bank_identifier: String,
     pub currency: String,
     pub amount_base: u64,
     pub amount_atto: u64,
@@ -251,7 +254,7 @@ impl MockBankDataStore {
             .bind(tx.id)
             .bind(consent_id)
             .bind(account_id)
-            .bind(&tx.bic)
+            .bind(&tx.bank_identifier)
             .bind(&tx.currency)
             .bind(tx.amount_base as i64)
             .bind(tx.amount_atto as i64)
@@ -474,7 +477,7 @@ impl MockBankDataStore {
     ) -> SerializableTransaction {
         SerializableTransaction {
             id: row.0,
-            bic: row.1,
+            bank_identifier: row.1,
             currency: row.2,
             amount_base: row.3 as u64,
             amount_atto: row.4 as u64,

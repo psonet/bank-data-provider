@@ -8,6 +8,8 @@ license.workspace = true
 devmode = []
 
 [dependencies]
+iban = "0.2"
+
 # Workspace crates — domain
 bdp-core.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }

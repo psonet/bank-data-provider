@@ -18,7 +18,9 @@ use tracing::{debug, info, warn};
 
 // Re-export all consent types from bdp-integration so that
 // `use bdp_core::consent::*` keeps working.
+use bdp_integration::bank_identifier::BankIdentifier;
 pub use bdp_integration::consent::*;
+use bdp_integration::processing_version::ProcessingVersion;
 use bdp_integration::{ConsentIntegration, DomainError};
 use bdp_metrics::{Metrics, ReasonLabel};
 
@@ -173,6 +175,7 @@ fn record_to_consent_info<D: Clone>(record: &ConsentRecord<D>) -> ConsentInfo {
         redirect_url: record.redirect_url.clone(),
         features: record.features.clone(),
         expires_at: record.expires_at,
+        bank_identifier_scheme: record.bank_identifier_scheme,
     }
 }
 
@@ -252,6 +255,8 @@ where
             expires_at: None,
             authorization_url_expires_at: init_result.authorization_url_expires_at,
             provider_ref: init_result.provider_ref.clone(),
+            processing_version: init_result.processing_version,
+            bank_identifier_scheme: init_result.bank_identifier_scheme,
             created_at: now,
             updated_at: now,
         };
@@ -488,6 +493,47 @@ where
         Ok(self.provider.consent_access_token(&record.provider_data))
     }
 
+    async fn get_bank_identifier(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+    ) -> Result<Option<BankIdentifier>, DomainError> {
+        let record = self.store.get_by_id(consent_id).await?.ok_or_else(|| {
+            DomainError::ConsentNotFound {
+                consent_id: consent_id.to_string(),
+            }
+        })?;
+
+        let scheme = match record.bank_identifier_scheme {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+
+        let value = match self
+            .provider
+            .resolve_bank_identifier(&record.provider_data, &record.bank_id, account_id)
+            .await?
+        {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+
+        Ok(Some(BankIdentifier::new(scheme, value)))
+    }
+
+    async fn get_processing_version(
+        &self,
+        consent_id: &str,
+    ) -> Result<ProcessingVersion, DomainError> {
+        let record = self.store.get_by_id(consent_id).await?.ok_or_else(|| {
+            DomainError::ConsentNotFound {
+                consent_id: consent_id.to_string(),
+            }
+        })?;
+
+        Ok(record.processing_version)
+    }
+
     async fn extend_consent(
         &self,
         consent_id: &str,
@@ -624,6 +670,7 @@ mod tests {
         ConsentExtendResult, ConsentFeature, ConsentInitResult, ConsentRecord, ConsentRecordStatus,
         ConsentRecoverResult, ConsentRefreshResult,
     };
+    use bdp_integration::processing_version::ProcessingVersion;
     use bdp_metrics::Metrics;
     use chrono::{Duration, Utc};
     use std::fmt::Debug;
@@ -875,6 +922,8 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1225,6 +1274,8 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -1483,6 +1534,8 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1855,6 +1908,8 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
+            processing_version: ProcessingVersion::V0,
+            bank_identifier_scheme: None,
         };
         let store = Arc::new(MockStore::empty());
         let service = ConsentServiceOrchestrator::new(
@@ -1931,6 +1986,8 @@ mod tests {
                 expires_at: None,
                 authorization_url_expires_at: None,
                 provider_ref: None,
+                processing_version: Default::default(),
+                bank_identifier_scheme: None,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
             };
@@ -1944,6 +2001,8 @@ mod tests {
                 authorization_url_expires_at: None,
                 features: vec![],
                 provider_ref: None,
+                processing_version: ProcessingVersion::V0,
+                bank_identifier_scheme: None,
             };
             let service = ConsentServiceOrchestrator::new(
                 Arc::new(mock_provider_for_init(
@@ -1981,6 +2040,8 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: Some(Utc::now() - Duration::seconds(60)),
             provider_ref: None,
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now() - Duration::seconds(600),
             updated_at: Utc::now() - Duration::seconds(600),
         };
@@ -1994,6 +2055,8 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
+            processing_version: ProcessingVersion::V0,
+            bank_identifier_scheme: None,
         };
         let service = ConsentServiceOrchestrator::new(
             Arc::new(mock_provider_for_init(
@@ -2032,6 +2095,8 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now() - Duration::seconds(600),
             updated_at: Utc::now() - Duration::seconds(600),
         };
@@ -2045,6 +2110,8 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
+            processing_version: ProcessingVersion::V0,
+            bank_identifier_scheme: None,
         };
         let service = ConsentServiceOrchestrator::new(
             Arc::new(mock_provider_for_init(
@@ -2083,6 +2150,8 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: Some(Utc::now() + Duration::seconds(300)),
             provider_ref: None,
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

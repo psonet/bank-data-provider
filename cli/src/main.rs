@@ -536,6 +536,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         count: u64,
         change_label: &'static str,
         id_display: String,
+        bank_identifier: String,
         amount_str: String,
         status: &'static str,
         init_date: String,
@@ -595,7 +596,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             // REMOVED: content_hash is all zeros
                             [0u8; 32]
                         } else {
-                            let bic: &str = tx.bic.as_ref();
+                            let bic: &str = tx.bank_identifier.as_ref();
                             let name: &str = tx.name.as_ref();
                             let status = tx.status.inner() as u8;
                             let currency = tx
@@ -679,6 +680,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             count,
                             change_label,
                             id_display,
+                            bank_identifier: tx.bank_identifier.to_string(),
                             amount_str,
                             status,
                             init_date,
@@ -772,12 +774,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     // -- Print table with SIG column --
 
-    let mut table = Table::new("{:>}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}");
+    let mut table =
+        Table::new("{:>}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}");
     table.add_row(
         Row::new()
             .with_cell("#")
             .with_cell("CHANGE")
             .with_cell("ID")
+            .with_cell("BANK_ID")
             .with_cell("AMOUNT")
             .with_cell("STATUS")
             .with_cell("INITIATED")
@@ -801,6 +805,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 .with_cell(row.count)
                 .with_cell(row.change_label)
                 .with_cell(&row.id_display)
+                .with_cell(&row.bank_identifier)
                 .with_cell(&row.amount_str)
                 .with_cell(row.status)
                 .with_cell(&row.init_date)

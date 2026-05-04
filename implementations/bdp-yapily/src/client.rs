@@ -672,6 +672,46 @@ impl YapilyClient {
         Ok(accounts)
     }
 
+    /// Get a single bank account by ID.
+    ///
+    /// Wraps the generated `get_account` endpoint, mapping the
+    /// response into the simplified local type.
+    pub async fn get_account(
+        &self,
+        account_id: &str,
+        consent_token: &str,
+    ) -> Result<YapilyAccount, YapilyError> {
+        let response = self
+            .inner
+            .get_account(
+                account_id,
+                consent_token,
+                None, // psu_corporate_id
+                None, // psu_id
+                None, // psu_ip_address
+                None, // sub_application
+            )
+            .await
+            .map_err(|e| {
+                if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    return YapilyError::NotFound {
+                        message: format!("Account {account_id} not found"),
+                    };
+                }
+                YapilyError::Api {
+                    message: format!("Yapily get account error: {e}"),
+                    http_status: e.status().map(|s| s.as_u16()),
+                }
+            })?;
+
+        let account = response.into_inner().data.ok_or_else(|| YapilyError::Api {
+            message: format!("Yapily get account response has no data for {account_id}"),
+            http_status: None,
+        })?;
+
+        Ok(map_account(&account))
+    }
+
     /// Deletes (revokes) a consent at Yapily.
     ///
     /// Calls `DELETE /consents/{consentId}`.

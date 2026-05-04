@@ -139,6 +139,27 @@ where
             }
         };
 
+        // Resolve bank identifier and processing version once before the pagination loop
+        let processing_version = self
+            .consent_operations
+            .get_processing_version(consent_id)
+            .await
+            .unwrap_or_default();
+
+        let bank_identifier = self
+            .consent_operations
+            .get_bank_identifier(consent_id, account_id)
+            .await
+            .unwrap_or(None);
+
+        info!(
+            consent_id,
+            account_id,
+            %processing_version,
+            bank_identifier = ?bank_identifier,
+            "Transaction sync context resolved",
+        );
+
         let (tx, rx) = mpsc::channel(CHANNEL_BUFFER);
 
         let pipeline = self.pipeline.clone();
@@ -163,6 +184,8 @@ where
                         LoadingOptions {
                             batch_info,
                             end_timestamp,
+                            processing_version,
+                            bank_identifier: bank_identifier.clone(),
                         },
                     )
                     .await?;
@@ -216,10 +239,12 @@ where
 mod tests {
     use std::sync::Arc;
 
+    use bdp_integration::bank_identifier::BankIdentifier;
     use bdp_integration::consent::{
         ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult, ConsentStatus,
     };
     use bdp_integration::error::DomainError;
+    use bdp_integration::processing_version::ProcessingVersion;
     use bdp_integration::transaction::{After, Cursor};
     use bdp_integration::{
         BatchInfo, BatchLoadingState, ChangeBatch, ConsentOperations, LoadingOptions,
@@ -290,6 +315,21 @@ mod tests {
             _user_confirmed_at: chrono::DateTime<Utc>,
         ) -> Result<ConsentExtendResult, DomainError> {
             unimplemented!("not needed for orchestrator tests")
+        }
+
+        async fn get_bank_identifier(
+            &self,
+            _consent_id: &str,
+            _account_id: &str,
+        ) -> Result<Option<BankIdentifier>, DomainError> {
+            Ok(None)
+        }
+
+        async fn get_processing_version(
+            &self,
+            _consent_id: &str,
+        ) -> Result<ProcessingVersion, DomainError> {
+            Ok(ProcessingVersion::default())
         }
 
         async fn delete_consent(&self, _consent_id: &str) -> Result<String, DomainError> {

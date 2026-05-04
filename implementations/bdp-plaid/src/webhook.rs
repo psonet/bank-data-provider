@@ -680,6 +680,8 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

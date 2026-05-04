@@ -65,6 +65,10 @@ message Consent {
 
   // Consent expiration timestamp, if known.
   optional google.protobuf.Timestamp expires_at = 10;
+
+  // Bank identifier scheme configured for this consent's deployment.
+  // E.g. "bic", "aba", "infsc". Empty for legacy consents.
+  optional string bank_identifier_scheme = 11;
 }
 
 message ConsentIntegrationDetails {

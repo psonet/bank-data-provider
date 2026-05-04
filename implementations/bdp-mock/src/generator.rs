@@ -26,27 +26,20 @@ pub fn seeded_rng(seed: &str) -> StdRng {
     StdRng::from_seed(seed_bytes)
 }
 
-/// Generate a mock IBAN (plausible-looking GB IBAN, not checksummed).
+/// Generate a valid random GB IBAN with correct check digits.
 fn generate_iban(rng: &mut StdRng) -> String {
-    let bank_code: u32 = rng.random_range(1000..9999);
-    let sort_code: u32 = rng.random_range(100000..999999);
-    let account_num: u64 = rng.random_range(10000000..99999999);
-    format!(
-        "GB{:02}{}{}{:08}",
-        rng.random_range(10..99u32),
-        bank_code,
-        sort_code,
-        account_num
-    )
+    iban::Iban::rand_0_9("GB", rng)
+        .expect("GB is a valid IBAN country")
+        .to_string()
 }
 
-/// Generate a mock BIC.
-fn generate_bic(rng: &mut StdRng) -> String {
+/// Generate a mock bank identifier in `bic:{value}` wire format.
+fn generate_bank_identifier(rng: &mut StdRng) -> String {
     let letters: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect();
     let bank: String = (0..4)
         .map(|_| letters[rng.random_range(0..letters.len())])
         .collect();
-    format!("{}GB2L", bank)
+    format!("bic:{}GB2L", bank)
 }
 
 /// Build a deterministic UUID v7 from a timestamp and seeded RNG.
@@ -204,7 +197,7 @@ pub fn generate_transactions(
     let mut rng = seeded_rng(&seed);
 
     let num_transactions = rng.random_range(config.min_transactions..=config.max_transactions);
-    let bic = generate_bic(&mut rng);
+    let bank_identifier = generate_bank_identifier(&mut rng);
     let total_seconds = (end_date - start_date).num_seconds().max(1);
 
     let raw_delays: Vec<f64> = (0..num_transactions)
@@ -242,7 +235,7 @@ pub fn generate_transactions(
 
             SerializableTransaction {
                 id: tx_id,
-                bic: bic.clone(),
+                bank_identifier: bank_identifier.clone(),
                 currency: config.currency.clone(),
                 amount_base,
                 amount_atto,
@@ -278,7 +271,7 @@ pub fn generate_hourly_transactions(
         return vec![];
     }
 
-    let bic = generate_bic(&mut rng);
+    let bank_identifier = generate_bank_identifier(&mut rng);
     let hour_start = DateTime::from_timestamp(epoch_hour * 3600, 0).unwrap_or_else(|| Utc::now());
 
     (0..hourly_count)
@@ -294,7 +287,7 @@ pub fn generate_hourly_transactions(
 
             SerializableTransaction {
                 id: tx_id,
-                bic: bic.clone(),
+                bank_identifier: bank_identifier.clone(),
                 currency: config.currency.clone(),
                 amount_base,
                 amount_atto,

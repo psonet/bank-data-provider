@@ -18,9 +18,11 @@
 //! separate crates (`bdp-core`, `bdp-store`, `bdp-sync-adapter`, etc.).
 
 pub mod account;
+pub mod bank_identifier;
 pub mod consent;
 pub mod error;
 pub mod integration;
+pub mod processing_version;
 pub mod transaction;
 pub mod types;
 

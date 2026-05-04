@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::integration::InstitutionEntry;
+use bdp_core::integration::bank_identifier::BankIdentifierScheme;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
@@ -194,6 +195,18 @@ pub struct YapilyConfig {
     /// ```
     #[serde(default)]
     pub institutions: HashMap<String, InstitutionEntry>,
+
+    /// Bank identifier scheme for this deployment.
+    ///
+    /// Determines how bank identifiers are resolved for transactions.
+    /// Set in `resources/default.conf` (Yapily defaults to `bic`).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// bank_identifier_scheme = "bic"
+    /// ```
+    pub bank_identifier_scheme: BankIdentifierScheme,
 
     /// Management HTTP interface configuration (metrics + health).
     ///
@@ -473,6 +486,7 @@ mod tests {
             callback_url: "https://example.com/callback".to_string(),
             mutability: MutabilityConfig::default(),
             institutions: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Dbc,
         };
 
         let debug_output = format!("{config:?}");
@@ -582,6 +596,8 @@ mod tests {
                         country_code = "GB"
                     }
                 }
+
+                bank_identifier_scheme = "bic"
             }
         "#;
 

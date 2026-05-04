@@ -18,11 +18,13 @@ use tracing::{debug, info, warn};
 use bdp_metrics::{Metrics, ProviderErrorLabel, ProviderOpLabel, ProviderReasonLabel};
 
 use bdp_integration::account::Account;
+use bdp_integration::bank_identifier::BankIdentifierScheme;
 use bdp_integration::consent::{
     ConsentExtendResult, ConsentFeature, ConsentInitResult, ConsentRecordStatus,
     ConsentRecoverResult, ConsentRefreshResult,
 };
 use bdp_integration::error::DomainError;
+use bdp_integration::processing_version::ProcessingVersion;
 use bdp_integration::transaction::{
     After, Cursor, Transaction, TransactionChange, TransactionStatus,
 };
@@ -288,6 +290,18 @@ impl ConsentIntegration for PlaidIntegration {
                             .to_string(),
                     })?;
 
+            // Bank identifier scheme is determined by deployment region.
+            // The value may or may not be available at init time:
+            // - EU (Bic): value from config mapping key (bank_id is the BIC).
+            // - US (Aba): value resolved later from Plaid's auth response
+            //   (numbers.ach[].routing). May remain None if Plaid doesn't return it.
+            let bank_identifier_scheme = Some(config.bank_identifier_scheme);
+            let bic = if institution_mapping.contains_bic(&bank_id) {
+                Some(bank_id.clone())
+            } else {
+                None
+            };
+
             let provider_data = PlaidProviderData {
                 access_token: None,
                 item_id: None,
@@ -295,11 +309,7 @@ impl ConsentIntegration for PlaidIntegration {
                 client_user_id: installation_id,
                 institution_id: None,
                 available_account_ids: Vec::new(),
-                bic: if institution_mapping.contains_bic(&bank_id) {
-                    Some(bank_id.clone())
-                } else {
-                    None
-                },
+                bic,
                 consent_id: Some(consent_id.clone()),
                 reconfirm_by: None,
                 last_confirmed_at: None,
@@ -330,6 +340,8 @@ impl ConsentIntegration for PlaidIntegration {
                     authorization_url_expires_at: Some(response.expiration),
                     features,
                     provider_ref: None, // Plaid's item_id is set during callback
+                    processing_version: ProcessingVersion::current(),
+                    bank_identifier_scheme,
                 },
                 provider_data,
             ))
@@ -644,6 +656,23 @@ impl ConsentIntegration for PlaidIntegration {
     fn consent_access_token(&self, provider_data: &PlaidProviderData) -> Option<String> {
         provider_data.access_token.clone()
     }
+
+    async fn resolve_bank_identifier(
+        &self,
+        provider_data: &Self::ProviderData,
+        bank_id: &str,
+        _account_id: &str,
+    ) -> Result<Option<String>, DomainError> {
+        // For EU: bic from provider data (set during init from config key).
+        // Fall back to bank_id itself if bic wasn't stored.
+        Ok(provider_data.bic.clone().or_else(|| {
+            if bank_id.is_empty() {
+                None
+            } else {
+                Some(bank_id.to_string())
+            }
+        }))
+    }
 }
 
 // ── AccountIntegration ────────────────────────────────────────────────
@@ -738,6 +767,13 @@ impl TransactionSyncIntegration for PlaidIntegration {
         let consent_token = consent_token.to_string();
 
         async move {
+            // Bank identifier resolved from LoadingOptions (populated by the
+            // orchestration layer from ConsentOperations::get_bank_identifier).
+            let bank_id_str = options
+                .bank_identifier
+                .as_ref()
+                .map(|bi| bi.to_wire_string())
+                .unwrap_or_default();
             let batch_info = options.batch_info;
 
             // Validate cursor scope if resuming from a cursor
@@ -809,18 +845,14 @@ impl TransactionSyncIntegration for PlaidIntegration {
                 "Plaid sync page received",
             );
 
-            // BIC is not populated per-transaction (same as Yapily's api_to_domain).
-            // The BIC is stored in PlaidProviderData.bic at the consent level and
-            // load_changes does not have access to provider_data — only consent_token.
-            let bic = String::new();
-
             // Convert Plaid changes to domain TransactionChange, filtering by account_id
             let mut changes = Vec::new();
 
             for tx in &sync_response.added {
                 if tx.account_id == account_id {
                     changes.push(TransactionChange::Added(plaid_transaction_to_domain(
-                        tx, &bic,
+                        tx,
+                        &bank_id_str,
                     )?));
                 }
             }
@@ -828,7 +860,8 @@ impl TransactionSyncIntegration for PlaidIntegration {
             for tx in &sync_response.modified {
                 if tx.account_id == account_id {
                     changes.push(TransactionChange::Modified(plaid_transaction_to_domain(
-                        tx, &bic,
+                        tx,
+                        &bank_id_str,
                     )?));
                 }
             }
@@ -872,7 +905,7 @@ impl TransactionSyncIntegration for PlaidIntegration {
 /// - `amount` → `Money` (Plaid uses positive for debits)
 pub(crate) fn plaid_transaction_to_domain(
     tx: &PlaidTransaction,
-    bic: &str,
+    bank_identifier: &str,
 ) -> Result<Transaction, DomainError> {
     let status = if tx.pending {
         TransactionStatus::TransactionStatusPending
@@ -918,7 +951,7 @@ pub(crate) fn plaid_transaction_to_domain(
 
     Ok(Transaction::new(
         tx.transaction_id.clone(),
-        bic.to_string(),
+        bank_identifier.to_string(),
         amount,
         initiation_date,
         Some(settlement_date),
@@ -1027,6 +1060,7 @@ pub(crate) fn plaid_to_domain(err: PlaidError) -> DomainError {
 mod tests {
     use super::*;
     use crate::client::PersonalFinanceCategory;
+    use bdp_integration::bank_identifier::BankIdentifierScheme;
     use bdp_metrics::ManagementConfig;
     use chrono::Timelike;
 
@@ -1385,6 +1419,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: ManagementConfig::default(),
         };
 
@@ -1440,6 +1475,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: ManagementConfig::default(),
         };
 
@@ -1516,6 +1552,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: ManagementConfig::default(),
         };
 
@@ -1587,6 +1624,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -1644,6 +1682,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -1728,6 +1767,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -1794,6 +1834,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -1883,6 +1924,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -1946,6 +1988,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: Default::default(),
         }
     }

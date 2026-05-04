@@ -7,14 +7,93 @@
 
 use std::fmt::Debug;
 
+use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use tracing::info;
 
-use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
+use bdp_core::consent::{ConsentFeature, ConsentRecord, ConsentRecordStatus, ConsentStore};
 use bdp_integration::error::DomainError;
+use bdp_integration::processing_version::ProcessingVersion;
 use bdp_kv_store::KvStore;
 
 use crate::{deserialize, kv_to_domain, serialize};
+
+// ── Fallback deserialization for bincode compatibility ────────────────────────
+
+/// Legacy consent record layout (before `processing_version` and
+/// `bank_identifier_scheme` were added). Used as a fallback when
+/// deserializing old bincode data that lacks the trailing fields.
+#[derive(serde::Deserialize)]
+#[serde(bound(deserialize = "D: serde::de::DeserializeOwned"))]
+struct LegacyConsentRecord<D: Clone> {
+    consent_id: String,
+    bank_id: String,
+    installation_id: String,
+    status: ConsentRecordStatus,
+    redirect_url: String,
+    error_detail: Option<String>,
+    provider_data: D,
+    #[serde(default)]
+    features: Vec<ConsentFeature>,
+    #[serde(default)]
+    expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    authorization_url_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    provider_ref: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl<D: Clone> From<LegacyConsentRecord<D>> for ConsentRecord<D> {
+    fn from(legacy: LegacyConsentRecord<D>) -> Self {
+        Self {
+            consent_id: legacy.consent_id,
+            bank_id: legacy.bank_id,
+            installation_id: legacy.installation_id,
+            status: legacy.status,
+            redirect_url: legacy.redirect_url,
+            error_detail: legacy.error_detail,
+            provider_data: legacy.provider_data,
+            features: legacy.features,
+            expires_at: legacy.expires_at,
+            authorization_url_expires_at: legacy.authorization_url_expires_at,
+            provider_ref: legacy.provider_ref,
+            created_at: legacy.created_at,
+            updated_at: legacy.updated_at,
+            processing_version: ProcessingVersion::V0,
+            bank_identifier_scheme: None,
+        }
+    }
+}
+
+/// Deserialize a `ConsentRecord` with fallback to the legacy layout.
+///
+/// Tries the current layout first. If bincode fails (e.g. unexpected EOF
+/// from old data missing trailing fields), falls back to the legacy layout
+/// and fills defaults for the new fields.
+///
+/// Returns `(record, migrated)` where `migrated` is `true` if the legacy
+/// fallback was used. Callers should re-save the record to persist the
+/// new layout and avoid repeated migration on subsequent reads.
+fn deserialize_consent<D>(bytes: &[u8]) -> Result<(ConsentRecord<D>, bool), DomainError>
+where
+    D: Clone + DeserializeOwned,
+{
+    match deserialize::<ConsentRecord<D>>(bytes) {
+        Ok(record) => Ok((record, false)),
+        Err(_) => {
+            let legacy: LegacyConsentRecord<D> = deserialize(bytes)?;
+            let record: ConsentRecord<D> = legacy.into();
+            info!(
+                consent_id = %record.consent_id,
+                "Migrated legacy consent record to current layout (processing_version=V0)",
+            );
+            Ok((record, true))
+        }
+    }
+}
 
 /// [`ConsentStore`] implementation backed by three [`KvStore`] namespaces.
 ///
@@ -71,7 +150,17 @@ where
             .await
             .map_err(kv_to_domain)?
         {
-            Some(bytes) => Ok(Some(deserialize(&bytes)?)),
+            Some(bytes) => {
+                let (record, migrated) = deserialize_consent(&bytes)?;
+                if migrated {
+                    let value = serialize(&record)?;
+                    self.records
+                        .put(consent_id.as_bytes(), &value)
+                        .await
+                        .map_err(kv_to_domain)?;
+                }
+                Ok(Some(record))
+            }
             None => Ok(None),
         }
     }
@@ -96,7 +185,14 @@ where
                     .map_err(kv_to_domain)?
                 {
                     Some(bytes) => {
-                        let record: ConsentRecord<D> = deserialize(&bytes)?;
+                        let (record, migrated) = deserialize_consent(&bytes)?;
+                        if migrated {
+                            let value = serialize(&record)?;
+                            self.records
+                                .put(&consent_id_bytes, &value)
+                                .await
+                                .map_err(kv_to_domain)?;
+                        }
                         if record.status == ConsentRecordStatus::AwaitingAuthorization {
                             Ok(Some(record))
                         } else {
@@ -131,7 +227,7 @@ where
             .ok_or_else(|| DomainError::ConsentNotFound {
                 consent_id: record.consent_id.clone(),
             })?;
-        let old_record: ConsentRecord<D> = deserialize(&old_bytes)?;
+        let (old_record, _) = deserialize_consent::<D>(&old_bytes)?;
 
         let value = serialize(&record)?;
         self.records
@@ -171,8 +267,15 @@ where
         F: Fn(&ConsentRecord<D>) -> bool + Send + Sync,
     {
         let all = self.records.list_all().await.map_err(kv_to_domain)?;
-        for (_, value) in all {
-            let record: ConsentRecord<D> = deserialize(&value)?;
+        for (key, value) in all {
+            let (record, migrated) = deserialize_consent::<D>(&value)?;
+            if migrated {
+                let new_value = serialize(&record)?;
+                self.records
+                    .put(&key, &new_value)
+                    .await
+                    .map_err(kv_to_domain)?;
+            }
             if predicate(&record) {
                 return Ok(Some(record));
             }
@@ -257,6 +360,8 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
         }
     }
 

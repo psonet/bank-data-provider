@@ -12,6 +12,12 @@ bdp-integration.workspace = true
 bdp-sync-adapter.workspace = true
 bdp-sync-commitment.workspace = true
 
+# Date/time (needed for legacy consent deserialization fallback)
+chrono.workspace = true
+
+# Logging
+tracing.workspace = true
+
 # Serialization
 bincode.workspace = true
 serde.workspace = true

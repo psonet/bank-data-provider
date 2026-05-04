@@ -15,7 +15,9 @@ use std::future::Future;
 
 use chrono::{DateTime, Utc};
 
+use crate::bank_identifier::BankIdentifier;
 use crate::error::DomainError;
+use crate::processing_version::ProcessingVersion;
 use crate::transaction::{After, Transaction};
 
 /// Marker trait for provider-specific batch/pagination info.
@@ -59,6 +61,12 @@ pub struct DataBatch<BI: BatchInfo, S> {
 pub struct LoadingOptions<BI: BatchInfo> {
     pub batch_info: BI,
     pub end_timestamp: DateTime<Utc>,
+    /// Processing version from the consent. Controls behavioral changes
+    /// across the pipeline (e.g. bank identifier hash format).
+    pub processing_version: ProcessingVersion,
+    /// Resolved bank identifier for this account. `None` for V0 consents
+    /// or when the provider doesn't support bank identifier resolution.
+    pub bank_identifier: Option<BankIdentifier>,
 }
 
 /// Trait for loading transaction data from financial integrations.

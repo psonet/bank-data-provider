@@ -49,8 +49,8 @@ pub struct Transaction {
     /// Transaction identifier.
     pub id: String,
 
-    /// Bank Identifier Code (ISO 9362).
-    pub bic: String,
+    /// Bank identifier string (scheme-prefixed, e.g. `"bic:NWBKGB2L"`).
+    pub bank_identifier: String,
 
     /// Transaction amount.
     pub amount: Money,
@@ -85,7 +85,7 @@ impl Transaction {
     /// computed automatically from the content fields.
     pub fn new(
         id: String,
-        bic: String,
+        bank_identifier: String,
         amount: Money,
         initiation_date: Option<DateTime<Utc>>,
         settlement_date: Option<DateTime<Utc>>,
@@ -98,7 +98,7 @@ impl Transaction {
 
         let mut hasher = Sha256::new();
         hasher.update(&id);
-        hasher.update(&bic);
+        hasher.update(&bank_identifier);
         hasher.update(&name);
         hasher.update(&[status.clone() as u8]);
         hasher.update(&(amount.currency as u16).to_le_bytes());
@@ -120,7 +120,7 @@ impl Transaction {
 
         Self {
             id,
-            bic,
+            bank_identifier,
             amount,
             initiation_date,
             settlement_date,

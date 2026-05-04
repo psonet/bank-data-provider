@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use bdp_core::integration::error::DomainError;
+use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::transaction::{
     After, Cursor, Transaction, TransactionChange, TransactionStatus,
 };
@@ -150,6 +151,8 @@ async fn run_fresh(
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                processing_version: ProcessingVersion::default(),
+                bank_identifier: None,
             },
         )
         .await
@@ -185,6 +188,8 @@ async fn seed_store(store: Arc<TestStore>, seed_id: &str) {
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                processing_version: ProcessingVersion::default(),
+                bank_identifier: None,
             },
         )
         .await
@@ -218,6 +223,8 @@ async fn run_from_seed(
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                processing_version: ProcessingVersion::default(),
+                bank_identifier: None,
             },
         )
         .await
@@ -392,6 +399,8 @@ async fn test_commitment_metrics_batches_total_incremented() {
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                processing_version: ProcessingVersion::default(),
+                bank_identifier: None,
             },
         )
         .await
@@ -447,6 +456,8 @@ async fn test_commitment_metrics_tree_size_updated_after_added() {
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                processing_version: ProcessingVersion::default(),
+                bank_identifier: None,
             },
         )
         .await
