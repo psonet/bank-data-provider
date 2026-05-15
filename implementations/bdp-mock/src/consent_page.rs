@@ -3,10 +3,15 @@
 //! Serves a simple HTML page where the user clicks "Authorize" to complete
 //! the consent flow. Displays the PSO Network logo and bank name.
 //!
-//! Two HTTP routes:
+//! Three HTTP routes:
 //! - `GET /consent?consent_id={id}&bank={bank_id}` — displays the consent page
 //! - `GET /consent/authorize?consent_id={id}` — generates a consent token,
-//!   updates the consent record, and redirects to the redirect_url
+//!   updates the consent record, and redirects to the redirect_url with
+//!   `success=true`
+//! - `GET /consent/cancel?consent_id={id}` — mirrors `/authorize` for the
+//!   failure path; marks the consent as Error and redirects with
+//!   `success=false&errorMessage=user_cancelled` so the closing-page UX
+//!   can be exercised in local dev
 
 use std::sync::Arc;
 
@@ -21,6 +26,7 @@ use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
 use bdp_core::consent::ConsentRecordStatus;
+use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
 use crate::config::{ConsentConfig, DataGenerationConfig};
@@ -72,6 +78,7 @@ where
     Router::new()
         .route("/consent", get(handle_consent_page::<S>))
         .route("/consent/authorize", get(handle_authorize::<S>))
+        .route("/consent/cancel", get(handle_cancel::<S>))
         .layer(Extension(state))
 }
 
@@ -115,10 +122,15 @@ where
         bank
     };
 
-    // Sign the authorize URL with its own scope
+    // Sign the authorize URL with its own scope. The cancel route reuses
+    // the same signature scope since both buttons live on the same page.
     let authorize_sig = consent_url::sign(&state.url_signing_key, "authorize", &[consent_id]);
     let authorize_url = format!(
         "{}/consent/authorize?consent_id={}&sig={}",
+        state.consent_public_url, consent_id, authorize_sig
+    );
+    let cancel_url = format!(
+        "{}/consent/cancel?consent_id={}&sig={}",
         state.consent_public_url, consent_id, authorize_sig
     );
 
@@ -126,6 +138,7 @@ where
     let html = CONSENT_PAGE_TEMPLATE
         .replace("{bank_name}", &consent_url::html_escape(bank_name))
         .replace("{authorize_url}", &consent_url::html_escape(&authorize_url))
+        .replace("{cancel_url}", &consent_url::html_escape(&cancel_url))
         .replace("{consent_id}", &consent_url::html_escape(consent_id));
 
     Response::builder()
@@ -276,13 +289,84 @@ where
         });
     }
 
-    // Redirect to the redirect_url with status
-    let redirect_url = &record.redirect_url;
-    let separator = if redirect_url.contains('?') { "&" } else { "?" };
-    let url = format!(
-        "{}{}consent_id={}&status=authorized",
-        redirect_url, separator, consent_id
+    // Redirect to the redirect_url with the post-authorization contract
+    // (consentId, installationId, success, errorMessage).
+    let url = build_client_redirect(
+        &record.redirect_url,
+        consent_id,
+        &record.installation_id,
+        true,
+        None,
     );
 
+    Redirect::found(&url).into_response()
+}
+
+// ── Cancel handler ─────────────────────────────────────────────────────
+
+/// Mirror of `handle_authorize` for the failure path. Marks the consent as
+/// Error and redirects with `success=false`. Used in local development to
+/// exercise the client's error UX without needing a real bank.
+async fn handle_cancel<S>(
+    Extension(state): Extension<Arc<ConsentPageState<S>>>,
+    Query(query): Query<AuthorizeQuery>,
+) -> impl IntoResponse
+where
+    S: ConsentStore<MockProviderData> + 'static,
+{
+    let consent_id = &query.consent_id;
+
+    // Cancel reuses the "authorize" signature scope: the user clicked a
+    // sibling button on the same consent page, so the URLs are signed
+    // together. This keeps the page template simple.
+    if !consent_url::verify(
+        &state.url_signing_key,
+        "authorize",
+        &[consent_id],
+        &query.sig,
+    ) {
+        warn!(consent_id, "Invalid cancel URL signature");
+        return (
+            StatusCode::FORBIDDEN,
+            "Invalid or missing URL signature".to_string(),
+        )
+            .into_response();
+    }
+
+    let record = match state.store.get_by_id(consent_id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            warn!(consent_id, "Consent not found for cancellation");
+            return (
+                StatusCode::NOT_FOUND,
+                format!("Consent {} not found", consent_id),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            warn!(consent_id, error = %e, "Failed to look up consent");
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e)).into_response();
+        }
+    };
+
+    if record.status == ConsentRecordStatus::AwaitingAuthorization {
+        let mut updated = record.clone();
+        updated.status = ConsentRecordStatus::Error;
+        updated.error_detail = Some("user_cancelled".to_string());
+        updated.updated_at = Utc::now();
+        if let Err(e) = state.store.update(updated).await {
+            warn!(consent_id, error = %e, "Failed to mark consent as cancelled");
+        }
+    }
+
+    info!(consent_id, "Mock bank consent cancelled");
+
+    let url = build_client_redirect(
+        &record.redirect_url,
+        consent_id,
+        &record.installation_id,
+        false,
+        Some("user_cancelled"),
+    );
     Redirect::found(&url).into_response()
 }

@@ -19,6 +19,12 @@ chrono.workspace = true
 # Currency codes (ISO 4217)
 iso4217-static = "0.2"
 
+# URL parsing for the client redirect helper
+url.workspace = true
+
+# Logging — only used for the fallback path in `redirect::build_client_redirect`
+tracing.workspace = true
+
 # Serialization
 serde = { workspace = true, optional = true }
 

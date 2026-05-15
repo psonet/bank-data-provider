@@ -20,34 +20,45 @@ use volo_http::utils::Extension;
 
 use bdp_core::consent::ConsentRecordStatus;
 use bdp_core::integration::error::DomainError;
+use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
 use crate::integration::{ConsentCallbackParams, YapilyProviderData};
 
 // ── Callback result types ──────────────────────────────────────────────────
 
-/// Result of successfully processing a provider callback.
+/// Result of processing a provider callback.
+///
+/// Carries everything the HTTP layer needs to build the final redirect to
+/// the client app — including the installation id, which is part of the
+/// post-authorization contract clients depend on.
 #[derive(Debug, Clone)]
 pub struct CallbackResult {
     /// The internal consent ID that was established.
     pub consent_id: String,
+    /// Installation id of the client app that initiated the consent.
+    pub installation_id: String,
     /// Redirect URL to send the user back to (if available).
     pub redirect_url: Option<String>,
-    /// If the bank signalled an error during authorization.
+    /// If the bank signalled an error during authorization — propagated to
+    /// the client as `errorMessage`.
     pub bank_error: Option<String>,
 }
 
 /// Outcome from callback processing, for the HTTP layer.
 ///
-/// The HTTP handler maps this to the appropriate HTTP response
-/// (302 redirect, 200 OK, or 400 error).
+/// Happy path and bank-side errors both funnel into `Redirect` so the
+/// client lands back on its `redirect_url` with the four contract params
+/// (`consentId`, `installationId`, `success`, `errorMessage`). The `Error`
+/// variant is reserved for cases where we can't load the consent record at
+/// all and have no redirect target to bounce to.
 #[derive(Debug)]
 pub enum CallbackOutcome {
-    /// Consent established — redirect the user to this URL.
+    /// Send the user back to the client app — happy path or bank-side error.
     Redirect { url: String },
-    /// Consent established but no redirect URL available.
+    /// Consent established but the record has no redirect URL configured.
     Success { consent_id: String },
-    /// Callback processing failed.
+    /// Callback processing failed before we could load the consent record.
     Error {
         message: String,
         is_bank_error: bool,
@@ -58,21 +69,36 @@ pub enum CallbackOutcome {
 fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> CallbackOutcome {
     match result {
         Ok(callback_result) => {
-            if let Some(bank_error) = callback_result.bank_error {
-                CallbackOutcome::Error {
-                    message: format!("Authorization failed: {}", bank_error),
-                    is_bank_error: true,
+            let CallbackResult {
+                consent_id,
+                installation_id,
+                redirect_url,
+                bank_error,
+            } = callback_result;
+
+            match redirect_url {
+                Some(redirect_url) => {
+                    let success = bank_error.is_none();
+                    let url = build_client_redirect(
+                        &redirect_url,
+                        &consent_id,
+                        &installation_id,
+                        success,
+                        bank_error.as_deref(),
+                    );
+                    CallbackOutcome::Redirect { url }
                 }
-            } else if let Some(redirect_url) = callback_result.redirect_url {
-                let separator = if redirect_url.contains('?') { "&" } else { "?" };
-                let url = format!(
-                    "{}{}consent_id={}&status=authorized",
-                    redirect_url, separator, callback_result.consent_id
-                );
-                CallbackOutcome::Redirect { url }
-            } else {
-                CallbackOutcome::Success {
-                    consent_id: callback_result.consent_id,
+                None => {
+                    // No redirect target — surface as an HTTP error so the
+                    // caller sees something rather than a silent 200.
+                    if let Some(bank_error) = bank_error {
+                        CallbackOutcome::Error {
+                            message: format!("Authorization failed: {}", bank_error),
+                            is_bank_error: true,
+                        }
+                    } else {
+                        CallbackOutcome::Success { consent_id }
+                    }
                 }
             }
         }
@@ -170,19 +196,28 @@ where
                 error_source,
                 "Bank authorization failed",
             );
-            if let Some(mut record) = record {
-                // We can't receive error in Authorized state, realy?
-                if record.status == ConsentRecordStatus::AwaitingAuthorization {
-                    record.status = ConsentRecordStatus::Error;
-                    record.error_detail = Some(format!("Authorization failed: {}", error_source));
-                    record.updated_at = Utc::now();
-                    self.store.update(record).await?;
+            // Capture the redirect context BEFORE the update consumes `record`
+            // so the client still bounces back with success=false.
+            let (consent_id, installation_id, redirect_url) = match record {
+                Some(mut rec) => {
+                    let consent_id = rec.consent_id.clone();
+                    let installation_id = rec.installation_id.clone();
+                    let redirect_url = Some(rec.redirect_url.clone());
+                    if rec.status == ConsentRecordStatus::AwaitingAuthorization {
+                        rec.status = ConsentRecordStatus::Error;
+                        rec.error_detail = Some(format!("Authorization failed: {}", error_source));
+                        rec.updated_at = Utc::now();
+                        self.store.update(rec).await?;
+                    }
+                    (consent_id, installation_id, redirect_url)
                 }
-            }
+                None => (String::new(), String::new(), None),
+            };
 
             return Ok(CallbackResult {
-                consent_id: String::new(),
-                redirect_url: None,
+                consent_id,
+                installation_id,
+                redirect_url,
                 bank_error: Some(error_source.clone()),
             });
         }
@@ -212,6 +247,7 @@ where
             );
             return Ok(CallbackResult {
                 consent_id: record.consent_id,
+                installation_id: record.installation_id,
                 redirect_url: Some(record.redirect_url),
                 bank_error: None,
             });
@@ -227,6 +263,7 @@ where
 
         // 6. Update with consent token, consent IDs, and mark as authorized
         let consent_id = record.consent_id.clone();
+        let installation_id = record.installation_id.clone();
         let redirect_url = Some(record.redirect_url.clone());
         record.provider_data.consent_token = Some(params.consent_token);
         if let Some(ref yapily_consent_id) = params.consent_id {
@@ -245,6 +282,7 @@ where
 
         Ok(CallbackResult {
             consent_id,
+            installation_id,
             redirect_url,
             bank_error: None,
         })
@@ -276,9 +314,12 @@ where
 /// Handler for the `GET /callback` endpoint.
 ///
 /// Processes the Yapily redirect, establishes the consent, and returns:
-/// - **302 Found** redirect to the `redirect_url` on success
-/// - **400 Bad Request** if establishment fails
-/// - **200 OK** with a text body if consent is established but no redirect URL
+/// - **302 Found** to the client's `redirect_url` for both happy path and
+///   bank-side errors, carrying `consentId`, `installationId`, `success`,
+///   and (on failure) `errorMessage` as query params
+/// - **400 Bad Request** if the callback can't be resolved at all (e.g.
+///   unknown consent / missing required params)
+/// - **200 OK** with a text body if the record has no redirect URL
 async fn handle_callback<S>(
     Extension(state): Extension<Arc<CallbackState<S>>>,
     Query(query): Query<CallbackQuery>,
@@ -426,6 +467,7 @@ mod tests {
         let result = handler.process_callback(params).await.unwrap();
 
         assert_eq!(result.consent_id, "consent-1");
+        assert_eq!(result.installation_id, "inst-1");
         assert!(result.bank_error.is_none());
         assert_eq!(
             result.redirect_url.as_deref(),
@@ -467,6 +509,14 @@ mod tests {
 
         assert!(result.bank_error.is_some());
         assert_eq!(result.bank_error.as_deref(), Some("USER_CANCELLED"));
+        // We now preserve the redirect context so the client gets bounced
+        // back with success=false instead of seeing a server error page.
+        assert_eq!(result.consent_id, "consent-err");
+        assert_eq!(result.installation_id, "inst-1");
+        assert_eq!(
+            result.redirect_url.as_deref(),
+            Some("https://app.example.com/done"),
+        );
 
         let updated: ConsentRecord<YapilyProviderData> =
             store.get_by_id("consent-err").await.unwrap().unwrap();
@@ -515,10 +565,74 @@ mod tests {
 
         // Should succeed with the existing consent_id and redirect URL.
         assert_eq!(result.consent_id, "consent-auth");
+        assert_eq!(result.installation_id, "inst-1");
         assert!(result.bank_error.is_none());
         assert_eq!(
             result.redirect_url.as_deref(),
             Some("https://app.example.com/done"),
         );
+    }
+
+    // ── resolve_callback_outcome: redirect contract ──────────────────
+
+    #[test]
+    fn resolve_outcome_redirects_with_success_params() {
+        let outcome = resolve_callback_outcome(Ok(CallbackResult {
+            consent_id: "consent-1".into(),
+            installation_id: "inst-1".into(),
+            redirect_url: Some("https://app.example.com/done".into()),
+            bank_error: None,
+        }));
+
+        match outcome {
+            CallbackOutcome::Redirect { url } => {
+                assert_eq!(
+                    url,
+                    "https://app.example.com/done?consentId=consent-1&installationId=inst-1&success=true"
+                );
+            }
+            other => panic!("expected Redirect, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_outcome_redirects_with_failure_params_on_bank_error() {
+        let outcome = resolve_callback_outcome(Ok(CallbackResult {
+            consent_id: "consent-1".into(),
+            installation_id: "inst-1".into(),
+            redirect_url: Some("https://app.example.com/done".into()),
+            bank_error: Some("USER_CANCELLED".into()),
+        }));
+
+        match outcome {
+            CallbackOutcome::Redirect { url } => {
+                assert!(url.contains("success=false"), "got: {url}");
+                assert!(url.contains("errorMessage=USER_CANCELLED"), "got: {url}");
+                assert!(url.contains("consentId=consent-1"), "got: {url}");
+                assert!(url.contains("installationId=inst-1"), "got: {url}");
+            }
+            other => panic!("expected Redirect, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_outcome_error_when_no_redirect_url_and_bank_error() {
+        let outcome = resolve_callback_outcome(Ok(CallbackResult {
+            consent_id: String::new(),
+            installation_id: String::new(),
+            redirect_url: None,
+            bank_error: Some("USER_CANCELLED".into()),
+        }));
+
+        match outcome {
+            CallbackOutcome::Error {
+                message,
+                is_bank_error,
+            } => {
+                assert!(is_bank_error);
+                assert!(message.contains("USER_CANCELLED"), "got: {message}");
+            }
+            other => panic!("expected Error, got: {other:?}"),
+        }
     }
 }
