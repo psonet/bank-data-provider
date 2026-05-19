@@ -288,11 +288,25 @@ where
             }
         })?;
 
-        // Skip provider refresh while the user is mid-authorization.
-        // The provider (e.g. Plaid) has no concept of this transient state
-        // and would report "Authorized" based on the still-valid access_token,
-        // overwriting the AwaitingAuthorization status set by extend/recover.
-        if force_refresh && record.status != ConsentRecordStatus::AwaitingAuthorization {
+        // Skip provider refresh for statuses the provider has no concept of:
+        //
+        // - `AwaitingAuthorization`: a transient local state set by
+        //   initialize/extend/recover. The provider (e.g. Plaid) would
+        //   report "Authorized" based on the still-valid access_token,
+        //   overwriting our local AwaitingAuthorization.
+        // - `Error`: set locally when the user cancels at the bank/consent
+        //   page (we receive an error callback or the user clicks Cancel
+        //   on the mock consent page). The provider, having no notion of
+        //   the user's cancel-vs-still-pending intent, reports the
+        //   underlying token state — which for a never-completed flow is
+        //   AwaitingAuthorization-equivalent — and would clobber the local
+        //   Error back to AwaitingAuthorization on the next refetch.
+        if force_refresh
+            && !matches!(
+                record.status,
+                ConsentRecordStatus::AwaitingAuthorization | ConsentRecordStatus::Error,
+            )
+        {
             debug!(consent_id, "Force-refreshing consent status from provider");
 
             match self
