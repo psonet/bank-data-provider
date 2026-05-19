@@ -202,13 +202,40 @@ where
         }
     };
 
-    if record.status != ConsentRecordStatus::AwaitingAuthorization {
-        warn!(consent_id, status = ?record.status, "Consent not in awaiting state");
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("Consent {} is not awaiting authorization", consent_id),
-        )
-            .into_response();
+    // Mirror Yapily's callback handler semantics
+    // (`bdp-yapily/src/consent_callback_handler.rs`):
+    //   - matching second click (re-Authorize after Authorize): re-emit the
+    //     existing success redirect — see Yapily's `if record.status ==
+    //     Authorized { return Ok(...) }` guard for duplicate callbacks.
+    //   - contradicting second click (Authorize after Cancel/Error/etc.):
+    //     reject with 4xx — Yapily returns `InvalidConsentStatus` which the
+    //     HTTP layer maps to an error response rather than a redirect.
+    match record.status {
+        ConsentRecordStatus::AwaitingAuthorization => {
+            // fall through to the authorization flow below
+        }
+        ConsentRecordStatus::Authorized => {
+            info!(
+                consent_id,
+                "Mock consent already authorized — re-emitting redirect"
+            );
+            let url = build_client_redirect(
+                &record.redirect_url,
+                consent_id,
+                &record.installation_id,
+                true,
+                None,
+            );
+            return Redirect::found(&url).into_response();
+        }
+        other => {
+            warn!(consent_id, status = ?other, "Mock authorize hit with unexpected status");
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Consent {} is not awaiting authorization", consent_id),
+            )
+                .into_response();
+        }
     }
 
     let now = Utc::now();
@@ -349,18 +376,42 @@ where
         }
     };
 
+    // Mirror Yapily's callback handler semantics on the error/cancel leg
+    // (`bdp-yapily/src/consent_callback_handler.rs`, the
+    // `if let Some(ref error_source) = params.error_source { ... }` branch):
+    //   - on `AwaitingAuthorization`: flip the record to Error so the
+    //     backend state matches what we tell the client.
+    //   - on any other state (`Authorized`, `Error`, `Revoked`, …): honor
+    //     the user's current click in the client redirect (`success=false,
+    //     errorMessage=user_cancelled`) but leave the record untouched —
+    //     same as Yapily's `if rec.status == AwaitingAuthorization` guard
+    //     on the error path. This means a Cancel after Authorize tells the
+    //     client `success=false` while the record stays `Authorized`; that
+    //     leak is a pre-existing class of bug in the Yapily handler too,
+    //     tracked as a follow-up rather than fixed here.
     if record.status == ConsentRecordStatus::AwaitingAuthorization {
         let mut updated = record.clone();
         updated.status = ConsentRecordStatus::Error;
         updated.error_detail = Some("user_cancelled".to_string());
         updated.updated_at = Utc::now();
+        // Propagate store failures as HTTP 500 — matches Plaid
+        // (`consent_callback_handler.rs` happy path) and Yapily (both happy
+        // and error paths) which `?`-propagate update errors. Leaving the
+        // record in `AwaitingAuthorization` while telling the client
+        // `user_cancelled` would be a silent inconsistency.
         if let Err(e) = state.store.update(updated).await {
             warn!(consent_id, error = %e, "Failed to mark consent as cancelled");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Error updating consent: {}", e),
+            )
+                .into_response();
         }
+    } else {
+        info!(consent_id, status = ?record.status, "Mock cancel hit with non-pending status — honoring click in redirect, leaving record untouched");
     }
 
     info!(consent_id, "Mock bank consent cancelled");
-
     let url = build_client_redirect(
         &record.redirect_url,
         consent_id,
