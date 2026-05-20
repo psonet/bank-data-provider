@@ -47,6 +47,17 @@ pub enum ConsentFeature {
 }
 
 /// Error classification for consents in error state.
+///
+/// Surfaces in two places:
+///  - the gRPC `ConsentIntegrationDetails.error_code` field, and
+///  - the post-authorization redirect's `errorMessage` query param (via
+///    [`ConsentErrorCode::as_redirect_str`]).
+///
+/// Both surfaces carry the same code so a client that receives a
+/// `success=false` redirect can show consistent UX with what it sees
+/// when it refetches the consent record. The wire format is a stable
+/// UPPER_SNAKE_CASE string; new variants are appended and clients should
+/// treat unknown values as [`ConsentErrorCode::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsentErrorCode {
     Unspecified,
@@ -55,6 +66,39 @@ pub enum ConsentErrorCode {
     UnexpectedBank,
     ProviderError,
     UserActionRequired,
+    /// User explicitly cancelled at the bank or mock consent page.
+    UserCancelled,
+    /// Bank declined the consent request (institution-side denial,
+    /// distinct from a transient bank outage).
+    BankRejected,
+    /// Bank API errored, timed out, or was unreachable. The bank may
+    /// recover; the client can retry later.
+    BankUnavailable,
+    /// User picked an institution we don't have a BIC mapping for.
+    /// Plaid-specific today, but applicable to any provider that lets
+    /// the user choose the institution mid-flow.
+    UnsupportedInstitution,
+}
+
+impl ConsentErrorCode {
+    /// Stable wire representation for the redirect `errorMessage`
+    /// query param and any other client-facing surface that needs a
+    /// short opaque code. Never localized; mobile maps the code to a
+    /// user-facing string on its side.
+    pub fn as_redirect_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "UNSPECIFIED",
+            Self::Unknown => "UNKNOWN",
+            Self::UrlExpired => "URL_EXPIRED",
+            Self::UnexpectedBank => "UNEXPECTED_BANK",
+            Self::ProviderError => "PROVIDER_ERROR",
+            Self::UserActionRequired => "USER_ACTION_REQUIRED",
+            Self::UserCancelled => "USER_CANCELLED",
+            Self::BankRejected => "BANK_REJECTED",
+            Self::BankUnavailable => "BANK_UNAVAILABLE",
+            Self::UnsupportedInstitution => "UNSUPPORTED_INSTITUTION",
+        }
+    }
 }
 
 /// Result of a successful consent initialization.
@@ -320,6 +364,30 @@ pub trait ConsentOperations: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_error_code_redirect_strings_are_stable() {
+        // Every variant must produce a UPPER_SNAKE_CASE wire string. Mobile
+        // pattern-matches on these literals; changing one breaks the contract.
+        let cases = [
+            (ConsentErrorCode::Unspecified, "UNSPECIFIED"),
+            (ConsentErrorCode::Unknown, "UNKNOWN"),
+            (ConsentErrorCode::UrlExpired, "URL_EXPIRED"),
+            (ConsentErrorCode::UnexpectedBank, "UNEXPECTED_BANK"),
+            (ConsentErrorCode::ProviderError, "PROVIDER_ERROR"),
+            (ConsentErrorCode::UserActionRequired, "USER_ACTION_REQUIRED"),
+            (ConsentErrorCode::UserCancelled, "USER_CANCELLED"),
+            (ConsentErrorCode::BankRejected, "BANK_REJECTED"),
+            (ConsentErrorCode::BankUnavailable, "BANK_UNAVAILABLE"),
+            (
+                ConsentErrorCode::UnsupportedInstitution,
+                "UNSUPPORTED_INSTITUTION",
+            ),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(code.as_redirect_str(), expected, "code={code:?}");
+        }
+    }
 
     #[test]
     fn test_consent_record_status_reauthorization_required_eq() {

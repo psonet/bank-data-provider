@@ -18,7 +18,7 @@ use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
-use bdp_core::consent::ConsentRecordStatus;
+use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
@@ -40,9 +40,10 @@ pub struct CallbackResult {
     pub installation_id: String,
     /// Redirect URL to send the user back to (if available).
     pub redirect_url: Option<String>,
-    /// If the bank signalled an error during authorization — propagated to
-    /// the client as `errorMessage`.
-    pub bank_error: Option<String>,
+    /// Normalized BDP error code, set when authorization failed.
+    /// Propagated to the client as `errorMessage` via
+    /// [`ConsentErrorCode::as_redirect_str`].
+    pub bank_error: Option<ConsentErrorCode>,
 }
 
 /// Outcome from callback processing, for the HTTP layer.
@@ -66,6 +67,30 @@ pub enum CallbackOutcome {
 }
 
 /// Convert a callback handler result into an HTTP-layer outcome.
+/// Map Yapily's callback failure signals onto a normalized BDP error
+/// code that the client can localize against.
+///
+/// Yapily uses two query params: `error-source` (high-level origin —
+/// `user` vs `institution`) and `error` (specific code like
+/// `access_denied`, `institution_server_error`). We collapse both onto
+/// our [`ConsentErrorCode`] so mobile sees a stable closed set rather
+/// than freeform provider strings.
+///
+/// References: <https://docs.yapily.com/open-banking-flow/handling-redirects/callback-url.md>
+fn classify_yapily_error(error_source: Option<&str>, error: Option<&str>) -> ConsentErrorCode {
+    match (error_source, error) {
+        (Some("user"), _) => ConsentErrorCode::UserCancelled,
+        (Some("institution"), Some("invalid_grant")) => ConsentErrorCode::BankRejected,
+        (Some("institution"), Some("configuration_error")) => ConsentErrorCode::BankRejected,
+        (Some("institution"), Some("institution_server_error")) => {
+            ConsentErrorCode::BankUnavailable
+        }
+        (Some("institution"), Some("uncategorized_error")) => ConsentErrorCode::BankUnavailable,
+        (Some("institution"), _) => ConsentErrorCode::ProviderError,
+        _ => ConsentErrorCode::Unknown,
+    }
+}
+
 fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> CallbackOutcome {
     match result {
         Ok(callback_result) => {
@@ -84,7 +109,7 @@ fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> Call
                         &consent_id,
                         &installation_id,
                         success,
-                        bank_error.as_deref(),
+                        bank_error.map(ConsentErrorCode::as_redirect_str).as_deref(),
                     );
                     CallbackOutcome::Redirect { url }
                 }
@@ -93,7 +118,10 @@ fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> Call
                     // caller sees something rather than a silent 200.
                     if let Some(bank_error) = bank_error {
                         CallbackOutcome::Error {
-                            message: format!("Authorization failed: {}", bank_error),
+                            message: format!(
+                                "Authorization failed: {}",
+                                bank_error.as_redirect_str(),
+                            ),
                             is_bank_error: true,
                         }
                     } else {
@@ -128,8 +156,18 @@ pub struct CallbackQuery {
     /// The institution identifier (optional).
     pub institution: Option<String>,
     /// Present if authorization failed at the bank.
+    /// Yapily documents: `user` or `institution`.
     #[serde(rename = "error-source")]
     pub error_source: Option<String>,
+    /// Specific failure code from Yapily (e.g. `access_denied`,
+    /// `invalid_grant`, `institution_server_error`,
+    /// `configuration_error`, `uncategorized_error`).
+    pub error: Option<String>,
+    /// Bank's freeform failure description (base64-encoded per
+    /// Yapily docs). Captured for diagnostics, not forwarded to the
+    /// client.
+    #[serde(rename = "error-description")]
+    pub error_description: Option<String>,
     /// The Yapily consent ID (available after authorization).
     #[serde(rename = "consentId")]
     pub consent_id: Option<String>,
@@ -194,7 +232,16 @@ where
             warn!(
                 application_user_id = %params.application_user_id,
                 error_source,
+                error = params.error.as_deref().unwrap_or(""),
                 "Bank authorization failed",
+            );
+            let code = classify_yapily_error(Some(error_source), params.error.as_deref());
+            // Keep the raw provider strings in error_detail for support /
+            // debugging — only the normalized code reaches the client.
+            let error_detail = format!(
+                "Yapily callback error: source={}, error={}",
+                error_source,
+                params.error.as_deref().unwrap_or("<unset>"),
             );
             // Capture the redirect context BEFORE the update consumes `record`
             // so the client still bounces back with success=false.
@@ -205,7 +252,13 @@ where
                     let redirect_url = Some(rec.redirect_url.clone());
                     if rec.status == ConsentRecordStatus::AwaitingAuthorization {
                         rec.status = ConsentRecordStatus::Error;
-                        rec.error_detail = Some(format!("Authorization failed: {}", error_source));
+                        rec.error_detail = Some(error_detail);
+                        // TODO: also persist the BDP ConsentErrorCode on the
+                        // record so the gRPC ConsentIntegrationDetails.error_code
+                        // field surfaces it for refetch. Today the field is
+                        // unused (record_to_consent_info hard-codes None);
+                        // wiring it needs a bincode/serde migration on
+                        // ConsentRecord and lands separately.
                         rec.updated_at = Utc::now();
                         self.store.update(rec).await?;
                     }
@@ -218,7 +271,7 @@ where
                 consent_id,
                 installation_id,
                 redirect_url,
-                bank_error: Some(error_source.clone()),
+                bank_error: Some(code),
             });
         }
 
@@ -333,6 +386,8 @@ where
         user_uuid: query.user_uuid,
         institution: query.institution,
         error_source: query.error_source,
+        error: query.error,
+        error_description: query.error_description,
         consent_id: query.consent_id,
         consent_request_id: query.consent_request_id,
     };
@@ -436,6 +491,8 @@ mod tests {
             user_uuid: Some("user-uuid-1".to_string()),
             institution: Some("modelo-sandbox".to_string()),
             error_source: None,
+            error: None,
+            error_description: None,
             consent_id: Some("yapily-consent-id-1".to_string()),
             consent_request_id: Some("req-1".to_string()),
         }
@@ -500,15 +557,16 @@ mod tests {
             application_user_id: "app-user-err".to_string(),
             user_uuid: None,
             institution: None,
-            error_source: Some("USER_CANCELLED".to_string()),
+            error_source: Some("user".to_string()),
+            error: Some("access_denied".to_string()),
+            error_description: None,
             consent_id: None,
             consent_request_id: Some("req-1".to_string()),
         };
 
         let result = handler.process_callback(params).await.unwrap();
 
-        assert!(result.bank_error.is_some());
-        assert_eq!(result.bank_error.as_deref(), Some("USER_CANCELLED"));
+        assert_eq!(result.bank_error, Some(ConsentErrorCode::UserCancelled));
         // We now preserve the redirect context so the client gets bounced
         // back with success=false instead of seeing a server error page.
         assert_eq!(result.consent_id, "consent-err");
@@ -521,11 +579,9 @@ mod tests {
         let updated: ConsentRecord<YapilyProviderData> =
             store.get_by_id("consent-err").await.unwrap().unwrap();
         assert_eq!(updated.status, ConsentRecordStatus::Error);
-        assert!(updated.error_detail.is_some());
-        assert!(
-            updated.error_detail.unwrap().contains("USER_CANCELLED"),
-            "error_detail should contain the error source"
-        );
+        let detail = updated.error_detail.expect("error_detail set");
+        assert!(detail.contains("user"), "got: {detail}");
+        assert!(detail.contains("access_denied"), "got: {detail}");
     }
 
     #[tokio::test]
@@ -601,7 +657,7 @@ mod tests {
             consent_id: "consent-1".into(),
             installation_id: "inst-1".into(),
             redirect_url: Some("https://app.example.com/done".into()),
-            bank_error: Some("USER_CANCELLED".into()),
+            bank_error: Some(ConsentErrorCode::UserCancelled),
         }));
 
         match outcome {
@@ -621,7 +677,7 @@ mod tests {
             consent_id: String::new(),
             installation_id: String::new(),
             redirect_url: None,
-            bank_error: Some("USER_CANCELLED".into()),
+            bank_error: Some(ConsentErrorCode::UserCancelled),
         }));
 
         match outcome {
@@ -633,6 +689,59 @@ mod tests {
                 assert!(message.contains("USER_CANCELLED"), "got: {message}");
             }
             other => panic!("expected Error, got: {other:?}"),
+        }
+    }
+
+    // ── classify_yapily_error: error-source/error → ConsentErrorCode ─────
+
+    #[test]
+    fn classify_yapily_error_maps_known_combos() {
+        // Yapily docs: error-source ∈ {user, institution}, error ∈
+        // {access_denied, invalid_grant, institution_server_error,
+        //  configuration_error, uncategorized_error}.
+        let cases = [
+            (
+                Some("user"),
+                Some("access_denied"),
+                ConsentErrorCode::UserCancelled,
+            ),
+            (
+                Some("institution"),
+                Some("invalid_grant"),
+                ConsentErrorCode::BankRejected,
+            ),
+            (
+                Some("institution"),
+                Some("configuration_error"),
+                ConsentErrorCode::BankRejected,
+            ),
+            (
+                Some("institution"),
+                Some("institution_server_error"),
+                ConsentErrorCode::BankUnavailable,
+            ),
+            (
+                Some("institution"),
+                Some("uncategorized_error"),
+                ConsentErrorCode::BankUnavailable,
+            ),
+            // Unrecognized error from a known source → fall back to
+            // generic provider error rather than swallowing it as Unknown.
+            (
+                Some("institution"),
+                Some("something_new"),
+                ConsentErrorCode::ProviderError,
+            ),
+            // Missing or unknown source: nothing safe to assume.
+            (None, None, ConsentErrorCode::Unknown),
+            (Some("unexpected"), None, ConsentErrorCode::Unknown),
+        ];
+        for (source, error, expected) in cases {
+            assert_eq!(
+                classify_yapily_error(source, error),
+                expected,
+                "source={source:?} error={error:?}",
+            );
         }
     }
 }

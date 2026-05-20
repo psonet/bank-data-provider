@@ -276,6 +276,12 @@ fn domain_error_code_to_proto(code: DomainErrorCode) -> ConsentErrorCode {
         DomainErrorCode::UserActionRequired => {
             ConsentErrorCode::CONSENT_ERROR_CODE_USER_ACTION_REQUIRED
         }
+        DomainErrorCode::UserCancelled => ConsentErrorCode::CONSENT_ERROR_CODE_USER_CANCELLED,
+        DomainErrorCode::BankRejected => ConsentErrorCode::CONSENT_ERROR_CODE_BANK_REJECTED,
+        DomainErrorCode::BankUnavailable => ConsentErrorCode::CONSENT_ERROR_CODE_BANK_UNAVAILABLE,
+        DomainErrorCode::UnsupportedInstitution => {
+            ConsentErrorCode::CONSENT_ERROR_CODE_UNSUPPORTED_INSTITUTION
+        }
     }
 }
 

@@ -116,7 +116,16 @@ pub struct ConsentCallbackParams {
     /// The institution identifier (`institution` query param, optional).
     pub institution: Option<String>,
     /// Present if authorization failed (`error-source` query param).
+    /// Yapily documents this as `user` or `institution`.
     pub error_source: Option<String>,
+    /// Specific failure code (`error` query param). Yapily documents
+    /// `access_denied`, `invalid_grant`, `institution_server_error`,
+    /// `configuration_error`, `uncategorized_error`.
+    pub error: Option<String>,
+    /// Human-readable failure description (`error-description`,
+    /// base64-encoded per Yapily docs). Captured here for
+    /// `error_detail` diagnostics; not propagated to the client.
+    pub error_description: Option<String>,
     /// The Yapily consent ID (`consentId` query param, optional).
     pub consent_id: Option<String>,
     /// The Yapily consent request ID (`consentRequestId` query param, optional).

@@ -25,7 +25,7 @@ use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
-use bdp_core::consent::ConsentRecordStatus;
+use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
@@ -417,7 +417,7 @@ where
         consent_id,
         &record.installation_id,
         false,
-        Some("user_cancelled"),
+        Some(ConsentErrorCode::UserCancelled.as_redirect_str()),
     );
     Redirect::found(&url).into_response()
 }
