@@ -140,7 +140,7 @@ impl Default for CommitmentConfig {
 ///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TeeConfig {
     /// 32-byte sealing key in hexadecimal (64 hex characters).
     ///
@@ -149,6 +149,17 @@ pub struct TeeConfig {
     /// in production with cryptographically random key material).
     #[serde(default = "default_sealing_key")]
     pub sealing_key: String,
+}
+
+// Hand-written `Debug` is mandatory: `sealing_key` is secret key material
+// (all enclave keys derive from it), so `#[derive(Debug)]` would leak it
+// into logs (DH-3). Update this impl in place rather than regenerating it.
+impl std::fmt::Debug for TeeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeeConfig")
+            .field("sealing_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Default for TeeConfig {
@@ -462,6 +473,7 @@ impl std::fmt::Debug for PlaidConfig {
             .field("webhook_url", &self.webhook_url)
             .field("consent", &self.consent)
             .field("institution_mapping", &self.institution_mapping)
+            .field("management", &self.management)
             .finish()
     }
 }
@@ -714,6 +726,10 @@ mod tests {
         assert!(debug.contains("test-client-id"));
         assert!(debug.contains("jurisdiction"));
         assert!(!debug.contains("country_code"));
+        // The hand-written impl must stay in sync with the struct: every
+        // field is listed, including `management` (a regression guard — it
+        // was previously omitted).
+        assert!(debug.contains("management"));
     }
 
     /// P1-21: `Debug` impl must surface the actual `jurisdiction` value
@@ -726,6 +742,19 @@ mod tests {
         assert!(debug.contains("\"DE\""));
         assert!(!debug.contains("country_code"));
         assert!(!debug.contains("bank_identifier_scheme"));
+    }
+
+    /// The `TeeConfig` `Debug` impl must redact the secret `sealing_key`
+    /// rather than printing the raw key material (DH-3).
+    #[test]
+    fn test_tee_config_debug_redacts_sealing_key() {
+        let config = TeeConfig {
+            sealing_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+        };
+        let debug = format!("{config:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("0123456789abcdef"));
     }
 
     // ── jurisdiction → country_codes() expansion ─────────────────────

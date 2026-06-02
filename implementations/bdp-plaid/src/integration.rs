@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 use bdp_metrics::{Metrics, ProviderErrorLabel, ProviderOpLabel, ProviderReasonLabel};
 
 use bdp_integration::account::Account;
-use bdp_integration::bank_identifier::BankIdentifierScheme;
+use bdp_integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use bdp_integration::consent::{
     ConsentExtendResult, ConsentFeature, ConsentInitResult, ConsentRecordStatus,
     ConsentRecoverResult, ConsentRefreshResult,
@@ -744,6 +744,7 @@ impl ConsentIntegration for PlaidIntegration {
 ///      response.
 ///   3. Plaid's infrastructure is the only source of these values;
 ///      response-substitution requires Plaid-side compromise.
+///
 /// Any further validation (RTN checksum, IBAN structural checks beyond
 /// the `iban` crate's parse) would only catch transmission errors, not
 /// adversarial input, and is out of scope per the user's spec
@@ -777,9 +778,11 @@ pub(crate) fn pick_account_bank_identifier(
             Some(format!("{country_code}:{bank_id_part}"))
         }
         // Unreachable in practice — startup `validate()` accepts only
-        // jurisdictions that map to `Aba` or `Dbc`. A panic here is a
+        // jurisdictions that map to `Aba` or `Dbc`. Reaching this arm is a
         // contract violation; covered by a unit test.
-        other => panic!("pick_account_bank_identifier called with unsupported scheme {other:?}",),
+        other => {
+            unreachable!("pick_account_bank_identifier called with unsupported scheme {other:?}")
+        }
     }
 }
 
@@ -817,7 +820,14 @@ impl AccountIntegration for PlaidIntegration {
                 .observe(elapsed);
 
             let response = result.map_err(|e| {
-                if e.to_string().contains("401") || e.to_string().contains("403") {
+                // Plaid signals a rejected token via HTTP 400 + an error_code
+                // (it does not use 401/403); detect it by code, not status.
+                if matches!(
+                    &e,
+                    PlaidError::Api { error_code, .. }
+                        if error_code == "INVALID_ACCESS_TOKEN"
+                            || error_code == "INVALID_API_KEYS"
+                ) {
                     metrics
                         .provider_auth_failures_total
                         .get_or_create(&ProviderReasonLabel {
@@ -904,7 +914,7 @@ impl TransactionSyncIntegration for PlaidIntegration {
             let bank_id_str = options
                 .bank_identifier
                 .as_ref()
-                .map(|bi| bi.to_wire_string())
+                .map(BankIdentifier::to_wire_string)
                 .unwrap_or_default();
             let batch_info = options.batch_info;
 
@@ -999,7 +1009,13 @@ impl TransactionSyncIntegration for PlaidIntegration {
             }
 
             for removed in &sync_response.removed {
-                // Removed transactions don't have account_id, so include all
+                // Plaid's /transactions/sync omits a usable account scope on
+                // removals, so we cannot filter them by `account_id` the way
+                // added/modified transactions are filtered above. We therefore
+                // emit every removal, including ones for sibling accounts on
+                // the same Item. This is safe: downstream stages key on the
+                // transaction id and no-op on ids they don't track, so a
+                // cross-account removal simply has no effect for this account.
                 let id = removed.transaction_id.clone();
                 let id_hash = Sha256::digest(id.as_bytes()).into();
                 changes.push(TransactionChange::Removed { id, id_hash });
@@ -2454,6 +2470,530 @@ mod tests {
             reconfirm_by: None,
             last_confirmed_at: None,
         }
+    }
+
+    // ── Wire-format fixtures for /transactions/sync and /item/get ───────────
+    //
+    // `load_changes` and `refresh_consent_status` drive the progenitor-
+    // generated client, so wiremock responses must satisfy the full Plaid
+    // wire schema (every required-present field, nullable ones set to null).
+    // Modeled on `auth_get_response_body` above.
+
+    /// A single `/transactions/sync` transaction object with every required
+    /// field populated. Nullable-but-required fields are emitted as `null`.
+    fn sync_transaction_json(
+        transaction_id: &str,
+        account_id: &str,
+        amount: f64,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        json!({
+            "account_id": account_id,
+            "account_owner": null,
+            "amount": amount,
+            "authorized_date": null,
+            "authorized_datetime": null,
+            "date": "2025-01-15",
+            "datetime": null,
+            "iso_currency_code": "USD",
+            "location": {
+                "address": null, "city": null, "country": null,
+                "lat": null, "lon": null, "postal_code": null,
+                "region": null, "store_number": null
+            },
+            "name": "Test Transaction",
+            "payment_channel": "other",
+            "payment_meta": {
+                "by_order_of": null, "payee": null, "payer": null,
+                "payment_method": null, "payment_processor": null,
+                "ppd_id": null, "reason": null, "reference_number": null
+            },
+            "pending": false,
+            "pending_transaction_id": null,
+            "transaction_id": transaction_id,
+            "unofficial_currency_code": null
+        })
+    }
+
+    /// Build a `/transactions/sync` JSON body. `added`/`modified`/`removed`
+    /// are `(transaction_id, account_id)` pairs.
+    fn transactions_sync_response_body(
+        added: Vec<(&str, &str)>,
+        modified: Vec<(&str, &str)>,
+        removed: Vec<(&str, &str)>,
+        next_cursor: &str,
+        has_more: bool,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        json!({
+            "accounts": [],
+            "added": added
+                .into_iter()
+                .map(|(id, acct)| sync_transaction_json(id, acct, 12.34))
+                .collect::<Vec<_>>(),
+            "modified": modified
+                .into_iter()
+                .map(|(id, acct)| sync_transaction_json(id, acct, 56.78))
+                .collect::<Vec<_>>(),
+            "removed": removed
+                .into_iter()
+                .map(|(id, acct)| json!({ "transaction_id": id, "account_id": acct }))
+                .collect::<Vec<_>>(),
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "request_id": "req-sync-1",
+            "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE"
+        })
+    }
+
+    /// Build a Plaid API error envelope (the generated `PlaidError` schema).
+    /// Returned as a 4xx body to drive the `PlaidError::Api` mapping.
+    fn plaid_error_body(
+        error_type: &str,
+        error_code: &str,
+        error_message: &str,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        json!({
+            "error_type": error_type,
+            "error_code": error_code,
+            "error_message": error_message,
+            "display_message": "",
+            "request_id": "req-err-1"
+        })
+    }
+
+    /// Build an `/item/get` JSON body. When `error` is `Some`, it is attached
+    /// as the item-level error; `consent_expiration_time` is an optional
+    /// RFC3339 string.
+    fn item_get_response_body(
+        item_id: &str,
+        consent_expiration_time: Option<&str>,
+        error: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let mut item = json!({
+            "available_products": [],
+            "billed_products": [],
+            "consent_expiration_time": consent_expiration_time,
+            "item_id": item_id,
+            "update_type": "background",
+            "webhook": null
+        });
+        if let Some(err) = error {
+            item["error"] = err;
+        }
+        json!({ "item": item, "request_id": "req-item-1" })
+    }
+
+    /// Default `LoadingOptions` for an initial sync (no cursor, no scope).
+    fn initial_load_options() -> LoadingOptions<PlaidBatchInfo> {
+        LoadingOptions {
+            batch_info: PlaidBatchInfo {
+                plaid_cursor: None,
+                scope_hash: 0,
+            },
+            end_timestamp: Utc::now(),
+            processing_version: ProcessingVersion::current(),
+            bank_identifier: None,
+        }
+    }
+
+    // ── load_changes integration tests (wiremock) ──────────────────────────
+
+    /// Single page (`has_more = false`) yields `Added` changes and a
+    /// `Finished` state whose cursor encodes the request scope.
+    #[tokio::test]
+    async fn test_load_changes_single_page_finished() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                transactions_sync_response_body(
+                    vec![("txn-1", "acct-1"), ("txn-2", "acct-1")],
+                    vec![],
+                    vec![],
+                    "next-cursor-final",
+                    false,
+                ),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let batch = integration
+            .load_changes(
+                "consent-1",
+                "acct-1",
+                "access-token",
+                initial_load_options(),
+            )
+            .await
+            .expect("sync must succeed");
+
+        assert_eq!(batch.changes.len(), 2);
+        assert!(batch
+            .changes
+            .iter()
+            .all(|c| matches!(c, TransactionChange::Added(_))));
+        match batch.state {
+            BatchLoadingState::Finished(cursor) => {
+                // The finished cursor must decode and bind to the same scope.
+                let info = PlaidBatchInfo::try_from_after(After::Cursor(cursor))
+                    .expect("finished cursor decodes");
+                assert_eq!(info.plaid_cursor.as_deref(), Some("next-cursor-final"));
+                assert_eq!(info.scope_hash, compute_scope_hash("consent-1", "acct-1"));
+            }
+            other => panic!("expected Finished, got {other:?}"),
+        }
+    }
+
+    /// `has_more = true` yields a `HasMore` state carrying the next Plaid
+    /// cursor and the request scope hash.
+    #[tokio::test]
+    async fn test_load_changes_has_more_pagination() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                transactions_sync_response_body(
+                    vec![("txn-1", "acct-1")],
+                    vec![],
+                    vec![],
+                    "cursor-2",
+                    true,
+                ),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let batch = integration
+            .load_changes(
+                "consent-1",
+                "acct-1",
+                "access-token",
+                initial_load_options(),
+            )
+            .await
+            .expect("sync must succeed");
+
+        match batch.state {
+            BatchLoadingState::HasMore(info) => {
+                assert_eq!(info.plaid_cursor.as_deref(), Some("cursor-2"));
+                assert_eq!(info.scope_hash, compute_scope_hash("consent-1", "acct-1"));
+            }
+            other => panic!("expected HasMore, got {other:?}"),
+        }
+    }
+
+    /// Added/modified transactions are filtered to the requested account,
+    /// while removed transactions (which carry no usable account scope) are
+    /// always emitted.
+    #[tokio::test]
+    async fn test_load_changes_filters_by_account_id() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                transactions_sync_response_body(
+                    vec![("txn-a1", "acct-1"), ("txn-a2", "acct-2")],
+                    vec![],
+                    vec![("txn-removed", "acct-2")],
+                    "next-cursor",
+                    false,
+                ),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let batch = integration
+            .load_changes(
+                "consent-1",
+                "acct-1",
+                "access-token",
+                initial_load_options(),
+            )
+            .await
+            .expect("sync must succeed");
+
+        let added: Vec<_> = batch
+            .changes
+            .iter()
+            .filter(|c| matches!(c, TransactionChange::Added(_)))
+            .collect();
+        let removed: Vec<_> = batch
+            .changes
+            .iter()
+            .filter(|c| matches!(c, TransactionChange::Removed { .. }))
+            .collect();
+        // Only the `acct-1` add survives the filter; the `acct-2` add is
+        // dropped, but the cross-account removal is still emitted.
+        assert_eq!(added.len(), 1);
+        assert_eq!(removed.len(), 1);
+    }
+
+    /// A cursor whose scope hash does not match the requested
+    /// consent/account pair is rejected before any HTTP call.
+    #[tokio::test]
+    async fn test_load_changes_scope_mismatch_rejected() {
+        use wiremock::MockServer;
+
+        // No mock mounted: a scope mismatch must short-circuit before the
+        // `/transactions/sync` call.
+        let server = MockServer::start().await;
+        let integration = make_integration(&server.uri(), "US");
+
+        let options = LoadingOptions {
+            batch_info: PlaidBatchInfo {
+                plaid_cursor: Some("some-cursor".into()),
+                scope_hash: compute_scope_hash("other-consent", "other-account"),
+            },
+            end_timestamp: Utc::now(),
+            processing_version: ProcessingVersion::current(),
+            bank_identifier: None,
+        };
+
+        let err = integration
+            .load_changes("consent-1", "acct-1", "access-token", options)
+            .await
+            .expect_err("scope mismatch must error");
+        assert!(matches!(err, DomainError::InvalidCursor { .. }));
+    }
+
+    /// An `ITEM_LOGIN_REQUIRED` error from `/transactions/sync` maps to
+    /// `ReauthorizationRequired`, carrying the consent id.
+    #[tokio::test]
+    async fn test_load_changes_item_login_required_maps_to_reauth() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
+                "ITEM_ERROR",
+                "ITEM_LOGIN_REQUIRED",
+                "the login details of this item have changed",
+            )))
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let err = integration
+            .load_changes(
+                "consent-1",
+                "acct-1",
+                "access-token",
+                initial_load_options(),
+            )
+            .await
+            .expect_err("item login required must error");
+        assert!(
+            matches!(&err, DomainError::ReauthorizationRequired { consent_id } if consent_id == "consent-1"),
+            "expected ReauthorizationRequired, got {err:?}"
+        );
+    }
+
+    // ── refresh_consent_status tests (wiremock) ─────────────────────────────
+
+    /// No access token yet → consent is still `AwaitingAuthorization`,
+    /// without any HTTP call.
+    #[tokio::test]
+    async fn test_refresh_consent_status_no_access_token() {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let integration = make_integration(&server.uri(), "US");
+
+        let mut provider_data = p3_provider_data();
+        provider_data.access_token = None;
+
+        let result = integration
+            .refresh_consent_status(&provider_data)
+            .await
+            .expect("refresh must succeed");
+        assert!(matches!(
+            result.status,
+            ConsentRecordStatus::AwaitingAuthorization
+        ));
+        assert!(result.expires_at.is_none());
+    }
+
+    /// A clean item → `Authorized`, propagating `consent_expiration_time`.
+    #[tokio::test]
+    async fn test_refresh_consent_status_authorized_with_expiry() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(item_get_response_body(
+                    "item-1",
+                    Some("2030-06-01T00:00:00Z"),
+                    None,
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let result = integration
+            .refresh_consent_status(&p3_provider_data())
+            .await
+            .expect("refresh must succeed");
+
+        assert!(matches!(result.status, ConsentRecordStatus::Authorized));
+        let expected = DateTime::parse_from_rfc3339("2030-06-01T00:00:00Z")
+            .expect("RFC3339 timestamp literal is valid")
+            .to_utc();
+        assert_eq!(result.expires_at, Some(expected));
+    }
+
+    /// An item-level `ITEM_LOGIN_REQUIRED` error → `ReauthorizationRequired`.
+    #[tokio::test]
+    async fn test_refresh_consent_status_item_login_required() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(item_get_response_body(
+                    "item-1",
+                    None,
+                    Some(plaid_error_body(
+                        "ITEM_ERROR",
+                        "ITEM_LOGIN_REQUIRED",
+                        "login required",
+                    )),
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let result = integration
+            .refresh_consent_status(&p3_provider_data())
+            .await
+            .expect("refresh must succeed");
+
+        assert!(matches!(
+            result.status,
+            ConsentRecordStatus::ReauthorizationRequired
+        ));
+        assert!(result.error_detail.is_some());
+        assert!(result.expires_at.is_none());
+    }
+
+    /// An item-level `ITEM_LOCKED` error → terminal `Error` status.
+    #[tokio::test]
+    async fn test_refresh_consent_status_item_locked() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(item_get_response_body(
+                    "item-1",
+                    None,
+                    Some(plaid_error_body("ITEM_ERROR", "ITEM_LOCKED", "item locked")),
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let result = integration
+            .refresh_consent_status(&p3_provider_data())
+            .await
+            .expect("refresh must succeed");
+
+        assert!(matches!(result.status, ConsentRecordStatus::Error));
+        assert!(result.error_detail.is_some());
+    }
+
+    /// A transport-level 4xx from `/item/get` → `DomainError::ProviderError`.
+    #[tokio::test]
+    async fn test_refresh_consent_status_http_error_maps_to_provider_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
+                "INVALID_INPUT",
+                "INVALID_ACCESS_TOKEN",
+                "the provided access token is invalid",
+            )))
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let err = integration
+            .refresh_consent_status(&p3_provider_data())
+            .await
+            .expect_err("http error must propagate");
+        assert!(matches!(err, DomainError::ProviderError { .. }));
+    }
+
+    // ── list_accounts auth-failure path (regression for finding 4) ──────────
+
+    /// A 401 from `/auth/get` is classified as an auth failure (typed
+    /// `PlaidError::Api { http_status }` match) and surfaced as a domain
+    /// error rather than panicking or being silently swallowed.
+    ///
+    /// Note: Plaid's OpenAPI spec documents only 200/400 for `/auth/get`,
+    /// so an invalid token surfaces as a documented HTTP 400 →
+    /// `PlaidError::Api { http_status: 400 }` → `DomainError::ProviderError`.
+    /// (A 401/403, being undocumented, would instead be classified as
+    /// `UnexpectedResponse` → `Deserialization`; see the client-layer test
+    /// `test_auth_get_http_401_returns_api_error`.) This test exercises the
+    /// `auth_get` error closure that carries the typed `http_status` match.
+    #[tokio::test]
+    async fn test_list_accounts_auth_failure_maps_to_provider_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
+                "INVALID_INPUT",
+                "INVALID_ACCESS_TOKEN",
+                "the provided access token is invalid",
+            )))
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let err = integration
+            .list_accounts("access-token")
+            .await
+            .expect_err("invalid token must propagate as an error");
+        assert!(matches!(err, DomainError::ProviderError { .. }));
     }
 
     // ── P3-01..P3-06: pick_account_bank_identifier unit tests ───────────────
