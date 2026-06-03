@@ -132,6 +132,7 @@ mod tests {
             mapping,
             callback_url,
             config::MutabilityConfig::default(),
+            std::collections::HashSet::new(),
             metrics,
             BankIdentifierScheme::Dbc,
         )
@@ -971,6 +972,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_unsupported_account_errors_and_alerts() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // Yapily 400 sourced to the user: the institution cannot serve
+        // transactions for this account (e.g. a Monzo "Pot").
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{}/transactions", account_id)))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {
+                    "tracingId": "trace-pot",
+                    "code": 400,
+                    "status": "BAD_REQUEST",
+                    "source": "USER",
+                    "message": "Monzo does not support transactions of AccountType Pot"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // load_batch looks up the account to learn its accountType for the alert.
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{}", account_id)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "meta": { "tracingId": "trace-acc" },
+                "data": {
+                    "id": account_id,
+                    "accountType": "SAVINGS",
+                    "accountIdentifications": [
+                        { "type": "IBAN", "identification": "GB29NWBK60161331926819" }
+                    ]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = mock_integration(&server);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let after = After::StartDate(start_date);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+
+        let result = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
+                },
+            )
+            .await;
+
+        // An unsupported account NOT in the denylist surfaces as an error
+        // (so it is noticed and added to the denylist) rather than skipped.
+        assert!(matches!(
+            result,
+            Err(bdp_core::integration::error::DomainError::ProviderError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_bad_request_not_sourced_to_user_still_errors() {
+        let server = MockServer::start().await;
+        let consent_id = "consent-123";
+        let account_id = "account-456";
+
+        // A 400 from the institution (not the user) is a genuine failure and
+        // must still propagate as an error rather than being skipped.
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{}/transactions", account_id)))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {
+                    "tracingId": "trace-inst",
+                    "code": 400,
+                    "status": "BAD_REQUEST",
+                    "source": "INSTITUTION",
+                    "message": "Bad request from institution"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = mock_integration(&server);
+
+        let start_date = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end_timestamp = Utc
+            .with_ymd_and_hms(2024, 1, 31, 23, 59, 59)
+            .single()
+            .unwrap();
+
+        let after = After::StartDate(start_date);
+        let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
+
+        let result = provider
+            .load_batch(
+                consent_id,
+                account_id,
+                consent_id,
+                LoadingOptions {
+                    batch_info,
+                    end_timestamp,
+                    processing_version: ProcessingVersion::default(),
+                    bank_identifier: None,
+                },
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(bdp_core::integration::error::DomainError::ProviderError { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn test_api_to_domain_mapping() {
         let tx = client::Transaction {
             id: "tx-123".to_string(),
@@ -1064,6 +1191,7 @@ mod tests {
                 strategy,
                 immutable_after_days,
             },
+            std::collections::HashSet::new(),
             metrics,
             BankIdentifierScheme::Dbc,
         )

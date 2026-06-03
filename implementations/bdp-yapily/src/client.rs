@@ -42,6 +42,30 @@ pub enum YapilyError {
         /// HTTP status code from the provider response, if available.
         http_status: Option<u16>,
     },
+    /// The institution cannot serve transactions for the selected account
+    /// (Yapily responds with HTTP 400 and `error.source == "USER"`, e.g. a
+    /// Monzo "Pot"). Generic across providers/banks: it signals the user
+    /// picked an account the bank won't serve, not a transient fault. The
+    /// integration layer treats it as an empty, finished batch rather than
+    /// failing the whole load.
+    #[error("{message}")]
+    UnsupportedAccount { message: String },
+}
+
+/// Extract the structured `error.source` discriminator from a generated
+/// Yapily client error, if the error carries a deserialized response body.
+///
+/// Yapily error bodies expose a `source` field (`"USER"`, `"INSTITUTION"`,
+/// `"YAPILY"`). A 400 with `source == "USER"` means the user selected an
+/// account the bank cannot serve — see [`YapilyError::UnsupportedAccount`].
+/// Returns `None` for errors without a parsed body (e.g. transport errors).
+fn yapily_error_source(e: &api_client::Error<types::ApiResponseError>) -> Option<String> {
+    match e {
+        api_client::Error::ErrorResponse(rv) => {
+            rv.error.as_ref().and_then(|err| err.source.clone())
+        }
+        _ => None,
+    }
 }
 
 // ── Consent-related types ────────────────────────────────────────────────────
@@ -191,6 +215,9 @@ pub struct YapilyAccount {
     pub description: Option<String>,
     /// Account identifications (IBAN, SORT_CODE, etc.).
     pub identifications: Vec<AccountIdentification>,
+    /// Yapily `accountType` (e.g. CURRENT, SAVINGS, LOAN), when reported.
+    /// Used to filter out account types that carry no transactions.
+    pub account_type: Option<types::AccountType>,
 }
 
 /// An account identification (e.g. IBAN, SORT_CODE + account number).
@@ -328,6 +355,18 @@ impl YapilyClient {
                     return YapilyError::NotFound {
                         message: format!(
                             "Transactions not found for account {}",
+                            account_id.as_ref()
+                        ),
+                    };
+                }
+                // A 400 sourced to the user means the institution cannot serve
+                // transactions for the selected account (e.g. a Monzo "Pot").
+                if e.status() == Some(reqwest::StatusCode::BAD_REQUEST)
+                    && yapily_error_source(&e).as_deref() == Some("USER")
+                {
+                    return YapilyError::UnsupportedAccount {
+                        message: format!(
+                            "Yapily cannot serve transactions for account {}: {e}",
                             account_id.as_ref()
                         ),
                     };
@@ -935,7 +974,19 @@ fn map_account(api_account: &types::Account) -> YapilyAccount {
         nickname: api_account.nickname.clone(),
         description: api_account.description.clone(),
         identifications,
+        account_type: api_account.account_type,
     }
+}
+
+/// Canonical Yapily code string for an `accountType` (e.g. `"CREDIT_CARD"`).
+///
+/// Uses the serde representation (SCREAMING_SNAKE), which matches both the
+/// Yapily API and the configured denylist — unlike `Debug`, which is
+/// PascalCase. Returns `None` if the enum cannot be represented as a string.
+pub(crate) fn account_type_code(account_type: &types::AccountType) -> Option<String> {
+    serde_json::to_value(account_type)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
 }
 
 #[cfg(test)]

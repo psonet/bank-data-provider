@@ -43,6 +43,15 @@ pub struct ProviderReasonLabel {
     pub reason: String,
 }
 
+/// Label for provider account metrics, broken down by account type.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct ProviderAccountTypeLabel {
+    pub provider: String,
+    /// Provider account type code (e.g. Yapily `"LOAN"`, `"CURRENT"`), or
+    /// `"UNKNOWN"` when the provider did not report one.
+    pub account_type: String,
+}
+
 /// Label for provider API error metrics, classified by HTTP status class.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
 pub struct ProviderErrorLabel {
@@ -120,6 +129,13 @@ pub struct Metrics {
     pub provider_auth_failures_total: Family<ProviderReasonLabel, Counter>,
     /// Provider API errors by status class (4xx, 5xx)
     pub provider_api_errors_total: Family<ProviderErrorLabel, Counter>,
+    /// Accounts filtered out at list time by provider and account type
+    /// (configured unsupported types that carry no transactions).
+    pub provider_accounts_filtered_total: Family<ProviderAccountTypeLabel, Counter>,
+    /// Unsupported-account errors hit while loading transactions, by
+    /// provider and account type — an account type NOT in the configured
+    /// denylist that the institution still cannot serve. Alert on this.
+    pub provider_unsupported_account_total: Family<ProviderAccountTypeLabel, Counter>,
     /// Cursor state transitions
     pub provider_cursor_transitions_total: Counter,
 
@@ -298,6 +314,22 @@ impl Metrics {
             provider_api_errors_total.clone(),
         );
 
+        let provider_accounts_filtered_total =
+            Family::<ProviderAccountTypeLabel, Counter>::default();
+        registry.register(
+            "provider_accounts_filtered",
+            "Accounts filtered out at list time by provider and account type",
+            provider_accounts_filtered_total.clone(),
+        );
+
+        let provider_unsupported_account_total =
+            Family::<ProviderAccountTypeLabel, Counter>::default();
+        registry.register(
+            "provider_unsupported_account",
+            "Unsupported-account errors during transaction loading by provider and account type",
+            provider_unsupported_account_total.clone(),
+        );
+
         let provider_cursor_transitions_total = Counter::default();
         registry.register(
             "provider_cursor_transitions",
@@ -391,6 +423,8 @@ impl Metrics {
             provider_api_latency_seconds,
             provider_auth_failures_total,
             provider_api_errors_total,
+            provider_accounts_filtered_total,
+            provider_unsupported_account_total,
             provider_cursor_transitions_total,
             consent_extend_total,
             consent_extend_duration_seconds,
@@ -746,6 +780,48 @@ mod tests {
                 .get_or_create(&label_5xx)
                 .get(),
             2
+        );
+    }
+
+    #[test]
+    fn test_provider_account_type_metrics_by_label() {
+        let metrics = Metrics::new();
+
+        let loan = ProviderAccountTypeLabel {
+            provider: "yapily".to_string(),
+            account_type: "LOAN".to_string(),
+        };
+        let savings = ProviderAccountTypeLabel {
+            provider: "yapily".to_string(),
+            account_type: "SAVINGS".to_string(),
+        };
+
+        metrics
+            .provider_accounts_filtered_total
+            .get_or_create(&loan)
+            .inc();
+        metrics
+            .provider_accounts_filtered_total
+            .get_or_create(&loan)
+            .inc();
+        metrics
+            .provider_unsupported_account_total
+            .get_or_create(&savings)
+            .inc();
+
+        assert_eq!(
+            metrics
+                .provider_accounts_filtered_total
+                .get_or_create(&loan)
+                .get(),
+            2
+        );
+        assert_eq!(
+            metrics
+                .provider_unsupported_account_total
+                .get_or_create(&savings)
+                .get(),
+            1
         );
     }
 
