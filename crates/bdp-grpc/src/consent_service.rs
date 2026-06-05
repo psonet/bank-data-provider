@@ -74,6 +74,11 @@ where
                 message: "redirect_url is required".into(),
             }));
         }
+        if !bdp_core::integration::redirect::is_valid_redirect_url(&req.redirect_url) {
+            return Err(domain_error_to_status(DomainError::InvalidRequest {
+                message: "redirect_url is not a valid URL".into(),
+            }));
+        }
 
         let locale = proto_locale_to_str(req.locale);
 

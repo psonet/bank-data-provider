@@ -4,8 +4,13 @@
 //! sending the user back to the client app after authorization finishes,
 //! so the construction lives here to keep the contract identical.
 
-use tracing::warn;
 use url::Url;
+
+/// Returns `true` if `redirect_url` is a well-formed absolute URL. Any scheme
+/// is accepted (clients may use app deep-link schemes, not just http/https).
+pub fn is_valid_redirect_url(redirect_url: &str) -> bool {
+    Url::parse(redirect_url).is_ok()
+}
 
 /// Append the post-authorization context to the client's `redirect_url`.
 ///
@@ -13,9 +18,8 @@ use url::Url;
 /// `consentId`, `installationId`, `success`, and (only when `success = false`)
 /// `errorMessage`.
 ///
-/// If `redirect_url` does not parse, we fall back to manual string concat so
-/// the user is still bounced back to *something* rather than getting stuck on
-/// a BDP error page. A warning is logged in that case.
+/// `redirect_url` is validated at consent creation (see [`is_valid_redirect_url`]),
+/// so the parse here is infallible by contract.
 pub fn build_client_redirect(
     redirect_url: &str,
     consent_id: &str,
@@ -23,56 +27,18 @@ pub fn build_client_redirect(
     success: bool,
     error_message: Option<&str>,
 ) -> String {
-    match Url::parse(redirect_url) {
-        Ok(mut url) => {
-            {
-                let mut pairs = url.query_pairs_mut();
-                pairs.append_pair("consentId", consent_id);
-                pairs.append_pair("installationId", installation_id);
-                pairs.append_pair("success", if success { "true" } else { "false" });
-                if let Some(msg) = error_message {
-                    pairs.append_pair("errorMessage", msg);
-                }
-            }
-            url.to_string()
-        }
-        Err(e) => {
-            // Defensive fallback. ConsentRecord.redirect_url comes from a
-            // gRPC field we don't validate today, so a malformed value is
-            // possible — better to limp than strand the user.
-            // The URL itself is intentionally not logged (REQ-DP2: only an
-            // allow-list of fields like consent_id/installation_id may go
-            // into logs; a client-supplied URL could carry sensitive
-            // query parameters).
-            warn!(error = %e, %consent_id, %installation_id, "redirect_url failed to parse; falling back to manual encoding");
-            let sep = if redirect_url.contains('?') { '&' } else { '?' };
-            let mut out = format!(
-                "{redirect_url}{sep}consentId={}&installationId={}&success={}",
-                encode_component(consent_id),
-                encode_component(installation_id),
-                if success { "true" } else { "false" },
-            );
-            if let Some(msg) = error_message {
-                out.push_str("&errorMessage=");
-                out.push_str(&encode_component(msg));
-            }
-            out
+    let mut url = Url::parse(redirect_url)
+        .expect("redirect_url is validated at consent creation; see is_valid_redirect_url");
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("consentId", consent_id);
+        pairs.append_pair("installationId", installation_id);
+        pairs.append_pair("success", if success { "true" } else { "false" });
+        if let Some(msg) = error_message {
+            pairs.append_pair("errorMessage", msg);
         }
     }
-}
-
-/// Minimal application/x-www-form-urlencoded encoder for the fallback path.
-fn encode_component(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for b in value.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    url.to_string()
 }
 
 #[cfg(test)]
@@ -142,17 +108,14 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_for_unparseable_redirect_url() {
+    fn accepts_http_and_custom_scheme_urls() {
+        assert!(is_valid_redirect_url("https://app.example.com/done"));
+        assert!(is_valid_redirect_url("myapp://callback"));
+    }
+
+    #[test]
+    fn rejects_url_without_scheme() {
         // No scheme — url::Url::parse rejects this.
-        let out =
-            build_client_redirect("not a url", "consent-1", "inst-1", false, Some("oops &= ?"));
-        assert!(
-            out.starts_with("not a url?consentId=consent-1"),
-            "got: {out}"
-        );
-        assert!(
-            out.contains("errorMessage=oops%20%26%3D%20%3F"),
-            "got: {out}"
-        );
+        assert!(!is_valid_redirect_url("not a url"));
     }
 }
