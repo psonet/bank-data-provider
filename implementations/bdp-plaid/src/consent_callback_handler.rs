@@ -106,14 +106,18 @@ fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> Call
             match redirect_url {
                 Some(redirect_url) => {
                     let success = link_error.is_none();
-                    let url = build_client_redirect(
+                    match build_client_redirect(
                         &redirect_url,
                         &consent_id,
                         &installation_id,
                         success,
                         link_error.map(ConsentErrorCode::as_redirect_str).as_deref(),
-                    );
-                    CallbackOutcome::Redirect { url }
+                    ) {
+                        Ok(url) => CallbackOutcome::Redirect { url },
+                        Err(e) => CallbackOutcome::Error {
+                            message: format!("Consent establishment failed: {}", e),
+                        },
+                    }
                 }
                 None => CallbackOutcome::Success { consent_id },
             }

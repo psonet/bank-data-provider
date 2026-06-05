@@ -219,13 +219,20 @@ where
                 consent_id,
                 "Mock consent already authorized — re-emitting redirect"
             );
-            let url = build_client_redirect(
+            let url = match build_client_redirect(
                 &record.redirect_url,
                 consent_id,
                 &record.installation_id,
                 true,
                 None,
-            );
+            ) {
+                Ok(url) => url,
+                Err(e) => {
+                    warn!(consent_id, error = %e, "Failed to build client redirect");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e))
+                        .into_response();
+                }
+            };
             return Redirect::found(&url).into_response();
         }
         other => {
@@ -318,13 +325,19 @@ where
 
     // Redirect to the redirect_url with the post-authorization contract
     // (consentId, installationId, success, errorMessage).
-    let url = build_client_redirect(
+    let url = match build_client_redirect(
         &record.redirect_url,
         consent_id,
         &record.installation_id,
         true,
         None,
-    );
+    ) {
+        Ok(url) => url,
+        Err(e) => {
+            warn!(consent_id, error = %e, "Failed to build client redirect");
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e)).into_response();
+        }
+    };
 
     Redirect::found(&url).into_response()
 }
@@ -412,12 +425,18 @@ where
     }
 
     info!(consent_id, "Mock bank consent cancelled");
-    let url = build_client_redirect(
+    let url = match build_client_redirect(
         &record.redirect_url,
         consent_id,
         &record.installation_id,
         false,
         Some(ConsentErrorCode::UserCancelled.as_redirect_str()),
-    );
+    ) {
+        Ok(url) => url,
+        Err(e) => {
+            warn!(consent_id, error = %e, "Failed to build client redirect");
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e)).into_response();
+        }
+    };
     Redirect::found(&url).into_response()
 }

@@ -6,6 +6,8 @@
 
 use url::Url;
 
+use crate::error::DomainError;
+
 /// Returns `true` if `redirect_url` is a well-formed absolute URL. Any scheme
 /// is accepted (clients may use app deep-link schemes, not just http/https).
 pub fn is_valid_redirect_url(redirect_url: &str) -> bool {
@@ -18,17 +20,24 @@ pub fn is_valid_redirect_url(redirect_url: &str) -> bool {
 /// `consentId`, `installationId`, `success`, and (only when `success = false`)
 /// `errorMessage`.
 ///
-/// `redirect_url` is validated at consent creation (see [`is_valid_redirect_url`]),
-/// so the parse here is infallible by contract.
+/// `redirect_url` is validated at consent creation (see [`is_valid_redirect_url`])
+/// and read back from our own store, so a parse failure here means a broken
+/// invariant rather than client input — it surfaces as [`DomainError::Internal`].
 pub fn build_client_redirect(
     redirect_url: &str,
     consent_id: &str,
     installation_id: &str,
     success: bool,
     error_message: Option<&str>,
-) -> String {
-    let mut url = Url::parse(redirect_url)
-        .expect("redirect_url is validated at consent creation; see is_valid_redirect_url");
+) -> Result<String, DomainError> {
+    // The URL itself is deliberately excluded from the error (REQ-DP2: only
+    // allow-listed fields like consent_id/installation_id may be logged; a
+    // client-supplied URL could carry sensitive query parameters).
+    let mut url = Url::parse(redirect_url).map_err(|_| DomainError::Internal {
+        message: format!(
+            "stored redirect_url is not a valid URL (consent_id={consent_id}, installation_id={installation_id})"
+        ),
+    })?;
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("consentId", consent_id);
@@ -38,7 +47,7 @@ pub fn build_client_redirect(
             pairs.append_pair("errorMessage", msg);
         }
     }
-    url.to_string()
+    Ok(url.to_string())
 }
 
 #[cfg(test)]
@@ -53,7 +62,8 @@ mod tests {
             "inst-1",
             true,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             out,
             "https://app.example.com/done?consentId=consent-1&installationId=inst-1&success=true"
@@ -68,7 +78,8 @@ mod tests {
             "inst-1",
             false,
             Some("bank rejected consent"),
-        );
+        )
+        .unwrap();
         // Spaces are encoded as `+` by form-urlencoded (url crate default).
         assert_eq!(
             out,
@@ -84,7 +95,8 @@ mod tests {
             "inst-1",
             true,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             out,
             "https://app.example.com/done?foo=bar&consentId=consent-1&installationId=inst-1&success=true"
@@ -99,7 +111,8 @@ mod tests {
             "inst-1",
             false,
             Some("rate=high&denied"),
-        );
+        )
+        .unwrap();
         // Critical: `&` inside the message must NOT split the query string.
         assert!(
             out.contains("errorMessage=rate%3Dhigh%26denied"),
@@ -117,5 +130,12 @@ mod tests {
     fn rejects_url_without_scheme() {
         // No scheme — url::Url::parse rejects this.
         assert!(!is_valid_redirect_url("not a url"));
+    }
+
+    #[test]
+    fn returns_internal_error_for_unparseable_url() {
+        let err = build_client_redirect("not a url", "consent-1", "inst-1", true, None)
+            .expect_err("unparseable URL must error");
+        assert!(matches!(err, DomainError::Internal { .. }));
     }
 }
