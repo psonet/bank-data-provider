@@ -116,7 +116,16 @@ pub struct ConsentCallbackParams {
     /// The institution identifier (`institution` query param, optional).
     pub institution: Option<String>,
     /// Present if authorization failed (`error-source` query param).
+    /// Yapily documents this as `user` or `institution`.
     pub error_source: Option<String>,
+    /// Specific failure code (`error` query param). Yapily documents
+    /// `access_denied`, `invalid_grant`, `institution_server_error`,
+    /// `configuration_error`, `uncategorized_error`.
+    pub error: Option<String>,
+    /// Human-readable failure description (`error-description`,
+    /// base64-encoded per Yapily docs). Captured here for
+    /// `error_detail` diagnostics; not propagated to the client.
+    pub error_description: Option<String>,
     /// The Yapily consent ID (`consentId` query param, optional).
     pub consent_id: Option<String>,
     /// The Yapily consent request ID (`consentRequestId` query param, optional).
@@ -1107,14 +1116,20 @@ impl AccountIntegration for YapilyIntegration {
 
         let total = yapily_accounts.len();
 
+        // We try to extract the bank code from the account's IBAN downstream
+        // (see `bank_identifier.rs`) but some sandbox institutions — including
+        // Yapily's UK Modelo — return IBANs that fail MOD-97 checksum
+        // validation, and some live UK accounts have no IBAN at all. We log
+        // those cases as a warning but still include the account in the
+        // returned list; downstream code tolerates missing bank identifiers.
         let accounts: Vec<Account> = yapily_accounts
             .iter()
-            .filter(|a| {
-                if has_extractable_bank_code(a) {
-                    true
-                } else {
-                    warn!(account_id = %a.id, "Skipping account without IBAN or extractable bank identifier");
-                    false
+            .inspect(|a| {
+                if !has_extractable_bank_code(a) {
+                    warn!(
+                        account_id = %a.id,
+                        "Yapily account has no extractable bank identifier (no IBAN, malformed IBAN, or IBAN without a bank code); processing without one",
+                    );
                 }
             })
             .map(yapily_account_to_domain)
@@ -2203,10 +2218,11 @@ mod tests {
 
         let accounts = integration.list_accounts(consent_token).await.unwrap();
 
-        // Second account (acc-002) has no IBAN and is filtered out
-        assert_eq!(accounts.len(), 1);
+        // Both accounts are returned — the missing-IBAN warning is logged but
+        // we no longer filter (see the inspect call in list_accounts).
+        assert_eq!(accounts.len(), 2);
 
-        // First account — has IBAN and SORT_CODE
+        // First account — has IBAN and SORT_CODE.
         assert_eq!(accounts[0].id, "acc-001");
         assert_eq!(accounts[0].name, Some("My Current Account".to_string()));
         assert_eq!(
@@ -2215,6 +2231,11 @@ mod tests {
         );
         assert_eq!(accounts[0].urn, Some("GB29NWBK60161331926819".to_string()));
         assert_eq!(accounts[0].mask, Some("6819".to_string()));
+
+        // Second account — no identifications at all; we still surface it so
+        // downstream processing can continue (it just won't have a bank code).
+        assert_eq!(accounts[1].id, "acc-002");
+        assert_eq!(accounts[1].name, Some("Savings".to_string()));
     }
 
     #[tokio::test]

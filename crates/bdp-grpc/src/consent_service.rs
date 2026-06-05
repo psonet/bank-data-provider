@@ -74,6 +74,11 @@ where
                 message: "redirect_url is required".into(),
             }));
         }
+        if !bdp_core::integration::redirect::is_valid_redirect_url(&req.redirect_url) {
+            return Err(domain_error_to_status(DomainError::InvalidRequest {
+                message: "redirect_url is not a valid URL".into(),
+            }));
+        }
 
         let locale = proto_locale_to_str(req.locale);
 
@@ -275,6 +280,12 @@ fn domain_error_code_to_proto(code: DomainErrorCode) -> ConsentErrorCode {
         DomainErrorCode::ProviderError => ConsentErrorCode::CONSENT_ERROR_CODE_PROVIDER_ERROR,
         DomainErrorCode::UserActionRequired => {
             ConsentErrorCode::CONSENT_ERROR_CODE_USER_ACTION_REQUIRED
+        }
+        DomainErrorCode::UserCancelled => ConsentErrorCode::CONSENT_ERROR_CODE_USER_CANCELLED,
+        DomainErrorCode::BankRejected => ConsentErrorCode::CONSENT_ERROR_CODE_BANK_REJECTED,
+        DomainErrorCode::BankUnavailable => ConsentErrorCode::CONSENT_ERROR_CODE_BANK_UNAVAILABLE,
+        DomainErrorCode::UnsupportedInstitution => {
+            ConsentErrorCode::CONSENT_ERROR_CODE_UNSUPPORTED_INSTITUTION
         }
     }
 }

@@ -23,6 +23,7 @@ pub mod consent;
 pub mod error;
 pub mod integration;
 pub mod processing_version;
+pub mod redirect;
 pub mod transaction;
 pub mod types;
 

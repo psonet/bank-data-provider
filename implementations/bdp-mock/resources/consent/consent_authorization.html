@@ -91,6 +91,16 @@
         .btn:active {
             transform: translateY(0);
         }
+        .btn-cancel {
+            display: inline-block;
+            padding: 10px 24px;
+            color: #888;
+            text-decoration: none;
+            font-size: 0.85rem;
+        }
+        .btn-cancel:hover {
+            color: #c0c0c0;
+        }
         @media (max-width: 480px) {
             body {
                 padding: 16px;
@@ -144,6 +154,8 @@
         No real banking data is accessed or stored.
     </p>
     <a href="{authorize_url}" class="btn">Authorize</a>
+    <br />
+    <a href="{cancel_url}" class="btn-cancel">Cancel</a>
     <p class="consent-id">Consent: {consent_id}</p>
 </div>
 </body>

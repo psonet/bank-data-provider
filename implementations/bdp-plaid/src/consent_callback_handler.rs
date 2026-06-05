@@ -30,8 +30,9 @@ use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
-use bdp_core::consent::ConsentRecordStatus;
+use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
 use bdp_core::integration::error::DomainError;
+use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
 use crate::client::PlaidClient;
@@ -39,47 +40,86 @@ use crate::integration::{InstitutionMapping, PlaidProviderData};
 
 // ── Callback result types ──────────────────────────────────────────────
 
-/// Result of successfully processing a Plaid callback.
+/// Result of processing a Plaid callback.
+///
+/// Carries everything the HTTP layer needs to build the final redirect to
+/// the client app — including the installation id, which is part of the
+/// post-authorization contract clients depend on.
 #[derive(Debug, Clone)]
 pub struct CallbackResult {
     /// The internal consent ID that was established.
     pub consent_id: String,
+    /// Installation id of the client app that initiated the consent.
+    pub installation_id: String,
     /// Redirect URL to send the user back to (if available).
     pub redirect_url: Option<String>,
-    /// If the Link session failed.
-    pub link_error: Option<String>,
+    /// Normalized BDP error code, set when the Link session failed.
+    /// Propagated to the client as `errorMessage` via
+    /// [`ConsentErrorCode::as_redirect_str`].
+    pub link_error: Option<ConsentErrorCode>,
 }
 
 /// Outcome from callback processing, for the HTTP layer.
 #[derive(Debug)]
 pub enum CallbackOutcome {
-    /// Consent established — redirect the user to this URL.
+    /// Send the user back to the client app — happy path or bank-side error.
     Redirect { url: String },
-    /// Consent established but no redirect URL available.
+    /// Consent established but the record has no redirect URL configured.
     Success { consent_id: String },
-    /// Callback processing failed.
+    /// Callback processing failed before we could load the consent record.
     Error { message: String },
 }
 
 /// Convert a callback handler result into an HTTP-layer outcome.
+///
+/// Both happy path and bank/link errors funnel into a `Redirect` so the
+/// client app always lands back on its `redirect_url` with the four contract
+/// params (`consentId`, `installationId`, `success`, `errorMessage`). The
+/// `Error` variant is reserved for cases where the record can't be loaded
+/// at all (e.g. unknown consent id in the path) and there's no redirect
+/// target to bounce to.
+/// Map Plaid Link session status onto a normalized BDP error code.
+///
+/// Plaid Link's `status` field is freeform; we collapse the values
+/// we've observed (and any future ones) onto the closed enum the mobile
+/// client localizes against.
+fn classify_plaid_link_status(status: &str) -> ConsentErrorCode {
+    match status {
+        // User dismissed Link before completing authorization.
+        "abandoned" => ConsentErrorCode::UserCancelled,
+        // Anything else — `unknown`, future Plaid statuses, etc. —
+        // is opaque to us. Generic provider error is the safest fallback.
+        _ => ConsentErrorCode::ProviderError,
+    }
+}
+
 fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> CallbackOutcome {
     match result {
         Ok(callback_result) => {
-            if let Some(link_error) = callback_result.link_error {
-                CallbackOutcome::Error {
-                    message: format!("Link session failed: {}", link_error),
+            let CallbackResult {
+                consent_id,
+                installation_id,
+                redirect_url,
+                link_error,
+            } = callback_result;
+
+            match redirect_url {
+                Some(redirect_url) => {
+                    let success = link_error.is_none();
+                    match build_client_redirect(
+                        &redirect_url,
+                        &consent_id,
+                        &installation_id,
+                        success,
+                        link_error.map(ConsentErrorCode::as_redirect_str).as_deref(),
+                    ) {
+                        Ok(url) => CallbackOutcome::Redirect { url },
+                        Err(e) => CallbackOutcome::Error {
+                            message: format!("Consent establishment failed: {}", e),
+                        },
+                    }
                 }
-            } else if let Some(redirect_url) = callback_result.redirect_url {
-                let separator = if redirect_url.contains('?') { "&" } else { "?" };
-                let url = format!(
-                    "{}{}consent_id={}&status=authorized",
-                    redirect_url, separator, callback_result.consent_id
-                );
-                CallbackOutcome::Redirect { url }
-            } else {
-                CallbackOutcome::Success {
-                    consent_id: callback_result.consent_id,
-                }
+                None => CallbackOutcome::Success { consent_id },
             }
         }
         Err(e) => CallbackOutcome::Error {
@@ -182,8 +222,9 @@ where
             warn!(status, "Plaid Link session not completed");
             return Ok(CallbackResult {
                 consent_id: record.consent_id.clone(),
+                installation_id: record.installation_id.clone(),
                 redirect_url: Some(record.redirect_url.clone()),
-                link_error: Some(format!("Link session status: {status}")),
+                link_error: Some(classify_plaid_link_status(status)),
             });
         }
 
@@ -248,6 +289,7 @@ where
                     inst.institution_id,
                 );
                 let consent_id = record.consent_id.clone();
+                let installation_id = record.installation_id.clone();
                 let redirect_url = Some(record.redirect_url.clone());
                 record.status = ConsentRecordStatus::Error;
                 record.error_detail = Some(error_detail.clone());
@@ -256,8 +298,9 @@ where
 
                 return Ok(CallbackResult {
                     consent_id,
+                    installation_id,
                     redirect_url,
-                    link_error: Some(error_detail),
+                    link_error: Some(ConsentErrorCode::UnsupportedInstitution),
                 });
             }
         }
@@ -287,6 +330,7 @@ where
 
         // 4. Mark as Authorized and record reconfirmation timestamp.
         let consent_id = record.consent_id.clone();
+        let installation_id = record.installation_id.clone();
         let redirect_url = Some(record.redirect_url.clone());
         let item_id = record.provider_data.item_id.clone();
         record.status = ConsentRecordStatus::Authorized;
@@ -303,6 +347,7 @@ where
 
         Ok(CallbackResult {
             consent_id,
+            installation_id,
             redirect_url,
             link_error: None,
         })
@@ -335,9 +380,12 @@ where
 /// Handler for the `GET /callback/{consent_id}` endpoint.
 ///
 /// Processes the Plaid Hosted Link redirect, exchanges tokens, and returns:
-/// - **302 Found** redirect to the `redirect_url` on success
-/// - **400 Bad Request** if establishment fails
-/// - **200 OK** with a text body if consent is established but no redirect URL
+/// - **302 Found** to the client's `redirect_url` for both happy path and
+///   bank-side errors, carrying `consentId`, `installationId`, `success`,
+///   and (on failure) `errorMessage` as query params
+/// - **400 Bad Request** if the callback can't be resolved at all (e.g.
+///   unknown `consent_id` in the path)
+/// - **200 OK** with a text body if the record has no redirect URL
 async fn handle_callback<S>(
     Extension(state): Extension<Arc<CallbackState<S>>>,
     PathParams((consent_id,)): PathParams<(String,)>,
@@ -557,6 +605,7 @@ mod tests {
         let result = handler.process_callback("consent-1").await.unwrap();
 
         assert_eq!(result.consent_id, "consent-1");
+        assert_eq!(result.installation_id, "inst-1");
         assert!(result.link_error.is_none());
 
         // Verify the consent is now Authorized with the correct data
@@ -663,19 +712,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Should return a link_error indicating the institution is unsupported
-        assert!(
-            result.link_error.is_some(),
-            "Should report link_error for unmapped institution"
-        );
-        let error_msg = result.link_error.unwrap();
-        assert!(
-            error_msg.contains("ins_99"),
-            "Error should mention the institution_id"
-        );
-        assert!(
-            error_msg.contains("not supported"),
-            "Error should explain the institution is not supported"
+        // Should return a link_error indicating the institution is unsupported.
+        assert_eq!(
+            result.link_error,
+            Some(ConsentErrorCode::UnsupportedInstitution),
         );
 
         // Consent should be in Error state with error_detail populated
@@ -764,11 +804,9 @@ mod tests {
         let handler = PlaidCallbackHandler::new(client, store, mapping, TEST_EXPIRATION_DAYS);
         let result = handler.process_callback("consent-abandoned").await.unwrap();
 
-        assert!(
-            result.link_error.is_some(),
-            "Should report link_error for abandoned session"
-        );
-        assert!(result.link_error.unwrap().contains("abandoned"));
+        // `abandoned` is the Plaid Link status when the user dismissed
+        // the modal without completing — classified as USER_CANCELLED.
+        assert_eq!(result.link_error, Some(ConsentErrorCode::UserCancelled));
     }
 
     // ── link_token cleared after exchange (data minimization) ─────
@@ -899,6 +937,86 @@ mod tests {
             expires, expected,
             "expires_at should match the Plaid-provided consent_expiration_time"
         );
+    }
+
+    // ── resolve_callback_outcome: redirect contract ──────────────────
+
+    #[test]
+    fn resolve_outcome_redirects_with_success_params() {
+        let outcome = resolve_callback_outcome(Ok(CallbackResult {
+            consent_id: "consent-1".into(),
+            installation_id: "inst-1".into(),
+            redirect_url: Some("https://app.example.com/done".into()),
+            link_error: None,
+        }));
+
+        match outcome {
+            CallbackOutcome::Redirect { url } => {
+                assert_eq!(
+                    url,
+                    "https://app.example.com/done?consentId=consent-1&installationId=inst-1&success=true"
+                );
+            }
+            other => panic!("expected Redirect, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_outcome_redirects_with_failure_params_on_link_error() {
+        let outcome = resolve_callback_outcome(Ok(CallbackResult {
+            consent_id: "consent-1".into(),
+            installation_id: "inst-1".into(),
+            redirect_url: Some("https://app.example.com/done".into()),
+            link_error: Some(ConsentErrorCode::UserCancelled),
+        }));
+
+        match outcome {
+            CallbackOutcome::Redirect { url } => {
+                assert!(url.contains("success=false"), "got: {url}");
+                assert!(url.contains("errorMessage=USER_CANCELLED"), "got: {url}");
+                assert!(url.contains("consentId=consent-1"), "got: {url}");
+                assert!(url.contains("installationId=inst-1"), "got: {url}");
+            }
+            other => panic!("expected Redirect, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_plaid_link_status_maps_abandoned_to_user_cancelled() {
+        assert_eq!(
+            classify_plaid_link_status("abandoned"),
+            ConsentErrorCode::UserCancelled,
+        );
+    }
+
+    #[test]
+    fn classify_plaid_link_status_unknown_falls_back_to_provider_error() {
+        // Anything we don't recognize (including future Plaid statuses)
+        // falls back to PROVIDER_ERROR rather than UNKNOWN, so the mobile
+        // UX can still show a "bank had an issue" message.
+        assert_eq!(
+            classify_plaid_link_status("unknown"),
+            ConsentErrorCode::ProviderError,
+        );
+        assert_eq!(
+            classify_plaid_link_status("something_brand_new"),
+            ConsentErrorCode::ProviderError,
+        );
+    }
+
+    #[test]
+    fn resolve_outcome_success_when_no_redirect_url() {
+        let outcome = resolve_callback_outcome(Ok(CallbackResult {
+            consent_id: "consent-1".into(),
+            installation_id: "inst-1".into(),
+            redirect_url: None,
+            link_error: None,
+        }));
+
+        match outcome {
+            CallbackOutcome::Success { consent_id } => assert_eq!(consent_id, "consent-1"),
+            other => panic!("expected Success, got: {other:?}"),
+        }
     }
 
     #[tokio::test]

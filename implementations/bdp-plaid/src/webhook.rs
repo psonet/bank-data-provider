@@ -431,16 +431,23 @@ where
                     .await
             }
             ("ITEM", "ERROR") => {
+                // ITEM_LOGIN_REQUIRED means the user's credentials at the
+                // institution have changed (password reset, MFA update, etc.)
+                // and Plaid can no longer access the account. Map it to
+                // `ReauthorizationRequired` so consent-service fires the
+                // `reauthorization-required` webhook to the client app —
+                // mirrors the mapping in `integration::refresh_consent`. All
+                // other ITEM/ERROR payloads stay as `Error`.
+                let new_status = match payload.error.as_ref().map(|e| e.error_code.as_str()) {
+                    Some("ITEM_LOGIN_REQUIRED") => ConsentRecordStatus::ReauthorizationRequired,
+                    _ => ConsentRecordStatus::Error,
+                };
                 let error_detail = payload
                     .error
                     .as_ref()
                     .map(|e| format!("{}/{}: {}", e.error_type, e.error_code, e.error_message));
-                self.update_consent_status(
-                    &payload.item_id,
-                    ConsentRecordStatus::Error,
-                    error_detail,
-                )
-                .await
+                self.update_consent_status(&payload.item_id, new_status, error_detail)
+                    .await
             }
             _ => Ok(WebhookAction::Ignored {
                 webhook_type: payload.webhook_type.clone(),
@@ -1157,6 +1164,44 @@ mod tests {
             store.get_by_id("consent-err").await.unwrap().unwrap();
         assert_eq!(updated.status, ConsentRecordStatus::Error);
         assert!(updated.error_detail.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_item_error_login_required_maps_to_reauth() {
+        let store = Arc::new(make_store());
+        let record = make_consent_record("consent-reauth", "item-reauth");
+        save_with_ref(&*store, record).await;
+
+        let handler = make_handler_for_dispatch(store.clone()).await;
+
+        let payload = WebhookPayload {
+            webhook_type: "ITEM".into(),
+            webhook_code: "ERROR".into(),
+            item_id: "item-reauth".into(),
+            error: Some(WebhookPayloadError {
+                error_type: "ITEM_ERROR".into(),
+                error_code: "ITEM_LOGIN_REQUIRED".into(),
+                error_message: "the login details of this item have changed".into(),
+            }),
+        };
+
+        let action = handler.dispatch_webhook(&payload).await.unwrap();
+        match action {
+            WebhookAction::ConsentStatusUpdate {
+                item_id,
+                new_status,
+                error_detail,
+            } => {
+                assert_eq!(item_id, "item-reauth");
+                assert_eq!(new_status, ConsentRecordStatus::ReauthorizationRequired);
+                assert!(error_detail.unwrap().contains("ITEM_LOGIN_REQUIRED"));
+            }
+            other => panic!("Expected ConsentStatusUpdate, got: {other:?}"),
+        }
+
+        let updated: ConsentRecord<PlaidProviderData> =
+            store.get_by_id("consent-reauth").await.unwrap().unwrap();
+        assert_eq!(updated.status, ConsentRecordStatus::ReauthorizationRequired);
     }
 
     #[tokio::test]

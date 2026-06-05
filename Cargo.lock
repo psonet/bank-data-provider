@@ -505,6 +505,8 @@ dependencies = [
  "serde",
  "sha2",
  "thiserror 2.0.18",
+ "tracing",
+ "url",
 ]
 
 [[package]]

@@ -27,6 +27,14 @@ enum ConsentErrorCode {
   CONSENT_ERROR_CODE_UNEXPECTED_BANK = 3;
   CONSENT_ERROR_CODE_PROVIDER_ERROR = 4;
   CONSENT_ERROR_CODE_USER_ACTION_REQUIRED = 5;
+  // User cancelled at the bank or mock consent page.
+  CONSENT_ERROR_CODE_USER_CANCELLED = 6;
+  // Bank declined the consent (institution-side denial).
+  CONSENT_ERROR_CODE_BANK_REJECTED = 7;
+  // Bank API errored / unreachable / timed out — caller may retry.
+  CONSENT_ERROR_CODE_BANK_UNAVAILABLE = 8;
+  // Selected institution has no BIC mapping configured.
+  CONSENT_ERROR_CODE_UNSUPPORTED_INSTITUTION = 9;
 }
 
 // Capabilities that a consent may support.
