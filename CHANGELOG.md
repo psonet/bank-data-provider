@@ -2,6 +2,21 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.6.0 - 2026-06-05
+#### Features
+- (**consent**) validate redirect_url at gRPC boundary - (8bdb969) - Eduard Ruzsa
+- (**redirect**) normalize errorMessage into closed ConsentErrorCode set - (a241699) - Eduard Ruzsa
+- redirect to client with consent context after authorization - (216865e) - Eduard Ruzsa
+#### Bug Fixes
+- (**consent**) don't refresh from provider while record is in Error state - (17de766) - Eduard Ruzsa
+- (**mock**) align consent-page handlers with bdp-yapily semantics - (e088933) - Eduard Ruzsa
+- (**plaid**) map ITEM_LOGIN_REQUIRED webhook to ReauthorizationRequired - (b4d04d1) - Eduard Ruzsa
+- (**yapily**) relax IBAN-extractable check from filter to warning - (891c602) - Eduard Ruzsa
+#### Refactoring
+- (**consent**) return internal error instead of panicking on bad redirect_url - (ced4fb6) - Eduard Ruzsa
+
+- - -
+
 ## v1.5.0 - 2026-05-04
 #### Features
 - add domestic bank code scheme for the IBAN countries. - (2ca8817) - Anton Velichko
