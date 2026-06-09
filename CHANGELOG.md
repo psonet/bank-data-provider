@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.7.0 - 2026-06-09
+#### Features
+- (**yapily**) filter unsupported account types + alert on unknown ones - (a027aa8) - Eduard Ruzsa
+
+- - -
+
 ## v1.6.0 - 2026-06-05
 #### Features
 - (**consent**) validate redirect_url at gRPC boundary - (8bdb969) - Eduard Ruzsa
