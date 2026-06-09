@@ -6,7 +6,7 @@
 //! is resolved at the service level — the `consent_token` is passed
 //! into `load_batch` / `list_accounts` by the orchestration services.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,7 +14,9 @@ use tracing::{debug, info, warn};
 
 use chrono::{DateTime, Utc};
 
-use bdp_metrics::{Metrics, ProviderErrorLabel, ProviderOpLabel, ProviderReasonLabel};
+use bdp_metrics::{
+    Metrics, ProviderAccountTypeLabel, ProviderErrorLabel, ProviderOpLabel, ProviderReasonLabel,
+};
 
 use crate::client::{self, YapilyClient};
 use crate::config::{MutabilityConfig, MutabilityStrategy};
@@ -149,6 +151,9 @@ pub struct YapilyIntegration {
     callback_url: String,
     /// Configured strategy for determining transaction mutability.
     mutability_config: MutabilityConfig,
+    /// Yapily `accountType` codes to filter out of `list_accounts` because
+    /// they carry no transactions (configured denylist, SCREAMING_SNAKE).
+    unsupported_account_types: HashSet<String>,
     /// Shared metrics collector for provider-level instrumentation.
     metrics: Arc<Metrics>,
     /// Bank identifier scheme for this deployment.
@@ -157,13 +162,14 @@ pub struct YapilyIntegration {
 
 impl YapilyIntegration {
     /// Create a new Yapily integration with the given API client, institution
-    /// mapping, callback URL, mutability config, metrics collector, and bank
-    /// identifier scheme.
+    /// mapping, callback URL, mutability config, unsupported-account-type
+    /// denylist, metrics collector, and bank identifier scheme.
     pub fn new(
         client: Arc<YapilyClient>,
         institution_mapping: Arc<InstitutionMapping>,
         callback_url: String,
         mutability_config: MutabilityConfig,
+        unsupported_account_types: HashSet<String>,
         metrics: Arc<Metrics>,
         bank_identifier_scheme: BankIdentifierScheme,
     ) -> Self {
@@ -172,6 +178,7 @@ impl YapilyIntegration {
             institution_mapping,
             callback_url,
             mutability_config,
+            unsupported_account_types,
             metrics,
             bank_identifier_scheme,
         }
@@ -248,7 +255,8 @@ impl YapilyIntegration {
                         consent_id: consent_request_id.to_string(),
                     },
                     crate::client::YapilyError::Api { message, .. }
-                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
+                    | crate::client::YapilyError::ConsentTypeInvalid { message }
+                    | crate::client::YapilyError::UnsupportedAccount { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -323,7 +331,8 @@ impl YapilyIntegration {
                         consent_id: consent_id.to_string(),
                     },
                     crate::client::YapilyError::Api { message, .. }
-                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
+                    | crate::client::YapilyError::ConsentTypeInvalid { message }
+                    | crate::client::YapilyError::UnsupportedAccount { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -450,7 +459,8 @@ impl ConsentIntegration for YapilyIntegration {
                         DomainError::ProviderError { message }
                     }
                     crate::client::YapilyError::Api { message, .. }
-                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
+                    | crate::client::YapilyError::ConsentTypeInvalid { message }
+                    | crate::client::YapilyError::UnsupportedAccount { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -589,7 +599,8 @@ impl ConsentIntegration for YapilyIntegration {
             }
             Err(
                 crate::client::YapilyError::Api { message, .. }
-                | crate::client::YapilyError::ConsentTypeInvalid { message },
+                | crate::client::YapilyError::ConsentTypeInvalid { message }
+                | crate::client::YapilyError::UnsupportedAccount { message },
             ) => Err(DomainError::ProviderError { message }),
         }
     }
@@ -626,7 +637,8 @@ impl ConsentIntegration for YapilyIntegration {
                         consent_id: message,
                     },
                     client::YapilyError::Api { message, .. }
-                    | client::YapilyError::ConsentTypeInvalid { message } => {
+                    | client::YapilyError::ConsentTypeInvalid { message }
+                    | client::YapilyError::UnsupportedAccount { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -692,7 +704,8 @@ impl ConsentIntegration for YapilyIntegration {
                     crate::client::YapilyError::ConsentTypeInvalid { message } => {
                         DomainError::NotSupported { message }
                     }
-                    crate::client::YapilyError::Api { message, .. } => {
+                    crate::client::YapilyError::Api { message, .. }
+                    | crate::client::YapilyError::UnsupportedAccount { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -849,7 +862,7 @@ impl TransactionIntegration for YapilyIntegration {
             })
             .inc();
 
-        let result = self
+        let list_result = self
             .client
             .list_transactions(
                 consent_token,
@@ -861,63 +874,9 @@ impl TransactionIntegration for YapilyIntegration {
                     offset: Some(offset as i32),
                 },
             )
-            .await
-            .map_err(|e| {
-                self.metrics
-                    .provider_api_latency_seconds
-                    .get_or_create(&ProviderOpLabel {
-                        provider: "yapily".to_string(),
-                        operation: "load_batch".to_string(),
-                    })
-                    .observe(api_start.elapsed().as_secs_f64());
+            .await;
 
-                warn!(consent_id, account_id, error = %e, "Yapily list transactions API call failed");
-                match &e {
-                    crate::client::YapilyError::NotFound { .. } => {
-                        self.metrics
-                            .provider_auth_failures_total
-                            .get_or_create(&ProviderReasonLabel {
-                                provider: "yapily".to_string(),
-                                reason: "not_found".to_string(),
-                            })
-                            .inc();
-                    }
-                    crate::client::YapilyError::Api { message, .. } => {
-                        if message.contains("401") || message.contains("403") {
-                            self.metrics
-                                .provider_auth_failures_total
-                                .get_or_create(&ProviderReasonLabel {
-                                    provider: "yapily".to_string(),
-                                    reason: "token_rejected".to_string(),
-                                })
-                                .inc();
-                        }
-                    }
-                    crate::client::YapilyError::ConsentTypeInvalid { .. } => {}
-                }
-                if let Some(class) = yapily_error_status_class(&e) {
-                    self.metrics
-                        .provider_api_errors_total
-                        .get_or_create(&ProviderErrorLabel {
-                            provider: "yapily".to_string(),
-                            operation: "load_batch".to_string(),
-                            status_class: class.to_string(),
-                        })
-                        .inc();
-                }
-                match e {
-                    crate::client::YapilyError::NotFound { .. } => {
-                        DomainError::ConsentNotFound {
-                            consent_id: consent_id.to_string(),
-                        }
-                    }
-                    crate::client::YapilyError::Api { message, .. }
-                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
-                        DomainError::ProviderError { message }
-                    }
-                }
-            })?;
-
+        // Record the API call latency once, regardless of outcome.
         self.metrics
             .provider_api_latency_seconds
             .get_or_create(&ProviderOpLabel {
@@ -925,6 +884,89 @@ impl TransactionIntegration for YapilyIntegration {
                 operation: "load_batch".to_string(),
             })
             .observe(api_start.elapsed().as_secs_f64());
+
+        // An account the institution cannot serve transactions for (Yapily 400
+        // with `source == "USER"`, e.g. a Monzo "Pot") that reached here was
+        // NOT in the configured unsupported-type denylist (otherwise it would
+        // have been filtered at `list_accounts`). Surface it loudly: look up
+        // its `accountType`, log + alert with it, then let the error propagate
+        // below — so an operator can add the type to the denylist.
+        if let Err(crate::client::YapilyError::UnsupportedAccount { .. }) = &list_result {
+            let account_type = self
+                .client
+                .get_account(account_id, consent_token)
+                .await
+                .ok()
+                .and_then(|a| {
+                    a.account_type
+                        .as_ref()
+                        .and_then(crate::client::account_type_code)
+                })
+                .unwrap_or_else(|| "UNKNOWN".to_string());
+
+            warn!(
+                consent_id,
+                account_id,
+                account_type = %account_type,
+                "Unsupported account reached transaction loading; add its accountType to the denylist",
+            );
+            self.metrics
+                .provider_unsupported_account_total
+                .get_or_create(&ProviderAccountTypeLabel {
+                    provider: "yapily".to_string(),
+                    account_type,
+                })
+                .inc();
+        }
+
+        let result = list_result.map_err(|e| {
+            warn!(consent_id, account_id, error = %e, "Yapily list transactions API call failed");
+            match &e {
+                crate::client::YapilyError::NotFound { .. } => {
+                    self.metrics
+                        .provider_auth_failures_total
+                        .get_or_create(&ProviderReasonLabel {
+                            provider: "yapily".to_string(),
+                            reason: "not_found".to_string(),
+                        })
+                        .inc();
+                }
+                crate::client::YapilyError::Api { message, .. } => {
+                    if message.contains("401") || message.contains("403") {
+                        self.metrics
+                            .provider_auth_failures_total
+                            .get_or_create(&ProviderReasonLabel {
+                                provider: "yapily".to_string(),
+                                reason: "token_rejected".to_string(),
+                            })
+                            .inc();
+                    }
+                }
+                crate::client::YapilyError::ConsentTypeInvalid { .. } => {}
+                // Handled above via early return; arm kept for exhaustiveness.
+                crate::client::YapilyError::UnsupportedAccount { .. } => {}
+            }
+            if let Some(class) = yapily_error_status_class(&e) {
+                self.metrics
+                    .provider_api_errors_total
+                    .get_or_create(&ProviderErrorLabel {
+                        provider: "yapily".to_string(),
+                        operation: "load_batch".to_string(),
+                        status_class: class.to_string(),
+                    })
+                    .inc();
+            }
+            match e {
+                crate::client::YapilyError::NotFound { .. } => DomainError::ConsentNotFound {
+                    consent_id: consent_id.to_string(),
+                },
+                crate::client::YapilyError::Api { message, .. }
+                | crate::client::YapilyError::ConsentTypeInvalid { message }
+                | crate::client::YapilyError::UnsupportedAccount { message } => {
+                    DomainError::ProviderError { message }
+                }
+            }
+        })?;
 
         let returned_count = result.transactions.len() as u32;
         let next_offset = offset + returned_count;
@@ -1100,7 +1142,8 @@ impl AccountIntegration for YapilyIntegration {
                         DomainError::ProviderError { message }
                     }
                     crate::client::YapilyError::Api { message, .. }
-                    | crate::client::YapilyError::ConsentTypeInvalid { message } => {
+                    | crate::client::YapilyError::ConsentTypeInvalid { message }
+                    | crate::client::YapilyError::UnsupportedAccount { message } => {
                         DomainError::ProviderError { message }
                     }
                 }
@@ -1124,6 +1167,28 @@ impl AccountIntegration for YapilyIntegration {
         // returned list; downstream code tolerates missing bank identifiers.
         let accounts: Vec<Account> = yapily_accounts
             .iter()
+            .filter(|a| {
+                // Drop account types configured as unsupported (no transactions),
+                // so they never reach transaction loading.
+                match a
+                    .account_type
+                    .as_ref()
+                    .and_then(crate::client::account_type_code)
+                {
+                    Some(code) if self.unsupported_account_types.contains(&code) => {
+                        warn!(account_id = %a.id, account_type = %code, "Filtering unsupported account type");
+                        self.metrics
+                            .provider_accounts_filtered_total
+                            .get_or_create(&ProviderAccountTypeLabel {
+                                provider: "yapily".to_string(),
+                                account_type: code,
+                            })
+                            .inc();
+                        false
+                    }
+                    _ => true,
+                }
+            })
             .inspect(|a| {
                 if !has_extractable_bank_code(a) {
                     warn!(
@@ -1148,6 +1213,7 @@ fn yapily_error_status_class(err: &crate::client::YapilyError) -> Option<&'stati
     match err {
         crate::client::YapilyError::NotFound { .. } => Some("4xx"),
         crate::client::YapilyError::ConsentTypeInvalid { .. } => Some("4xx"),
+        crate::client::YapilyError::UnsupportedAccount { .. } => Some("4xx"),
         crate::client::YapilyError::Api {
             http_status: Some(s),
             ..
@@ -1346,6 +1412,19 @@ mod tests {
         Arc<ConsentServiceOrchestrator<YapilyIntegration, ConsentStoreKv<InMemoryNamespace>>>,
         Arc<ConsentStoreKv<InMemoryNamespace>>,
     ) {
+        setup_with_unsupported_types(server, institutions, HashSet::new()).await
+    }
+
+    /// Like [`setup`], but with a configured unsupported-account-type denylist.
+    async fn setup_with_unsupported_types(
+        server: &MockServer,
+        institutions: HashMap<String, InstitutionEntry>,
+        unsupported_account_types: HashSet<String>,
+    ) -> (
+        Arc<YapilyIntegration>,
+        Arc<ConsentServiceOrchestrator<YapilyIntegration, ConsentStoreKv<InMemoryNamespace>>>,
+        Arc<ConsentStoreKv<InMemoryNamespace>>,
+    ) {
         let client = Arc::new(YapilyClient::new_without_auth(&server.uri()));
         let mapping = Arc::new(InstitutionMapping::new(institutions));
         let backend = InMemoryBackend::open(&[
@@ -1365,6 +1444,7 @@ mod tests {
             mapping,
             callback_url,
             MutabilityConfig::default(),
+            unsupported_account_types,
             metrics.clone(),
             BankIdentifierScheme::Dbc,
         ));
@@ -2236,6 +2316,53 @@ mod tests {
         // downstream processing can continue (it just won't have a bank code).
         assert_eq!(accounts[1].id, "acc-002");
         assert_eq!(accounts[1].name, Some("Savings".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_list_accounts_filters_unsupported_type() {
+        let server = MockServer::start().await;
+        let denylist: HashSet<String> = ["LOAN".to_string()].into_iter().collect();
+        let (integration, _consent_service, _store) =
+            setup_with_unsupported_types(&server, test_institutions(), denylist).await;
+
+        let consent_token = "token-filter";
+
+        mock_list_accounts(
+            &server,
+            consent_token,
+            json!({
+                "meta": { "count": 2 },
+                "data": [
+                    {
+                        "id": "acc-current",
+                        "nickname": "Current",
+                        "accountType": "CURRENT",
+                        "accountIdentifications": [
+                            { "type": "IBAN", "identification": "GB29NWBK60161331926819" }
+                        ]
+                    },
+                    {
+                        "id": "acc-loan",
+                        "nickname": "Loan",
+                        "accountType": "LOAN",
+                        "accountIdentifications": [
+                            { "type": "IBAN", "identification": "GB29NWBK60161331926819" }
+                        ]
+                    }
+                ],
+                "links": {},
+                "forwardedData": [],
+                "raw": []
+            }),
+        )
+        .await;
+
+        let accounts = integration.list_accounts(consent_token).await.unwrap();
+
+        // LOAN is denylisted and filtered out; CURRENT (and types not in the
+        // denylist) remain.
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, "acc-current");
     }
 
     #[tokio::test]

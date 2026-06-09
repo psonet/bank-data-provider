@@ -171,6 +171,10 @@ pub struct YapilyConfig {
     #[serde(default)]
     pub mutability: MutabilityConfig,
 
+    /// Account handling configuration (unsupported account-type denylist).
+    #[serde(default)]
+    pub accounts: AccountsConfig,
+
     /// Consent extension configuration (PSD2 SCA recency validation).
     ///
     /// # HOCON
@@ -327,6 +331,59 @@ impl Default for MutabilityConfig {
     }
 }
 
+// ── Accounts config ────────────────────────────────────────────────────
+
+/// Configuration for account handling.
+///
+/// Holds the denylist of Yapily `accountType` values that carry no
+/// transactions and should be filtered out of `list_accounts` (so they
+/// never reach transaction loading). Values are the Yapily API codes in
+/// SCREAMING_SNAKE form (see
+/// <https://docs.yapily.com/api-reference/financial-data/get-account#response-data-account-type>).
+///
+/// The list is intentionally a free-form `Vec<String>`: new types can be
+/// added from production alerts without a code change, and unknown/typo'd
+/// values simply never match (the account stays visible and keeps alerting).
+///
+/// # HOCON
+///
+/// ```hocon
+/// accounts {
+///     unsupported_types = ["LOAN", "MORTGAGE", "MONEY_MARKET"]
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccountsConfig {
+    /// Yapily `accountType` codes to treat as unsupported and filter out.
+    ///
+    /// Defaults to lending/deposit/investment products that obviously hold
+    /// no spending. Override per environment to broaden or narrow the set.
+    #[serde(default = "default_unsupported_account_types")]
+    pub unsupported_types: Vec<String>,
+}
+
+impl Default for AccountsConfig {
+    fn default() -> Self {
+        Self {
+            unsupported_types: default_unsupported_account_types(),
+        }
+    }
+}
+
+fn default_unsupported_account_types() -> Vec<String> {
+    [
+        "LOAN",
+        "MORTGAGE",
+        "MARGINAL_LENDING",
+        "MONEY_MARKET",
+        "OVERNIGHT_DEPOSIT",
+        "LIMITED_LIQUIDITY_SAVINGS_ACCOUNT",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect()
+}
+
 // ── Commitment config ─────────────────────────────────────────────────
 
 /// Configuration for the commitment tree.
@@ -451,6 +508,7 @@ impl std::fmt::Debug for YapilyConfig {
             .field("callback_listen_address", &self.callback_listen_address)
             .field("callback_url", &self.callback_url)
             .field("mutability", &self.mutability)
+            .field("accounts", &self.accounts)
             .field("institutions", &self.institutions)
             .finish()
     }
@@ -485,6 +543,7 @@ mod tests {
             callback_listen_address: default_callback_address(),
             callback_url: "https://example.com/callback".to_string(),
             mutability: MutabilityConfig::default(),
+            accounts: AccountsConfig::default(),
             institutions: HashMap::new(),
             bank_identifier_scheme: BankIdentifierScheme::Dbc,
         };
@@ -622,9 +681,41 @@ mod tests {
         assert_eq!(config.callback_listen_address, "0.0.0.0:8082");
         assert_eq!(config.mutability.strategy, MutabilityStrategy::PendingOnly);
         assert_eq!(config.mutability.immutable_after_days, 15);
+        // `accounts` omitted above → conservative default seed applies.
+        assert_eq!(
+            config.accounts.unsupported_types,
+            default_unsupported_account_types()
+        );
         assert_eq!(config.institutions.len(), 1);
         let bank = config.institutions.get("my-bank").unwrap();
         assert_eq!(bank.institution_id, "modelo-sandbox");
         assert_eq!(bank.country_code, "GB");
+    }
+
+    #[test]
+    fn test_accounts_unsupported_types_override() {
+        let hocon_str = r#"
+            yapily {
+                api_key = "k"
+                api_secret = "s"
+                callback_url = "https://example.com/callback"
+                bank_identifier_scheme = "bic"
+
+                accounts {
+                    unsupported_types = ["LOAN", "SAVINGS"]
+                }
+            }
+        "#;
+
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(hocon_str)
+            .expect("failed to parse HOCON")
+            .resolve()
+            .expect("failed to resolve config");
+
+        assert_eq!(
+            root.yapily.accounts.unsupported_types,
+            vec!["LOAN".to_string(), "SAVINGS".to_string()]
+        );
     }
 }

@@ -235,6 +235,7 @@ async fn main() {
         institution_mapping,
         config.callback_url.clone(),
         config.mutability.clone(),
+        config.accounts.unsupported_types.iter().cloned().collect(),
         Arc::clone(&metrics),
         config.bank_identifier_scheme,
     ));

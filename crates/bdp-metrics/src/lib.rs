@@ -53,7 +53,7 @@ pub mod server;
 
 pub use config::ManagementConfig;
 pub use metrics::{
-    ChangeTypeLabel, Metrics, OutcomeLabel, ProviderErrorLabel, ProviderOpLabel,
-    ProviderReasonLabel, ReasonLabel,
+    ChangeTypeLabel, Metrics, OutcomeLabel, ProviderAccountTypeLabel, ProviderErrorLabel,
+    ProviderOpLabel, ProviderReasonLabel, ReasonLabel,
 };
 pub use server::start_management_server;
