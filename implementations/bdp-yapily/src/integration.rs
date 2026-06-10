@@ -290,18 +290,13 @@ impl YapilyIntegration {
             }
         }
 
-        // A refresh that lands in Error is encapsulated as a generic provider
-        // error so the consent always carries a code (matching the webhook path).
-        let error_code = match status {
-            ConsentRecordStatus::Error => Some(ConsentErrorCode::ProviderError),
-            _ => None,
-        };
-
         Ok(ConsentRefreshResult {
+            // A refresh that lands in Error is encapsulated as a generic provider
+            // error so the consent always carries a code (matching the webhook path).
+            error_code: ConsentErrorCode::from_status(&status),
             status,
             provider_data: updated_data,
             error_detail,
-            error_code,
             expires_at: None,
         })
     }
@@ -353,18 +348,13 @@ impl YapilyIntegration {
             updated_data.consent_token = Some(token);
         }
 
-        // A refresh that lands in Error is encapsulated as a generic provider
-        // error so the consent always carries a code (matching the webhook path).
-        let error_code = match status {
-            ConsentRecordStatus::Error => Some(ConsentErrorCode::ProviderError),
-            _ => None,
-        };
-
         Ok(ConsentRefreshResult {
+            // A refresh that lands in Error is encapsulated as a generic provider
+            // error so the consent always carries a code (matching the webhook path).
+            error_code: ConsentErrorCode::from_status(&status),
             status,
             provider_data: updated_data,
             error_detail,
-            error_code,
             expires_at: consent_details.expires_at,
         })
     }

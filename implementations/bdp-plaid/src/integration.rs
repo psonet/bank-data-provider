@@ -405,20 +405,15 @@ impl ConsentIntegration for PlaidIntegration {
                         ),
                     };
 
-                    // Encapsulate ITEM errors as a generic provider error so an
-                    // Error consent always carries a code, matching the webhook
-                    // path. ITEM_LOGIN_REQUIRED maps to ReauthorizationRequired
-                    // (not Error), so it keeps no error code.
-                    let error_code = match status {
-                        ConsentRecordStatus::Error => Some(ConsentErrorCode::ProviderError),
-                        _ => None,
-                    };
-
                     Ok(ConsentRefreshResult {
+                        // ITEM errors are encapsulated as a generic provider error
+                        // so an Error consent always carries a code (matching the
+                        // webhook path); ITEM_LOGIN_REQUIRED is Reauthorization-
+                        // Required, not Error, so it keeps none.
+                        error_code: ConsentErrorCode::from_status(&status),
                         status,
                         provider_data,
                         error_detail: Some(detail),
-                        error_code,
                         expires_at: None,
                     })
                 }

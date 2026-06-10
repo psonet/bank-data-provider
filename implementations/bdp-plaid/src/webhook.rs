@@ -490,14 +490,9 @@ where
 
         record.status = new_status.clone();
         record.error_detail = error_detail.clone();
-        // Only the ITEM_ERROR (non-reauth) path becomes `Error`. Plaid ITEM
-        // errors are provider/bank-side faults, mapped conservatively to
-        // `ProviderError`; reauth/expired/revoked carry no error code.
-        record.error_code = if new_status == ConsentRecordStatus::Error {
-            Some(ConsentErrorCode::ProviderError)
-        } else {
-            None
-        };
+        // Plaid ITEM errors that land in `Error` are provider/bank-side faults
+        // (mapped to the generic ProviderError); reauth/expired/revoked carry none.
+        record.error_code = ConsentErrorCode::from_status(&new_status);
         record.updated_at = Utc::now();
         self.store.update(record).await?;
 
