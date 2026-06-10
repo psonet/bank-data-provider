@@ -22,7 +22,8 @@ use crate::cursor::CursorState;
 use crate::{api_to_domain, YapilyBatchInfo, PAGE_LIMIT};
 use bdp_core::account::Account;
 use bdp_core::consent::{
-    ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult, ConsentRefreshResult,
+    ConsentErrorCode, ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult,
+    ConsentRefreshResult,
 };
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
 use bdp_core::integration::processing_version::ProcessingVersion;
@@ -289,10 +290,18 @@ impl YapilyIntegration {
             }
         }
 
+        // A refresh that lands in Error is encapsulated as a generic provider
+        // error so the consent always carries a code (matching the webhook path).
+        let error_code = match status {
+            ConsentRecordStatus::Error => Some(ConsentErrorCode::ProviderError),
+            _ => None,
+        };
+
         Ok(ConsentRefreshResult {
             status,
             provider_data: updated_data,
             error_detail,
+            error_code,
             expires_at: None,
         })
     }
@@ -344,10 +353,18 @@ impl YapilyIntegration {
             updated_data.consent_token = Some(token);
         }
 
+        // A refresh that lands in Error is encapsulated as a generic provider
+        // error so the consent always carries a code (matching the webhook path).
+        let error_code = match status {
+            ConsentRecordStatus::Error => Some(ConsentErrorCode::ProviderError),
+            _ => None,
+        };
+
         Ok(ConsentRefreshResult {
             status,
             provider_data: updated_data,
             error_detail,
+            error_code,
             expires_at: consent_details.expires_at,
         })
     }
@@ -1514,6 +1531,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: Some(Utc::now() + chrono::Duration::seconds(300)),
             provider_ref: None,
+            error_code: None,
         };
         store.save(existing).await.unwrap();
 
@@ -1563,6 +1581,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: Some(Utc::now() - chrono::Duration::seconds(60)),
             provider_ref: Some("old-request-id".to_string()),
+            error_code: None,
         };
         store.save(existing).await.unwrap();
 
@@ -1629,6 +1648,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(existing).await.unwrap();
 
@@ -1690,6 +1710,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(record).await.unwrap();
 
@@ -1814,6 +1835,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(record).await.unwrap();
 
@@ -1860,6 +1882,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(record).await.unwrap();
 
@@ -2356,6 +2379,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(record).await.unwrap();
 
@@ -2405,6 +2429,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(record).await.unwrap();
 
@@ -2459,6 +2484,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(record).await.unwrap();
 
@@ -2521,6 +2547,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(record).await.unwrap();
 
@@ -2581,6 +2608,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(record).await.unwrap();
 
@@ -2634,6 +2662,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         };
         store.save(record).await.unwrap();
 
@@ -2736,6 +2765,7 @@ mod tests {
             expires_at: None,
             authorization_url_expires_at: None,
             provider_ref: None,
+            error_code: None,
         }
     }
 

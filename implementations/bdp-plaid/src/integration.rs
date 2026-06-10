@@ -20,7 +20,7 @@ use bdp_metrics::{Metrics, ProviderErrorLabel, ProviderOpLabel, ProviderReasonLa
 use bdp_integration::account::Account;
 use bdp_integration::bank_identifier::BankIdentifierScheme;
 use bdp_integration::consent::{
-    ConsentExtendResult, ConsentFeature, ConsentInitResult, ConsentRecordStatus,
+    ConsentErrorCode, ConsentExtendResult, ConsentFeature, ConsentInitResult, ConsentRecordStatus,
     ConsentRecoverResult, ConsentRefreshResult,
 };
 use bdp_integration::error::DomainError;
@@ -364,6 +364,7 @@ impl ConsentIntegration for PlaidIntegration {
                     status: ConsentRecordStatus::AwaitingAuthorization,
                     provider_data,
                     error_detail: None,
+                    error_code: None,
                     expires_at: None,
                 });
             };
@@ -378,6 +379,7 @@ impl ConsentIntegration for PlaidIntegration {
                     status: ConsentRecordStatus::Authorized,
                     provider_data,
                     error_detail: None,
+                    error_code: None,
                     expires_at: response.item.consent_expiration_time,
                 }),
                 Some(err) => {
@@ -403,10 +405,20 @@ impl ConsentIntegration for PlaidIntegration {
                         ),
                     };
 
+                    // Encapsulate ITEM errors as a generic provider error so an
+                    // Error consent always carries a code, matching the webhook
+                    // path. ITEM_LOGIN_REQUIRED maps to ReauthorizationRequired
+                    // (not Error), so it keeps no error code.
+                    let error_code = match status {
+                        ConsentRecordStatus::Error => Some(ConsentErrorCode::ProviderError),
+                        _ => None,
+                    };
+
                     Ok(ConsentRefreshResult {
                         status,
                         provider_data,
                         error_detail: Some(detail),
+                        error_code,
                         expires_at: None,
                     })
                 }

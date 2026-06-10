@@ -59,6 +59,7 @@ pub enum ConsentFeature {
 /// UPPER_SNAKE_CASE string; new variants are appended and clients should
 /// treat unknown values as [`ConsentErrorCode::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ConsentErrorCode {
     Unspecified,
     Unknown,
@@ -184,6 +185,8 @@ pub struct ConsentRefreshResult<D> {
     pub provider_data: D,
     /// Optional error detail if the provider reports an error state.
     pub error_detail: Option<String>,
+    /// Optional error classification if the provider reports an error state.
+    pub error_code: Option<ConsentErrorCode>,
     /// Consent expiration timestamp, if known.
     pub expires_at: Option<DateTime<Utc>>,
 }
@@ -277,6 +280,13 @@ pub struct ConsentRecord<D: Clone> {
     /// `None` for legacy consents that predate multi-scheme support.
     #[cfg_attr(feature = "serde", serde(default))]
     pub bank_identifier_scheme: Option<BankIdentifierScheme>,
+    /// Error classification, populated when `status` transitions to `Error`.
+    /// Surfaces as the gRPC `ConsentIntegrationDetails.error_code`.
+    /// Legacy records without this field deserialize to `None`.
+    /// MUST remain last — bincode is positional, so appending new fields at
+    /// the end preserves backward compatibility with old records.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub error_code: Option<ConsentErrorCode>,
 }
 
 // ── ConsentOperations trait ─────────────────────────────────────────────────

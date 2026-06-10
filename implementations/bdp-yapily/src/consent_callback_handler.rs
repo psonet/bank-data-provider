@@ -258,12 +258,9 @@ where
                     if rec.status == ConsentRecordStatus::AwaitingAuthorization {
                         rec.status = ConsentRecordStatus::Error;
                         rec.error_detail = Some(error_detail);
-                        // TODO: also persist the BDP ConsentErrorCode on the
-                        // record so the gRPC ConsentIntegrationDetails.error_code
-                        // field surfaces it for refetch. Today the field is
-                        // unused (record_to_consent_info hard-codes None);
-                        // wiring it needs a bincode/serde migration on
-                        // ConsentRecord and lands separately.
+                        // Persist the classified code so the gRPC
+                        // ConsentIntegrationDetails.error_code surfaces it on refetch.
+                        rec.error_code = Some(code);
                         rec.updated_at = Utc::now();
                         self.store.update(rec).await?;
                     }
@@ -485,6 +482,7 @@ mod tests {
             bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            error_code: None,
         }
     }
 
@@ -584,6 +582,7 @@ mod tests {
         let updated: ConsentRecord<YapilyProviderData> =
             store.get_by_id("consent-err").await.unwrap().unwrap();
         assert_eq!(updated.status, ConsentRecordStatus::Error);
+        assert_eq!(updated.error_code, Some(ConsentErrorCode::UserCancelled));
         let detail = updated.error_detail.expect("error_detail set");
         assert!(detail.contains("user"), "got: {detail}");
         assert!(detail.contains("access_denied"), "got: {detail}");

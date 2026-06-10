@@ -406,6 +406,7 @@ where
         let mut updated = record.clone();
         updated.status = ConsentRecordStatus::Error;
         updated.error_detail = Some("user_cancelled".to_string());
+        updated.error_code = Some(ConsentErrorCode::UserCancelled);
         updated.updated_at = Utc::now();
         // Propagate store failures as HTTP 500 — matches Plaid
         // (`consent_callback_handler.rs` happy path) and Yapily (both happy

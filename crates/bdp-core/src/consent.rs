@@ -168,7 +168,7 @@ fn record_to_consent_info<D: Clone>(record: &ConsentRecord<D>) -> ConsentInfo {
         bank_id: record.bank_id.clone(),
         installation_id: record.installation_id.clone(),
         status: record_status_to_domain(&record.status),
-        error_code: None,
+        error_code: record.error_code,
         error_detail: record.error_detail.clone(),
         last_successful_transactions_update: None,
         last_failed_transactions_update: None,
@@ -259,6 +259,7 @@ where
             bank_identifier_scheme: init_result.bank_identifier_scheme,
             created_at: now,
             updated_at: now,
+            error_code: None,
         };
 
         self.store.save(record).await?;
@@ -327,6 +328,7 @@ where
                         record.status = refresh.status;
                         record.provider_data = refresh.provider_data;
                         record.error_detail = refresh.error_detail;
+                        record.error_code = refresh.error_code;
                         if refresh.expires_at.is_some() {
                             record.expires_at = refresh.expires_at;
                         }
@@ -336,6 +338,7 @@ where
                         // Status matches but provider data may have changed (e.g. token refresh)
                         record.provider_data = refresh.provider_data;
                         record.error_detail = refresh.error_detail;
+                        record.error_code = refresh.error_code;
                         if refresh.expires_at.is_some() {
                             record.expires_at = refresh.expires_at;
                         }
@@ -353,6 +356,8 @@ where
                     );
                     record.status = ConsentRecordStatus::ReauthorizationRequired;
                     record.error_detail = Some(err.to_string());
+                    // Reauthorization is not an Error state; clear any stale code.
+                    record.error_code = None;
                     record.updated_at = Utc::now();
                     self.store.update(record.clone()).await?;
                 }
@@ -940,6 +945,7 @@ mod tests {
             bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            error_code: None,
         }
     }
 
@@ -1292,11 +1298,39 @@ mod tests {
             bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            error_code: None,
         };
         let info = record_to_consent_info(&record);
         assert_eq!(info.consent_id, "c-1");
         assert_eq!(info.status, ConsentStatus::ReauthorizationRequired);
         assert_eq!(info.error_detail, Some("login required".to_string()));
+    }
+
+    #[test]
+    fn test_record_to_consent_info_surfaces_error_code() {
+        // A persisted error code must flow through to the ConsentInfo so the
+        // gRPC ConsentIntegrationDetails.error_code is populated on refetch.
+        let record = ConsentRecord {
+            consent_id: "c-2".to_string(),
+            bank_id: "TESTBANK".to_string(),
+            installation_id: "inst-1".to_string(),
+            status: ConsentRecordStatus::Error,
+            redirect_url: "https://example.com".to_string(),
+            error_detail: Some("bank declined".to_string()),
+            provider_data: (),
+            features: vec![],
+            expires_at: None,
+            authorization_url_expires_at: None,
+            provider_ref: None,
+            processing_version: Default::default(),
+            bank_identifier_scheme: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            error_code: Some(ConsentErrorCode::BankRejected),
+        };
+        let info = record_to_consent_info(&record);
+        assert_eq!(info.status, ConsentStatus::Error);
+        assert_eq!(info.error_code, Some(ConsentErrorCode::BankRejected));
     }
 
     // ── Mock implementations for testing the orchestrator ────────────────
@@ -1552,6 +1586,7 @@ mod tests {
             bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            error_code: None,
         }
     }
 
@@ -1709,6 +1744,7 @@ mod tests {
             status: ConsentRecordStatus::Expired,
             provider_data: TestProviderData { token: None },
             error_detail: Some("token expired".to_string()),
+            error_code: None,
             expires_at: None,
         };
         let store = Arc::new(MockStore::with_record(record));
@@ -1731,12 +1767,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_consent_force_refresh_persists_error_code() {
+        // A provider that reports an Error status with an error_code must have
+        // that code both returned in the ConsentInfo and persisted on the record.
+        let record = make_record(ConsentRecordStatus::Authorized);
+        let refresh = ConsentRefreshResult {
+            status: ConsentRecordStatus::Error,
+            provider_data: TestProviderData { token: None },
+            error_detail: Some("provider rejected".to_string()),
+            error_code: Some(ConsentErrorCode::ProviderError),
+            expires_at: None,
+        };
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_refresh(refresh)),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let info = service.get_consent("c-1", true).await.unwrap();
+
+        // Returned ConsentInfo should surface the error status and code.
+        assert_eq!(info.status, ConsentStatus::Error);
+        assert_eq!(info.error_code, Some(ConsentErrorCode::ProviderError));
+
+        // Store should have persisted the error_code.
+        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(stored.error_code, Some(ConsentErrorCode::ProviderError));
+    }
+
+    #[tokio::test]
     async fn test_get_consent_force_refresh_same_status_updates_store() {
         let record = make_record(ConsentRecordStatus::Authorized);
         let refresh = ConsentRefreshResult {
             status: ConsentRecordStatus::Authorized,
             provider_data: TestProviderData { token: None },
             error_detail: None,
+            error_code: None,
             expires_at: None,
         };
         let store = Arc::new(MockStore::with_record(record));
@@ -1767,6 +1835,7 @@ mod tests {
             status: ConsentRecordStatus::Authorized,
             provider_data: TestProviderData { token: None },
             error_detail: None,
+            error_code: None,
             expires_at: None,
         };
         let store = Arc::new(MockStore::with_record(record));
@@ -1798,6 +1867,7 @@ mod tests {
             status: ConsentRecordStatus::Authorized,
             provider_data: TestProviderData { token: None },
             error_detail: None,
+            error_code: None,
             expires_at: Some(new_expiry),
         };
         let store = Arc::new(MockStore::with_record(record));
@@ -2004,6 +2074,7 @@ mod tests {
                 bank_identifier_scheme: None,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
+                error_code: None,
             };
 
             let store = Arc::new(InMemoryConsentStore::new());
@@ -2058,6 +2129,7 @@ mod tests {
             bank_identifier_scheme: None,
             created_at: Utc::now() - Duration::seconds(600),
             updated_at: Utc::now() - Duration::seconds(600),
+            error_code: None,
         };
 
         let store = Arc::new(InMemoryConsentStore::new());
@@ -2113,6 +2185,7 @@ mod tests {
             bank_identifier_scheme: None,
             created_at: Utc::now() - Duration::seconds(600),
             updated_at: Utc::now() - Duration::seconds(600),
+            error_code: None,
         };
 
         let store = Arc::new(InMemoryConsentStore::new());
@@ -2168,6 +2241,7 @@ mod tests {
             bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            error_code: None,
         };
 
         let store = Arc::new(InMemoryConsentStore::new());
