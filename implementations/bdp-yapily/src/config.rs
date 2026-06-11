@@ -378,6 +378,8 @@ fn default_unsupported_account_types() -> Vec<String> {
         "MONEY_MARKET",
         "OVERNIGHT_DEPOSIT",
         "LIMITED_LIQUIDITY_SAVINGS_ACCOUNT",
+        // Non-spending savings products (incl. Monzo "Pots", reported as SAVINGS).
+        "SAVINGS",
     ]
     .iter()
     .map(ToString::to_string)
@@ -717,5 +719,12 @@ mod tests {
             root.yapily.accounts.unsupported_types,
             vec!["LOAN".to_string(), "SAVINGS".to_string()]
         );
+    }
+
+    #[test]
+    fn test_default_unsupported_types_includes_savings() {
+        // Monzo "Pots" are reported by Yapily as accountType SAVINGS; they carry
+        // no spending and must be filtered out of list_accounts by default.
+        assert!(default_unsupported_account_types().contains(&"SAVINGS".to_string()));
     }
 }
