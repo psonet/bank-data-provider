@@ -43,11 +43,10 @@ pub enum YapilyError {
         http_status: Option<u16>,
     },
     /// The institution cannot serve transactions for the selected account
-    /// (Yapily responds with HTTP 400 and `error.source == "USER"`, e.g. a
-    /// Monzo "Pot"). Generic across providers/banks: it signals the user
-    /// picked an account the bank won't serve, not a transient fault. The
-    /// integration layer treats it as an empty, finished batch rather than
-    /// failing the whole load.
+    /// (Yapily HTTP 400 with `error.source == "USER"`). Generic across
+    /// providers: the user picked an account the bank won't serve, not a
+    /// transient fault. The integration layer treats it as an empty,
+    /// finished batch rather than failing the whole load.
     #[error("{message}")]
     UnsupportedAccount { message: String },
 }
@@ -360,7 +359,7 @@ impl YapilyClient {
                     };
                 }
                 // A 400 sourced to the user means the institution cannot serve
-                // transactions for the selected account (e.g. a Monzo "Pot").
+                // transactions for the selected account.
                 if e.status() == Some(reqwest::StatusCode::BAD_REQUEST)
                     && yapily_error_source(&e).as_deref() == Some("USER")
                 {

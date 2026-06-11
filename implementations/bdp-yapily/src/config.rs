@@ -352,36 +352,14 @@ impl Default for MutabilityConfig {
 ///     unsupported_types = ["LOAN", "MORTGAGE", "MONEY_MARKET"]
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct AccountsConfig {
-    /// Yapily `accountType` codes to treat as unsupported and filter out.
+    /// Yapily `accountType` codes to filter out of `list_accounts`.
     ///
-    /// Defaults to lending/deposit/investment products that obviously hold
-    /// no spending. Override per environment to broaden or narrow the set.
-    #[serde(default = "default_unsupported_account_types")]
+    /// Empty here on purpose: the shipped denylist lives solely in the
+    /// embedded `default.conf` (single source of truth), not in code.
+    #[serde(default)]
     pub unsupported_types: Vec<String>,
-}
-
-impl Default for AccountsConfig {
-    fn default() -> Self {
-        Self {
-            unsupported_types: default_unsupported_account_types(),
-        }
-    }
-}
-
-fn default_unsupported_account_types() -> Vec<String> {
-    [
-        "LOAN",
-        "MORTGAGE",
-        "MARGINAL_LENDING",
-        "MONEY_MARKET",
-        "OVERNIGHT_DEPOSIT",
-        "LIMITED_LIQUIDITY_SAVINGS_ACCOUNT",
-    ]
-    .iter()
-    .map(ToString::to_string)
-    .collect()
 }
 
 // ── Commitment config ─────────────────────────────────────────────────
@@ -681,11 +659,8 @@ mod tests {
         assert_eq!(config.callback_listen_address, "0.0.0.0:8082");
         assert_eq!(config.mutability.strategy, MutabilityStrategy::PendingOnly);
         assert_eq!(config.mutability.immutable_after_days, 15);
-        // `accounts` omitted above → conservative default seed applies.
-        assert_eq!(
-            config.accounts.unsupported_types,
-            default_unsupported_account_types()
-        );
+        // No default.conf base is layered here, so the denylist is empty.
+        assert!(config.accounts.unsupported_types.is_empty());
         assert_eq!(config.institutions.len(), 1);
         let bank = config.institutions.get("my-bank").unwrap();
         assert_eq!(bank.institution_id, "modelo-sandbox");

@@ -892,12 +892,10 @@ impl TransactionIntegration for YapilyIntegration {
             })
             .observe(api_start.elapsed().as_secs_f64());
 
-        // An account the institution cannot serve transactions for (Yapily 400
-        // with `source == "USER"`, e.g. a Monzo "Pot") that reached here was
-        // NOT in the configured unsupported-type denylist (otherwise it would
-        // have been filtered at `list_accounts`). Surface it loudly: look up
-        // its `accountType`, log + alert with it, then let the error propagate
-        // below — so an operator can add the type to the denylist.
+        // An unsupported account reached here, so its type wasn't in the
+        // denylist (else `list_accounts` would have filtered it). Log + alert
+        // with its accountType so an operator can add it; the error still
+        // propagates below.
         if let Err(crate::client::YapilyError::UnsupportedAccount { .. }) = &list_result {
             let account_type = self
                 .client

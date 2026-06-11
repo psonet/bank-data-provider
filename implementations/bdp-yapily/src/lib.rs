@@ -978,7 +978,7 @@ mod tests {
         let account_id = "account-456";
 
         // Yapily 400 sourced to the user: the institution cannot serve
-        // transactions for this account (e.g. a Monzo "Pot").
+        // transactions for this account.
         Mock::given(method("GET"))
             .and(path(format!("/accounts/{}/transactions", account_id)))
             .respond_with(ResponseTemplate::new(400).set_body_json(json!({
@@ -987,7 +987,7 @@ mod tests {
                     "code": 400,
                     "status": "BAD_REQUEST",
                     "source": "USER",
-                    "message": "Monzo does not support transactions of AccountType Pot"
+                    "message": "The institution does not support transactions for this account type"
                 }
             })))
             .expect(1)
