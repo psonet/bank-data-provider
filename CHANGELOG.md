@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.8.0 - 2026-06-11
+#### Features
+- persist consent error code on the record - (3e8ff69) - Eduard Ruzsa
+#### Refactoring
+- address review on consent error code - (44ae8b6) - Eduard Ruzsa
+#### Miscellaneous Chores
+- add pre-commit hook to enforce rustfmt - (0ae22c7) - Eduard Ruzsa
+
+- - -
+
 ## v1.7.0 - 2026-06-09
 #### Features
 - (**yapily**) filter unsupported account types + alert on unknown ones - (a027aa8) - Eduard Ruzsa
