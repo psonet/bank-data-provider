@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.8.1 - 2026-06-11
+#### Bug Fixes
+- (**yapily**) filter SAVINGS accounts from list_accounts - (1bef54c) - Eduard Ruzsa
+#### Refactoring
+- (**yapily**) keep unsupported-types denylist only in default.conf - (2861010) - Eduard Ruzsa
+
+- - -
+
 ## v1.8.0 - 2026-06-11
 #### Features
 - persist consent error code on the record - (3e8ff69) - Eduard Ruzsa
