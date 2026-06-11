@@ -293,6 +293,7 @@ where
                 let redirect_url = Some(record.redirect_url.clone());
                 record.status = ConsentRecordStatus::Error;
                 record.error_detail = Some(error_detail.clone());
+                record.error_code = Some(ConsentErrorCode::UnsupportedInstitution);
                 record.updated_at = Utc::now();
                 self.store.update(record).await?;
 
@@ -484,6 +485,7 @@ mod tests {
             bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            error_code: None,
         }
     }
 
@@ -732,6 +734,11 @@ mod tests {
         assert!(
             updated.error_detail.is_some(),
             "error_detail should be populated"
+        );
+        assert_eq!(
+            updated.error_code,
+            Some(ConsentErrorCode::UnsupportedInstitution),
+            "error_code should classify the unsupported institution"
         );
         assert!(updated.error_detail.unwrap().contains("ins_99"));
         assert_eq!(

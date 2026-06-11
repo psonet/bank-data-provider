@@ -59,6 +59,7 @@ pub enum ConsentFeature {
 /// UPPER_SNAKE_CASE string; new variants are appended and clients should
 /// treat unknown values as [`ConsentErrorCode::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ConsentErrorCode {
     Unspecified,
     Unknown,
@@ -97,6 +98,17 @@ impl ConsentErrorCode {
             Self::BankRejected => "BANK_REJECTED",
             Self::BankUnavailable => "BANK_UNAVAILABLE",
             Self::UnsupportedInstitution => "UNSUPPORTED_INSTITUTION",
+        }
+    }
+
+    /// Default error code for a consent status that carries no more specific
+    /// classification: an `Error` consent gets the generic `ProviderError`;
+    /// any other status has none. Callers with a more specific code (e.g.
+    /// callback handlers) set it directly.
+    pub fn from_status(status: &ConsentRecordStatus) -> Option<ConsentErrorCode> {
+        match status {
+            ConsentRecordStatus::Error => Some(ConsentErrorCode::ProviderError),
+            _ => None,
         }
     }
 }
@@ -184,6 +196,8 @@ pub struct ConsentRefreshResult<D> {
     pub provider_data: D,
     /// Optional error detail if the provider reports an error state.
     pub error_detail: Option<String>,
+    /// Optional error classification if the provider reports an error state.
+    pub error_code: Option<ConsentErrorCode>,
     /// Consent expiration timestamp, if known.
     pub expires_at: Option<DateTime<Utc>>,
 }
@@ -277,6 +291,14 @@ pub struct ConsentRecord<D: Clone> {
     /// `None` for legacy consents that predate multi-scheme support.
     #[cfg_attr(feature = "serde", serde(default))]
     pub bank_identifier_scheme: Option<BankIdentifierScheme>,
+    /// Error classification, populated when `status` transitions to `Error`.
+    /// Surfaces as the gRPC `ConsentIntegrationDetails.error_code`.
+    /// Back-compat is handled by the storage layer (bdp-store): bincode is not
+    /// self-describing, so appending this field does NOT keep older records
+    /// readable on its own — they are decoded via dedicated legacy readers and
+    /// re-stamped. Do not rely on append-only field addition for compatibility.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub error_code: Option<ConsentErrorCode>,
 }
 
 // ── ConsentOperations trait ─────────────────────────────────────────────────

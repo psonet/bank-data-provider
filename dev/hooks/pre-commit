@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Pre-commit hook: enforce rustfmt formatting across the workspace.
+# Active via `git config core.hooksPath dev/hooks` (already set for this repo).
+set -euo pipefail
+
+# Run from the repo root so cargo finds the workspace Cargo.toml regardless
+# of where the commit was invoked.
+cd "$(git rev-parse --show-toplevel)"
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-commit: cargo not found on PATH; skipping rustfmt check." >&2
+    exit 0
+fi
+
+if ! cargo fmt --all -- --check; then
+    echo >&2
+    echo "pre-commit: Rust code is not formatted. Run:" >&2
+    echo "    cargo fmt --all" >&2
+    echo "then stage the changes and commit again." >&2
+    exit 1
+fi

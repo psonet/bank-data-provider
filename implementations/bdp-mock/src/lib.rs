@@ -238,6 +238,7 @@ impl ConsentIntegration for MockIntegration {
                 status: ConsentRecordStatus::AwaitingAuthorization,
                 provider_data: provider_data.clone(),
                 error_detail: None,
+                error_code: None,
                 expires_at: None,
             });
         }
@@ -249,6 +250,7 @@ impl ConsentIntegration for MockIntegration {
                     status: ConsentRecordStatus::Authorized,
                     provider_data: provider_data.clone(),
                     error_detail: None,
+                    error_code: None,
                     expires_at: None,
                 });
             }
@@ -265,6 +267,7 @@ impl ConsentIntegration for MockIntegration {
                 status: ConsentRecordStatus::Revoked,
                 provider_data: provider_data.clone(),
                 error_detail: None,
+                error_code: None,
                 expires_at: None,
             });
         }
@@ -287,6 +290,7 @@ impl ConsentIntegration for MockIntegration {
             status,
             provider_data: provider_data.clone(),
             error_detail: None,
+            error_code: None,
             expires_at,
         })
     }

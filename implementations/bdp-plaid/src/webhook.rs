@@ -32,7 +32,7 @@ use volo_http::server::route::{post, Router};
 use volo_http::server::IntoResponse;
 use volo_http::utils::Extension;
 
-use bdp_core::consent::ConsentRecordStatus;
+use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
 use bdp_core::ConsentStore;
 use bdp_integration::error::DomainError;
 
@@ -490,6 +490,9 @@ where
 
         record.status = new_status.clone();
         record.error_detail = error_detail.clone();
+        // Plaid ITEM errors that land in `Error` are provider/bank-side faults
+        // (mapped to the generic ProviderError); reauth/expired/revoked carry none.
+        record.error_code = ConsentErrorCode::from_status(&new_status);
         record.updated_at = Utc::now();
         self.store.update(record).await?;
 
@@ -691,6 +694,7 @@ mod tests {
             bank_identifier_scheme: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            error_code: None,
         }
     }
 
@@ -1164,6 +1168,7 @@ mod tests {
             store.get_by_id("consent-err").await.unwrap().unwrap();
         assert_eq!(updated.status, ConsentRecordStatus::Error);
         assert!(updated.error_detail.is_some());
+        assert_eq!(updated.error_code, Some(ConsentErrorCode::ProviderError));
     }
 
     #[tokio::test]
