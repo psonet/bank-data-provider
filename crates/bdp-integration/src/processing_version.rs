@@ -23,28 +23,29 @@ use std::fmt;
 /// Old and new versions coexist indefinitely — no migration required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u16)]
 pub enum ProcessingVersion {
-    /// Legacy processing. Empty bank identifier, original hash format.
+    /// 0. Legacy processing. Empty bank identifier, original hash format.
+    Legacy,
+    /// 1. Bank identifier populated, `{scheme}:{value}` in the content hash.
     #[default]
-    V0,
-    /// Bank identifier populated, `{scheme}:{value}` in content hash.
-    V1,
+    WithBankIdentifierScheme,
 }
 
 impl ProcessingVersion {
     pub fn current() -> Self {
-        Self::V1
+        Self::WithBankIdentifierScheme
     }
     pub fn previous() -> Self {
-        Self::V0
+        Self::Legacy
     }
 }
 
 impl fmt::Display for ProcessingVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::V0 => f.write_str("v0"),
-            Self::V1 => f.write_str("v1"),
+            Self::Legacy => f.write_str("Legacy"),
+            Self::WithBankIdentifierScheme => f.write_str("WithBankIdentifierScheme"),
         }
     }
 }
@@ -54,13 +55,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_is_v0() {
-        assert_eq!(ProcessingVersion::default(), ProcessingVersion::V0);
+    fn test_default_is_latest() {
+        assert_eq!(
+            ProcessingVersion::default(),
+            ProcessingVersion::WithBankIdentifierScheme
+        );
     }
 
     #[test]
     fn test_display() {
-        assert_eq!(ProcessingVersion::V0.to_string(), "v0");
-        assert_eq!(ProcessingVersion::V1.to_string(), "v1");
+        assert_eq!(ProcessingVersion::Legacy.to_string(), "Legacy");
+        assert_eq!(
+            ProcessingVersion::WithBankIdentifierScheme.to_string(),
+            "WithBankIdentifierScheme"
+        );
     }
 }

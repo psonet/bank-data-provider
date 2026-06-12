@@ -5,8 +5,8 @@
 
 use std::future::Future;
 
-use chrono::{DateTime, Utc};
-
+use chrono::{DateTime, Duration, Utc};
+use url::Url;
 use crate::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use crate::error::DomainError;
 use crate::processing_version::ProcessingVersion;
@@ -79,6 +79,12 @@ pub enum ConsentErrorCode {
     /// Plaid-specific today, but applicable to any provider that lets
     /// the user choose the institution mid-flow.
     UnsupportedInstitution,
+}
+
+impl Default for ConsentErrorCode {
+    fn default() -> Self {
+        Self::Unspecified
+    }
 }
 
 impl ConsentErrorCode {
@@ -229,10 +235,11 @@ pub enum ConsentRecordStatus {
 
 /// Generic consent record with provider-specific extension data.
 ///
-/// Common fields (consent_id, bank_id, installation_id, etc.) are known
-/// to the core crate and used by `ConsentService`.
-/// The `provider_data` field carries whatever provider-specific state
-/// the integration needs (Yapily user UUID, consent tokens, etc.).
+/// Common fields (consent_id, bank_id, installation_id, etc.) are known to the
+/// core crate and used by `ConsentService`. The `provider_data` field carries
+/// whatever provider-specific state the integration needs (Yapily user UUID,
+/// consent tokens, etc.). Status-specific data lives in [`state`](Self::state),
+/// which encodes the consent lifecycle as a state machine.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
@@ -249,14 +256,16 @@ pub struct ConsentRecord<D: Clone> {
     pub bank_id: String,
     /// Installation identifier — opaque ID segregating consents per app installation.
     pub installation_id: String,
-    /// Current consent status.
-    pub status: ConsentRecordStatus,
+    /// When this consent was created.
+    pub created_at: DateTime<Utc>,
+    /// When this consent was last updated.
+    pub updated_at: DateTime<Utc>,
+    /// Business version of consent.
+    pub processing_version: ProcessingVersion,
+    /// Bank identifier scheme configured for this consent's deployment.
+    pub bank_identifier_scheme: BankIdentifierScheme,
     /// Redirect URL provided during initialization.
-    pub redirect_url: String,
-    /// Error detail message (populated when status is Error).
-    pub error_detail: Option<String>,
-    /// Provider-specific data (Yapily fields, Plaid fields, etc.).
-    pub provider_data: D,
+    pub redirect_url: Url,
     /// Capabilities supported by this consent.
     ///
     /// Populated from [`ConsentInitResult::features`] during initialization.
@@ -264,33 +273,71 @@ pub struct ConsentRecord<D: Clone> {
     /// deserialize to an empty vec (treat as no features supported).
     #[cfg_attr(feature = "serde", serde(default))]
     pub features: Vec<ConsentFeature>,
-    /// Consent expiration timestamp, if known.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub expires_at: Option<DateTime<Utc>>,
-    /// When the authorization URL expires. Set during initialization from
-    /// [`ConsentInitResult::authorization_url_expires_at`]. Used to allow
-    /// creating a new consent when the pending consent's URL has expired.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub authorization_url_expires_at: Option<DateTime<Utc>>,
-    /// Provider-specific reference key stored in the provider_ref index.
-    /// Populated from [`ConsentInitResult::provider_ref`] during initialization.
-    /// Stored here so the index entry can be cleaned up when the consent expires.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub provider_ref: Option<String>,
-    /// When this consent was created.
-    pub created_at: DateTime<Utc>,
-    /// When this consent was last updated.
-    pub updated_at: DateTime<Utc>,
-    /// Processing version controlling behavioral changes in the pipeline.
-    /// Legacy records without this field deserialize to `V0`.
-    /// MUST remain after `updated_at` — bincode is positional, so appending
-    /// new fields at the end preserves backward compatibility with old records.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub processing_version: ProcessingVersion,
-    /// Bank identifier scheme configured for this consent's deployment.
-    /// `None` for legacy consents that predate multi-scheme support.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub bank_identifier_scheme: Option<BankIdentifierScheme>,
+
+    pub provider_data: D,
+    pub state: ConsentRecordState,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ConsentRecordState {
+    /// Consent created, waiting for user to complete bank authorization.
+    AwaitingAuthorization(AwaitingAuthorizationConsentState),
+    /// User completed authorization; consent is active.
+    Authorized(AuthorizedConsentState),
+    /// An error occurred during the consent lifecycle.
+    Error(ErrorConsentState),
+    /// Consent has been revoked by user or provider. In this state provider_data must be None.
+    Revoked(RevokedConsentState),
+    /// Consent has expired and requires reauthorization.
+    Expired(ExpiredConsentState),
+    /// Provider credentials have changed; user must re-authorize.
+    ///
+    /// Distinct from `Expired` (time-based expiry): this status indicates the
+    /// user's credentials at the institution are no longer valid (e.g. password
+    /// reset, MFA update) and the user must complete a new authorization flow.
+    /// Used by Plaid's `ITEM_LOGIN_REQUIRED` error.
+    ReauthorizationRequired(ReauthorizationRequiredConsentState),
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReauthorizationRequiredConsentState {
+    /// When the provider signalled that reauthorization is required.
+    pub requested_at: DateTime<Utc>,
+    /// How long the consent had been `Authorized` before reauthorization was
+    /// requested; `Duration::zero()` if it was never authorized.
+    pub was_active_for: Duration,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ExpiredConsentState {
+    pub expired_at: DateTime<Utc>,
+    pub was_active_for: Duration,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RevokedConsentState {
+    pub revoked_at: DateTime<Utc>,
+    pub was_active_for: Duration,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AuthorizedConsentState {
+    /// Consent authorization timestamp.
+    pub authorized_at: DateTime<Utc>,
+    /// Consent expiration timestamp. Populated with the provider-reported
+    /// expiry at the `Authorized` transition.
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ErrorConsentState {
+    pub failed_at: DateTime<Utc>,
     /// Error classification, populated when `status` transitions to `Error`.
     /// Surfaces as the gRPC `ConsentIntegrationDetails.error_code`.
     /// Back-compat is handled by the storage layer (bdp-store): bincode is not
@@ -298,7 +345,178 @@ pub struct ConsentRecord<D: Clone> {
     /// readable on its own — they are decoded via dedicated legacy readers and
     /// re-stamped. Do not rely on append-only field addition for compatibility.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub error_code: Option<ConsentErrorCode>,
+    pub error_code: ConsentErrorCode,
+    /// Error detail message (populated when status is Error).
+    pub error_detail: String,
+
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AwaitingAuthorizationConsentState {
+    /// Provider-specific reference key stored in the provider_ref index.
+    /// Stored here so the index entry can be cleaned up when the consent expires.
+    pub provider_ref: String,
+
+    /// When the authorization URL expires. Set during initialization from
+    /// [`ConsentInitResult::authorization_url_expires_at`]. Used to allow
+    /// creating a new consent when the pending consent's URL has expired.
+    pub authorization_url_expires_at: DateTime<Utc>,
+}
+
+impl ConsentRecordState {
+    /// The [`ConsentRecordStatus`] discriminant for this state.
+    pub fn status(&self) -> ConsentRecordStatus {
+        match self {
+            Self::AwaitingAuthorization(_) => ConsentRecordStatus::AwaitingAuthorization,
+            Self::Authorized(_) => ConsentRecordStatus::Authorized,
+            Self::Error(_) => ConsentRecordStatus::Error,
+            Self::Revoked(_) => ConsentRecordStatus::Revoked,
+            Self::Expired(_) => ConsentRecordStatus::Expired,
+            Self::ReauthorizationRequired(_) => ConsentRecordStatus::ReauthorizationRequired,
+        }
+    }
+}
+
+impl<D: Clone> ConsentRecord<D> {
+    /// The current [`ConsentRecordStatus`], derived from [`state`](Self::state).
+    pub fn status(&self) -> ConsentRecordStatus {
+        self.state.status()
+    }
+
+    // ── State-specific field accessors ───────────────────────────────────────
+    // Each field now lives inside the state that owns it; these return `Some`
+    // only when the consent is in that state.
+
+    /// `authorized_at`, if currently `Authorized`.
+    pub fn authorized_at(&self) -> Option<DateTime<Utc>> {
+        match &self.state {
+            ConsentRecordState::Authorized(s) => Some(s.authorized_at),
+            _ => None,
+        }
+    }
+
+    /// Consent expiry, if currently `Authorized`.
+    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+        match &self.state {
+            ConsentRecordState::Authorized(s) => Some(s.expires_at),
+            _ => None,
+        }
+    }
+
+    /// Error classification, if currently in `Error`.
+    pub fn error_code(&self) -> Option<ConsentErrorCode> {
+        match &self.state {
+            ConsentRecordState::Error(s) => Some(s.error_code),
+            _ => None,
+        }
+    }
+
+    /// Error detail message, if currently in `Error`.
+    pub fn error_detail(&self) -> Option<&str> {
+        match &self.state {
+            ConsentRecordState::Error(s) => Some(s.error_detail.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Authorization-URL expiry, if currently `AwaitingAuthorization`.
+    pub fn authorization_url_expires_at(&self) -> Option<DateTime<Utc>> {
+        match &self.state {
+            ConsentRecordState::AwaitingAuthorization(s) => Some(s.authorization_url_expires_at),
+            _ => None,
+        }
+    }
+
+    /// Provider reference key, if currently `AwaitingAuthorization` and set.
+    pub fn provider_ref(&self) -> Option<&str> {
+        match &self.state {
+            ConsentRecordState::AwaitingAuthorization(s) if !s.provider_ref.is_empty() => {
+                Some(s.provider_ref.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Time spent `Authorized` up to `now`, or zero if not currently authorized.
+    /// Used to stamp `was_active_for` on transitions out of `Authorized`.
+    fn active_for(&self, now: DateTime<Utc>) -> Duration {
+        self.authorized_at()
+            .map_or_else(Duration::zero, |since| now - since)
+    }
+
+    // ── State transitions ─────────────────────────────────────────────────────
+    // Each transition replaces `state` and stamps `updated_at`. `provider_data`
+    // and other top-level fields are updated by the caller as needed.
+
+    /// Transition into `AwaitingAuthorization` (initialize / recover / extend-reauth).
+    pub fn set_awaiting_authorization(
+        &mut self,
+        now: DateTime<Utc>,
+        provider_ref: String,
+        authorization_url_expires_at: DateTime<Utc>,
+    ) {
+        self.state = ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+            provider_ref,
+            authorization_url_expires_at,
+        });
+        self.updated_at = now;
+    }
+
+    /// Transition into `Authorized` with the provider-reported expiry.
+    pub fn set_authorized(&mut self, now: DateTime<Utc>, expires_at: DateTime<Utc>) {
+        self.state = ConsentRecordState::Authorized(AuthorizedConsentState {
+            authorized_at: now,
+            expires_at,
+        });
+        self.updated_at = now;
+    }
+
+    /// Transition into `Error` with a classification and detail message.
+    pub fn set_error(
+        &mut self,
+        now: DateTime<Utc>,
+        error_code: ConsentErrorCode,
+        error_detail: String,
+    ) {
+        self.state = ConsentRecordState::Error(ErrorConsentState {
+            failed_at: now,
+            error_code,
+            error_detail,
+        });
+        self.updated_at = now;
+    }
+
+    /// Transition into `Revoked`.
+    pub fn set_revoked(&mut self, now: DateTime<Utc>) {
+        let was_active_for = self.active_for(now);
+        self.state = ConsentRecordState::Revoked(RevokedConsentState {
+            revoked_at: now,
+            was_active_for,
+        });
+        self.updated_at = now;
+    }
+
+    /// Transition into `Expired`.
+    pub fn set_expired(&mut self, now: DateTime<Utc>) {
+        let was_active_for = self.active_for(now);
+        self.state = ConsentRecordState::Expired(ExpiredConsentState {
+            expired_at: now,
+            was_active_for,
+        });
+        self.updated_at = now;
+    }
+
+    /// Transition into `ReauthorizationRequired`.
+    pub fn set_reauthorization_required(&mut self, now: DateTime<Utc>) {
+        let was_active_for = self.active_for(now);
+        self.state =
+            ConsentRecordState::ReauthorizationRequired(ReauthorizationRequiredConsentState {
+                requested_at: now,
+                was_active_for,
+            });
+        self.updated_at = now;
+    }
 }
 
 // ── ConsentOperations trait ─────────────────────────────────────────────────

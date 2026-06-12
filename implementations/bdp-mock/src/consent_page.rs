@@ -25,7 +25,7 @@ use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
-use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
+use bdp_core::consent::{ConsentErrorCode, ConsentRecordState};
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
@@ -210,17 +210,14 @@ where
     //   - contradicting second click (Authorize after Cancel/Error/etc.):
     //     reject with 4xx — Yapily returns `InvalidConsentStatus` which the
     //     HTTP layer maps to an error response rather than a redirect.
-    match record.status {
-        ConsentRecordStatus::AwaitingAuthorization => {
-            // fall through to the authorization flow below
-        }
-        ConsentRecordStatus::Authorized => {
-            info!(
-                consent_id,
-                "Mock consent already authorized — re-emitting redirect"
-            );
+    let redirect_url = match &record.state {
+        ConsentRecordState::AwaitingAuthorization(_) => record.redirect_url.to_string(),
+        ConsentRecordState::Authorized(_) => {
+            // Duplicate authorize (second click / page refresh): re-emit the
+            // existing success redirect instead of re-running authorization.
+            info!(consent_id, "Mock consent already authorized — re-emitting redirect");
             let url = match build_client_redirect(
-                &record.redirect_url,
+                record.redirect_url.as_str(),
                 consent_id,
                 &record.installation_id,
                 true,
@@ -236,14 +233,14 @@ where
             return Redirect::found(&url).into_response();
         }
         other => {
-            warn!(consent_id, status = ?other, "Mock authorize hit with unexpected status");
+            warn!(consent_id, status = ?other.status(), "Mock authorize hit with unexpected status");
             return (
                 StatusCode::BAD_REQUEST,
                 format!("Consent {} is not awaiting authorization", consent_id),
             )
                 .into_response();
         }
-    }
+    };
 
     let now = Utc::now();
     let expires_at = now + Duration::days(state.consent_config.consent_duration_days as i64);
@@ -262,9 +259,7 @@ where
     let mut updated = record.clone();
     updated.provider_data.consent_token = Some(consent_token.clone());
     updated.provider_data.consent_id = Some(consent_id.to_string());
-    updated.status = ConsentRecordStatus::Authorized;
-    updated.expires_at = Some(expires_at);
-    updated.updated_at = now;
+    updated.set_authorized(now, expires_at);
 
     if let Err(e) = state.store.update(updated).await {
         warn!(consent_id, error = %e, "Failed to update consent record");
@@ -326,7 +321,7 @@ where
     // Redirect to the redirect_url with the post-authorization contract
     // (consentId, installationId, success, errorMessage).
     let url = match build_client_redirect(
-        &record.redirect_url,
+        &redirect_url,
         consent_id,
         &record.installation_id,
         true,
@@ -402,17 +397,22 @@ where
     //     client `success=false` while the record stays `Authorized`; that
     //     leak is a pre-existing class of bug in the Yapily handler too,
     //     tracked as a follow-up rather than fixed here.
-    if record.status == ConsentRecordStatus::AwaitingAuthorization {
+    // The redirect target is a top-level field, available regardless of state.
+    let redirect_url = record.redirect_url.to_string();
+    // Only a still-pending consent is flipped to Error; for any other state we
+    // honor the click in the redirect but leave the record untouched.
+    if matches!(record.state, ConsentRecordState::AwaitingAuthorization(_)) {
         let mut updated = record.clone();
-        updated.status = ConsentRecordStatus::Error;
-        updated.error_detail = Some("user_cancelled".to_string());
-        updated.error_code = Some(ConsentErrorCode::UserCancelled);
-        updated.updated_at = Utc::now();
+        updated.set_error(
+            Utc::now(),
+            ConsentErrorCode::UserCancelled,
+            "user_cancelled".to_string(),
+        );
         // Propagate store failures as HTTP 500 — matches Plaid
-        // (`consent_callback_handler.rs` happy path) and Yapily (both happy
-        // and error paths) which `?`-propagate update errors. Leaving the
-        // record in `AwaitingAuthorization` while telling the client
-        // `user_cancelled` would be a silent inconsistency.
+        // (`consent_callback_handler.rs` happy path) and Yapily (both happy and
+        // error paths) which `?`-propagate update errors. Leaving the record in
+        // `AwaitingAuthorization` while telling the client `user_cancelled`
+        // would be a silent inconsistency.
         if let Err(e) = state.store.update(updated).await {
             warn!(consent_id, error = %e, "Failed to mark consent as cancelled");
             return (
@@ -422,12 +422,12 @@ where
                 .into_response();
         }
     } else {
-        info!(consent_id, status = ?record.status, "Mock cancel hit with non-pending status — honoring click in redirect, leaving record untouched");
+        info!(consent_id, status = ?record.status(), "Mock cancel hit with non-pending status — honoring click in redirect, leaving record untouched");
     }
 
     info!(consent_id, "Mock bank consent cancelled");
     let url = match build_client_redirect(
-        &record.redirect_url,
+        &redirect_url,
         consent_id,
         &record.installation_id,
         false,

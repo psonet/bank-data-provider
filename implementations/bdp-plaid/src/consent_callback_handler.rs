@@ -30,7 +30,7 @@ use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
-use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
+use bdp_core::consent::{ConsentErrorCode, ConsentRecordState};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
@@ -188,14 +188,39 @@ where
             }
         })?;
 
-        // Validate the consent is in the expected state.
-        if record.status != ConsentRecordStatus::AwaitingAuthorization {
-            return Err(DomainError::ProviderError {
-                message: format!(
-                    "Consent {} is not awaiting authorization (status: {:?})",
-                    consent_id, record.status
-                ),
-            });
+        // Identity and the redirect target are immutable across the lifecycle;
+        // capture them once and reuse on every return path below.
+        let consent_id = record.consent_id.clone();
+        let installation_id = record.installation_id.clone();
+        let redirect_url = record.redirect_url.to_string();
+
+        // Dispatch on the consent's current state:
+        //   - AwaitingAuthorization: the expected case — exchange tokens below.
+        //   - Authorized: a duplicate / replayed callback (e.g. the user
+        //     refreshed or navigated back to `completion_redirect_uri`). The
+        //     Plaid `public_token` is single-use, so we must NOT re-run the
+        //     exchange — re-emit the existing redirect instead.
+        //   - anything else: reject.
+        match &record.state {
+            ConsentRecordState::AwaitingAuthorization(_) => {}
+            ConsentRecordState::Authorized(_) => {
+                info!(%consent_id, "Consent already authorized — returning existing redirect");
+                return Ok(CallbackResult {
+                    consent_id,
+                    installation_id,
+                    redirect_url: Some(redirect_url),
+                    link_error: None,
+                });
+            }
+            other => {
+                return Err(DomainError::ProviderError {
+                    message: format!(
+                        "Consent {} is not awaiting authorization (status: {:?})",
+                        consent_id,
+                        other.status()
+                    ),
+                });
+            }
         }
 
         let link_token = record
@@ -221,9 +246,9 @@ where
         if status != "connected" && status != "requires_credentials" {
             warn!(status, "Plaid Link session not completed");
             return Ok(CallbackResult {
-                consent_id: record.consent_id.clone(),
-                installation_id: record.installation_id.clone(),
-                redirect_url: Some(record.redirect_url.clone()),
+                consent_id: consent_id.clone(),
+                installation_id: installation_id.clone(),
+                redirect_url: Some(redirect_url.clone()),
                 link_error: Some(classify_plaid_link_status(status)),
             });
         }
@@ -272,14 +297,14 @@ where
                 // Error so the client knows to retry with a supported bank.
                 warn!(
                     institution_id = %inst.institution_id,
-                    consent_id = %record.consent_id,
+                    %consent_id,
                     "Institution not in BIC mapping, revoking Plaid Item",
                 );
 
                 if let Err(e) = self.client.item_remove(&access_token).await {
                     warn!(
                         error = %e,
-                        consent_id = %record.consent_id,
+                        %consent_id,
                         "Failed to revoke Plaid Item after unmapped institution",
                     );
                 }
@@ -288,19 +313,17 @@ where
                     "Institution {} is not supported (no BIC mapping configured)",
                     inst.institution_id,
                 );
-                let consent_id = record.consent_id.clone();
-                let installation_id = record.installation_id.clone();
-                let redirect_url = Some(record.redirect_url.clone());
-                record.status = ConsentRecordStatus::Error;
-                record.error_detail = Some(error_detail.clone());
-                record.error_code = Some(ConsentErrorCode::UnsupportedInstitution);
-                record.updated_at = Utc::now();
+                record.set_error(
+                    Utc::now(),
+                    ConsentErrorCode::UnsupportedInstitution,
+                    error_detail,
+                );
                 self.store.update(record).await?;
 
                 return Ok(CallbackResult {
-                    consent_id,
-                    installation_id,
-                    redirect_url,
+                    consent_id: consent_id.clone(),
+                    installation_id: installation_id.clone(),
+                    redirect_url: Some(redirect_url.clone()),
                     link_error: Some(ConsentErrorCode::UnsupportedInstitution),
                 });
             }
@@ -320,23 +343,18 @@ where
                     message: format!("Failed to get item details: {e}"),
                 })?;
 
-        record.expires_at = Some(
-            item_response
-                .item
-                .consent_expiration_time
-                .unwrap_or_else(|| {
-                    Utc::now() + chrono::Duration::days(self.default_consent_expiration_days as i64)
-                }),
-        );
+        let expires_at = item_response
+            .item
+            .consent_expiration_time
+            .unwrap_or_else(|| {
+                Utc::now() + chrono::Duration::days(self.default_consent_expiration_days as i64)
+            });
 
         // 4. Mark as Authorized and record reconfirmation timestamp.
-        let consent_id = record.consent_id.clone();
-        let installation_id = record.installation_id.clone();
-        let redirect_url = Some(record.redirect_url.clone());
         let item_id = record.provider_data.item_id.clone();
-        record.status = ConsentRecordStatus::Authorized;
-        record.updated_at = Utc::now();
-        record.provider_data.last_confirmed_at = Some(Utc::now());
+        let now = Utc::now();
+        record.provider_data.last_confirmed_at = Some(now);
+        record.set_authorized(now, expires_at);
         self.store.update(record).await?;
 
         // Register item_id → consent_id for O(1) webhook lookup.
@@ -349,7 +367,7 @@ where
         Ok(CallbackResult {
             consent_id,
             installation_id,
-            redirect_url,
+            redirect_url: Some(redirect_url),
             link_error: None,
         })
     }
@@ -427,7 +445,11 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
+    use bdp_core::consent::{
+        AwaitingAuthorizationConsentState, ConsentRecord, ConsentRecordState, ConsentRecordStatus,
+        ConsentStore,
+    };
+    use bdp_integration::bank_identifier::BankIdentifierScheme;
     use bdp_integration::error::DomainError;
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
@@ -462,9 +484,6 @@ mod tests {
             consent_id: consent_id.to_string(),
             bank_id: bic.unwrap_or("UNKNOWN").to_string(),
             installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: "https://app.example.com/done".to_string(),
-            error_detail: None,
             provider_data: PlaidProviderData {
                 access_token: None,
                 item_id: None,
@@ -478,14 +497,15 @@ mod tests {
                 last_confirmed_at: None,
             },
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            redirect_url: "https://app.example.com/done".parse().unwrap(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
-            error_code: None,
+            state: ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                provider_ref: String::new(),
+                authorization_url_expires_at: Utc::now() + chrono::Duration::days(1),
+            }),
         }
     }
 
@@ -613,7 +633,7 @@ mod tests {
         // Verify the consent is now Authorized with the correct data
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-1").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
         assert_eq!(
             updated.provider_data.access_token.as_deref(),
             Some("access-sandbox-new-token")
@@ -663,7 +683,7 @@ mod tests {
         // BIC should be updated to the one from Plaid's institution mapping
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-mismatch").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
         assert_eq!(
             updated.provider_data.bic.as_deref(),
             Some("COBADEFF"),
@@ -727,20 +747,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            updated.status,
+            updated.status(),
             ConsentRecordStatus::Error,
             "Consent should be moved to Error status"
         );
         assert!(
-            updated.error_detail.is_some(),
+            updated.error_detail().is_some(),
             "error_detail should be populated"
         );
         assert_eq!(
-            updated.error_code,
+            updated.error_code(),
             Some(ConsentErrorCode::UnsupportedInstitution),
             "error_code should classify the unsupported institution"
         );
-        assert!(updated.error_detail.unwrap().contains("ins_99"));
+        assert!(updated.error_detail().unwrap().contains("ins_99"));
         assert_eq!(
             updated.provider_data.institution_id.as_deref(),
             Some("ins_99"),
@@ -765,6 +785,36 @@ mod tests {
             DomainError::ConsentNotFound { .. } => {}
             other => panic!("Expected ConsentNotFound, got: {other:?}"),
         }
+    }
+
+    /// A duplicate / replayed callback for an already-authorized consent
+    /// re-emits the existing redirect without re-running the single-use token
+    /// exchange. The mock server has no routes mounted, so any provider call
+    /// would fail the test — proving we short-circuit before touching Plaid.
+    #[tokio::test]
+    async fn test_callback_already_authorized_re_emits_redirect() {
+        let server = MockServer::start().await;
+        let store = Arc::new(make_store());
+
+        let mut record = make_pending_record("consent-dup", Some("DEUTDEFF"));
+        record.set_authorized(Utc::now(), Utc::now() + chrono::Duration::days(90));
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let mapping = make_mapping(&[]);
+
+        let handler = PlaidCallbackHandler::new(client, store, mapping, TEST_EXPIRATION_DAYS);
+        let result = handler.process_callback("consent-dup").await.unwrap();
+
+        assert_eq!(result.consent_id, "consent-dup");
+        assert_eq!(result.installation_id, "inst-1");
+        assert_eq!(
+            result.redirect_url.as_deref(),
+            Some("https://app.example.com/done"),
+        );
+        assert!(result.link_error.is_none());
     }
 
     // ── Link session not completed ────────────────────────────────
@@ -903,9 +953,9 @@ mod tests {
 
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-expiry").await.unwrap().unwrap();
-        assert!(updated.expires_at.is_some(), "expires_at should be set");
+        assert!(updated.expires_at().is_some(), "expires_at should be set");
 
-        let expires = updated.expires_at.unwrap();
+        let expires = updated.expires_at().unwrap();
         let expected = Utc::now() + chrono::Duration::days(TEST_EXPIRATION_DAYS as i64);
         let diff = (expires - expected).num_seconds().abs();
         assert!(
@@ -936,7 +986,7 @@ mod tests {
 
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-plaid-exp").await.unwrap().unwrap();
-        let expires = updated.expires_at.unwrap();
+        let expires = updated.expires_at().unwrap();
         let expected = chrono::DateTime::parse_from_rfc3339("2026-09-15T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -1054,7 +1104,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let expires = updated.expires_at.unwrap();
+        let expires = updated.expires_at().unwrap();
         let expected = Utc::now() + chrono::Duration::days(custom_days as i64);
         let diff = (expires - expected).num_seconds().abs();
         assert!(

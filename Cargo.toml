@@ -90,10 +90,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Date/time
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 
 # URL parsing / query-param encoding
-url = "2"
+url = { version = "2", features = ["serde"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }

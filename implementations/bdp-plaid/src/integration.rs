@@ -3786,7 +3786,7 @@ mod tests {
         // V0 fallback.
         let current = ProcessingVersion::current();
         assert!(
-            matches!(current, ProcessingVersion::V1),
+            matches!(current, ProcessingVersion::WithBankIdentifierScheme),
             "ProcessingVersion::current() must be V1 — V0 emission is exercised \
              via bdp-core regression tests; see QA assessment concern #5",
         );
