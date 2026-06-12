@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.9.0 - 2026-06-12
+#### Features
+- (**plaid**) per-account bank identifier derivation via /auth/get - (dfc810a) - Anton Velichko
+#### Bug Fixes
+- (**plaid**) address pre-MR review findings on bank identifier branch - (22df7f6) - Eduard Ruzsa
+
+- - -
+
 ## v1.8.1 - 2026-06-11
 #### Bug Fixes
 - (**yapily**) filter SAVINGS accounts from list_accounts - (1bef54c) - Eduard Ruzsa
