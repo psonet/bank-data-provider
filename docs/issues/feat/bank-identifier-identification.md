@@ -95,12 +95,12 @@ Countries without IBAN use their national clearing code.
 | Provider | Default Scheme | Source                                  |
 |----------|---------------|-----------------------------------------|
 | Yapily   | `dbc`         | `resources/default.conf`                |
-| Plaid    | `aba`         | `resources/default.conf`                |
+| Plaid    | `aba`         | Derived from `jurisdiction` in `resources/default.conf` |
 | Mock     | `bic`         | Hardcoded                               |
 
-Operators override the scheme in their config file if deploying in a
-non-default region (e.g. Plaid with `bank_identifier_scheme = "bic"` for
-EU deployment).
+Operators override the jurisdiction in their config file if deploying in a
+non-default region (e.g. Plaid with `jurisdiction = "EU"` or `jurisdiction = "GB"`
+for European deployment).
 
 ## Resolution Flow
 
@@ -136,14 +136,39 @@ directly from the account's IBAN, not from the institution mapping.
 
 ### Plaid
 
-1. `resolve_bank_identifier` checks `PlaidProviderData.bic`.
-2. For EU deployments: `bic` is populated during consent initialization from
-   the institution mapping key (same pattern as Yapily).
-3. For US deployments: `bic` is `None`. The resolver falls back to `bank_id`.
-   If `bank_id` is also empty, returns `None` — transactions get an empty
-   bank identifier.
-4. ABA routing number resolution from Plaid's `numbers.ach[].routing` is not
-   yet implemented.
+Plaid supports two schemes based on jurisdiction:
+
+**For US deployments** (`jurisdiction = "US"`, scheme `aba`):
+
+1. `list_accounts` calls `/auth/get` and filters out accounts that lack an
+   entry in `numbers.ach[]` (e.g. credit-card accounts). A warning is logged
+   for each skipped account.
+2. `resolve_bank_identifier` calls `/auth/get` and looks up the account in
+   `numbers.ach[]` by `account_id`.
+3. Extracts the `routing` number and returns it (e.g. `"021000021"`).
+
+**For GB/EU deployments** (`jurisdiction = "GB"`, `"EU"`, or an EU country code; scheme `dbc`):
+
+1. `list_accounts` calls `/auth/get` and filters out accounts that lack an
+   entry in `numbers.international[]` or have an unparseable IBAN.
+   A warning is logged for each skipped account.
+2. `resolve_bank_identifier` calls `/auth/get`, looks up the account in
+   `numbers.international[]` by `account_id`, and extracts the `iban`.
+3. Parses the IBAN using the `iban` crate to extract `country_code` and
+   `bban.bank_identifier()`.
+4. Returns `"{country_code}:{bank_identifier}"` (e.g. `"DE:10010010"`).
+
+**Implementation notes:**
+
+- Both `list_accounts` and `resolve_bank_identifier` call `/auth/get` adhoc
+  at sync time — no caching across sessions or persistence to `PlaidProviderData`.
+- Accounts without a usable number are silently filtered at `list_accounts`;
+  if an account somehow passes filtering but lacks a number at resolution time,
+  `resolve_bank_identifier` returns `None` and the orchestrator emits an empty
+  `bank_identifier` (same as V0 legacy behavior).
+- The bank identifier scheme is derived from `jurisdiction` at startup and
+  validated per `PlaidConfig::validate()` — misconfigured jurisdictions
+  cause a startup panic.
 
 ### Mock
 
@@ -209,8 +234,12 @@ bank_identifier_scheme = "dbc"
 ### Plaid (`resources/default.conf`)
 
 ```hocon
-bank_identifier_scheme = "aba"
+jurisdiction = "US"
 ```
+
+The scheme (`aba` or `dbc`) is automatically derived from `jurisdiction`:
+- `jurisdiction = "US"` → scheme `aba` (resolved from Plaid `/auth/get numbers.ach[].routing`)
+- `jurisdiction = "GB"` or `"EU"` or an EU country code → scheme `dbc` (resolved from `/auth/get numbers.international[].iban`)
 
 ### Mock
 
@@ -240,4 +269,23 @@ INFO bdp_yapily::integration: Resolved domestic bank code from IBAN account_id=.
 
 ```
 WARN bdp_yapily::integration: Skipping account without IBAN or extractable bank identifier account_id=...
+```
+
+### Plaid Account Filtering (US/ABA)
+
+```
+WARN bdp_plaid::integration: Skipping account without ACH routing number account_id=...
+```
+
+### Plaid Account Filtering (EU/IBAN)
+
+```
+WARN bdp_plaid::integration: Skipping account without parseable IBAN account_id=...
+```
+
+### Plaid Bank Identifier Resolution
+
+```
+INFO bdp_plaid::integration: Resolved bank identifier from Plaid /auth/get account_id=... scheme=aba value=021000021
+INFO bdp_plaid::integration: Resolved bank identifier from Plaid /auth/get account_id=... scheme=dbc country_code=DE bank_identifier=10010010
 ```

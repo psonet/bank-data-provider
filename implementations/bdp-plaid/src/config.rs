@@ -18,6 +18,19 @@ use serde::Deserialize;
 /// builds, `api_base_url` can override it (e.g. for mock servers).
 const PLAID_PRODUCTION_BASE_URL: &str = "https://production.plaid.com";
 
+/// Plaid-supported European country codes (ISO 3166-1 alpha-2).
+///
+/// This list mirrors Plaid Link's currently supported European
+/// countries. GB is intentionally excluded — Plaid's "European
+/// Union" set excludes it, and operators serving both should configure
+/// two deployments. Update this constant (with a doc-comment link to
+/// Plaid's supported-countries page) when Plaid expands coverage.
+///
+/// See: <https://plaid.com/docs/link/customization/#country-selection>
+pub(crate) const EU_COUNTRY_CODES: [&str; 15] = [
+    "IE", "FR", "ES", "NL", "DE", "IT", "PL", "DK", "NO", "SE", "EE", "LT", "LV", "PT", "BE",
+];
+
 // ── Store config ──────────────────────────────────────────────────────
 
 /// Configuration for the store backend.
@@ -127,7 +140,7 @@ impl Default for CommitmentConfig {
 ///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TeeConfig {
     /// 32-byte sealing key in hexadecimal (64 hex characters).
     ///
@@ -136,6 +149,17 @@ pub struct TeeConfig {
     /// in production with cryptographically random key material).
     #[serde(default = "default_sealing_key")]
     pub sealing_key: String,
+}
+
+// Hand-written `Debug` is mandatory: `sealing_key` is secret key material
+// (all enclave keys derive from it), so `#[derive(Debug)]` would leak it
+// into logs (DH-3). Update this impl in place rather than regenerating it.
+impl std::fmt::Debug for TeeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeeConfig")
+            .field("sealing_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Default for TeeConfig {
@@ -211,7 +235,15 @@ pub struct ConfigRoot {
 }
 
 /// Full configuration for the Plaid data provider server.
+///
+/// `#[serde(deny_unknown_fields)]` is intentional: the legacy
+/// `country_code` and `bank_identifier_scheme` keys have been replaced
+/// by the single [`jurisdiction`](Self::jurisdiction) key. A HOCON
+/// file still containing one of the removed keys must surface as a
+/// clear `unknown field` deserialization error at startup (AR-1 / AR-2),
+/// not silently fall back to defaults.
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlaidConfig {
     /// Plaid API base URL override (devmode only).
     ///
@@ -229,9 +261,17 @@ pub struct PlaidConfig {
     /// Plaid API secret (from the Plaid dashboard).
     pub secret: String,
 
-    /// Default country code for Plaid Link (ISO 3166-1 alpha-2).
-    #[serde(default = "default_country_code")]
-    pub country_code: String,
+    /// Deployment jurisdiction. Single source of truth for both the
+    /// Plaid Link `country_codes` parameter and the bank-identifier
+    /// scheme stamped on every consent.
+    ///
+    /// Accepted values:
+    /// - `"US"` → `country_codes = ["US"]`, scheme `aba`
+    /// - `"GB"` → `country_codes = ["GB"]`, scheme `dbc`
+    /// - `"EU"` → `country_codes` = the 15-code Plaid EU list, scheme `dbc`
+    /// - any individual code from the EU list → that single code, scheme `dbc`
+    /// - anything else → rejected at startup by [`validate`](Self::validate).
+    pub jurisdiction: String,
 
     /// Language for the Plaid Link UI (ISO 639-1).
     #[serde(default = "default_language")]
@@ -296,12 +336,6 @@ pub struct PlaidConfig {
     #[serde(default)]
     pub institution_mapping: HashMap<String, InstitutionMappingEntry>,
 
-    /// Bank identifier scheme for this deployment.
-    ///
-    /// Determines how bank identifiers are resolved for transactions.
-    /// Set in `resources/default.conf` (Plaid defaults to `aba`).
-    pub bank_identifier_scheme: BankIdentifierScheme,
-
     /// Management HTTP interface configuration (metrics + health).
     ///
     /// # HOCON
@@ -332,21 +366,64 @@ impl PlaidConfig {
         PLAID_PRODUCTION_BASE_URL
     }
 
+    /// ISO country codes to pass to Plaid as `country_codes` in
+    /// `/link/token/create`. Order is stable for snapshot tests.
+    ///
+    /// `validate()` is responsible for rejecting unsupported jurisdictions
+    /// at startup — this method panics via `unreachable!` only if it is
+    /// invoked on a config that bypassed validation (a contract violation).
+    pub fn country_codes(&self) -> Vec<&'static str> {
+        match self.jurisdiction.as_str() {
+            "US" => vec!["US"],
+            "GB" => vec!["GB"],
+            "EU" => EU_COUNTRY_CODES.to_vec(),
+            code if EU_COUNTRY_CODES.contains(&code) => {
+                // Re-borrow from the constant so the `'static` lifetime is preserved.
+                let idx = EU_COUNTRY_CODES
+                    .iter()
+                    .position(|c| *c == code)
+                    .expect("contains() succeeded above");
+                vec![EU_COUNTRY_CODES[idx]]
+            }
+            // Unreachable — validate() rejects unsupported jurisdictions
+            // at startup. Hit only as a contract violation in tests.
+            other => unreachable!("unsupported jurisdiction passed validation: {other}"),
+        }
+    }
+
+    /// Bank-identifier scheme derived from `jurisdiction`.
+    ///
+    /// `"US"` → [`BankIdentifierScheme::Aba`]. All other accepted
+    /// jurisdictions → [`BankIdentifierScheme::Dbc`] (domestic bank code
+    /// extracted from the IBAN's BBAN segment).
+    pub fn bank_identifier_scheme(&self) -> BankIdentifierScheme {
+        match self.jurisdiction.as_str() {
+            "US" => BankIdentifierScheme::Aba,
+            "GB" | "EU" => BankIdentifierScheme::Dbc,
+            code if EU_COUNTRY_CODES.contains(&code) => BankIdentifierScheme::Dbc,
+            other => unreachable!("unsupported jurisdiction passed validation: {other}"),
+        }
+    }
+
     /// Validate the configuration, panicking on invalid values.
     ///
     /// Checks:
     /// - `callback_url` must use HTTPS.
     /// - `webhook_url`, if set, must use HTTPS.
+    /// - `jurisdiction` must be one of `"US"`, `"GB"`, `"EU"`, or one of
+    ///   the 15 codes in [`EU_COUNTRY_CODES`].
     ///
-    /// In devmode builds these checks are skipped to allow HTTP URLs
-    /// for local development and testing.
+    /// In devmode builds the HTTPS checks are skipped to allow HTTP URLs
+    /// for local development and testing. The jurisdiction check is
+    /// applied unconditionally because misconfiguration would corrupt
+    /// the bank-identifier scheme even in development.
     ///
     /// # Panics
     ///
     /// Panics if any validation check fails. This is a startup-boundary
     /// function intended to be called once from `main()`.
     // Startup-boundary function: panics are acceptable here because this
-    // is called once during initialization in main(). Invalid URLs must
+    // is called once during initialization in main(). Invalid values must
     // fail fast with a clear error message.
     #[allow(clippy::panic)]
     pub fn validate(&self) {
@@ -362,9 +439,22 @@ impl PlaidConfig {
                 }
             }
         }
+
+        // Jurisdiction validation (applied in all build modes).
+        let j = self.jurisdiction.as_str();
+        let accepted = j == "US" || j == "GB" || j == "EU" || EU_COUNTRY_CODES.contains(&j);
+        if !accepted {
+            panic!(
+                "plaid.jurisdiction = {j:?} is not supported. \
+                 Accepted: \"US\", \"GB\", \"EU\", or one of {EU_COUNTRY_CODES:?}.",
+            );
+        }
     }
 }
 
+// Hand-written `Debug` is mandatory: switching to `#[derive(Debug)]`
+// would print the raw `secret` value (DH-6 violation). Update this impl
+// in place rather than regenerating it.
 impl std::fmt::Debug for PlaidConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("PlaidConfig");
@@ -372,7 +462,7 @@ impl std::fmt::Debug for PlaidConfig {
         s.field("api_base_url", &self.api_base_url);
         s.field("client_id", &self.client_id)
             .field("secret", &"[REDACTED]")
-            .field("country_code", &self.country_code)
+            .field("jurisdiction", &self.jurisdiction)
             .field("language", &self.language)
             .field("grpc", &self.grpc)
             .field("store", &self.store)
@@ -383,6 +473,7 @@ impl std::fmt::Debug for PlaidConfig {
             .field("webhook_url", &self.webhook_url)
             .field("consent", &self.consent)
             .field("institution_mapping", &self.institution_mapping)
+            .field("management", &self.management)
             .finish()
     }
 }
@@ -445,10 +536,6 @@ fn default_commitment_retention_days() -> u32 {
 
 fn default_sealing_key() -> String {
     "0000000000000000000000000000000000000000000000000000000000000000".to_string()
-}
-
-fn default_country_code() -> String {
-    "US".to_string()
 }
 
 fn default_language() -> String {
@@ -533,12 +620,20 @@ mod tests {
     // ── PlaidConfig validation ────────────────────────────────────────
 
     fn make_config(callback_url: &str, webhook_url: Option<&str>) -> PlaidConfig {
+        make_config_with_jurisdiction(callback_url, webhook_url, "US")
+    }
+
+    fn make_config_with_jurisdiction(
+        callback_url: &str,
+        webhook_url: Option<&str>,
+        jurisdiction: &str,
+    ) -> PlaidConfig {
         PlaidConfig {
             #[cfg(feature = "devmode")]
             api_base_url: None,
             client_id: "test".to_string(),
             secret: "test".to_string(),
-            country_code: "US".to_string(),
+            jurisdiction: jurisdiction.to_string(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -549,7 +644,6 @@ mod tests {
             webhook_url: webhook_url.map(String::from),
             consent: ConsentConfig::default(),
             institution_mapping: HashMap::new(),
-            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: ManagementConfig::default(),
         }
     }
@@ -600,6 +694,11 @@ mod tests {
 
     // ── PlaidConfig Debug ────────────────────────────────────────────
 
+    /// P1-20: Updated `test_plaid_config_debug_redacts_secret`.
+    ///
+    /// The hand-written `Debug` impl must keep redacting `secret` and now
+    /// must reference the new `jurisdiction` field instead of the removed
+    /// `country_code` field.
     #[test]
     fn test_plaid_config_debug_redacts_secret() {
         let config = PlaidConfig {
@@ -607,7 +706,7 @@ mod tests {
             api_base_url: None,
             client_id: "test-client-id".to_string(),
             secret: "super-secret-value".to_string(),
-            country_code: "US".to_string(),
+            jurisdiction: "US".to_string(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -618,7 +717,6 @@ mod tests {
             webhook_url: None,
             consent: ConsentConfig::default(),
             institution_mapping: HashMap::new(),
-            bank_identifier_scheme: BankIdentifierScheme::Bic,
             management: ManagementConfig::default(),
         };
 
@@ -626,5 +724,394 @@ mod tests {
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("super-secret-value"));
         assert!(debug.contains("test-client-id"));
+        assert!(debug.contains("jurisdiction"));
+        assert!(!debug.contains("country_code"));
+        // The hand-written impl must stay in sync with the struct: every
+        // field is listed, including `management` (a regression guard — it
+        // was previously omitted).
+        assert!(debug.contains("management"));
+    }
+
+    /// P1-21: `Debug` impl must surface the actual `jurisdiction` value
+    /// while still containing no trace of the removed legacy keys.
+    #[test]
+    fn test_plaid_config_debug_contains_jurisdiction_value() {
+        let config = make_config_with_jurisdiction("https://example.com/callback", None, "DE");
+        let debug = format!("{config:?}");
+        assert!(debug.contains("jurisdiction"));
+        assert!(debug.contains("\"DE\""));
+        assert!(!debug.contains("country_code"));
+        assert!(!debug.contains("bank_identifier_scheme"));
+    }
+
+    /// The `TeeConfig` `Debug` impl must redact the secret `sealing_key`
+    /// rather than printing the raw key material (DH-3).
+    #[test]
+    fn test_tee_config_debug_redacts_sealing_key() {
+        let config = TeeConfig {
+            sealing_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+        };
+        let debug = format!("{config:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("0123456789abcdef"));
+    }
+
+    // ── jurisdiction → country_codes() expansion ─────────────────────
+
+    /// P1-01.
+    #[test]
+    fn test_country_codes_us() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "US");
+        assert_eq!(cfg.country_codes(), vec!["US"]);
+    }
+
+    /// P1-02.
+    #[test]
+    fn test_country_codes_gb() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "GB");
+        assert_eq!(cfg.country_codes(), vec!["GB"]);
+    }
+
+    /// P1-03: `"EU"` must expand to the exact 15-code Plaid EU list, in
+    /// the documented order, with **no** GB.
+    #[test]
+    fn test_country_codes_eu_expands_to_15_codes() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "EU");
+        let expected: Vec<&'static str> = vec![
+            "IE", "FR", "ES", "NL", "DE", "IT", "PL", "DK", "NO", "SE", "EE", "LT", "LV", "PT",
+            "BE",
+        ];
+        assert_eq!(cfg.country_codes(), expected);
+        assert_eq!(cfg.country_codes().len(), 15);
+        assert!(
+            !cfg.country_codes().iter().any(|c| *c == "GB"),
+            "GB must NOT be in the EU expansion (per RFC + spec)",
+        );
+    }
+
+    /// P1-04.
+    #[test]
+    fn test_country_codes_single_eu_code_de() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "DE");
+        assert_eq!(cfg.country_codes(), vec!["DE"]);
+    }
+
+    /// P1-05.
+    #[test]
+    fn test_country_codes_single_eu_code_fr() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "FR");
+        assert_eq!(cfg.country_codes(), vec!["FR"]);
+    }
+
+    // ── jurisdiction → bank_identifier_scheme() ──────────────────────
+
+    /// P1-06.
+    #[test]
+    fn test_bank_identifier_scheme_us_is_aba() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "US");
+        assert_eq!(cfg.bank_identifier_scheme(), BankIdentifierScheme::Aba);
+    }
+
+    /// P1-07.
+    #[test]
+    fn test_bank_identifier_scheme_gb_is_dbc() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "GB");
+        assert_eq!(cfg.bank_identifier_scheme(), BankIdentifierScheme::Dbc);
+    }
+
+    /// P1-08.
+    #[test]
+    fn test_bank_identifier_scheme_eu_is_dbc() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "EU");
+        assert_eq!(cfg.bank_identifier_scheme(), BankIdentifierScheme::Dbc);
+    }
+
+    /// P1-09.
+    #[test]
+    fn test_bank_identifier_scheme_single_eu_code_is_dbc() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "DE");
+        assert_eq!(cfg.bank_identifier_scheme(), BankIdentifierScheme::Dbc);
+    }
+
+    // ── validate() panics for unsupported jurisdictions ──────────────
+
+    /// P1-10.
+    #[test]
+    #[should_panic(expected = "is not supported")]
+    fn test_validate_panics_on_unsupported_xx() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "XX");
+        cfg.validate();
+    }
+
+    /// P1-10b: panic message must include the offending value plus the
+    /// accepted set so operators can fix the config without grepping the
+    /// source.
+    #[test]
+    fn test_validate_panic_message_lists_accepted_jurisdictions() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "XX");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cfg.validate()));
+        let err = result.expect_err("validate() must panic on unsupported jurisdiction");
+        let message = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&'static str>().copied())
+            .expect("panic payload must be a string");
+        assert!(
+            message.contains("\"XX\""),
+            "missing offending value: {message}"
+        );
+        assert!(
+            message.contains("\"US\""),
+            "missing US in accepted set: {message}"
+        );
+        assert!(
+            message.contains("\"GB\""),
+            "missing GB in accepted set: {message}"
+        );
+        assert!(
+            message.contains("\"EU\""),
+            "missing EU in accepted set: {message}"
+        );
+        assert!(
+            message.contains("\"DE\""),
+            "missing DE in accepted set: {message}"
+        );
+    }
+
+    /// P1-11: 3-letter ISO codes are rejected; only alpha-2.
+    #[test]
+    #[should_panic(expected = "is not supported")]
+    fn test_validate_panics_on_unsupported_gbr() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "GBR");
+        cfg.validate();
+    }
+
+    /// P1-12.
+    #[test]
+    #[should_panic(expected = "is not supported")]
+    fn test_validate_panics_on_empty_jurisdiction() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "");
+        cfg.validate();
+    }
+
+    /// P1-13: lower-case must be rejected — strict comparison.
+    #[test]
+    #[should_panic(expected = "is not supported")]
+    fn test_validate_panics_on_lowercase_us() {
+        let cfg = make_config_with_jurisdiction("https://example.com/callback", None, "us");
+        cfg.validate();
+    }
+
+    /// `validate()` succeeds across the whole accepted jurisdiction set.
+    #[test]
+    fn test_validate_accepts_all_documented_jurisdictions() {
+        for jur in [
+            "US", "GB", "EU", "IE", "FR", "ES", "NL", "DE", "IT", "PL", "DK", "NO", "SE", "EE",
+            "LT", "LV", "PT", "BE",
+        ] {
+            let cfg = make_config_with_jurisdiction("https://example.com/callback", None, jur);
+            cfg.validate();
+        }
+    }
+
+    // ── HOCON deserialization ────────────────────────────────────────
+
+    /// Helper: parse a HOCON snippet into [`ConfigRoot`].
+    fn load_hocon(s: &str) -> Result<ConfigRoot, hocon::Error> {
+        hocon::HoconLoader::new()
+            .load_str(s)
+            .and_then(|l| l.resolve())
+    }
+
+    /// Minimal HOCON envelope wrapping the contents of a `plaid { ... }`
+    /// block. Tests pass just the body.
+    fn hocon_envelope(plaid_body: &str) -> String {
+        format!(
+            r#"plaid {{
+                client_id = "test"
+                secret = "test"
+                callback_url = "https://example.com/callback"
+                {plaid_body}
+            }}"#,
+        )
+    }
+
+    /// P1-14: legacy `country_code` key must be rejected at deserialization.
+    #[test]
+    fn test_hocon_legacy_country_code_fails_deserialization() {
+        let hocon = hocon_envelope(
+            r#"jurisdiction = "US"
+            country_code = "US""#,
+        );
+        let err = load_hocon(&hocon)
+            .err()
+            .expect("legacy country_code must surface a deserialization error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("country_code"),
+            "error message must name the offending field; got: {msg}",
+        );
+        assert!(
+            msg.contains("unknown field") || msg.contains("unknown"),
+            "error must indicate an unknown field; got: {msg}",
+        );
+    }
+
+    /// P1-15: legacy `bank_identifier_scheme` key must be rejected.
+    #[test]
+    fn test_hocon_legacy_bank_identifier_scheme_fails_deserialization() {
+        let hocon = hocon_envelope(
+            r#"jurisdiction = "US"
+            bank_identifier_scheme = "aba""#,
+        );
+        let err = load_hocon(&hocon)
+            .err()
+            .expect("legacy bank_identifier_scheme must surface a deserialization error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bank_identifier_scheme"),
+            "error message must name the offending field; got: {msg}",
+        );
+        assert!(
+            msg.contains("unknown field") || msg.contains("unknown"),
+            "error must indicate an unknown field; got: {msg}",
+        );
+    }
+
+    /// P1-16.
+    #[test]
+    fn test_hocon_happy_path_jurisdiction_us() {
+        let hocon = hocon_envelope(r#"jurisdiction = "US""#);
+        let root = load_hocon(&hocon).expect("US must deserialize");
+        assert_eq!(root.plaid.jurisdiction, "US");
+        assert_eq!(root.plaid.country_codes(), vec!["US"]);
+        assert_eq!(
+            root.plaid.bank_identifier_scheme(),
+            BankIdentifierScheme::Aba
+        );
+    }
+
+    /// P1-17.
+    #[test]
+    fn test_hocon_happy_path_jurisdiction_gb() {
+        let hocon = hocon_envelope(r#"jurisdiction = "GB""#);
+        let root = load_hocon(&hocon).expect("GB must deserialize");
+        assert_eq!(root.plaid.jurisdiction, "GB");
+        assert_eq!(root.plaid.country_codes(), vec!["GB"]);
+        assert_eq!(
+            root.plaid.bank_identifier_scheme(),
+            BankIdentifierScheme::Dbc
+        );
+    }
+
+    /// P1-18.
+    #[test]
+    fn test_hocon_happy_path_jurisdiction_eu() {
+        let hocon = hocon_envelope(r#"jurisdiction = "EU""#);
+        let root = load_hocon(&hocon).expect("EU must deserialize");
+        assert_eq!(root.plaid.jurisdiction, "EU");
+        assert_eq!(root.plaid.country_codes().len(), 15);
+        assert_eq!(
+            root.plaid.bank_identifier_scheme(),
+            BankIdentifierScheme::Dbc
+        );
+    }
+
+    /// P1-19.
+    #[test]
+    fn test_hocon_happy_path_jurisdiction_de() {
+        let hocon = hocon_envelope(r#"jurisdiction = "DE""#);
+        let root = load_hocon(&hocon).expect("DE must deserialize");
+        assert_eq!(root.plaid.jurisdiction, "DE");
+        assert_eq!(root.plaid.country_codes(), vec!["DE"]);
+        assert_eq!(
+            root.plaid.bank_identifier_scheme(),
+            BankIdentifierScheme::Dbc
+        );
+    }
+
+    // ── P4: snapshot tests for resource configs ──────────────────────
+
+    /// P4-01: the embedded `default.conf` deserializes under the new
+    /// schema and yields `jurisdiction = "US"` with no legacy keys.
+    ///
+    /// `validate()` is intentionally NOT called here: `default.conf` ships
+    /// with `callback_url = ""`, which the operator must override before
+    /// `validate()` will accept the configuration. The snapshot test
+    /// verifies only that the embedded HOCON parses against the new
+    /// schema (i.e. release-sequencing constraint between P1 and P4 is
+    /// upheld).
+    #[test]
+    fn test_default_conf_deserializes_with_new_schema() {
+        let raw = include_str!("../resources/default.conf");
+        let root = load_hocon(raw).expect("default.conf must deserialize against the new schema");
+
+        assert_eq!(
+            root.plaid.jurisdiction, "US",
+            "default.conf should ship with jurisdiction = \"US\""
+        );
+        assert_eq!(
+            root.plaid.country_codes(),
+            vec!["US"],
+            "default jurisdiction must expand to a single US country code",
+        );
+        assert_eq!(
+            root.plaid.bank_identifier_scheme(),
+            BankIdentifierScheme::Aba,
+            "default jurisdiction US must derive scheme Aba",
+        );
+
+        // No legacy keys must appear at the root of the file.
+        assert!(
+            !raw.contains("country_code"),
+            "default.conf must not contain the legacy `country_code` key",
+        );
+        assert!(
+            !raw.contains("bank_identifier_scheme"),
+            "default.conf must not contain the legacy `bank_identifier_scheme` key",
+        );
+    }
+
+    /// P4-02: the operator-facing `config.example.conf` deserializes
+    /// under the new schema and passes [`PlaidConfig::validate`].
+    #[test]
+    fn test_example_conf_deserializes_with_new_schema() {
+        let raw = include_str!("../config.example.conf");
+        let root =
+            load_hocon(raw).expect("config.example.conf must deserialize against the new schema");
+
+        assert_eq!(
+            root.plaid.jurisdiction, "US",
+            "config.example.conf ships with the US jurisdiction default",
+        );
+        // Validate the example file end-to-end: it ships with a
+        // production-realistic HTTPS callback URL and a non-empty
+        // jurisdiction, so `validate()` must accept it.
+        root.plaid.validate();
+    }
+
+    /// P4-03: `config.example.conf` must carry the verbatim operator
+    /// annotations mandated by the RFC (DevOps W3, Legal W1–W4).
+    ///
+    /// Asserting on substrings keeps the test resilient to non-semantic
+    /// edits (whitespace, surrounding text) while protecting the four
+    /// load-bearing phrases that legal review approved verbatim.
+    #[test]
+    fn test_example_conf_contains_required_comment_annotations() {
+        let raw = include_str!("../config.example.conf");
+
+        for needle in [
+            "PREREQUISITE: Plaid Auth product",
+            "Norway",
+            "GDPR Art. 6",
+            "secondary-use confirmation",
+            "\"EU\" does NOT include GB",
+        ] {
+            assert!(
+                raw.contains(needle),
+                "config.example.conf must contain the required annotation {needle:?}",
+            );
+        }
     }
 }

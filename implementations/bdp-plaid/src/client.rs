@@ -217,6 +217,79 @@ pub struct PlaidAccount {
     pub mask: Option<String>,
 }
 
+/// Response from POST /auth/get.
+///
+/// Carries the high-level account list plus the bank identification
+/// numbers grouped by network. Only the two sub-arrays the integration
+/// consumes (`ach`, `international`) are surfaced; `bacs` and `eft` are
+/// intentionally omitted (out of scope per the issue's bank-identifier
+/// derivation goals).
+#[derive(Debug, Clone)]
+pub struct AuthGetResponse {
+    /// High-level account metadata (same shape as `/accounts/get`).
+    pub accounts: Vec<PlaidAccount>,
+    /// Bank identification numbers grouped by network.
+    pub numbers: AuthNumbers,
+}
+
+/// Bank identification numbers grouped by network.
+///
+/// Only the two sub-arrays the integration consumes are surfaced;
+/// `bacs` and `eft` are intentionally omitted.
+#[derive(Debug, Clone, Default)]
+pub struct AuthNumbers {
+    /// US ACH routing entries.
+    pub ach: Vec<AchNumber>,
+    /// International (IBAN) entries.
+    pub international: Vec<InternationalNumber>,
+}
+
+/// One US ACH numbers entry (`numbers.ach[i]`).
+///
+/// Note: this struct uses a custom `fmt::Debug` impl that redacts the
+/// `routing` value (DH-1 defense-in-depth — the value is sensitive
+/// PII-adjacent data and must not appear in any log line via the
+/// `Debug` representation). Do **not** add `#[derive(Debug)]` to this
+/// type — it would silently undo the redaction.
+#[derive(Clone)]
+pub struct AchNumber {
+    /// Account this entry belongs to (matches `accounts[].account_id`).
+    pub account_id: String,
+    /// ABA routing number (9 digits, taken at face value — no checksum).
+    pub routing: String,
+}
+
+impl std::fmt::Debug for AchNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AchNumber")
+            .field("account_id", &self.account_id)
+            .field("routing", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// One international numbers entry (`numbers.international[i]`).
+///
+/// Note: this struct uses a custom `fmt::Debug` impl that redacts the
+/// `iban` value (DH-1 defense-in-depth). Do **not** add
+/// `#[derive(Debug)]` to this type.
+#[derive(Clone)]
+pub struct InternationalNumber {
+    /// Account this entry belongs to (matches `accounts[].account_id`).
+    pub account_id: String,
+    /// Full IBAN (max 34 chars).
+    pub iban: String,
+}
+
+impl std::fmt::Debug for InternationalNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternationalNumber")
+            .field("account_id", &self.account_id)
+            .field("iban", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Response from POST /item/get.
 #[derive(Debug, Clone)]
 pub struct ItemGetResponse {
@@ -765,6 +838,91 @@ impl PlaidClient {
                     mask: a.mask,
                 })
                 .collect(),
+        })
+    }
+
+    /// `POST /auth/get` — fetch routing numbers and IBANs for an Item.
+    ///
+    /// `account_ids` is a Plaid filter hint passed via `options.account_ids`.
+    /// Pass `&[]` to request all accounts (Plaid receives `options: null`
+    /// and returns every account on the Item). When non-empty, only the
+    /// listed accounts are returned by Plaid.
+    ///
+    /// The response carries the high-level account list plus the bank
+    /// identification numbers grouped by network. Only `numbers.ach` and
+    /// `numbers.international` are surfaced — `bacs` and `eft` are
+    /// intentionally dropped (out of scope for this provider's
+    /// `bank_identifier` derivation).
+    ///
+    /// `int.bic` is also dropped: the `dbc` scheme derives the bank
+    /// identifier from the IBAN's BBAN segment, not from BIC, so the
+    /// field would be unused. Discarding it minimizes data in flight
+    /// (DH-1).
+    ///
+    /// Errors map through [`PlaidError`] / [`Self::call_with_retry`]
+    /// exactly like [`Self::accounts_get`]. No new error variants.
+    pub async fn auth_get(
+        &self,
+        access_token: &str,
+        account_ids: &[String],
+    ) -> Result<AuthGetResponse, PlaidError> {
+        // Log only the endpoint label. NEVER log `access_token`,
+        // `routing`, `iban`, or `account` values (DH-1, DH-2).
+        debug!("POST /auth/get");
+
+        let options = if account_ids.is_empty() {
+            None
+        } else {
+            Some(api_client::types::AuthGetRequestOptions {
+                account_ids: account_ids.to_vec(),
+            })
+        };
+
+        let body = api_client::types::AuthGetRequest {
+            access_token: access_token.to_string().into(),
+            client_id: None,
+            secret: None,
+            options,
+        };
+
+        let response = self
+            .call_with_retry("/auth/get", || self.inner.auth_get(&body))
+            .await?;
+
+        let accounts = response
+            .accounts
+            .into_iter()
+            .map(|a| PlaidAccount {
+                account_id: a.account_id,
+                name: a.name,
+                official_name: a.official_name,
+                mask: a.mask,
+            })
+            .collect();
+
+        let ach = response
+            .numbers
+            .ach
+            .into_iter()
+            .map(|n| AchNumber {
+                account_id: n.account_id,
+                routing: n.routing,
+            })
+            .collect();
+
+        let international = response
+            .numbers
+            .international
+            .into_iter()
+            .map(|n| InternationalNumber {
+                account_id: n.account_id,
+                iban: n.iban,
+            })
+            .collect();
+
+        Ok(AuthGetResponse {
+            accounts,
+            numbers: AuthNumbers { ach, international },
         })
     }
 
@@ -1639,5 +1797,484 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, PlaidError::Api { error_code, .. } if error_code == "INVALID_FIELD"));
+    }
+
+    // ── auth_get (Phase 2) ───────────────────────────────────────────
+
+    /// Build a canonical `/auth/get` response body with the supplied
+    /// accounts and number arrays. The shape mirrors Plaid's real
+    /// payload — required fields are always populated.
+    fn auth_get_body(
+        accounts: Vec<serde_json::Value>,
+        ach: Vec<serde_json::Value>,
+        international: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
+        json!({
+            "accounts": accounts,
+            "numbers": {
+                "ach": ach,
+                "eft": [],
+                "international": international,
+                "bacs": []
+            },
+            "item": {
+                "item_id": "item-1",
+                "available_products": [],
+                "billed_products": ["auth"],
+                "update_type": "background",
+                "consent_expiration_time": null,
+                "error": null,
+                "webhook": null
+            },
+            "request_id": "req-auth-1"
+        })
+    }
+
+    fn auth_get_account(account_id: &str, name: &str) -> serde_json::Value {
+        json!({
+            "account_id": account_id,
+            "name": name,
+            "official_name": null,
+            "mask": "1234",
+            "type": "depository",
+            "subtype": "checking",
+            "balances": {
+                "available": 100.0,
+                "current": 110.0,
+                "limit": null,
+                "iso_currency_code": "USD",
+                "unofficial_currency_code": null
+            }
+        })
+    }
+
+    fn auth_get_ach(account_id: &str, routing: &str) -> serde_json::Value {
+        json!({
+            "account_id": account_id,
+            "account": "0000000001",
+            "routing": routing,
+            "wire_routing": null
+        })
+    }
+
+    fn auth_get_international(account_id: &str, iban: &str) -> serde_json::Value {
+        json!({
+            "account_id": account_id,
+            "iban": iban,
+            "bic": "NWBKGB2L"
+        })
+    }
+
+    /// P2-01: success — US (ACH) response.
+    #[tokio::test]
+    async fn test_auth_get_success_us_ach_response() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(auth_get_body(
+                vec![auth_get_account("acct-1", "Checking")],
+                vec![auth_get_ach("acct-1", "021000021")],
+                vec![],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.auth_get("access-sandbox-token", &[]).await.unwrap();
+
+        assert_eq!(result.accounts.len(), 1);
+        assert_eq!(result.accounts[0].account_id, "acct-1");
+        assert_eq!(result.numbers.ach.len(), 1);
+        assert_eq!(result.numbers.ach[0].account_id, "acct-1");
+        assert_eq!(result.numbers.ach[0].routing, "021000021");
+        assert!(result.numbers.international.is_empty());
+    }
+
+    /// P2-02: success — international (IBAN) response.
+    #[tokio::test]
+    async fn test_auth_get_success_eu_international_response() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(auth_get_body(
+                vec![auth_get_account("acct-1", "Checking")],
+                vec![],
+                vec![auth_get_international("acct-1", "GB29NWBK60161331926819")],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.auth_get("access-sandbox-token", &[]).await.unwrap();
+
+        assert!(result.numbers.ach.is_empty());
+        assert_eq!(result.numbers.international.len(), 1);
+        assert_eq!(result.numbers.international[0].account_id, "acct-1");
+        assert_eq!(
+            result.numbers.international[0].iban,
+            "GB29NWBK60161331926819"
+        );
+    }
+
+    /// P2-03: success — both populated.
+    #[tokio::test]
+    async fn test_auth_get_success_both_populated() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(auth_get_body(
+                vec![
+                    auth_get_account("acct-1", "Checking"),
+                    auth_get_account("acct-2", "Savings"),
+                ],
+                vec![auth_get_ach("acct-1", "021000021")],
+                vec![auth_get_international("acct-2", "GB29NWBK60161331926819")],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.auth_get("access-sandbox-token", &[]).await.unwrap();
+        assert_eq!(result.accounts.len(), 2);
+        assert_eq!(result.numbers.ach.len(), 1);
+        assert_eq!(result.numbers.international.len(), 1);
+    }
+
+    /// P2-04: success — empty `numbers`.
+    #[tokio::test]
+    async fn test_auth_get_success_empty_numbers() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(auth_get_body(
+                vec![auth_get_account("acct-1", "Checking")],
+                vec![],
+                vec![],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.auth_get("access-sandbox-token", &[]).await.unwrap();
+        assert!(result.numbers.ach.is_empty());
+        assert!(result.numbers.international.is_empty());
+    }
+
+    /// P2-05: empty `account_ids` produces a request body with
+    /// `options: null` (no filter).
+    #[tokio::test]
+    async fn test_auth_get_no_account_filter_passes_null_options() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(auth_get_body(
+                vec![],
+                vec![],
+                vec![],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client.auth_get("access-sandbox-token", &[]).await.unwrap();
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+        // serde skips Option::None when the field is `skip_serializing_if`,
+        // so the request body must NOT contain `options` at all.
+        assert!(
+            body.get("options").is_none(),
+            "expected no `options` field in request body, got: {body}",
+        );
+    }
+
+    /// P2-06: explicit account_ids flow into `options.account_ids`.
+    #[tokio::test]
+    async fn test_auth_get_with_account_filter_passes_ids() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(auth_get_body(
+                vec![],
+                vec![],
+                vec![],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client
+            .auth_get("access-sandbox-token", &["acct-1".to_string()])
+            .await
+            .unwrap();
+
+        let received = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(
+            body.pointer("/options/account_ids/0")
+                .and_then(|v| v.as_str()),
+            Some("acct-1"),
+            "expected options.account_ids = [\"acct-1\"] in request body, got: {body}",
+        );
+    }
+
+    /// P2-07: HTTP 400 → `PlaidError::Api`.
+    #[tokio::test]
+    async fn test_auth_get_http_400_returns_api_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
+                "INVALID_REQUEST",
+                "INVALID_FIELD",
+                "missing field",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client
+            .auth_get("access-sandbox-token", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PlaidError::Api {
+                http_status: 400,
+                ..
+            }
+        ));
+    }
+
+    /// P2-08: HTTP 401 — Plaid's OpenAPI spec only documents 200 and 400
+    /// for `/auth/get`, so the progenitor client classifies a 401 as
+    /// `UnexpectedResponse`, which maps to `PlaidError::Deserialization`.
+    /// Either variant is acceptable evidence that the error reached the
+    /// caller (auth failure surfaces upstream as a `DomainError`).
+    #[tokio::test]
+    async fn test_auth_get_http_401_returns_api_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(plaid_error_body(
+                "INVALID_INPUT",
+                "INVALID_ACCESS_TOKEN",
+                "invalid access token",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client.auth_get("bad-token", &[]).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PlaidError::Api {
+                    http_status: 401,
+                    ..
+                } | PlaidError::Deserialization(_)
+            ),
+            "expected Api(401) or Deserialization for HTTP 401, got: {err:?}",
+        );
+    }
+
+    /// P2-09: HTTP 429 retries then succeeds.
+    #[tokio::test]
+    async fn test_auth_get_http_429_retries_then_succeeds() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(auth_get_body(
+                vec![],
+                vec![],
+                vec![],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client.auth_get("access-sandbox-token", &[]).await.unwrap();
+        assert!(result.accounts.is_empty());
+    }
+
+    /// P2-10: 4 consecutive 429s exhaust retries → `RateLimited`.
+    #[tokio::test]
+    async fn test_auth_get_http_429_exhausted_returns_rate_limited() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let err = client
+            .auth_get("access-sandbox-token", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PlaidError::RateLimited));
+    }
+
+    /// P2-11: HTTP 500 — like 401 above, the spec only documents 200/400
+    /// so the progenitor client classifies a 500 as `UnexpectedResponse`
+    /// → `PlaidError::Deserialization`. Either Api or Deserialization
+    /// satisfies the test (the integration layer maps both into
+    /// `DomainError::ProviderError` / `DomainError::Internal`).
+    #[tokio::test]
+    async fn test_auth_get_http_500_returns_api_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(plaid_error_body(
+                "API_ERROR",
+                "INTERNAL_SERVER_ERROR",
+                "internal server error",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client
+            .auth_get("access-sandbox-token", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PlaidError::Api {
+                    http_status: 500,
+                    ..
+                } | PlaidError::Deserialization(_)
+            ),
+            "expected Api(500) or Deserialization for HTTP 500, got: {err:?}",
+        );
+    }
+
+    /// P2-12: malformed JSON → deserialization error.
+    #[tokio::test]
+    async fn test_auth_get_malformed_json_returns_deserialization_error() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not valid json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client
+            .auth_get("access-sandbox-token", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PlaidError::Deserialization(_)));
+    }
+
+    /// P2-13: `PRODUCTS_NOT_SUPPORTED` propagates through the error
+    /// `Display` output so operators can see the diagnostic in logs
+    /// (DevOps requirement — Plaid Auth must be activated).
+    #[tokio::test]
+    async fn test_auth_get_products_not_supported_error_propagates() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
+                "INVALID_REQUEST",
+                "PRODUCTS_NOT_SUPPORTED",
+                "Auth is not enabled for this Item",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = client
+            .auth_get("access-sandbox-token", &[])
+            .await
+            .unwrap_err();
+        let display = err.to_string();
+        assert!(
+            display.contains("PRODUCTS_NOT_SUPPORTED"),
+            "expected error code in Display, got: {display}",
+        );
+    }
+
+    /// P2-14: `AchNumber` Debug must redact the routing number.
+    #[test]
+    fn test_ach_number_debug_redacts_routing() {
+        let ach = AchNumber {
+            account_id: "a-1".into(),
+            routing: "021000021".into(),
+        };
+        let debug = format!("{ach:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(debug.contains("a-1"));
+        assert!(
+            !debug.contains("021000021"),
+            "routing must NOT appear in debug output, got: {debug}",
+        );
+    }
+
+    /// P2-15: `InternationalNumber` Debug must redact the IBAN.
+    #[test]
+    fn test_international_number_debug_redacts_iban() {
+        let intl = InternationalNumber {
+            account_id: "a-1".into(),
+            iban: "GB29NWBK60161331926819".into(),
+        };
+        let debug = format!("{intl:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(debug.contains("a-1"));
+        assert!(
+            !debug.contains("GB29NWBK60161331926819"),
+            "iban must NOT appear in debug output, got: {debug}",
+        );
+    }
+
+    /// P2-16: capture tracing output during a successful `auth_get`
+    /// call and assert the access_token literal does NOT appear in any
+    /// log line (DH-3 / DH-4 mechanical enforcement).
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn test_auth_get_no_access_token_in_logs() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(auth_get_body(
+                vec![],
+                vec![],
+                vec![],
+            )))
+            .mount(&server)
+            .await;
+
+        const SECRET_TOKEN: &str = "access-sandbox-test-token";
+        client.auth_get(SECRET_TOKEN, &[]).await.unwrap();
+
+        // tracing-test's `logs_contain` returns true when the buffer
+        // contains the substring. We assert it does NOT.
+        assert!(
+            !logs_contain(SECRET_TOKEN),
+            "access_token literal must never appear in any tracing log line (DH-3)",
+        );
     }
 }
