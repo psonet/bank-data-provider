@@ -29,22 +29,25 @@ use volo_http::utils::Extension;
 
 use crate::config::ManagementConfig;
 use crate::metrics::Metrics;
+use crate::provider_info::ProviderInfo;
 
 // ── Shared state ───────────────────────────────────────────────────────
 
 /// Shared state for the management HTTP handlers.
 struct ManagementState {
     metrics: Arc<Metrics>,
+    info: ProviderInfo,
 }
 
 // ── Router ─────────────────────────────────────────────────────────────
 
 /// Creates a volo-http `Router` for the management endpoints.
-fn management_router(metrics: Arc<Metrics>) -> Router {
-    let state = Arc::new(ManagementState { metrics });
+fn management_router(metrics: Arc<Metrics>, info: ProviderInfo) -> Router {
+    let state = Arc::new(ManagementState { metrics, info });
     Router::new()
         .route("/metrics", get(handle_metrics))
         .route("/health", get(handle_health))
+        .route("/info", get(handle_info))
         .layer(Extension(state))
 }
 
@@ -110,6 +113,22 @@ async fn handle_health(Extension(state): Extension<Arc<ManagementState>>) -> imp
         })
 }
 
+/// Handles `GET /info` — returns this provider's identity as JSON for
+/// provider-discovery tooling to discover the provider over HTTP.
+async fn handle_info(Extension(state): Extension<Arc<ManagementState>>) -> impl IntoResponse {
+    let body = serde_json::to_string(&state.info).unwrap_or_else(|_| "{}".to_string());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(body)
+        .unwrap_or_else(|_| {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body("Internal error".to_string())
+                .expect("fallback response")
+        })
+}
+
 // ── Server startup ─────────────────────────────────────────────────────
 
 /// Starts the management HTTP server in a background Tokio task.
@@ -122,6 +141,7 @@ async fn handle_health(Extension(state): Extension<Arc<ManagementState>>) -> imp
 pub fn start_management_server(
     config: &ManagementConfig,
     metrics: Arc<Metrics>,
+    info: ProviderInfo,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if !config.enabled {
         info!("Management interface disabled");
@@ -132,7 +152,7 @@ pub fn start_management_server(
         .socket_addr()
         .parse()
         .expect("valid management socket address");
-    let router = management_router(metrics);
+    let router = management_router(metrics, info);
 
     info!(%addr, "Management HTTP server starting");
 
@@ -153,6 +173,16 @@ mod tests {
     use super::*;
     use crate::metrics::Metrics;
 
+    fn test_info() -> ProviderInfo {
+        ProviderInfo {
+            name: "test".to_string(),
+            company_name: "Test Co".to_string(),
+            version: "v1".to_string(),
+            service_endpoint: "test:50051".to_string(),
+            consent_price: 0.20,
+        }
+    }
+
     /// `start_management_server` must return `None` immediately when
     /// `enabled = false`, without spawning any background task.
     #[tokio::test]
@@ -162,7 +192,7 @@ mod tests {
             port: 19090,
         };
         let metrics = Arc::new(Metrics::new());
-        let handle = start_management_server(&config, metrics);
+        let handle = start_management_server(&config, metrics, test_info());
         assert!(
             handle.is_none(),
             "start_management_server must return None when disabled"
@@ -180,7 +210,7 @@ mod tests {
             port: 19091,
         };
         let metrics = Arc::new(Metrics::new());
-        let handle = start_management_server(&config, metrics);
+        let handle = start_management_server(&config, metrics, test_info());
         assert!(
             handle.is_some(),
             "start_management_server must return Some(JoinHandle) when enabled"
@@ -221,6 +251,17 @@ mod tests {
     fn test_management_router_constructs_without_panic() {
         let metrics = Arc::new(Metrics::new());
         // If this panics the test fails; no assertion needed beyond no-panic.
-        let _router = management_router(metrics);
+        let _router = management_router(metrics, test_info());
+    }
+
+    /// `ProviderInfo` serializes to the JSON shape the `/info` endpoint returns.
+    #[test]
+    fn test_provider_info_serializes_to_expected_json() {
+        let json = serde_json::to_value(test_info()).expect("serialize ProviderInfo");
+        assert_eq!(json["name"], "test");
+        assert_eq!(json["company_name"], "Test Co");
+        assert_eq!(json["version"], "v1");
+        assert_eq!(json["service_endpoint"], "test:50051");
+        assert_eq!(json["consent_price"], 0.20);
     }
 }
