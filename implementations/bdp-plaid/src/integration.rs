@@ -276,6 +276,10 @@ impl ConsentIntegration for PlaidIntegration {
                 .create_link_token(&CreateLinkTokenRequest {
                     client_user_id: &installation_id,
                     products: &["transactions"],
+                    // Consent to `auth` so the per-account bank-identifier
+                    // derivation can call `/auth/get` after Link without a
+                    // Plaid ADDITIONAL_CONSENT_REQUIRED error.
+                    additional_consented_products: &["auth"],
                     country_codes: codes.as_slice(),
                     language,
                     webhook_url: config.webhook_url.as_deref(),
@@ -532,6 +536,9 @@ impl ConsentIntegration for PlaidIntegration {
                 .create_link_token(&CreateLinkTokenRequest {
                     client_user_id: &provider_data.client_user_id,
                     products: &[], // no products needed in update mode
+                    // Re-consent to `auth` so /auth/get works after re-auth
+                    // (also grants the consent to Items linked before this).
+                    additional_consented_products: &["auth"],
                     country_codes: codes.as_slice(),
                     language,
                     webhook_url: config.webhook_url.as_deref(),
@@ -617,6 +624,9 @@ impl ConsentIntegration for PlaidIntegration {
                 .create_link_token(&CreateLinkTokenRequest {
                     client_user_id: &provider_data.client_user_id,
                     products: &[],
+                    // Re-consent to `auth` so /auth/get works after re-auth
+                    // (also grants the consent to Items linked before this).
+                    additional_consented_products: &["auth"],
                     country_codes: codes.as_slice(),
                     language: &config.language,
                     webhook_url: config.webhook_url.as_deref(),

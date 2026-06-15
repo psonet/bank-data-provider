@@ -366,6 +366,10 @@ pub struct CreateLinkTokenRequest<'a> {
     pub client_user_id: &'a str,
     /// Plaid products to enable (e.g., `["transactions"]`).
     pub products: &'a [&'a str],
+    /// Products the user consents to but that do not initialize Link — required
+    /// so their endpoints (e.g. `/auth/get`) can be called after Link without a
+    /// per-Item `ADDITIONAL_CONSENT_REQUIRED` error.
+    pub additional_consented_products: &'a [&'a str],
     /// ISO 3166-1 alpha-2 country codes.
     pub country_codes: &'a [&'a str],
     /// ISO 639-1 language code for the Link UI.
@@ -526,6 +530,15 @@ impl PlaidClient {
             .collect::<Result<_, _>>()
             .map_err(|e| PlaidError::Deserialization(format!("invalid product: {e}")))?;
 
+        let additional_consented_products: Vec<api_client::types::Products> = request
+            .additional_consented_products
+            .iter()
+            .map(|p| serde_json::from_value(serde_json::json!(p)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                PlaidError::Deserialization(format!("invalid additional consented product: {e}"))
+            })?;
+
         let country_codes: Vec<api_client::types::CountryCode> = request
             .country_codes
             .iter()
@@ -576,7 +589,11 @@ impl PlaidClient {
             // All remaining fields are optional; set to None/empty.
             access_tokens: Vec::new(),
             account_filters: None,
-            additional_consented_products: None,
+            additional_consented_products: if additional_consented_products.is_empty() {
+                None
+            } else {
+                Some(additional_consented_products)
+            },
             android_package_name: None,
             appearance_mode: None,
             auth: None,
@@ -1026,7 +1043,7 @@ impl PlaidClient {
 mod tests {
     use super::*;
     use serde_json::json;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     // ── Helpers ──────────────────────────────────────────────────────
@@ -1041,6 +1058,7 @@ mod tests {
         CreateLinkTokenRequest {
             client_user_id: "user-123",
             products: &["transactions"],
+            additional_consented_products: &["auth"],
             country_codes: &["US"],
             language: "en",
             webhook_url: None,
@@ -1092,6 +1110,34 @@ mod tests {
             result.hosted_link_url.as_deref(),
             Some("https://hosted.plaid.com/link?token=abc")
         );
+    }
+
+    /// The link-token request must carry `auth` in `additional_consented_products`
+    /// so `/auth/get` (per-account bank-identifier derivation) can be called after
+    /// Link without a Plaid `ADDITIONAL_CONSENT_REQUIRED` error.
+    #[tokio::test]
+    async fn test_create_link_token_consents_to_auth() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .and(body_partial_json(
+                json!({ "additional_consented_products": ["auth"] }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-abc123",
+                "expiration": "2025-12-31T23:59:59Z",
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let req = make_link_token_request();
+        client
+            .create_link_token(&req)
+            .await
+            .expect("request must include additional_consented_products = [auth]");
     }
 
     #[tokio::test]
