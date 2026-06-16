@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.10.0 - 2026-06-16
+#### Features
+- (**providers**) model provider identity + expose GET /info on management server - (51ec06b) - Eduard Ruzsa
+#### Bug Fixes
+- (**plaid**) consent to auth product so /auth/get works after Link - (04b793f) - Eduard Ruzsa
+
+- - -
+
 ## v1.9.0 - 2026-06-12
 #### Features
 - (**plaid**) per-account bank identifier derivation via /auth/get - (dfc810a) - Anton Velichko
