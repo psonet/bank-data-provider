@@ -112,6 +112,19 @@ pub struct YapilyConfig {
     /// Yapily API secret (from the Yapily dashboard).
     pub api_secret: String,
 
+    // Provider identity served from the management `/info` endpoint for
+    // provider discovery.
+    /// Provider key (e.g. "yapily").
+    pub name: String,
+    /// Human-readable provider name.
+    pub company_name: String,
+    /// Provider config version tag.
+    pub version: String,
+    /// gRPC endpoint other services dial this provider on.
+    pub service_endpoint: String,
+    /// Price charged per consent.
+    pub consent_price: f64,
+
     /// gRPC server configuration (listen address, HTTP/2 tuning, etc.).
     #[serde(default)]
     pub grpc: GrpcServerConfig,
@@ -512,6 +525,11 @@ mod tests {
             api_base_url: "https://api.yapily.com".to_string(),
             api_key: "super-secret-key".to_string(),
             api_secret: "super-secret-value".to_string(),
+            name: "yapily".to_string(),
+            company_name: "Yapily Ltd".to_string(),
+            version: "v1".to_string(),
+            service_endpoint: "test:50051".to_string(),
+            consent_price: 0.20,
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
             commitment: CommitmentConfig::default(),
@@ -601,6 +619,11 @@ mod tests {
             yapily {
                 api_key = "test-key"
                 api_secret = "test-secret"
+                name = "yapily"
+                company_name = "Yapily Ltd"
+                version = "v1"
+                service_endpoint = "test:50051"
+                consent_price = 0.20
                 callback_url = "https://example.com/callback"
 
                 grpc {
@@ -673,6 +696,11 @@ mod tests {
             yapily {
                 api_key = "k"
                 api_secret = "s"
+                name = "yapily"
+                company_name = "Yapily Ltd"
+                version = "v1"
+                service_endpoint = "test:50051"
+                consent_price = 0.20
                 callback_url = "https://example.com/callback"
                 bank_identifier_scheme = "bic"
 

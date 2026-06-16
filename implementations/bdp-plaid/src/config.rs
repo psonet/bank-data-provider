@@ -215,6 +215,23 @@ pub struct InstitutionMappingEntry {
     pub name: Option<String>,
 }
 
+// ── Provider-controller sync config ───────────────────────────────────
+
+/// Sync cadence read by external provider-discovery tooling. The provider
+/// server does not use these values; they are modelled only so the shared
+/// config (which carries them) deserializes under `deny_unknown_fields`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProviderSyncConfig {
+    #[serde(default)]
+    pub consent_sync_interval_seconds: u32,
+    #[serde(default)]
+    pub transaction_processing_sync_interval_seconds: u32,
+    #[serde(default)]
+    pub authorization_poll_interval_seconds: u32,
+    #[serde(default)]
+    pub authorization_poll_max_duration_seconds: u32,
+}
+
 // ── Root config ───────────────────────────────────────────────────────
 
 /// Root configuration wrapper.
@@ -236,12 +253,11 @@ pub struct ConfigRoot {
 
 /// Full configuration for the Plaid data provider server.
 ///
-/// `#[serde(deny_unknown_fields)]` is intentional: the legacy
-/// `country_code` and `bank_identifier_scheme` keys have been replaced
-/// by the single [`jurisdiction`](Self::jurisdiction) key. A HOCON
-/// file still containing one of the removed keys must surface as a
-/// clear `unknown field` deserialization error at startup (AR-1 / AR-2),
-/// not silently fall back to defaults.
+/// `#[serde(deny_unknown_fields)]` is intentional (AR-1 / AR-2): a stale key
+/// — e.g. the removed `country_code` / `bank_identifier_scheme` — must surface
+/// as a clear startup error rather than be silently ignored. Every key the
+/// shared config carries is therefore modelled here, including the
+/// controller-owned identity fields and [`config`](Self::config).
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaidConfig {
@@ -260,6 +276,23 @@ pub struct PlaidConfig {
 
     /// Plaid API secret (from the Plaid dashboard).
     pub secret: String,
+
+    // Provider identity served from the management `/info` endpoint for
+    // provider discovery.
+    /// Provider key (e.g. "plaid").
+    pub name: String,
+    /// Human-readable provider name.
+    pub company_name: String,
+    /// Provider config version tag.
+    pub version: String,
+    /// gRPC endpoint other services dial this provider on.
+    pub service_endpoint: String,
+    /// Price charged per consent.
+    pub consent_price: f64,
+
+    /// Sync cadence consumed by the controller (see [`ProviderSyncConfig`]).
+    #[serde(default)]
+    pub config: ProviderSyncConfig,
 
     /// Deployment jurisdiction. Single source of truth for both the
     /// Plaid Link `country_codes` parameter and the bank-identifier
@@ -634,6 +667,12 @@ mod tests {
             client_id: "test".to_string(),
             secret: "test".to_string(),
             jurisdiction: jurisdiction.to_string(),
+            name: "plaid".to_string(),
+            company_name: "Plaid".to_string(),
+            version: "v1".to_string(),
+            service_endpoint: "test:50051".to_string(),
+            consent_price: 0.20,
+            config: Default::default(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -707,6 +746,12 @@ mod tests {
             client_id: "test-client-id".to_string(),
             secret: "super-secret-value".to_string(),
             jurisdiction: "US".to_string(),
+            name: "plaid".to_string(),
+            company_name: "Plaid".to_string(),
+            version: "v1".to_string(),
+            service_endpoint: "test:50051".to_string(),
+            consent_price: 0.20,
+            config: Default::default(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -931,6 +976,11 @@ mod tests {
             r#"plaid {{
                 client_id = "test"
                 secret = "test"
+                name = "plaid"
+                company_name = "Plaid"
+                version = "v1"
+                service_endpoint = "test:50051"
+                consent_price = 0.20
                 callback_url = "https://example.com/callback"
                 {plaid_body}
             }}"#,
@@ -976,6 +1026,42 @@ mod tests {
         assert!(
             msg.contains("unknown field") || msg.contains("unknown"),
             "error must indicate an unknown field; got: {msg}",
+        );
+    }
+
+    /// The full shared config — controller-owned identity fields, the `config { … }`
+    /// sync block, and per-bank `country_code` — must deserialize under
+    /// `deny_unknown_fields` (these keys are now modelled, not rejected).
+    #[test]
+    fn test_full_shared_config_deserializes() {
+        let hocon = hocon_envelope(
+            r#"jurisdiction = "US"
+            config {
+                consent_sync_interval_seconds = 3600
+                transaction_processing_sync_interval_seconds = 86400
+                authorization_poll_interval_seconds = 5
+                authorization_poll_max_duration_seconds = 900
+            }
+            institution_mapping {
+                CHASUS33 {
+                    country_code = "US"
+                    institution_id = "ins_56"
+                }
+            }"#,
+        );
+        let root = load_hocon(&hocon).expect("full shared config must deserialize");
+        root.plaid.validate();
+        assert_eq!(root.plaid.name, "plaid");
+        assert_eq!(root.plaid.consent_price, 0.20);
+        assert_eq!(
+            root.plaid
+                .config
+                .transaction_processing_sync_interval_seconds,
+            86400
+        );
+        assert_eq!(
+            root.plaid.institution_mapping["CHASUS33"].institution_id,
+            "ins_56"
         );
     }
 

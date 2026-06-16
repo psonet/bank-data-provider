@@ -90,6 +90,19 @@ pub struct ConfigRoot {
 /// Full configuration for the mock bank data provider server.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MockConfig {
+    // Provider identity served from the management `/info` endpoint for
+    // provider discovery.
+    /// Provider key (e.g. "mock").
+    pub name: String,
+    /// Human-readable provider name.
+    pub company_name: String,
+    /// Provider config version tag.
+    pub version: String,
+    /// gRPC endpoint other services dial this provider on.
+    pub service_endpoint: String,
+    /// Price charged per consent.
+    pub consent_price: f64,
+
     /// gRPC server configuration (listen address, HTTP/2 tuning, etc.).
     #[serde(default)]
     pub grpc: GrpcServerConfig,
