@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tracing::{info, warn};
 use volo_http::http::StatusCode;
@@ -23,7 +23,12 @@ use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
+use crate::client::YapilyClient;
 use crate::integration::{ConsentCallbackParams, YapilyProviderData};
+
+/// Fallback consent lifetime used when Yapily reports no expiry at the
+/// authorization transition; the force-refresh path reconciles the real value.
+const DEFAULT_CONSENT_EXPIRATION_DAYS: i64 = 90;
 
 // ── Callback result types ──────────────────────────────────────────────────
 
@@ -187,21 +192,44 @@ pub struct CallbackQuery {
 /// and establishes consents.
 ///
 /// Generic over the consent store type `S`, allowing both in-memory and
-/// RocksDB backends.
-///
-/// Has access to the consent store directly (not through the orchestration
-/// layer) because callback processing needs Yapily-specific queries
-/// (`find_by` with `application_user_id`).
+/// RocksDB backends. Holds a [`YapilyClient`] so it can fetch the consent's
+/// real expiry at the authorization transition (mirroring Plaid).
 pub struct YapilyCallbackHandler<S> {
     store: Arc<S>,
+    client: Arc<YapilyClient>,
 }
 
 impl<S> YapilyCallbackHandler<S>
 where
     S: ConsentStore<YapilyProviderData>,
 {
-    pub fn new(store: Arc<S>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<S>, client: Arc<YapilyClient>) -> Self {
+        Self { store, client }
+    }
+
+    /// Best-effort fetch of the consent's expiry from Yapily at authorization
+    /// (mirrors Plaid reading `consent_expiration_time`). Returns `None` — and
+    /// the caller falls back to a default window — when the Yapily consent id is
+    /// absent/unparseable or the lookup fails, so a transient hiccup never blocks
+    /// authorization; the force-refresh path reconciles the value regardless.
+    async fn fetch_consent_expiry(
+        &self,
+        yapily_consent_id: Option<&str>,
+    ) -> Option<DateTime<Utc>> {
+        let consent_uuid = match yapily_consent_id?.parse::<uuid::Uuid>() {
+            Ok(id) => id,
+            Err(e) => {
+                warn!(error = %e, "Cannot parse Yapily consent id; using default expiry");
+                return None;
+            }
+        };
+        match self.client.get_consent_by_id(&consent_uuid).await {
+            Ok(details) => details.expires_at,
+            Err(e) => {
+                warn!(error = %e, "Yapily expiry lookup failed; using default expiry");
+                None
+            }
+        }
     }
 
     /// Process a Yapily consent callback.
@@ -315,12 +343,14 @@ where
         if let Some(ref yapily_consent_id) = params.consent_id {
             record.provider_data.yapily_consent_id = Some(yapily_consent_id.clone());
         }
-        // TODO(consent-v2): align with Plaid by fetching the real expiry from
-        // Yapily at this transition. The callback handler currently holds no
-        // Yapily client, so we set a placeholder that the force-refresh path
-        // (`GET /consents/{id}` → expires_at.or(reconfirm_by)) overwrites.
+        // Fetch the real expiry from Yapily (mirrors Plaid). Falls back to a
+        // default window if the lookup is unavailable; force-refresh reconciles.
         let now = Utc::now();
-        record.set_authorized(now, now + chrono::Duration::days(90));
+        let expires_at = self
+            .fetch_consent_expiry(params.consent_id.as_deref())
+            .await
+            .unwrap_or_else(|| now + chrono::Duration::days(DEFAULT_CONSENT_EXPIRATION_DAYS));
+        record.set_authorized(now, expires_at);
         self.store.update(record).await?;
 
         info!(
@@ -419,7 +449,7 @@ where
 mod tests {
     use super::*;
 
-    use chrono::Utc;
+    use chrono::{DateTime, Utc};
 
     use bdp_core::consent::{
         AwaitingAuthorizationConsentState, ConsentRecord, ConsentRecordState, ConsentRecordStatus,
@@ -430,6 +460,7 @@ mod tests {
     use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
     use bdp_store::ConsentStoreKv;
 
+    use crate::client::YapilyClient;
     use crate::integration::{ConsentCallbackParams, YapilyProviderData};
 
     type TestStore = ConsentStoreKv<InMemoryNamespace>;
@@ -446,6 +477,17 @@ mod tests {
             backend.namespace("pending_index"),
             backend.namespace("provider_ref_index"),
         )
+    }
+
+    /// A Yapily client most callback tests never actually contact — they error,
+    /// miss, short-circuit on an already-Authorized consent, or carry a non-UUID
+    /// consent id that fails to parse before any request is made.
+    fn make_client() -> Arc<YapilyClient> {
+        Arc::new(YapilyClient::new_with_base_url(
+            "http://127.0.0.1:1",
+            "test-key",
+            "test-secret",
+        ))
     }
 
     /// Create a consent record in AwaitingAuthorization status.
@@ -518,7 +560,7 @@ mod tests {
         let record = make_pending_record("consent-1", "app-user-1");
         save_with_ref(&*store, record).await;
 
-        let handler = YapilyCallbackHandler::new(store.clone());
+        let handler = YapilyCallbackHandler::new(store.clone(), make_client());
         let params = make_success_params("app-user-1");
         let result = handler.process_callback(params).await.unwrap();
 
@@ -550,7 +592,7 @@ mod tests {
         let record = make_pending_record("consent-err", "app-user-err");
         save_with_ref(&*store, record).await;
 
-        let handler = YapilyCallbackHandler::new(store.clone());
+        let handler = YapilyCallbackHandler::new(store.clone(), make_client());
         let params = ConsentCallbackParams {
             consent_token: String::new(),
             application_user_id: "app-user-err".to_string(),
@@ -591,7 +633,7 @@ mod tests {
     async fn test_missing_consent_returns_empty_result() {
         let store = Arc::new(make_store());
 
-        let handler = YapilyCallbackHandler::new(store);
+        let handler = YapilyCallbackHandler::new(store, make_client());
         let params = make_success_params("nonexistent-user");
         let result = handler.process_callback(params).await.unwrap();
 
@@ -618,7 +660,7 @@ mod tests {
         to_update.provider_data.consent_token = Some("old-token".to_string());
         store.update(to_update).await.unwrap();
 
-        let handler = YapilyCallbackHandler::new(store);
+        let handler = YapilyCallbackHandler::new(store, make_client());
         let params = make_success_params("app-user-auth");
         let result = handler.process_callback(params).await.unwrap();
 
@@ -632,6 +674,43 @@ mod tests {
             result.redirect_url.as_deref(),
             Some("https://app.example.com/done")
         );
+    }
+
+    /// On authorization the handler fetches the real expiry from Yapily
+    /// (`GET /consents/{id}`) and stores it on the Authorized state, mirroring
+    /// Plaid's behavior.
+    #[tokio::test]
+    async fn test_authorization_fetches_real_expiry() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let yapily_consent_id = "11111111-1111-4111-8111-111111111111";
+        let expiry = "2030-01-02T03:04:05Z";
+        Mock::given(method("GET"))
+            .and(path(format!("/consents/{yapily_consent_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "meta": { "tracingId": "test-trace" },
+                "data": { "id": yapily_consent_id, "status": "AUTHORIZED", "expiresAt": expiry },
+            })))
+            .mount(&server)
+            .await;
+
+        let store = Arc::new(make_store());
+        save_with_ref(&*store, make_pending_record("consent-exp", "app-user-exp")).await;
+
+        let client = Arc::new(YapilyClient::new_with_base_url(&server.uri(), "k", "s"));
+        let handler = YapilyCallbackHandler::new(store.clone(), client);
+
+        let mut params = make_success_params("app-user-exp");
+        params.consent_id = Some(yapily_consent_id.to_string());
+        handler.process_callback(params).await.unwrap();
+
+        let updated: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("consent-exp").await.unwrap().unwrap();
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
+        let expected = expiry.parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(updated.expires_at(), Some(expected));
     }
 
     // ── resolve_callback_outcome: redirect contract ──────────────────

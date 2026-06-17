@@ -86,6 +86,7 @@ async fn run_server<CS, SS, SSS>(
     snapshot_store: Arc<SS>,
     sync_state_store: Arc<SSS>,
     integration: Arc<YapilyIntegration>,
+    api_client: Arc<YapilyClient>,
     metrics: Arc<Metrics>,
 ) where
     CS: ConsentStore<YapilyProviderData> + 'static,
@@ -178,7 +179,7 @@ async fn run_server<CS, SS, SSS>(
 
     info!(%callback_addr, "Yapily consent callback HTTP server starting");
 
-    let callback_handler = Arc::new(YapilyCallbackHandler::new(consent_store));
+    let callback_handler = Arc::new(YapilyCallbackHandler::new(consent_store, api_client));
     let callback_app = callback_router(callback_handler);
 
     let http_handle = tokio::spawn(async move {
@@ -239,7 +240,7 @@ async fn main() {
 
     // Provider (pure API client — no storage access)
     let integration = Arc::new(YapilyIntegration::new(
-        api_client,
+        Arc::clone(&api_client),
         institution_mapping,
         config.callback_url.clone(),
         config.mutability.clone(),
@@ -275,6 +276,7 @@ async fn main() {
                 snapshot_store,
                 commitment_store,
                 integration,
+                Arc::clone(&api_client),
                 metrics,
             )
             .await;
@@ -316,6 +318,7 @@ async fn main() {
                 snapshot_store,
                 commitment_store,
                 integration,
+                Arc::clone(&api_client),
                 metrics,
             )
             .await;
