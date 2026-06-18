@@ -14,49 +14,30 @@ use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
 use bdp_integration::error::DomainError;
 use bdp_kv_store::KvStore;
 
-use crate::{deserialize, kv_to_domain, serialize};
+use crate::consent_proto;
+use crate::kv_to_domain;
 
-// ── Versioned (de)serialization with legacy bare-record fallback ──────────────
+// ── On-disk (de)serialization ────────────────────────────────────────────────
+//
+// Consent records are persisted as protobuf (see [`consent_proto`]). Field-number
+// evolution gives non-breaking schema changes, so there is no version envelope:
+// adding a field is backward-compatible by construction. `provider_data` is
+// carried as opaque bytes (bincode) inside the proto message.
 
-/// Versioned on-disk consent record. bincode tags the enum variant, so reads
-/// dispatch by version with no trial-deserialization. All new writes use the
-/// latest variant.
-///
-/// Adding a field later: snapshot the current `ConsentRecord` layout as a frozen
-/// `ConsentRecordVN` struct, add a `VN` variant, write it, and convert older
-/// variants forward. `V1` currently wraps the live `ConsentRecord`; freeze it
-/// into a snapshot struct at the next layout change.
-#[derive(serde::Deserialize)]
-#[serde(bound(deserialize = "D: serde::de::DeserializeOwned"))]
-enum StoredConsentRecord<D: Clone> {
-    V1(ConsentRecord<D>),
-}
-
-/// Borrowing mirror of [`StoredConsentRecord`] used for serialization so writes
-/// don't clone the record. Must encode identically to the owned form.
-#[derive(serde::Serialize)]
-#[serde(bound(serialize = "D: serde::Serialize"))]
-enum StoredConsentRecordRef<'a, D: Clone> {
-    V1(&'a ConsentRecord<D>),
-}
-
-/// Serialize a consent record in the current versioned envelope.
+/// Serialize a consent record to its protobuf on-disk form.
 fn serialize_consent<D>(record: &ConsentRecord<D>) -> Result<Vec<u8>, DomainError>
 where
     D: Clone + Serialize,
 {
-    serialize(&StoredConsentRecordRef::V1(record))
+    consent_proto::encode(record)
 }
 
-/// Deserialize a consent record from the versioned [`StoredConsentRecord`]
-/// envelope.
+/// Deserialize a consent record from its protobuf on-disk form.
 fn deserialize_consent<D>(bytes: &[u8]) -> Result<ConsentRecord<D>, DomainError>
 where
     D: Clone + DeserializeOwned,
 {
-    match deserialize::<StoredConsentRecord<D>>(bytes)? {
-        StoredConsentRecord::V1(record) => Ok(record),
-    }
+    consent_proto::decode(bytes)
 }
 
 /// Decode a stored consent record. Read-only counterpart used by CLI tools and
