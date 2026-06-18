@@ -13,8 +13,9 @@ use tokio_stream::StreamExt;
 // Consent service types
 use bdp_grpc::net::pso::sra::provider::consent::v1::{
     Consent, ConsentErrorCode, ConsentFeature as ProtoConsentFeature, ConsentIntegrationDetails,
-    ConsentServiceClient, ConsentServiceClientBuilder, ConsentStatus, ExtendConsentRequest,
-    GetConsentRequest, InitializeConsentRequest, RecoverConsentRequest, RevokeConsentRequest,
+    ConsentServiceClient, ConsentServiceClientBuilder, ConsentStatus, DeleteConsentRequest,
+    ExtendConsentRequest, GetConsentRequest, InitializeConsentRequest, RecoverConsentRequest,
+    RevokeConsentRequest,
 };
 
 // Account service types
@@ -111,6 +112,12 @@ enum ConsentAction {
     },
     /// Revoke an active consent
     Revoke {
+        /// Consent ID
+        #[arg(long)]
+        consent: String,
+    },
+    /// Delete a previously revoked/expired/errored consent and its data
+    Delete {
         /// Consent ID
         #[arg(long)]
         consent: String,
@@ -298,6 +305,29 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                     let resp = resp.into_inner();
                     eprintln!();
                     eprintln!("--- Consent revoked ---");
+                    eprintln!("  Consent ID: {}", resp.consent_id);
+                }
+                Err(e) => {
+                    print_grpc_error(&e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        ConsentAction::Delete { consent } => {
+            eprintln!("Connecting to {addr} ...");
+            eprintln!("Deleting consent {consent}");
+
+            let req = DeleteConsentRequest {
+                consent_id: consent.into(),
+                ..Default::default()
+            };
+
+            match client.delete_consent(req).await {
+                Ok(resp) => {
+                    let resp = resp.into_inner();
+                    eprintln!();
+                    eprintln!("--- Consent deleted ---");
                     eprintln!("  Consent ID: {}", resp.consent_id);
                 }
                 Err(e) => {
