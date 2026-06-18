@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Connect your bank</title>
+  <style>
+    body { font-family: -apple-system, system-ui, sans-serif; margin: 0; padding: 2rem;
+           display: flex; min-height: 80vh; align-items: center; justify-content: center; }
+    #status { color: #555; font-size: 1rem; text-align: center; }
+  </style>
+</head>
+<body>
+  <div id="status">Opening secure bank connection&hellip;</div>
+
+  <!-- Teller Connect is a client-side widget; the access token never touches
+       this server until the widget hands it back, which we then POST to the
+       per-consent callback below.
+       No Subresource Integrity hash is pinned: connect.js is Teller's
+       versioned, auto-updating loader and Teller publishes no stable SRI
+       digest, so pinning one would break the widget on their next release.
+       `crossorigin` must NOT be set: Teller's CDN returns no CORS headers, so a
+       crossorigin script tag would be blocked by the browser. -->
+  <script src="https://cdn.teller.io/connect/connect.js"></script>
+  <script>
+    (function () {
+      var consentId = "{consent_id}";
+      var statusEl = document.getElementById("status");
+
+      function fail(message) {
+        statusEl.textContent = message || "Could not connect your bank. You can close this window.";
+      }
+
+      if (!window.TellerConnect) {
+        fail("Failed to load Teller Connect.");
+        return;
+      }
+
+      var tellerConnect = TellerConnect.setup({
+        applicationId: "{application_id}",
+        environment: "{environment}",
+        nonce: "{nonce}",
+        onSuccess: function (enrollment) {
+          statusEl.textContent = "Finishing up…";
+          fetch("/callback?consent_id=" + encodeURIComponent(consentId), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              access_token: enrollment.accessToken,
+              user_id: enrollment.user && enrollment.user.id,
+              enrollment_id: enrollment.enrollment && enrollment.enrollment.id,
+              signatures: enrollment.signatures || []
+            })
+          })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+              if (data && data.redirect) {
+                window.location = data.redirect;
+              } else {
+                fail(data && data.error);
+              }
+            })
+            .catch(function () { fail(); });
+        },
+        onExit: function () {
+          fail("Bank connection was cancelled. You can close this window.");
+        }
+      });
+
+      tellerConnect.open();
+    })();
+  </script>
+</body>
+</html>

@@ -22,6 +22,7 @@ members = [
     "implementations/bdp-yapily",
     "implementations/bdp-plaid",
     "implementations/bdp-mock",
+    "implementations/bdp-teller",
 ]
 resolver = "2"
 

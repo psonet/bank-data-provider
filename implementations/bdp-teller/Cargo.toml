@@ -1,0 +1,80 @@
+[package]
+name = "bdp-teller"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[features]
+# When enabled, the Teller API base URL can be overridden via config
+# (e.g. to point at a mock server). Production builds hard-code the real URL.
+devmode = []
+
+[dependencies]
+# Workspace crates — domain
+bdp-core.workspace = true
+bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
+bdp-metrics.workspace = true
+
+# Sync pipeline — adapter (snapshot diffing, Path A), commitment, prover
+bdp-sync-adapter.workspace = true
+bdp-sync-commitment.workspace = true
+bdp-sync-commitment-verkle.workspace = true
+bdp-sync-prover.workspace = true
+bdp-sync-prover-local.workspace = true
+
+# Store abstraction
+bdp-kv-store.workspace = true
+bdp-kv-store-inmemory.workspace = true
+bdp-kv-store-sql.workspace = true
+bdp-store.workspace = true
+
+# gRPC + HTTP transport (Volo framework)
+volo.workspace = true
+volo-grpc.workspace = true
+volo-http.workspace = true
+
+# Async runtime
+tokio.workspace = true
+
+# Hand-written Teller REST client (no OpenAPI spec exists for Teller).
+# rustls-tls so we can attach a client certificate for Teller's mTLS.
+reqwest = { version = "0.13", features = ["json", "query", "rustls"] }
+
+# Cryptography — cursor signing, scope hashing, webhook + enrollment signature
+# verification (Ed25519 over the Teller Connect enrollment).
+sha2.workspace = true
+hmac.workspace = true
+ed25519-dalek.workspace = true
+base64 = "0.22"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde", "v4"] }
+b58 = "0.1.2"
+hex.workspace = true
+
+# Date/time
+chrono = { workspace = true, features = ["serde"] }
+
+# Error handling
+anyhow.workspace = true
+thiserror.workspace = true
+
+# Configuration
+hocon = { version = "0.9", features = ["serde-support"] }
+
+# CLI
+clap.workspace = true
+
+# Observability
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# Testing — async runtime and HTTP mocking
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"
+
+[lints]
+workspace = true
