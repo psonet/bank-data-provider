@@ -2,8 +2,8 @@ name: Build binaries
 description: >-
   Cross-compile server binaries statically linked against MUSL using
   cargo-zigbuild. Produces two variants: non-dev (default features) for all
-  three servers, and devmode for plaid and yapily. Outputs are placed under
-  dist/<variant>/<bin>.
+  four servers, and devmode for plaid, yapily, and teller. Outputs are placed
+  under dist/<variant>/<bin>.
 
 inputs:
   cache-key:
@@ -70,10 +70,11 @@ runs:
         cargo zigbuild --release --target x86_64-unknown-linux-musl \
           --bin plaid-server \
           --bin yapily-server \
-          --bin mock-server
+          --bin mock-server \
+          --bin teller-server
 
         mkdir -p dist/nondev
-        for bin in plaid-server yapily-server mock-server; do
+        for bin in plaid-server yapily-server mock-server teller-server; do
           strip "target/x86_64-unknown-linux-musl/release/${bin}"
           cp "target/x86_64-unknown-linux-musl/release/${bin}" "dist/nondev/${bin}"
         done
@@ -87,13 +88,14 @@ runs:
         set -euo pipefail
         cargo zigbuild --release --target x86_64-unknown-linux-musl \
           -p bdp-plaid  --bin plaid-server  --features devmode \
-          -p bdp-yapily --bin yapily-server
+          -p bdp-yapily --bin yapily-server \
+          -p bdp-teller --bin teller-server
         # Note: --features applies to all -p packages in the invocation, and
-        # both bdp-plaid and bdp-yapily define `devmode`, so a single build
-        # covers both.
+        # bdp-plaid, bdp-yapily, and bdp-teller each define `devmode`, so a
+        # single build covers all three.
 
         mkdir -p dist/dev
-        for bin in plaid-server yapily-server; do
+        for bin in plaid-server yapily-server teller-server; do
           strip "target/x86_64-unknown-linux-musl/release/${bin}"
           cp "target/x86_64-unknown-linux-musl/release/${bin}" "dist/dev/${bin}"
         done

@@ -7,7 +7,7 @@
 # to x86_64-unknown-linux-musl on an Ubuntu runner.
 #
 # Build args:
-#   BIN_NAME -- the binary file name under dist/ (mock-server, yapily-server, plaid-server)
+#   BIN_NAME -- the binary file name under dist/ (mock-server, yapily-server, plaid-server, teller-server)
 
 # Stage a CA bundle. A MUSL-static binary carries its own libc, but it still
 # needs the system trust store to verify TLS certificates when calling

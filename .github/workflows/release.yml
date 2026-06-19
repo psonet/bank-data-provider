@@ -77,6 +77,12 @@ jobs:
           - bin: mock-server
             variant: nondev
             tag_suffix: mock-server
+          - bin: teller-server
+            variant: nondev
+            tag_suffix: teller-server
+          - bin: teller-server
+            variant: dev
+            tag_suffix: dev-teller-server
     steps:
       - uses: actions/checkout@v6
         with:
@@ -120,8 +126,10 @@ jobs:
             echo "docker pull ${IMAGE_REPO}:${version}-plaid-server"
             echo "docker pull ${IMAGE_REPO}:${version}-yapily-server"
             echo "docker pull ${IMAGE_REPO}:${version}-mock-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-teller-server"
             echo "docker pull ${IMAGE_REPO}:${version}-dev-plaid-server"
             echo "docker pull ${IMAGE_REPO}:${version}-dev-yapily-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-dev-teller-server"
             echo '```'
           } > body.md
           cat body.md
