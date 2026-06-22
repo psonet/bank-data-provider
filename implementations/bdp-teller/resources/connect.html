@@ -42,7 +42,7 @@
         nonce: "{nonce}",
         onSuccess: function (enrollment) {
           statusEl.textContent = "Finishing up…";
-          fetch("/callback?consent_id=" + encodeURIComponent(consentId), {
+          fetch("callback?consent_id=" + encodeURIComponent(consentId), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
