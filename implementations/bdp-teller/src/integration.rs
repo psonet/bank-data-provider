@@ -297,11 +297,13 @@ impl ConsentIntegration for TellerIntegration {
                 message: "consent_id missing in Teller provider data".to_string(),
             })?;
 
+        // Mirror initialize(): consumers require an authorization-URL expiry.
+        let ttl = i64::try_from(self.authorization_url_ttl_secs).unwrap_or(i64::MAX);
         Ok((
             ConsentRecoverResult {
                 consent_id: consent_id.clone(),
                 authorization_url: self.connect_url(&consent_id),
-                authorization_url_expires_at: None,
+                authorization_url_expires_at: Some(Utc::now() + Duration::seconds(ttl)),
             },
             provider_data.clone(),
         ))
