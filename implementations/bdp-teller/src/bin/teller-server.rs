@@ -189,6 +189,7 @@ async fn run_server<CS, SS, SSS>(
         config.application_id.clone(),
         config.environment.clone(),
         token_signing_key,
+        config.consent.default_expiry_secs,
     ));
     let webhook_handler = Arc::new(TellerWebhookHandler::new(
         consent_store,

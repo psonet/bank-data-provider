@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use base64::Engine;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -51,6 +51,8 @@ pub struct TellerConnectHandler<S> {
     /// Teller "Token Signing Key". When set, the callback verifies the
     /// enrollment signature; when `None`, signature verification is skipped.
     token_signing_key: Option<VerifyingKey>,
+    /// Validity assigned to a consent at authorization, since Teller provides none.
+    consent_expiry_secs: u64,
 }
 
 impl<S> TellerConnectHandler<S>
@@ -64,6 +66,7 @@ where
         application_id: String,
         environment: String,
         token_signing_key: Option<VerifyingKey>,
+        consent_expiry_secs: u64,
     ) -> Self {
         Self {
             store,
@@ -72,6 +75,7 @@ where
             application_id,
             environment,
             token_signing_key,
+            consent_expiry_secs,
         }
     }
 
@@ -236,6 +240,11 @@ where
         record.provider_data.institution_id = first.institution.id.clone();
         record.provider_data.available_account_ids = account_ids;
         record.status = ConsentRecordStatus::Authorized;
+        // Teller enrollments don't expire; assign our own expiry if none is set.
+        if record.expires_at.is_none() {
+            record.expires_at =
+                Some(Utc::now() + Duration::seconds(self.consent_expiry_secs as i64));
+        }
         record.updated_at = Utc::now();
 
         let installation_id = record.installation_id.clone();
@@ -529,6 +538,7 @@ mod tests {
             "app_test".to_string(),
             "sandbox".to_string(),
             token_signing_key,
+            7_776_000,
         )
     }
 

@@ -284,18 +284,28 @@ fn is_loopback_http(url: &str) -> bool {
 pub struct ConsentConfig {
     #[serde(default = "default_max_confirmation_age_secs")]
     pub max_confirmation_age_secs: u64,
+
+    /// Validity assigned to an authorized consent. Teller enrollments have no
+    /// expiry, so we set one ourselves to satisfy consumers that require it.
+    #[serde(default = "default_consent_expiry_secs")]
+    pub default_expiry_secs: u64,
 }
 
 impl Default for ConsentConfig {
     fn default() -> Self {
         Self {
             max_confirmation_age_secs: default_max_confirmation_age_secs(),
+            default_expiry_secs: default_consent_expiry_secs(),
         }
     }
 }
 
 fn default_max_confirmation_age_secs() -> u64 {
     300
+}
+
+fn default_consent_expiry_secs() -> u64 {
+    90 * 24 * 60 * 60 // 90 days
 }
 
 // ── Commitment config ─────────────────────────────────────────────────────────
