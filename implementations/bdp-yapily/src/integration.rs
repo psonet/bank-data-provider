@@ -673,6 +673,13 @@ impl ConsentIntegration for YapilyIntegration {
         provider_data.consent_token.clone()
     }
 
+    /// Yapily registers the hosted `consent_request_id` in the provider_ref
+    /// index at initialization (see [`initialize`](Self::initialize)), so that
+    /// is the key to drop when the consent is deleted.
+    fn provider_ref(&self, provider_data: &YapilyProviderData) -> Option<String> {
+        provider_data.yapily_consent_request_id.clone()
+    }
+
     /// Extend a consent's reconfirmation deadline at Yapily.
     ///
     /// Calls `POST /consents/{consentId}/extend` (beta, `x-beta: true`).
@@ -1547,6 +1554,47 @@ mod tests {
         );
         assert_eq!(stored.provider_data.yapily_consent_id, None);
         assert_eq!(stored.provider_data.institution_id, "yapily-mock");
+    }
+
+    /// Deleting a consent must also drop its `provider_ref → consent_id` index
+    /// entry, so stale mappings do not outlive the consent.
+    #[tokio::test]
+    async fn test_delete_consent_removes_provider_ref_entry() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "11111111-2222-3333-4444-555555555555";
+        let user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let hosted_url = "https://hosted.yapily.com/consent?authToken=abc";
+        mock_hosted_consent_request(&server, consent_request_id, user_id, hosted_url).await;
+
+        let result = consent_service
+            .initialize_consent("bank-1", "installation-1", "https://example.com/callback", "")
+            .await
+            .unwrap();
+
+        // After init the index resolves consent_request_id → our consent.
+        let via_ref: Option<ConsentRecord<YapilyProviderData>> =
+            store.get_by_provider_ref(consent_request_id).await.unwrap();
+        assert_eq!(
+            via_ref.map(|r| r.consent_id),
+            Some(result.consent_id.clone()),
+            "provider_ref index should resolve to the consent after init",
+        );
+
+        // Deleting the consent (AwaitingAuthorization, no Yapily consent id yet →
+        // provider-side revoke is skipped) must also drop the index entry.
+        consent_service
+            .delete_consent(&result.consent_id)
+            .await
+            .unwrap();
+
+        let via_ref_after: Option<ConsentRecord<YapilyProviderData>> =
+            store.get_by_provider_ref(consent_request_id).await.unwrap();
+        assert!(
+            via_ref_after.is_none(),
+            "provider_ref index entry should be gone after delete_consent",
+        );
     }
 
     #[tokio::test]

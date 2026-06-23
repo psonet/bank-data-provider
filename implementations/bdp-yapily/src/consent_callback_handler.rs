@@ -350,6 +350,8 @@ where
             .fetch_consent_expiry(params.consent_id.as_deref())
             .await
             .unwrap_or_else(|| now + chrono::Duration::days(DEFAULT_CONSENT_EXPIRATION_DAYS));
+
+        record.provider_data.last_confirmed_at = Some(now);
         record.set_authorized(now, expires_at);
         self.store.update(record).await?;
 
@@ -583,6 +585,12 @@ mod tests {
         assert_eq!(
             updated.provider_data.yapily_consent_id.as_deref(),
             Some("yapily-consent-id-1"),
+        );
+        // The PSU just authorized, so the reconfirmation clock is anchored
+        // (mirrors Plaid's callback).
+        assert!(
+            updated.provider_data.last_confirmed_at.is_some(),
+            "last_confirmed_at should be set at authorization",
         );
     }
 

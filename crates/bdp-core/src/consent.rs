@@ -366,10 +366,25 @@ where
 
                     match status {
                         ConsentRecordStatus::Authorized => {
-                            // Authorized requires a concrete expiry; prefer the
-                            // freshly reported value, else keep the existing one.
-                            let exp = expires_at.or(record.expires_at()).unwrap_or(now);
-                            record.set_authorized(now, exp);
+                            // Prefer the freshly reported expiry, else keep the
+                            // one we already hold. Never fall back to `now` — a
+                            // consent "expiring the instant we refresh it" is
+                            // nonsensical; with no expiry anywhere, leave the
+                            // record untouched (just restamp) rather than
+                            // fabricate one. `reconcile_authorized` preserves
+                            // `authorized_at` so a routine refresh does not look
+                            // like a brand-new authorization.
+                            match expires_at.or(record.expires_at()) {
+                                Some(exp) => record.reconcile_authorized(now, exp),
+                                None => {
+                                    warn!(
+                                        consent_id,
+                                        "Provider reports Authorized but no expiry is known; \
+                                         leaving expiry unchanged",
+                                    );
+                                    record.updated_at = now;
+                                }
+                            }
                         }
                         ConsentRecordStatus::Error => record.set_error(
                             now,
@@ -463,8 +478,17 @@ where
             });
         }
 
+        // Capture the provider_ref index key before the record is gone, so the
+        // `provider_ref → consent_id` mapping does not outlive the consent.
+        let provider_ref = self.provider.provider_ref(&record.provider_data);
+
         self.provider.delete(&record.provider_data).await?;
         self.store.delete(consent_id).await?;
+
+        // Drop the index entry too (no-op when the provider registered none).
+        if let Some(provider_ref) = provider_ref {
+            self.store.delete_provider_ref(&provider_ref).await?;
+        }
 
         info!(consent_id, "Consent deleted");
 
@@ -1942,6 +1966,44 @@ mod tests {
             Some(original_expiry),
             "expires_at should be preserved when provider returns None"
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_preserves_authorized_at() {
+        // A routine reconcile of an already-Authorized consent must NOT reset
+        // authorized_at — otherwise the active-period clock (`was_active_for`,
+        // stamped on later transitions out of Authorized) restarts on every
+        // GetConsent(force_refresh=true) poll.
+        let original_authorized_at = Utc::now() - Duration::days(30);
+        let original_expiry = Utc::now() + Duration::days(60);
+        let mut record = make_record(ConsentRecordStatus::Authorized);
+        record.set_authorized(original_authorized_at, original_expiry);
+
+        let refresh = ConsentRefreshResult {
+            status: ConsentRecordStatus::Authorized,
+            provider_data: TestProviderData { token: None },
+            error_detail: None,
+            error_code: None,
+            expires_at: None,
+        };
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_refresh(refresh)),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        service.get_consent("c-1", true).await.unwrap();
+
+        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(
+            stored.authorized_at(),
+            Some(original_authorized_at),
+            "authorized_at must be preserved across a routine force-refresh",
+        );
+        // Expiry is retained (provider returned None), never reset to `now`.
+        assert_eq!(stored.expires_at(), Some(original_expiry));
     }
 
     #[tokio::test]

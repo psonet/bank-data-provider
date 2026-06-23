@@ -677,6 +677,14 @@ impl ConsentIntegration for PlaidIntegration {
         provider_data.access_token.clone()
     }
 
+    /// Plaid registers the `item_id` in the provider_ref index at the
+    /// authorization callback (for O(1) webhook lookup), so that is the key to
+    /// drop when the consent is deleted. `None` before authorization, when no
+    /// entry exists yet.
+    fn provider_ref(&self, provider_data: &PlaidProviderData) -> Option<String> {
+        provider_data.item_id.clone()
+    }
+
     async fn resolve_bank_identifier(
         &self,
         provider_data: &Self::ProviderData,

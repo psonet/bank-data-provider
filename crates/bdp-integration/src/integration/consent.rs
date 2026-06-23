@@ -67,6 +67,20 @@ pub trait ConsentIntegration: Send + Sync {
     /// Extract the access token from provider-specific data.
     fn consent_access_token(&self, provider_data: &Self::ProviderData) -> Option<String>;
 
+    /// The key this consent registered in the `provider_ref` index, if any
+    /// (e.g. Yapily's `consent_request_id`, Plaid's `item_id`).
+    ///
+    /// The orchestrator uses this to drop the `provider_ref → consent_id` entry
+    /// when the consent is deleted, so stale mappings do not outlive the
+    /// consent.
+    ///
+    /// # Default Implementation
+    ///
+    /// Returns `None` — the provider registers no index entry.
+    fn provider_ref(&self, _provider_data: &Self::ProviderData) -> Option<String> {
+        None
+    }
+
     /// Extend a consent's reconfirmation deadline at the bank/aggregator.
     ///
     /// The `user_confirmed_at` timestamp attests when the PSU confirmed

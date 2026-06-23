@@ -69,8 +69,8 @@ fn verbosity_to_filter(level: u8) -> EnvFilter {
 fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
     vec![
         NamespaceConfig::new("consent_records"),
-        NamespaceConfig::new("pending_index"),
-        NamespaceConfig::new("provider_ref_index"),
+        NamespaceConfig::new("pending_index").with_ttl(retention),
+        NamespaceConfig::new("provider_ref_index").with_ttl(retention),
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
     ]

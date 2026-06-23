@@ -472,6 +472,24 @@ impl<D: Clone> ConsentRecord<D> {
         self.updated_at = now;
     }
 
+    /// Reconcile an `Authorized` consent against a fresh provider report.
+    ///
+    /// Unlike [`set_authorized`](Self::set_authorized), this **preserves the
+    /// original `authorized_at`** when the consent is already `Authorized`, so a
+    /// routine status refresh is not mistaken for a brand-new authorization
+    /// (which would restart the active-period clock behind `was_active_for`).
+    /// When transitioning in from a non-`Authorized` state it behaves like a
+    /// fresh authorization and stamps `authorized_at = now`. `expires_at` is
+    /// always set to the supplied value.
+    pub fn reconcile_authorized(&mut self, now: DateTime<Utc>, expires_at: DateTime<Utc>) {
+        let authorized_at = self.authorized_at().unwrap_or(now);
+        self.state = ConsentRecordState::Authorized(AuthorizedConsentState {
+            authorized_at,
+            expires_at,
+        });
+        self.updated_at = now;
+    }
+
     /// Transition into `Error` with a classification and detail message.
     pub fn set_error(
         &mut self,
