@@ -1403,8 +1403,9 @@ fn yapily_account_to_domain(a: &crate::client::YapilyAccount) -> Account {
 mod tests {
     use super::*;
     use bdp_core::consent::{
-        AwaitingAuthorizationConsentState, AuthorizedConsentState, ConsentOperations, ConsentRecord,
-        ConsentRecordState, ConsentRecordStatus, ConsentServiceOrchestrator, ExpiredConsentState,
+        AuthorizedConsentState, AwaitingAuthorizationConsentState, ConsentOperations,
+        ConsentRecord, ConsentRecordState, ConsentRecordStatus, ConsentServiceOrchestrator,
+        ExpiredConsentState,
     };
     use bdp_core::integration::AccountIntegration;
     use bdp_core::ConsentStore;
@@ -1569,7 +1570,12 @@ mod tests {
         mock_hosted_consent_request(&server, consent_request_id, user_id, hosted_url).await;
 
         let result = consent_service
-            .initialize_consent("bank-1", "installation-1", "https://example.com/callback", "")
+            .initialize_consent(
+                "bank-1",
+                "installation-1",
+                "https://example.com/callback",
+                "",
+            )
             .await
             .unwrap();
 

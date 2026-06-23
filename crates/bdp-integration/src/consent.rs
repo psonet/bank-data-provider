@@ -5,11 +5,11 @@
 
 use std::future::Future;
 
-use chrono::{DateTime, Duration, Utc};
-use url::Url;
 use crate::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use crate::error::DomainError;
 use crate::processing_version::ProcessingVersion;
+use chrono::{DateTime, Duration, Utc};
+use url::Url;
 
 // ── Domain types ────────────────────────────────────────────────────────────
 
@@ -348,7 +348,6 @@ pub struct ErrorConsentState {
     pub error_code: ConsentErrorCode,
     /// Error detail message (populated when status is Error).
     pub error_detail: String,
-
 }
 
 #[derive(Debug, Clone)]

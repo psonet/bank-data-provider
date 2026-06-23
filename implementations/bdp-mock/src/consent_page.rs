@@ -215,7 +215,10 @@ where
         ConsentRecordState::Authorized(_) => {
             // Duplicate authorize (second click / page refresh): re-emit the
             // existing success redirect instead of re-running authorization.
-            info!(consent_id, "Mock consent already authorized — re-emitting redirect");
+            info!(
+                consent_id,
+                "Mock consent already authorized — re-emitting redirect"
+            );
             let url = match build_client_redirect(
                 record.redirect_url.as_str(),
                 consent_id,

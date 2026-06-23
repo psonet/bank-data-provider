@@ -258,7 +258,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bdp_core::consent::{AwaitingAuthorizationConsentState, ConsentErrorCode, ConsentRecordState};
+    use bdp_core::consent::{
+        AwaitingAuthorizationConsentState, ConsentErrorCode, ConsentRecordState,
+    };
     use bdp_integration::bank_identifier::BankIdentifierScheme;
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::InMemoryBackend;

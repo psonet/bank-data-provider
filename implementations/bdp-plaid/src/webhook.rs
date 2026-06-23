@@ -1221,7 +1221,10 @@ mod tests {
 
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-reauth").await.unwrap().unwrap();
-        assert_eq!(updated.status(), ConsentRecordStatus::ReauthorizationRequired);
+        assert_eq!(
+            updated.status(),
+            ConsentRecordStatus::ReauthorizationRequired
+        );
     }
 
     #[tokio::test]

@@ -19,11 +19,11 @@ use tracing::{debug, info, warn};
 // Re-export all consent types from bdp-integration so that
 // `use bdp_core::consent::*` keeps working.
 use bdp_integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
-use url::Url;
 pub use bdp_integration::consent::*;
 use bdp_integration::processing_version::ProcessingVersion;
 use bdp_integration::{ConsentIntegration, DomainError};
 use bdp_metrics::{Metrics, ReasonLabel};
+use url::Url;
 
 // ── ConsentStore trait ──────────────────────────────────────────────────────
 
@@ -762,13 +762,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bdp_integration::bank_identifier::BankIdentifierScheme;
     use bdp_integration::consent::{
         AuthorizedConsentState, AwaitingAuthorizationConsentState, ConsentExtendResult,
         ConsentFeature, ConsentInitResult, ConsentRecord, ConsentRecordState, ConsentRecordStatus,
         ConsentRecoverResult, ConsentRefreshResult, ErrorConsentState,
         ReauthorizationRequiredConsentState, RevokedConsentState,
     };
-    use bdp_integration::bank_identifier::BankIdentifierScheme;
     use bdp_integration::processing_version::ProcessingVersion;
     use bdp_metrics::Metrics;
     use chrono::{Duration, Utc};
@@ -2061,7 +2061,10 @@ mod tests {
         assert_eq!(info.status, ConsentStatus::ReauthorizationRequired);
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status(), ConsentRecordStatus::ReauthorizationRequired);
+        assert_eq!(
+            stored.status(),
+            ConsentRecordStatus::ReauthorizationRequired
+        );
         // ReauthorizationRequired carries no error_detail in the new state model.
         assert!(stored.error_detail().is_none());
     }

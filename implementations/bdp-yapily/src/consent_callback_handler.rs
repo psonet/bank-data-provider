@@ -212,10 +212,7 @@ where
     /// the caller falls back to a default window — when the Yapily consent id is
     /// absent/unparseable or the lookup fails, so a transient hiccup never blocks
     /// authorization; the force-refresh path reconciles the value regardless.
-    async fn fetch_consent_expiry(
-        &self,
-        yapily_consent_id: Option<&str>,
-    ) -> Option<DateTime<Utc>> {
+    async fn fetch_consent_expiry(&self, yapily_consent_id: Option<&str>) -> Option<DateTime<Utc>> {
         let consent_uuid = match yapily_consent_id?.parse::<uuid::Uuid>() {
             Ok(id) => id,
             Err(e) => {

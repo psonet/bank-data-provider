@@ -295,10 +295,12 @@ fn state_from_proto(s: ConsentStateProto) -> Result<ConsentRecordState, DomainEr
                 )?,
             })
         }
-        ConsentStateProto::Authorized(a) => ConsentRecordState::Authorized(AuthorizedConsentState {
-            authorized_at: ms_to_datetime(a.authorized_at_ms, "authorized_at")?,
-            expires_at: ms_to_datetime(a.expires_at_ms, "expires_at")?,
-        }),
+        ConsentStateProto::Authorized(a) => {
+            ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: ms_to_datetime(a.authorized_at_ms, "authorized_at")?,
+                expires_at: ms_to_datetime(a.expires_at_ms, "expires_at")?,
+            })
+        }
         ConsentStateProto::Error(e) => ConsentRecordState::Error(ErrorConsentState {
             failed_at: ms_to_datetime(e.failed_at_ms, "failed_at")?,
             error_code: error_code_from_proto(e.error_code)?,
@@ -592,10 +594,12 @@ mod tests {
     #[test]
     fn unknown_enum_value_is_rejected() {
         let mut proto = ConsentRecordProto::decode(
-            encode(&base(ConsentRecordState::Authorized(AuthorizedConsentState {
-                authorized_at: ts(0),
-                expires_at: ts(1000),
-            })))
+            encode(&base(ConsentRecordState::Authorized(
+                AuthorizedConsentState {
+                    authorized_at: ts(0),
+                    expires_at: ts(1000),
+                },
+            )))
             .unwrap()
             .as_slice(),
         )
