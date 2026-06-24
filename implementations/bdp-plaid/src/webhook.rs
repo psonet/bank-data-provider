@@ -483,17 +483,30 @@ where
         info!(
             consent_id = %record.consent_id,
             item_id = %item_id,
-            old_status = ?record.status,
+            old_status = ?record.status(),
             new_status = ?new_status,
             "Updating consent status from webhook",
         );
 
-        record.status = new_status.clone();
-        record.error_detail = error_detail.clone();
-        // Plaid ITEM errors that land in `Error` are provider/bank-side faults
-        // (mapped to the generic ProviderError); reauth/expired/revoked carry none.
-        record.error_code = ConsentErrorCode::from_status(&new_status);
-        record.updated_at = Utc::now();
+        let now = Utc::now();
+        match &new_status {
+            ConsentRecordStatus::ReauthorizationRequired => {
+                record.set_reauthorization_required(now)
+            }
+            ConsentRecordStatus::Expired => record.set_expired(now),
+            ConsentRecordStatus::Revoked => record.set_revoked(now),
+            // Plaid ITEM errors that land in `Error` are provider/bank-side
+            // faults, mapped to the generic ProviderError.
+            ConsentRecordStatus::Error => record.set_error(
+                now,
+                ConsentErrorCode::from_status(&ConsentRecordStatus::Error).unwrap_or_default(),
+                error_detail.clone().unwrap_or_default(),
+            ),
+            // A webhook never drives a consent into these states; just restamp.
+            ConsentRecordStatus::Authorized | ConsentRecordStatus::AwaitingAuthorization => {
+                record.updated_at = now
+            }
+        }
         self.store.update(record).await?;
 
         Ok(WebhookAction::ConsentStatusUpdate {
@@ -624,7 +637,11 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
+    use bdp_core::consent::{
+        AuthorizedConsentState, ConsentRecord, ConsentRecordState, ConsentRecordStatus,
+        ConsentStore,
+    };
+    use bdp_integration::bank_identifier::BankIdentifierScheme;
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
     use bdp_store::ConsentStoreKv;
@@ -671,9 +688,6 @@ mod tests {
             consent_id: consent_id.to_string(),
             bank_id: "DEUTDEFF".to_string(),
             installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://app.example.com/done".to_string(),
-            error_detail: None,
             provider_data: PlaidProviderData {
                 access_token: Some("access-sandbox-test".to_string()),
                 item_id: Some(item_id.to_string()),
@@ -687,14 +701,15 @@ mod tests {
                 last_confirmed_at: None,
             },
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            redirect_url: "https://example.com/callback".parse().unwrap(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         }
     }
 
@@ -1093,7 +1108,7 @@ mod tests {
         // Verify the store was updated
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-exp").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Expired);
+        assert_eq!(updated.status(), ConsentRecordStatus::Expired);
     }
 
     #[tokio::test]
@@ -1126,7 +1141,7 @@ mod tests {
 
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-rev").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Revoked);
+        assert_eq!(updated.status(), ConsentRecordStatus::Revoked);
     }
 
     #[tokio::test]
@@ -1166,9 +1181,9 @@ mod tests {
 
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-err").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Error);
-        assert!(updated.error_detail.is_some());
-        assert_eq!(updated.error_code, Some(ConsentErrorCode::ProviderError));
+        assert_eq!(updated.status(), ConsentRecordStatus::Error);
+        assert!(updated.error_detail().is_some());
+        assert_eq!(updated.error_code(), Some(ConsentErrorCode::ProviderError));
     }
 
     #[tokio::test]
@@ -1206,7 +1221,10 @@ mod tests {
 
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-reauth").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::ReauthorizationRequired);
+        assert_eq!(
+            updated.status(),
+            ConsentRecordStatus::ReauthorizationRequired
+        );
     }
 
     #[tokio::test]

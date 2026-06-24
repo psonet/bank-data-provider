@@ -11,6 +11,7 @@
 
 pub mod commitment;
 pub mod consent;
+pub mod consent_proto;
 pub mod snapshot;
 
 pub use commitment::CommitmentStoreKv;

@@ -19,6 +19,9 @@ tokio.workspace = true
 # Date/time
 chrono.workspace = true
 
+# URLs (consent redirect target)
+url.workspace = true
+
 # Serialization
 serde = { workspace = true, optional = true }
 

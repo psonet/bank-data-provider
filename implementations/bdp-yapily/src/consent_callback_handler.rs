@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tracing::{info, warn};
 use volo_http::http::StatusCode;
@@ -18,12 +18,17 @@ use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
-use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
+use bdp_core::consent::{ConsentErrorCode, ConsentRecordState};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
+use crate::client::YapilyClient;
 use crate::integration::{ConsentCallbackParams, YapilyProviderData};
+
+/// Fallback consent lifetime used when Yapily reports no expiry at the
+/// authorization transition; the force-refresh path reconciles the real value.
+const DEFAULT_CONSENT_EXPIRATION_DAYS: i64 = 90;
 
 // ── Callback result types ──────────────────────────────────────────────────
 
@@ -187,21 +192,41 @@ pub struct CallbackQuery {
 /// and establishes consents.
 ///
 /// Generic over the consent store type `S`, allowing both in-memory and
-/// RocksDB backends.
-///
-/// Has access to the consent store directly (not through the orchestration
-/// layer) because callback processing needs Yapily-specific queries
-/// (`find_by` with `application_user_id`).
+/// RocksDB backends. Holds a [`YapilyClient`] so it can fetch the consent's
+/// real expiry at the authorization transition (mirroring Plaid).
 pub struct YapilyCallbackHandler<S> {
     store: Arc<S>,
+    client: Arc<YapilyClient>,
 }
 
 impl<S> YapilyCallbackHandler<S>
 where
     S: ConsentStore<YapilyProviderData>,
 {
-    pub fn new(store: Arc<S>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<S>, client: Arc<YapilyClient>) -> Self {
+        Self { store, client }
+    }
+
+    /// Best-effort fetch of the consent's expiry from Yapily at authorization
+    /// (mirrors Plaid reading `consent_expiration_time`). Returns `None` — and
+    /// the caller falls back to a default window — when the Yapily consent id is
+    /// absent/unparseable or the lookup fails, so a transient hiccup never blocks
+    /// authorization; the force-refresh path reconciles the value regardless.
+    async fn fetch_consent_expiry(&self, yapily_consent_id: Option<&str>) -> Option<DateTime<Utc>> {
+        let consent_uuid = match yapily_consent_id?.parse::<uuid::Uuid>() {
+            Ok(id) => id,
+            Err(e) => {
+                warn!(error = %e, "Cannot parse Yapily consent id; using default expiry");
+                return None;
+            }
+        };
+        match self.client.get_consent_by_id(&consent_uuid).await {
+            Ok(details) => details.expires_at,
+            Err(e) => {
+                warn!(error = %e, "Yapily expiry lookup failed; using default expiry");
+                None
+            }
+        }
     }
 
     /// Process a Yapily consent callback.
@@ -223,109 +248,108 @@ where
             "Processing consent callback",
         );
 
-        // Resolve the consent record via the provider_ref index (O(1) lookup).
-        // Falls back to the consent_request_id from the callback query params.
+        // `consentRequestId` is our provider_ref index key, and Yapily always
+        // includes it on the redirect. Without it there is no way to resolve the
+        // consent, so reject the callback rather than guess.
         let provider_ref = params.consent_request_id.as_deref().unwrap_or_default();
-        let record = if !provider_ref.is_empty() {
-            self.store.get_by_provider_ref(provider_ref).await?
-        } else {
-            None
+        if provider_ref.is_empty() {
+            return Err(DomainError::InvalidRequest {
+                message: "Missing required callback parameter: consentRequestId".into(),
+            });
+        }
+
+        // Resolve the consent via the provider_ref index (O(1) lookup). An
+        // unknown reference has no consent to establish, so return an empty
+        // result early (the HTTP layer renders it without a redirect).
+        let Some(mut record) = self.store.get_by_provider_ref(provider_ref).await? else {
+            return Ok(CallbackResult {
+                consent_id: String::new(),
+                installation_id: String::new(),
+                redirect_url: None,
+                bank_error: None,
+            });
         };
 
-        // 1. Check for authorization failure
-        if let Some(ref error_source) = params.error_source {
+        // Identity and the redirect target are immutable across the lifecycle;
+        // capture them once and reuse on every return path below.
+        let consent_id = record.consent_id.clone();
+        let installation_id = record.installation_id.clone();
+        let redirect_url = record.redirect_url.to_string();
+
+        // 1. Bank-side authorization failure.
+        if let Some(error_source) = params.error_source.as_deref() {
             warn!(
-                application_user_id = %params.application_user_id,
+                %consent_id,
                 error_source,
                 error = params.error.as_deref().unwrap_or(""),
                 "Bank authorization failed",
             );
             let code = classify_yapily_error(Some(error_source), params.error.as_deref());
-            // Keep the raw provider strings in error_detail for support /
-            // debugging — only the normalized code reaches the client.
-            let error_detail = format!(
-                "Yapily callback error: source={}, error={}",
-                error_source,
-                params.error.as_deref().unwrap_or("<unset>"),
-            );
-            // Capture the redirect context BEFORE the update consumes `record`
-            // so the client still bounces back with success=false.
-            let (consent_id, installation_id, redirect_url) = match record {
-                Some(mut rec) => {
-                    let consent_id = rec.consent_id.clone();
-                    let installation_id = rec.installation_id.clone();
-                    let redirect_url = Some(rec.redirect_url.clone());
-                    if rec.status == ConsentRecordStatus::AwaitingAuthorization {
-                        rec.status = ConsentRecordStatus::Error;
-                        rec.error_detail = Some(error_detail);
-                        // Persist the classified code so the gRPC
-                        // ConsentIntegrationDetails.error_code surfaces it on refetch.
-                        rec.error_code = Some(code);
-                        rec.updated_at = Utc::now();
-                        self.store.update(rec).await?;
-                    }
-                    (consent_id, installation_id, redirect_url)
-                }
-                None => (String::new(), String::new(), None),
-            };
-
+            // Only a still-pending consent is flipped to Error.
+            if matches!(record.state, ConsentRecordState::AwaitingAuthorization(_)) {
+                // Keep the raw provider strings in error_detail for support /
+                // debugging — only the normalized code reaches the client.
+                let error_detail = format!(
+                    "Yapily callback error: source={}, error={}",
+                    error_source,
+                    params.error.as_deref().unwrap_or("<unset>"),
+                );
+                record.set_error(Utc::now(), code, error_detail);
+                self.store.update(record).await?;
+            }
             return Ok(CallbackResult {
                 consent_id,
                 installation_id,
-                redirect_url,
+                redirect_url: Some(redirect_url),
                 bank_error: Some(code),
             });
         }
 
-        // 2. Validate required parameters
+        // 2. Validate the success-path parameters.
         if params.consent_token.is_empty() {
             return Err(DomainError::InvalidRequest {
                 message: "Missing required callback parameter: consent".into(),
             });
         }
-        if params.application_user_id.is_empty() {
-            return Err(DomainError::InvalidRequest {
-                message: "Missing required callback parameter: application-user-id".into(),
-            });
+
+        // 3. Dispatch on the consent's current state:
+        //    - Authorized: duplicate callback / page refresh — re-emit the redirect.
+        //    - AwaitingAuthorization: the expected case — finalize below.
+        //    - anything else: reject.
+        match &record.state {
+            ConsentRecordState::Authorized(_) => {
+                info!(%consent_id, "Consent already authorized — returning existing redirect");
+                return Ok(CallbackResult {
+                    consent_id,
+                    installation_id,
+                    redirect_url: Some(redirect_url),
+                    bank_error: None,
+                });
+            }
+            ConsentRecordState::AwaitingAuthorization(_) => {}
+            _ => {
+                return Err(DomainError::InvalidConsentStatus {
+                    consent_id,
+                    status: bdp_core::consent::ConsentStatus::Pending,
+                });
+            }
         }
 
-        // 3. Locate the consent record
-        let mut record = record.ok_or_else(|| DomainError::ConsentNotFound {
-            consent_id: format!("consent-request-id:{}", provider_ref),
-        })?;
-
-        // 4. If already authorized (duplicate callback / page refresh), return redirect
-        if record.status == ConsentRecordStatus::Authorized {
-            info!(
-                consent_id = %record.consent_id,
-                "Consent already authorized — returning existing redirect",
-            );
-            return Ok(CallbackResult {
-                consent_id: record.consent_id,
-                installation_id: record.installation_id,
-                redirect_url: Some(record.redirect_url),
-                bank_error: None,
-            });
-        }
-
-        // 5. Verify consent is in the expected state
-        if record.status != ConsentRecordStatus::AwaitingAuthorization {
-            return Err(DomainError::InvalidConsentStatus {
-                consent_id: record.consent_id.clone(),
-                status: bdp_core::consent::ConsentStatus::Pending,
-            });
-        }
-
-        // 6. Update with consent token, consent IDs, and mark as authorized
-        let consent_id = record.consent_id.clone();
-        let installation_id = record.installation_id.clone();
-        let redirect_url = Some(record.redirect_url.clone());
+        // 4. Store the consent token / Yapily consent id and mark authorized.
         record.provider_data.consent_token = Some(params.consent_token);
         if let Some(ref yapily_consent_id) = params.consent_id {
             record.provider_data.yapily_consent_id = Some(yapily_consent_id.clone());
         }
-        record.status = ConsentRecordStatus::Authorized;
-        record.updated_at = Utc::now();
+        // Fetch the real expiry from Yapily (mirrors Plaid). Falls back to a
+        // default window if the lookup is unavailable; force-refresh reconciles.
+        let now = Utc::now();
+        let expires_at = self
+            .fetch_consent_expiry(params.consent_id.as_deref())
+            .await
+            .unwrap_or_else(|| now + chrono::Duration::days(DEFAULT_CONSENT_EXPIRATION_DAYS));
+
+        record.provider_data.last_confirmed_at = Some(now);
+        record.set_authorized(now, expires_at);
         self.store.update(record).await?;
 
         info!(
@@ -338,7 +362,7 @@ where
         Ok(CallbackResult {
             consent_id,
             installation_id,
-            redirect_url,
+            redirect_url: Some(redirect_url),
             bank_error: None,
         })
     }
@@ -424,14 +448,18 @@ where
 mod tests {
     use super::*;
 
-    use chrono::Utc;
+    use chrono::{DateTime, Utc};
 
-    use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
-    use bdp_core::integration::error::DomainError;
+    use bdp_core::consent::{
+        AwaitingAuthorizationConsentState, ConsentRecord, ConsentRecordState, ConsentRecordStatus,
+        ConsentStore,
+    };
+    use bdp_core::integration::bank_identifier::BankIdentifierScheme;
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
     use bdp_store::ConsentStoreKv;
 
+    use crate::client::YapilyClient;
     use crate::integration::{ConsentCallbackParams, YapilyProviderData};
 
     type TestStore = ConsentStoreKv<InMemoryNamespace>;
@@ -450,6 +478,17 @@ mod tests {
         )
     }
 
+    /// A Yapily client most callback tests never actually contact — they error,
+    /// miss, short-circuit on an already-Authorized consent, or carry a non-UUID
+    /// consent id that fails to parse before any request is made.
+    fn make_client() -> Arc<YapilyClient> {
+        Arc::new(YapilyClient::new_with_base_url(
+            "http://127.0.0.1:1",
+            "test-key",
+            "test-secret",
+        ))
+    }
+
     /// Create a consent record in AwaitingAuthorization status.
     fn make_pending_record(
         consent_id: &str,
@@ -459,9 +498,6 @@ mod tests {
             consent_id: consent_id.to_string(),
             bank_id: "test-bank".to_string(),
             installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: "https://app.example.com/done".to_string(),
-            error_detail: None,
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "yapily-uuid-1".to_string(),
                 yapily_consent_request_id: Some("req-1".to_string()),
@@ -475,14 +511,15 @@ mod tests {
                 last_confirmed_at: None,
             },
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            redirect_url: "https://app.example.com/done".parse().unwrap(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
-            error_code: None,
+            state: ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                provider_ref: "req-1".to_string(),
+                authorization_url_expires_at: Utc::now() + chrono::Duration::seconds(300),
+            }),
         }
     }
 
@@ -522,7 +559,7 @@ mod tests {
         let record = make_pending_record("consent-1", "app-user-1");
         save_with_ref(&*store, record).await;
 
-        let handler = YapilyCallbackHandler::new(store.clone());
+        let handler = YapilyCallbackHandler::new(store.clone(), make_client());
         let params = make_success_params("app-user-1");
         let result = handler.process_callback(params).await.unwrap();
 
@@ -537,7 +574,7 @@ mod tests {
         // Verify the consent is now Authorized with the correct data.
         let updated: ConsentRecord<YapilyProviderData> =
             store.get_by_id("consent-1").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
         assert_eq!(
             updated.provider_data.consent_token.as_deref(),
             Some("consent-token-abc"),
@@ -545,6 +582,12 @@ mod tests {
         assert_eq!(
             updated.provider_data.yapily_consent_id.as_deref(),
             Some("yapily-consent-id-1"),
+        );
+        // The PSU just authorized, so the reconfirmation clock is anchored
+        // (mirrors Plaid's callback).
+        assert!(
+            updated.provider_data.last_confirmed_at.is_some(),
+            "last_confirmed_at should be set at authorization",
         );
     }
 
@@ -554,7 +597,7 @@ mod tests {
         let record = make_pending_record("consent-err", "app-user-err");
         save_with_ref(&*store, record).await;
 
-        let handler = YapilyCallbackHandler::new(store.clone());
+        let handler = YapilyCallbackHandler::new(store.clone(), make_client());
         let params = ConsentCallbackParams {
             consent_token: String::new(),
             application_user_id: "app-user-err".to_string(),
@@ -581,26 +624,28 @@ mod tests {
 
         let updated: ConsentRecord<YapilyProviderData> =
             store.get_by_id("consent-err").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Error);
-        assert_eq!(updated.error_code, Some(ConsentErrorCode::UserCancelled));
-        let detail = updated.error_detail.expect("error_detail set");
+        assert_eq!(updated.status(), ConsentRecordStatus::Error);
+        assert_eq!(updated.error_code(), Some(ConsentErrorCode::UserCancelled));
+        let detail = updated.error_detail().expect("error_detail set");
         assert!(detail.contains("user"), "got: {detail}");
         assert!(detail.contains("access_denied"), "got: {detail}");
     }
 
+    /// When no consent matches the provider_ref, the callback cannot be tied to
+    /// a consent; we return an empty result (not an error) so the HTTP layer
+    /// renders it without a redirect.
     #[tokio::test]
-    async fn test_missing_consent_returns_not_found() {
+    async fn test_missing_consent_returns_empty_result() {
         let store = Arc::new(make_store());
 
-        let handler = YapilyCallbackHandler::new(store);
+        let handler = YapilyCallbackHandler::new(store, make_client());
         let params = make_success_params("nonexistent-user");
-        let result = handler.process_callback(params).await;
+        let result = handler.process_callback(params).await.unwrap();
 
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            DomainError::ConsentNotFound { .. } => {}
-            other => panic!("Expected ConsentNotFound, got: {other:?}"),
-        }
+        assert_eq!(result.consent_id, "");
+        assert_eq!(result.installation_id, "");
+        assert_eq!(result.redirect_url, None);
+        assert!(result.bank_error.is_none());
     }
 
     /// When the callback arrives for an already-authorized consent
@@ -615,22 +660,62 @@ mod tests {
         save_with_ref(&*store, record).await;
         let mut to_update: ConsentRecord<YapilyProviderData> =
             store.get_by_id("consent-auth").await.unwrap().unwrap();
-        to_update.status = ConsentRecordStatus::Authorized;
+        let now = Utc::now();
+        to_update.set_authorized(now, now + chrono::Duration::days(90));
         to_update.provider_data.consent_token = Some("old-token".to_string());
         store.update(to_update).await.unwrap();
 
-        let handler = YapilyCallbackHandler::new(store);
+        let handler = YapilyCallbackHandler::new(store, make_client());
         let params = make_success_params("app-user-auth");
         let result = handler.process_callback(params).await.unwrap();
 
-        // Should succeed with the existing consent_id and redirect URL.
+        // Should succeed with the existing consent_id. redirect_url is now a
+        // top-level field on ConsentRecord (always present), so a duplicate
+        // post-auth callback re-emits the redirect rather than returning None.
         assert_eq!(result.consent_id, "consent-auth");
         assert_eq!(result.installation_id, "inst-1");
         assert!(result.bank_error.is_none());
         assert_eq!(
             result.redirect_url.as_deref(),
-            Some("https://app.example.com/done"),
+            Some("https://app.example.com/done")
         );
+    }
+
+    /// On authorization the handler fetches the real expiry from Yapily
+    /// (`GET /consents/{id}`) and stores it on the Authorized state, mirroring
+    /// Plaid's behavior.
+    #[tokio::test]
+    async fn test_authorization_fetches_real_expiry() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let yapily_consent_id = "11111111-1111-4111-8111-111111111111";
+        let expiry = "2030-01-02T03:04:05Z";
+        Mock::given(method("GET"))
+            .and(path(format!("/consents/{yapily_consent_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "meta": { "tracingId": "test-trace" },
+                "data": { "id": yapily_consent_id, "status": "AUTHORIZED", "expiresAt": expiry },
+            })))
+            .mount(&server)
+            .await;
+
+        let store = Arc::new(make_store());
+        save_with_ref(&*store, make_pending_record("consent-exp", "app-user-exp")).await;
+
+        let client = Arc::new(YapilyClient::new_with_base_url(&server.uri(), "k", "s"));
+        let handler = YapilyCallbackHandler::new(store.clone(), client);
+
+        let mut params = make_success_params("app-user-exp");
+        params.consent_id = Some(yapily_consent_id.to_string());
+        handler.process_callback(params).await.unwrap();
+
+        let updated: ConsentRecord<YapilyProviderData> =
+            store.get_by_id("consent-exp").await.unwrap().unwrap();
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
+        let expected = expiry.parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(updated.expires_at(), Some(expected));
     }
 
     // ── resolve_callback_outcome: redirect contract ──────────────────

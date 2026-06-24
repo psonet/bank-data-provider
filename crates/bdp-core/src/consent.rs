@@ -18,11 +18,12 @@ use tracing::{debug, info, warn};
 
 // Re-export all consent types from bdp-integration so that
 // `use bdp_core::consent::*` keeps working.
-use bdp_integration::bank_identifier::BankIdentifier;
+use bdp_integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 pub use bdp_integration::consent::*;
 use bdp_integration::processing_version::ProcessingVersion;
 use bdp_integration::{ConsentIntegration, DomainError};
 use bdp_metrics::{Metrics, ReasonLabel};
+use url::Url;
 
 // ── ConsentStore trait ──────────────────────────────────────────────────────
 
@@ -163,19 +164,30 @@ fn record_status_to_domain(status: &ConsentRecordStatus) -> ConsentStatus {
 }
 
 fn record_to_consent_info<D: Clone>(record: &ConsentRecord<D>) -> ConsentInfo {
+    // Read state-specific fields straight from the variant that owns them, so the
+    // invariants are enforced by the match rather than re-derived from `status`.
+    let (expires_at, error_code, error_detail) = match &record.state {
+        ConsentRecordState::Authorized(s) => (Some(s.expires_at), None, None),
+        ConsentRecordState::Error(s) => (None, Some(s.error_code), Some(s.error_detail.clone())),
+        ConsentRecordState::AwaitingAuthorization(_)
+        | ConsentRecordState::Revoked(_)
+        | ConsentRecordState::Expired(_)
+        | ConsentRecordState::ReauthorizationRequired(_) => (None, None, None),
+    };
+
     ConsentInfo {
         consent_id: record.consent_id.clone(),
         bank_id: record.bank_id.clone(),
         installation_id: record.installation_id.clone(),
-        status: record_status_to_domain(&record.status),
-        error_code: record.error_code,
-        error_detail: record.error_detail.clone(),
+        status: record_status_to_domain(&record.state.status()),
+        error_code,
+        error_detail,
         last_successful_transactions_update: None,
         last_failed_transactions_update: None,
-        redirect_url: record.redirect_url.clone(),
+        redirect_url: record.redirect_url.to_string(),
         features: record.features.clone(),
-        expires_at: record.expires_at,
-        bank_identifier_scheme: record.bank_identifier_scheme,
+        expires_at,
+        bank_identifier_scheme: Some(record.bank_identifier_scheme),
     }
 }
 
@@ -205,9 +217,16 @@ where
             // If the authorization URL has expired (or was never set), the user
             // can no longer complete this consent. Transition it to Expired and
             // allow creating a new one.
-            let url_expired = pending
-                .authorization_url_expires_at
-                .map_or(true, |expires_at| expires_at < Utc::now());
+            // find_pending only ever returns AwaitingAuthorization consents, so
+            // read that state's fields directly. Anything else is a stale index
+            // entry and is treated as always-replaceable.
+            let (url_expired, stale_provider_ref) = match &pending.state {
+                ConsentRecordState::AwaitingAuthorization(s) => (
+                    s.authorization_url_expires_at < Utc::now(),
+                    (!s.provider_ref.is_empty()).then(|| s.provider_ref.clone()),
+                ),
+                _ => (true, None),
+            };
 
             if !url_expired {
                 warn!(bank_id, installation_id, "Pending consent already exists");
@@ -225,12 +244,11 @@ where
             );
 
             // Clean up provider_ref index entry before expiring.
-            if let Some(ref provider_ref) = pending.provider_ref {
-                self.store.delete_provider_ref(provider_ref).await?;
+            if let Some(provider_ref) = stale_provider_ref {
+                self.store.delete_provider_ref(&provider_ref).await?;
             }
 
-            pending.status = ConsentRecordStatus::Expired;
-            pending.updated_at = Utc::now();
+            pending.set_expired(Utc::now());
             self.store.update(pending).await?;
         }
 
@@ -243,23 +261,31 @@ where
         // 3. Persist the consent record
         let now = Utc::now();
         let consent_id = init_result.consent_id.clone();
+        // `redirect_url` is validated upstream (gRPC layer) but stored as a parsed
+        // `Url`; reject defensively if it is not a valid absolute URL.
+        let redirect_url = Url::parse(redirect_url).map_err(|e| DomainError::InvalidRequest {
+            message: format!("invalid redirect_url: {e}"),
+        })?;
         let record = ConsentRecord {
             consent_id: consent_id.clone(),
             bank_id: bank_id.to_string(),
             installation_id: installation_id.to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: redirect_url.to_string(),
-            error_detail: None,
-            provider_data,
-            features: init_result.features.clone(),
-            expires_at: None,
-            authorization_url_expires_at: init_result.authorization_url_expires_at,
-            provider_ref: init_result.provider_ref.clone(),
-            processing_version: init_result.processing_version,
-            bank_identifier_scheme: init_result.bank_identifier_scheme,
             created_at: now,
             updated_at: now,
-            error_code: None,
+            processing_version: init_result.processing_version,
+            // New consents always carry a scheme; default defensively if absent.
+            bank_identifier_scheme: init_result
+                .bank_identifier_scheme
+                .unwrap_or(BankIdentifierScheme::Bic),
+            redirect_url,
+            features: init_result.features.clone(),
+            provider_data,
+            state: ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                provider_ref: init_result.provider_ref.clone().unwrap_or_default(),
+                authorization_url_expires_at: init_result
+                    .authorization_url_expires_at
+                    .unwrap_or(now),
+            }),
         };
 
         self.store.save(record).await?;
@@ -304,7 +330,7 @@ where
         //   Error back to AwaitingAuthorization on the next refetch.
         if force_refresh
             && !matches!(
-                record.status,
+                record.status(),
                 ConsentRecordStatus::AwaitingAuthorization | ConsentRecordStatus::Error,
             )
         {
@@ -316,49 +342,76 @@ where
                 .await
             {
                 Ok(refresh) => {
-                    // Only update if provider reports a different status or provider data changed
-                    if refresh.status != record.status {
+                    let now = Utc::now();
+                    let old_status = record.status();
+                    if refresh.status != old_status {
                         info!(
                             consent_id,
-                            old_status = ?record.status,
+                            ?old_status,
                             new_status = ?refresh.status,
                             "Consent status reconciled from provider",
                         );
-
-                        record.status = refresh.status;
-                        record.provider_data = refresh.provider_data;
-                        record.error_detail = refresh.error_detail;
-                        record.error_code = refresh.error_code;
-                        if refresh.expires_at.is_some() {
-                            record.expires_at = refresh.expires_at;
-                        }
-                        record.updated_at = Utc::now();
-                        self.store.update(record.clone()).await?;
-                    } else {
-                        // Status matches but provider data may have changed (e.g. token refresh)
-                        record.provider_data = refresh.provider_data;
-                        record.error_detail = refresh.error_detail;
-                        record.error_code = refresh.error_code;
-                        if refresh.expires_at.is_some() {
-                            record.expires_at = refresh.expires_at;
-                        }
-                        record.updated_at = Utc::now();
-                        self.store.update(record.clone()).await?;
                     }
+
+                    // Provider data may change even when the status does not
+                    // (e.g. token refresh).
+                    let ConsentRefreshResult {
+                        status,
+                        provider_data,
+                        error_detail,
+                        error_code,
+                        expires_at,
+                    } = refresh;
+                    record.provider_data = provider_data;
+
+                    match status {
+                        ConsentRecordStatus::Authorized => {
+                            // Prefer the freshly reported expiry, else keep the
+                            // one we already hold. Never fall back to `now` — a
+                            // consent "expiring the instant we refresh it" is
+                            // nonsensical; with no expiry anywhere, leave the
+                            // record untouched (just restamp) rather than
+                            // fabricate one. `reconcile_authorized` preserves
+                            // `authorized_at` so a routine refresh does not look
+                            // like a brand-new authorization.
+                            match expires_at.or(record.expires_at()) {
+                                Some(exp) => record.reconcile_authorized(now, exp),
+                                None => {
+                                    warn!(
+                                        consent_id,
+                                        "Provider reports Authorized but no expiry is known; \
+                                         leaving expiry unchanged",
+                                    );
+                                    record.updated_at = now;
+                                }
+                            }
+                        }
+                        ConsentRecordStatus::Error => record.set_error(
+                            now,
+                            error_code.unwrap_or_default(),
+                            error_detail.unwrap_or_default(),
+                        ),
+                        ConsentRecordStatus::Revoked => record.set_revoked(now),
+                        ConsentRecordStatus::Expired => record.set_expired(now),
+                        ConsentRecordStatus::ReauthorizationRequired => {
+                            record.set_reauthorization_required(now)
+                        }
+                        // The provider has no concept of AwaitingAuthorization;
+                        // leave the local state untouched and just restamp.
+                        ConsentRecordStatus::AwaitingAuthorization => record.updated_at = now,
+                    }
+                    self.store.update(record.clone()).await?;
                 }
                 // Translate reauth signals into a status transition instead of
                 // propagating as a gRPC error.
                 Err(err @ DomainError::ReauthorizationRequired { .. }) => {
                     info!(
                         consent_id,
-                        old_status = ?record.status,
+                        old_status = ?record.status(),
+                        error = %err,
                         "Provider signalled reauthorization required",
                     );
-                    record.status = ConsentRecordStatus::ReauthorizationRequired;
-                    record.error_detail = Some(err.to_string());
-                    // Reauthorization is not an Error state; clear any stale code.
-                    record.error_code = None;
-                    record.updated_at = Utc::now();
+                    record.set_reauthorization_required(Utc::now());
                     self.store.update(record.clone()).await?;
                 }
                 Err(err) => return Err(err),
@@ -370,7 +423,7 @@ where
             );
         }
 
-        debug!(consent_id, status = ?record.status, "Consent retrieved");
+        debug!(consent_id, status = ?record.status(), "Consent retrieved");
 
         Ok(record_to_consent_info(&record))
     }
@@ -385,15 +438,14 @@ where
             }
         })?;
 
-        if record.status != ConsentRecordStatus::Revoked {
+        if record.status() != ConsentRecordStatus::Revoked {
             // 2. Revoke at provider only in Authorized state
-            if record.status == ConsentRecordStatus::Authorized {
+            if record.status() == ConsentRecordStatus::Authorized {
                 self.provider.revoke(&record.provider_data).await?;
             }
 
             // 3. Update local status
-            record.status = ConsentRecordStatus::Revoked;
-            record.updated_at = Utc::now();
+            record.set_revoked(Utc::now());
             self.store.update(record).await?;
             info!(consent_id, "Consent revoked");
         } else {
@@ -413,21 +465,30 @@ where
         })?;
 
         if !matches!(
-            record.status,
+            record.status(),
             ConsentRecordStatus::Revoked
                 | ConsentRecordStatus::Expired
                 | ConsentRecordStatus::Error
                 | ConsentRecordStatus::AwaitingAuthorization
         ) {
-            warn!(consent_id, status = ?record.status, "Cannot delete consent in current status");
+            warn!(consent_id, status = ?record.status(), "Cannot delete consent in current status");
             return Err(DomainError::InvalidConsentStatus {
                 consent_id: consent_id.to_string(),
-                status: record_status_to_domain(&record.status),
+                status: record_status_to_domain(&record.status()),
             });
         }
 
+        // Capture the provider_ref index key before the record is gone, so the
+        // `provider_ref → consent_id` mapping does not outlive the consent.
+        let provider_ref = self.provider.provider_ref(&record.provider_data);
+
         self.provider.delete(&record.provider_data).await?;
         self.store.delete(consent_id).await?;
+
+        // Drop the index entry too (no-op when the provider registered none).
+        if let Some(provider_ref) = provider_ref {
+            self.store.delete_provider_ref(&provider_ref).await?;
+        }
 
         info!(consent_id, "Consent deleted");
 
@@ -449,16 +510,16 @@ where
         })?;
 
         // 2. Validate status (must be expired, reauth required, error, or active)
-        match record.status {
+        match record.status() {
             ConsentRecordStatus::Expired
             | ConsentRecordStatus::ReauthorizationRequired
             | ConsentRecordStatus::Error
             | ConsentRecordStatus::Authorized => {}
             _ => {
-                warn!(consent_id, status = ?record.status, "Cannot recover consent in current status");
+                warn!(consent_id, status = ?record.status(), "Cannot recover consent in current status");
                 return Err(DomainError::InvalidConsentStatus {
                     consent_id: consent_id.to_string(),
-                    status: record_status_to_domain(&record.status),
+                    status: record_status_to_domain(&record.status()),
                 });
             }
         }
@@ -474,7 +535,7 @@ where
             warn!(consent_id, "Cannot recover consent: no access token");
             return Err(DomainError::InvalidConsentStatus {
                 consent_id: consent_id.to_string(),
-                status: record_status_to_domain(&record.status),
+                status: record_status_to_domain(&record.status()),
             });
         }
 
@@ -485,9 +546,16 @@ where
             self.provider.recover(&record.provider_data, locale).await?;
 
         // 5. Persist updated provider_data and transition to AwaitingAuthorization.
+        //
+        // NOTE: `provider_ref` was dropped when the consent left
+        // `AwaitingAuthorization` and `recover_consent` is not given a new one,
+        // so it is empty here. `redirect_url` is a top-level field and survives.
         record.provider_data = updated_provider_data;
-        record.status = ConsentRecordStatus::AwaitingAuthorization;
-        record.updated_at = Utc::now();
+        record.set_awaiting_authorization(
+            Utc::now(),
+            String::new(),
+            result.authorization_url_expires_at.unwrap_or_else(Utc::now),
+        );
         self.store.update(record).await?;
 
         info!(consent_id, "Consent recovery initiated");
@@ -502,10 +570,10 @@ where
             }
         })?;
 
-        if record.status != ConsentRecordStatus::Authorized {
+        if record.status() != ConsentRecordStatus::Authorized {
             return Err(DomainError::InvalidConsentStatus {
                 consent_id: consent_id.to_string(),
-                status: record_status_to_domain(&record.status),
+                status: record_status_to_domain(&record.status()),
             });
         }
 
@@ -523,10 +591,11 @@ where
             }
         })?;
 
-        let scheme = match record.bank_identifier_scheme {
-            Some(s) => s,
-            None => return Ok(None),
-        };
+        // Legacy consents carry no meaningful bank identifier.
+        if record.processing_version == ProcessingVersion::Legacy {
+            return Ok(None);
+        }
+        let scheme = record.bank_identifier_scheme;
 
         let value = match self
             .provider
@@ -573,15 +642,15 @@ where
             })?;
 
             // 2. Validate status == Authorized
-            if record.status != ConsentRecordStatus::Authorized {
+            if record.status() != ConsentRecordStatus::Authorized {
                 warn!(
                     consent_id,
-                    status = ?record.status,
+                    status = ?record.status(),
                     "Cannot extend consent in current status"
                 );
                 return Err(DomainError::InvalidConsentStatus {
                     consent_id: consent_id.to_string(),
-                    status: record_status_to_domain(&record.status),
+                    status: record_status_to_domain(&record.status()),
                 });
             }
 
@@ -625,7 +694,6 @@ where
 
             // 6. Update record in store
             record.provider_data = updated_provider_data;
-            record.updated_at = Utc::now();
 
             // If the provider returned an authorization URL, the user must
             // complete reauthorization via the redirect flow (webhook callback
@@ -636,7 +704,16 @@ where
                     consent_id,
                     "Extension requires reauthorization; transitioning to AwaitingAuthorization"
                 );
-                record.status = ConsentRecordStatus::AwaitingAuthorization;
+                // provider_ref was dropped on authorization and is not re-supplied
+                // here; redirect_url is a top-level field and survives.
+                record.set_awaiting_authorization(
+                    now,
+                    String::new(),
+                    result.authorization_url_expires_at.unwrap_or(now),
+                );
+            } else {
+                // Silent extension: remain Authorized, just restamp.
+                record.updated_at = now;
             }
 
             self.store.update(record).await?;
@@ -685,9 +762,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bdp_integration::bank_identifier::BankIdentifierScheme;
     use bdp_integration::consent::{
-        ConsentExtendResult, ConsentFeature, ConsentInitResult, ConsentRecord, ConsentRecordStatus,
-        ConsentRecoverResult, ConsentRefreshResult,
+        AuthorizedConsentState, AwaitingAuthorizationConsentState, ConsentExtendResult,
+        ConsentFeature, ConsentInitResult, ConsentRecord, ConsentRecordState, ConsentRecordStatus,
+        ConsentRecoverResult, ConsentRefreshResult, ErrorConsentState,
+        ReauthorizationRequiredConsentState, RevokedConsentState,
     };
     use bdp_integration::processing_version::ProcessingVersion;
     use bdp_metrics::Metrics;
@@ -864,7 +944,7 @@ mod tests {
                 .find(|r| {
                     r.installation_id == installation_id
                         && r.bank_id == bank_id
-                        && r.status == ConsentRecordStatus::AwaitingAuthorization
+                        && r.status() == ConsentRecordStatus::AwaitingAuthorization
                 })
                 .cloned())
         }
@@ -931,21 +1011,19 @@ mod tests {
             consent_id: consent_id.to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "install-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://example.com/callback".to_string(),
-            error_detail: None,
             provider_data: TestProviderData {
                 token: Some("token-123".to_string()),
             },
             features,
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            redirect_url: "https://example.com/callback".parse().unwrap(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + Duration::days(90),
+            }),
         }
     }
 
@@ -984,7 +1062,7 @@ mod tests {
     async fn test_extend_consent_wrong_status() {
         let store = Arc::new(InMemoryConsentStore::new());
         let mut record = make_authorized_record("c-1", vec![ConsentFeature::Extension]);
-        record.status = ConsentRecordStatus::Revoked;
+        record.set_revoked(Utc::now());
         store.seed(record).await;
 
         let service = make_service(ExtendMockProvider::not_supported(), store).await;
@@ -1162,7 +1240,7 @@ mod tests {
 
         // Store should have been updated
         let updated = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
     }
 
     #[tokio::test]
@@ -1207,7 +1285,7 @@ mod tests {
 
         // Consent should have transitioned to AwaitingAuthorization
         let updated = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(updated.status(), ConsentRecordStatus::AwaitingAuthorization);
     }
 
     #[tokio::test]
@@ -1229,7 +1307,7 @@ mod tests {
 
         // Consent should remain Authorized (silent extension)
         let updated = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
     }
 
     // ── record_status_to_domain mapping tests ───────────────────────────
@@ -1286,24 +1364,25 @@ mod tests {
             consent_id: "c-1".to_string(),
             bank_id: "TESTBANK".to_string(),
             installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::ReauthorizationRequired,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: Some("login required".to_string()),
             provider_data: (),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            redirect_url: "https://example.com/callback".parse().unwrap(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
-            error_code: None,
+            state: ConsentRecordState::ReauthorizationRequired(
+                ReauthorizationRequiredConsentState {
+                    requested_at: Utc::now(),
+                    was_active_for: Duration::zero(),
+                },
+            ),
         };
         let info = record_to_consent_info(&record);
         assert_eq!(info.consent_id, "c-1");
         assert_eq!(info.status, ConsentStatus::ReauthorizationRequired);
-        assert_eq!(info.error_detail, Some("login required".to_string()));
+        // ReauthorizationRequired no longer carries error_detail, so ConsentInfo.error_detail is None.
+        assert_eq!(info.error_detail, None);
     }
 
     #[test]
@@ -1314,19 +1393,18 @@ mod tests {
             consent_id: "c-2".to_string(),
             bank_id: "TESTBANK".to_string(),
             installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::Error,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: Some("bank declined".to_string()),
             provider_data: (),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            redirect_url: "https://example.com/callback".parse().unwrap(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
-            error_code: Some(ConsentErrorCode::BankRejected),
+            state: ConsentRecordState::Error(ErrorConsentState {
+                failed_at: Utc::now(),
+                error_code: ConsentErrorCode::BankRejected,
+                error_detail: "bank declined".to_string(),
+            }),
         };
         let info = record_to_consent_info(&record);
         assert_eq!(info.status, ConsentStatus::Error);
@@ -1570,23 +1648,54 @@ mod tests {
     }
 
     fn make_record(status: ConsentRecordStatus) -> ConsentRecord<TestProviderData> {
+        let now = Utc::now();
+        // Build the state variant matching the requested status, with sensible
+        // defaults (state-specific fields are not asserted on by callers).
+        let state = match status {
+            ConsentRecordStatus::AwaitingAuthorization => {
+                ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                    provider_ref: String::new(),
+                    authorization_url_expires_at: now,
+                })
+            }
+            ConsentRecordStatus::Authorized => {
+                ConsentRecordState::Authorized(AuthorizedConsentState {
+                    authorized_at: now,
+                    expires_at: now + Duration::days(90),
+                })
+            }
+            ConsentRecordStatus::Error => ConsentRecordState::Error(ErrorConsentState {
+                failed_at: now,
+                error_code: ConsentErrorCode::default(),
+                error_detail: String::new(),
+            }),
+            ConsentRecordStatus::Revoked => ConsentRecordState::Revoked(RevokedConsentState {
+                revoked_at: now,
+                was_active_for: Duration::zero(),
+            }),
+            ConsentRecordStatus::Expired => ConsentRecordState::Expired(ExpiredConsentState {
+                expired_at: now,
+                was_active_for: Duration::zero(),
+            }),
+            ConsentRecordStatus::ReauthorizationRequired => {
+                ConsentRecordState::ReauthorizationRequired(ReauthorizationRequiredConsentState {
+                    requested_at: now,
+                    was_active_for: Duration::zero(),
+                })
+            }
+        };
         ConsentRecord {
             consent_id: "c-1".to_string(),
             bank_id: "TESTBANK".to_string(),
             installation_id: "inst-1".to_string(),
-            status,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
             provider_data: TestProviderData { token: None },
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            error_code: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            redirect_url: "https://example.com/callback".parse().unwrap(),
+            created_at: now,
+            updated_at: now,
+            state,
         }
     }
 
@@ -1612,7 +1721,7 @@ mod tests {
 
         // Status should transition to AwaitingAuthorization.
         let updated = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(updated.status(), ConsentRecordStatus::AwaitingAuthorization);
     }
 
     #[tokio::test]
@@ -1666,7 +1775,7 @@ mod tests {
         );
 
         let updated = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(updated.status(), ConsentRecordStatus::AwaitingAuthorization);
     }
 
     #[tokio::test]
@@ -1759,11 +1868,13 @@ mod tests {
 
         // Status should reflect the refreshed value.
         assert_eq!(info.status, ConsentStatus::Expired);
-        assert_eq!(info.error_detail, Some("token expired".to_string()));
+        // error_detail is only carried by the Error state; an Expired consent
+        // exposes no detail, so ConsentInfo.error_detail is None.
+        assert_eq!(info.error_detail, None);
 
         // Store should have been updated.
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Expired);
+        assert_eq!(stored.status(), ConsentRecordStatus::Expired);
     }
 
     #[tokio::test]
@@ -1794,7 +1905,7 @@ mod tests {
 
         // Store should have persisted the error_code.
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.error_code, Some(ConsentErrorCode::ProviderError));
+        assert_eq!(stored.error_code(), Some(ConsentErrorCode::ProviderError));
     }
 
     #[tokio::test]
@@ -1822,14 +1933,15 @@ mod tests {
 
         // Store should still be updated (provider_data may have changed).
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Authorized);
+        assert_eq!(stored.status(), ConsentRecordStatus::Authorized);
     }
 
     #[tokio::test]
     async fn test_get_consent_force_refresh_preserves_expires_at_when_provider_returns_none() {
         let original_expiry = Utc::now() + chrono::Duration::days(90);
         let mut record = make_record(ConsentRecordStatus::Authorized);
-        record.expires_at = Some(original_expiry);
+        // expires_at now lives inside the Authorized state.
+        record.set_authorized(Utc::now(), original_expiry);
 
         let refresh = ConsentRefreshResult {
             status: ConsentRecordStatus::Authorized,
@@ -1850,10 +1962,48 @@ mod tests {
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
         assert_eq!(
-            stored.expires_at,
+            stored.expires_at(),
             Some(original_expiry),
             "expires_at should be preserved when provider returns None"
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_preserves_authorized_at() {
+        // A routine reconcile of an already-Authorized consent must NOT reset
+        // authorized_at — otherwise the active-period clock (`was_active_for`,
+        // stamped on later transitions out of Authorized) restarts on every
+        // GetConsent(force_refresh=true) poll.
+        let original_authorized_at = Utc::now() - Duration::days(30);
+        let original_expiry = Utc::now() + Duration::days(60);
+        let mut record = make_record(ConsentRecordStatus::Authorized);
+        record.set_authorized(original_authorized_at, original_expiry);
+
+        let refresh = ConsentRefreshResult {
+            status: ConsentRecordStatus::Authorized,
+            provider_data: TestProviderData { token: None },
+            error_detail: None,
+            error_code: None,
+            expires_at: None,
+        };
+        let store = Arc::new(MockStore::with_record(record));
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(mock_provider_for_refresh(refresh)),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        service.get_consent("c-1", true).await.unwrap();
+
+        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(
+            stored.authorized_at(),
+            Some(original_authorized_at),
+            "authorized_at must be preserved across a routine force-refresh",
+        );
+        // Expiry is retained (provider returned None), never reset to `now`.
+        assert_eq!(stored.expires_at(), Some(original_expiry));
     }
 
     #[tokio::test]
@@ -1861,7 +2011,8 @@ mod tests {
         let original_expiry = Utc::now() + chrono::Duration::days(90);
         let new_expiry = Utc::now() + chrono::Duration::days(180);
         let mut record = make_record(ConsentRecordStatus::Authorized);
-        record.expires_at = Some(original_expiry);
+        // expires_at now lives inside the Authorized state.
+        record.set_authorized(Utc::now(), original_expiry);
 
         let refresh = ConsentRefreshResult {
             status: ConsentRecordStatus::Authorized,
@@ -1882,7 +2033,7 @@ mod tests {
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
         assert_eq!(
-            stored.expires_at,
+            stored.expires_at(),
             Some(new_expiry),
             "expires_at should be updated when provider returns a value"
         );
@@ -1910,8 +2061,12 @@ mod tests {
         assert_eq!(info.status, ConsentStatus::ReauthorizationRequired);
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::ReauthorizationRequired);
-        assert!(stored.error_detail.is_some());
+        assert_eq!(
+            stored.status(),
+            ConsentRecordStatus::ReauthorizationRequired
+        );
+        // ReauthorizationRequired carries no error_detail in the new state model.
+        assert!(stored.error_detail().is_none());
     }
 
     #[tokio::test]
@@ -1931,7 +2086,7 @@ mod tests {
         assert_eq!(info.status, ConsentStatus::Pending);
 
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
     }
 
     // ── get_auth_token tests ────────────────────────────────────────────
@@ -1992,7 +2147,7 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
-            processing_version: ProcessingVersion::V0,
+            processing_version: ProcessingVersion::Legacy,
             bank_identifier_scheme: None,
         };
         let store = Arc::new(MockStore::empty());
@@ -2017,7 +2172,7 @@ mod tests {
         // Record should have been saved.
         let saved = store.saved.lock().expect("lock poisoned").clone().unwrap();
         assert_eq!(saved.consent_id, "c-new");
-        assert_eq!(saved.status, ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(saved.status(), ConsentRecordStatus::AwaitingAuthorization);
         assert_eq!(saved.bank_id, "TESTBANK");
         assert_eq!(saved.installation_id, "inst-1");
     }
@@ -2025,7 +2180,12 @@ mod tests {
     #[tokio::test]
     async fn test_initialize_consent_duplicate_pending_rejected() {
         let mut record = make_record(ConsentRecordStatus::AwaitingAuthorization);
-        record.authorization_url_expires_at = Some(Utc::now() + Duration::seconds(300));
+        // authorization_url_expires_at now lives inside the AwaitingAuthorization state.
+        record.set_awaiting_authorization(
+            Utc::now(),
+            String::new(),
+            Utc::now() + Duration::seconds(300),
+        );
 
         let store = Arc::new(InMemoryConsentStore::new());
         store.seed(record).await;
@@ -2058,24 +2218,8 @@ mod tests {
             ConsentRecordStatus::Error,
             ConsentRecordStatus::ReauthorizationRequired,
         ] {
-            let existing = ConsentRecord {
-                consent_id: "c-old".to_string(),
-                bank_id: "TESTBANK".to_string(),
-                installation_id: "inst-1".to_string(),
-                status: status.clone(),
-                redirect_url: "https://example.com".to_string(),
-                error_detail: None,
-                provider_data: TestProviderData { token: None },
-                features: vec![],
-                expires_at: None,
-                authorization_url_expires_at: None,
-                provider_ref: None,
-                processing_version: Default::default(),
-                bank_identifier_scheme: None,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-                error_code: None,
-            };
+            let mut existing = make_record(status.clone());
+            existing.consent_id = "c-old".to_string();
 
             let store = Arc::new(InMemoryConsentStore::new());
             store.seed(existing).await;
@@ -2086,7 +2230,7 @@ mod tests {
                 authorization_url_expires_at: None,
                 features: vec![],
                 provider_ref: None,
-                processing_version: ProcessingVersion::V0,
+                processing_version: ProcessingVersion::Legacy,
                 bank_identifier_scheme: None,
             };
             let service = ConsentServiceOrchestrator::new(
@@ -2113,24 +2257,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_initialize_consent_expires_pending_with_expired_url() {
-        let existing = ConsentRecord {
-            consent_id: "c-old".to_string(),
-            bank_id: "TESTBANK".to_string(),
-            installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
-            provider_data: TestProviderData { token: None },
-            features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: Some(Utc::now() - Duration::seconds(60)),
-            provider_ref: None,
-            processing_version: Default::default(),
-            bank_identifier_scheme: None,
-            created_at: Utc::now() - Duration::seconds(600),
-            updated_at: Utc::now() - Duration::seconds(600),
-            error_code: None,
-        };
+        let mut existing = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        existing.consent_id = "c-old".to_string();
+        // Pending consent whose authorization URL has already expired.
+        existing.set_awaiting_authorization(
+            Utc::now() - Duration::seconds(600),
+            String::new(),
+            Utc::now() - Duration::seconds(60),
+        );
 
         let store = Arc::new(InMemoryConsentStore::new());
         store.seed(existing).await;
@@ -2141,7 +2275,7 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
-            processing_version: ProcessingVersion::V0,
+            processing_version: ProcessingVersion::Legacy,
             bank_identifier_scheme: None,
         };
         let service = ConsentServiceOrchestrator::new(
@@ -2164,29 +2298,21 @@ mod tests {
 
         // The old pending consent should have been transitioned to Expired.
         let old = store.get_by_id("c-old").await.unwrap().unwrap();
-        assert_eq!(old.status, ConsentRecordStatus::Expired);
+        assert_eq!(old.status(), ConsentRecordStatus::Expired);
     }
 
     #[tokio::test]
     async fn test_initialize_consent_expires_pending_with_no_url_expiry() {
-        let existing = ConsentRecord {
-            consent_id: "c-old".to_string(),
-            bank_id: "TESTBANK".to_string(),
-            installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
-            provider_data: TestProviderData { token: None },
-            features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            processing_version: Default::default(),
-            bank_identifier_scheme: None,
-            created_at: Utc::now() - Duration::seconds(600),
-            updated_at: Utc::now() - Duration::seconds(600),
-            error_code: None,
-        };
+        let mut existing = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        existing.consent_id = "c-old".to_string();
+        // In the new model AwaitingAuthorization always carries a concrete
+        // authorization_url_expires_at. The "no URL expiry" case maps to an
+        // already-elapsed expiry, which is what now allows replacement.
+        existing.set_awaiting_authorization(
+            Utc::now() - Duration::seconds(600),
+            String::new(),
+            Utc::now() - Duration::seconds(1),
+        );
 
         let store = Arc::new(InMemoryConsentStore::new());
         store.seed(existing).await;
@@ -2197,7 +2323,7 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
-            processing_version: ProcessingVersion::V0,
+            processing_version: ProcessingVersion::Legacy,
             bank_identifier_scheme: None,
         };
         let service = ConsentServiceOrchestrator::new(
@@ -2220,29 +2346,19 @@ mod tests {
 
         // The old pending consent should have been transitioned to Expired.
         let old = store.get_by_id("c-old").await.unwrap().unwrap();
-        assert_eq!(old.status, ConsentRecordStatus::Expired);
+        assert_eq!(old.status(), ConsentRecordStatus::Expired);
     }
 
     #[tokio::test]
     async fn test_initialize_consent_blocked_when_pending_url_not_expired() {
-        let existing = ConsentRecord {
-            consent_id: "c-old".to_string(),
-            bank_id: "TESTBANK".to_string(),
-            installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
-            provider_data: TestProviderData { token: None },
-            features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: Some(Utc::now() + Duration::seconds(300)),
-            provider_ref: None,
-            processing_version: Default::default(),
-            bank_identifier_scheme: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            error_code: None,
-        };
+        let mut existing = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        existing.consent_id = "c-old".to_string();
+        // Pending consent whose authorization URL is still valid (future expiry).
+        existing.set_awaiting_authorization(
+            Utc::now(),
+            String::new(),
+            Utc::now() + Duration::seconds(300),
+        );
 
         let store = Arc::new(InMemoryConsentStore::new());
         store.seed(existing).await;
@@ -2281,7 +2397,7 @@ mod tests {
 
         // Status should transition to Revoked.
         let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
     }
 
     #[tokio::test]
@@ -2299,7 +2415,7 @@ mod tests {
         );
 
         let stored = store.record.lock().expect("lock poisoned").clone().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
     }
 
     #[tokio::test]

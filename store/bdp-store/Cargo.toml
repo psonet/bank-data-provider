@@ -21,6 +21,9 @@ tracing.workspace = true
 # Serialization
 bincode.workspace = true
 serde.workspace = true
+# Consent records are stored as protobuf (prost); provider_data stays opaque bincode.
+prost.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 # Testing — async runtime, date/time, and in-memory store

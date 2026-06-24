@@ -673,6 +673,13 @@ impl ConsentIntegration for YapilyIntegration {
         provider_data.consent_token.clone()
     }
 
+    /// Yapily registers the hosted `consent_request_id` in the provider_ref
+    /// index at initialization (see [`initialize`](Self::initialize)), so that
+    /// is the key to drop when the consent is deleted.
+    fn provider_ref(&self, provider_data: &YapilyProviderData) -> Option<String> {
+        provider_data.yapily_consent_request_id.clone()
+    }
+
     /// Extend a consent's reconfirmation deadline at Yapily.
     ///
     /// Calls `POST /consents/{consentId}/extend` (beta, `x-beta: true`).
@@ -819,8 +826,8 @@ impl TransactionIntegration for YapilyIntegration {
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<DataBatch<YapilyBatchInfo, Self::Summary>, DomainError> {
         let bank_identifier = match options.processing_version {
-            ProcessingVersion::V0 => String::new(),
-            ProcessingVersion::V1 => options
+            ProcessingVersion::Legacy => String::new(),
+            ProcessingVersion::WithBankIdentifierScheme => options
                 .bank_identifier
                 .as_ref()
                 .map(|bi| bi.to_wire_string())
@@ -1396,7 +1403,9 @@ fn yapily_account_to_domain(a: &crate::client::YapilyAccount) -> Account {
 mod tests {
     use super::*;
     use bdp_core::consent::{
-        ConsentOperations, ConsentRecord, ConsentRecordStatus, ConsentServiceOrchestrator,
+        AuthorizedConsentState, AwaitingAuthorizationConsentState, ConsentOperations,
+        ConsentRecord, ConsentRecordState, ConsentRecordStatus, ConsentServiceOrchestrator,
+        ExpiredConsentState,
     };
     use bdp_core::integration::AccountIntegration;
     use bdp_core::ConsentStore;
@@ -1538,7 +1547,7 @@ mod tests {
             store.get_by_id(&result.consent_id).await.unwrap().unwrap();
         assert_eq!(stored.bank_id, "bank-1");
         assert_eq!(stored.installation_id, "installation-1");
-        assert_eq!(stored.status, ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
         assert_eq!(stored.provider_data.yapily_user_uuid, user_id);
         assert_eq!(
             stored.provider_data.yapily_consent_request_id,
@@ -1546,6 +1555,52 @@ mod tests {
         );
         assert_eq!(stored.provider_data.yapily_consent_id, None);
         assert_eq!(stored.provider_data.institution_id, "yapily-mock");
+    }
+
+    /// Deleting a consent must also drop its `provider_ref → consent_id` index
+    /// entry, so stale mappings do not outlive the consent.
+    #[tokio::test]
+    async fn test_delete_consent_removes_provider_ref_entry() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+
+        let consent_request_id = "11111111-2222-3333-4444-555555555555";
+        let user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let hosted_url = "https://hosted.yapily.com/consent?authToken=abc";
+        mock_hosted_consent_request(&server, consent_request_id, user_id, hosted_url).await;
+
+        let result = consent_service
+            .initialize_consent(
+                "bank-1",
+                "installation-1",
+                "https://example.com/callback",
+                "",
+            )
+            .await
+            .unwrap();
+
+        // After init the index resolves consent_request_id → our consent.
+        let via_ref: Option<ConsentRecord<YapilyProviderData>> =
+            store.get_by_provider_ref(consent_request_id).await.unwrap();
+        assert_eq!(
+            via_ref.map(|r| r.consent_id),
+            Some(result.consent_id.clone()),
+            "provider_ref index should resolve to the consent after init",
+        );
+
+        // Deleting the consent (AwaitingAuthorization, no Yapily consent id yet →
+        // provider-side revoke is skipped) must also drop the index entry.
+        consent_service
+            .delete_consent(&result.consent_id)
+            .await
+            .unwrap();
+
+        let via_ref_after: Option<ConsentRecord<YapilyProviderData>> =
+            store.get_by_provider_ref(consent_request_id).await.unwrap();
+        assert!(
+            via_ref_after.is_none(),
+            "provider_ref index entry should be gone after delete_consent",
+        );
     }
 
     #[tokio::test]
@@ -1576,9 +1631,7 @@ mod tests {
             consent_id: "existing-consent".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "uuid".to_string(),
                 yapily_consent_request_id: None,
@@ -1592,14 +1645,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: Some(Utc::now() + chrono::Duration::seconds(300)),
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                provider_ref: String::new(),
+                authorization_url_expires_at: Utc::now() + chrono::Duration::seconds(300),
+            }),
         };
         store.save(existing).await.unwrap();
 
@@ -1626,9 +1679,7 @@ mod tests {
             consent_id: "expired-pending".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "uuid".to_string(),
                 yapily_consent_request_id: Some("old-request-id".to_string()),
@@ -1642,14 +1693,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now() - chrono::Duration::seconds(600),
             updated_at: Utc::now() - chrono::Duration::seconds(600),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: Some(Utc::now() - chrono::Duration::seconds(60)),
-            provider_ref: Some("old-request-id".to_string()),
-            error_code: None,
+            state: ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                provider_ref: "old-request-id".to_string(),
+                authorization_url_expires_at: Utc::now() - chrono::Duration::seconds(60),
+            }),
         };
         store.save(existing).await.unwrap();
 
@@ -1680,7 +1731,7 @@ mod tests {
         // Old consent should be transitioned to Expired
         let old: ConsentRecord<YapilyProviderData> =
             store.get_by_id("expired-pending").await.unwrap().unwrap();
-        assert_eq!(old.status, ConsentRecordStatus::Expired);
+        assert_eq!(old.status(), ConsentRecordStatus::Expired);
     }
 
     #[tokio::test]
@@ -1693,9 +1744,7 @@ mod tests {
             consent_id: "old-expired".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Expired,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "uuid".to_string(),
                 yapily_consent_request_id: None,
@@ -1709,14 +1758,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Expired(ExpiredConsentState {
+                expired_at: Utc::now(),
+                was_active_for: chrono::Duration::zero(),
+            }),
         };
         store.save(existing).await.unwrap();
 
@@ -1755,9 +1804,7 @@ mod tests {
             consent_id: "test-consent-1".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "uuid".to_string(),
                 yapily_consent_request_id: None,
@@ -1771,14 +1818,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         };
         store.save(record).await.unwrap();
 
@@ -1846,8 +1893,7 @@ mod tests {
             store.get_by_id(&consent_id).await.unwrap().unwrap();
         record.provider_data.consent_token = Some("yapily-consent-token-abc".to_string());
         record.provider_data.yapily_consent_id = Some("real-yapily-consent-uuid".to_string());
-        record.status = ConsentRecordStatus::Authorized;
-        record.updated_at = Utc::now();
+        record.set_authorized(Utc::now(), Utc::now() + chrono::Duration::days(90));
         store.update(record).await.unwrap();
 
         // Step 3: Verify consent is ACTIVE via GetConsent
@@ -1880,9 +1926,7 @@ mod tests {
             consent_id: "token-consent".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "uuid".to_string(),
                 yapily_consent_request_id: None,
@@ -1896,14 +1940,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         };
         store.save(record).await.unwrap();
 
@@ -1927,9 +1971,7 @@ mod tests {
             consent_id: "pending-consent".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "uuid".to_string(),
                 yapily_consent_request_id: None,
@@ -1943,14 +1985,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                provider_ref: String::new(),
+                authorization_url_expires_at: Utc::now() + chrono::Duration::seconds(300),
+            }),
         };
         store.save(record).await.unwrap();
 
@@ -2471,9 +2513,7 @@ mod tests {
             consent_id: "test-revoke-1".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "user-uuid".to_string(),
                 yapily_consent_request_id: Some("req-uuid".to_string()),
@@ -2487,14 +2527,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         };
         store.save(record).await.unwrap();
 
@@ -2507,7 +2547,7 @@ mod tests {
         // Verify local status updated to Revoked
         let stored: ConsentRecord<YapilyProviderData> =
             store.get_by_id("test-revoke-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
     }
 
     #[tokio::test]
@@ -2521,9 +2561,7 @@ mod tests {
             consent_id: "test-revoke-2".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "user-uuid".to_string(),
                 yapily_consent_request_id: None,
@@ -2537,14 +2575,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         };
         store.save(record).await.unwrap();
 
@@ -2560,7 +2598,7 @@ mod tests {
 
         let stored: ConsentRecord<YapilyProviderData> =
             store.get_by_id("test-revoke-2").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
     }
 
     #[tokio::test]
@@ -2576,9 +2614,7 @@ mod tests {
             consent_id: "test-revoke-3".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "user-uuid".to_string(),
                 yapily_consent_request_id: Some(consent_request_id.to_string()),
@@ -2592,14 +2628,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         };
         store.save(record).await.unwrap();
 
@@ -2622,7 +2658,7 @@ mod tests {
 
         let stored: ConsentRecord<YapilyProviderData> =
             store.get_by_id("test-revoke-3").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
     }
 
     #[tokio::test]
@@ -2639,9 +2675,7 @@ mod tests {
             consent_id: "test-revoke-resolve".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "user-uuid".to_string(),
                 yapily_consent_request_id: Some(consent_request_id.to_string()),
@@ -2655,14 +2689,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         };
         store.save(record).await.unwrap();
 
@@ -2687,7 +2721,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
     }
 
     #[tokio::test]
@@ -2700,9 +2734,7 @@ mod tests {
             consent_id: "test-revoke-no-ids".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "user-uuid".to_string(),
                 yapily_consent_request_id: None,
@@ -2716,14 +2748,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         };
         store.save(record).await.unwrap();
 
@@ -2740,7 +2772,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Revoked);
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
     }
 
     #[tokio::test]
@@ -2754,9 +2786,7 @@ mod tests {
             consent_id: "test-revoke-4".to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "user-uuid".to_string(),
                 yapily_consent_request_id: None,
@@ -2770,14 +2800,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         };
         store.save(record).await.unwrap();
 
@@ -2807,7 +2837,7 @@ mod tests {
         // Status should NOT have changed
         let stored: ConsentRecord<YapilyProviderData> =
             store.get_by_id("test-revoke-4").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::Authorized);
+        assert_eq!(stored.status(), ConsentRecordStatus::Authorized);
     }
 
     #[tokio::test]
@@ -2857,9 +2887,7 @@ mod tests {
             consent_id: consent_id.to_string(),
             bank_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
-            status: ConsentRecordStatus::Expired,
-            redirect_url: "https://example.com".to_string(),
-            error_detail: None,
+            redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "user-uuid".to_string(),
                 yapily_consent_request_id: Some("req-uuid".to_string()),
@@ -2873,14 +2901,14 @@ mod tests {
                 last_confirmed_at: None,
             },
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
-            error_code: None,
+            state: ConsentRecordState::Expired(ExpiredConsentState {
+                expired_at: Utc::now(),
+                was_active_for: chrono::Duration::zero(),
+            }),
         }
     }
 
@@ -2909,7 +2937,7 @@ mod tests {
 
         let stored: ConsentRecord<YapilyProviderData> =
             store.get_by_id("test-recover-1").await.unwrap().unwrap();
-        assert_eq!(stored.status, ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
     }
 
     #[tokio::test]
