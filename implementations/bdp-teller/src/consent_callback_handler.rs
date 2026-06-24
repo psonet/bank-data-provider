@@ -121,10 +121,10 @@ where
         })?;
 
         // Idempotent: a duplicate callback / page refresh re-emits the redirect.
-        if record.status == ConsentRecordStatus::Authorized {
+        if record.status() == ConsentRecordStatus::Authorized {
             info!(%consent_id, "Teller consent already authorized — re-emitting redirect");
             return build_client_redirect(
-                &record.redirect_url,
+                record.redirect_url.as_str(),
                 consent_id,
                 &record.installation_id,
                 true,
@@ -132,7 +132,7 @@ where
             );
         }
 
-        if record.status != ConsentRecordStatus::AwaitingAuthorization {
+        if record.status() != ConsentRecordStatus::AwaitingAuthorization {
             return Err(DomainError::InvalidConsentStatus {
                 consent_id: consent_id.to_string(),
                 status: bdp_core::consent::ConsentStatus::Pending,
@@ -239,13 +239,10 @@ where
         record.provider_data.user_id = user_id;
         record.provider_data.institution_id = first.institution.id.clone();
         record.provider_data.available_account_ids = account_ids;
-        record.status = ConsentRecordStatus::Authorized;
-        // Teller enrollments don't expire; assign our own expiry if none is set.
-        if record.expires_at.is_none() {
-            record.expires_at =
-                Some(Utc::now() + Duration::seconds(self.consent_expiry_secs as i64));
-        }
-        record.updated_at = Utc::now();
+        // Teller enrollments don't expire; assign our own expiry at authorization.
+        let now = Utc::now();
+        let expires_at = now + Duration::seconds(self.consent_expiry_secs as i64);
+        record.set_authorized(now, expires_at);
 
         let installation_id = record.installation_id.clone();
         let redirect_url = record.redirect_url.clone();
@@ -257,7 +254,13 @@ where
             .await?;
 
         info!(%consent_id, %enrollment_id, "Teller consent authorized via callback");
-        build_client_redirect(&redirect_url, consent_id, &installation_id, true, None)
+        build_client_redirect(
+            redirect_url.as_str(),
+            consent_id,
+            &installation_id,
+            true,
+            None,
+        )
     }
 
     /// Mark the consent as errored and return the failure redirect.
@@ -270,13 +273,10 @@ where
         let consent_id = record.consent_id.clone();
         let installation_id = record.installation_id.clone();
         let redirect_url = record.redirect_url.clone();
-        record.status = ConsentRecordStatus::Error;
-        record.error_code = Some(code);
-        record.error_detail = Some(detail);
-        record.updated_at = Utc::now();
+        record.set_error(Utc::now(), code, detail);
         self.store.update(record).await?;
         build_client_redirect(
-            &redirect_url,
+            redirect_url.as_str(),
             &consent_id,
             &installation_id,
             false,
@@ -473,7 +473,10 @@ fn html_escape(s: &str) -> String {
 mod tests {
     use super::*;
 
-    use bdp_core::consent::{ConsentRecord, ConsentStore};
+    use bdp_core::consent::{
+        AwaitingAuthorizationConsentState, ConsentRecord, ConsentRecordState, ConsentStore,
+    };
+    use bdp_core::integration::bank_identifier::BankIdentifierScheme;
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
     use bdp_store::ConsentStoreKv;
@@ -547,9 +550,7 @@ mod tests {
             consent_id: consent_id.to_string(),
             bank_id: "my-bank".to_string(),
             installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::AwaitingAuthorization,
-            redirect_url: "https://app.example.com/done".to_string(),
-            error_detail: None,
+            redirect_url: "https://app.example.com/done".parse().unwrap(),
             provider_data: TellerProviderData {
                 access_token: None,
                 enrollment_id: None,
@@ -560,14 +561,14 @@ mod tests {
                 nonce: Some("test-nonce".to_string()),
             },
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Aba,
             created_at: Utc::now(),
             updated_at: Utc::now(),
-            error_code: None,
+            state: ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                provider_ref: String::new(),
+                authorization_url_expires_at: Utc::now() + Duration::days(1),
+            }),
         }
     }
 
@@ -638,7 +639,7 @@ mod tests {
 
         let updated: ConsentRecord<TellerProviderData> =
             store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
         assert_eq!(
             updated.provider_data.access_token.as_deref(),
             Some("test-token")
@@ -699,9 +700,9 @@ mod tests {
 
         let updated: ConsentRecord<TellerProviderData> =
             store.get_by_id("c-2").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Error);
+        assert_eq!(updated.status(), ConsentRecordStatus::Error);
         assert_eq!(
-            updated.error_code,
+            updated.error_code(),
             Some(ConsentErrorCode::UnsupportedInstitution)
         );
     }
@@ -763,7 +764,7 @@ mod tests {
 
         let updated: ConsentRecord<TellerProviderData> =
             store.get_by_id("c-sig").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Authorized);
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
     }
 
     #[tokio::test]
@@ -805,6 +806,6 @@ mod tests {
 
         let updated: ConsentRecord<TellerProviderData> =
             store.get_by_id("c-bad").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::Error);
+        assert_eq!(updated.status(), ConsentRecordStatus::Error);
     }
 }

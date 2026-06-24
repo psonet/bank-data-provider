@@ -21,7 +21,7 @@ use volo_http::server::route::{post, Router};
 use volo_http::server::IntoResponse;
 use volo_http::utils::Extension;
 
-use bdp_core::consent::ConsentRecordStatus;
+use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
 use bdp_core::integration::error::DomainError;
 use bdp_core::ConsentStore;
 
@@ -191,11 +191,26 @@ where
             });
         };
 
-        if record.status != status {
+        if record.status() != status {
             let consent_id = record.consent_id.clone();
-            record.status = status.clone();
-            record.error_detail = detail;
-            record.updated_at = Utc::now();
+            let now = Utc::now();
+            // Each status owns its data in a distinct state variant, so route to
+            // the matching transition rather than assigning fields directly.
+            match &status {
+                ConsentRecordStatus::ReauthorizationRequired => {
+                    record.set_reauthorization_required(now)
+                }
+                ConsentRecordStatus::Expired => record.set_expired(now),
+                ConsentRecordStatus::Revoked => record.set_revoked(now),
+                ConsentRecordStatus::Error => record.set_error(
+                    now,
+                    ConsentErrorCode::ProviderError,
+                    detail.unwrap_or_default(),
+                ),
+                ConsentRecordStatus::Authorized | ConsentRecordStatus::AwaitingAuthorization => {
+                    record.updated_at = now
+                }
+            }
             self.store.update(record).await?;
             info!(%consent_id, ?status, "Teller webhook updated consent status");
             return Ok(WebhookAction::StatusUpdated { consent_id, status });
@@ -319,7 +334,10 @@ where
 mod tests {
     use super::*;
 
-    use bdp_core::consent::{ConsentRecord, ConsentStore};
+    use bdp_core::consent::{
+        AuthorizedConsentState, ConsentRecord, ConsentRecordState, ConsentStore,
+    };
+    use bdp_core::integration::bank_identifier::BankIdentifierScheme;
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
     use bdp_store::ConsentStoreKv;
@@ -349,9 +367,7 @@ mod tests {
             consent_id: consent_id.to_string(),
             bank_id: "my-bank".to_string(),
             installation_id: "inst-1".to_string(),
-            status: ConsentRecordStatus::Authorized,
-            redirect_url: "https://app.example.com/done".to_string(),
-            error_detail: None,
+            redirect_url: "https://app.example.com/done".parse().unwrap(),
             provider_data: TellerProviderData {
                 access_token: Some("tok".to_string()),
                 enrollment_id: Some(enrollment_id.to_string()),
@@ -362,14 +378,14 @@ mod tests {
                 nonce: None,
             },
             features: vec![],
-            expires_at: None,
-            authorization_url_expires_at: None,
-            provider_ref: None,
             processing_version: Default::default(),
-            bank_identifier_scheme: None,
+            bank_identifier_scheme: BankIdentifierScheme::Aba,
             created_at: Utc::now(),
             updated_at: Utc::now(),
-            error_code: None,
+            state: ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::days(90),
+            }),
         }
     }
 
@@ -412,7 +428,10 @@ mod tests {
         );
         let updated: ConsentRecord<TellerProviderData> =
             store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(updated.status, ConsentRecordStatus::ReauthorizationRequired);
+        assert_eq!(
+            updated.status(),
+            ConsentRecordStatus::ReauthorizationRequired
+        );
     }
 
     #[tokio::test]

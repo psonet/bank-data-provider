@@ -383,10 +383,11 @@ impl TransactionIntegration for TellerIntegration {
         consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<DataBatch<TellerBatchInfo, Self::Summary>, DomainError> {
-        // V1 consents carry a scheme-prefixed bank identifier; V0 uses none.
+        // WithBankIdentifierScheme consents carry a scheme-prefixed bank
+        // identifier; Legacy uses none.
         let bank_identifier = match options.processing_version {
-            ProcessingVersion::V0 => String::new(),
-            ProcessingVersion::V1 => options
+            ProcessingVersion::Legacy => String::new(),
+            ProcessingVersion::WithBankIdentifierScheme => options
                 .bank_identifier
                 .as_ref()
                 .map(|bi| bi.to_wire_string())
@@ -687,7 +688,7 @@ mod tests {
         LoadingOptions {
             batch_info: TellerBatchInfo::try_from_after(After::StartDate(start)).unwrap(),
             end_timestamp: end,
-            processing_version: ProcessingVersion::V0,
+            processing_version: ProcessingVersion::Legacy,
             bank_identifier: None,
         }
     }
@@ -930,7 +931,7 @@ mod tests {
         let opts = LoadingOptions {
             batch_info: TellerBatchInfo::try_from_after(After::Cursor(foreign)).unwrap(),
             end_timestamp: Utc::now(),
-            processing_version: ProcessingVersion::V0,
+            processing_version: ProcessingVersion::Legacy,
             bank_identifier: None,
         };
         let err = integ
