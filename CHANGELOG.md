@@ -2,6 +2,18 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.11.0 - 2026-06-24
+#### Features
+- (**consent**) add `reconcile_authorized` to preserve `authorized_at` during routine refresh and improve expiry handling. Delete provider_ref index entry on delete_consent + retention TTL. - (af7cf29) - Qooqoot
+- (**consent**) migrate ConsentRecord persistence to protobuf format with prost - (0c78dfb) - Qooqoot
+- (**consent**) update ConsentRecord representation to force state invariants more strictly - (02358cf) - Qooqoot
+#### Bug Fixes
+- (**yapily**) fetch consent.expires_at in callback - (3c195c5) - Qooqoot
+#### Miscellaneous Chores
+- fix lint & format issues - (9e85bc7) - Qooqoot
+
+- - -
+
 ## v1.10.0 - 2026-06-16
 #### Features
 - (**providers**) model provider identity + expose GET /info on management server - (51ec06b) - Eduard Ruzsa
