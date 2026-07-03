@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.11.1 - 2026-07-03
+#### Bug Fixes
+- (**plaid**) request auth where the bank can grant it to avoid ACCESS_NOT_GRANTED - (9f77032) - Eduard Ruzsa
+
+- - -
+
 ## v1.11.0 - 2026-06-24
 #### Features
 - (**consent**) add `reconcile_authorized` to preserve `authorized_at` during routine refresh and improve expiry handling. Delete provider_ref index entry on delete_consent + retention TTL. - (af7cf29) - Qooqoot
