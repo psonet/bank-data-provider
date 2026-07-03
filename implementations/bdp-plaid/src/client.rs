@@ -360,7 +360,7 @@ pub struct WebhookJwk {
 ///
 /// Groups the many parameters of `create_link_token` into a single struct
 /// to keep the public API ergonomic.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CreateLinkTokenRequest<'a> {
     /// Unique identifier for the end user.
     pub client_user_id: &'a str,
@@ -370,6 +370,10 @@ pub struct CreateLinkTokenRequest<'a> {
     /// so their endpoints (e.g. `/auth/get`) can be called after Link without a
     /// per-Item `ADDITIONAL_CONSENT_REQUIRED` error.
     pub additional_consented_products: &'a [&'a str],
+    /// Products requested in the bank's OAuth flow when supported (unlike
+    /// `additional_consented_products`). No overlap with other product
+    /// arrays; must be empty in update mode.
+    pub required_if_supported_products: &'a [&'a str],
     /// ISO 3166-1 alpha-2 country codes.
     pub country_codes: &'a [&'a str],
     /// ISO 639-1 language code for the Link UI.
@@ -539,6 +543,15 @@ impl PlaidClient {
                 PlaidError::Deserialization(format!("invalid additional consented product: {e}"))
             })?;
 
+        let required_if_supported_products: Vec<api_client::types::Products> = request
+            .required_if_supported_products
+            .iter()
+            .map(|p| serde_json::from_value(serde_json::json!(p)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                PlaidError::Deserialization(format!("invalid required-if-supported product: {e}"))
+            })?;
+
         let country_codes: Vec<api_client::types::CountryCode> = request
             .country_codes
             .iter()
@@ -586,14 +599,19 @@ impl PlaidClient {
             // NOTE: `institution_id` is intentionally not sent. It is a
             // legacy field incompatible with Hosted Link.
             institution_id: None,
-            // All remaining fields are optional; set to None/empty.
-            access_tokens: Vec::new(),
-            account_filters: None,
             additional_consented_products: if additional_consented_products.is_empty() {
                 None
             } else {
                 Some(additional_consented_products)
             },
+            required_if_supported_products: if required_if_supported_products.is_empty() {
+                None
+            } else {
+                Some(required_if_supported_products)
+            },
+            // All remaining fields are optional; set to None/empty.
+            access_tokens: Vec::new(),
+            account_filters: None,
             android_package_name: None,
             appearance_mode: None,
             auth: None,
@@ -620,7 +638,6 @@ impl PlaidClient {
             payment_configuration: None,
             payment_initiation: None,
             redirect_uri: None,
-            required_if_supported_products: None,
             secret: None,
             statements: None,
             third_party_user_token: None,
@@ -1058,7 +1075,8 @@ mod tests {
         CreateLinkTokenRequest {
             client_user_id: "user-123",
             products: &["transactions"],
-            additional_consented_products: &["auth"],
+            additional_consented_products: &[],
+            required_if_supported_products: &["auth"],
             country_codes: &["US"],
             language: "en",
             webhook_url: None,
@@ -1112,17 +1130,17 @@ mod tests {
         );
     }
 
-    /// The link-token request must carry `auth` in `additional_consented_products`
-    /// so `/auth/get` (per-account bank-identifier derivation) can be called after
-    /// Link without a Plaid `ADDITIONAL_CONSENT_REQUIRED` error.
+    /// The link-token request must carry `auth` in `required_if_supported_products`
+    /// so the bank's OAuth flow requests account-number access and `/auth/get`
+    /// does not fail with `ACCESS_NOT_GRANTED`.
     #[tokio::test]
-    async fn test_create_link_token_consents_to_auth() {
+    async fn test_create_link_token_requires_auth_if_supported() {
         let (server, client) = make_client().await;
 
         Mock::given(method("POST"))
             .and(path("/link/token/create"))
             .and(body_partial_json(
-                json!({ "additional_consented_products": ["auth"] }),
+                json!({ "required_if_supported_products": ["auth"] }),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "link_token": "link-sandbox-abc123",
@@ -1137,7 +1155,7 @@ mod tests {
         client
             .create_link_token(&req)
             .await
-            .expect("request must include additional_consented_products = [auth]");
+            .expect("request must include required_if_supported_products = [auth]");
     }
 
     #[tokio::test]
@@ -1192,15 +1210,58 @@ mod tests {
         let req = CreateLinkTokenRequest {
             client_user_id: "user-123",
             products: &[],
+            additional_consented_products: &["auth"],
+            required_if_supported_products: &[],
             country_codes: &["US"],
             language: "en",
+            webhook_url: None,
+            completion_redirect_uri: None,
             access_token: Some("access-sandbox-old-token"),
-            ..Default::default()
         };
         let result = client.create_link_token(&req).await.unwrap();
 
         assert_eq!(result.link_token, "link-sandbox-update");
         assert!(result.hosted_link_url.is_none());
+    }
+
+    /// Update-mode link tokens must not send `required_if_supported_products`
+    /// (Plaid forbids it when `access_token` is set); auth consent rides
+    /// `additional_consented_products` instead.
+    #[tokio::test]
+    async fn test_create_link_token_update_mode_omits_required_if_supported() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-update",
+                "expiration": "2025-12-31T23:59:59Z",
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let req = CreateLinkTokenRequest {
+            client_user_id: "user-123",
+            products: &[],
+            additional_consented_products: &["auth"],
+            required_if_supported_products: &[],
+            country_codes: &["US"],
+            language: "en",
+            webhook_url: None,
+            completion_redirect_uri: None,
+            access_token: Some("access-sandbox-old-token"),
+        };
+        client.create_link_token(&req).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(
+            body.get("required_if_supported_products").is_none(),
+            "update-mode link tokens must not send required_if_supported_products"
+        );
+        assert_eq!(body["additional_consented_products"], json!(["auth"]));
     }
 
     // ── link_token_get ───────────────────────────────────────────────
