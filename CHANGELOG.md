@@ -2,6 +2,20 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.12.0 - 2026-07-06
+#### Features
+- (**cli**) add consent delete subcommand - (44e870b) - Eduard Ruzsa
+- (**teller**) add Teller.io bank data provider - (98b8727) - Eduard Ruzsa
+#### Bug Fixes
+- (**teller**) adapt consent flow to ConsentRecord state-machine API - (9946d9a) - Eduard Ruzsa
+- (**teller**) set authorization-url expiry on recover() - (a638067) - Eduard Ruzsa
+- (**teller**) assign a consent expiry at authorization - (56fad0a) - Eduard Ruzsa
+- (**teller**) make Connect page callback POST path-relative - (e14a6ca) - Eduard Ruzsa
+#### Continuous Integration
+- (**teller**) build and publish teller-server images - (7758a99) - Eduard Ruzsa
+
+- - -
+
 ## v1.11.1 - 2026-07-03
 #### Bug Fixes
 - (**plaid**) request auth where the bank can grant it to avoid ACCESS_NOT_GRANTED - (9f77032) - Eduard Ruzsa
