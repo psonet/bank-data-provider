@@ -68,6 +68,9 @@ jobs:
           - bin: mock-server
             variant: nondev
             tag_suffix: mock-server
+          - bin: teller-server
+            variant: dev
+            tag_suffix: dev-teller-server
     steps:
       - uses: actions/checkout@v6
 

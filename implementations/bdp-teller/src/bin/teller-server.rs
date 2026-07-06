@@ -1,0 +1,338 @@
+//! Teller bank-data-provider gRPC + HTTP server.
+//!
+//! Path A wiring: the raw `TellerIntegration` is wrapped with
+//! `TransactionSyncAdapter` (snapshot diffing) → `TransactionSyncCommitment`
+//! (Verkle proofs) → `TransactionSyncProver` (TEE attestation). The HTTP server
+//! hosts the Teller Connect page, its callback, and the webhook endpoint.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bdp_core::account::AccountServiceOrchestrator;
+use bdp_core::consent::ConsentServiceOrchestrator;
+use bdp_core::ConsentStore;
+use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
+use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
+use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer;
+use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi};
+use bdp_kv_store::NamespaceConfig;
+use bdp_kv_store_inmemory::InMemoryBackend;
+use bdp_kv_store_sql::SqlKvStore;
+use bdp_metrics::{start_management_server, Metrics, ProviderInfo};
+use bdp_store::{CommitmentStoreKv, ConsentStoreKv, SnapshotStoreKv};
+use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
+use bdp_sync_commitment::SyncCommitmentStore;
+use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
+use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
+use bdp_sync_prover::TransactionSyncProver;
+use bdp_sync_prover_local::LocalEnclave;
+use bdp_teller::config::{ConfigRoot, StoreConfig, TellerConfig};
+use bdp_teller::{
+    connect_router, webhook_router, InstitutionMapping, TellerClient, TellerConnectHandler,
+    TellerIntegration, TellerProviderData, TellerWebhookHandler,
+};
+use clap::Parser;
+use hocon::HoconLoader;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+use volo_http::server::Server as HttpServer;
+
+/// Default configuration embedded into the binary at compile time.
+const DEFAULT_CONFIG: &str = include_str!("../../resources/default.conf");
+
+/// Teller bank-data-provider gRPC server.
+#[derive(Parser)]
+#[command(about = "Teller bank-data-provider gRPC server")]
+struct Cli {
+    /// Increase logging verbosity (-v = warn, -vv = info, -vvv = debug, -vvvv = trace).
+    #[arg(short, long, action = clap::ArgAction::Count)]
+    verbose: u8,
+
+    /// Path to a HOCON configuration file merged on top of the built-in defaults.
+    #[arg(short, long, value_name = "FILE")]
+    config: Option<String>,
+}
+
+/// Map `-v` repeat count to a `tracing` filter directive.
+fn verbosity_to_filter(level: u8) -> EnvFilter {
+    if let Ok(filter) = EnvFilter::try_from_default_env() {
+        return filter;
+    }
+    let directive = match level {
+        0 => "error",
+        1 => "warn",
+        2 => "info",
+        3 => "debug",
+        _ => "trace",
+    };
+    EnvFilter::new(directive)
+}
+
+/// Namespace configuration shared by both store backends.
+fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
+    vec![
+        NamespaceConfig::new("consent_records"),
+        NamespaceConfig::new("pending_index"),
+        NamespaceConfig::new("provider_ref_index"),
+        NamespaceConfig::new("snapshots").with_ttl(retention),
+        NamespaceConfig::new("sync_state").with_ttl(retention),
+    ]
+}
+
+/// Start the gRPC and HTTP servers with the given store backends.
+#[allow(clippy::too_many_arguments)]
+async fn run_server<CS, SS, SSS>(
+    config: TellerConfig,
+    consent_store: Arc<CS>,
+    snapshot_store: Arc<SS>,
+    sync_state_store: Arc<SSS>,
+    integration: Arc<TellerIntegration>,
+    client: Arc<TellerClient>,
+    institution_mapping: Arc<InstitutionMapping>,
+    metrics: Arc<Metrics>,
+) where
+    CS: ConsentStore<TellerProviderData> + 'static,
+    SS: SnapshotStore + 'static,
+    SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
+{
+    // ── Management HTTP server (metrics + health + info) ──────────────────
+    let provider_info = ProviderInfo {
+        name: config.name.clone(),
+        company_name: config.company_name.clone(),
+        version: config.version.clone(),
+        service_endpoint: config.service_endpoint.clone(),
+        consent_price: config.consent_price,
+    };
+    let management_handle =
+        start_management_server(&config.management, Arc::clone(&metrics), provider_info);
+
+    let consent_service = Arc::new(ConsentServiceOrchestrator::new(
+        Arc::clone(&integration),
+        Arc::clone(&consent_store),
+        config.consent.max_confirmation_age_secs,
+        Arc::clone(&metrics),
+    ));
+
+    // Composable Path A pipeline: raw batches → snapshot diff → commitment → prover.
+    let tracked_integration = Arc::new(TransactionSyncAdapter::new(
+        Arc::clone(&integration),
+        snapshot_store,
+        Arc::clone(&metrics),
+    ));
+    let commitment = Arc::new(
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+            tracked_integration,
+            sync_state_store,
+            Arc::clone(&metrics),
+        ),
+    );
+    let sealing_key = config.tee.parse_sealing_key();
+    let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));
+    let prover = Arc::new(TransactionSyncProver::new(
+        commitment,
+        enclave,
+        Arc::clone(&metrics),
+    ));
+    let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
+        Arc::clone(&consent_service),
+        prover,
+        Arc::clone(&metrics),
+    ));
+
+    let account_service = Arc::new(AccountServiceOrchestrator::new(
+        Arc::clone(&consent_service),
+        Arc::clone(&integration),
+    ));
+
+    // ── gRPC API ──────────────────────────────────────────────────────────
+    let transaction_grpc = TransactionGrpcApi::new(orchestrator);
+    let account_grpc = AccountServiceGrpcApi::new(account_service);
+    let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
+
+    let grpc_addr = config.grpc.socket_addr();
+    info!(%grpc_addr, "Teller gRPC server starting");
+
+    let transaction_grpc =
+        volo_grpc::server::ServiceBuilder::new(TransactionServiceServer::new(transaction_grpc))
+            .build();
+    let account_grpc =
+        volo_grpc::server::ServiceBuilder::new(AccountServiceServer::new(account_grpc)).build();
+    let consent_grpc =
+        volo_grpc::server::ServiceBuilder::new(ConsentServiceServer::new(consent_grpc)).build();
+
+    let grpc_config = config.grpc.clone();
+    let grpc_handle = tokio::spawn(async move {
+        grpc_config
+            .apply(volo_grpc::server::Server::new())
+            .add_service(transaction_grpc)
+            .add_service(account_grpc)
+            .add_service(consent_grpc)
+            .run(volo::net::Address::from(grpc_addr))
+            .await
+            .expect("gRPC server exited with error");
+    });
+
+    // ── HTTP server: Teller Connect page + callback + webhook ─────────────
+    let callback_addr: std::net::SocketAddr = config
+        .callback_listen_address
+        .parse()
+        .expect("invalid callback_listen_address");
+    info!(%callback_addr, "Teller HTTP server (connect + callback + webhook) starting");
+
+    let token_signing_key = config
+        .parse_token_signing_key()
+        .expect("invalid teller.token_signing_key");
+    let connect_handler = Arc::new(TellerConnectHandler::new(
+        Arc::clone(&consent_store),
+        client,
+        institution_mapping,
+        config.application_id.clone(),
+        config.environment.clone(),
+        token_signing_key,
+        config.consent.default_expiry_secs,
+    ));
+    let webhook_handler = Arc::new(TellerWebhookHandler::new(
+        consent_store,
+        config.webhook_signing_secret.clone(),
+    ));
+    let app = connect_router(connect_handler).merge(webhook_router(webhook_handler));
+
+    let http_handle = tokio::spawn(async move {
+        HttpServer::new(app)
+            .run(volo::net::Address::from(callback_addr))
+            .await
+            .expect("HTTP server exited with error");
+    });
+
+    // Wait for any server to finish (or fail).
+    tokio::select! {
+        _ = grpc_handle => {},
+        _ = http_handle => {},
+        _ = async { if let Some(h) = management_handle { h.await.ok(); } else { std::future::pending::<()>().await; } } => {},
+    }
+}
+
+#[volo::main]
+async fn main() {
+    let cli = Cli::parse();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(verbosity_to_filter(cli.verbose))
+        .init();
+
+    let mut loader = HoconLoader::new()
+        .load_str(DEFAULT_CONFIG)
+        .expect("failed to parse embedded default config");
+    if let Some(ref path) = cli.config {
+        loader = loader
+            .load_file(path)
+            .unwrap_or_else(|e| panic!("failed to load config file {path}: {e}"));
+    }
+
+    let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
+    let config = root.teller;
+    config.validate().expect("invalid Teller configuration");
+
+    #[cfg(feature = "devmode")]
+    let api_base_url = config.api_base_url.clone();
+    #[cfg(not(feature = "devmode"))]
+    let api_base_url = bdp_teller::client::DEFAULT_BASE_URL.to_string();
+
+    let cert_pem = config
+        .load_client_cert_pem()
+        .expect("failed to load Teller client certificate");
+    let client = Arc::new(
+        TellerClient::new(&api_base_url, cert_pem.as_deref())
+            .expect("failed to build Teller client"),
+    );
+    let institution_mapping = Arc::new(InstitutionMapping::new(config.institution_mapping.clone()));
+
+    let metrics = Arc::new(Metrics::new());
+
+    let integration = Arc::new(TellerIntegration::new(
+        Arc::clone(&client),
+        Arc::clone(&institution_mapping),
+        config.connect_base_url.clone(),
+        config.authorization_url_ttl_secs,
+        Arc::clone(&metrics),
+        config.bank_identifier_scheme,
+    ));
+
+    info!(
+        commitment_retention_days = config.commitment.retention_days,
+        environment = %config.environment,
+        "Teller provider configured",
+    );
+
+    let retention = Duration::from_secs(u64::from(config.commitment.retention_days) * 86400);
+
+    match config.store {
+        StoreConfig::InMemory => {
+            info!("Using in-memory stores (data will not persist across restarts)");
+            let backend = InMemoryBackend::open(&store_namespaces(retention));
+            let consent_store = Arc::new(ConsentStoreKv::new(
+                backend.namespace("consent_records"),
+                backend.namespace("pending_index"),
+                backend.namespace("provider_ref_index"),
+            ));
+            let snapshot_store = Arc::new(SnapshotStoreKv::new(backend.namespace("snapshots")));
+            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
+                backend.namespace("sync_state"),
+            ));
+            run_server(
+                config,
+                consent_store,
+                snapshot_store,
+                commitment_store,
+                integration,
+                client,
+                institution_mapping,
+                metrics,
+            )
+            .await;
+        }
+        StoreConfig::Sql {
+            ref connection_string,
+            ref sql,
+        } => {
+            info!(pool_size = sql.pool_size, "Using PostgreSQL stores");
+            let pool = bdp_kv_store_sql::sqlx::postgres::PgPoolOptions::new()
+                .max_connections(sql.pool_size)
+                .idle_timeout(Duration::from_secs(sql.pool_idle_timeout))
+                .connect(connection_string)
+                .await
+                .expect("failed to connect to PostgreSQL");
+            let backend = SqlKvStore::open(Arc::new(pool), &store_namespaces(retention))
+                .await
+                .expect("failed to initialize SQL store");
+            let consent_store = Arc::new(ConsentStoreKv::new(
+                backend
+                    .namespace("consent_records")
+                    .expect("invalid namespace"),
+                backend
+                    .namespace("pending_index")
+                    .expect("invalid namespace"),
+                backend
+                    .namespace("provider_ref_index")
+                    .expect("invalid namespace"),
+            ));
+            let snapshot_store = Arc::new(SnapshotStoreKv::new(
+                backend.namespace("snapshots").expect("invalid namespace"),
+            ));
+            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
+                backend.namespace("sync_state").expect("invalid namespace"),
+            ));
+            run_server(
+                config,
+                consent_store,
+                snapshot_store,
+                commitment_store,
+                integration,
+                client,
+                institution_mapping,
+                metrics,
+            )
+            .await;
+        }
+    }
+}

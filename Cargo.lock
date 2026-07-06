@@ -773,6 +773,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdp-teller"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "b58",
+ "base64 0.22.1",
+ "bdp-core",
+ "bdp-grpc",
+ "bdp-kv-store",
+ "bdp-kv-store-inmemory",
+ "bdp-kv-store-sql",
+ "bdp-metrics",
+ "bdp-store",
+ "bdp-sync-adapter",
+ "bdp-sync-commitment",
+ "bdp-sync-commitment-verkle",
+ "bdp-sync-prover",
+ "bdp-sync-prover-local",
+ "chrono",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "hmac",
+ "hocon",
+ "reqwest 0.13.2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "volo",
+ "volo-grpc",
+ "volo-http",
+ "wiremock",
+]
+
+[[package]]
 name = "bdp-yapily"
 version = "0.1.0"
 dependencies = [
