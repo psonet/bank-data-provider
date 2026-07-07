@@ -531,15 +531,28 @@ impl ConsentIntegration for PlaidIntegration {
                 .map(|id| format!("{}/{}", config.callback_url.trim_end_matches('/'), id,))
                 .unwrap_or_else(|| config.callback_url.clone());
 
+            // Update Mode Product Validation (products: [auth]) is Plaid's
+            // documented ACCESS_NOT_GRANTED remedy, but a required product also
+            // restricts Link's account selection to auth-eligible
+            // (checking/savings) accounts. Only re-request the grant when the
+            // Item actually lost it, so ordinary re-auth keeps credit cards and
+            // other account types addable.
+            let item = client
+                .item_get(access_token)
+                .await
+                .map_err(plaid_to_domain)?;
+            let needs_auth_regrant = item
+                .item
+                .error
+                .as_ref()
+                .is_some_and(|e| e.error_code == "ACCESS_NOT_GRANTED");
+
             // Create link token in update mode (passing existing access_token)
             let codes = config.country_codes();
             let response = client
                 .create_link_token(&CreateLinkTokenRequest {
                     client_user_id: &provider_data.client_user_id,
-                    // Update Mode Product Validation — Plaid's ACCESS_NOT_GRANTED
-                    // remedy: the re-entered bank OAuth flow re-requests the auth
-                    // grant.
-                    products: &["auth"],
+                    products: if needs_auth_regrant { &["auth"] } else { &[] },
                     additional_consented_products: &[],
                     required_if_supported_products: &[],
                     country_codes: codes.as_slice(),
@@ -2115,6 +2128,14 @@ mod tests {
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(item_get_response_body("item-1", None, None)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
             .and(path("/link/token/create"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "link_token": "link-sandbox-recover",
@@ -2189,6 +2210,117 @@ mod tests {
             updated_data.access_token.as_deref(),
             Some("access-sandbox-existing"),
             "existing access_token must be preserved across reauthorization",
+        );
+    }
+
+    /// Extract the `products` array sent to `/link/token/create` from the
+    /// mock server's recorded requests.
+    async fn recorded_link_token_products(server: &wiremock::MockServer) -> serde_json::Value {
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording is enabled");
+        let request = requests
+            .iter()
+            .find(|r| r.url.path() == "/link/token/create")
+            .expect("/link/token/create must have been called");
+        let body: serde_json::Value =
+            serde_json::from_slice(&request.body).expect("request body is JSON");
+        body["products"].clone()
+    }
+
+    /// A healthy Item re-authorizes in plain update mode: requiring `auth`
+    /// would restrict Link's account selection to auth-eligible accounts,
+    /// dropping e.g. credit cards from the addable set.
+    #[tokio::test]
+    async fn test_recover_healthy_item_uses_plain_update_mode() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(item_get_response_body("item-1", None, None)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-recover",
+                "expiration": "2099-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=recover",
+                "request_id": "req-recover-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        integration
+            .recover(&p3_provider_data(), "en")
+            .await
+            .expect("recover must succeed");
+
+        assert_eq!(
+            recorded_link_token_products(&server).await,
+            json!([]),
+            "a healthy Item must not require auth in update mode",
+        );
+    }
+
+    /// An Item that lost the auth grant re-authorizes with Update Mode
+    /// Product Validation (`products: [auth]`), Plaid's documented
+    /// ACCESS_NOT_GRANTED remediation.
+    #[tokio::test]
+    async fn test_recover_access_not_granted_requests_auth_regrant() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(item_get_response_body(
+                    "item-1",
+                    None,
+                    Some(plaid_error_body(
+                        "ITEM_ERROR",
+                        "ACCESS_NOT_GRANTED",
+                        "the user did not grant access",
+                    )),
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-recover",
+                "expiration": "2099-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=recover",
+                "request_id": "req-recover-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        integration
+            .recover(&p3_provider_data(), "en")
+            .await
+            .expect("recover must succeed");
+
+        assert_eq!(
+            recorded_link_token_products(&server).await,
+            json!(["auth"]),
+            "an ACCESS_NOT_GRANTED Item must re-request the auth grant",
         );
     }
 
