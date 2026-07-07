@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.12.1 - 2026-07-07
+#### Bug Fixes
+- (**plaid**) require auth in update mode only when the Item lost the grant - (95ce1d9) - Eduard Ruzsa
+#### Miscellaneous Chores
+- (**yapily**) update OpenAPI spec to v12.10.2 - (7cd1ba5) - Eduard Ruzsa
+
+- - -
+
 ## v1.12.0 - 2026-07-06
 #### Features
 - (**cli**) add consent delete subcommand - (44e870b) - Eduard Ruzsa
