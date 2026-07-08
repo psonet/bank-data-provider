@@ -168,7 +168,7 @@ impl YapilyIntegration {
     /// mapping, callback URL, mutability config, unsupported-account-type
     /// denylist, metrics collector, bank identifier scheme, and the
     /// sandbox-only IBAN checksum fixup gate.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         client: Arc<YapilyClient>,
         institution_mapping: Arc<InstitutionMapping>,

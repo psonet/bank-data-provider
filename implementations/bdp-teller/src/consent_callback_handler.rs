@@ -62,7 +62,7 @@ impl<S> TellerConnectHandler<S>
 where
     S: ConsentStore<TellerProviderData>,
 {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<S>,
         client: Arc<TellerClient>,

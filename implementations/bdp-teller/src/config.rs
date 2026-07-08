@@ -645,4 +645,48 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("super-secret"));
     }
+
+    fn sandbox_config() -> TellerConfig {
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(base_hocon())
+            .unwrap()
+            .resolve()
+            .unwrap();
+        root.teller
+    }
+
+    #[test]
+    fn products_default_to_transactions_and_verify() {
+        let cfg = sandbox_config();
+        assert_eq!(cfg.products, vec!["transactions", "verify"]);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn empty_products_fail_validation() {
+        let mut cfg = sandbox_config();
+        cfg.products = vec![];
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn products_with_invalid_characters_fail_validation() {
+        let mut cfg = sandbox_config();
+        cfg.products = vec!["verify".to_string(), "Trans,actions".to_string()];
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn products_without_verify_fail_validation() {
+        let mut cfg = sandbox_config();
+        cfg.products = vec!["transactions".to_string(), "balance".to_string()];
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn products_with_verify_instant_pass_validation() {
+        let mut cfg = sandbox_config();
+        cfg.products = vec!["transactions".to_string(), "verify.instant".to_string()];
+        assert!(cfg.validate().is_ok());
+    }
 }
