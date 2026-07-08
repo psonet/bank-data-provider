@@ -48,6 +48,9 @@ pub struct TellerConnectHandler<S> {
     institution_mapping: Arc<InstitutionMapping>,
     application_id: String,
     environment: String,
+    /// Teller products requested at enrollment, prejoined as CSV for the
+    /// Connect page template (names are validated CSV-safe by config).
+    products_csv: String,
     /// Teller "Token Signing Key". When set, the callback verifies the
     /// enrollment signature; when `None`, signature verification is skipped.
     token_signing_key: Option<VerifyingKey>,
@@ -59,12 +62,14 @@ impl<S> TellerConnectHandler<S>
 where
     S: ConsentStore<TellerProviderData>,
 {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<S>,
         client: Arc<TellerClient>,
         institution_mapping: Arc<InstitutionMapping>,
         application_id: String,
         environment: String,
+        products: &[String],
         token_signing_key: Option<VerifyingKey>,
         consent_expiry_secs: u64,
     ) -> Self {
@@ -74,6 +79,7 @@ where
             institution_mapping,
             application_id,
             environment,
+            products_csv: products.join(","),
             token_signing_key,
             consent_expiry_secs,
         }
@@ -97,6 +103,7 @@ where
         CONNECT_PAGE_TEMPLATE
             .replace("{application_id}", &html_escape(&self.application_id))
             .replace("{environment}", &html_escape(&self.environment))
+            .replace("{products_csv}", &html_escape(&self.products_csv))
             .replace("{consent_id}", &html_escape(consent_id))
             .replace("{nonce}", &html_escape(nonce))
     }
@@ -540,6 +547,7 @@ mod tests {
             Arc::new(InstitutionMapping::new(m)),
             "app_test".to_string(),
             "sandbox".to_string(),
+            &["transactions".to_string(), "verify".to_string()],
             token_signing_key,
             7_776_000,
         )
@@ -579,10 +587,12 @@ mod tests {
         let html = handler.render_page("consent-123", "nonce-xyz");
         assert!(html.contains("app_test"));
         assert!(html.contains("sandbox"));
+        assert!(html.contains(r#"products: "transactions,verify".split(",")"#));
         assert!(html.contains("consent-123"));
         assert!(html.contains("nonce-xyz"));
         assert!(!html.contains("{consent_id}"));
         assert!(!html.contains("{nonce}"));
+        assert!(!html.contains("{products_csv}"));
     }
 
     #[tokio::test]

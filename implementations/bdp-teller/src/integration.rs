@@ -320,7 +320,14 @@ impl ConsentIntegration for TellerIntegration {
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         let Some(access_token) = provider_data.access_token.as_deref() else {
-            return Ok(None);
+            // Unreachable during sync (the orchestrator resolves the token
+            // first), but Ok(None) here would surface as a confusing
+            // missing-identifier error downstream.
+            return Err(DomainError::ProviderError {
+                message: format!(
+                    "Cannot resolve bank identifier for account {account_id} without an access token",
+                ),
+            });
         };
 
         let details = self
@@ -334,12 +341,19 @@ impl ConsentIntegration for TellerIntegration {
 
         // US accounts: the ABA routing number is the bank identifier value. The
         // scheme (aba) is applied by the orchestrator from the consent.
+        // Identifiers feed downstream dedup, so a depository account without
+        // one is a broken state — error rather than degrade to None.
         if let Some(routing) = details.routing_numbers.ach {
             info!(account_id, "Resolved ABA routing number for Teller account");
             Ok(Some(routing))
         } else {
             warn!(account_id, "Teller account has no ACH routing number");
-            Ok(None)
+            Err(DomainError::ProviderError {
+                message: format!(
+                    "Teller account {account_id} has no ACH routing number \
+                     (enrollment missing the 'verify' product?)",
+                ),
+            })
         }
     }
 }
@@ -368,7 +382,25 @@ impl AccountIntegration for TellerIntegration {
             teller_to_domain(e)
         })?;
 
-        Ok(accounts.iter().map(map_account).collect())
+        // Only depository accounts carry ACH routing numbers, which the
+        // per-account bank identifiers derive from (identifiers feed
+        // downstream dedup) — credit accounts can never resolve one, so they
+        // must not enter a consent.
+        Ok(accounts
+            .iter()
+            .filter(|a| {
+                let depository = a.account_type == "depository";
+                if !depository {
+                    warn!(
+                        account_id = %a.id,
+                        account_type = %a.account_type,
+                        "Excluding Teller account without ACH routing support",
+                    );
+                }
+                depository
+            })
+            .map(map_account)
+            .collect())
     }
 }
 
@@ -845,6 +877,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bid, Some("021000021".to_string()));
+    }
+
+    /// A depository account without a routing number is a broken state
+    /// (typically an enrollment missing the `verify` product) — error, not
+    /// None, since identifiers feed downstream dedup.
+    #[tokio::test]
+    async fn resolve_bank_identifier_errors_when_routing_missing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acc_1/details"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "account_id": "acc_1",
+                "routing_numbers": { "ach": null, "wire": null }
+            })))
+            .mount(&server)
+            .await;
+        let integ = make_integration(&server.uri());
+        assert!(matches!(
+            integ
+                .resolve_bank_identifier(&token_data("tok"), "my-bank", "acc_1")
+                .await,
+            Err(DomainError::ProviderError { .. }),
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_bank_identifier_errors_without_token() {
+        let integ = make_integration("https://api.example.com");
+        assert!(matches!(
+            integ
+                .resolve_bank_identifier(&no_token_data(), "my-bank", "acc_1")
+                .await,
+            Err(DomainError::ProviderError { .. }),
+        ));
+    }
+
+    /// Credit accounts can never resolve an ACH routing number, so they must
+    /// not enter a consent.
+    #[tokio::test]
+    async fn list_accounts_filters_non_depository_accounts() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .and(basic_auth("tok", ""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "acc_1",
+                    "enrollment_id": "enr_1",
+                    "name": "Checking",
+                    "type": "depository",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                },
+                {
+                    "id": "acc_2",
+                    "enrollment_id": "enr_1",
+                    "name": "Credit Card",
+                    "type": "credit",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                }
+            ])))
+            .mount(&server)
+            .await;
+        let integ = make_integration(&server.uri());
+        let accounts = integ.list_accounts("tok").await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, "acc_1");
     }
 
     #[tokio::test]

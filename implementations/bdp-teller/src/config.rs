@@ -93,6 +93,13 @@ pub struct TellerConfig {
     #[serde(default = "default_environment")]
     pub environment: String,
 
+    /// Teller products requested at Connect enrollment. `verify` grants
+    /// account/routing numbers via `/accounts/{id}/details`, which the
+    /// per-account bank identifiers require — without it every account is
+    /// filtered from the consent.
+    #[serde(default = "default_products")]
+    pub products: Vec<String>,
+
     /// Path to the Teller application certificate (PEM). Required outside
     /// `sandbox`.
     #[serde(default)]
@@ -210,6 +217,28 @@ impl TellerConfig {
             anyhow::bail!(
                 "teller.webhook_signing_secret must be set when environment is '{}'",
                 self.environment
+            );
+        }
+        // Products are injected into the Connect page as a comma-separated
+        // string, so names must stay unambiguous; `verify` is what grants the
+        // account details every bank identifier derives from.
+        if self.products.is_empty() {
+            anyhow::bail!("teller.products must not be empty");
+        }
+        if let Some(bad) = self.products.iter().find(|p| {
+            !p.chars()
+                .all(|c| c.is_ascii_lowercase() || c == '_' || c == '.')
+        }) {
+            anyhow::bail!("teller.products contains an invalid product name: '{bad}'");
+        }
+        if !self
+            .products
+            .iter()
+            .any(|p| p == "verify" || p == "verify.instant")
+        {
+            anyhow::bail!(
+                "teller.products must include 'verify' (or 'verify.instant'); without it \
+                 account details are inaccessible and every account is filtered from consents"
             );
         }
         Ok(())
@@ -376,6 +405,10 @@ fn default_api_base_url() -> String {
 /// required unless the operator explicitly opts into `environment = "sandbox"`.
 fn default_environment() -> String {
     "production".to_string()
+}
+
+fn default_products() -> Vec<String> {
+    vec!["transactions".to_string(), "verify".to_string()]
 }
 
 fn default_callback_address() -> String {
