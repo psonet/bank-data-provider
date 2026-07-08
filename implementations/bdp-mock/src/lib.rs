@@ -46,6 +46,9 @@ use crate::data_store::{MockBankDataStore, SerializableTransaction};
 /// Page size for transaction pagination.
 const PAGE_SIZE: usize = 100;
 
+/// Constant BIC returned as the per-account bank identifier.
+const MOCK_BANK_IDENTIFIER: &str = "MOCKGB2L";
+
 // ── Provider Data ──────────────────────────────────────────────────────
 
 /// Mock provider-specific data stored alongside consent records.
@@ -355,6 +358,18 @@ impl ConsentIntegration for MockIntegration {
 
     fn consent_access_token(&self, provider_data: &MockProviderData) -> Option<String> {
         provider_data.consent_token.clone()
+    }
+
+    // The generator emits its own per-account BICs on transactions; this
+    // override only satisfies the orchestrator's requirement that every
+    // non-legacy account resolves a bank identifier.
+    async fn resolve_bank_identifier(
+        &self,
+        _provider_data: &MockProviderData,
+        _bank_id: &str,
+        _account_id: &str,
+    ) -> Result<Option<String>, DomainError> {
+        Ok(Some(MOCK_BANK_IDENTIFIER.to_string()))
     }
 }
 
