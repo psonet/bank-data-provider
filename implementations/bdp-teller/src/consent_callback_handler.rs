@@ -31,7 +31,7 @@ use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
 use crate::client::TellerClient;
-use crate::integration::{InstitutionMapping, TellerProviderData};
+use crate::integration::{accounts_with_ach_routing, InstitutionMapping, TellerProviderData};
 
 /// HTML page template embedded at compile time.
 const CONNECT_PAGE_TEMPLATE: &str = include_str!("../resources/connect.html");
@@ -239,7 +239,44 @@ where
         }
 
         let enrollment_id = first.enrollment_id.clone();
-        let account_ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+
+        // Store only accounts that can resolve a bank identifier — the same
+        // rule `list_accounts` serves — so the consent never advertises
+        // accounts it cannot process. Empty after filtering means the
+        // enrollment cannot supply routing numbers at all (verify product
+        // missing), which is unrecoverable without re-linking.
+        let usable_accounts = match accounts_with_ach_routing(
+            &self.client,
+            &access_token,
+            &accounts,
+        )
+        .await
+        {
+            Ok(usable) => usable,
+            Err(e) => {
+                warn!(%consent_id, error = %e, "Teller callback: account details lookup failed");
+                return self
+                    .mark_error(
+                        record,
+                        ConsentErrorCode::ProviderError,
+                        format!("Teller account details lookup failed: {e}"),
+                    )
+                    .await;
+            }
+        };
+        if usable_accounts.is_empty() {
+            warn!(%consent_id, "Teller callback: no accounts with ACH routing numbers");
+            return self
+                .mark_error(
+                    record,
+                    ConsentErrorCode::ProviderError,
+                    "Teller enrollment has no accounts with ACH routing numbers \
+                     (verify product missing?)"
+                        .to_string(),
+                )
+                .await;
+        }
+        let account_ids: Vec<String> = usable_accounts.iter().map(|a| a.id.clone()).collect();
 
         record.provider_data.access_token = Some(access_token);
         record.provider_data.enrollment_id = Some(enrollment_id.clone());
@@ -511,6 +548,20 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(sig.to_bytes())
     }
 
+    /// Mount a `GET /accounts/{id}/details` stub with the given ACH routing.
+    async fn mock_details(server: &wiremock::MockServer, account_id: &str, ach: Option<&str>) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{account_id}/details")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "account_id": account_id,
+                "routing_numbers": { "ach": ach, "wire": null }
+            })))
+            .mount(server)
+            .await;
+    }
+
     fn make_store() -> Arc<TestStore> {
         let backend = InMemoryBackend::open(&[
             NamespaceConfig::new("consent_records"),
@@ -626,6 +677,7 @@ mod tests {
             ])))
             .mount(&server)
             .await;
+        mock_details(&server, "acc_1", Some("021000021")).await;
 
         let store = make_store();
         ConsentStore::<TellerProviderData>::save(&*store, pending_record("c-1"))
@@ -664,6 +716,117 @@ mod tests {
         let by_ref: Option<ConsentRecord<TellerProviderData>> =
             store.get_by_provider_ref("enr_1").await.unwrap();
         assert_eq!(by_ref.map(|r| r.consent_id), Some("c-1".to_string()));
+    }
+
+    /// Only accounts that can resolve a bank identifier are stored, so the
+    /// consent never advertises accounts it cannot process.
+    #[tokio::test]
+    async fn callback_stores_only_accounts_with_routing() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "acc_1",
+                    "enrollment_id": "enr_1",
+                    "name": "Checking",
+                    "type": "depository",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                },
+                {
+                    "id": "acc_2",
+                    "enrollment_id": "enr_1",
+                    "name": "Savings without routing",
+                    "type": "depository",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                },
+                {
+                    "id": "acc_3",
+                    "enrollment_id": "enr_1",
+                    "name": "Credit Card",
+                    "type": "credit",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                }
+            ])))
+            .mount(&server)
+            .await;
+        mock_details(&server, "acc_1", Some("021000021")).await;
+        mock_details(&server, "acc_2", None).await;
+
+        let store = make_store();
+        ConsentStore::<TellerProviderData>::save(&*store, pending_record("c-filter"))
+            .await
+            .unwrap();
+
+        let handler = make_handler(store.clone(), &server.uri());
+        let redirect = handler
+            .process_callback(
+                "c-filter",
+                "test-token".to_string(),
+                Some("usr_1".to_string()),
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(redirect.contains("success=true"));
+
+        let updated: ConsentRecord<TellerProviderData> =
+            store.get_by_id("c-filter").await.unwrap().unwrap();
+        assert_eq!(updated.provider_data.available_account_ids, vec!["acc_1"]);
+    }
+
+    /// An enrollment with no routing-capable accounts cannot supply bank
+    /// identifiers at all (verify product missing) — the consent errors.
+    #[tokio::test]
+    async fn callback_errors_when_no_account_has_routing() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "acc_1",
+                    "enrollment_id": "enr_1",
+                    "name": "Checking",
+                    "type": "depository",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                }
+            ])))
+            .mount(&server)
+            .await;
+        mock_details(&server, "acc_1", None).await;
+
+        let store = make_store();
+        ConsentStore::<TellerProviderData>::save(&*store, pending_record("c-norouting"))
+            .await
+            .unwrap();
+
+        let handler = make_handler(store.clone(), &server.uri());
+        let redirect = handler
+            .process_callback(
+                "c-norouting",
+                "test-token".to_string(),
+                Some("usr_1".to_string()),
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(redirect.contains("success=false"));
+
+        let updated: ConsentRecord<TellerProviderData> =
+            store.get_by_id("c-norouting").await.unwrap().unwrap();
+        assert_eq!(updated.status(), ConsentRecordStatus::Error);
     }
 
     #[tokio::test]
@@ -737,6 +900,7 @@ mod tests {
             ])))
             .mount(&server)
             .await;
+        mock_details(&server, "acc_1", Some("021000021")).await;
 
         let store = make_store();
         ConsentStore::<TellerProviderData>::save(&*store, pending_record("c-sig"))

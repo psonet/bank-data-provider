@@ -382,42 +382,57 @@ impl AccountIntegration for TellerIntegration {
             teller_to_domain(e)
         })?;
 
-        // Include an account iff `resolve_bank_identifier` would succeed for
-        // it: identifiers feed downstream dedup, so accounts without one must
-        // not enter a consent. The account type is only a free pre-filter
-        // (credit accounts never have ACH routing) — depository accounts can
-        // still lack a routing number (observed in the Teller sandbox), so
-        // each one is confirmed via its details. A failed details call
-        // propagates rather than silently shrinking the list to zero.
-        let mut included = Vec::with_capacity(accounts.len());
-        for account in &accounts {
-            if account.account_type != "depository" {
-                warn!(
-                    account_id = %account.id,
-                    account_type = %account.account_type,
-                    "Excluding Teller account without ACH routing support",
-                );
-                continue;
-            }
-            let details = self
-                .client
-                .get_account_details(consent_token, &account.id)
-                .await
-                .map_err(|e| {
-                    warn!(account_id = %account.id, error = %e, "Teller account details lookup failed");
-                    teller_to_domain(e)
-                })?;
-            if details.routing_numbers.ach.is_some() {
-                included.push(map_account(account));
-            } else {
-                warn!(
-                    account_id = %account.id,
-                    "Excluding Teller depository account without an ACH routing number",
-                );
-            }
-        }
-        Ok(included)
+        Ok(
+            accounts_with_ach_routing(&self.client, consent_token, &accounts)
+                .await?
+                .iter()
+                .map(map_account)
+                .collect(),
+        )
     }
+}
+
+/// Include an account iff `resolve_bank_identifier` would succeed for it:
+/// identifiers feed downstream dedup, so accounts without one must not enter
+/// a consent. The account type is only a free pre-filter (credit accounts
+/// never have ACH routing) — depository accounts can still lack a routing
+/// number, so each one is confirmed via its details. A failed details call
+/// propagates rather than silently shrinking the list to zero.
+///
+/// Shared by `list_accounts` and the Connect callback so the stored
+/// `available_account_ids` and the served account list always agree.
+pub(crate) async fn accounts_with_ach_routing(
+    client: &TellerClient,
+    consent_token: &str,
+    accounts: &[crate::client::TellerAccount],
+) -> Result<Vec<crate::client::TellerAccount>, DomainError> {
+    let mut included = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        if account.account_type != "depository" {
+            warn!(
+                account_id = %account.id,
+                account_type = %account.account_type,
+                "Excluding Teller account without ACH routing support",
+            );
+            continue;
+        }
+        let details = client
+            .get_account_details(consent_token, &account.id)
+            .await
+            .map_err(|e| {
+                warn!(account_id = %account.id, error = %e, "Teller account details lookup failed");
+                teller_to_domain(e)
+            })?;
+        if details.routing_numbers.ach.is_some() {
+            included.push(account.clone());
+        } else {
+            warn!(
+                account_id = %account.id,
+                "Excluding Teller depository account without an ACH routing number",
+            );
+        }
+    }
+    Ok(included)
 }
 
 impl TransactionIntegration for TellerIntegration {
