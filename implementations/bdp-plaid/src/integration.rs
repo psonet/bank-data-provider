@@ -745,21 +745,32 @@ impl ConsentIntegration for PlaidIntegration {
 
         let auth = auth?;
 
-        let resolved = pick_account_bank_identifier(scheme, &auth, account_id);
-        if let Some(ref bank_identifier) = resolved {
-            // Logging the derived `{country}:{bank_id}` pair (or routing
-            // value) is DH-1-safe: this is the public output that ships
-            // on the wire in Transaction. The raw IBAN / full account
-            // number is NEVER logged. See `pick_account_bank_identifier`
-            // doc comment for the trust-boundary rationale.
-            info!(
+        // With the auth product required on every link token, each linkable
+        // account must have an /auth/get entry — a missing one means the
+        // grant or account state is broken, so fail instead of degrading.
+        let Some(bank_identifier) = pick_account_bank_identifier(scheme, &auth, account_id) else {
+            warn!(
                 account_id,
                 scheme = %scheme,
-                bank_identifier = %bank_identifier,
-                "Resolved per-account bank identifier from Plaid /auth/get",
+                "Plaid /auth/get has no bank identifier for the account",
             );
-        }
-        Ok(resolved)
+            return Err(DomainError::ProviderError {
+                message: format!("No bank identifier in Plaid auth data for account {account_id}"),
+            });
+        };
+
+        // Logging the derived `{country}:{bank_id}` pair (or routing
+        // value) is DH-1-safe: this is the public output that ships
+        // on the wire in Transaction. The raw IBAN / full account
+        // number is NEVER logged. See `pick_account_bank_identifier`
+        // doc comment for the trust-boundary rationale.
+        info!(
+            account_id,
+            scheme = %scheme,
+            bank_identifier = %bank_identifier,
+            "Resolved per-account bank identifier from Plaid /auth/get",
+        );
+        Ok(Some(bank_identifier))
     }
 }
 
@@ -3297,12 +3308,15 @@ mod tests {
         let integration = make_integration(&server.uri(), "US");
         let result = integration
             .resolve_bank_identifier(&p3_provider_data(), "ignored", "acct-missing")
-            .await
-            .expect("must succeed with Ok(None) for missing account");
-        assert_eq!(result, None);
+            .await;
+        assert!(
+            matches!(result, Err(DomainError::ProviderError { .. })),
+            "a linkable account missing from auth data must error, not degrade to None",
+        );
     }
 
-    /// P3-10: IBAN unparseable under `dbc` → Ok(None).
+    /// P3-10: IBAN unparseable under `dbc` → error (auth is required, so
+    /// unusable auth data means the account state is broken).
     #[tokio::test]
     async fn test_resolve_bank_identifier_unparseable_iban() {
         use wiremock::matchers::{method, path};
@@ -3324,9 +3338,11 @@ mod tests {
         let integration = make_integration(&server.uri(), "GB");
         let result = integration
             .resolve_bank_identifier(&p3_provider_data(), "ignored", "acct-1")
-            .await
-            .expect("unparseable IBAN must yield Ok(None), not error");
-        assert_eq!(result, None);
+            .await;
+        assert!(
+            matches!(result, Err(DomainError::ProviderError { .. })),
+            "unusable auth data must error, not degrade to None",
+        );
     }
 
     /// P3-11: `access_token = None` → Ok(None) without making an HTTP
