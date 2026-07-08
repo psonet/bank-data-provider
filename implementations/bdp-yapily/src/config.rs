@@ -225,6 +225,22 @@ pub struct YapilyConfig {
     /// ```
     pub bank_identifier_scheme: BankIdentifierScheme,
 
+    /// Repair MOD-97 check digits of otherwise well-formed IBANs before
+    /// bank-identifier derivation.
+    ///
+    /// Yapily's UK Modelo sandbox returns IBANs that fail checksum
+    /// validation; this gate exists only for such sandbox institutions and
+    /// must never be enabled in production (every application is logged as
+    /// a warning).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// fix_sandbox_iban_checksums = true
+    /// ```
+    #[serde(default)]
+    pub fix_sandbox_iban_checksums: bool,
+
     /// Management HTTP interface configuration (metrics + health).
     ///
     /// # HOCON
@@ -542,6 +558,7 @@ mod tests {
             accounts: AccountsConfig::default(),
             institutions: HashMap::new(),
             bank_identifier_scheme: BankIdentifierScheme::Dbc,
+            fix_sandbox_iban_checksums: false,
         };
 
         let debug_output = format!("{config:?}");

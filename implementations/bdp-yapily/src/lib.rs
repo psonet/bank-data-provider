@@ -135,6 +135,7 @@ mod tests {
             std::collections::HashSet::new(),
             metrics,
             BankIdentifierScheme::Dbc,
+            false,
         )
     }
 
@@ -1194,6 +1195,7 @@ mod tests {
             std::collections::HashSet::new(),
             metrics,
             BankIdentifierScheme::Dbc,
+            false,
         )
     }
 

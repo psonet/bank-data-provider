@@ -320,7 +320,14 @@ impl ConsentIntegration for TellerIntegration {
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         let Some(access_token) = provider_data.access_token.as_deref() else {
-            return Ok(None);
+            // Unreachable during sync (the orchestrator resolves the token
+            // first), but Ok(None) here would surface as a confusing
+            // missing-identifier error downstream.
+            return Err(DomainError::ProviderError {
+                message: format!(
+                    "Cannot resolve bank identifier for account {account_id} without an access token",
+                ),
+            });
         };
 
         let details = self
@@ -334,12 +341,19 @@ impl ConsentIntegration for TellerIntegration {
 
         // US accounts: the ABA routing number is the bank identifier value. The
         // scheme (aba) is applied by the orchestrator from the consent.
+        // Identifiers feed downstream dedup, so a depository account without
+        // one is a broken state — error rather than degrade to None.
         if let Some(routing) = details.routing_numbers.ach {
             info!(account_id, "Resolved ABA routing number for Teller account");
             Ok(Some(routing))
         } else {
             warn!(account_id, "Teller account has no ACH routing number");
-            Ok(None)
+            Err(DomainError::ProviderError {
+                message: format!(
+                    "Teller account {account_id} has no ACH routing number \
+                     (enrollment missing the 'verify' product?)",
+                ),
+            })
         }
     }
 }
@@ -368,8 +382,57 @@ impl AccountIntegration for TellerIntegration {
             teller_to_domain(e)
         })?;
 
-        Ok(accounts.iter().map(map_account).collect())
+        Ok(
+            accounts_with_ach_routing(&self.client, consent_token, &accounts)
+                .await?
+                .iter()
+                .map(map_account)
+                .collect(),
+        )
     }
+}
+
+/// Include an account iff `resolve_bank_identifier` would succeed for it:
+/// identifiers feed downstream dedup, so accounts without one must not enter
+/// a consent. The account type is only a free pre-filter (credit accounts
+/// never have ACH routing) — depository accounts can still lack a routing
+/// number, so each one is confirmed via its details. A failed details call
+/// propagates rather than silently shrinking the list to zero.
+///
+/// Shared by `list_accounts` and the Connect callback so the stored
+/// `available_account_ids` and the served account list always agree.
+pub(crate) async fn accounts_with_ach_routing(
+    client: &TellerClient,
+    consent_token: &str,
+    accounts: &[crate::client::TellerAccount],
+) -> Result<Vec<crate::client::TellerAccount>, DomainError> {
+    let mut included = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        if account.account_type != "depository" {
+            warn!(
+                account_id = %account.id,
+                account_type = %account.account_type,
+                "Excluding Teller account without ACH routing support",
+            );
+            continue;
+        }
+        let details = client
+            .get_account_details(consent_token, &account.id)
+            .await
+            .map_err(|e| {
+                warn!(account_id = %account.id, error = %e, "Teller account details lookup failed");
+                teller_to_domain(e)
+            })?;
+        if details.routing_numbers.ach.is_some() {
+            included.push(account.clone());
+        } else {
+            warn!(
+                account_id = %account.id,
+                "Excluding Teller depository account without an ACH routing number",
+            );
+        }
+    }
+    Ok(included)
 }
 
 impl TransactionIntegration for TellerIntegration {
@@ -661,6 +724,18 @@ mod tests {
         }
     }
 
+    /// Mount a `GET /accounts/{id}/details` stub with the given ACH routing.
+    async fn mock_account_details(server: &MockServer, account_id: &str, ach: Option<&str>) {
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{account_id}/details")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "account_id": account_id,
+                "routing_numbers": { "ach": ach, "wire": null }
+            })))
+            .mount(server)
+            .await;
+    }
+
     fn accounts_json() -> serde_json::Value {
         serde_json::json!([{
             "id": "acc_1",
@@ -734,6 +809,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(accounts_json()))
             .mount(&server)
             .await;
+        mock_account_details(&server, "acc_1", Some("021000021")).await;
         let integ = make_integration(&server.uri());
         let accounts = integ.list_accounts("tok").await.unwrap();
         assert_eq!(accounts.len(), 1);
@@ -845,6 +921,136 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bid, Some("021000021".to_string()));
+    }
+
+    /// A depository account without a routing number is a broken state
+    /// (typically an enrollment missing the `verify` product) — error, not
+    /// None, since identifiers feed downstream dedup.
+    #[tokio::test]
+    async fn resolve_bank_identifier_errors_when_routing_missing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acc_1/details"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "account_id": "acc_1",
+                "routing_numbers": { "ach": null, "wire": null }
+            })))
+            .mount(&server)
+            .await;
+        let integ = make_integration(&server.uri());
+        assert!(matches!(
+            integ
+                .resolve_bank_identifier(&token_data("tok"), "my-bank", "acc_1")
+                .await,
+            Err(DomainError::ProviderError { .. }),
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_bank_identifier_errors_without_token() {
+        let integ = make_integration("https://api.example.com");
+        assert!(matches!(
+            integ
+                .resolve_bank_identifier(&no_token_data(), "my-bank", "acc_1")
+                .await,
+            Err(DomainError::ProviderError { .. }),
+        ));
+    }
+
+    /// Credit accounts can never resolve an ACH routing number, so they must
+    /// not enter a consent.
+    #[tokio::test]
+    async fn list_accounts_filters_non_depository_accounts() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .and(basic_auth("tok", ""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "acc_1",
+                    "enrollment_id": "enr_1",
+                    "name": "Checking",
+                    "type": "depository",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                },
+                {
+                    "id": "acc_2",
+                    "enrollment_id": "enr_1",
+                    "name": "Credit Card",
+                    "type": "credit",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                }
+            ])))
+            .mount(&server)
+            .await;
+        mock_account_details(&server, "acc_1", Some("021000021")).await;
+        let integ = make_integration(&server.uri());
+        let accounts = integ.list_accounts("tok").await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, "acc_1");
+    }
+
+    /// Depository accounts can also lack a routing number (observed in the
+    /// Teller sandbox) — the details check must exclude them.
+    #[tokio::test]
+    async fn list_accounts_filters_depository_accounts_without_routing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .and(basic_auth("tok", ""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "acc_1",
+                    "enrollment_id": "enr_1",
+                    "name": "Checking",
+                    "type": "depository",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                },
+                {
+                    "id": "acc_2",
+                    "enrollment_id": "enr_1",
+                    "name": "Savings without routing",
+                    "type": "depository",
+                    "currency": "USD",
+                    "institution": { "id": "chase", "name": "Chase" }
+                }
+            ])))
+            .mount(&server)
+            .await;
+        mock_account_details(&server, "acc_1", Some("021000021")).await;
+        mock_account_details(&server, "acc_2", None).await;
+        let integ = make_integration(&server.uri());
+        let accounts = integ.list_accounts("tok").await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, "acc_1");
+    }
+
+    /// A failed details call must propagate — silently filtering on API
+    /// failure could shrink the account list to zero with no signal.
+    #[tokio::test]
+    async fn list_accounts_propagates_details_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .and(basic_auth("tok", ""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(accounts_json()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acc_1/details"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "error": { "code": "server_error", "message": "boom" }
+            })))
+            .mount(&server)
+            .await;
+        let integ = make_integration(&server.uri());
+        assert!(matches!(
+            integ.list_accounts("tok").await,
+            Err(DomainError::ProviderError { .. }),
+        ));
     }
 
     #[tokio::test]

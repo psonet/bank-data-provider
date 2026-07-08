@@ -188,6 +188,7 @@ async fn run_server<CS, SS, SSS>(
         institution_mapping,
         config.application_id.clone(),
         config.environment.clone(),
+        &config.products,
         token_signing_key,
         config.consent.default_expiry_secs,
     ));

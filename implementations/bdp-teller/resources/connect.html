@@ -39,6 +39,10 @@
       var tellerConnect = TellerConnect.setup({
         applicationId: "{application_id}",
         environment: "{environment}",
+        // Injected as CSV because the placeholder is HTML-escaped, which
+        // forbids a JSON array literal. `verify` grants the account details
+        // that bank identifiers derive from.
+        products: "{products_csv}".split(","),
         nonce: "{nonce}",
         onSuccess: function (enrollment) {
           statusEl.textContent = "Finishing up…";
