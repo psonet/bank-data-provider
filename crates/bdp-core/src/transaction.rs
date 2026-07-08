@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use tracing::{info, warn};
 
+use bdp_integration::processing_version::ProcessingVersion;
 use bdp_integration::transaction::{After, TransactionChange};
 use bdp_integration::DomainError;
 use bdp_integration::{
@@ -146,15 +147,22 @@ where
             .await
             .unwrap_or_default();
 
-        // Resolution errors fail the sync (e.g. a lost auth grant must surface,
-        // not degrade to None). Whether a missing identifier is acceptable is
-        // the provider's call: plaid guarantees one for every linkable account
-        // and errors instead of returning None, while yapily and teller can
-        // legitimately serve accounts without an extractable identifier.
+        // Bank identifiers are mandatory for non-legacy consents (they feed
+        // downstream transaction dedup), so resolution failures and missing
+        // values must fail the sync instead of silently degrading to None.
+        // Providers guarantee identifiers by excluding underivable accounts at
+        // listing time; this is the backstop for anything that slips through.
         let bank_identifier = self
             .consent_operations
             .get_bank_identifier(consent_id, account_id)
             .await?;
+        if bank_identifier.is_none() && processing_version != ProcessingVersion::Legacy {
+            return Err(DomainError::ProviderError {
+                message: format!(
+                    "No bank identifier resolved for account {account_id} on consent {consent_id}",
+                ),
+            });
+        }
 
         info!(
             consent_id,
@@ -264,17 +272,35 @@ mod tests {
     /// Returns a fixed token for all consent IDs.
     struct MockConsentOps {
         token: Option<String>,
+        bank_identifier: Option<BankIdentifier>,
+        processing_version: ProcessingVersion,
     }
 
     impl MockConsentOps {
         fn with_token(token: &str) -> Self {
             Self {
                 token: Some(token.to_string()),
+                bank_identifier: Some(BankIdentifier::new(
+                    bdp_integration::bank_identifier::BankIdentifierScheme::Aba,
+                    "021000021".to_string(),
+                )),
+                processing_version: ProcessingVersion::default(),
             }
         }
 
         fn without_token() -> Self {
-            Self { token: None }
+            Self {
+                token: None,
+                ..Self::with_token("unused")
+            }
+        }
+
+        fn without_bank_identifier(processing_version: ProcessingVersion) -> Self {
+            Self {
+                bank_identifier: None,
+                processing_version,
+                ..Self::with_token("token-xyz")
+            }
         }
     }
 
@@ -326,16 +352,14 @@ mod tests {
             _consent_id: &str,
             _account_id: &str,
         ) -> Result<Option<BankIdentifier>, DomainError> {
-            // None must be tolerated by the orchestrator: providers like
-            // teller and yapily can serve accounts without an identifier.
-            Ok(None)
+            Ok(self.bank_identifier.clone())
         }
 
         async fn get_processing_version(
             &self,
             _consent_id: &str,
         ) -> Result<ProcessingVersion, DomainError> {
-            Ok(ProcessingVersion::default())
+            Ok(self.processing_version)
         }
 
         async fn delete_consent(&self, _consent_id: &str) -> Result<String, DomainError> {
@@ -549,5 +573,60 @@ mod tests {
             success_count, 1,
             "orchestrator_auth_total{{outcome=success}} must be 1 on successful auth"
         );
+    }
+
+    /// Backstop: a non-legacy consent whose provider resolves no bank
+    /// identifier must fail the sync instead of degrading to None.
+    #[tokio::test]
+    async fn test_sync_fails_without_bank_identifier_for_non_legacy() {
+        let consent_ops = Arc::new(MockConsentOps::without_bank_identifier(
+            ProcessingVersion::WithBankIdentifierScheme,
+        ));
+        let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
+            consent_ops,
+            Arc::new(MockPipeline::new(0)),
+            Arc::new(Metrics::new()),
+        ));
+
+        let result = orchestrator
+            .load_transactions(
+                "consent-1",
+                "account-1",
+                After::StartDate(Utc::now()),
+                Utc::now(),
+            )
+            .await;
+
+        assert!(matches!(result, Err(DomainError::ProviderError { .. })));
+    }
+
+    /// Legacy consents carry no identifiers by design and must keep syncing.
+    #[tokio::test]
+    async fn test_sync_proceeds_without_bank_identifier_for_legacy() {
+        let consent_ops = Arc::new(MockConsentOps::without_bank_identifier(
+            ProcessingVersion::Legacy,
+        ));
+        let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
+            consent_ops,
+            Arc::new(MockPipeline::new(1)),
+            Arc::new(Metrics::new()),
+        ));
+
+        let mut handle = orchestrator
+            .load_transactions(
+                "consent-1",
+                "account-1",
+                After::StartDate(Utc::now()),
+                Utc::now(),
+            )
+            .await
+            .expect("legacy sync must proceed without a bank identifier");
+
+        while handle.changes.recv().await.is_some() {}
+        handle
+            .completion
+            .await
+            .expect("completion task must not panic")
+            .expect("completion must succeed");
     }
 }
