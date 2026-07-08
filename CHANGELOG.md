@@ -2,6 +2,20 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.12.3 - 2026-07-08
+#### Bug Fixes
+- (**core**) reinstate the mandatory bank identifier backstop - (bc7f543) - Eduard Ruzsa
+- (**core**) scope the mandatory bank identifier to the plaid provider - (118236c) - Eduard Ruzsa
+- (**mock**) resolve a constant bank identifier - (7de49b1) - Eduard Ruzsa
+- (**teller**) store only routing-capable accounts on the consent - (fbc6add) - Eduard Ruzsa
+- (**teller**) confirm ACH routing per account before admitting it - (ee41f5c) - Eduard Ruzsa
+- (**teller**) request the verify product and guarantee bank identifiers - (74e0159) - Eduard Ruzsa
+- (**yapily**) restore strict IBAN account filtering with a gated sandbox fixup - (2374856) - Eduard Ruzsa
+#### Miscellaneous Chores
+- address pre-MR review findings - (e44b839) - Eduard Ruzsa
+
+- - -
+
 ## v1.12.2 - 2026-07-08
 #### Bug Fixes
 - (**plaid**) require the auth product so every account yields a bank identifier - (05e6c93) - Eduard Ruzsa
