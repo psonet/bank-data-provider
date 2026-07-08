@@ -159,12 +159,16 @@ pub struct YapilyIntegration {
     metrics: Arc<Metrics>,
     /// Bank identifier scheme for this deployment.
     bank_identifier_scheme: BankIdentifierScheme,
+    /// Repair MOD-97 check digits before derivation (sandbox-only gate).
+    fix_sandbox_iban_checksums: bool,
 }
 
 impl YapilyIntegration {
     /// Create a new Yapily integration with the given API client, institution
     /// mapping, callback URL, mutability config, unsupported-account-type
-    /// denylist, metrics collector, and bank identifier scheme.
+    /// denylist, metrics collector, bank identifier scheme, and the
+    /// sandbox-only IBAN checksum fixup gate.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: Arc<YapilyClient>,
         institution_mapping: Arc<InstitutionMapping>,
@@ -173,6 +177,7 @@ impl YapilyIntegration {
         unsupported_account_types: HashSet<String>,
         metrics: Arc<Metrics>,
         bank_identifier_scheme: BankIdentifierScheme,
+        fix_sandbox_iban_checksums: bool,
     ) -> Self {
         Self {
             client,
@@ -182,6 +187,7 @@ impl YapilyIntegration {
             unsupported_account_types,
             metrics,
             bank_identifier_scheme,
+            fix_sandbox_iban_checksums,
         }
     }
 }
@@ -748,7 +754,16 @@ impl ConsentIntegration for YapilyIntegration {
     ) -> Result<Option<String>, DomainError> {
         let consent_token = match &provider_data.consent_token {
             Some(t) => t,
-            None => return Ok(None),
+            // Unreachable during sync (the orchestrator resolves the token
+            // first), but Ok(None) here would surface as a confusing
+            // missing-identifier error downstream.
+            None => {
+                return Err(DomainError::ProviderError {
+                    message: format!(
+                        "Cannot resolve bank identifier for account {account_id} without a consent token",
+                    ),
+                });
+            }
         };
 
         let account = self
@@ -762,49 +777,32 @@ impl ConsentIntegration for YapilyIntegration {
                 }
             })?;
 
-        // Extract domestic bank code from IBAN's BBAN segment.
-        // Accounts without IBAN should have been filtered by list_accounts,
-        // so this is a defensive check.
-        let iban_str = account
-            .identifications
-            .iter()
-            .find(|id| id.identification_type == "Iban")
-            .map(|id| &id.identification)
-            .ok_or_else(|| {
-                warn!(
-                    account_id,
-                    "No IBAN found for account during bank identifier resolution"
-                );
-                DomainError::ProviderError {
-                    message: format!("Account {account_id} has no IBAN"),
-                }
-            })?;
-
-        let iban = iban_str.parse::<iban::Iban>().map_err(|e| {
-            warn!(account_id, iban = %iban_str, error = %e, "Failed to parse IBAN");
-            DomainError::ProviderError {
-                message: format!("Account {account_id}: invalid IBAN: {e}"),
-            }
-        })?;
-
-        let country_code = iban.country_code();
-        let bban = iban.bban();
-        let bank_id_part = bban.bank_identifier().ok_or_else(|| {
-            warn!(account_id, iban = %iban_str, "BBAN bank identifier unavailable for country");
-            DomainError::ProviderError {
-                message: format!("Account {account_id}: BBAN bank identifier unavailable"),
-            }
-        })?;
+        // Accounts without a derivable identifier are excluded by
+        // list_accounts, so this failing means the account state is broken —
+        // error rather than degrade to None (identifiers feed downstream
+        // dedup).
+        let bank_identifier =
+            pick_account_bank_identifier(&account, self.fix_sandbox_iban_checksums).ok_or_else(
+                || {
+                    warn!(
+                        account_id,
+                        "No bank identifier derivable from the account's IBAN"
+                    );
+                    DomainError::ProviderError {
+                        message: format!(
+                            "Account {account_id} has no usable IBAN to derive a bank identifier",
+                        ),
+                    }
+                },
+            )?;
 
         info!(
             account_id,
-            iban = %iban_str,
-            country_code,
-            bank_identifier = bank_id_part,
+            bank_identifier = %bank_identifier,
             "Resolved domestic bank code from IBAN",
         );
 
-        Ok(Some(format!("{country_code}:{bank_id_part}")))
+        Ok(Some(bank_identifier))
     }
 }
 
@@ -1171,12 +1169,12 @@ impl AccountIntegration for YapilyIntegration {
 
         let total = yapily_accounts.len();
 
-        // We try to extract the bank code from the account's IBAN downstream
-        // (see `bank_identifier.rs`) but some sandbox institutions — including
-        // Yapily's UK Modelo — return IBANs that fail MOD-97 checksum
-        // validation, and some live UK accounts have no IBAN at all. We log
-        // those cases as a warning but still include the account in the
-        // returned list; downstream code tolerates missing bank identifiers.
+        // Include an account iff `resolve_bank_identifier` would succeed for
+        // it: identifiers feed downstream dedup, so accounts without a
+        // derivable one must never enter a consent. UK accounts served by
+        // Yapily always carry an IBAN; the only known exception is sandbox
+        // IBANs with broken check digits, covered by the config-gated fixup.
+        let fix_sandbox_iban_checksums = self.fix_sandbox_iban_checksums;
         let accounts: Vec<Account> = yapily_accounts
             .iter()
             .filter(|a| {
@@ -1201,13 +1199,16 @@ impl AccountIntegration for YapilyIntegration {
                     _ => true,
                 }
             })
-            .inspect(|a| {
-                if !has_extractable_bank_code(a) {
+            .filter(|a| {
+                let derivable =
+                    pick_account_bank_identifier(a, fix_sandbox_iban_checksums).is_some();
+                if !derivable {
                     warn!(
                         account_id = %a.id,
-                        "Yapily account has no extractable bank identifier (no IBAN, malformed IBAN, or IBAN without a bank code); processing without one",
+                        "Excluding Yapily account without a derivable bank identifier (no IBAN, malformed IBAN, or IBAN without a bank code)",
                     );
                 }
+                derivable
             })
             .map(yapily_account_to_domain)
             .collect();
@@ -1357,22 +1358,71 @@ fn map_yapily_status(
     }
 }
 
-/// Check whether a Yapily account has an IBAN from which a domestic bank code
-/// can be extracted. Accounts that fail this check are excluded from
-/// `list_accounts` so that downstream `resolve_bank_identifier` always succeeds.
-fn has_extractable_bank_code(a: &crate::client::YapilyAccount) -> bool {
-    let iban_str = match a
+/// Derive the per-account bank identifier (`"{country_code}:{bank_code}"`,
+/// scheme `dbc`) from a Yapily account's IBAN, or `None` when no usable IBAN
+/// exists. Accounts yielding `None` are excluded from `list_accounts` so that
+/// downstream `resolve_bank_identifier` always succeeds — both call this,
+/// guaranteeing they agree on inclusion.
+///
+/// `fix_sandbox_iban_checksums` repairs MOD-97 check digits of otherwise
+/// well-formed IBANs (Yapily's UK Modelo sandbox emits broken ones); the gate
+/// is config-driven, off by default, and must stay off in production.
+pub(crate) fn pick_account_bank_identifier(
+    a: &crate::client::YapilyAccount,
+    fix_sandbox_iban_checksums: bool,
+) -> Option<String> {
+    let iban_str = &a
         .identifications
         .iter()
-        .find(|id| id.identification_type == "Iban")
-    {
-        Some(id) => &id.identification,
-        None => return false,
+        .find(|id| id.identification_type == "Iban")?
+        .identification;
+
+    let iban = match iban_str.parse::<iban::Iban>() {
+        Ok(iban) => iban,
+        Err(_) if fix_sandbox_iban_checksums => {
+            let fixed = fix_iban_check_digits(iban_str)?;
+            let iban = fixed.parse::<iban::Iban>().ok()?;
+            warn!(
+                account_id = %a.id,
+                "Applied sandbox IBAN checksum fixup (must never happen in production)",
+            );
+            iban
+        }
+        Err(_) => return None,
     };
-    match iban_str.parse::<iban::Iban>() {
-        Ok(iban) => iban.bban().bank_identifier().is_some(),
-        Err(_) => false,
+
+    let bban = iban.bban();
+    let bank_code = bban.bank_identifier()?;
+    Some(format!("{}:{}", iban.country_code(), bank_code))
+}
+
+/// Recompute the MOD-97 check digits (ISO 13616) for an IBAN-shaped string,
+/// leaving country code and BBAN untouched. Returns `None` for strings that
+/// are not even IBAN-shaped; structural problems still fail the subsequent
+/// parse, so only the checksum is ever repaired.
+fn fix_iban_check_digits(iban_str: &str) -> Option<String> {
+    let s: String = iban_str.split_whitespace().collect();
+    if s.len() < 5 || !s.is_ascii() {
+        return None;
     }
+    let (country, rest) = s.split_at(2);
+    let bban = &rest[2..];
+    if !country.chars().all(|c| c.is_ascii_uppercase())
+        || !bban.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+
+    // MOD-97 over "{bban}{country}00", letters mapped A=10..Z=35.
+    let mut remainder: u32 = 0;
+    for c in bban.chars().chain(country.chars()).chain("00".chars()) {
+        let value = c.to_digit(36)?;
+        let shift = if value < 10 { 10 } else { 100 };
+        remainder = (remainder * shift + value) % 97;
+    }
+    let check_digits = 98 - remainder;
+
+    Some(format!("{country}{check_digits:02}{bban}"))
 }
 
 /// Map a Yapily account to the domain `Account` type.
@@ -1461,6 +1511,7 @@ mod tests {
             unsupported_account_types,
             metrics.clone(),
             BankIdentifierScheme::Dbc,
+            false,
         ));
         let consent_service = Arc::new(ConsentServiceOrchestrator::new(
             integration.clone(),
@@ -2351,11 +2402,10 @@ mod tests {
 
         let accounts = integration.list_accounts(consent_token).await.unwrap();
 
-        // Both accounts are returned — the missing-IBAN warning is logged but
-        // we no longer filter (see the inspect call in list_accounts).
-        assert_eq!(accounts.len(), 2);
+        // Only the account with a derivable bank identifier is returned;
+        // acc-002 has no identifications and is excluded.
+        assert_eq!(accounts.len(), 1);
 
-        // First account — has IBAN and SORT_CODE.
         assert_eq!(accounts[0].id, "acc-001");
         assert_eq!(accounts[0].name, Some("My Current Account".to_string()));
         assert_eq!(
@@ -2364,11 +2414,87 @@ mod tests {
         );
         assert_eq!(accounts[0].urn, Some("GB29NWBK60161331926819".to_string()));
         assert_eq!(accounts[0].mask, Some("6819".to_string()));
+    }
 
-        // Second account — no identifications at all; we still surface it so
-        // downstream processing can continue (it just won't have a bank code).
-        assert_eq!(accounts[1].id, "acc-002");
-        assert_eq!(accounts[1].name, Some("Savings".to_string()));
+    /// Modelo-sandbox regression: its IBANs fail MOD-97, so accounts are
+    /// excluded in production configuration but included when the sandbox
+    /// checksum fixup is gated on.
+    #[test]
+    fn test_pick_account_bank_identifier_sandbox_checksum_fixup() {
+        let account = crate::client::YapilyAccount {
+            id: "acc-modelo".to_string(),
+            nickname: None,
+            description: None,
+            account_type: None,
+            identifications: vec![crate::client::AccountIdentification {
+                identification_type: "Iban".to_string(),
+                identification: "GB29OZON10000109010102".to_string(),
+            }],
+        };
+
+        // Production behavior: broken check digits → no identifier.
+        assert_eq!(pick_account_bank_identifier(&account, false), None);
+
+        // Sandbox gate on: check digits repaired, bank code derived normally.
+        assert_eq!(
+            pick_account_bank_identifier(&account, true),
+            Some("GB:OZON".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_pick_account_bank_identifier_valid_iban_ignores_gate() {
+        let account = crate::client::YapilyAccount {
+            id: "acc-valid".to_string(),
+            nickname: None,
+            description: None,
+            account_type: None,
+            identifications: vec![crate::client::AccountIdentification {
+                identification_type: "Iban".to_string(),
+                identification: "GB29NWBK60161331926819".to_string(),
+            }],
+        };
+
+        assert_eq!(
+            pick_account_bank_identifier(&account, false),
+            Some("GB:NWBK".to_string()),
+        );
+        assert_eq!(
+            pick_account_bank_identifier(&account, true),
+            Some("GB:NWBK".to_string()),
+        );
+    }
+
+    /// The fixup only repairs check digits — structurally broken strings stay
+    /// unusable even with the gate on.
+    #[test]
+    fn test_pick_account_bank_identifier_garbage_iban_not_repaired() {
+        let account = crate::client::YapilyAccount {
+            id: "acc-garbage".to_string(),
+            nickname: None,
+            description: None,
+            account_type: None,
+            identifications: vec![crate::client::AccountIdentification {
+                identification_type: "Iban".to_string(),
+                identification: "NOT-AN-IBAN".to_string(),
+            }],
+        };
+
+        assert_eq!(pick_account_bank_identifier(&account, false), None);
+        assert_eq!(pick_account_bank_identifier(&account, true), None);
+    }
+
+    #[test]
+    fn test_fix_iban_check_digits_recomputes_mod97() {
+        // Valid IBAN round-trips to itself.
+        assert_eq!(
+            fix_iban_check_digits("GB29NWBK60161331926819").as_deref(),
+            Some("GB29NWBK60161331926819"),
+        );
+        // Broken Modelo check digits get repaired to a MOD-97-valid IBAN.
+        let fixed = fix_iban_check_digits("GB29OZON10000109010102").expect("iban-shaped");
+        fixed.parse::<iban::Iban>().expect("repaired IBAN parses");
+        assert!(fixed.starts_with("GB") && fixed.ends_with("OZON10000109010102"));
     }
 
     #[tokio::test]

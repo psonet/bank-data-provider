@@ -247,6 +247,7 @@ async fn main() {
         config.accounts.unsupported_types.iter().cloned().collect(),
         Arc::clone(&metrics),
         config.bank_identifier_scheme,
+        config.fix_sandbox_iban_checksums,
     ));
 
     info!(
