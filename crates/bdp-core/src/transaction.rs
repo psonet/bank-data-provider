@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use tracing::{info, warn};
 
+use bdp_integration::processing_version::ProcessingVersion;
 use bdp_integration::transaction::{After, TransactionChange};
 use bdp_integration::DomainError;
 use bdp_integration::{
@@ -146,11 +147,20 @@ where
             .await
             .unwrap_or_default();
 
+        // Bank identifiers are mandatory for non-legacy consents (they feed the
+        // transaction fingerprints), so resolution failures and missing values
+        // must fail the sync instead of silently degrading to None.
         let bank_identifier = self
             .consent_operations
             .get_bank_identifier(consent_id, account_id)
-            .await
-            .unwrap_or(None);
+            .await?;
+        if bank_identifier.is_none() && processing_version != ProcessingVersion::Legacy {
+            return Err(DomainError::ProviderError {
+                message: format!(
+                    "No bank identifier resolved for account {account_id} on consent {consent_id}",
+                ),
+            });
+        }
 
         info!(
             consent_id,
@@ -322,7 +332,12 @@ mod tests {
             _consent_id: &str,
             _account_id: &str,
         ) -> Result<Option<BankIdentifier>, DomainError> {
-            Ok(None)
+            // Non-legacy syncs require a resolved identifier, so the mock
+            // must return one for the orchestrator tests to proceed.
+            Ok(Some(BankIdentifier::new(
+                bdp_integration::bank_identifier::BankIdentifierScheme::Aba,
+                "021000021".to_string(),
+            )))
         }
 
         async fn get_processing_version(
