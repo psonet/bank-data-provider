@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.12.2 - 2026-07-08
+#### Bug Fixes
+- (**plaid**) require the auth product so every account yields a bank identifier - (05e6c93) - Eduard Ruzsa
+
+- - -
+
 ## v1.12.1 - 2026-07-07
 #### Bug Fixes
 - (**plaid**) require auth in update mode only when the Item lost the grant - (95ce1d9) - Eduard Ruzsa
