@@ -1228,6 +1228,16 @@ fn plaid_error_status_class(err: &PlaidError) -> Option<&'static str> {
 
 pub(crate) fn plaid_to_domain(err: PlaidError) -> DomainError {
     match err {
+        // INVALID_REQUEST means the request itself is malformed (HTTP 400),
+        // so it maps to INVALID_ARGUMENT and callers must not retry it.
+        PlaidError::Api {
+            error_type,
+            error_code,
+            message,
+            ..
+        } if error_type == "INVALID_REQUEST" => DomainError::InvalidRequest {
+            message: format!("Plaid {error_type}/{error_code}: {message}"),
+        },
         PlaidError::Api {
             error_type,
             error_code,
@@ -1535,6 +1545,24 @@ mod tests {
                 assert!(message.contains("ITEM_LOGIN_REQUIRED"));
             }
             other => panic!("Expected ProviderError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_plaid_error_mapping_invalid_request() {
+        let err = PlaidError::Api {
+            error_type: "INVALID_REQUEST".into(),
+            error_code: "INVALID_FIELD".into(),
+            message: "cursor must be a properly formatted string".into(),
+            http_status: 400,
+        };
+        let domain = plaid_to_domain(err);
+        match domain {
+            DomainError::InvalidRequest { message } => {
+                assert!(message.contains("INVALID_REQUEST"));
+                assert!(message.contains("INVALID_FIELD"));
+            }
+            other => panic!("Expected InvalidRequest, got: {other:?}"),
         }
     }
 
@@ -3384,9 +3412,10 @@ mod tests {
         );
     }
 
-    /// P3-13: HTTP 4xx → `Err(DomainError::ProviderError)`.
+    /// P3-13: HTTP 4xx → `Err(DomainError)`. An INVALID_REQUEST response
+    /// maps to `InvalidRequest` (non-retryable INVALID_ARGUMENT).
     #[tokio::test]
-    async fn test_resolve_bank_identifier_http_4xx_returns_provider_error() {
+    async fn test_resolve_bank_identifier_http_4xx_returns_invalid_request() {
         use serde_json::json;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -3410,8 +3439,8 @@ mod tests {
             .await
             .expect_err("4xx must surface as a DomainError");
         assert!(
-            matches!(err, DomainError::ProviderError { .. }),
-            "expected ProviderError, got: {err:?}",
+            matches!(err, DomainError::InvalidRequest { .. }),
+            "expected InvalidRequest, got: {err:?}",
         );
     }
 
