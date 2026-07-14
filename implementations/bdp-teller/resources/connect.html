@@ -36,7 +36,8 @@
         return;
       }
 
-      var tellerConnect = TellerConnect.setup({
+      var institution = "{institution}";
+      var config = {
         applicationId: "{application_id}",
         environment: "{environment}",
         // Injected as CSV because the placeholder is HTML-escaped, which
@@ -69,9 +70,14 @@
         onExit: function () {
           fail("Bank connection was cancelled. You can close this window.");
         }
-      });
+      };
+      // Skip Teller's institution picker when the consent already knows the
+      // bank; an empty value falls back to the picker.
+      if (institution) {
+        config.institution = institution;
+      }
 
-      tellerConnect.open();
+      TellerConnect.setup(config).open();
     })();
   </script>
 </body>

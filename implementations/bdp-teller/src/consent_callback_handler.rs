@@ -85,27 +85,32 @@ where
         }
     }
 
-    /// Look up the consent's nonce and render the Connect page for it. Serves
-    /// the page with an empty nonce if the consent is missing (the callback
-    /// will then reject it).
+    /// Look up the consent's nonce and institution and render the Connect page
+    /// for it. Serves the page with empty values if the consent is missing
+    /// (the widget then shows its picker and the callback will reject it).
     async fn connect_page(&self, consent_id: &str) -> String {
-        let nonce = match self.store.get_by_id(consent_id).await {
-            Ok(Some(record)) => record.provider_data.nonce.unwrap_or_default(),
-            _ => String::new(),
+        let (nonce, institution) = match self.store.get_by_id(consent_id).await {
+            Ok(Some(record)) => (
+                record.provider_data.nonce.unwrap_or_default(),
+                record.provider_data.institution_id,
+            ),
+            _ => (String::new(), String::new()),
         };
-        self.render_page(consent_id, &nonce)
+        self.render_page(consent_id, &nonce, &institution)
     }
 
     /// Render the Connect page with the widget configured for this consent.
     /// `nonce` is bound into the enrollment signature and echoed back by the
-    /// page so the callback can verify it.
-    fn render_page(&self, consent_id: &str, nonce: &str) -> String {
+    /// page so the callback can verify it. `institution` preselects the bank
+    /// in Teller Connect, skipping its institution picker.
+    fn render_page(&self, consent_id: &str, nonce: &str, institution: &str) -> String {
         CONNECT_PAGE_TEMPLATE
             .replace("{application_id}", &html_escape(&self.application_id))
             .replace("{environment}", &html_escape(&self.environment))
             .replace("{products_csv}", &html_escape(&self.products_csv))
             .replace("{consent_id}", &html_escape(consent_id))
             .replace("{nonce}", &html_escape(nonce))
+            .replace("{institution}", &html_escape(institution))
     }
 
     /// Ingest the enrollment access token and finalize the consent.
@@ -635,15 +640,28 @@ mod tests {
     fn render_page_injects_config_and_consent_id() {
         let store = make_store();
         let handler = make_handler(store, "https://api.example.com");
-        let html = handler.render_page("consent-123", "nonce-xyz");
+        let html = handler.render_page("consent-123", "nonce-xyz", "chase");
         assert!(html.contains("app_test"));
         assert!(html.contains("sandbox"));
         assert!(html.contains(r#"products: "transactions,verify".split(",")"#));
         assert!(html.contains("consent-123"));
         assert!(html.contains("nonce-xyz"));
+        assert!(html.contains(r#"var institution = "chase";"#));
         assert!(!html.contains("{consent_id}"));
         assert!(!html.contains("{nonce}"));
         assert!(!html.contains("{products_csv}"));
+        assert!(!html.contains("{institution}"));
+    }
+
+    /// An unknown institution renders an empty value so the widget falls back
+    /// to its own picker instead of receiving a bogus preselection.
+    #[test]
+    fn render_page_with_empty_institution_keeps_picker() {
+        let store = make_store();
+        let handler = make_handler(store, "https://api.example.com");
+        let html = handler.render_page("consent-123", "nonce-xyz", "");
+        assert!(html.contains(r#"var institution = "";"#));
+        assert!(!html.contains("{institution}"));
     }
 
     #[tokio::test]
