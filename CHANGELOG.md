@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.13.0 - 2026-07-14
+#### Features
+- (**teller**) preselect institution in hosted Connect page - (f7a5b6f) - Eduard Ruzsa
+#### Tests
+- (**teller**) dedicated test for institution preselection rendering - (8dac8e4) - Eduard Ruzsa
+
+- - -
+
 ## v1.12.3 - 2026-07-08
 #### Bug Fixes
 - (**core**) reinstate the mandatory bank identifier backstop - (bc7f543) - Eduard Ruzsa
