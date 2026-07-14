@@ -646,10 +646,20 @@ mod tests {
         assert!(html.contains(r#"products: "transactions,verify".split(",")"#));
         assert!(html.contains("consent-123"));
         assert!(html.contains("nonce-xyz"));
-        assert!(html.contains(r#"var institution = "chase";"#));
         assert!(!html.contains("{consent_id}"));
         assert!(!html.contains("{nonce}"));
         assert!(!html.contains("{products_csv}"));
+        assert!(!html.contains("{institution}"));
+    }
+
+    /// A provided institution is injected so the widget skips its picker and
+    /// opens directly on that bank.
+    #[test]
+    fn render_page_with_institution_preselects_bank() {
+        let store = make_store();
+        let handler = make_handler(store, "https://api.example.com");
+        let html = handler.render_page("consent-123", "nonce-xyz", "chase");
+        assert!(html.contains(r#"var institution = "chase";"#));
         assert!(!html.contains("{institution}"));
     }
 
