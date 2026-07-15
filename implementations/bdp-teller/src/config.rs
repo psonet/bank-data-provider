@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use base64::Engine;
-use bdp_core::integration::bank_identifier::BankIdentifierScheme;
+use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
+use bdp_core::integration::institution::{FinancialInstitution, InstitutionResolver};
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
@@ -183,6 +184,32 @@ pub struct TellerConfig {
 }
 
 impl TellerConfig {
+    /// Supported-institution list served by `ListSupportedInstitutions`.
+    ///
+    /// One entry per `institution_mapping` key.
+    pub fn supported_institutions(&self) -> Vec<FinancialInstitution> {
+        self.institution_mapping
+            .iter()
+            .map(|(bank_id, entry)| FinancialInstitution {
+                local_bank_id: BankIdentifier::new(self.bank_identifier_scheme, bank_id.clone())
+                    .to_wire_string(),
+                provider_bank_id: entry.institution_id.clone(),
+                country_code: entry.country_code.clone(),
+                bank_name: Some(entry.name.clone()),
+            })
+            .collect()
+    }
+
+    /// Bank-selector resolver for consent initialization, backed by the
+    /// same `institution_mapping`.
+    pub fn institution_resolver(&self) -> InstitutionResolver {
+        InstitutionResolver::new(
+            self.institution_mapping
+                .iter()
+                .map(|(bank_id, entry)| (bank_id.clone(), entry.institution_id.clone())),
+        )
+    }
+
     /// Validate configuration invariants at startup.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.connect_base_url.is_empty() {
@@ -481,7 +508,7 @@ mod tests {
                 consent_price = 0.20
                 connect_base_url = "https://example.com"
                 institution_mapping {
-                    "my-bank" { institution_id = "chase", name = "Chase" }
+                    "my-bank" { institution_id = "chase", country_code = "US", name = "Chase" }
                 }
             }
         "#
@@ -504,6 +531,38 @@ mod tests {
         assert_eq!(c.institution_mapping.len(), 1);
         let bank = c.institution_mapping.get("my-bank").unwrap();
         assert_eq!(bank.institution_id, "chase");
+    }
+
+    #[test]
+    fn test_supported_institutions_maps_entries_with_us_region() {
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(base_hocon())
+            .unwrap()
+            .resolve()
+            .unwrap();
+
+        // base_hocon sets no bank_identifier_scheme, so the default (aba) applies.
+        assert_eq!(
+            root.teller.supported_institutions(),
+            vec![FinancialInstitution {
+                local_bank_id: "aba:my-bank".to_string(),
+                provider_bank_id: "chase".to_string(),
+                country_code: "US".to_string(),
+                bank_name: Some("Chase".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_institution_resolver_resolves_institution_id() {
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(base_hocon())
+            .unwrap()
+            .resolve()
+            .unwrap();
+
+        let resolver = root.teller.institution_resolver();
+        assert_eq!(resolver.resolve(None, Some("chase")).unwrap(), "my-bank");
     }
 
     #[test]

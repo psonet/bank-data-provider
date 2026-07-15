@@ -27,3 +27,10 @@ entries:
             - proto
         codegen_option:
           keep_unknown_fields: true
+      - idl:
+          source: local
+          path: proto/net/pso/sra/provider/institution/v1/institution_service.proto
+          includes:
+            - proto
+        codegen_option:
+          keep_unknown_fields: true

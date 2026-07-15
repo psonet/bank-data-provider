@@ -14,6 +14,7 @@ use bdp_core::consent::{
     ConsentOperations,
 };
 use bdp_core::integration::error::DomainError;
+use bdp_core::integration::institution::InstitutionResolver;
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 use volo_grpc::{Request, Response, Status};
@@ -35,11 +36,15 @@ use crate::net::pso::sra::provider::consent::v1::{
 /// domain types to proto responses.
 pub struct ConsentServiceGrpcApi<CS> {
     consent_service: Arc<CS>,
+    institution_resolver: InstitutionResolver,
 }
 
 impl<CS> ConsentServiceGrpcApi<CS> {
-    pub fn new(consent_service: Arc<CS>) -> Self {
-        Self { consent_service }
+    pub fn new(consent_service: Arc<CS>, institution_resolver: InstitutionResolver) -> Self {
+        Self {
+            consent_service,
+            institution_resolver,
+        }
     }
 }
 
@@ -54,16 +59,21 @@ where
         let req = req.into_inner();
         info!(
             bank_id = %req.bank_id,
+            institution_id = %req.institution_id.as_deref().unwrap_or_default(),
             installation_id = %req.installation_id,
             "gRPC InitializeConsent",
         );
 
         // Request validation (gRPC layer responsibility)
-        if req.bank_id.is_empty() {
-            return Err(domain_error_to_status(DomainError::InvalidRequest {
-                message: "bank_id is required".into(),
-            }));
-        }
+        // Resolve the bank selector (bank_id and/or institution_id) to the
+        // canonical bank ID the consent flow operates on.
+        let bank_id = self
+            .institution_resolver
+            .resolve(
+                Some(req.bank_id.as_str()).filter(|s| !s.is_empty()),
+                req.institution_id.as_deref().filter(|s| !s.is_empty()),
+            )
+            .map_err(domain_error_to_status)?;
         if req.installation_id.is_empty() {
             return Err(domain_error_to_status(DomainError::InvalidRequest {
                 message: "installation_id is required".into(),
@@ -85,7 +95,7 @@ where
         let result = self
             .consent_service
             .initialize_consent(
-                req.bank_id.as_str(),
+                bank_id.as_str(),
                 req.installation_id.as_str(),
                 req.redirect_url.as_str(),
                 &locale,

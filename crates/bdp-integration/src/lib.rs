@@ -21,6 +21,7 @@ pub mod account;
 pub mod bank_identifier;
 pub mod consent;
 pub mod error;
+pub mod institution;
 pub mod integration;
 pub mod processing_version;
 pub mod redirect;

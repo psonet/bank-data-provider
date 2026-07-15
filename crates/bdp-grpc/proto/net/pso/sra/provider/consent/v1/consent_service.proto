@@ -91,7 +91,7 @@ service ConsentService {
 }
 
 message InitializeConsentRequest {
-  // sra bank ID.
+  // sra bank ID. May be empty when institution_id is provided.
   string bank_id = 1;
   // Installation identifier — opaque ID segregating consents per app installation.
   string installation_id = 2;
@@ -99,6 +99,11 @@ message InitializeConsentRequest {
   net.pso.sra.provider.common.v1.Locale locale = 3;
   // Redirect URL.
   string redirect_url = 4;
+  // Provider-native institution id, as served by
+  // InstitutionService.ListSupportedInstitutions (provider_bank_id).
+  // When set together with bank_id, the pair must belong to the same
+  // institution; when set alone, the bank is resolved from it.
+  optional string institution_id = 5;
 }
 
 message InitializeConsentResponse {

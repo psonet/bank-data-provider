@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use bdp_grpc::config::GrpcServerConfig;
-use bdp_integration::bank_identifier::BankIdentifierScheme;
+use bdp_integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
+use bdp_integration::institution::{FinancialInstitution, InstitutionResolver};
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
@@ -204,13 +205,15 @@ impl TeeConfig {
 ///
 /// ```hocon
 /// institution_mapping {
-///     "DEUTDEFF" { institution_id = "ins_3", name = "Deutsche Bank" }
+///     "DEUTDEFF" { institution_id = "ins_3", country_code = "DE", name = "Deutsche Bank" }
 /// }
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstitutionMappingEntry {
     /// Plaid institution_id (e.g., "ins_3").
     pub institution_id: String,
+    /// ISO 3166-1 alpha-2 country code (e.g., "DE").
+    pub country_code: String,
     /// Human-readable institution name (optional).
     pub name: Option<String>,
 }
@@ -399,6 +402,32 @@ impl PlaidConfig {
         PLAID_PRODUCTION_BASE_URL
     }
 
+    /// Supported-institution list served by `ListSupportedInstitutions`.
+    ///
+    /// One entry per `institution_mapping` key.
+    pub fn supported_institutions(&self) -> Vec<FinancialInstitution> {
+        let scheme = self.bank_identifier_scheme();
+        self.institution_mapping
+            .iter()
+            .map(|(bank_id, entry)| FinancialInstitution {
+                local_bank_id: BankIdentifier::new(scheme, bank_id.clone()).to_wire_string(),
+                provider_bank_id: entry.institution_id.clone(),
+                country_code: entry.country_code.clone(),
+                bank_name: entry.name.clone(),
+            })
+            .collect()
+    }
+
+    /// Bank-selector resolver for consent initialization, backed by the
+    /// same `institution_mapping`.
+    pub fn institution_resolver(&self) -> InstitutionResolver {
+        InstitutionResolver::new(
+            self.institution_mapping
+                .iter()
+                .map(|(bank_id, entry)| (bank_id.clone(), entry.institution_id.clone())),
+        )
+    }
+
     /// ISO country codes to pass to Plaid as `country_codes` in
     /// `/link/token/create`. Order is stable for snapshot tests.
     ///
@@ -585,6 +614,98 @@ mod tests {
     fn test_effective_base_url_is_production() {
         let config = make_config("https://example.com/callback", None);
         assert_eq!(config.effective_base_url(), "https://production.plaid.com");
+    }
+
+    // ── Supported institutions ───────────────────────────────────────
+
+    #[test]
+    fn test_supported_institutions_maps_entries_with_per_institution_country() {
+        let mut config = make_config_with_jurisdiction("https://example.com/callback", None, "EU");
+        config.institution_mapping.insert(
+            "DEUTDEFF".to_string(),
+            InstitutionMappingEntry {
+                institution_id: "ins_3".to_string(),
+                country_code: "DE".to_string(),
+                name: Some("Deutsche Bank".to_string()),
+            },
+        );
+        config.institution_mapping.insert(
+            "BNPAFRPP".to_string(),
+            InstitutionMappingEntry {
+                institution_id: "ins_9".to_string(),
+                country_code: "FR".to_string(),
+                name: None,
+            },
+        );
+
+        let mut institutions = config.supported_institutions();
+        institutions.sort();
+
+        // The country code comes from each entry, not the EU-wide
+        // deployment jurisdiction; the jurisdiction only picks the
+        // local bank id scheme (EU → dbc).
+        assert_eq!(
+            institutions,
+            vec![
+                FinancialInstitution {
+                    local_bank_id: "dbc:BNPAFRPP".to_string(),
+                    provider_bank_id: "ins_9".to_string(),
+                    country_code: "FR".to_string(),
+                    bank_name: None,
+                },
+                FinancialInstitution {
+                    local_bank_id: "dbc:DEUTDEFF".to_string(),
+                    provider_bank_id: "ins_3".to_string(),
+                    country_code: "DE".to_string(),
+                    bank_name: Some("Deutsche Bank".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_supported_institutions_us_jurisdiction_uses_aba_scheme() {
+        let mut config = make_config_with_jurisdiction("https://example.com/callback", None, "US");
+        config.institution_mapping.insert(
+            "021000021".to_string(),
+            InstitutionMappingEntry {
+                institution_id: "ins_1".to_string(),
+                country_code: "US".to_string(),
+                name: Some("JPMorgan Chase".to_string()),
+            },
+        );
+
+        assert_eq!(
+            config.supported_institutions(),
+            vec![FinancialInstitution {
+                local_bank_id: "aba:021000021".to_string(),
+                provider_bank_id: "ins_1".to_string(),
+                country_code: "US".to_string(),
+                bank_name: Some("JPMorgan Chase".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_supported_institutions_empty_without_mapping() {
+        let config = make_config("https://example.com/callback", None);
+        assert!(config.supported_institutions().is_empty());
+    }
+
+    #[test]
+    fn test_institution_resolver_resolves_institution_id() {
+        let mut config = make_config("https://example.com/callback", None);
+        config.institution_mapping.insert(
+            "DEUTDEFF".to_string(),
+            InstitutionMappingEntry {
+                institution_id: "ins_3".to_string(),
+                country_code: "DE".to_string(),
+                name: None,
+            },
+        );
+
+        let resolver = config.institution_resolver();
+        assert_eq!(resolver.resolve(None, Some("ins_3")).unwrap(), "DEUTDEFF");
     }
 
     // ── StoreConfig ──────────────────────────────────────────────────

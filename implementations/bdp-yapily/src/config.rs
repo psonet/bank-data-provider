@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use crate::integration::InstitutionEntry;
-use bdp_core::integration::bank_identifier::BankIdentifierScheme;
+use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
+use bdp_core::integration::institution::{FinancialInstitution, InstitutionResolver};
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
@@ -499,6 +500,35 @@ fn default_sealing_key() -> String {
     "0000000000000000000000000000000000000000000000000000000000000000".to_string()
 }
 
+impl YapilyConfig {
+    /// Supported-institution list served by `ListSupportedInstitutions`.
+    ///
+    /// One entry per `institutions` key. Yapily tracks no institution
+    /// name in its mapping, so `bank_name` is absent.
+    pub fn supported_institutions(&self) -> Vec<FinancialInstitution> {
+        self.institutions
+            .iter()
+            .map(|(bank_id, entry)| FinancialInstitution {
+                local_bank_id: BankIdentifier::new(self.bank_identifier_scheme, bank_id.clone())
+                    .to_wire_string(),
+                provider_bank_id: entry.institution_id.clone(),
+                country_code: entry.country_code.clone(),
+                bank_name: None,
+            })
+            .collect()
+    }
+
+    /// Bank-selector resolver for consent initialization, backed by the
+    /// same `institutions` mapping.
+    pub fn institution_resolver(&self) -> InstitutionResolver {
+        InstitutionResolver::new(
+            self.institutions
+                .iter()
+                .map(|(bank_id, entry)| (bank_id.clone(), entry.institution_id.clone())),
+        )
+    }
+}
+
 // ── Debug impls with secret redaction (REQ-DP5) ──────────────────────
 
 impl std::fmt::Debug for YapilyConfig {
@@ -573,6 +603,58 @@ mod tests {
         assert!(
             !debug_output.contains("super-secret-value"),
             "Debug output must NOT contain the actual api_secret"
+        );
+    }
+
+    #[test]
+    fn test_supported_institutions_maps_entries_with_country_region() {
+        let mut institutions = HashMap::new();
+        institutions.insert(
+            "my-bank".to_string(),
+            InstitutionEntry {
+                institution_id: "modelo-sandbox".to_string(),
+                country_code: "GB".to_string(),
+            },
+        );
+        let config = YapilyConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: "https://api.yapily.com".to_string(),
+            api_key: "test-key".to_string(),
+            api_secret: "test-secret".to_string(),
+            name: "yapily".to_string(),
+            company_name: "Yapily Ltd".to_string(),
+            version: "v1".to_string(),
+            service_endpoint: "test:50051".to_string(),
+            consent_price: 0.20,
+            grpc: GrpcServerConfig::default(),
+            store: StoreConfig::default(),
+            commitment: CommitmentConfig::default(),
+            consent: ConsentConfig::default(),
+            tee: TeeConfig::default(),
+            management: ManagementConfig::default(),
+            callback_listen_address: default_callback_address(),
+            callback_url: "https://example.com/callback".to_string(),
+            mutability: MutabilityConfig::default(),
+            accounts: AccountsConfig::default(),
+            institutions,
+            bank_identifier_scheme: BankIdentifierScheme::Dbc,
+            fix_sandbox_iban_checksums: false,
+        };
+
+        assert_eq!(
+            config.supported_institutions(),
+            vec![FinancialInstitution {
+                local_bank_id: "dbc:my-bank".to_string(),
+                provider_bank_id: "modelo-sandbox".to_string(),
+                country_code: "GB".to_string(),
+                bank_name: None,
+            }]
+        );
+
+        let resolver = config.institution_resolver();
+        assert_eq!(
+            resolver.resolve(None, Some("modelo-sandbox")).unwrap(),
+            "my-bank"
         );
     }
 

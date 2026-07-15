@@ -1,0 +1,23 @@
+syntax = "proto3";
+package net.pso.sra.provider.institution.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "InstitutionProto";
+option java_package = "net.pso.sra.provider.api.institution.v1";
+option go_package = "net.pso.sra/provider/institution/v1;institutionv1";
+option csharp_namespace = "Net.Pso.Sra.Provider.Institution.V1";
+option optimize_for = SPEED;
+
+// A financial institution supported by this bank data provider.
+message FinancialInstitution {
+  // Canonical bank identifier in the composite "{scheme}:{value}" wire
+  // format (e.g. "bic:NWBKGB2L", "aba:021000021").
+  string local_bank_id = 1;
+  // Provider-native institution id the provider passes upstream during
+  // consent authorization (e.g. Plaid "ins_3").
+  string provider_bank_id = 2;
+  // ISO 3166-1 alpha-2 country code of the institution.
+  string country_code = 3;
+  // Human-readable institution name. Null if the provider has no name on record.
+  optional string bank_name = 4;
+}

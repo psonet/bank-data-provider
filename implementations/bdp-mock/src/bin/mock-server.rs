@@ -6,8 +6,11 @@ use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::ConsentStore;
 use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
 use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
+use bdp_grpc::net::pso::sra::provider::institution::v1::InstitutionServiceServer;
 use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer;
-use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi};
+use bdp_grpc::{
+    AccountServiceGrpcApi, ConsentServiceGrpcApi, InstitutionServiceGrpcApi, TransactionGrpcApi,
+};
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_sql::SqlKvStore;
@@ -146,7 +149,7 @@ async fn run_server<CS, SS, SSS>(
     // GRPC API
     let transaction_grpc = TransactionGrpcApi::new(orchestrator);
     let account_grpc = AccountServiceGrpcApi::new(account_service);
-    let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
+    let consent_grpc = ConsentServiceGrpcApi::new(consent_service, config.institution_resolver());
 
     // ── Extract config values before grpc moves config.grpc ────────────
     let consent_addr: std::net::SocketAddr = config
@@ -170,6 +173,10 @@ async fn run_server<CS, SS, SSS>(
         volo_grpc::server::ServiceBuilder::new(AccountServiceServer::new(account_grpc)).build();
     let consent_grpc =
         volo_grpc::server::ServiceBuilder::new(ConsentServiceServer::new(consent_grpc)).build();
+    let institution_grpc = volo_grpc::server::ServiceBuilder::new(InstitutionServiceServer::new(
+        InstitutionServiceGrpcApi::new(config.supported_institutions()),
+    ))
+    .build();
 
     let grpc_handle = tokio::spawn(async move {
         config
@@ -178,6 +185,7 @@ async fn run_server<CS, SS, SSS>(
             .add_service(transaction_grpc)
             .add_service(account_grpc)
             .add_service(consent_grpc)
+            .add_service(institution_grpc)
             .run(volo::net::Address::from(grpc_addr))
             .await
             .expect("gRPC server exited with error");

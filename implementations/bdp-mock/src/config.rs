@@ -5,6 +5,10 @@
 //! store backend, consent page server address, bank data store
 //! connection settings, and data generation parameters.
 
+use std::collections::HashMap;
+
+use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
+use bdp_core::integration::institution::{FinancialInstitution, InstitutionResolver};
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
@@ -85,6 +89,15 @@ impl Default for StoreConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConfigRoot {
     pub mock: MockConfig,
+}
+
+/// One institution entry in the mock's bank-id → institution map.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstitutionEntry {
+    /// Mock institution id (e.g. `"mock-institution"`).
+    pub institution_id: String,
+    /// ISO 3166-1 alpha-2 country code.
+    pub country_code: String,
 }
 
 /// Full configuration for the mock bank data provider server.
@@ -169,6 +182,12 @@ pub struct MockConfig {
     #[serde(default)]
     pub supported_banks: Vec<String>,
 
+    /// Institutions advertised via `ListSupportedInstitutions`, keyed by
+    /// bank ID. Deployments render one entry per configured bank;
+    /// consent validation is governed separately by `supported_banks`.
+    #[serde(default)]
+    pub institutions: HashMap<String, InstitutionEntry>,
+
     /// Consent extension configuration (PSD2 SCA recency validation).
     ///
     /// # HOCON
@@ -217,6 +236,33 @@ impl MockConfig {
             Some(url) => url.trim_end_matches('/').to_string(),
             None => format!("http://{}", self.consent_listen_address),
         }
+    }
+
+    /// Supported-institution list served by `ListSupportedInstitutions`.
+    ///
+    /// One entry per `institutions` key. The bic scheme mirrors the
+    /// constant identifier the mock integration resolves for accounts.
+    pub fn supported_institutions(&self) -> Vec<FinancialInstitution> {
+        self.institutions
+            .iter()
+            .map(|(bank_id, entry)| FinancialInstitution {
+                local_bank_id: BankIdentifier::new(BankIdentifierScheme::Bic, bank_id.clone())
+                    .to_wire_string(),
+                provider_bank_id: entry.institution_id.clone(),
+                country_code: entry.country_code.clone(),
+                bank_name: None,
+            })
+            .collect()
+    }
+
+    /// Bank-selector resolver for consent initialization, backed by the
+    /// same `institutions` mapping.
+    pub fn institution_resolver(&self) -> InstitutionResolver {
+        InstitutionResolver::new(
+            self.institutions
+                .iter()
+                .map(|(bank_id, entry)| (bank_id.clone(), entry.institution_id.clone())),
+        )
     }
 }
 
@@ -567,4 +613,73 @@ fn default_commitment_retention_days() -> u32 {
 
 fn default_sealing_key() -> String {
     "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use hocon::HoconLoader;
+
+    use super::*;
+
+    fn load_config(hocon_str: &str) -> MockConfig {
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(hocon_str)
+            .expect("failed to parse HOCON")
+            .resolve()
+            .expect("failed to resolve config");
+        root.mock
+    }
+
+    #[test]
+    fn test_supported_institutions_maps_entries() {
+        let config = load_config(
+            r#"
+            mock {
+                name = "mock"
+                company_name = "Mock Bank"
+                version = "v1"
+                service_endpoint = "mock:50051"
+                consent_price = 0.20
+                institutions {
+                    "MOCKAO01TST" {
+                        institution_id = "mock-institution"
+                        country_code = "AO"
+                    }
+                }
+            }
+            "#,
+        );
+
+        assert_eq!(
+            config.supported_institutions(),
+            vec![FinancialInstitution {
+                local_bank_id: "bic:MOCKAO01TST".to_string(),
+                provider_bank_id: "mock-institution".to_string(),
+                country_code: "AO".to_string(),
+                bank_name: None,
+            }]
+        );
+
+        let resolver = config.institution_resolver();
+        assert_eq!(
+            resolver.resolve(None, Some("mock-institution")).unwrap(),
+            "MOCKAO01TST"
+        );
+    }
+
+    #[test]
+    fn test_supported_institutions_empty_without_configured_institutions() {
+        let config = load_config(
+            r#"
+            mock {
+                name = "mock"
+                company_name = "Mock Bank"
+                version = "v1"
+                service_endpoint = "mock:50051"
+                consent_price = 0.20
+            }
+            "#,
+        );
+        assert!(config.supported_institutions().is_empty());
+    }
 }

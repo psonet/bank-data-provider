@@ -1,0 +1,44 @@
+syntax = "proto3";
+package net.pso.sra.provider.institution.v1;
+
+import "net/pso/sra/provider/institution/v1/institution.proto";
+
+option java_multiple_files = true;
+option java_outer_classname = "InstitutionServiceProto";
+option java_package = "net.pso.sra.provider.api.institution.v1";
+option go_package = "net.pso.sra/provider/institution/v1;institutionv1";
+option csharp_namespace = "Net.Pso.Sra.Provider.Institution.V1";
+option optimize_for = SPEED;
+
+service InstitutionService {
+  // Lists the financial institutions this provider supports.
+  //
+  // Callers poll this RPC with the data hash from the last response they
+  // processed; when the list is unchanged the provider answers with
+  // NothingIsChanged instead of re-sending the full list.
+  rpc ListSupportedInstitutions(ListSupportedInstitutionsRequest) returns (ListSupportedInstitutionsResponse);
+}
+
+message ListSupportedInstitutionsRequest {
+  // Data hash from the last SupportedInstitutions response the caller
+  // processed. Empty on the first poll, forcing a full response.
+  string last_known_data_hash = 1;
+}
+
+message ListSupportedInstitutionsResponse {
+  oneof result {
+    // The caller's last known data hash still matches the current list.
+    NothingIsChanged nothing_is_changed = 1;
+    // Full current list, sent when the caller's hash is missing or stale.
+    SupportedInstitutions supported_institutions = 2;
+  }
+}
+
+message NothingIsChanged {}
+
+message SupportedInstitutions {
+  // Opaque hash of the institution list, to echo back on the next poll.
+  string data_hash = 1;
+  // Supported institutions, sorted by local bank id.
+  repeated FinancialInstitution financial_institutions = 2;
+}

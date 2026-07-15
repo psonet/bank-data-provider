@@ -594,6 +594,7 @@ mod tests {
             "my-bank".to_string(),
             InstitutionEntry {
                 institution_id: "chase".to_string(),
+                country_code: "US".to_string(),
                 name: "Chase".to_string(),
             },
         );

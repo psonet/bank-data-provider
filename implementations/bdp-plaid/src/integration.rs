@@ -1556,6 +1556,7 @@ mod tests {
             "DEUTDEFF".to_string(),
             InstitutionMappingEntry {
                 institution_id: "ins_3".to_string(),
+                country_code: "DE".to_string(),
                 name: Some("Deutsche Bank".to_string()),
             },
         );
@@ -1686,6 +1687,7 @@ mod tests {
             "DEUTDEFF".to_string(),
             InstitutionMappingEntry {
                 institution_id: "ins_109508".to_string(),
+                country_code: "US".to_string(),
                 name: Some("First Platypus Bank".to_string()),
             },
         );
@@ -1774,6 +1776,7 @@ mod tests {
             "DEUTDEFF".to_string(),
             InstitutionMappingEntry {
                 institution_id: "ins_109508".to_string(),
+                country_code: "US".to_string(),
                 name: Some("First Platypus Bank".to_string()),
             },
         );
@@ -3684,6 +3687,7 @@ mod tests {
             "DEUTDEFF".to_string(),
             InstitutionMappingEntry {
                 institution_id: "ins_109508".to_string(),
+                country_code: "US".to_string(),
                 name: Some("First Platypus Bank".to_string()),
             },
         );

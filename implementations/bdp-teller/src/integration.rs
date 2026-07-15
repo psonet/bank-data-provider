@@ -80,6 +80,8 @@ impl std::fmt::Debug for TellerProviderData {
 pub struct InstitutionEntry {
     /// Teller institution id (e.g. `"chase"`).
     pub institution_id: String,
+    /// ISO 3166-1 alpha-2 country code (e.g. `"US"`).
+    pub country_code: String,
     /// Human-readable institution name.
     pub name: String,
 }
@@ -644,6 +646,7 @@ mod tests {
             "my-bank".to_string(),
             InstitutionEntry {
                 institution_id: "chase".to_string(),
+                country_code: "US".to_string(),
                 name: "Chase".to_string(),
             },
         );
@@ -687,6 +690,7 @@ mod tests {
             "my-bank".to_string(),
             InstitutionEntry {
                 institution_id: "chase".to_string(),
+                country_code: "US".to_string(),
                 name: "Chase".to_string(),
             },
         );

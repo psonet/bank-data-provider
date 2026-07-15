@@ -597,6 +597,7 @@ mod tests {
                 bic.to_string(),
                 InstitutionMappingEntry {
                     institution_id: inst_id.to_string(),
+                    country_code: "US".to_string(),
                     name: None,
                 },
             );
