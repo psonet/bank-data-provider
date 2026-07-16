@@ -358,3 +358,168 @@ fn proto_locale_to_str(locale: crate::net::pso::sra::provider::common::v1::Local
         _ => "unspecified".to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use bdp_core::consent::{
+        ConsentExtendResult, ConsentInitResult, ConsentOperations, ConsentRecoverResult,
+    };
+    use bdp_core::integration::bank_identifier::BankIdentifier;
+    use bdp_core::integration::processing_version::ProcessingVersion;
+
+    use super::*;
+    use crate::net::pso::sra::provider::common::v1::Locale;
+    use crate::net::pso::sra::provider::consent::v1::ConsentService;
+    use volo_grpc::Code;
+
+    /// Records the bank ID the domain layer receives, so tests can assert on
+    /// what the handler's institution resolution produced.
+    struct RecordingConsentService {
+        seen_bank_id: Mutex<Option<String>>,
+    }
+
+    impl RecordingConsentService {
+        fn new() -> Self {
+            Self {
+                seen_bank_id: Mutex::new(None),
+            }
+        }
+    }
+
+    impl ConsentOperations for RecordingConsentService {
+        async fn initialize_consent(
+            &self,
+            bank_id: &str,
+            _installation_id: &str,
+            _redirect_url: &str,
+            _locale: &str,
+        ) -> Result<ConsentInitResult, DomainError> {
+            *self.seen_bank_id.lock().unwrap() = Some(bank_id.to_string());
+            Ok(ConsentInitResult {
+                consent_id: "consent-1".to_string(),
+                authorization_url: "https://auth.example.com/flow".to_string(),
+                authorization_url_expires_at: None,
+                features: Vec::new(),
+                provider_ref: None,
+                processing_version: ProcessingVersion::WithBankIdentifierScheme,
+                bank_identifier_scheme: None,
+            })
+        }
+
+        async fn get_consent(&self, _: &str, _: bool) -> Result<ConsentInfo, DomainError> {
+            unimplemented!("not exercised")
+        }
+
+        async fn revoke_consent(&self, _: &str) -> Result<String, DomainError> {
+            unimplemented!("not exercised")
+        }
+
+        async fn recover_consent(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<ConsentRecoverResult, DomainError> {
+            unimplemented!("not exercised")
+        }
+
+        async fn get_auth_token(&self, _: &str) -> Result<Option<String>, DomainError> {
+            unimplemented!("not exercised")
+        }
+
+        async fn get_bank_identifier(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<BankIdentifier>, DomainError> {
+            unimplemented!("not exercised")
+        }
+
+        async fn get_processing_version(&self, _: &str) -> Result<ProcessingVersion, DomainError> {
+            unimplemented!("not exercised")
+        }
+
+        async fn extend_consent(
+            &self,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<ConsentExtendResult, DomainError> {
+            unimplemented!("not exercised")
+        }
+
+        async fn delete_consent(&self, _: &str) -> Result<String, DomainError> {
+            unimplemented!("not exercised")
+        }
+    }
+
+    fn api() -> ConsentServiceGrpcApi<RecordingConsentService> {
+        // Mirrors the per-provider config mapping: bank ID -> institution id.
+        let resolver = InstitutionResolver::new([("NWBKGB2L".to_string(), "ins_5".to_string())]);
+        ConsentServiceGrpcApi::new(Arc::new(RecordingConsentService::new()), resolver)
+    }
+
+    fn request(bank_id: &str, institution_id: Option<&str>) -> Request<InitializeConsentRequest> {
+        Request::new(InitializeConsentRequest {
+            bank_id: bank_id.to_string().into(),
+            installation_id: "installation-1".to_string().into(),
+            locale: Locale::LOCALE_ENGLISH,
+            redirect_url: "https://app.example.com/callback".to_string().into(),
+            institution_id: institution_id.map(|s| s.to_string().into()),
+            _unknown_fields: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_with_institution_id_only_resolves_bank_id() {
+        let api = api();
+        let response = api
+            .initialize_consent(request("", Some("ins_5")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.consent_id, "consent-1");
+        assert_eq!(
+            api.consent_service.seen_bank_id.lock().unwrap().as_deref(),
+            Some("NWBKGB2L")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_with_matching_bank_and_institution_ids() {
+        let api = api();
+        let response = api
+            .initialize_consent(request("NWBKGB2L", Some("ins_5")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.consent_id, "consent-1");
+        assert_eq!(
+            api.consent_service.seen_bank_id.lock().unwrap().as_deref(),
+            Some("NWBKGB2L")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_with_mismatched_ids_is_rejected() {
+        let api = api();
+        let status = api
+            .initialize_consent(request("NWBKGB2L", Some("ins_999")))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        // The consent flow must not be reached with an unvalidated selector.
+        assert!(api.consent_service.seen_bank_id.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_initialize_consent_with_unknown_institution_id_is_rejected() {
+        let api = api();
+        let status = api
+            .initialize_consent(request("", Some("ins_999")))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(api.consent_service.seen_bank_id.lock().unwrap().is_none());
+    }
+}

@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unimplemented))]
+
 mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/proto_gen.rs"));
 }
