@@ -256,7 +256,13 @@ async fn main() {
     }
 
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
-    let config = root.mock;
+    let mut config = root.mock;
+    // Gated start: a configured institutions CSV must load or the server
+    // refuses to come up.
+    config
+        .load_institutions_csv()
+        .expect("gated start: failed to load institutions CSV");
+    let config = config;
 
     // Eagerly deserialize the KZG SRS so the first request isn't penalized.
     info!("Warming up KZG SRS ...");

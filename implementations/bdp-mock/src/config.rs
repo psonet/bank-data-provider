@@ -6,9 +6,12 @@
 //! connection settings, and data generation parameters.
 
 use std::collections::HashMap;
+use std::path::Path;
 
+use anyhow::Context;
 use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use bdp_core::integration::institution::{FinancialInstitution, InstitutionResolver};
+use bdp_core::integration::institution_source;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
@@ -188,6 +191,16 @@ pub struct MockConfig {
     #[serde(default)]
     pub institutions: HashMap<String, InstitutionEntry>,
 
+    /// Optional path to a pipeline-produced institutions CSV
+    /// (header: `local_bank_id,provider_bank_id,country_code,name`) that
+    /// replaces `institutions` — the two are mutually exclusive.
+    ///
+    /// Gated start: the file is read once by
+    /// [`load_institutions_csv`](Self::load_institutions_csv) and any
+    /// error must fail startup; updates require a restart.
+    #[serde(default)]
+    pub institutions_csv_path: Option<String>,
+
     /// Consent extension configuration (PSD2 SCA recency validation).
     ///
     /// # HOCON
@@ -263,6 +276,40 @@ impl MockConfig {
                 .iter()
                 .map(|(bank_id, entry)| (bank_id.clone(), entry.institution_id.clone())),
         )
+    }
+
+    /// Gated start: when `institutions_csv_path` is set, replaces
+    /// `institutions` with the CSV contents (names are dropped — mock
+    /// entries carry none). Every row must use the bic scheme the mock
+    /// hardcodes, so the mapping keys stay raw identifiers exactly as
+    /// with inline configuration.
+    pub fn load_institutions_csv(&mut self) -> anyhow::Result<()> {
+        let Some(path) = &self.institutions_csv_path else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            self.institutions.is_empty(),
+            "mock.institutions_csv_path and a non-empty mock.institutions map \
+             are mutually exclusive; configure exactly one institutions source"
+        );
+        let records = institution_source::load_institutions_csv(Path::new(path))?;
+        self.institutions = records
+            .into_iter()
+            .map(|record| {
+                anyhow::ensure!(
+                    record.local_bank_id.scheme == BankIdentifierScheme::Bic,
+                    "local_bank_id {} does not use the bic scheme the mock provider requires",
+                    record.local_bank_id,
+                );
+                let entry = InstitutionEntry {
+                    institution_id: record.provider_bank_id,
+                    country_code: record.country_code,
+                };
+                Ok((record.local_bank_id.value, entry))
+            })
+            .collect::<anyhow::Result<_>>()
+            .with_context(|| format!("invalid institutions CSV {path}"))?;
+        Ok(())
     }
 }
 
@@ -681,5 +728,85 @@ mod tests {
             "#,
         );
         assert!(config.supported_institutions().is_empty());
+    }
+
+    // ── Institutions CSV (gated start) ───────────────────────────────
+
+    fn csv_config(dir: &tempfile::TempDir, content: &str) -> MockConfig {
+        let path = dir.path().join("institutions.csv");
+        std::fs::write(&path, content).unwrap();
+        let mut config = load_config(
+            r#"
+            mock {
+                name = "mock"
+                company_name = "Mock Bank"
+                version = "v1"
+                service_endpoint = "mock:50051"
+                consent_price = 0.20
+            }
+            "#,
+        );
+        config.institutions_csv_path = Some(path.to_string_lossy().into_owned());
+        config
+    }
+
+    #[test]
+    fn test_load_institutions_csv_replaces_institutions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = csv_config(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             bic:MOCKAO01TST,mock-institution,AO,Mock Bank\n",
+        );
+
+        config.load_institutions_csv().unwrap();
+
+        assert_eq!(
+            config.supported_institutions(),
+            vec![FinancialInstitution {
+                local_bank_id: "bic:MOCKAO01TST".to_string(),
+                provider_bank_id: "mock-institution".to_string(),
+                country_code: "AO".to_string(),
+                bank_name: None,
+            }]
+        );
+        let resolver = config.institution_resolver();
+        assert_eq!(
+            resolver.resolve(None, Some("mock-institution")).unwrap(),
+            "MOCKAO01TST"
+        );
+    }
+
+    #[test]
+    fn test_load_institutions_csv_rejects_non_bic_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = csv_config(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             aba:021000021,mock-institution,US,\n",
+        );
+
+        let err = config.load_institutions_csv().unwrap_err();
+        assert!(format!("{err:#}").contains("bic scheme"), "{err:#}");
+    }
+
+    #[test]
+    fn test_load_institutions_csv_rejects_inline_institutions_alongside() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = csv_config(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             bic:MOCKAO01TST,mock-institution,AO,\n",
+        );
+        config.institutions.insert(
+            "MOCKAO02TST".to_string(),
+            InstitutionEntry {
+                institution_id: "other-institution".to_string(),
+                country_code: "AO".to_string(),
+            },
+        );
+
+        let err = config.load_institutions_csv().unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
     }
 }
