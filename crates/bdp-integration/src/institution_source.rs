@@ -61,16 +61,12 @@ pub fn parse_institutions_csv(bytes: &[u8]) -> anyhow::Result<Vec<InstitutionRec
     let mut seen = HashSet::new();
     let mut records = Vec::new();
     for (index, row) in reader.records().enumerate() {
-        // Line 1 is the header, data starts on line 2.
+        // Line 1 is the header, data starts on line 2. Rows whose column
+        // count differs from the header already fail here: the reader is
+        // non-flexible, so ragged rows surface as csv errors.
         let line = index + 2;
-        let row = row.with_context(|| format!("line {line}: malformed CSV row"))?;
-        if row.len() != EXPECTED_HEADER.len() {
-            bail!(
-                "line {line}: expected {} columns, got {}",
-                EXPECTED_HEADER.len(),
-                row.len()
-            );
-        }
+        let row =
+            row.with_context(|| format!("line {line}: malformed CSV row (expected 4 columns)"))?;
 
         let local_bank_id = BankIdentifier::parse(&row[0]).with_context(|| {
             format!(
@@ -161,6 +157,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(records[0].name, None);
+    }
+
+    #[test]
+    fn test_parses_dbc_values_with_embedded_colon() {
+        // Dbc values are themselves "{country}:{bank}"; only the first colon
+        // separates the scheme.
+        let records = parse(
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             dbc:GB:NWBK,natwest-sandbox,GB,NatWest\n",
+        )
+        .unwrap();
+        assert_eq!(records[0].local_bank_id.scheme, BankIdentifierScheme::Dbc);
+        assert_eq!(records[0].local_bank_id.value, "GB:NWBK");
+        assert_eq!(records[0].local_bank_id.to_wire_string(), "dbc:GB:NWBK");
+    }
+
+    #[test]
+    fn test_rejects_ragged_rows() {
+        let err = parse(
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             bic:BARCGB22XXX,ins_1,GB\n",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("line 2"), "{err:#}");
     }
 
     #[test]

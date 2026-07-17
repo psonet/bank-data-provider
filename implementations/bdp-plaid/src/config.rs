@@ -799,6 +799,33 @@ mod tests {
     }
 
     #[test]
+    fn test_load_institutions_csv_gb_jurisdiction_uses_dbc_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = make_config_with_jurisdiction("https://example.com/callback", None, "GB");
+        config.institutions_csv_path = Some(write_csv(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             dbc:GB:NWBK,ins_63,GB,NatWest\n",
+        ));
+
+        config.load_institutions_csv().unwrap();
+
+        // The map key keeps the full dbc value, colon included, so the wire
+        // form reconstructed by supported_institutions() round-trips.
+        let entry = &config.institution_mapping["GB:NWBK"];
+        assert_eq!(entry.institution_id, "ins_63");
+        assert_eq!(
+            config.supported_institutions(),
+            vec![FinancialInstitution {
+                local_bank_id: "dbc:GB:NWBK".to_string(),
+                provider_bank_id: "ins_63".to_string(),
+                country_code: "GB".to_string(),
+                bank_name: Some("NatWest".to_string()),
+            }]
+        );
+    }
+
+    #[test]
     fn test_load_institutions_csv_rejects_scheme_mismatch() {
         let dir = tempfile::tempdir().unwrap();
         // bic rows in a US (aba) deployment must fail the gated start.
