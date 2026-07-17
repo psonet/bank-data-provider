@@ -6,10 +6,13 @@
 //! institution mappings.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::integration::InstitutionEntry;
+use anyhow::Context;
 use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use bdp_core::integration::institution::{FinancialInstitution, InstitutionResolver};
+use bdp_core::integration::institution_source;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
@@ -213,6 +216,16 @@ pub struct YapilyConfig {
     /// ```
     #[serde(default)]
     pub institutions: HashMap<String, InstitutionEntry>,
+
+    /// Optional path to a pipeline-produced institutions CSV
+    /// (header: `local_bank_id,provider_bank_id,country_code,name`) that
+    /// replaces `institutions` — the two are mutually exclusive.
+    ///
+    /// Gated start: the file is read once by
+    /// [`load_institutions_csv`](Self::load_institutions_csv) and any
+    /// error must fail startup; updates require a restart.
+    #[serde(default)]
+    pub institutions_csv_path: Option<String>,
 
     /// Bank identifier scheme for this deployment.
     ///
@@ -527,6 +540,41 @@ impl YapilyConfig {
                 .map(|(bank_id, entry)| (bank_id.clone(), entry.institution_id.clone())),
         )
     }
+
+    /// Gated start: when `institutions_csv_path` is set, replaces
+    /// `institutions` with the CSV contents (names are dropped — Yapily
+    /// entries carry none). Every row must use the configured
+    /// `bank_identifier_scheme`, so the mapping keys stay raw identifiers
+    /// exactly as with inline configuration.
+    pub fn load_institutions_csv(&mut self) -> anyhow::Result<()> {
+        let Some(path) = &self.institutions_csv_path else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            self.institutions.is_empty(),
+            "yapily.institutions_csv_path and a non-empty yapily.institutions map \
+             are mutually exclusive; configure exactly one institutions source"
+        );
+        let records = institution_source::load_institutions_csv(Path::new(path))?;
+        self.institutions = records
+            .into_iter()
+            .map(|record| {
+                anyhow::ensure!(
+                    record.local_bank_id.scheme == self.bank_identifier_scheme,
+                    "local_bank_id {} does not use the configured {} scheme",
+                    record.local_bank_id,
+                    self.bank_identifier_scheme,
+                );
+                let entry = InstitutionEntry {
+                    institution_id: record.provider_bank_id,
+                    country_code: record.country_code,
+                };
+                Ok((record.local_bank_id.value, entry))
+            })
+            .collect::<anyhow::Result<_>>()
+            .with_context(|| format!("invalid institutions CSV {path}"))?;
+        Ok(())
+    }
 }
 
 // ── Debug impls with secret redaction (REQ-DP5) ──────────────────────
@@ -547,6 +595,7 @@ impl std::fmt::Debug for YapilyConfig {
             .field("mutability", &self.mutability)
             .field("accounts", &self.accounts)
             .field("institutions", &self.institutions)
+            .field("institutions_csv_path", &self.institutions_csv_path)
             .finish()
     }
 }
@@ -587,6 +636,7 @@ mod tests {
             mutability: MutabilityConfig::default(),
             accounts: AccountsConfig::default(),
             institutions: HashMap::new(),
+            institutions_csv_path: None,
             bank_identifier_scheme: BankIdentifierScheme::Dbc,
             fix_sandbox_iban_checksums: false,
         };
@@ -637,6 +687,7 @@ mod tests {
             mutability: MutabilityConfig::default(),
             accounts: AccountsConfig::default(),
             institutions,
+            institutions_csv_path: None,
             bank_identifier_scheme: BankIdentifierScheme::Dbc,
             fix_sandbox_iban_checksums: false,
         };
@@ -656,6 +707,104 @@ mod tests {
             resolver.resolve(None, Some("modelo-sandbox")).unwrap(),
             "my-bank"
         );
+    }
+
+    // ── Institutions CSV (gated start) ───────────────────────────────
+
+    fn csv_config(dir: &tempfile::TempDir, content: &str) -> YapilyConfig {
+        let path = dir.path().join("institutions.csv");
+        std::fs::write(&path, content).unwrap();
+        YapilyConfig {
+            #[cfg(feature = "devmode")]
+            api_base_url: "https://api.yapily.com".to_string(),
+            api_key: "test-key".to_string(),
+            api_secret: "test-secret".to_string(),
+            name: "yapily".to_string(),
+            company_name: "Yapily Ltd".to_string(),
+            version: "v1".to_string(),
+            service_endpoint: "test:50051".to_string(),
+            consent_price: 0.20,
+            grpc: GrpcServerConfig::default(),
+            store: StoreConfig::default(),
+            commitment: CommitmentConfig::default(),
+            consent: ConsentConfig::default(),
+            tee: TeeConfig::default(),
+            management: ManagementConfig::default(),
+            callback_listen_address: default_callback_address(),
+            callback_url: "https://example.com/callback".to_string(),
+            mutability: MutabilityConfig::default(),
+            accounts: AccountsConfig::default(),
+            institutions: HashMap::new(),
+            institutions_csv_path: Some(path.to_string_lossy().into_owned()),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            fix_sandbox_iban_checksums: false,
+        }
+    }
+
+    #[test]
+    fn test_load_institutions_csv_replaces_institutions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = csv_config(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             bic:NWBKGB2L,natwest-sandbox,GB,NatWest\n",
+        );
+
+        config.load_institutions_csv().unwrap();
+
+        let entry = config.institutions.get("NWBKGB2L").unwrap();
+        assert_eq!(entry.institution_id, "natwest-sandbox");
+        assert_eq!(entry.country_code, "GB");
+
+        // The derivations behave exactly as with an inline map; the CSV
+        // name column is dropped (Yapily entries carry none).
+        assert_eq!(
+            config.supported_institutions(),
+            vec![FinancialInstitution {
+                local_bank_id: "bic:NWBKGB2L".to_string(),
+                provider_bank_id: "natwest-sandbox".to_string(),
+                country_code: "GB".to_string(),
+                bank_name: None,
+            }]
+        );
+        let resolver = config.institution_resolver();
+        assert_eq!(
+            resolver.resolve(None, Some("natwest-sandbox")).unwrap(),
+            "NWBKGB2L"
+        );
+    }
+
+    #[test]
+    fn test_load_institutions_csv_rejects_scheme_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = csv_config(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             aba:021000021,natwest-sandbox,US,Chase\n",
+        );
+
+        let err = config.load_institutions_csv().unwrap_err();
+        assert!(format!("{err:#}").contains("bic scheme"), "{err:#}");
+    }
+
+    #[test]
+    fn test_load_institutions_csv_rejects_inline_institutions_alongside() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = csv_config(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             bic:NWBKGB2L,natwest-sandbox,GB,\n",
+        );
+        config.institutions.insert(
+            "my-bank".to_string(),
+            InstitutionEntry {
+                institution_id: "modelo-sandbox".to_string(),
+                country_code: "GB".to_string(),
+            },
+        );
+
+        let err = config.load_institutions_csv().unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
     }
 
     #[test]
