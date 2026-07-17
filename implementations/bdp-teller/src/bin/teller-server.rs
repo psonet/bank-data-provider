@@ -239,8 +239,14 @@ async fn main() {
     }
 
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
-    let config = root.teller;
+    let mut config = root.teller;
     config.validate().expect("invalid Teller configuration");
+    // Gated start: a configured institutions CSV must load or the server
+    // refuses to come up.
+    config
+        .load_institutions_csv()
+        .expect("gated start: failed to load institutions CSV");
+    let config = config;
 
     #[cfg(feature = "devmode")]
     let api_base_url = config.api_base_url.clone();
@@ -255,6 +261,13 @@ async fn main() {
             .expect("failed to build Teller client"),
     );
     let institution_mapping = Arc::new(InstitutionMapping::new(config.institution_mapping.clone()));
+    if let Some(ref path) = config.institutions_csv_path {
+        info!(
+            path = %path,
+            count = config.institution_mapping.len(),
+            "Institution mapping loaded from CSV"
+        );
+    }
 
     let metrics = Arc::new(Metrics::new());
 

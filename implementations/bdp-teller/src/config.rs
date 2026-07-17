@@ -6,10 +6,13 @@
 //! settings, the consent/commitment stores, and the bank-id → institution map.
 
 use std::collections::HashMap;
+use std::path::Path;
 
+use anyhow::Context;
 use base64::Engine;
 use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use bdp_core::integration::institution::{FinancialInstitution, InstitutionResolver};
+use bdp_core::integration::institution_source;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
@@ -174,6 +177,16 @@ pub struct TellerConfig {
     #[serde(default)]
     pub institution_mapping: HashMap<String, InstitutionEntry>,
 
+    /// Optional path to a pipeline-produced institutions CSV
+    /// (header: `local_bank_id,provider_bank_id,country_code,name`) that
+    /// replaces `institution_mapping` — the two are mutually exclusive.
+    ///
+    /// Gated start: the file is read once by
+    /// [`load_institutions_csv`](Self::load_institutions_csv) and any
+    /// error must fail startup; updates require a restart.
+    #[serde(default)]
+    pub institutions_csv_path: Option<String>,
+
     /// Bank identifier scheme. Teller is US-only, so this defaults to `aba`.
     #[serde(default = "default_bank_identifier_scheme")]
     pub bank_identifier_scheme: BankIdentifierScheme,
@@ -210,10 +223,53 @@ impl TellerConfig {
         )
     }
 
+    /// Gated start: when `institutions_csv_path` is set, replaces
+    /// `institution_mapping` with the CSV contents. Every row must carry a
+    /// name (Teller entries require one) and use the configured
+    /// `bank_identifier_scheme`, so the mapping keys stay raw identifiers
+    /// exactly as with inline configuration.
+    pub fn load_institutions_csv(&mut self) -> anyhow::Result<()> {
+        let Some(path) = &self.institutions_csv_path else {
+            return Ok(());
+        };
+        let records = institution_source::load_institutions_csv(Path::new(path))?;
+        self.institution_mapping = records
+            .into_iter()
+            .map(|record| {
+                anyhow::ensure!(
+                    record.local_bank_id.scheme == self.bank_identifier_scheme,
+                    "local_bank_id {} does not use the configured {} scheme",
+                    record.local_bank_id,
+                    self.bank_identifier_scheme,
+                );
+                let name = record.name.with_context(|| {
+                    format!(
+                        "local_bank_id {} has no name; Teller institutions require one",
+                        record.local_bank_id,
+                    )
+                })?;
+                let entry = InstitutionEntry {
+                    institution_id: record.provider_bank_id,
+                    country_code: record.country_code,
+                    name,
+                };
+                Ok((record.local_bank_id.value, entry))
+            })
+            .collect::<anyhow::Result<_>>()
+            .with_context(|| format!("invalid institutions CSV {path}"))?;
+        Ok(())
+    }
+
     /// Validate configuration invariants at startup.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.connect_base_url.is_empty() {
             anyhow::bail!("teller.connect_base_url must be set");
+        }
+        if self.institutions_csv_path.is_some() && !self.institution_mapping.is_empty() {
+            anyhow::bail!(
+                "teller.institutions_csv_path and a non-empty teller.institution_mapping \
+                 are mutually exclusive; configure exactly one institutions source"
+            );
         }
         let is_sandbox = self.environment == "sandbox";
         // mTLS is mandatory in development and production.
@@ -478,6 +534,7 @@ impl std::fmt::Debug for TellerConfig {
                 &self.authorization_url_ttl_secs,
             )
             .field("institution_mapping", &self.institution_mapping)
+            .field("institutions_csv_path", &self.institutions_csv_path)
             .field("bank_identifier_scheme", &self.bank_identifier_scheme)
             .finish()
     }
@@ -563,6 +620,108 @@ mod tests {
 
         let resolver = root.teller.institution_resolver();
         assert_eq!(resolver.resolve(None, Some("chase")).unwrap(), "my-bank");
+    }
+
+    // ── Institutions CSV (gated start) ───────────────────────────────
+
+    fn write_csv(dir: &tempfile::TempDir, content: &str) -> String {
+        let path = dir.path().join("institutions.csv");
+        std::fs::write(&path, content).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn csv_config(dir: &tempfile::TempDir, content: &str) -> TellerConfig {
+        let mut config = sandbox_config();
+        config.institution_mapping.clear();
+        config.institutions_csv_path = Some(write_csv(dir, content));
+        config
+    }
+
+    #[test]
+    fn load_institutions_csv_replaces_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = csv_config(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             aba:021000021,chase,US,Chase\n",
+        );
+
+        config.load_institutions_csv().unwrap();
+
+        let entry = config.institution_mapping.get("021000021").unwrap();
+        assert_eq!(entry.institution_id, "chase");
+        assert_eq!(entry.country_code, "US");
+        assert_eq!(entry.name, "Chase");
+
+        // The derivations behave exactly as with an inline map.
+        assert_eq!(
+            config.supported_institutions(),
+            vec![FinancialInstitution {
+                local_bank_id: "aba:021000021".to_string(),
+                provider_bank_id: "chase".to_string(),
+                country_code: "US".to_string(),
+                bank_name: Some("Chase".to_string()),
+            }]
+        );
+        let resolver = config.institution_resolver();
+        assert_eq!(resolver.resolve(None, Some("chase")).unwrap(), "021000021");
+    }
+
+    #[test]
+    fn load_institutions_csv_requires_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = csv_config(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             aba:021000021,chase,US,\n",
+        );
+
+        let err = config.load_institutions_csv().unwrap_err();
+        assert!(format!("{err:#}").contains("no name"), "{err:#}");
+    }
+
+    #[test]
+    fn load_institutions_csv_rejects_scheme_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = csv_config(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             bic:BARCGB22,chase,GB,Barclays\n",
+        );
+
+        let err = config.load_institutions_csv().unwrap_err();
+        assert!(format!("{err:#}").contains("aba scheme"), "{err:#}");
+    }
+
+    #[test]
+    fn validate_rejects_csv_path_with_inline_mapping() {
+        let mut config = sandbox_config();
+        config.institutions_csv_path = Some("/config/institutions.csv".to_string());
+
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
+    }
+
+    #[test]
+    fn institutions_csv_path_deserializes() {
+        let hocon = r#"
+            teller {
+                application_id = "app_test"
+                environment = "sandbox"
+                name = "teller"
+                company_name = "Teller"
+                version = "v1"
+                service_endpoint = "teller:50051"
+                consent_price = 0.20
+                connect_base_url = "https://example.com"
+                institutions_csv_path = "/config/institutions.csv"
+            }
+        "#;
+        let config = resolve(hocon);
+        assert_eq!(
+            config.institutions_csv_path.as_deref(),
+            Some("/config/institutions.csv")
+        );
     }
 
     #[test]
