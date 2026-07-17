@@ -1618,6 +1618,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: ManagementConfig::default(),
         };
 
@@ -1679,6 +1680,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: ManagementConfig::default(),
         };
 
@@ -1768,6 +1770,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: ManagementConfig::default(),
         };
 
@@ -1846,6 +1849,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -1909,6 +1913,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -1999,6 +2004,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -2071,6 +2077,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -2166,6 +2173,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(
@@ -2286,6 +2294,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: Default::default(),
         }
     }
@@ -2603,6 +2612,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: Default::default(),
         };
         PlaidIntegration::new(
@@ -3714,6 +3724,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: Default::default(),
         };
         let integration = PlaidIntegration::new(

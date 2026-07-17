@@ -75,6 +75,7 @@ tracing-subscriber.workspace = true
 # Testing — async runtime and HTTP mocking
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"
+tempfile.workspace = true
 
 [lints]
 workspace = true

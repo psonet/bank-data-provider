@@ -252,8 +252,14 @@ async fn main() {
     }
 
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
-    let config = root.plaid;
+    let mut config = root.plaid;
     config.validate();
+    // Gated start: a configured institutions CSV must load or the server
+    // refuses to come up.
+    config
+        .load_institutions_csv()
+        .expect("gated start: failed to load institutions CSV");
+    let config = config;
 
     let base_url = config.effective_base_url();
     let client = Arc::new(PlaidClient::new(
@@ -263,7 +269,13 @@ async fn main() {
     ));
     let institution_mapping = Arc::new(InstitutionMapping::new(config.institution_mapping.clone()));
 
-    if config.institution_mapping.is_empty() {
+    if let Some(ref path) = config.institutions_csv_path {
+        info!(
+            path = %path,
+            count = config.institution_mapping.len(),
+            "Institution mapping loaded from CSV"
+        );
+    } else if config.institution_mapping.is_empty() {
         info!("Institution mapping: none configured");
     } else {
         info!(

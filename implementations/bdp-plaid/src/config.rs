@@ -6,10 +6,13 @@
 //! BIC-to-institution mappings.
 
 use std::collections::HashMap;
+use std::path::Path;
 
+use anyhow::Context;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use bdp_integration::institution::{FinancialInstitution, InstitutionResolver};
+use bdp_integration::institution_source;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
@@ -372,6 +375,16 @@ pub struct PlaidConfig {
     #[serde(default)]
     pub institution_mapping: HashMap<String, InstitutionMappingEntry>,
 
+    /// Optional path to a pipeline-produced institutions CSV
+    /// (header: `local_bank_id,provider_bank_id,country_code,name`) that
+    /// replaces `institution_mapping` — the two are mutually exclusive.
+    ///
+    /// Gated start: the file is read once by
+    /// [`load_institutions_csv`](Self::load_institutions_csv) and any
+    /// error must fail startup; updates require a restart.
+    #[serde(default)]
+    pub institutions_csv_path: Option<String>,
+
     /// Management HTTP interface configuration (metrics + health).
     ///
     /// # HOCON
@@ -426,6 +439,38 @@ impl PlaidConfig {
                 .iter()
                 .map(|(bank_id, entry)| (bank_id.clone(), entry.institution_id.clone())),
         )
+    }
+
+    /// Gated start: when `institutions_csv_path` is set, replaces
+    /// `institution_mapping` with the CSV contents. Every row's scheme
+    /// must match the jurisdiction-derived one, so the mapping keys stay
+    /// raw identifiers exactly as with inline configuration.
+    pub fn load_institutions_csv(&mut self) -> anyhow::Result<()> {
+        let Some(path) = &self.institutions_csv_path else {
+            return Ok(());
+        };
+        let records = institution_source::load_institutions_csv(Path::new(path))?;
+        let scheme = self.bank_identifier_scheme();
+        self.institution_mapping = records
+            .into_iter()
+            .map(|record| {
+                anyhow::ensure!(
+                    record.local_bank_id.scheme == scheme,
+                    "local_bank_id {} does not use the {scheme} scheme derived from \
+                     jurisdiction {:?}",
+                    record.local_bank_id,
+                    self.jurisdiction,
+                );
+                let entry = InstitutionMappingEntry {
+                    institution_id: record.provider_bank_id,
+                    country_code: record.country_code,
+                    name: record.name,
+                };
+                Ok((record.local_bank_id.value, entry))
+            })
+            .collect::<anyhow::Result<_>>()
+            .with_context(|| format!("invalid institutions CSV {path}"))?;
+        Ok(())
     }
 
     /// ISO country codes to pass to Plaid as `country_codes` in
@@ -511,6 +556,13 @@ impl PlaidConfig {
                  Accepted: \"US\", \"GB\", \"EU\", or one of {EU_COUNTRY_CODES:?}.",
             );
         }
+
+        if self.institutions_csv_path.is_some() && !self.institution_mapping.is_empty() {
+            panic!(
+                "plaid.institutions_csv_path and a non-empty plaid.institution_mapping \
+                 are mutually exclusive; configure exactly one institutions source",
+            );
+        }
     }
 }
 
@@ -535,6 +587,7 @@ impl std::fmt::Debug for PlaidConfig {
             .field("webhook_url", &self.webhook_url)
             .field("consent", &self.consent)
             .field("institution_mapping", &self.institution_mapping)
+            .field("institutions_csv_path", &self.institutions_csv_path)
             .field("management", &self.management)
             .finish()
     }
@@ -708,6 +761,81 @@ mod tests {
         assert_eq!(resolver.resolve(None, Some("ins_3")).unwrap(), "DEUTDEFF");
     }
 
+    // ── Institutions CSV (gated start) ───────────────────────────────
+
+    fn write_csv(dir: &tempfile::TempDir, content: &str) -> String {
+        let path = dir.path().join("institutions.csv");
+        std::fs::write(&path, content).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn test_load_institutions_csv_replaces_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = make_config_with_jurisdiction("https://example.com/callback", None, "US");
+        config.institutions_csv_path = Some(write_csv(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             aba:021000021,ins_56,US,Chase\n\
+             aba:121000358,ins_127989,US,\n",
+        ));
+
+        config.load_institutions_csv().unwrap();
+
+        assert_eq!(config.institution_mapping.len(), 2);
+        let chase = &config.institution_mapping["021000021"];
+        assert_eq!(chase.institution_id, "ins_56");
+        assert_eq!(chase.country_code, "US");
+        assert_eq!(chase.name.as_deref(), Some("Chase"));
+        assert_eq!(config.institution_mapping["121000358"].name, None);
+
+        // The derivations behave exactly as with an inline map.
+        let resolver = config.institution_resolver();
+        assert_eq!(resolver.resolve(None, Some("ins_56")).unwrap(), "021000021");
+        let mut institutions = config.supported_institutions();
+        institutions.sort();
+        assert_eq!(institutions[0].local_bank_id, "aba:021000021");
+        assert_eq!(institutions[0].provider_bank_id, "ins_56");
+    }
+
+    #[test]
+    fn test_load_institutions_csv_rejects_scheme_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        // bic rows in a US (aba) deployment must fail the gated start.
+        let mut config = make_config_with_jurisdiction("https://example.com/callback", None, "US");
+        config.institutions_csv_path = Some(write_csv(
+            &dir,
+            "local_bank_id,provider_bank_id,country_code,name\n\
+             bic:BARCGB22,ins_1,GB,Barclays\n",
+        ));
+
+        let err = config.load_institutions_csv().unwrap_err();
+        assert!(format!("{err:#}").contains("aba scheme"), "{err:#}");
+    }
+
+    #[test]
+    fn test_load_institutions_csv_is_noop_without_path() {
+        let mut config = make_config("https://example.com/callback", None);
+        config.load_institutions_csv().unwrap();
+        assert!(config.institution_mapping.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "mutually exclusive")]
+    fn test_validate_rejects_csv_path_with_inline_mapping() {
+        let mut config = make_config("https://example.com/callback", None);
+        config.institutions_csv_path = Some("/config/institutions.csv".to_string());
+        config.institution_mapping.insert(
+            "DEUTDEFF".to_string(),
+            InstitutionMappingEntry {
+                institution_id: "ins_3".to_string(),
+                country_code: "DE".to_string(),
+                name: None,
+            },
+        );
+        config.validate();
+    }
+
     // ── StoreConfig ──────────────────────────────────────────────────
 
     #[test]
@@ -804,6 +932,7 @@ mod tests {
             webhook_url: webhook_url.map(String::from),
             consent: ConsentConfig::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: ManagementConfig::default(),
         }
     }
@@ -883,6 +1012,7 @@ mod tests {
             webhook_url: None,
             consent: ConsentConfig::default(),
             institution_mapping: HashMap::new(),
+            institutions_csv_path: None,
             management: ManagementConfig::default(),
         };
 
@@ -1106,6 +1236,19 @@ mod tests {
                 {plaid_body}
             }}"#,
         )
+    }
+
+    #[test]
+    fn test_hocon_institutions_csv_path_deserializes() {
+        let hocon = hocon_envelope(
+            r#"jurisdiction = "US"
+            institutions_csv_path = "/config/institutions.csv""#,
+        );
+        let root = load_hocon(&hocon).expect("institutions_csv_path must deserialize");
+        assert_eq!(
+            root.plaid.institutions_csv_path.as_deref(),
+            Some("/config/institutions.csv")
+        );
     }
 
     /// P1-14: legacy `country_code` key must be rejected at deserialization.
