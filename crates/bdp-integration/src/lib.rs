@@ -22,6 +22,7 @@ pub mod bank_identifier;
 pub mod consent;
 pub mod error;
 pub mod institution;
+pub mod institution_source;
 pub mod integration;
 pub mod processing_version;
 pub mod redirect;

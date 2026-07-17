@@ -28,9 +28,15 @@ tracing.workspace = true
 # Serialization
 serde = { workspace = true, optional = true }
 
+# Institutions CSV parsing
+csv.workspace = true
+
 # Error handling
 thiserror.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
