@@ -214,21 +214,23 @@ impl ConsentIntegration for AcmeIntegration {
 
     async fn initialize(
         &self,
-        bank_id: &str,
+        institution_id: &str,
+        country_code: &str,
         installation_id: &str,
         redirect_url: &str,
         _locale: &str,
     ) -> Result<(ConsentInitResult, AcmeProviderData), DomainError> {
-        // 1. Map bank_id to provider's institution identifier
-        let institution_id = self.resolve_institution(bank_id)?;
+        // The caller supplies the provider-native institution identifier and
+        // its ISO 3166-1 alpha-2 country code. Trust them — do not validate
+        // against provider configuration.
 
-        // 2. Call provider API to create consent/authorization
+        // 1. Call provider API to create consent/authorization
         let response = self.client
-            .create_consent(&institution_id, redirect_url)
+            .create_consent(institution_id, redirect_url)
             .await
             .map_err(|e| DomainError::Internal { message: e.to_string() })?;
 
-        // 3. Build the domain result and provider data.
+        // 2. Build the domain result and provider data.
         // Set features based on provider-specific logic.
         // For example, if the institution supports consent extension:
         //   features.push(ConsentFeature::Extension);
@@ -244,7 +246,7 @@ impl ConsentIntegration for AcmeIntegration {
         let provider_data = AcmeProviderData {
             provider_user_id: installation_id.to_string(),
             provider_consent_id: Some(response.consent_id),
-            institution_id,
+            institution_id: institution_id.to_string(),
             access_token: None,
         };
 
@@ -312,8 +314,7 @@ impl ConsentIntegration for AcmeIntegration {
   feature flag check and a PSD2 SCA recency check -- providers do not
   need to duplicate those validations.
 - All trait methods return `DomainError` -- use the variant that best
-  matches the semantics (e.g. `BankNotSupported` if institution mapping
-  fails, `ProviderError` for upstream API failures).
+  matches the semantics (e.g. `ProviderError` for upstream API failures).
 
 ---
 

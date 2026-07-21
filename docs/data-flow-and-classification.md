@@ -15,7 +15,7 @@ All data elements are classified into one of the following categories:
 | **PII** (Personal Identifiable Information) | Data that can identify a natural person | *(none currently stored by the service)* |
 | **PFI** (Personal Financial Information) | Data revealing financial activity or status | Transaction amounts, BIC codes, IBANs, account names |
 | **Credentials** | Authentication tokens and secrets | Consent tokens, OAuth access tokens, API keys |
-| **Metadata** | Operational data without personal or financial content | `consent_id`, status enums, timestamps, `bank_id` |
+| **Metadata** | Operational data without personal or financial content | `consent_id`, status enums, timestamps, `institution_id` |
 | **Opaque Hashes** | Non-reversible cryptographic digests | SHA-256 content hashes of transaction fields |
 | **Cryptographic Material** | Keys, signatures, attestation reports | Ed25519 public keys, enclave signatures, TEE attestation reports |
 
@@ -38,7 +38,7 @@ Primary consent record storage.
 |-------|---------------|-------------|
 | **Key**: `consent_id` | Metadata | Internal UUID v4 identifying the consent |
 | `consent_id` | Metadata | Same as key |
-| `bank_id` | Metadata | SRA bank identifier |
+| `institution_id` | Metadata | Provider-native institution identifier |
 | `installation_id` | Metadata | Installation identifier — opaque ID segregating consents per app installation |
 | `status` | Metadata | `AwaitingAuthorization`, `Authorized`, `Revoked`, `Expired`, `Error` |
 | `redirect_url` | Metadata | OAuth callback URL |
@@ -67,7 +67,7 @@ consent record. Typical contents:
 | Plaid | `bic` | Metadata |
 | Plaid | `consent_id` | Metadata (embedded in per-consent callback URL) |
 | Fake | `consent_token` | Credentials |
-| Fake | `bank_id` | Metadata |
+| Fake | `institution_id` | Metadata |
 
 **Serialization**: bincode.
 
@@ -77,7 +77,7 @@ Secondary index for duplicate consent prevention.
 
 | Field | Classification | Description |
 |-------|---------------|-------------|
-| **Key**: `{installation_id}:{bank_id}` | Metadata | Composite lookup key |
+| **Key**: `{installation_id}:{institution_id}` | Metadata | Composite lookup key |
 | **Value**: `consent_id` | Metadata | Reference to consent record |
 
 This index is maintained alongside `consent_records` via two `KvStore`
@@ -260,7 +260,7 @@ sequenceDiagram
     participant CI as ConsentIntegration
     participant Store as ConsentStore
 
-    Client->>gRPC: InitializeConsent(bank_id, installation_id)
+    Client->>gRPC: InitializeConsent(institution_id, installation_id)
     gRPC->>CS: initialize_consent()
     CS->>Store: check pending_index (Metadata)
     Store-->>CS: no duplicate
@@ -273,7 +273,7 @@ sequenceDiagram
 ```
 
 **Data persisted**: `ConsentRecord<D>` with Metadata
-(`installation_id`, `bank_id`, status, timestamps, `features`) and
+(`installation_id`, `institution_id`, status, timestamps, `features`) and
 Credentials (in `provider_data`). The `features` field captures
 capability flags determined at initialization time (e.g.
 `ConsentFeature::Extension` for Yapily UK OBIE consents).
@@ -437,7 +437,7 @@ Attestation reports and enclave signatures do not contain PII or PFI:
 |-------------|---------------|---------|-----------|----------------|
 | `installation_id` | Metadata | Yes | Yes (gRPC) | `consent_records` |
 | `consent_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index`, `snapshots` key (Path A only) |
-| `bank_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index` key |
+| `institution_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index` key |
 | Consent status | Metadata | Yes | Yes (gRPC) | `consent_records` |
 | `features` (capability flags) | Metadata | Yes | Yes (gRPC) | `consent_records` |
 | Provider tokens | Credentials | Yes | In memory | `consent_records` (`provider_data`) |

@@ -33,7 +33,7 @@ Transaction and account data flows in-memory only during gRPC streaming.
 
 > Extends DH-1
 
-Permitted in logs: `consent_id`, `account_id`, `bank_id`,
+Permitted in logs: `consent_id`, `account_id`, `institution_id`,
 `installation_id`, change counts, batch numbers, cursor identifiers,
 commitment roots (hex-encoded hashes).
 

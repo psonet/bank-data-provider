@@ -45,7 +45,7 @@ cursor retries from the same snapshot/tree state.
 ### REQ-ID4: Consent initialization deduplication `[CONVENTION]`
 
 `initialize_consent` must check for an existing pending consent for
-the same `(installation_id, bank_id)` pair before creating a new one.
+the same `(installation_id, institution_id)` pair before creating a new one.
 If a pending consent exists, return `DomainError::PendingConsentExists`
 rather than creating a duplicate.
 
