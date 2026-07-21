@@ -360,7 +360,7 @@ impl ConsentIntegration for MockIntegration {
     async fn resolve_bank_identifier(
         &self,
         _provider_data: &MockProviderData,
-        _bank_id: &str,
+        _institution_id: &str,
         _account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         Ok(Some(MOCK_BANK_IDENTIFIER.to_string()))

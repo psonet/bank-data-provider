@@ -485,6 +485,7 @@ dependencies = [
  "bdp-sync-commitment",
  "bdp-sync-prover",
  "chrono",
+ "mockall",
  "pilota",
  "serde",
  "tokio",

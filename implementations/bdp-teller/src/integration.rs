@@ -281,7 +281,7 @@ impl ConsentIntegration for TellerIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &TellerProviderData,
-        _bank_id: &str,
+        _institution_id: &str,
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         let Some(access_token) = provider_data.access_token.as_deref() else {

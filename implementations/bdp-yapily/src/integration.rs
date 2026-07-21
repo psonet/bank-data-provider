@@ -710,7 +710,7 @@ impl ConsentIntegration for YapilyIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &Self::ProviderData,
-        _bank_id: &str,
+        _institution_id: &str,
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         let consent_token = match &provider_data.consent_token {

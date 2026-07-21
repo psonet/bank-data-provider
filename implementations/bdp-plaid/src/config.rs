@@ -191,23 +191,6 @@ impl TeeConfig {
     }
 }
 
-// ── Provider-controller sync config ───────────────────────────────────
-
-/// Sync cadence read by external provider-discovery tooling. The provider
-/// server does not use these values; they are modelled only so the shared
-/// config (which carries them) deserializes under `deny_unknown_fields`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ProviderSyncConfig {
-    #[serde(default)]
-    pub consent_sync_interval_seconds: u32,
-    #[serde(default)]
-    pub transaction_processing_sync_interval_seconds: u32,
-    #[serde(default)]
-    pub authorization_poll_interval_seconds: u32,
-    #[serde(default)]
-    pub authorization_poll_max_duration_seconds: u32,
-}
-
 // ── Root config ───────────────────────────────────────────────────────
 
 /// Root configuration wrapper.
@@ -232,8 +215,7 @@ pub struct ConfigRoot {
 /// `#[serde(deny_unknown_fields)]` is intentional (AR-1 / AR-2): a stale key
 /// — e.g. the removed `country_code` / `bank_identifier_scheme` — must surface
 /// as a clear startup error rather than be silently ignored. Every key the
-/// shared config carries is therefore modelled here, including the
-/// controller-owned identity fields and [`config`](Self::config).
+/// shared config carries is therefore modelled here.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaidConfig {
@@ -265,10 +247,6 @@ pub struct PlaidConfig {
     pub service_endpoint: String,
     /// Price charged per consent.
     pub consent_price: f64,
-
-    /// Sync cadence consumed by the controller (see [`ProviderSyncConfig`]).
-    #[serde(default)]
-    pub config: ProviderSyncConfig,
 
     /// Deployment jurisdiction. Single source of truth for both the
     /// Plaid Link `country_codes` parameter and the bank-identifier
@@ -639,7 +617,6 @@ mod tests {
             version: "v1".to_string(),
             service_endpoint: "test:50051".to_string(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -717,7 +694,6 @@ mod tests {
             version: "v1".to_string(),
             service_endpoint: "test:50051".to_string(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -994,31 +970,18 @@ mod tests {
         );
     }
 
-    /// The full shared config — provider identity fields and the `config { … }`
-    /// sync block — must deserialize under `deny_unknown_fields`. The
-    /// `institution_mapping` block is no longer modelled: deployments must
-    /// stop emitting it in the same rollout as this version.
+    /// The full shared config — provider identity fields included — must
+    /// deserialize under `deny_unknown_fields`. The `config { … }` sync block
+    /// and the `institution_mapping` block are no longer modelled:
+    /// deployments must stop emitting them in the same rollout as this
+    /// version.
     #[test]
     fn test_full_shared_config_deserializes() {
-        let hocon = hocon_envelope(
-            r#"jurisdiction = "US"
-            config {
-                consent_sync_interval_seconds = 3600
-                transaction_processing_sync_interval_seconds = 86400
-                authorization_poll_interval_seconds = 5
-                authorization_poll_max_duration_seconds = 900
-            }"#,
-        );
+        let hocon = hocon_envelope(r#"jurisdiction = "US""#);
         let root = load_hocon(&hocon).expect("full shared config must deserialize");
         root.plaid.validate();
         assert_eq!(root.plaid.name, "plaid");
         assert_eq!(root.plaid.consent_price, 0.20);
-        assert_eq!(
-            root.plaid
-                .config
-                .transaction_processing_sync_interval_seconds,
-            86400
-        );
     }
 
     /// P1-16.
