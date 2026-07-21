@@ -73,6 +73,51 @@ The server binary composes the full pipeline: `YapilyIntegration` ->
 `TransactionSyncOrchestrator` -> gRPC, backed by `KvStore`-based
 persistence (`InMemoryBackend` or `SqlKvStore`).
 
+## Tools
+
+### `yapily-institutions`
+
+CLI that generates a HOCON catalog of Yapily-supported financial institutions
+from the live `/institutions` API. It is the Yapily counterpart of
+`plaid-institutions` and emits the **same record shape** — only the
+bank-identifier scheme differs (`bic:` here, `aba:` for Plaid). Every
+institution Yapily supports that carries at least one valid BIC is kept, one
+compact record each.
+
+It shares the record model, override merge, HOCON formatting, and common CLI
+flags with `plaid-institutions` via the `bdp-institution-catalog` crate — the
+two tools accept the same common flags (`--client-id`, `--secret`, `--base-url`,
+`--override`, `--output`). For Yapily, `--client-id`/`--secret` are the
+application key/secret.
+
+```bash
+cargo run -p bdp-yapily --bin yapily-institutions -- \
+    --client-id YOUR_KEY --secret YOUR_SECRET \
+    --output resources/institutions.conf
+```
+
+Record keys: `iid` (institution id), `c` (country codes), `name` (official
+name, from Yapily `fullName`), optional `brand` (short `name`, omitted when
+unknown or identical to `name`), and `gids` (global bank identifiers in
+canonical `scheme:value` form):
+
+```hocon
+institutions = [
+  {iid:"hsbc",c:["GB","IE"],name:"HSBC Holdings plc",brand:"HSBC",gids:["bic:HBUKGB4B","bic:HSBCIE2D"]}
+  {iid:"modelo-sandbox",c:["GB"],name:"Modelo Bank",gids:["bic:MODLGB21"]}
+]
+```
+
+**Override CSV (`--override`).** Same mechanism as `plaid-institutions`: a CSV
+keyed by institution id (`iid`/`institution_id`) whose columns (`c`, `name`,
+`brand`, `gids`) replace API-derived values and can supply missing ones (`c`,
+`gids` are `;`-separated; unrecognized columns ignored). The "must have a gid"
+filter runs after the merge, so an override supplying `gids` rescues a record.
+
+Flags: `--client-id`, `--secret`, `--base-url` (default
+`https://api.yapily.com`), `--override` (repeatable override CSV), `--output`
+(omit to write to stdout).
+
 ## Dependencies
 
 | Dependency | Purpose |

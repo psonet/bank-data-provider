@@ -16,6 +16,10 @@ bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
 bdp-metrics.workspace = true
 bdp-misc.workspace = true
 
+# Shared institution-catalog model, override merge, and common CLI flags
+# (used by the `yapily-institutions` tool; mirrors `plaid-institutions`).
+bdp-institution-catalog = { version = "0.1", path = "../../crates/bdp-institution-catalog" }
+
 # Sync pipeline — adapter (snapshot diffing)
 bdp-sync-adapter.workspace = true
 

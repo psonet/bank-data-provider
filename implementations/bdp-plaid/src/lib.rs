@@ -30,7 +30,7 @@ pub(crate) mod date_filter;
 pub mod integration;
 pub(crate) mod webhook;
 
-pub use client::PlaidClient;
+pub use client::{InstitutionsGetPage, PlaidClient, PlaidInstitution};
 pub use consent_callback_handler::{callback_router, PlaidCallbackHandler};
 pub use date_filter::PlaidDateRangeFilter;
 pub use integration::{InstitutionMapping, PlaidBatchInfo, PlaidIntegration, PlaidProviderData};

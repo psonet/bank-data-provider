@@ -1,0 +1,21 @@
+[package]
+name = "bdp-institution-catalog"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Shared CLI flag definitions for the institution-catalog tools.
+clap = { workspace = true }
+# Override-CSV parsing.
+csv = "1"
+# Error types for override parsing.
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# HOCON round-trip assertions on the generated catalog.
+hocon = { version = "0.9", features = ["serde-support"] }
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

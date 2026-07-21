@@ -9,6 +9,7 @@ members = [
     "crates/bdp-integration",
     "crates/bdp-metrics",
     "crates/bdp-misc",
+    "crates/bdp-institution-catalog",
     "crates/bdp-sync-commitment",
     "crates/bdp-sync-commitment-verkle",
     "crates/bdp-sync-validator",

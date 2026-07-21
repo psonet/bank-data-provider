@@ -20,6 +20,7 @@ fn main() {
     inline_ref_params(&mut spec);
     fix_boolean_string_enums(&mut spec);
     strip_nullable_from_enum_schemas(&mut spec);
+    relax_permissive_enums(&mut spec);
 
     let spec: openapiv3::OpenAPI = serde_json::from_value(spec).unwrap();
 
@@ -37,6 +38,41 @@ fn main() {
     out_file.push("codegen.rs");
 
     fs::write(out_file, content).unwrap();
+}
+
+/// Relax named enums that Plaid's live API extends beyond its published spec.
+///
+/// Plaid's `Products` enum chronically lags the live API: the API returns
+/// values (e.g. `deposit_switch`) that are absent from the spec's enum, so
+/// progenitor's generated enum rejects them at deserialization time with
+/// `unknown variant`. This client never matches on product variants — it only
+/// forwards known products in requests and discards them from responses — so
+/// dropping the `enum` constraint (leaving a plain `string`) lets any value
+/// round-trip without loss of behaviour.
+///
+/// Applied narrowly to an allow-list of schemas so genuinely closed enums keep
+/// their type safety.
+fn relax_permissive_enums(spec: &mut serde_json::Value) {
+    // Schemas whose enum should be widened to an open string.
+    const PERMISSIVE: [&str; 1] = ["Products"];
+
+    let schemas = match spec
+        .get_mut("components")
+        .and_then(|c| c.get_mut("schemas"))
+    {
+        Some(serde_json::Value::Object(s)) => s,
+        _ => return,
+    };
+
+    for name in PERMISSIVE {
+        if let Some(serde_json::Value::Object(schema)) = schemas.get_mut(name) {
+            schema.remove("enum");
+            schema.insert(
+                "type".to_string(),
+                serde_json::Value::String("string".to_string()),
+            );
+        }
+    }
 }
 
 /// Rename non-standard JSON content types to `application/json` and drop

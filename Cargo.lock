@@ -496,6 +496,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdp-institution-catalog"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "csv",
+ "hocon",
+ "serde",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "bdp-integration"
 version = "0.1.0"
 dependencies = [
@@ -609,6 +620,7 @@ dependencies = [
  "base64 0.22.1",
  "bdp-core",
  "bdp-grpc",
+ "bdp-institution-catalog",
  "bdp-integration",
  "bdp-kv-store",
  "bdp-kv-store-inmemory",
@@ -622,6 +634,7 @@ dependencies = [
  "bincode",
  "chrono",
  "clap",
+ "csv",
  "futures",
  "hex",
  "hmac",
@@ -821,6 +834,7 @@ dependencies = [
  "base64 0.22.1",
  "bdp-core",
  "bdp-grpc",
+ "bdp-institution-catalog",
  "bdp-kv-store",
  "bdp-kv-store-inmemory",
  "bdp-kv-store-sql",
