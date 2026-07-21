@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.13.1 - 2026-07-21
+#### Bug Fixes
+- (**plaid**) map INVALID_REQUEST errors to InvalidRequest domain error - (8d7b195) - Eduard Ruzsa
+
+- - -
+
 ## v1.13.0 - 2026-07-14
 #### Features
 - (**teller**) preselect institution in hosted Connect page - (f7a5b6f) - Eduard Ruzsa
