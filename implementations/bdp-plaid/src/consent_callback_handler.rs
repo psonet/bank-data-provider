@@ -482,7 +482,7 @@ mod tests {
     ) -> ConsentRecord<PlaidProviderData> {
         ConsentRecord {
             consent_id: consent_id.to_string(),
-            bank_id: bic.unwrap_or("UNKNOWN").to_string(),
+            institution_id: bic.unwrap_or("UNKNOWN").to_string(),
             installation_id: "inst-1".to_string(),
             provider_data: PlaidProviderData {
                 access_token: None,

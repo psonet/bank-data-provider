@@ -7,7 +7,7 @@
 //!
 //! Representation decisions (see design discussion):
 //! - timestamps → `int64` epoch **milliseconds**
-//! - `consent_id` / `installation_id` / `bank_id` → `string`
+//! - `consent_id` / `installation_id` / `institution_id` → `string`
 //! - `provider_data` → opaque `bytes` (each provider serializes its own `D`;
 //!   here it round-trips through bincode and is never interpreted by the store)
 //! - durations → `int64` **seconds**
@@ -40,7 +40,7 @@ pub struct ConsentRecordProto {
     #[prost(string, tag = "2")]
     pub installation_id: String,
     #[prost(string, tag = "3")]
-    pub bank_id: String,
+    pub institution_id: String,
     #[prost(int64, tag = "4")]
     pub created_at_ms: i64,
     #[prost(int64, tag = "5")]
@@ -206,7 +206,7 @@ fn to_proto<D: serde::Serialize + Clone>(
     Ok(ConsentRecordProto {
         consent_id: r.consent_id.clone(),
         installation_id: r.installation_id.clone(),
-        bank_id: r.bank_id.clone(),
+        institution_id: r.institution_id.clone(),
         created_at_ms: r.created_at.timestamp_millis(),
         updated_at_ms: r.updated_at.timestamp_millis(),
         processing_version: processing_version_to_proto(r.processing_version) as i32,
@@ -228,7 +228,7 @@ fn from_proto<D: serde::de::DeserializeOwned + Clone>(
     Ok(ConsentRecord {
         consent_id: p.consent_id,
         installation_id: p.installation_id,
-        bank_id: p.bank_id,
+        institution_id: p.institution_id,
         created_at: ms_to_datetime(p.created_at_ms, "created_at")?,
         updated_at: ms_to_datetime(p.updated_at_ms, "updated_at")?,
         processing_version: processing_version_from_proto(p.processing_version)?,
@@ -473,7 +473,7 @@ mod tests {
     fn base(state: ConsentRecordState) -> ConsentRecord<Pd> {
         ConsentRecord {
             consent_id: "consent-abc-123".to_string(),
-            bank_id: "BCEELU21".to_string(),
+            institution_id: "BCEELU21".to_string(),
             installation_id: "install-opaque-99".to_string(),
             created_at: ts(1_700_000_000_000),
             updated_at: ts(1_700_000_500_000),
@@ -494,7 +494,7 @@ mod tests {
         let bytes = encode(&record).expect("encode");
         let back: ConsentRecord<Pd> = decode(&bytes).expect("decode");
         assert_eq!(record.consent_id, back.consent_id);
-        assert_eq!(record.bank_id, back.bank_id);
+        assert_eq!(record.institution_id, back.institution_id);
         assert_eq!(record.installation_id, back.installation_id);
         assert_eq!(record.created_at, back.created_at);
         assert_eq!(record.updated_at, back.updated_at);

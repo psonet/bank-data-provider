@@ -443,7 +443,7 @@ impl ConsentIntegration for YapilyIntegration {
         let entry = self.institution_mapping.resolve(bank_id).ok_or_else(|| {
             warn!(bank_id, "Bank ID not found in institution mapping");
             DomainError::BankNotSupported {
-                bank_id: bank_id.to_string(),
+                institution_id: bank_id.to_string(),
             }
         })?;
 
@@ -1596,7 +1596,7 @@ mod tests {
         // Verify the consent was persisted
         let stored: ConsentRecord<YapilyProviderData> =
             store.get_by_id(&result.consent_id).await.unwrap().unwrap();
-        assert_eq!(stored.bank_id, "bank-1");
+        assert_eq!(stored.institution_id, "bank-1");
         assert_eq!(stored.installation_id, "installation-1");
         assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
         assert_eq!(stored.provider_data.yapily_user_uuid, user_id);
@@ -1680,7 +1680,7 @@ mod tests {
         // Pre-populate a pending consent
         let existing = ConsentRecord {
             consent_id: "existing-consent".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -1728,7 +1728,7 @@ mod tests {
         // Pre-populate a pending consent with an expired authorization URL
         let existing = ConsentRecord {
             consent_id: "expired-pending".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -1790,10 +1790,10 @@ mod tests {
         let server = MockServer::start().await;
         let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
 
-        // Pre-populate an expired consent for the same (installation_id, bank_id)
+        // Pre-populate an expired consent for the same (installation_id, institution_id)
         let existing = ConsentRecord {
             consent_id: "old-expired".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -1853,7 +1853,7 @@ mod tests {
 
         let record = ConsentRecord {
             consent_id: "test-consent-1".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -1886,7 +1886,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(info.consent_id, "test-consent-1");
-        assert_eq!(info.bank_id, "bank-1");
+        assert_eq!(info.institution_id, "bank-1");
         assert_eq!(info.status, bdp_core::consent::ConsentStatus::Active);
     }
 
@@ -1953,7 +1953,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info.status, bdp_core::consent::ConsentStatus::Active);
-        assert_eq!(info.bank_id, "bank-1");
+        assert_eq!(info.institution_id, "bank-1");
         assert_eq!(info.installation_id, "installation-1");
 
         // Step 4: Verify the consent token is stored in provider data
@@ -1975,7 +1975,7 @@ mod tests {
         // Save an authorized consent with a consent token
         let record = ConsentRecord {
             consent_id: "token-consent".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -2020,7 +2020,7 @@ mod tests {
         // Save a pending consent without token
         let record = ConsentRecord {
             consent_id: "pending-consent".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -2637,7 +2637,7 @@ mod tests {
         // Pre-populate an authorized consent
         let record = ConsentRecord {
             consent_id: "test-revoke-1".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -2685,7 +2685,7 @@ mod tests {
 
         let record = ConsentRecord {
             consent_id: "test-revoke-2".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -2738,7 +2738,7 @@ mod tests {
         // token but never populated the consent_id)
         let record = ConsentRecord {
             consent_id: "test-revoke-3".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -2799,7 +2799,7 @@ mod tests {
         // (callback stored the token but not the consent_id)
         let record = ConsentRecord {
             consent_id: "test-revoke-resolve".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -2858,7 +2858,7 @@ mod tests {
         // Consent with neither consent_request_id nor consent_id
         let record = ConsentRecord {
             consent_id: "test-revoke-no-ids".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -2910,7 +2910,7 @@ mod tests {
 
         let record = ConsentRecord {
             consent_id: "test-revoke-4".to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {
@@ -3011,7 +3011,7 @@ mod tests {
     ) -> ConsentRecord<YapilyProviderData> {
         ConsentRecord {
             consent_id: consent_id.to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "installation-1".to_string(),
             redirect_url: "https://example.com".parse().unwrap(),
             provider_data: YapilyProviderData {

@@ -89,7 +89,7 @@ mod tests {
         impl ConsentOperations for ConsentOps {
             fn initialize_consent(
                 &self,
-                bank_id: &str,
+                institution_id: &str,
                 installation_id: &str,
                 redirect_url: &str,
                 locale: &str,

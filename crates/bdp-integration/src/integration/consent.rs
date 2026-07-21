@@ -34,7 +34,7 @@ pub trait ConsentIntegration: Send + Sync {
     /// Create a new consent at the bank/aggregator.
     fn initialize(
         &self,
-        bank_id: &str,
+        institution_id: &str,
         installation_id: &str,
         redirect_url: &str,
         locale: &str,
@@ -117,8 +117,8 @@ pub trait ConsentIntegration: Send + Sync {
 
     /// Resolve the bank identifier value for a given consent and account.
     ///
-    /// `bank_id` is the SRA bank identifier (config key, e.g. the BIC for
-    /// Yapily). Providers use this plus provider data to determine the value.
+    /// `institution_id` is the institution the consent was initialized with.
+    /// Providers use this plus provider data to determine the value.
     /// This may involve calling the provider API (e.g. loading account
     /// details to extract IBAN and derive BIC).
     ///
@@ -129,7 +129,7 @@ pub trait ConsentIntegration: Send + Sync {
     fn resolve_bank_identifier(
         &self,
         _provider_data: &Self::ProviderData,
-        _bank_id: &str,
+        _institution_id: &str,
         _account_id: &str,
     ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send {
         std::future::ready(Ok(None))

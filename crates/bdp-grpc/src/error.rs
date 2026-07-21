@@ -46,25 +46,25 @@ pub trait ProtoTypeUrl {
 
 pub fn domain_error_to_status(err: DomainError) -> Status {
     match err {
-        DomainError::BankNotSupported { bank_id } => build_status_typed(
+        DomainError::BankNotSupported { institution_id } => build_status_typed(
             Code::InvalidArgument,
-            &format!("Bank not supported: {bank_id}"),
+            &format!("Bank not supported: {institution_id}"),
             &BankNotSupportedError {
-                bank_id: FastStr::from(bank_id),
+                bank_id: FastStr::from(institution_id),
                 ..Default::default()
             },
         ),
         DomainError::PendingConsentExists {
             installation_id,
-            bank_id,
+            institution_id,
         } => build_status_typed(
             Code::AlreadyExists,
             &format!(
-                "Pending consent already exists for installation {installation_id} and bank {bank_id}"
+                "Pending consent already exists for installation {installation_id} and institution {institution_id}"
             ),
             &PendingConsentExists {
                 installation_id: FastStr::from(installation_id),
-                bank_id: FastStr::from(bank_id),
+                bank_id: FastStr::from(institution_id),
                 ..Default::default()
             },
         ),
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn test_bank_not_supported_maps_to_invalid_argument() {
         let err = DomainError::BankNotSupported {
-            bank_id: "BAD_BANK".into(),
+            institution_id: "BAD_BANK".into(),
         };
         let status = domain_error_to_status(err);
         assert_eq!(status.code(), Code::InvalidArgument);
@@ -256,7 +256,7 @@ mod tests {
     fn test_pending_consent_exists_maps_to_already_exists() {
         let err = DomainError::PendingConsentExists {
             installation_id: "inst-1".into(),
-            bank_id: "bank-1".into(),
+            institution_id: "bank-1".into(),
         };
         let status = domain_error_to_status(err);
         assert_eq!(status.code(), Code::AlreadyExists);

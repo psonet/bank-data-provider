@@ -496,7 +496,7 @@ mod tests {
     ) -> ConsentRecord<YapilyProviderData> {
         ConsentRecord {
             consent_id: consent_id.to_string(),
-            bank_id: "test-bank".to_string(),
+            institution_id: "test-bank".to_string(),
             installation_id: "inst-1".to_string(),
             provider_data: YapilyProviderData {
                 yapily_user_uuid: "yapily-uuid-1".to_string(),

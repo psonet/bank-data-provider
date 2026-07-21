@@ -48,10 +48,10 @@ pub trait ConsentStore<D: Clone + Send + Sync + Debug>: Send + Sync {
 
     /// Find a consent in `AwaitingAuthorization` status for the given
     /// installation and bank. Used to prevent duplicate pending consents.
-    fn find_pending_by_installation_and_bank(
+    fn find_pending_by_installation_and_institution(
         &self,
         installation_id: &str,
-        bank_id: &str,
+        institution_id: &str,
     ) -> impl Future<Output = Result<Option<ConsentRecord<D>>, DomainError>> + Send;
 
     /// Update an existing consent record.
@@ -177,7 +177,7 @@ fn record_to_consent_info<D: Clone>(record: &ConsentRecord<D>) -> ConsentInfo {
 
     ConsentInfo {
         consent_id: record.consent_id.clone(),
-        bank_id: record.bank_id.clone(),
+        institution_id: record.institution_id.clone(),
         installation_id: record.installation_id.clone(),
         status: record_status_to_domain(&record.state.status()),
         error_code,
@@ -201,17 +201,17 @@ where
 {
     async fn initialize_consent(
         &self,
-        bank_id: &str,
+        institution_id: &str,
         installation_id: &str,
         redirect_url: &str,
         locale: &str,
     ) -> Result<ConsentInitResult, DomainError> {
-        info!(bank_id, installation_id, "Initializing consent");
+        info!(institution_id, installation_id, "Initializing consent");
 
         // 1. Check for duplicate pending consent
         if let Some(mut pending) = self
             .store
-            .find_pending_by_installation_and_bank(installation_id, bank_id)
+            .find_pending_by_installation_and_institution(installation_id, institution_id)
             .await?
         {
             // If the authorization URL has expired (or was never set), the user
@@ -229,15 +229,18 @@ where
             };
 
             if !url_expired {
-                warn!(bank_id, installation_id, "Pending consent already exists");
+                warn!(
+                    institution_id,
+                    installation_id, "Pending consent already exists"
+                );
                 return Err(DomainError::PendingConsentExists {
                     installation_id: installation_id.to_string(),
-                    bank_id: bank_id.to_string(),
+                    institution_id: institution_id.to_string(),
                 });
             }
 
             info!(
-                bank_id,
+                institution_id,
                 installation_id,
                 expired_consent_id = %pending.consent_id,
                 "Pending consent has expired authorization URL, transitioning to Expired"
@@ -255,7 +258,7 @@ where
         // 2. Delegate to provider for bank API calls
         let (init_result, provider_data) = self
             .provider
-            .initialize(bank_id, installation_id, redirect_url, locale)
+            .initialize(institution_id, installation_id, redirect_url, locale)
             .await?;
 
         // 3. Persist the consent record
@@ -268,7 +271,7 @@ where
         })?;
         let record = ConsentRecord {
             consent_id: consent_id.clone(),
-            bank_id: bank_id.to_string(),
+            institution_id: institution_id.to_string(),
             installation_id: installation_id.to_string(),
             created_at: now,
             updated_at: now,
@@ -297,7 +300,10 @@ where
                 .await?;
         }
 
-        info!(consent_id, bank_id, installation_id, "Consent initialized");
+        info!(
+            consent_id,
+            institution_id, installation_id, "Consent initialized"
+        );
 
         Ok(init_result)
     }
@@ -599,7 +605,7 @@ where
 
         let value = match self
             .provider
-            .resolve_bank_identifier(&record.provider_data, &record.bank_id, account_id)
+            .resolve_bank_identifier(&record.provider_data, &record.institution_id, account_id)
             .await?
         {
             Some(v) => v,
@@ -845,7 +851,7 @@ mod tests {
 
         fn initialize(
             &self,
-            _bank_id: &str,
+            _institution_id: &str,
             _installation_id: &str,
             _redirect_url: &str,
             _locale: &str,
@@ -933,17 +939,17 @@ mod tests {
             Ok(records.iter().find(|r| r.consent_id == consent_id).cloned())
         }
 
-        async fn find_pending_by_installation_and_bank(
+        async fn find_pending_by_installation_and_institution(
             &self,
             installation_id: &str,
-            bank_id: &str,
+            institution_id: &str,
         ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
             let records = self.records.read().await;
             Ok(records
                 .iter()
                 .find(|r| {
                     r.installation_id == installation_id
-                        && r.bank_id == bank_id
+                        && r.institution_id == institution_id
                         && r.status() == ConsentRecordStatus::AwaitingAuthorization
                 })
                 .cloned())
@@ -1009,7 +1015,7 @@ mod tests {
     ) -> ConsentRecord<TestProviderData> {
         ConsentRecord {
             consent_id: consent_id.to_string(),
-            bank_id: "bank-1".to_string(),
+            institution_id: "bank-1".to_string(),
             installation_id: "install-1".to_string(),
             provider_data: TestProviderData {
                 token: Some("token-123".to_string()),
@@ -1362,7 +1368,7 @@ mod tests {
     fn test_record_to_consent_info_reauthorization_required() {
         let record = ConsentRecord {
             consent_id: "c-1".to_string(),
-            bank_id: "TESTBANK".to_string(),
+            institution_id: "TESTBANK".to_string(),
             installation_id: "inst-1".to_string(),
             provider_data: (),
             features: vec![],
@@ -1391,7 +1397,7 @@ mod tests {
         // gRPC ConsentIntegrationDetails.error_code is populated on refetch.
         let record = ConsentRecord {
             consent_id: "c-2".to_string(),
-            bank_id: "TESTBANK".to_string(),
+            institution_id: "TESTBANK".to_string(),
             installation_id: "inst-1".to_string(),
             provider_data: (),
             features: vec![],
@@ -1422,7 +1428,7 @@ mod tests {
 
             fn initialize(
                 &self,
-                bank_id: &str,
+                institution_id: &str,
                 installation_id: &str,
                 redirect_url: &str,
                 locale: &str,
@@ -1595,10 +1601,10 @@ mod tests {
             Ok(self.record.lock().expect("lock poisoned").clone())
         }
 
-        async fn find_pending_by_installation_and_bank(
+        async fn find_pending_by_installation_and_institution(
             &self,
             _installation_id: &str,
-            _bank_id: &str,
+            _institution_id: &str,
         ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
             if *self.has_pending.lock().expect("lock poisoned") {
                 Ok(self.record.lock().expect("lock poisoned").clone())
@@ -1686,7 +1692,7 @@ mod tests {
         };
         ConsentRecord {
             consent_id: "c-1".to_string(),
-            bank_id: "TESTBANK".to_string(),
+            institution_id: "TESTBANK".to_string(),
             installation_id: "inst-1".to_string(),
             provider_data: TestProviderData { token: None },
             features: vec![],
@@ -2173,7 +2179,7 @@ mod tests {
         let saved = store.saved.lock().expect("lock poisoned").clone().unwrap();
         assert_eq!(saved.consent_id, "c-new");
         assert_eq!(saved.status(), ConsentRecordStatus::AwaitingAuthorization);
-        assert_eq!(saved.bank_id, "TESTBANK");
+        assert_eq!(saved.institution_id, "TESTBANK");
         assert_eq!(saved.installation_id, "inst-1");
     }
 
@@ -2207,7 +2213,7 @@ mod tests {
     }
 
     /// Verifies that `initialize_consent` succeeds when an existing consent
-    /// for the same (installation_id, bank_id) is in a non-pending state.
+    /// for the same (installation_id, institution_id) is in a non-pending state.
     /// Only `AwaitingAuthorization` should block new consent creation.
     #[tokio::test]
     async fn test_initialize_consent_allowed_when_existing_consent_not_pending() {

@@ -218,7 +218,7 @@ where
         // does not match the bank the consent was created for.
         let expected = self
             .institution_mapping
-            .resolve(&record.bank_id)
+            .resolve(&record.institution_id)
             .map(|e| e.institution_id.clone());
         if let Some(expected_id) = expected {
             if first.institution.id != expected_id {
@@ -612,7 +612,7 @@ mod tests {
     fn pending_record(consent_id: &str) -> ConsentRecord<TellerProviderData> {
         ConsentRecord {
             consent_id: consent_id.to_string(),
-            bank_id: "my-bank".to_string(),
+            institution_id: "my-bank".to_string(),
             installation_id: "inst-1".to_string(),
             redirect_url: "https://app.example.com/done".parse().unwrap(),
             provider_data: TellerProviderData {

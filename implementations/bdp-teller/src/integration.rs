@@ -182,7 +182,7 @@ impl ConsentIntegration for TellerIntegration {
         let entry = self.institution_mapping.resolve(bank_id).ok_or_else(|| {
             warn!(bank_id, "Bank id not found in Teller institution mapping");
             DomainError::BankNotSupported {
-                bank_id: bank_id.to_string(),
+                institution_id: bank_id.to_string(),
             }
         })?;
 

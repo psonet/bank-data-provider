@@ -251,7 +251,7 @@ impl ConsentIntegration for PlaidIntegration {
                 && !institution_mapping.contains_bic(&bank_id)
             {
                 return Err(DomainError::BankNotSupported {
-                    bank_id: bank_id.clone(),
+                    institution_id: bank_id.clone(),
                 });
             }
 
@@ -1821,8 +1821,8 @@ mod tests {
 
         // Assert: BankNotSupported error
         match result {
-            Err(DomainError::BankNotSupported { bank_id }) => {
-                assert_eq!(bank_id, "BNPAFRPP");
+            Err(DomainError::BankNotSupported { institution_id }) => {
+                assert_eq!(institution_id, "BNPAFRPP");
             }
             other => panic!("expected BankNotSupported, got: {other:?}"),
         }

@@ -184,7 +184,7 @@ impl ConsentIntegration for MockIntegration {
     ) -> Result<(ConsentInitResult, MockProviderData), DomainError> {
         if !self.supported_banks.is_empty() && !self.supported_banks.iter().any(|b| b == bank_id) {
             return Err(DomainError::BankNotSupported {
-                bank_id: bank_id.to_string(),
+                institution_id: bank_id.to_string(),
             });
         }
 

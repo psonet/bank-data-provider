@@ -43,7 +43,7 @@ namespaces:
 | `consent_records` | `consent_id` bytes | bincode `ConsentRecord<D>` | Primary consent storage |
 | `pending_index` | `{installation_id}:{bank_id}` bytes | `consent_id` bytes | Fast lookup by installation + bank |
 
-The pending index enables efficient `find_pending_by_installation_and_bank`
+The pending index enables efficient `find_pending_by_installation_and_institution`
 without scanning all records. Stale index entries (pointing to non-pending
 consents) are cleaned up on read.
 

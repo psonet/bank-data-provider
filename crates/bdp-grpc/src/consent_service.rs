@@ -311,7 +311,7 @@ fn domain_consent_to_proto(info: &ConsentInfo) -> Consent {
 
     Consent {
         consent_id: info.consent_id.clone().into(),
-        bank_id: info.bank_id.clone().into(),
+        bank_id: info.institution_id.clone().into(),
         installation_id: info.installation_id.clone().into(),
         status: domain_status_to_proto(info.status),
         integration_details: Some(integration_details),
