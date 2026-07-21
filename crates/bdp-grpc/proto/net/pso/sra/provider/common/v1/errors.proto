@@ -136,7 +136,9 @@ message InvalidConsentStatus {
   // net.pso.sra.provider.consent.v1.ConsentStatus consent_status = 2;
 }
 
-// Error returned when provided bank_id is not supported by this provider.
+// No longer emitted: institution ids are caller-supplied and trusted, so
+// there is no provider-side support check. Retained for wire compatibility
+// with clients that still decode it.
 message BankNotSupportedError {
   option (server_error) = {
     error_code: OPERATION_ERROR_CODE_INVALID_INPUT

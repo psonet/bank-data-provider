@@ -289,7 +289,6 @@ async fn main() {
         config.effective_consent_url(),
         config.consent.clone(),
         config.bank_name.clone(),
-        config.supported_banks.clone(),
         Arc::clone(&metrics),
         url_signing_key,
     ));

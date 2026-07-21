@@ -40,9 +40,8 @@ use bdp_grpc::net::pso::sra::provider::common::v1::Locale;
 // Error detail types
 use bdp_grpc::error::ProtoTypeUrl;
 use bdp_grpc::net::pso::sra::provider::common::v1::{
-    BankNotSupportedError, ConsentFeatureNotSupportedError, ConsentNotFoundError,
-    InvalidConsentStatus, InvalidRequestError, OperationNotSupportedError, PendingConsentExists,
-    ReauthorizationRequired,
+    ConsentFeatureNotSupportedError, ConsentNotFoundError, InvalidConsentStatus,
+    InvalidRequestError, OperationNotSupportedError, PendingConsentExists, ReauthorizationRequired,
 };
 use pilota::pb::well_known_types::any::Any;
 
@@ -1144,11 +1143,6 @@ fn print_grpc_error(status: &volo_grpc::Status) {
         if let Ok(err) = ConsentNotFoundError::decode(value) {
             eprintln!("  Error:      ConsentNotFound");
             eprintln!("  Consent ID: {}", err.consent_id);
-        }
-    } else if type_url == BankNotSupportedError::type_url() {
-        if let Ok(err) = BankNotSupportedError::decode(value) {
-            eprintln!("  Error:   BankNotSupported");
-            eprintln!("  Bank ID: {}", err.bank_id);
         }
     } else if type_url == PendingConsentExists::type_url() {
         if let Ok(err) = PendingConsentExists::decode(value) {

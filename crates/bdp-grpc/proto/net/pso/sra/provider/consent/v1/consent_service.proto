@@ -14,12 +14,11 @@ option csharp_namespace = "Net.Pso.Sra.Provider.Consent.V1";
 option optimize_for = SPEED;
 
 service ConsentService {
-  // Initializes a new consent for a given bank and installation.
+  // Initializes a new consent for a given institution and installation.
   // Returns the consent ID and authorization URL for the user to complete.
   rpc InitializeConsent(InitializeConsentRequest) returns (InitializeConsentResponse) {
     option (net.pso.sra.provider.common.v1.method_errors) = {
       errors: [
-        { grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT, error_type: "net.pso.sra.provider.common.v1.BankNotSupportedError" },
         { grpc_code: GRPC_STATUS_CODE_ALREADY_EXISTS, error_type: "net.pso.sra.provider.common.v1.PendingConsentExists" },
         { grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT, error_type: "net.pso.sra.provider.common.v1.InvalidRequestError" }
       ]

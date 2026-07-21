@@ -22,9 +22,9 @@
 //! ```
 
 use crate::net::pso::sra::provider::common::v1::{
-    file_descriptor_proto_errors, BankNotSupportedError, ConsentFeatureNotSupportedError,
-    ConsentNotFoundError, InvalidConsentStatus, InvalidRequestError, OperationNotSupportedError,
-    PendingConsentExists, ReauthorizationRequired,
+    file_descriptor_proto_errors, ConsentFeatureNotSupportedError, ConsentNotFoundError,
+    InvalidConsentStatus, InvalidRequestError, OperationNotSupportedError, PendingConsentExists,
+    ReauthorizationRequired,
 };
 use bdp_core::integration::error::DomainError;
 use pilota::pb::well_known_types::any::Any;
@@ -46,14 +46,6 @@ pub trait ProtoTypeUrl {
 
 pub fn domain_error_to_status(err: DomainError) -> Status {
     match err {
-        DomainError::BankNotSupported { institution_id } => build_status_typed(
-            Code::InvalidArgument,
-            &format!("Bank not supported: {institution_id}"),
-            &BankNotSupportedError {
-                bank_id: FastStr::from(institution_id),
-                ..Default::default()
-            },
-        ),
         DomainError::PendingConsentExists {
             installation_id,
             institution_id,
@@ -180,7 +172,6 @@ macro_rules! impl_proto_type_url {
 
 impl_proto_type_url!(ConsentNotFoundError, file_descriptor_proto_errors);
 impl_proto_type_url!(InvalidConsentStatus, file_descriptor_proto_errors);
-impl_proto_type_url!(BankNotSupportedError, file_descriptor_proto_errors);
 impl_proto_type_url!(PendingConsentExists, file_descriptor_proto_errors);
 impl_proto_type_url!(InvalidRequestError, file_descriptor_proto_errors);
 impl_proto_type_url!(ReauthorizationRequired, file_descriptor_proto_errors);
@@ -242,15 +233,6 @@ mod tests {
     use super::*;
 
     // ── domain_error_to_status mapping tests ────────────────────────────
-
-    #[test]
-    fn test_bank_not_supported_maps_to_invalid_argument() {
-        let err = DomainError::BankNotSupported {
-            institution_id: "BAD_BANK".into(),
-        };
-        let status = domain_error_to_status(err);
-        assert_eq!(status.code(), Code::InvalidArgument);
-    }
 
     #[test]
     fn test_pending_consent_exists_maps_to_already_exists() {
@@ -382,10 +364,6 @@ mod tests {
         assert_eq!(
             InvalidConsentStatus::type_url(),
             "type.googleapis.com/net.pso.sra.provider.common.v1.InvalidConsentStatus"
-        );
-        assert_eq!(
-            BankNotSupportedError::type_url(),
-            "type.googleapis.com/net.pso.sra.provider.common.v1.BankNotSupportedError"
         );
         assert_eq!(
             PendingConsentExists::type_url(),
