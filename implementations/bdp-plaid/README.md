@@ -115,9 +115,16 @@ iid,brand,gids
 ins_122874,Banque Populaire,bic:CCBPFRPPDJN
 ```
 
+**Country groups.** `--country` accepts ISO 3166-1 alpha-2 codes plus two group
+aliases: `EU` (expands to Plaid's European coverage set — IE, FR, ES, NL, DE,
+IT, PL, DK, NO, SE, EE, LT, LV, PT, BE, AT, FI) and `UK` (→ `GB`). Since Plaid
+exposes no ABA/BIC for EU institutions, `--country EU` yields an empty catalog
+plus a full `--dropped-output` CSV to fill with BICs and feed back via
+`--override`.
+
 Flags: `--env` (`sandbox`/`development`/`production`, default `production`),
 `--base-url` (explicit URL, overrides `--env`), `--country` (repeatable,
-default `US`), `--product` (repeatable, default `auth transactions
+default `US`; accepts `EU`/`UK` groups), `--product` (repeatable, default `auth transactions
 transactions_refresh`; pass `--product ""` to disable product filtering),
 `--coverage-csv` (repeatable local CSV, overrides auto-download),
 `--no-coverage` (skip brand enrichment), `--override` (repeatable override CSV),

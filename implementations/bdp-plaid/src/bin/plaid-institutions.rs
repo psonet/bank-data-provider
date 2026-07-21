@@ -75,8 +75,9 @@ const US_COVERAGE_URL: &str = "https://plaid.com/documents/us_institution_covera
 /// Plaid's downloadable Europe institution coverage CSV.
 const EU_COVERAGE_URL: &str = "https://plaid.com/documents/eu_institution_coverage.csv";
 
-/// Country codes covered by the Europe coverage CSV.
-const EU_COVERAGE_COUNTRIES: [&str; 17] = [
+/// ISO codes the `EU` `--country` group expands to — also the set covered by
+/// Plaid's Europe coverage CSV. GB is intentionally excluded (use `UK`/`GB`).
+const EU_COUNTRIES: [&str; 17] = [
     "IE", "FR", "ES", "NL", "DE", "IT", "PL", "DK", "NO", "SE", "EE", "LT", "LV", "PT", "BE", "AT",
     "FI",
 ];
@@ -89,7 +90,9 @@ struct Cli {
     #[command(flatten)]
     common: CommonArgs,
 
-    /// ISO 3166-1 alpha-2 country code to include. Repeat for multiple.
+    /// Country to include. An ISO 3166-1 alpha-2 code, or a group alias:
+    /// `EU` (expands to Plaid's European coverage set) or `UK` (→ `GB`).
+    /// Repeat for multiple.
     #[arg(long = "country", default_values_t = [String::from("US")])]
     countries: Vec<String>,
 
@@ -132,7 +135,9 @@ async fn main() {
         .unwrap_or_else(|| cli.env.base_url().to_string());
 
     let client = PlaidClient::new(&base_url, &cli.common.client_id, &cli.common.secret);
-    let country_refs: Vec<&str> = cli.countries.iter().map(String::as_str).collect();
+    // Expand group aliases (EU, UK) into concrete ISO codes.
+    let countries = expand_countries(&cli.countries);
+    let country_refs: Vec<&str> = countries.iter().map(String::as_str).collect();
     // A single `--product ""` disables filtering.
     let product_refs: Vec<&str> = cli
         .products
@@ -142,8 +147,7 @@ async fn main() {
         .collect();
 
     eprintln!(
-        "Fetching institutions from Plaid ({base_url}) for {:?}, products {:?}...",
-        cli.countries, product_refs,
+        "Fetching institutions from Plaid ({base_url}) for {countries:?}, products {product_refs:?}...",
     );
 
     let mut institutions: Vec<PlaidInstitution> = Vec::new();
@@ -178,7 +182,7 @@ async fn main() {
     let brands = if cli.no_coverage {
         HashMap::new()
     } else if cli.coverage_csv.is_empty() {
-        download_brands(&coverage_urls_for(&cli.countries)).await
+        download_brands(&coverage_urls_for(&countries)).await
     } else {
         load_brands_from_files(&cli.coverage_csv)
     };
@@ -293,13 +297,25 @@ fn coverage_urls_for(countries: &[String]) -> Vec<&'static str> {
     if countries.iter().any(|c| c == "US") {
         urls.push(US_COVERAGE_URL);
     }
-    if countries
-        .iter()
-        .any(|c| EU_COVERAGE_COUNTRIES.contains(&c.as_str()))
-    {
+    if countries.iter().any(|c| EU_COUNTRIES.contains(&c.as_str())) {
         urls.push(EU_COVERAGE_URL);
     }
     urls
+}
+
+/// Expand `--country` group aliases into concrete ISO 3166-1 alpha-2 codes:
+/// `EU` → the [`EU_COUNTRIES`] set, `UK` → `GB`; any other value passes through.
+/// The result is de-duplicated and sorted.
+fn expand_countries(input: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in input {
+        match c.as_str() {
+            "EU" => out.extend(EU_COUNTRIES.iter().map(|s| (*s).to_string())),
+            "UK" => out.push("GB".to_string()),
+            other => out.push(other.to_string()),
+        }
+    }
+    unique_sorted(out)
 }
 
 /// Download coverage CSVs and merge brand names. A failure only warns.
@@ -401,6 +417,29 @@ mod tests {
             vec![US_COVERAGE_URL, EU_COVERAGE_URL],
         );
         assert!(coverage_urls_for(&[String::from("CA")]).is_empty());
+    }
+
+    #[test]
+    fn expands_country_groups() {
+        assert_eq!(expand_countries(&[String::from("US")]), vec!["US"]);
+        assert_eq!(expand_countries(&[String::from("UK")]), vec!["GB"]);
+
+        let eu = expand_countries(&[String::from("EU")]);
+        assert_eq!(eu.len(), EU_COUNTRIES.len());
+        assert!(eu.contains(&"DE".to_string()) && eu.contains(&"FR".to_string()));
+        assert!(
+            !eu.contains(&"GB".to_string()),
+            "GB is not part of the EU group"
+        );
+
+        // Group + duplicates collapse to a unique, sorted set.
+        assert_eq!(
+            expand_countries(&[String::from("US"), String::from("US"), String::from("UK")]),
+            vec!["GB", "US"],
+        );
+        // EU group is expanded even when combined with US.
+        let mixed = expand_countries(&[String::from("US"), String::from("EU")]);
+        assert!(mixed.contains(&"US".to_string()) && mixed.contains(&"DE".to_string()));
     }
 
     #[test]
