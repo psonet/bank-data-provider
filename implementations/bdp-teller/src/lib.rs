@@ -21,9 +21,7 @@ use cursor::CursorState;
 
 pub use client::TellerClient;
 pub use consent_callback_handler::{connect_router, TellerConnectHandler};
-pub use integration::{
-    InstitutionEntry, InstitutionMapping, TellerIntegration, TellerProviderData,
-};
+pub use integration::{TellerIntegration, TellerProviderData};
 pub use webhook::{webhook_router, TellerWebhookHandler};
 
 use bdp_core::integration::{

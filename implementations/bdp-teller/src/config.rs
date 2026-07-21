@@ -13,8 +13,6 @@ use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
-use crate::integration::InstitutionEntry;
-
 /// Store backend selection: in-memory (default) or SQL (Postgres-backed).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
@@ -168,10 +166,6 @@ pub struct TellerConfig {
     /// required by the shared orchestrator).
     #[serde(default)]
     pub consent: ConsentConfig,
-
-    /// Maps SRA bank ids to Teller institution entries.
-    #[serde(default)]
-    pub institution_mapping: HashMap<String, InstitutionEntry>,
 
     /// Bank identifier scheme. Teller is US-only, so this defaults to `aba`.
     #[serde(default = "default_bank_identifier_scheme")]
@@ -450,7 +444,6 @@ impl std::fmt::Debug for TellerConfig {
                 "authorization_url_ttl_secs",
                 &self.authorization_url_ttl_secs,
             )
-            .field("institution_mapping", &self.institution_mapping)
             .field("bank_identifier_scheme", &self.bank_identifier_scheme)
             .finish()
     }
@@ -480,9 +473,6 @@ mod tests {
                 service_endpoint = "teller:50051"
                 consent_price = 0.20
                 connect_base_url = "https://example.com"
-                institution_mapping {
-                    "my-bank" { institution_id = "chase", name = "Chase" }
-                }
             }
         "#
     }
@@ -501,9 +491,6 @@ mod tests {
         assert_eq!(c.commitment.retention_days, 21);
         assert_eq!(c.bank_identifier_scheme, BankIdentifierScheme::Aba);
         assert_eq!(c.authorization_url_ttl_secs, 1800);
-        assert_eq!(c.institution_mapping.len(), 1);
-        let bank = c.institution_mapping.get("my-bank").unwrap();
-        assert_eq!(bank.institution_id, "chase");
     }
 
     #[test]
