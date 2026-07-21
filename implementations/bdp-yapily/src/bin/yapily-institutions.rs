@@ -33,7 +33,8 @@ use std::fs;
 
 use bdp_institution_catalog::cli::CommonArgs;
 use bdp_institution_catalog::{
-    apply_overrides, format_hocon, parse_override_csv, unique_sorted, Override, Record,
+    apply_overrides, format_hocon, format_override_csv, parse_override_csv, unique_sorted,
+    Override, Record,
 };
 use bdp_yapily::YapilyClient;
 use clap::Parser;
@@ -117,12 +118,27 @@ async fn main() {
         );
     }
 
-    records.retain(|r| !r.gids.is_empty());
+    // Partition into kept (has a gid) and dropped (no gid). Overrides have
+    // already run, so only genuinely gid-less banks drop out.
+    let (mut records, mut dropped): (Vec<Record>, Vec<Record>) =
+        records.into_iter().partition(|r| !r.gids.is_empty());
     eprintln!(
         "{fetched} institutions fetched; dropped {} with no gid, keeping {}.",
-        fetched - records.len(),
+        dropped.len(),
         records.len(),
     );
+
+    // Optionally write the dropped (no-gid) institutions as an override-ready CSV.
+    if let Some(path) = &cli.common.dropped_output {
+        dropped.sort_by(|a, b| a.iid.cmp(&b.iid));
+        let csv = format_override_csv(&dropped);
+        fs::write(path, &csv).unwrap_or_else(|e| {
+            eprintln!("Failed to write {path}: {e}");
+            std::process::exit(1);
+        });
+        eprintln!("Wrote {} no-gid institutions to {path}", dropped.len());
+    }
+
     if records.is_empty() {
         eprintln!("No institutions with a gid remain.");
         std::process::exit(0);

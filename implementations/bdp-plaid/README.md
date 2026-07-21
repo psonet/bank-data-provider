@@ -121,6 +121,7 @@ default `US`), `--product` (repeatable, default `auth transactions
 transactions_refresh`; pass `--product ""` to disable product filtering),
 `--coverage-csv` (repeatable local CSV, overrides auto-download),
 `--no-coverage` (skip brand enrichment), `--override` (repeatable override CSV),
+`--dropped-output` (write no-gid institutions as an override-ready CSV),
 `--page-size` (1..=500, default 500), `--output` (omit to write to stdout).
 
 ## Cursor Design

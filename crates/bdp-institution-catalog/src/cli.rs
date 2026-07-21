@@ -32,4 +32,10 @@ pub struct CommonArgs {
     /// Output file path. When omitted, the catalog is written to stdout.
     #[arg(long, short)]
     pub output: Option<String>,
+
+    /// Write institutions that end up with **no** `gids` to this CSV, in
+    /// override format (`iid,c,name,brand,gids`). Fill in the `gids` column and
+    /// feed it back via `--override`. Skipped when omitted.
+    #[arg(long, value_name = "FILE")]
+    pub dropped_output: Option<String>,
 }

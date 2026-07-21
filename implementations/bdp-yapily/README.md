@@ -114,9 +114,16 @@ keyed by institution id (`iid`/`institution_id`) whose columns (`c`, `name`,
 `gids` are `;`-separated; unrecognized columns ignored). The "must have a gid"
 filter runs after the merge, so an override supplying `gids` rescues a record.
 
+**Dropped institutions (`--dropped-output`).** Institutions that end up with no
+`gids` (e.g. no valid BIC) are dropped from the catalog. Pass
+`--dropped-output FILE` to write them as an override-ready CSV
+(`iid,c,name,brand,gids`); fill in the `gids` column and feed the file back via
+`--override` to include them.
+
 Flags: `--client-id`, `--secret`, `--base-url` (default
-`https://api.yapily.com`), `--override` (repeatable override CSV), `--output`
-(omit to write to stdout).
+`https://api.yapily.com`), `--override` (repeatable override CSV),
+`--dropped-output` (no-gid institutions as an override CSV), `--output` (omit to
+write to stdout).
 
 ## Dependencies
 

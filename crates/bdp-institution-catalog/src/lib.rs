@@ -200,6 +200,47 @@ fn string_array(items: &[String]) -> String {
     format!("[{inner}]")
 }
 
+/// Render records as an override-ready CSV (`iid,c,name,brand,gids`).
+///
+/// Intended for the institutions that ended up with no `gids`: fill the `gids`
+/// column (e.g. `bic:XXX;bic:YYY`) and feed the file back via `--override`. The
+/// leading `#` comment is skipped by [`parse_override_csv`], so the output
+/// round-trips as an override input unchanged.
+pub fn format_override_csv(records: &[Record]) -> String {
+    let mut out = String::from(
+        "# Institutions with no gid. Fill the `gids` column (e.g. bic:XXX;bic:YYY), \
+         then pass this file via --override.\n",
+    );
+    out.push_str("iid,c,name,brand,gids\n");
+    for r in records {
+        let fields = [
+            r.iid.clone(),
+            r.countries.join(";"),
+            r.name.clone(),
+            r.brand.clone().unwrap_or_default(),
+            r.gids.join(";"),
+        ];
+        let row = fields
+            .iter()
+            .map(|f| csv_field(f))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&row);
+        out.push('\n');
+    }
+    out
+}
+
+/// Escape a CSV field per RFC 4180: quote it (doubling inner quotes) when it
+/// contains a comma, quote, or newline.
+fn csv_field(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +364,31 @@ mod tests {
         assert_eq!(root.institutions[0].gids, vec!["aba:261170371"]);
         assert_eq!(root.institutions[1].name, r#"Chase "Bank""#);
         assert_eq!(root.institutions[1].brand, None);
+    }
+
+    #[test]
+    fn override_csv_escapes_and_round_trips() {
+        // A dropped record: no gids, name with a comma and quotes.
+        let dropped = vec![rec(
+            "no-bic",
+            &["GB", "IE"],
+            r#"Bank, "X" Ltd"#,
+            Some("Brand"),
+            &[],
+        )];
+        let csv = format_override_csv(&dropped);
+
+        // Feeds straight back into the override parser (leading `#` skipped).
+        let mut map = HashMap::new();
+        parse_override_csv(csv.as_bytes(), &mut map).expect("override CSV must round-trip");
+        let o = map.get("no-bic").expect("row present");
+        assert_eq!(
+            o.name.as_deref(),
+            Some(r#"Bank, "X" Ltd"#),
+            "comma/quote escaping"
+        );
+        assert_eq!(o.countries, Some(vec!["GB".to_string(), "IE".to_string()]));
+        assert_eq!(o.brand.as_deref(), Some("Brand"));
+        assert!(o.gids.is_none(), "empty gids column yields no override");
     }
 }
