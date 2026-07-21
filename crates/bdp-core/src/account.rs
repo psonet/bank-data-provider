@@ -90,6 +90,7 @@ mod tests {
             fn initialize_consent(
                 &self,
                 institution_id: &str,
+                country_code: &str,
                 installation_id: &str,
                 redirect_url: &str,
                 locale: &str,

@@ -172,6 +172,7 @@ impl ConsentIntegration for TellerIntegration {
     async fn initialize(
         &self,
         bank_id: &str,
+        _country_code: &str,
         _installation_id: &str,
         _redirect_url: &str,
         _locale: &str,
@@ -776,7 +777,7 @@ mod tests {
     async fn initialize_returns_connect_url_and_provider_data() {
         let integ = make_integration("https://api.example.com");
         let (res, data) = integ
-            .initialize("my-bank", "inst-1", "https://app/redir", "en")
+            .initialize("my-bank", "US", "inst-1", "https://app/redir", "en")
             .await
             .unwrap();
         assert!(res
@@ -794,7 +795,7 @@ mod tests {
     async fn initialize_rejects_unknown_bank() {
         let integ = make_integration("https://api.example.com");
         let err = integ
-            .initialize("nope", "inst-1", "https://app", "en")
+            .initialize("nope", "US", "inst-1", "https://app", "en")
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::BankNotSupported { .. }));

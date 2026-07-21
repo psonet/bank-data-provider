@@ -35,6 +35,9 @@ tracing.workspace = true
 # Error handling
 anyhow.workspace = true
 
+[dev-dependencies]
+mockall.workspace = true
+
 [build-dependencies]
 # gRPC code generation
 volo-build.workspace = true

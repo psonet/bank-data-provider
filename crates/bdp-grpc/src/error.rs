@@ -64,7 +64,7 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
             ),
             &PendingConsentExists {
                 installation_id: FastStr::from(installation_id),
-                bank_id: FastStr::from(institution_id),
+                institution_id: FastStr::from(institution_id),
                 ..Default::default()
             },
         ),

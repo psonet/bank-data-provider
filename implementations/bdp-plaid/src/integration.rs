@@ -228,6 +228,7 @@ impl ConsentIntegration for PlaidIntegration {
     fn initialize(
         &self,
         bank_id: &str,
+        _country_code: &str,
         installation_id: &str,
         redirect_url: &str,
         locale: &str,
@@ -1728,7 +1729,13 @@ mod tests {
 
         // Act: initialize consent for a mapped BIC
         let result = integration
-            .initialize("DEUTDEFF", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "DEUTDEFF",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await;
 
         // Assert: the call succeeds (no INVALID_INSTITUTION error)
@@ -1816,7 +1823,13 @@ mod tests {
 
         // Act: try to initialize with a BIC not in the mapping
         let result = integration
-            .initialize("BNPAFRPP", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "BNPAFRPP",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await;
 
         // Assert: BankNotSupported error
@@ -1881,7 +1894,13 @@ mod tests {
         );
 
         let (init_result, _) = integration
-            .initialize("SOME_BIC", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "SOME_BIC",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await
             .unwrap();
 
@@ -1944,7 +1963,13 @@ mod tests {
         );
 
         let (init_result, _) = integration
-            .initialize("SOME_BIC", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "SOME_BIC",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await
             .unwrap();
 
@@ -3749,7 +3774,13 @@ mod tests {
         );
 
         integration
-            .initialize("DEUTDEFF", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "DEUTDEFF",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await
             .expect("initialize must succeed for EU jurisdiction");
 
@@ -3796,7 +3827,13 @@ mod tests {
         let expected = integration.config.bank_identifier_scheme();
 
         let (init_result, _data) = integration
-            .initialize("ANY_BIC", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "ANY_BIC",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await
             .expect("initialize must succeed");
 

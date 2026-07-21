@@ -91,14 +91,19 @@ service ConsentService {
 }
 
 message InitializeConsentRequest {
-  // sra bank ID.
-  string bank_id = 1;
+  reserved 1;
+  reserved "bank_id";
   // Installation identifier — opaque ID segregating consents per app installation.
   string installation_id = 2;
   // Locale.
   net.pso.sra.provider.common.v1.Locale locale = 3;
   // Redirect URL.
   string redirect_url = 4;
+  // Provider-native institution identifier. Forwarded to the provider
+  // verbatim; the caller is responsible for its validity.
+  string institution_id = 5;
+  // ISO 3166-1 alpha-2 country code of the institution.
+  string country_code = 6;
 }
 
 message InitializeConsentResponse {

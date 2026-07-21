@@ -539,10 +539,11 @@ impl<D: Clone> ConsentRecord<D> {
 // ── ConsentOperations trait ─────────────────────────────────────────────────
 
 pub trait ConsentOperations: Send + Sync {
-    /// Initialize a new consent for the given bank and installation.
+    /// Initialize a new consent for the given institution and installation.
     fn initialize_consent(
         &self,
         institution_id: &str,
+        country_code: &str,
         installation_id: &str,
         redirect_url: &str,
         locale: &str,

@@ -53,15 +53,20 @@ where
     ) -> Result<Response<InitializeConsentResponse>, Status> {
         let req = req.into_inner();
         info!(
-            bank_id = %req.bank_id,
+            institution_id = %req.institution_id,
             installation_id = %req.installation_id,
             "gRPC InitializeConsent",
         );
 
         // Request validation (gRPC layer responsibility)
-        if req.bank_id.is_empty() {
+        if req.institution_id.is_empty() {
             return Err(domain_error_to_status(DomainError::InvalidRequest {
-                message: "bank_id is required".into(),
+                message: "institution_id is required".into(),
+            }));
+        }
+        if req.country_code.is_empty() {
+            return Err(domain_error_to_status(DomainError::InvalidRequest {
+                message: "country_code is required".into(),
             }));
         }
         if req.installation_id.is_empty() {
@@ -85,7 +90,8 @@ where
         let result = self
             .consent_service
             .initialize_consent(
-                req.bank_id.as_str(),
+                req.institution_id.as_str(),
+                req.country_code.as_str(),
                 req.installation_id.as_str(),
                 req.redirect_url.as_str(),
                 &locale,
@@ -311,7 +317,7 @@ fn domain_consent_to_proto(info: &ConsentInfo) -> Consent {
 
     Consent {
         consent_id: info.consent_id.clone().into(),
-        bank_id: info.institution_id.clone().into(),
+        institution_id: info.institution_id.clone().into(),
         installation_id: info.installation_id.clone().into(),
         status: domain_status_to_proto(info.status),
         integration_details: Some(integration_details),
@@ -346,5 +352,180 @@ fn proto_locale_to_str(locale: crate::net::pso::sra::provider::common::v1::Local
         Locale::LOCALE_ITALIAN => "it".to_string(),
         Locale::LOCALE_SPANISH => "es".to_string(),
         _ => "unspecified".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::pso::sra::provider::consent::v1::ConsentService;
+    use bdp_core::consent::{
+        ConsentExtendResult, ConsentInitResult, ConsentRecoverResult, ConsentStatus,
+    };
+    use bdp_core::integration::bank_identifier::BankIdentifier;
+    use bdp_core::integration::processing_version::ProcessingVersion;
+    use std::future::Future;
+    use volo_grpc::Code;
+
+    mockall::mock! {
+        ConsentOps {}
+
+        impl ConsentOperations for ConsentOps {
+            fn initialize_consent(
+                &self,
+                institution_id: &str,
+                country_code: &str,
+                installation_id: &str,
+                redirect_url: &str,
+                locale: &str,
+            ) -> impl Future<Output = Result<ConsentInitResult, DomainError>> + Send;
+
+            fn get_consent(
+                &self,
+                consent_id: &str,
+                force_refresh: bool,
+            ) -> impl Future<Output = Result<ConsentInfo, DomainError>> + Send;
+
+            fn revoke_consent(
+                &self,
+                consent_id: &str,
+            ) -> impl Future<Output = Result<String, DomainError>> + Send;
+
+            fn recover_consent(
+                &self,
+                consent_id: &str,
+                locale: &str,
+            ) -> impl Future<Output = Result<ConsentRecoverResult, DomainError>> + Send;
+
+            fn extend_consent(
+                &self,
+                consent_id: &str,
+                user_confirmed_at: DateTime<Utc>,
+            ) -> impl Future<Output = Result<ConsentExtendResult, DomainError>> + Send;
+
+            fn get_auth_token(
+                &self,
+                consent_id: &str,
+            ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send;
+
+            fn get_bank_identifier(
+                &self,
+                consent_id: &str,
+                account_id: &str,
+            ) -> impl Future<Output = Result<Option<BankIdentifier>, DomainError>> + Send;
+
+            fn get_processing_version(
+                &self,
+                consent_id: &str,
+            ) -> impl Future<Output = Result<ProcessingVersion, DomainError>> + Send;
+
+            fn delete_consent(
+                &self,
+                consent_id: &str,
+            ) -> impl Future<Output = Result<String, DomainError>> + Send;
+        }
+    }
+
+    fn valid_init_request() -> InitializeConsentRequest {
+        InitializeConsentRequest {
+            institution_id: "ins_42".into(),
+            country_code: "GB".into(),
+            installation_id: "inst-1".into(),
+            redirect_url: "https://app.example.com/callback".into(),
+            ..Default::default()
+        }
+    }
+
+    fn init_result(consent_id: &str) -> ConsentInitResult {
+        ConsentInitResult {
+            consent_id: consent_id.to_string(),
+            authorization_url: "https://auth.example.com/flow".to_string(),
+            authorization_url_expires_at: None,
+            features: vec![],
+            provider_ref: None,
+            processing_version: ProcessingVersion::current(),
+            bank_identifier_scheme: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_consent_rejects_empty_institution_id() {
+        let api = ConsentServiceGrpcApi::new(Arc::new(MockConsentOps::new()));
+        let req = InitializeConsentRequest {
+            institution_id: "".into(),
+            ..valid_init_request()
+        };
+
+        let status = api.initialize_consent(Request::new(req)).await.unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("institution_id"));
+    }
+
+    #[tokio::test]
+    async fn initialize_consent_rejects_empty_country_code() {
+        let api = ConsentServiceGrpcApi::new(Arc::new(MockConsentOps::new()));
+        let req = InitializeConsentRequest {
+            country_code: "".into(),
+            ..valid_init_request()
+        };
+
+        let status = api.initialize_consent(Request::new(req)).await.unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("country_code"));
+    }
+
+    #[tokio::test]
+    async fn initialize_consent_passes_institution_and_country_to_service() {
+        let mut ops = MockConsentOps::new();
+        ops.expect_initialize_consent()
+            .withf(|institution_id, country_code, installation_id, _, _| {
+                institution_id == "ins_42" && country_code == "GB" && installation_id == "inst-1"
+            })
+            .times(1)
+            .returning(|_, _, _, _, _| Box::pin(async { Ok(init_result("c-1")) }));
+
+        let api = ConsentServiceGrpcApi::new(Arc::new(ops));
+        let resp = api
+            .initialize_consent(Request::new(valid_init_request()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.consent_id, "c-1");
+    }
+
+    #[tokio::test]
+    async fn get_consent_maps_institution_id() {
+        let mut ops = MockConsentOps::new();
+        ops.expect_get_consent().returning(|_, _| {
+            Box::pin(async {
+                Ok(ConsentInfo {
+                    consent_id: "c-1".to_string(),
+                    institution_id: "ins_42".to_string(),
+                    installation_id: "inst-1".to_string(),
+                    status: ConsentStatus::Active,
+                    error_code: None,
+                    error_detail: None,
+                    last_successful_transactions_update: None,
+                    last_failed_transactions_update: None,
+                    redirect_url: "https://app.example.com/callback".to_string(),
+                    features: vec![],
+                    expires_at: None,
+                    bank_identifier_scheme: None,
+                })
+            })
+        });
+
+        let api = ConsentServiceGrpcApi::new(Arc::new(ops));
+        let req = GetConsentRequest {
+            consent_id: "c-1".into(),
+            force_refresh: false,
+            ..Default::default()
+        };
+        let resp = api
+            .get_consent(Request::new(req))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.consent.unwrap().institution_id, "ins_42");
     }
 }

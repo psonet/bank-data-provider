@@ -178,6 +178,7 @@ impl ConsentIntegration for MockIntegration {
     async fn initialize(
         &self,
         bank_id: &str,
+        _country_code: &str,
         _installation_id: &str,
         _redirect_url: &str,
         _locale: &str,

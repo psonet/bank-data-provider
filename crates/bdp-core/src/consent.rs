@@ -202,6 +202,7 @@ where
     async fn initialize_consent(
         &self,
         institution_id: &str,
+        country_code: &str,
         installation_id: &str,
         redirect_url: &str,
         locale: &str,
@@ -258,7 +259,13 @@ where
         // 2. Delegate to provider for bank API calls
         let (init_result, provider_data) = self
             .provider
-            .initialize(institution_id, installation_id, redirect_url, locale)
+            .initialize(
+                institution_id,
+                country_code,
+                installation_id,
+                redirect_url,
+                locale,
+            )
             .await?;
 
         // 3. Persist the consent record
@@ -852,6 +859,7 @@ mod tests {
         fn initialize(
             &self,
             _institution_id: &str,
+            _country_code: &str,
             _installation_id: &str,
             _redirect_url: &str,
             _locale: &str,
@@ -1157,6 +1165,7 @@ mod tests {
                 _: &str,
                 _: &str,
                 _: &str,
+                _: &str,
             ) -> impl Future<Output = Result<(ConsentInitResult, Self::ProviderData), DomainError>> + Send
             {
                 std::future::ready(Err(DomainError::Internal {
@@ -1429,6 +1438,7 @@ mod tests {
             fn initialize(
                 &self,
                 institution_id: &str,
+                country_code: &str,
                 installation_id: &str,
                 redirect_url: &str,
                 locale: &str,
@@ -1550,7 +1560,7 @@ mod tests {
         let mut mock = MockProvider::new();
         mock.expect_initialize()
             .times(1)
-            .returning(move |_, _, _, _| {
+            .returning(move |_, _, _, _, _| {
                 let r = result.clone();
                 let d = data.clone();
                 Box::pin(async move { Ok((r, d)) })
@@ -2168,7 +2178,7 @@ mod tests {
         );
 
         let result = service
-            .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+            .initialize_consent("TESTBANK", "US", "inst-1", "https://example.com", "en")
             .await
             .unwrap();
 
@@ -2201,7 +2211,7 @@ mod tests {
             ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
 
         let err = service
-            .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+            .initialize_consent("TESTBANK", "US", "inst-1", "https://example.com", "en")
             .await
             .unwrap_err();
 
@@ -2250,7 +2260,7 @@ mod tests {
             );
 
             let result = service
-                .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+                .initialize_consent("TESTBANK", "US", "inst-1", "https://example.com", "en")
                 .await;
             assert!(
                 result.is_ok(),
@@ -2295,7 +2305,7 @@ mod tests {
         );
 
         let result = service
-            .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+            .initialize_consent("TESTBANK", "US", "inst-1", "https://example.com", "en")
             .await;
         assert!(
             result.is_ok(),
@@ -2343,7 +2353,7 @@ mod tests {
         );
 
         let result = service
-            .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+            .initialize_consent("TESTBANK", "US", "inst-1", "https://example.com", "en")
             .await;
         assert!(
             result.is_ok(),
@@ -2374,7 +2384,7 @@ mod tests {
             ConsentServiceOrchestrator::new(provider, store, 300, Arc::new(Metrics::new()));
 
         let err = service
-            .initialize_consent("TESTBANK", "inst-1", "https://example.com", "en")
+            .initialize_consent("TESTBANK", "US", "inst-1", "https://example.com", "en")
             .await
             .unwrap_err();
         assert!(

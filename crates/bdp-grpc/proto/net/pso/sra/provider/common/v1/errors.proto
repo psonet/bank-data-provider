@@ -147,8 +147,11 @@ message BankNotSupportedError {
   string bank_id = 1;
 }
 
-// Error returned when there is another PENDING consent for the same installation_id and bank_id.
+// Error returned when there is another PENDING consent for the same installation_id and institution_id.
 message PendingConsentExists {
+  reserved 2;
+  reserved "bank_id";
+
   option (server_error) = {
     error_code: OPERATION_ERROR_CODE_CUSTOM
     is_retryable: false
@@ -156,7 +159,7 @@ message PendingConsentExists {
   };
 
   string installation_id = 1;
-  string bank_id = 2;
+  string institution_id = 3;
 }
 
 // Error returned when request parameters are invalid.

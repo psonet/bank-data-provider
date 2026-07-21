@@ -435,6 +435,7 @@ impl ConsentIntegration for YapilyIntegration {
     async fn initialize(
         &self,
         bank_id: &str,
+        _country_code: &str,
         installation_id: &str,
         _redirect_url: &str,
         _locale: &str,
@@ -1581,6 +1582,7 @@ mod tests {
         let result = consent_service
             .initialize_consent(
                 "bank-1",
+                "GB",
                 "installation-1",
                 "https://example.com/callback",
                 "",
@@ -1623,6 +1625,7 @@ mod tests {
         let result = consent_service
             .initialize_consent(
                 "bank-1",
+                "GB",
                 "installation-1",
                 "https://example.com/callback",
                 "",
@@ -1662,6 +1665,7 @@ mod tests {
         let err = consent_service
             .initialize_consent(
                 "unsupported-bank",
+                "GB",
                 "installation-1",
                 "https://example.com/callback",
                 "",
@@ -1710,6 +1714,7 @@ mod tests {
         let err = consent_service
             .initialize_consent(
                 "bank-1",
+                "GB",
                 "installation-1",
                 "https://example.com/callback",
                 "",
@@ -1768,6 +1773,7 @@ mod tests {
         let result = consent_service
             .initialize_consent(
                 "bank-1",
+                "GB",
                 "installation-1",
                 "https://example.com/callback",
                 "",
@@ -1833,6 +1839,7 @@ mod tests {
         let result = consent_service
             .initialize_consent(
                 "bank-1",
+                "GB",
                 "installation-1",
                 "https://example.com/callback",
                 "",
@@ -1920,6 +1927,7 @@ mod tests {
         let init_result = consent_service
             .initialize_consent(
                 "bank-1",
+                "GB",
                 "installation-1",
                 "https://example.com/callback",
                 "",
