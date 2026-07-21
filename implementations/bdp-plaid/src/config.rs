@@ -2,8 +2,7 @@
 //!
 //! Defines [`PlaidConfig`] — the top-level configuration loaded from
 //! a HOCON config file. Covers Plaid API credentials, gRPC server
-//! settings, consent store backend, callback server address, and
-//! BIC-to-institution mappings.
+//! settings, consent store backend, and callback server address.
 
 use std::collections::HashMap;
 
@@ -192,29 +191,6 @@ impl TeeConfig {
     }
 }
 
-// ── Institution mapping ───────────────────────────────────────────────
-
-/// Maps a BIC to a Plaid institution_id with optional metadata.
-///
-/// Same pattern as Yapily's institution mapping. When a consent is
-/// initialized with a BIC (bank_id), this mapping resolves it to a
-/// Plaid institution_id for pre-selecting the bank in Plaid Link.
-///
-/// # HOCON
-///
-/// ```hocon
-/// institution_mapping {
-///     "DEUTDEFF" { institution_id = "ins_3", name = "Deutsche Bank" }
-/// }
-/// ```
-#[derive(Debug, Clone, Deserialize)]
-pub struct InstitutionMappingEntry {
-    /// Plaid institution_id (e.g., "ins_3").
-    pub institution_id: String,
-    /// Human-readable institution name (optional).
-    pub name: Option<String>,
-}
-
 // ── Provider-controller sync config ───────────────────────────────────
 
 /// Sync cadence read by external provider-discovery tooling. The provider
@@ -361,14 +337,6 @@ pub struct PlaidConfig {
     #[serde(default)]
     pub consent: ConsentConfig,
 
-    /// BIC-to-Plaid institution ID mapping.
-    ///
-    /// Same pattern as Yapily's institution mapping. When a consent is
-    /// initialized with a BIC, this mapping resolves it to a Plaid
-    /// institution_id for pre-selecting the bank in Plaid Link.
-    #[serde(default)]
-    pub institution_mapping: HashMap<String, InstitutionMappingEntry>,
-
     /// Management HTTP interface configuration (metrics + health).
     ///
     /// # HOCON
@@ -505,7 +473,6 @@ impl std::fmt::Debug for PlaidConfig {
             .field("callback_url", &self.callback_url)
             .field("webhook_url", &self.webhook_url)
             .field("consent", &self.consent)
-            .field("institution_mapping", &self.institution_mapping)
             .field("management", &self.management)
             .finish()
     }
@@ -682,7 +649,6 @@ mod tests {
             callback_url: callback_url.to_string(),
             webhook_url: webhook_url.map(String::from),
             consent: ConsentConfig::default(),
-            institution_mapping: HashMap::new(),
             management: ManagementConfig::default(),
         }
     }
@@ -761,7 +727,6 @@ mod tests {
             callback_url: "https://example.com/callback".to_string(),
             webhook_url: None,
             consent: ConsentConfig::default(),
-            institution_mapping: HashMap::new(),
             management: ManagementConfig::default(),
         };
 
@@ -1029,9 +994,10 @@ mod tests {
         );
     }
 
-    /// The full shared config — controller-owned identity fields, the `config { … }`
-    /// sync block, and per-bank `country_code` — must deserialize under
-    /// `deny_unknown_fields` (these keys are now modelled, not rejected).
+    /// The full shared config — provider identity fields and the `config { … }`
+    /// sync block — must deserialize under `deny_unknown_fields`. The
+    /// `institution_mapping` block is no longer modelled: deployments must
+    /// stop emitting it in the same rollout as this version.
     #[test]
     fn test_full_shared_config_deserializes() {
         let hocon = hocon_envelope(
@@ -1041,12 +1007,6 @@ mod tests {
                 transaction_processing_sync_interval_seconds = 86400
                 authorization_poll_interval_seconds = 5
                 authorization_poll_max_duration_seconds = 900
-            }
-            institution_mapping {
-                CHASUS33 {
-                    country_code = "US"
-                    institution_id = "ins_56"
-                }
             }"#,
         );
         let root = load_hocon(&hocon).expect("full shared config must deserialize");
@@ -1058,10 +1018,6 @@ mod tests {
                 .config
                 .transaction_processing_sync_interval_seconds,
             86400
-        );
-        assert_eq!(
-            root.plaid.institution_mapping["CHASUS33"].institution_id,
-            "ins_56"
         );
     }
 
