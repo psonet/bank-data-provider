@@ -8,9 +8,7 @@ use cursor::CursorState;
 
 pub use client::YapilyClient;
 pub use consent_callback_handler::{callback_router, YapilyCallbackHandler};
-pub use integration::{
-    ConsentCallbackParams, InstitutionMapping, YapilyIntegration, YapilyProviderData,
-};
+pub use integration::{ConsentCallbackParams, YapilyIntegration, YapilyProviderData};
 
 use bdp_core::integration::{
     error::DomainError,
@@ -105,7 +103,6 @@ mod tests {
 
     use crate::client::TransactionDirection;
     use crate::cursor::CursorState;
-    use crate::integration::InstitutionMapping;
     use bdp_core::integration::{
         bank_identifier::BankIdentifierScheme, processing_version::ProcessingVersion,
         transaction::After, types::Currency, BatchLoadingState, LoadingOptions,
@@ -124,12 +121,10 @@ mod tests {
     /// token in test calls to `load_batch`.
     fn mock_integration(server: &MockServer) -> integration::YapilyIntegration {
         let client = Arc::new(YapilyClient::new_without_auth(&server.uri()));
-        let mapping = Arc::new(InstitutionMapping::new(HashMap::new()));
         let callback_url = format!("{}/callback", server.uri());
         let metrics = Arc::new(Metrics::new());
         integration::YapilyIntegration::new(
             client,
-            mapping,
             callback_url,
             config::MutabilityConfig::default(),
             std::collections::HashSet::new(),
@@ -1181,12 +1176,10 @@ mod tests {
         immutable_after_days: u32,
     ) -> integration::YapilyIntegration {
         let client = Arc::new(YapilyClient::new_without_auth(&server.uri()));
-        let mapping = Arc::new(InstitutionMapping::new(HashMap::new()));
         let callback_url = format!("{}/callback", server.uri());
         let metrics = Arc::new(Metrics::new());
         integration::YapilyIntegration::new(
             client,
-            mapping,
             callback_url,
             config::MutabilityConfig {
                 strategy,

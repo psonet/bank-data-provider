@@ -73,36 +73,6 @@ pub struct YapilyProviderData {
     pub last_confirmed_at: Option<DateTime<Utc>>,
 }
 
-// ── Institution Mapping ──────────────────────────────────────────────────────
-
-/// A single institution entry in the mapping.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct InstitutionEntry {
-    /// Yapily institution identifier (e.g. `"modelo-sandbox"`).
-    pub institution_id: String,
-    /// ISO 3166-1 alpha-2 country code (e.g. `"GB"`).
-    pub country_code: String,
-}
-
-/// Maps internal SRA bank IDs to Yapily institution identifiers.
-///
-/// The mapping is loaded from the application configuration.
-pub struct InstitutionMapping {
-    mapping: HashMap<String, InstitutionEntry>,
-}
-
-impl InstitutionMapping {
-    pub fn new(mapping: HashMap<String, InstitutionEntry>) -> Self {
-        Self { mapping }
-    }
-
-    /// Resolves a bank ID to a Yapily institution entry.
-    /// Returns `None` if the bank is not supported.
-    pub fn resolve(&self, bank_id: &str) -> Option<&InstitutionEntry> {
-        self.mapping.get(bank_id)
-    }
-}
-
 // ── Callback Parameters ─────────────────────────────────────────────────────
 
 /// Parameters received from the Yapily redirect callback after user
@@ -145,7 +115,6 @@ pub struct ConsentCallbackParams {
 /// is resolved at the service level and passed into `load_batch`.
 pub struct YapilyIntegration {
     client: Arc<YapilyClient>,
-    institution_mapping: Arc<InstitutionMapping>,
     /// The URL of our own callback server endpoint that Yapily will
     /// redirect to after the user completes bank authorization.
     /// e.g. `"https://my-host.example.com/callback"`
@@ -164,14 +133,13 @@ pub struct YapilyIntegration {
 }
 
 impl YapilyIntegration {
-    /// Create a new Yapily integration with the given API client, institution
-    /// mapping, callback URL, mutability config, unsupported-account-type
-    /// denylist, metrics collector, bank identifier scheme, and the
-    /// sandbox-only IBAN checksum fixup gate.
+    /// Create a new Yapily integration with the given API client, callback
+    /// URL, mutability config, unsupported-account-type denylist, metrics
+    /// collector, bank identifier scheme, and the sandbox-only IBAN checksum
+    /// fixup gate.
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         client: Arc<YapilyClient>,
-        institution_mapping: Arc<InstitutionMapping>,
         callback_url: String,
         mutability_config: MutabilityConfig,
         unsupported_account_types: HashSet<String>,
@@ -181,7 +149,6 @@ impl YapilyIntegration {
     ) -> Self {
         Self {
             client,
-            institution_mapping,
             callback_url,
             mutability_config,
             unsupported_account_types,
@@ -421,9 +388,9 @@ impl ConsentIntegration for YapilyIntegration {
     /// Create consent at Yapily using the hosted pages flow.
     ///
     /// Flow:
-    /// 1. Resolve bank_id → Yapily institution entry (institution_id + country_code)
-    /// 2. Create hosted consent request (Yapily handles user creation internally)
-    /// 3. Return (ConsentInitResult, YapilyProviderData)
+    /// 1. Create hosted consent request for the caller-supplied institution
+    ///    (Yapily handles user creation internally)
+    /// 2. Return (ConsentInitResult, YapilyProviderData)
     ///
     /// The hosted flow redirects the user to a Yapily-hosted UI page where
     /// they complete bank selection and authorization. After completion,
@@ -434,26 +401,20 @@ impl ConsentIntegration for YapilyIntegration {
     /// (`ConsentService`), not here.
     async fn initialize(
         &self,
-        bank_id: &str,
-        _country_code: &str,
+        institution_id: &str,
+        country_code: &str,
         installation_id: &str,
         _redirect_url: &str,
         _locale: &str,
     ) -> Result<(ConsentInitResult, YapilyProviderData), DomainError> {
-        // 1. Resolve institution
-        let entry = self.institution_mapping.resolve(bank_id).ok_or_else(|| {
-            warn!(bank_id, "Bank ID not found in institution mapping");
-            DomainError::BankNotSupported {
-                institution_id: bank_id.to_string(),
-            }
-        })?;
+        // The caller-supplied Yapily institution id and country code are
+        // trusted and forwarded verbatim; Yapily rejects unknown institutions.
+        debug!(
+            institution_id,
+            country_code, installation_id, "Creating hosted consent"
+        );
 
-        let institution_id = entry.institution_id.clone();
-        let country_code = entry.country_code.clone();
-
-        debug!(bank_id, %institution_id, %country_code, installation_id, "Resolved institution for consent");
-
-        // 2. Create hosted consent request
+        // 1. Create hosted consent request
         //    We pass our own callback_url (not the caller's redirect_url) —
         //    Yapily redirects the user to our callback server after consent
         //    completion, which then redirects the user onward to redirect_url.
@@ -461,8 +422,8 @@ impl ConsentIntegration for YapilyIntegration {
             .client
             .create_hosted_consent_request(
                 installation_id,
-                &institution_id,
-                &country_code,
+                institution_id,
+                country_code,
                 &self.callback_url,
             )
             .await
@@ -480,12 +441,11 @@ impl ConsentIntegration for YapilyIntegration {
                 }
             })?;
 
-        // 3. Build result + provider data
+        // 2. Build result + provider data
         let consent_id = uuid::Uuid::new_v4().to_string();
         info!(
             %consent_id,
-            bank_id,
-            %institution_id,
+            institution_id,
             installation_id,
             yapily_consent_request_id = %hosted_result.consent_request_id,
             "Yapily hosted consent initialized",
@@ -502,7 +462,7 @@ impl ConsentIntegration for YapilyIntegration {
         if country_code == "GB" {
             features.push(bdp_core::consent::ConsentFeature::Extension);
             debug!(
-                bank_id,
+                institution_id,
                 "GB institution: Extension feature enabled for this consent"
             );
         }
@@ -522,7 +482,7 @@ impl ConsentIntegration for YapilyIntegration {
             yapily_consent_request_id: Some(hosted_result.consent_request_id.to_string()),
             yapily_consent_id: None, // Not yet known; populated after authorization
             application_user_id: installation_id.to_string(),
-            institution_id,
+            institution_id: institution_id.to_string(),
             authorization_url: Some(hosted_result.hosted_url),
             consent_token: None,
             oauth_state: None,
@@ -1471,19 +1431,17 @@ mod tests {
     /// Creates a test YapilyIntegration + ConsentService backed by a mock Yapily API server.
     async fn setup(
         server: &MockServer,
-        institutions: HashMap<String, InstitutionEntry>,
     ) -> (
         Arc<YapilyIntegration>,
         Arc<ConsentServiceOrchestrator<YapilyIntegration, ConsentStoreKv<InMemoryNamespace>>>,
         Arc<ConsentStoreKv<InMemoryNamespace>>,
     ) {
-        setup_with_unsupported_types(server, institutions, HashSet::new()).await
+        setup_with_unsupported_types(server, HashSet::new()).await
     }
 
     /// Like [`setup`], but with a configured unsupported-account-type denylist.
     async fn setup_with_unsupported_types(
         server: &MockServer,
-        institutions: HashMap<String, InstitutionEntry>,
         unsupported_account_types: HashSet<String>,
     ) -> (
         Arc<YapilyIntegration>,
@@ -1491,7 +1449,6 @@ mod tests {
         Arc<ConsentStoreKv<InMemoryNamespace>>,
     ) {
         let client = Arc::new(YapilyClient::new_without_auth(&server.uri()));
-        let mapping = Arc::new(InstitutionMapping::new(institutions));
         let backend = InMemoryBackend::open(&[
             NamespaceConfig::new("consent_records"),
             NamespaceConfig::new("pending_index"),
@@ -1506,7 +1463,6 @@ mod tests {
         let metrics = Arc::new(bdp_metrics::Metrics::new());
         let integration = Arc::new(YapilyIntegration::new(
             client,
-            mapping,
             callback_url,
             MutabilityConfig::default(),
             unsupported_account_types,
@@ -1521,26 +1477,6 @@ mod tests {
             metrics,
         ));
         (integration, consent_service, store)
-    }
-
-    /// Standard institution mapping for tests.
-    fn test_institutions() -> HashMap<String, InstitutionEntry> {
-        let mut m = HashMap::new();
-        m.insert(
-            "bank-1".to_string(),
-            InstitutionEntry {
-                institution_id: "yapily-mock".to_string(),
-                country_code: "GB".to_string(),
-            },
-        );
-        m.insert(
-            "bank-2".to_string(),
-            InstitutionEntry {
-                institution_id: "yapily-sandbox".to_string(),
-                country_code: "GB".to_string(),
-            },
-        );
-        m
     }
 
     /// Mounts a POST /hosted/consent-requests endpoint that returns a hosted consent response.
@@ -1571,7 +1507,7 @@ mod tests {
     #[tokio::test]
     async fn test_initialize_consent_happy_path() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         let consent_request_id = "11111111-2222-3333-4444-555555555555";
         let user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -1607,7 +1543,8 @@ mod tests {
             Some(consent_request_id.to_string())
         );
         assert_eq!(stored.provider_data.yapily_consent_id, None);
-        assert_eq!(stored.provider_data.institution_id, "yapily-mock");
+        // The caller-supplied institution id is stored verbatim.
+        assert_eq!(stored.provider_data.institution_id, "bank-1");
     }
 
     /// Deleting a consent must also drop its `provider_ref → consent_id` index
@@ -1615,7 +1552,7 @@ mod tests {
     #[tokio::test]
     async fn test_delete_consent_removes_provider_ref_entry() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         let consent_request_id = "11111111-2222-3333-4444-555555555555";
         let user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -1657,29 +1594,52 @@ mod tests {
         );
     }
 
+    /// The caller-supplied institution id and country code are forwarded to
+    /// Yapily verbatim — no mapping, no validation.
     #[tokio::test]
-    async fn test_initialize_consent_unsupported_bank() {
+    async fn test_initialize_consent_passes_institution_and_country_upstream() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, _store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, _store) = setup(&server).await;
 
-        let err = consent_service
+        mock_hosted_consent_request(
+            &server,
+            "11111111-2222-3333-4444-555555555555",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "https://hosted.yapily.com/consent?authToken=abc",
+        )
+        .await;
+
+        consent_service
             .initialize_consent(
-                "unsupported-bank",
+                "modelo-sandbox",
                 "GB",
                 "installation-1",
                 "https://example.com/callback",
                 "",
             )
             .await
-            .unwrap_err();
+            .unwrap();
 
-        assert!(matches!(err, DomainError::BankNotSupported { .. }));
+        let received = server.received_requests().await.unwrap();
+        let request = received
+            .iter()
+            .find(|r| r.url.path() == "/hosted/consent-requests")
+            .expect("hosted consent request must be sent");
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            body["institutionIdentifiers"]["institutionId"],
+            "modelo-sandbox"
+        );
+        assert_eq!(
+            body["institutionIdentifiers"]["institutionCountryCode"],
+            "GB"
+        );
     }
 
     #[tokio::test]
     async fn test_initialize_consent_pending_exists() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         // Pre-populate a pending consent
         let existing = ConsentRecord {
@@ -1728,7 +1688,7 @@ mod tests {
     #[tokio::test]
     async fn test_initialize_consent_allowed_when_pending_url_expired() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         // Pre-populate a pending consent with an expired authorization URL
         let existing = ConsentRecord {
@@ -1794,7 +1754,7 @@ mod tests {
     #[tokio::test]
     async fn test_initialize_consent_allowed_when_existing_not_pending() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         // Pre-populate an expired consent for the same (installation_id, institution_id)
         let existing = ConsentRecord {
@@ -1856,7 +1816,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_consent_happy_path() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         let record = ConsentRecord {
             consent_id: "test-consent-1".to_string(),
@@ -1900,7 +1860,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_consent_not_found() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, _store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, _store) = setup(&server).await;
 
         let err = consent_service
             .get_consent("nonexistent", false)
@@ -1915,7 +1875,7 @@ mod tests {
     #[tokio::test]
     async fn test_full_consent_flow() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         let consent_request_id = "11111111-2222-3333-4444-555555555555";
         let user_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -1978,7 +1938,7 @@ mod tests {
     #[tokio::test]
     async fn test_consent_token_stored_in_provider_data() {
         let server = MockServer::start().await;
-        let (_integration, _consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, _consent_service, store) = setup(&server).await;
 
         // Save an authorized consent with a consent token
         let record = ConsentRecord {
@@ -2023,7 +1983,7 @@ mod tests {
     #[tokio::test]
     async fn test_pending_consent_has_no_token() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         // Save a pending consent without token
         let record = ConsentRecord {
@@ -2133,7 +2093,7 @@ mod tests {
     #[tokio::test]
     async fn test_refresh_pre_auth_uses_hosted_endpoint() {
         let server = MockServer::start().await;
-        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+        let (integration, _consent_service, _store) = setup(&server).await;
 
         let consent_request_id = "11111111-1111-1111-1111-111111111111";
 
@@ -2176,7 +2136,7 @@ mod tests {
     #[tokio::test]
     async fn test_refresh_pre_auth_transitions_to_authorized() {
         let server = MockServer::start().await;
-        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+        let (integration, _consent_service, _store) = setup(&server).await;
 
         let consent_request_id = "22222222-2222-2222-2222-222222222222";
 
@@ -2238,7 +2198,7 @@ mod tests {
     #[tokio::test]
     async fn test_refresh_post_auth_uses_consent_endpoint() {
         let server = MockServer::start().await;
-        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+        let (integration, _consent_service, _store) = setup(&server).await;
 
         let consent_request_id = "33333333-3333-3333-3333-333333333333";
         let real_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -2291,7 +2251,7 @@ mod tests {
     #[tokio::test]
     async fn test_refresh_post_auth_detects_expiry() {
         let server = MockServer::start().await;
-        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+        let (integration, _consent_service, _store) = setup(&server).await;
 
         let consent_request_id = "44444444-4444-4444-4444-444444444444";
         let real_consent_id = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
@@ -2323,7 +2283,7 @@ mod tests {
     #[tokio::test]
     async fn test_refresh_no_ids_returns_error() {
         let server = MockServer::start().await;
-        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+        let (integration, _consent_service, _store) = setup(&server).await;
 
         let provider_data = YapilyProviderData {
             yapily_user_uuid: "uuid".to_string(),
@@ -2370,7 +2330,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_accounts_happy_path() {
         let server = MockServer::start().await;
-        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+        let (integration, _consent_service, _store) = setup(&server).await;
 
         let consent_token = "yapily-consent-token-abc";
 
@@ -2510,7 +2470,7 @@ mod tests {
         let server = MockServer::start().await;
         let denylist: HashSet<String> = ["LOAN".to_string()].into_iter().collect();
         let (integration, _consent_service, _store) =
-            setup_with_unsupported_types(&server, test_institutions(), denylist).await;
+            setup_with_unsupported_types(&server, denylist).await;
 
         let consent_token = "token-filter";
 
@@ -2555,7 +2515,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_accounts_empty() {
         let server = MockServer::start().await;
-        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+        let (integration, _consent_service, _store) = setup(&server).await;
 
         let consent_token = "token-123";
 
@@ -2579,7 +2539,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_accounts_api_error() {
         let server = MockServer::start().await;
-        let (integration, _consent_service, _store) = setup(&server, test_institutions()).await;
+        let (integration, _consent_service, _store) = setup(&server).await;
 
         Mock::given(method("GET"))
             .and(path("/accounts"))
@@ -2638,7 +2598,7 @@ mod tests {
     #[tokio::test]
     async fn test_revoke_consent_happy_path() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         let yapily_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
@@ -2687,7 +2647,7 @@ mod tests {
     #[tokio::test]
     async fn test_revoke_consent_already_deleted_at_yapily() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         let yapily_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
@@ -2738,7 +2698,7 @@ mod tests {
     #[tokio::test]
     async fn test_revoke_consent_no_yapily_consent_id_not_yet_authorized() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         let consent_request_id = "11111111-2222-3333-4444-555555555555";
 
@@ -2798,7 +2758,7 @@ mod tests {
     #[tokio::test]
     async fn test_revoke_consent_resolves_consent_id_from_hosted() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         let consent_request_id = "11111111-2222-3333-4444-555555555555";
         let yapily_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -2861,7 +2821,7 @@ mod tests {
     #[tokio::test]
     async fn test_revoke_consent_no_ids_at_all() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         // Consent with neither consent_request_id nor consent_id
         let record = ConsentRecord {
@@ -2912,7 +2872,7 @@ mod tests {
     #[tokio::test]
     async fn test_revoke_consent_api_error() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         let yapily_consent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
@@ -2977,7 +2937,7 @@ mod tests {
     #[tokio::test]
     async fn test_revoke_consent_not_found() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, _store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, _store) = setup(&server).await;
 
         let err = consent_service
             .revoke_consent("nonexistent")
@@ -3049,7 +3009,7 @@ mod tests {
     #[tokio::test]
     async fn test_recover_consent_happy_path() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         store
             .save(expired_consent_record("test-recover-1", Some("token-abc")))
@@ -3077,7 +3037,7 @@ mod tests {
     #[tokio::test]
     async fn test_recover_consent_no_token() {
         let server = MockServer::start().await;
-        let (_integration, consent_service, store) = setup(&server, test_institutions()).await;
+        let (_integration, consent_service, store) = setup(&server).await;
 
         store
             .save(expired_consent_record("test-recover-no-token", None))

@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 
-use crate::integration::InstitutionEntry;
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
@@ -199,19 +198,6 @@ pub struct YapilyConfig {
     /// ```
     #[serde(default)]
     pub consent: ConsentConfig,
-
-    /// Maps SRA bank IDs to Yapily institution entries.
-    ///
-    /// Each entry contains a Yapily institution ID and country code.
-    ///
-    /// Example:
-    /// ```hocon
-    /// institutions {
-    ///     "my-bank" { institution_id = "modelo-sandbox", country_code = "GB" }
-    /// }
-    /// ```
-    #[serde(default)]
-    pub institutions: HashMap<String, InstitutionEntry>,
 
     /// Bank identifier scheme for this deployment.
     ///
@@ -516,7 +502,6 @@ impl std::fmt::Debug for YapilyConfig {
             .field("callback_url", &self.callback_url)
             .field("mutability", &self.mutability)
             .field("accounts", &self.accounts)
-            .field("institutions", &self.institutions)
             .finish()
     }
 }
@@ -556,7 +541,6 @@ mod tests {
             callback_url: "https://example.com/callback".to_string(),
             mutability: MutabilityConfig::default(),
             accounts: AccountsConfig::default(),
-            institutions: HashMap::new(),
             bank_identifier_scheme: BankIdentifierScheme::Dbc,
             fix_sandbox_iban_checksums: false,
         };
@@ -667,13 +651,6 @@ mod tests {
                     immutable_after_days = 15
                 }
 
-                institutions {
-                    "my-bank" {
-                        institution_id = "modelo-sandbox"
-                        country_code = "GB"
-                    }
-                }
-
                 bank_identifier_scheme = "bic"
             }
         "#;
@@ -701,10 +678,6 @@ mod tests {
         assert_eq!(config.mutability.immutable_after_days, 15);
         // No default.conf base is layered here, so the denylist is empty.
         assert!(config.accounts.unsupported_types.is_empty());
-        assert_eq!(config.institutions.len(), 1);
-        let bank = config.institutions.get("my-bank").unwrap();
-        assert_eq!(bank.institution_id, "modelo-sandbox");
-        assert_eq!(bank.country_code, "GB");
     }
 
     #[test]
