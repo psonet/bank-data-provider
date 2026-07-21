@@ -158,7 +158,11 @@ async fn main() {
         let fetched = page.institutions.len() as u64;
         institutions.extend(page.institutions);
         offset += fetched;
-        eprintln!("Fetched {}/{} institutions...", institutions.len(), page.total);
+        eprintln!(
+            "Fetched {}/{} institutions...",
+            institutions.len(),
+            page.total
+        );
         if fetched == 0 || offset >= page.total {
             break;
         }
@@ -368,8 +372,14 @@ mod tests {
 
     #[test]
     fn coverage_urls_follow_requested_countries() {
-        assert_eq!(coverage_urls_for(&[String::from("US")]), vec![US_COVERAGE_URL]);
-        assert_eq!(coverage_urls_for(&[String::from("DE")]), vec![EU_COVERAGE_URL]);
+        assert_eq!(
+            coverage_urls_for(&[String::from("US")]),
+            vec![US_COVERAGE_URL]
+        );
+        assert_eq!(
+            coverage_urls_for(&[String::from("DE")]),
+            vec![EU_COVERAGE_URL]
+        );
         assert_eq!(
             coverage_urls_for(&[String::from("US"), String::from("FR")]),
             vec![US_COVERAGE_URL, EU_COVERAGE_URL],
@@ -384,7 +394,10 @@ mod tests {
         let mut map = HashMap::new();
         parse_brand_csv(us.as_bytes(), &mut map).unwrap();
         parse_brand_csv(eu.as_bytes(), &mut map).unwrap();
-        assert_eq!(map.get("ins_1").map(String::as_str), Some("Newton Federal Bank"));
+        assert_eq!(
+            map.get("ins_1").map(String::as_str),
+            Some("Newton Federal Bank")
+        );
         assert_eq!(map.get("ins_2").map(String::as_str), Some("ABN AMRO"));
     }
 }

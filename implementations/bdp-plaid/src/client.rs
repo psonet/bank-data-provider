@@ -1744,7 +1744,12 @@ mod tests {
             .await;
 
         let page = client
-            .institutions_get(500, 0, &["US"], &["auth", "transactions", "transactions_refresh"])
+            .institutions_get(
+                500,
+                0,
+                &["US"],
+                &["auth", "transactions", "transactions_refresh"],
+            )
             .await
             .unwrap();
 
@@ -1775,7 +1780,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        client.institutions_get(10_000, 0, &["US"], &[]).await.unwrap();
+        client
+            .institutions_get(10_000, 0, &["US"], &[])
+            .await
+            .unwrap();
     }
 
     /// Plaid's live API returns product values (e.g. `deposit_switch`) that are

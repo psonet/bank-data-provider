@@ -63,7 +63,11 @@ pub enum OverrideError {
 
 /// Collect strings into a unique, deterministically ordered vector.
 pub fn unique_sorted<I: IntoIterator<Item = String>>(items: I) -> Vec<String> {
-    items.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
+    items
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Split a `;`-separated multi-value override cell into trimmed, non-empty parts.
@@ -96,8 +100,7 @@ pub fn parse_override_csv<R: std::io::Read>(
     let id_idx = col("iid")
         .or_else(|| col("institution_id"))
         .ok_or(OverrideError::MissingKeyColumn)?;
-    let (c_idx, name_idx, brand_idx, gids_idx) =
-        (col("c"), col("name"), col("brand"), col("gids"));
+    let (c_idx, name_idx, brand_idx, gids_idx) = (col("c"), col("name"), col("brand"), col("gids"));
 
     for record in rdr.records() {
         let record = record?;
@@ -193,11 +196,7 @@ fn quote(s: &str) -> String {
 
 /// Render a list of strings as a HOCON array literal (e.g. `["US","GB"]`).
 fn string_array(items: &[String]) -> String {
-    let inner = items
-        .iter()
-        .map(|s| quote(s))
-        .collect::<Vec<_>>()
-        .join(",");
+    let inner = items.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
     format!("[{inner}]")
 }
 
@@ -223,10 +222,10 @@ mod tests {
     fn rec(iid: &str, c: &[&str], name: &str, brand: Option<&str>, gids: &[&str]) -> Record {
         Record {
             iid: iid.to_string(),
-            countries: c.iter().map(|s| s.to_string()).collect(),
+            countries: c.iter().copied().map(String::from).collect(),
             name: name.to_string(),
             brand: brand.map(String::from),
-            gids: gids.iter().map(|s| s.to_string()).collect(),
+            gids: gids.iter().copied().map(String::from).collect(),
         }
     }
 
@@ -242,17 +241,30 @@ mod tests {
     #[test]
     fn record_brand_present_absent_and_equal() {
         assert_eq!(
-            format_record(&rec("i", &["US"], "Full Name", Some("Brand"), &["aba:021000021"])),
+            format_record(&rec(
+                "i",
+                &["US"],
+                "Full Name",
+                Some("Brand"),
+                &["aba:021000021"]
+            )),
             r#"{iid:"i",c:["US"],name:"Full Name",brand:"Brand",gids:["aba:021000021"]}"#,
         );
-        assert!(!format_record(&rec("i", &["US"], "X", None, &["aba:021000021"])).contains("brand:"));
-        assert!(!format_record(&rec("i", &["US"], "X", Some("X"), &["aba:021000021"])).contains("brand:"));
+        assert!(
+            !format_record(&rec("i", &["US"], "X", None, &["aba:021000021"])).contains("brand:")
+        );
+        assert!(
+            !format_record(&rec("i", &["US"], "X", Some("X"), &["aba:021000021"]))
+                .contains("brand:")
+        );
     }
 
     #[test]
     fn override_missing_key_column_errors() {
         let mut map = HashMap::new();
-        let err = parse_override_csv("name,gids\nfoo,bic:AAAABBCC\n".as_bytes(), &mut map).unwrap_err();
+        let csv = "name,gids\nfoo,bic:AAAABBCC\n";
+        let err = parse_override_csv(csv.as_bytes(), &mut map)
+            .expect_err("missing key column must error");
         assert!(matches!(err, OverrideError::MissingKeyColumn));
     }
 
@@ -263,28 +275,40 @@ mod tests {
             rec("us", &["US"], "Bank B", Some("Old"), &["aba:021000021"]),
         ];
         let mut ov = HashMap::new();
-        parse_override_csv(
-            // `institution_id` alias, `c` override, `;`-split gids, ignored `note` col
-            "institution_id,brand,gids,c,note\n\
+        // `institution_id` alias, `c` override, `;`-split gids, ignored `note` col.
+        let csv = "institution_id,brand,gids,c,note\n\
              eu,Brand EU,bic:HBUKGB4B;bic:HBUKGB4B123,DE;FR,x\n\
-             us,New Brand,,,y\n"
-                .as_bytes(),
-            &mut ov,
-        )
-        .unwrap();
+             us,New Brand,,,y\n";
+        parse_override_csv(csv.as_bytes(), &mut ov).expect("override CSV must parse");
         assert_eq!(apply_overrides(&mut records, &ov), 2);
         assert_eq!(records[0].gids, vec!["bic:HBUKGB4B", "bic:HBUKGB4B123"]);
         assert_eq!(records[0].brand.as_deref(), Some("Brand EU"));
         assert_eq!(records[0].countries, vec!["DE", "FR"]);
         assert_eq!(records[1].brand.as_deref(), Some("New Brand"));
-        assert_eq!(records[1].gids, vec!["aba:021000021"], "empty cell leaves gids");
+        assert_eq!(
+            records[1].gids,
+            vec!["aba:021000021"],
+            "empty cell leaves gids"
+        );
     }
 
     #[test]
     fn hocon_round_trips() {
         let records = vec![
-            rec("ins_1", &["US"], "FSNB", Some("Fort Sill National Bank"), &["aba:261170371"]),
-            rec("ins_2", &["GB", "IE"], r#"Chase "Bank""#, None, &["bic:HBUKGB4B"]),
+            rec(
+                "ins_1",
+                &["US"],
+                "FSNB",
+                Some("Fort Sill National Bank"),
+                &["aba:261170371"],
+            ),
+            rec(
+                "ins_2",
+                &["GB", "IE"],
+                r#"Chase "Bank""#,
+                None,
+                &["bic:HBUKGB4B"],
+            ),
         ];
         let hocon = format_hocon(&records, "test");
         let root: Root = hocon::HoconLoader::new()
@@ -292,7 +316,10 @@ mod tests {
             .and_then(hocon::HoconLoader::resolve)
             .expect("generated HOCON must parse");
         assert_eq!(root.institutions.len(), 2);
-        assert_eq!(root.institutions[0].brand.as_deref(), Some("Fort Sill National Bank"));
+        assert_eq!(
+            root.institutions[0].brand.as_deref(),
+            Some("Fort Sill National Bank")
+        );
         assert_eq!(root.institutions[0].gids, vec!["aba:261170371"]);
         assert_eq!(root.institutions[1].name, r#"Chase "Bank""#);
         assert_eq!(root.institutions[1].brand, None);

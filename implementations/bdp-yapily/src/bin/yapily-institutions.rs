@@ -61,7 +61,8 @@ async fn main() {
         .clone()
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
 
-    let client = YapilyClient::new_with_base_url(&base_url, &cli.common.client_id, &cli.common.secret);
+    let client =
+        YapilyClient::new_with_base_url(&base_url, &cli.common.client_id, &cli.common.secret);
 
     eprintln!("Fetching institutions from Yapily ({base_url})...");
 
