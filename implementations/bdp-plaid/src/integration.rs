@@ -177,6 +177,8 @@ impl ConsentIntegration for PlaidIntegration {
     fn initialize(
         &self,
         institution_id: &str,
+        // Unused: Plaid Link country coverage comes from the deployment's
+        // `jurisdiction` config, not from the per-consent country.
         _country_code: &str,
         installation_id: &str,
         redirect_url: &str,

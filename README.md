@@ -434,7 +434,8 @@ cargo run -p bdp-mock --bin mock-server -- -vvv
 
 # In another terminal, use the CLI to interact with the server
 cargo run -p cli -- consent init \
-    --bank mock-bank \
+    --institution mock-bank \
+    --country-code GB \
     --installation my-app-01 \
     --redirect-url http://localhost:8081/callback
 

@@ -143,6 +143,7 @@ impl ConsentIntegration for TellerIntegration {
     async fn initialize(
         &self,
         institution_id: &str,
+        // Unused: Teller serves US institutions only.
         _country_code: &str,
         _installation_id: &str,
         _redirect_url: &str,

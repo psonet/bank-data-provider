@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_consent_rejects_empty_institution_id() {
+    async fn test_initialize_consent_rejects_empty_institution_id() {
         let api = ConsentServiceGrpcApi::new(Arc::new(MockConsentOps::new()));
         let req = InitializeConsentRequest {
             institution_id: "".into(),
@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_consent_rejects_empty_country_code() {
+    async fn test_initialize_consent_rejects_empty_country_code() {
         let api = ConsentServiceGrpcApi::new(Arc::new(MockConsentOps::new()));
         let req = InitializeConsentRequest {
             country_code: "".into(),
@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_consent_passes_institution_and_country_to_service() {
+    async fn test_initialize_consent_passes_institution_and_country_to_service() {
         let mut ops = MockConsentOps::new();
         ops.expect_initialize_consent()
             .withf(|institution_id, country_code, installation_id, _, _| {
@@ -494,7 +494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_consent_maps_institution_id() {
+    async fn test_get_consent_maps_institution_id() {
         let mut ops = MockConsentOps::new();
         ops.expect_get_consent().returning(|_, _| {
             Box::pin(async {

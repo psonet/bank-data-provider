@@ -32,7 +32,7 @@ cargo run -p cli -- --addr 127.0.0.1:9090 <command>
 
 ```bash
 # Initialize a new consent (returns authorization URL)
-cli consent init --bank <BANK_ID> --installation <INSTALLATION_ID> --redirect-url <URL>
+cli consent init --institution <INSTITUTION_ID> --country-code <CC> --installation <INSTALLATION_ID> --redirect-url <URL>
 
 # Get consent status
 cli consent get --consent <CONSENT_ID>

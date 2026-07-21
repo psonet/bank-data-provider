@@ -633,4 +633,49 @@ mod tests {
         let parsed = parse_consent_id(&uuid.to_string()).unwrap();
         assert_eq!(uuid, parsed);
     }
+
+    /// Build a `MockIntegration` around a lazy pool that never connects —
+    /// `initialize` does not touch the data store.
+    fn make_integration() -> MockIntegration {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@localhost:9/unused")
+            .expect("lazy pool must build without connecting");
+        MockIntegration::new(
+            Arc::new(MockBankDataStore::new_unconnected(Arc::new(pool))),
+            "GBP".to_string(),
+            "http://localhost:8081".to_string(),
+            crate::config::ConsentConfig::default(),
+            "Mock Bank".to_string(),
+            Arc::new(Metrics::new()),
+            [0u8; 32],
+        )
+    }
+
+    /// Any caller-supplied institution id is accepted (trust model) and
+    /// embedded verbatim under the legacy `bank` query param.
+    #[tokio::test]
+    async fn test_initialize_accepts_any_institution_id() {
+        let integration = make_integration();
+
+        let (init_result, provider_data) = integration
+            .initialize(
+                "any-institution",
+                "US",
+                "inst-1",
+                "https://app.example.com/done",
+                "en",
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            init_result
+                .authorization_url
+                .contains("&bank=any-institution&"),
+            "consent URL must carry the institution id under the `bank` param, got: {}",
+            init_result.authorization_url
+        );
+        assert_eq!(provider_data.institution_id, "any-institution");
+        assert!(init_result.authorization_url_expires_at.is_some());
+    }
 }
