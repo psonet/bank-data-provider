@@ -198,7 +198,12 @@ impl AuthConfig {
             bail!("auth.jwks_url must be set");
         }
         let url = Url::parse(&self.jwks_url).context("auth.jwks_url is not a valid URL")?;
-        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+        let loopback = match url.host() {
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
         if url.scheme() != "https" && !allow_http && !loopback {
             bail!("auth.jwks_url must use https");
         }
@@ -206,5 +211,90 @@ impl AuthConfig {
             bail!("auth.allowed_issuers must not be empty");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_auth_config() -> AuthConfig {
+        AuthConfig {
+            jwks_url: "https://auth.example.com/.well-known/jwks.json".to_string(),
+            allowed_issuers: vec!["https://auth.example.com".to_string()],
+            ..AuthConfig::default()
+        }
+    }
+
+    #[test]
+    fn auth_validate_accepts_https_config() {
+        assert!(valid_auth_config().validate(false).is_ok());
+    }
+
+    #[test]
+    fn auth_validate_rejects_empty_jwks_url() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "   ".to_string();
+
+        let err = config.validate(true).unwrap_err();
+        assert!(err.to_string().contains("jwks_url must be set"));
+    }
+
+    #[test]
+    fn auth_validate_rejects_unparseable_jwks_url() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "not a url".to_string();
+
+        let err = config.validate(true).unwrap_err();
+        assert!(err.to_string().contains("not a valid URL"));
+    }
+
+    #[test]
+    fn auth_validate_rejects_http_jwks_url_by_default() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "http://auth.example.com/.well-known/jwks.json".to_string();
+
+        let err = config.validate(false).unwrap_err();
+        assert!(err.to_string().contains("must use https"));
+    }
+
+    #[test]
+    fn auth_validate_allows_http_jwks_url_when_allow_http() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "http://auth.example.com/.well-known/jwks.json".to_string();
+
+        assert!(config.validate(true).is_ok());
+    }
+
+    #[test]
+    fn auth_validate_allows_http_jwks_url_on_loopback_hosts() {
+        for host in ["localhost", "127.0.0.1", "127.0.0.2", "[::1]"] {
+            let mut config = valid_auth_config();
+            config.jwks_url = format!("http://{host}:8083/.well-known/jwks.json");
+
+            assert!(
+                config.validate(false).is_ok(),
+                "expected loopback host {host} to be allowed over http"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_validate_rejects_http_on_loopback_lookalike_host() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "http://localhost.evil.com/.well-known/jwks.json".to_string();
+
+        assert!(config.validate(false).is_err());
+    }
+
+    #[test]
+    fn auth_validate_rejects_empty_allowed_issuers() {
+        let mut config = valid_auth_config();
+        config.allowed_issuers = Vec::new();
+
+        let err = config.validate(false).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("allowed_issuers must not be empty"));
     }
 }

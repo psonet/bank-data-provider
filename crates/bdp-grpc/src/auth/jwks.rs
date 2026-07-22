@@ -43,6 +43,11 @@ struct CacheState {
     last_attempt: Option<Instant>,
 }
 
+/// Upper bound on a single JWKS fetch. A hung authorization server must
+/// not stall token verification indefinitely.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Cache of the authorization server's verifying keys, indexed by key id.
 pub(super) struct JwksCache {
     client: reqwest::Client,
     jwks_url: String,
@@ -54,7 +59,10 @@ pub(super) struct JwksCache {
 impl JwksCache {
     pub(super) fn new(config: &AuthConfig) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(FETCH_TIMEOUT)
+                .build()
+                .expect("static reqwest client configuration is valid"),
             jwks_url: config.jwks_url.clone(),
             ttl: Duration::from_secs(config.jwks_ttl_secs),
             min_refetch_interval: Duration::from_secs(config.jwks_min_refetch_interval_secs),
@@ -70,8 +78,7 @@ impl JwksCache {
     /// fail closed until the first successful fetch, so a temporarily
     /// unreachable authorization server does not prevent startup.
     pub(super) async fn warm_up(&self) {
-        let mut state = self.state.write().await;
-        self.try_refresh(&mut state).await;
+        self.maybe_refresh().await;
     }
 
     /// Returns the verifying key for `kid`, refreshing the cache if the TTL
@@ -90,21 +97,9 @@ impl JwksCache {
             }
         }
 
-        let mut state = self.state.write().await;
-        // Another task may have refreshed while we waited for the write lock.
-        if let Some(key) = state.keys.get(kid) {
-            if state.last_success.is_some_and(|t| t.elapsed() < self.ttl) {
-                return Ok(*key);
-            }
-        }
+        self.maybe_refresh().await;
 
-        let refetch_allowed = state
-            .last_attempt
-            .is_none_or(|t| t.elapsed() >= self.min_refetch_interval);
-        if refetch_allowed {
-            self.try_refresh(&mut state).await;
-        }
-
+        let state = self.state.read().await;
         state
             .keys
             .get(kid)
@@ -112,10 +107,27 @@ impl JwksCache {
             .ok_or_else(|| AuthError::UnknownKey(kid.to_string()))
     }
 
-    async fn try_refresh(&self, state: &mut CacheState) {
-        state.last_attempt = Some(Instant::now());
+    /// Refetches the JWKS unless a fetch was already attempted within the
+    /// rate-limit interval (which also stops concurrent callers from
+    /// stampeding the authorization server).
+    ///
+    /// The network call runs without holding the state lock, so a slow
+    /// authorization server never blocks verification of cached keys.
+    async fn maybe_refresh(&self) {
+        {
+            let mut state = self.state.write().await;
+            let attempt_allowed = state
+                .last_attempt
+                .is_none_or(|t| t.elapsed() >= self.min_refetch_interval);
+            if !attempt_allowed {
+                return;
+            }
+            state.last_attempt = Some(Instant::now());
+        }
+
         match self.fetch().await {
             Ok(keys) => {
+                let mut state = self.state.write().await;
                 state.keys = keys;
                 state.last_success = Some(Instant::now());
             }
