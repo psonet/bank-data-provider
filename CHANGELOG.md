@@ -2,6 +2,25 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v2.0.0 - 2026-07-22
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**grpc**) replace bank_id with institution_id and country_code in consent API - (5f2156a) - Eduard Ruzsa
+- (**mock**) accept any institution_id, drop supported-banks validation - (b3f1543) - Eduard Ruzsa
+- (**plaid**) accept caller-supplied institution_id directly, drop BIC mapping - (8c5c20d) - Eduard Ruzsa
+- (**teller**) accept caller-supplied institution_id directly, drop institution mapping - (3ac4e6e) - Eduard Ruzsa
+- (**yapily**) take institution_id and country_code from the request, drop institution mapping - (9e9b226) - Eduard Ruzsa
+#### Documentation
+- update for caller-supplied institution identity - (ba72035) - Eduard Ruzsa
+#### Tests
+- (**bdp-core**) assert orchestrator forwards institution_id and country_code to the provider - (ee57ac7) - Eduard Ruzsa
+- (**mock**) cover initialize acceptance; address review findings - (766fabe) - Eduard Ruzsa
+#### Refactoring
+- (**consent**) rename bank_id to institution_id across domain and storage - (0281c92) - Eduard Ruzsa
+#### Miscellaneous Chores
+- (**config**) remove sync-interval config block consumed only by external tooling - (073d513) - Eduard Ruzsa
+
+- - -
+
 ## v1.13.1 - 2026-07-21
 #### Bug Fixes
 - (**plaid**) map INVALID_REQUEST errors to InvalidRequest domain error - (8d7b195) - Eduard Ruzsa
