@@ -165,10 +165,6 @@ pub struct MockConfig {
     #[serde(default = "default_bank_name")]
     pub bank_name: String,
 
-    /// Supported bank IDs. If empty, all bank IDs are accepted.
-    #[serde(default)]
-    pub supported_banks: Vec<String>,
-
     /// Consent extension configuration (PSD2 SCA recency validation).
     ///
     /// # HOCON

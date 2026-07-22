@@ -31,7 +31,7 @@ use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
 use crate::client::TellerClient;
-use crate::integration::{accounts_with_ach_routing, InstitutionMapping, TellerProviderData};
+use crate::integration::{accounts_with_ach_routing, TellerProviderData};
 
 /// HTML page template embedded at compile time.
 const CONNECT_PAGE_TEMPLATE: &str = include_str!("../resources/connect.html");
@@ -40,12 +40,11 @@ const CONNECT_PAGE_TEMPLATE: &str = include_str!("../resources/connect.html");
 
 /// Processes the hosted Connect page and its callback.
 ///
-/// Generic over the consent store `S`. Holds the Teller client and institution
-/// mapping so the callback can validate the enrollment and discover accounts.
+/// Generic over the consent store `S`. Holds the Teller client so the
+/// callback can validate the enrollment and discover accounts.
 pub struct TellerConnectHandler<S> {
     store: Arc<S>,
     client: Arc<TellerClient>,
-    institution_mapping: Arc<InstitutionMapping>,
     application_id: String,
     environment: String,
     /// Teller products requested at enrollment, prejoined as CSV for the
@@ -66,7 +65,6 @@ where
     pub fn new(
         store: Arc<S>,
         client: Arc<TellerClient>,
-        institution_mapping: Arc<InstitutionMapping>,
         application_id: String,
         environment: String,
         products: &[String],
@@ -76,7 +74,6 @@ where
         Self {
             store,
             client,
-            institution_mapping,
             application_id,
             environment,
             products_csv: products.join(","),
@@ -214,33 +211,26 @@ where
                 .await;
         };
 
-        // The user picks the institution inside Teller Connect; reject it if it
-        // does not match the bank the consent was created for.
-        let expected = self
-            .institution_mapping
-            .resolve(&record.bank_id)
-            .map(|e| e.institution_id.clone());
-        if let Some(expected_id) = expected {
-            if first.institution.id != expected_id {
-                warn!(
-                    %consent_id,
-                    expected = %expected_id,
-                    actual = %first.institution.id,
-                    "Teller callback: user selected an unexpected institution; revoking",
-                );
-                // Best-effort revoke so we do not retain access to the wrong bank.
-                let _ = self.client.delete_enrollment(&access_token).await;
-                return self
-                    .mark_error(
-                        record,
-                        ConsentErrorCode::UnsupportedInstitution,
-                        format!(
-                            "selected institution '{}' does not match expected '{}'",
-                            first.institution.id, expected_id
-                        ),
-                    )
-                    .await;
-            }
+        // The consent was created for a specific Teller institution (preselected
+        // in Connect); reject the enrollment if the user ended up on another one.
+        if first.institution.id != record.institution_id {
+            warn!(
+                %consent_id,
+                expected = %record.institution_id,
+                actual = %first.institution.id,
+                "Teller callback: user selected an unexpected institution; revoking",
+            );
+            // Best-effort revoke so we do not retain access to the wrong bank.
+            let _ = self.client.delete_enrollment(&access_token).await;
+            let actual = first.institution.id.clone();
+            let expected = record.institution_id.clone();
+            return self
+                .mark_error(
+                    record,
+                    ConsentErrorCode::UnsupportedInstitution,
+                    format!("selected institution '{actual}' does not match expected '{expected}'"),
+                )
+                .await;
         }
 
         let enrollment_id = first.enrollment_id.clone();
@@ -532,8 +522,6 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     use crate::client::TellerClient;
-    use crate::integration::InstitutionEntry;
-    use std::collections::HashMap;
 
     type TestStore = ConsentStoreKv<InMemoryNamespace>;
 
@@ -589,18 +577,9 @@ mod tests {
         base_url: &str,
         token_signing_key: Option<VerifyingKey>,
     ) -> TellerConnectHandler<TestStore> {
-        let mut m = HashMap::new();
-        m.insert(
-            "my-bank".to_string(),
-            InstitutionEntry {
-                institution_id: "chase".to_string(),
-                name: "Chase".to_string(),
-            },
-        );
         TellerConnectHandler::new(
             store,
             Arc::new(TellerClient::new_without_cert(base_url)),
-            Arc::new(InstitutionMapping::new(m)),
             "app_test".to_string(),
             "sandbox".to_string(),
             &["transactions".to_string(), "verify".to_string()],
@@ -612,7 +591,7 @@ mod tests {
     fn pending_record(consent_id: &str) -> ConsentRecord<TellerProviderData> {
         ConsentRecord {
             consent_id: consent_id.to_string(),
-            bank_id: "my-bank".to_string(),
+            institution_id: "chase".to_string(),
             installation_id: "inst-1".to_string(),
             redirect_url: "https://app.example.com/done".parse().unwrap(),
             provider_data: TellerProviderData {

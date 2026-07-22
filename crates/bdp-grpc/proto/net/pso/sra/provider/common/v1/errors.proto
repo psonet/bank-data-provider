@@ -136,7 +136,9 @@ message InvalidConsentStatus {
   // net.pso.sra.provider.consent.v1.ConsentStatus consent_status = 2;
 }
 
-// Error returned when provided bank_id is not supported by this provider.
+// No longer emitted: institution ids are caller-supplied and trusted, so
+// there is no provider-side support check. Retained for wire compatibility
+// with clients that still decode it.
 message BankNotSupportedError {
   option (server_error) = {
     error_code: OPERATION_ERROR_CODE_INVALID_INPUT
@@ -147,8 +149,11 @@ message BankNotSupportedError {
   string bank_id = 1;
 }
 
-// Error returned when there is another PENDING consent for the same installation_id and bank_id.
+// Error returned when there is another PENDING consent for the same installation_id and institution_id.
 message PendingConsentExists {
+  reserved 2;
+  reserved "bank_id";
+
   option (server_error) = {
     error_code: OPERATION_ERROR_CODE_CUSTOM
     is_retryable: false
@@ -156,7 +161,7 @@ message PendingConsentExists {
   };
 
   string installation_id = 1;
-  string bank_id = 2;
+  string institution_id = 3;
 }
 
 // Error returned when request parameters are invalid.

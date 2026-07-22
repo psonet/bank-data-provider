@@ -116,9 +116,11 @@ Notes:
 ## 3. `ConsentRecord` fields
 
 **Top-level fields set once at `initialize_consent` and never modified
-afterward** (immutable for every later transition): `consent_id`, `bank_id`,
+afterward** (immutable for every later transition): `consent_id`,
 `installation_id`, `redirect_url`, `features`, `created_at`,
-`processing_version`, `bank_identifier_scheme`.
+`processing_version`, `bank_identifier_scheme`. `institution_id` is also set
+at init, but the Plaid callback updates it when the user selects a different
+institution inside Hosted Link.
 
 **Top-level fields mutated across the lifecycle:** `provider_data` (replaced by
 the provider on most transitions) and `updated_at` (restamped on every

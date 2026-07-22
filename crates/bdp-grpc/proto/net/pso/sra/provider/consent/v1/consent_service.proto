@@ -14,12 +14,11 @@ option csharp_namespace = "Net.Pso.Sra.Provider.Consent.V1";
 option optimize_for = SPEED;
 
 service ConsentService {
-  // Initializes a new consent for a given bank and installation.
+  // Initializes a new consent for a given institution and installation.
   // Returns the consent ID and authorization URL for the user to complete.
   rpc InitializeConsent(InitializeConsentRequest) returns (InitializeConsentResponse) {
     option (net.pso.sra.provider.common.v1.method_errors) = {
       errors: [
-        { grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT, error_type: "net.pso.sra.provider.common.v1.BankNotSupportedError" },
         { grpc_code: GRPC_STATUS_CODE_ALREADY_EXISTS, error_type: "net.pso.sra.provider.common.v1.PendingConsentExists" },
         { grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT, error_type: "net.pso.sra.provider.common.v1.InvalidRequestError" }
       ]
@@ -91,14 +90,19 @@ service ConsentService {
 }
 
 message InitializeConsentRequest {
-  // sra bank ID.
-  string bank_id = 1;
+  reserved 1;
+  reserved "bank_id";
   // Installation identifier — opaque ID segregating consents per app installation.
   string installation_id = 2;
   // Locale.
   net.pso.sra.provider.common.v1.Locale locale = 3;
   // Redirect URL.
   string redirect_url = 4;
+  // Provider-native institution identifier. Forwarded to the provider
+  // verbatim; the caller is responsible for its validity.
+  string institution_id = 5;
+  // ISO 3166-1 alpha-2 country code of the institution.
+  string country_code = 6;
 }
 
 message InitializeConsentResponse {

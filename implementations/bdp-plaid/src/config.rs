@@ -2,8 +2,7 @@
 //!
 //! Defines [`PlaidConfig`] — the top-level configuration loaded from
 //! a HOCON config file. Covers Plaid API credentials, gRPC server
-//! settings, consent store backend, callback server address, and
-//! BIC-to-institution mappings.
+//! settings, consent store backend, and callback server address.
 
 use std::collections::HashMap;
 
@@ -192,46 +191,6 @@ impl TeeConfig {
     }
 }
 
-// ── Institution mapping ───────────────────────────────────────────────
-
-/// Maps a BIC to a Plaid institution_id with optional metadata.
-///
-/// Same pattern as Yapily's institution mapping. When a consent is
-/// initialized with a BIC (bank_id), this mapping resolves it to a
-/// Plaid institution_id for pre-selecting the bank in Plaid Link.
-///
-/// # HOCON
-///
-/// ```hocon
-/// institution_mapping {
-///     "DEUTDEFF" { institution_id = "ins_3", name = "Deutsche Bank" }
-/// }
-/// ```
-#[derive(Debug, Clone, Deserialize)]
-pub struct InstitutionMappingEntry {
-    /// Plaid institution_id (e.g., "ins_3").
-    pub institution_id: String,
-    /// Human-readable institution name (optional).
-    pub name: Option<String>,
-}
-
-// ── Provider-controller sync config ───────────────────────────────────
-
-/// Sync cadence read by external provider-discovery tooling. The provider
-/// server does not use these values; they are modelled only so the shared
-/// config (which carries them) deserializes under `deny_unknown_fields`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ProviderSyncConfig {
-    #[serde(default)]
-    pub consent_sync_interval_seconds: u32,
-    #[serde(default)]
-    pub transaction_processing_sync_interval_seconds: u32,
-    #[serde(default)]
-    pub authorization_poll_interval_seconds: u32,
-    #[serde(default)]
-    pub authorization_poll_max_duration_seconds: u32,
-}
-
 // ── Root config ───────────────────────────────────────────────────────
 
 /// Root configuration wrapper.
@@ -256,8 +215,7 @@ pub struct ConfigRoot {
 /// `#[serde(deny_unknown_fields)]` is intentional (AR-1 / AR-2): a stale key
 /// — e.g. the removed `country_code` / `bank_identifier_scheme` — must surface
 /// as a clear startup error rather than be silently ignored. Every key the
-/// shared config carries is therefore modelled here, including the
-/// controller-owned identity fields and [`config`](Self::config).
+/// shared config carries is therefore modelled here.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaidConfig {
@@ -289,10 +247,6 @@ pub struct PlaidConfig {
     pub service_endpoint: String,
     /// Price charged per consent.
     pub consent_price: f64,
-
-    /// Sync cadence consumed by the controller (see [`ProviderSyncConfig`]).
-    #[serde(default)]
-    pub config: ProviderSyncConfig,
 
     /// Deployment jurisdiction. Single source of truth for both the
     /// Plaid Link `country_codes` parameter and the bank-identifier
@@ -360,14 +314,6 @@ pub struct PlaidConfig {
     /// ```
     #[serde(default)]
     pub consent: ConsentConfig,
-
-    /// BIC-to-Plaid institution ID mapping.
-    ///
-    /// Same pattern as Yapily's institution mapping. When a consent is
-    /// initialized with a BIC, this mapping resolves it to a Plaid
-    /// institution_id for pre-selecting the bank in Plaid Link.
-    #[serde(default)]
-    pub institution_mapping: HashMap<String, InstitutionMappingEntry>,
 
     /// Management HTTP interface configuration (metrics + health).
     ///
@@ -505,7 +451,6 @@ impl std::fmt::Debug for PlaidConfig {
             .field("callback_url", &self.callback_url)
             .field("webhook_url", &self.webhook_url)
             .field("consent", &self.consent)
-            .field("institution_mapping", &self.institution_mapping)
             .field("management", &self.management)
             .finish()
     }
@@ -672,7 +617,6 @@ mod tests {
             version: "v1".to_string(),
             service_endpoint: "test:50051".to_string(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -682,7 +626,6 @@ mod tests {
             callback_url: callback_url.to_string(),
             webhook_url: webhook_url.map(String::from),
             consent: ConsentConfig::default(),
-            institution_mapping: HashMap::new(),
             management: ManagementConfig::default(),
         }
     }
@@ -751,7 +694,6 @@ mod tests {
             version: "v1".to_string(),
             service_endpoint: "test:50051".to_string(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -761,7 +703,6 @@ mod tests {
             callback_url: "https://example.com/callback".to_string(),
             webhook_url: None,
             consent: ConsentConfig::default(),
-            institution_mapping: HashMap::new(),
             management: ManagementConfig::default(),
         };
 
@@ -1029,40 +970,18 @@ mod tests {
         );
     }
 
-    /// The full shared config — controller-owned identity fields, the `config { … }`
-    /// sync block, and per-bank `country_code` — must deserialize under
-    /// `deny_unknown_fields` (these keys are now modelled, not rejected).
+    /// The full shared config — provider identity fields included — must
+    /// deserialize under `deny_unknown_fields`. The `config { … }` sync block
+    /// and the `institution_mapping` block are no longer modelled:
+    /// deployments must stop emitting them in the same rollout as this
+    /// version.
     #[test]
     fn test_full_shared_config_deserializes() {
-        let hocon = hocon_envelope(
-            r#"jurisdiction = "US"
-            config {
-                consent_sync_interval_seconds = 3600
-                transaction_processing_sync_interval_seconds = 86400
-                authorization_poll_interval_seconds = 5
-                authorization_poll_max_duration_seconds = 900
-            }
-            institution_mapping {
-                CHASUS33 {
-                    country_code = "US"
-                    institution_id = "ins_56"
-                }
-            }"#,
-        );
+        let hocon = hocon_envelope(r#"jurisdiction = "US""#);
         let root = load_hocon(&hocon).expect("full shared config must deserialize");
         root.plaid.validate();
         assert_eq!(root.plaid.name, "plaid");
         assert_eq!(root.plaid.consent_price, 0.20);
-        assert_eq!(
-            root.plaid
-                .config
-                .transaction_processing_sync_interval_seconds,
-            86400
-        );
-        assert_eq!(
-            root.plaid.institution_mapping["CHASUS33"].institution_id,
-            "ins_56"
-        );
     }
 
     /// P1-16.

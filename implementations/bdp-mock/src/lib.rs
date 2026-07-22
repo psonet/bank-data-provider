@@ -56,8 +56,8 @@ const MOCK_BANK_IDENTIFIER: &str = "MOCKGB2L";
 pub struct MockProviderData {
     /// Consent token (generated when user clicks "Authorize").
     pub consent_token: Option<String>,
-    /// The bank ID from the initialization request.
-    pub bank_id: String,
+    /// The institution id from the initialization request.
+    pub institution_id: String,
     /// The consent ID (UUID v7).
     #[serde(default)]
     pub consent_id: Option<String>,
@@ -141,7 +141,6 @@ pub struct MockIntegration {
     consent_public_url: String,
     consent_config: ConsentConfig,
     bank_name: String,
-    supported_banks: Vec<String>,
     metrics: Arc<Metrics>,
     url_signing_key: [u8; 32],
 }
@@ -153,7 +152,6 @@ impl MockIntegration {
         consent_public_url: String,
         consent_config: ConsentConfig,
         bank_name: String,
-        supported_banks: Vec<String>,
         metrics: Arc<Metrics>,
         url_signing_key: [u8; 32],
     ) -> Self {
@@ -163,7 +161,6 @@ impl MockIntegration {
             consent_public_url,
             consent_config,
             bank_name,
-            supported_banks,
             metrics,
             url_signing_key,
         }
@@ -177,32 +174,29 @@ impl ConsentIntegration for MockIntegration {
 
     async fn initialize(
         &self,
-        bank_id: &str,
+        institution_id: &str,
+        _country_code: &str,
         _installation_id: &str,
         _redirect_url: &str,
         _locale: &str,
     ) -> Result<(ConsentInitResult, MockProviderData), DomainError> {
-        if !self.supported_banks.is_empty() && !self.supported_banks.iter().any(|b| b == bank_id) {
-            return Err(DomainError::BankNotSupported {
-                bank_id: bank_id.to_string(),
-            });
-        }
-
+        // Any caller-supplied institution id is accepted (trust model).
         let consent_id = Uuid::now_v7();
         let consent_id_str = consent_id.to_string();
         let sig = consent_url::sign(
             &self.url_signing_key,
             "consent",
-            &[&consent_id_str, bank_id],
+            &[&consent_id_str, institution_id],
         );
+        // The query param stays `bank` — external test tooling parses it.
         let authorization_url = format!(
             "{}/consent?consent_id={}&bank={}&sig={}",
-            self.consent_public_url, consent_id_str, bank_id, sig
+            self.consent_public_url, consent_id_str, institution_id, sig
         );
 
         info!(
             consent_id = %consent_id_str,
-            bank_id,
+            institution_id,
             %authorization_url,
             "Mock consent initialized",
         );
@@ -224,7 +218,7 @@ impl ConsentIntegration for MockIntegration {
 
         let provider_data = MockProviderData {
             consent_token: None,
-            bank_id: bank_id.to_string(),
+            institution_id: institution_id.to_string(),
             consent_id: Some(consent_id_str),
         };
 
@@ -327,11 +321,11 @@ impl ConsentIntegration for MockIntegration {
         let sig = consent_url::sign(
             &self.url_signing_key,
             "consent",
-            &[consent_id_str, &provider_data.bank_id],
+            &[consent_id_str, &provider_data.institution_id],
         );
         let authorization_url = format!(
             "{}/consent?consent_id={}&bank={}&sig={}",
-            self.consent_public_url, consent_id_str, provider_data.bank_id, sig
+            self.consent_public_url, consent_id_str, provider_data.institution_id, sig
         );
 
         info!(
@@ -366,7 +360,7 @@ impl ConsentIntegration for MockIntegration {
     async fn resolve_bank_identifier(
         &self,
         _provider_data: &MockProviderData,
-        _bank_id: &str,
+        _institution_id: &str,
         _account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         Ok(Some(MOCK_BANK_IDENTIFIER.to_string()))
@@ -638,5 +632,50 @@ mod tests {
         let uuid = Uuid::now_v7();
         let parsed = parse_consent_id(&uuid.to_string()).unwrap();
         assert_eq!(uuid, parsed);
+    }
+
+    /// Build a `MockIntegration` around a lazy pool that never connects —
+    /// `initialize` does not touch the data store.
+    fn make_integration() -> MockIntegration {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@localhost:9/unused")
+            .expect("lazy pool must build without connecting");
+        MockIntegration::new(
+            Arc::new(MockBankDataStore::new_unconnected(Arc::new(pool))),
+            "GBP".to_string(),
+            "http://localhost:8081".to_string(),
+            crate::config::ConsentConfig::default(),
+            "Mock Bank".to_string(),
+            Arc::new(Metrics::new()),
+            [0u8; 32],
+        )
+    }
+
+    /// Any caller-supplied institution id is accepted (trust model) and
+    /// embedded verbatim under the legacy `bank` query param.
+    #[tokio::test]
+    async fn test_initialize_accepts_any_institution_id() {
+        let integration = make_integration();
+
+        let (init_result, provider_data) = integration
+            .initialize(
+                "any-institution",
+                "US",
+                "inst-1",
+                "https://app.example.com/done",
+                "en",
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            init_result
+                .authorization_url
+                .contains("&bank=any-institution&"),
+            "consent URL must carry the institution id under the `bank` param, got: {}",
+            init_result.authorization_url
+        );
+        assert_eq!(provider_data.institution_id, "any-institution");
+        assert!(init_result.authorization_url_expires_at.is_some());
     }
 }

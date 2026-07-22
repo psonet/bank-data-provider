@@ -686,7 +686,7 @@ mod tests {
     fn make_consent_record(consent_id: &str, item_id: &str) -> ConsentRecord<PlaidProviderData> {
         ConsentRecord {
             consent_id: consent_id.to_string(),
-            bank_id: "DEUTDEFF".to_string(),
+            institution_id: "DEUTDEFF".to_string(),
             installation_id: "inst-1".to_string(),
             provider_data: PlaidProviderData {
                 access_token: Some("access-sandbox-test".to_string()),

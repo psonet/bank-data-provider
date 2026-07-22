@@ -50,10 +50,10 @@ enum ConsentFeature {
 }
 
 message Consent {
+  reserved 2;
+  reserved "bank_id";
   // Internal provider-specific consent ID
   string consent_id = 1;
-  // sra bank ID.
-  string bank_id = 2;
   // Installation identifier — opaque ID segregating consents per app installation.
   // Passed to downstream providers as application_user_id.
   string installation_id = 3;
@@ -77,6 +77,11 @@ message Consent {
   // Bank identifier scheme configured for this consent's deployment.
   // E.g. "bic", "aba", "infsc". Empty for legacy consents.
   optional string bank_identifier_scheme = 11;
+
+  // Provider-native institution identifier the consent was initialized with.
+  // Records created before this field's introduction may carry a legacy
+  // bank id here instead.
+  string institution_id = 12;
 }
 
 message ConsentIntegrationDetails {

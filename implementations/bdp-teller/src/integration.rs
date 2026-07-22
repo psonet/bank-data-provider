@@ -44,7 +44,7 @@ pub struct TellerProviderData {
     pub enrollment_id: Option<String>,
     /// Teller user id from the Connect flow, when supplied.
     pub user_id: Option<String>,
-    /// Expected Teller institution id (resolved from `bank_id` at init time).
+    /// Expected Teller institution id, supplied by the caller at init time.
     pub institution_id: String,
     /// Account ids discovered at callback time.
     #[serde(default)]
@@ -75,39 +75,12 @@ impl std::fmt::Debug for TellerProviderData {
     }
 }
 
-/// One institution entry in the bank-id → Teller institution map.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct InstitutionEntry {
-    /// Teller institution id (e.g. `"chase"`).
-    pub institution_id: String,
-    /// Human-readable institution name.
-    pub name: String,
-}
-
-/// Maps internal SRA bank ids to Teller institution entries.
-pub struct InstitutionMapping {
-    mapping: HashMap<String, InstitutionEntry>,
-}
-
-impl InstitutionMapping {
-    pub fn new(mapping: HashMap<String, InstitutionEntry>) -> Self {
-        Self { mapping }
-    }
-
-    /// Resolve a bank id to its Teller institution entry, or `None` if the bank
-    /// is not supported by this deployment.
-    pub fn resolve(&self, bank_id: &str) -> Option<&InstitutionEntry> {
-        self.mapping.get(bank_id)
-    }
-}
-
 // ── Integration ──────────────────────────────────────────────────────────────
 
 /// Teller API integration implementing the consent, account, and transaction
 /// traits.
 pub struct TellerIntegration {
     client: Arc<TellerClient>,
-    institution_mapping: Arc<InstitutionMapping>,
     /// Public base URL of the hosted Teller Connect page; the authorization URL
     /// returned to clients points here.
     connect_base_url: String,
@@ -121,7 +94,6 @@ pub struct TellerIntegration {
 impl TellerIntegration {
     pub fn new(
         client: Arc<TellerClient>,
-        institution_mapping: Arc<InstitutionMapping>,
         connect_base_url: String,
         authorization_url_ttl_secs: u64,
         metrics: Arc<Metrics>,
@@ -129,7 +101,6 @@ impl TellerIntegration {
     ) -> Self {
         Self {
             client,
-            institution_mapping,
             connect_base_url,
             authorization_url_ttl_secs,
             metrics,
@@ -171,23 +142,18 @@ impl ConsentIntegration for TellerIntegration {
 
     async fn initialize(
         &self,
-        bank_id: &str,
+        institution_id: &str,
+        // Unused: Teller serves US institutions only.
+        _country_code: &str,
         _installation_id: &str,
         _redirect_url: &str,
         _locale: &str,
     ) -> Result<(ConsentInitResult, TellerProviderData), DomainError> {
-        // Validate the bank is supported. The user picks the actual institution
-        // inside Teller Connect; we re-validate it against this mapping at
-        // callback time.
-        let entry = self.institution_mapping.resolve(bank_id).ok_or_else(|| {
-            warn!(bank_id, "Bank id not found in Teller institution mapping");
-            DomainError::BankNotSupported {
-                bank_id: bank_id.to_string(),
-            }
-        })?;
-
+        // The caller-supplied Teller institution id is trusted as-is. It
+        // preselects the bank in Teller Connect and the callback re-validates
+        // the user's actual selection against it.
         let consent_id = uuid::Uuid::new_v4().to_string();
-        info!(%consent_id, bank_id, institution_id = %entry.institution_id, "Teller consent initialized");
+        info!(%consent_id, institution_id, "Teller consent initialized");
 
         // Teller issues no server-side link expiry (client-side widget), so we
         // impose our own TTL. This bounds enrollment time and re-enables the
@@ -216,7 +182,7 @@ impl ConsentIntegration for TellerIntegration {
             access_token: None,
             enrollment_id: None,
             user_id: None,
-            institution_id: entry.institution_id.clone(),
+            institution_id: institution_id.to_string(),
             available_account_ids: Vec::new(),
             consent_id: Some(consent_id),
             nonce: Some(nonce),
@@ -316,7 +282,7 @@ impl ConsentIntegration for TellerIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &TellerProviderData,
-        _bank_id: &str,
+        _institution_id: &str,
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         let Some(access_token) = provider_data.access_token.as_deref() else {
@@ -638,21 +604,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn institution_mapping_resolves_known_bank() {
-        let mut m = HashMap::new();
-        m.insert(
-            "my-bank".to_string(),
-            InstitutionEntry {
-                institution_id: "chase".to_string(),
-                name: "Chase".to_string(),
-            },
-        );
-        let mapping = InstitutionMapping::new(m);
-        assert_eq!(mapping.resolve("my-bank").unwrap().institution_id, "chase");
-        assert!(mapping.resolve("unknown").is_none());
-    }
-
-    #[test]
     fn teller_api_error_maps_to_provider_error() {
         let err = TellerError::Api {
             http_status: 400,
@@ -682,17 +633,8 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn make_integration(base_url: &str) -> TellerIntegration {
-        let mut m = HashMap::new();
-        m.insert(
-            "my-bank".to_string(),
-            InstitutionEntry {
-                institution_id: "chase".to_string(),
-                name: "Chase".to_string(),
-            },
-        );
         TellerIntegration::new(
             Arc::new(TellerClient::new_without_cert(base_url)),
-            Arc::new(InstitutionMapping::new(m)),
             "https://connect.example.com".to_string(),
             1800,
             Arc::new(Metrics::new()),
@@ -776,7 +718,7 @@ mod tests {
     async fn initialize_returns_connect_url_and_provider_data() {
         let integ = make_integration("https://api.example.com");
         let (res, data) = integ
-            .initialize("my-bank", "inst-1", "https://app/redir", "en")
+            .initialize("chase", "US", "inst-1", "https://app/redir", "en")
             .await
             .unwrap();
         assert!(res
@@ -786,18 +728,27 @@ mod tests {
         assert!(res.features.is_empty());
         // A self-imposed expiry is set (Teller provides none), ~30 min out.
         assert!(res.authorization_url_expires_at.is_some());
+        // The caller-supplied institution id is stored verbatim.
         assert_eq!(data.institution_id, "chase");
         assert!(data.access_token.is_none());
     }
 
+    /// Any institution id is accepted at init — the value is trusted, not
+    /// validated against configuration.
     #[tokio::test]
-    async fn initialize_rejects_unknown_bank() {
+    async fn initialize_accepts_any_institution_id() {
         let integ = make_integration("https://api.example.com");
-        let err = integ
-            .initialize("nope", "inst-1", "https://app", "en")
+        let (_, data) = integ
+            .initialize(
+                "some-unknown-institution",
+                "US",
+                "inst-1",
+                "https://app",
+                "en",
+            )
             .await
-            .unwrap_err();
-        assert!(matches!(err, DomainError::BankNotSupported { .. }));
+            .unwrap();
+        assert_eq!(data.institution_id, "some-unknown-institution");
     }
 
     #[tokio::test]

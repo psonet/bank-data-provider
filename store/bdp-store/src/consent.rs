@@ -1,7 +1,7 @@
 //! [`ConsentStore`] adapter backed by three [`KvStore`] namespaces.
 //!
 //! Uses one namespace for consent records (keyed by `consent_id`),
-//! another for a secondary pending index (keyed by `{installation_id}:{bank_id}`),
+//! another for a secondary pending index (keyed by `{installation_id}:{institution_id}`),
 //! and a third for provider-specific reference lookups (keyed by a
 //! provider-defined string, e.g. Yapily's `consent_request_id`).
 
@@ -52,7 +52,7 @@ where
 /// [`ConsentStore`] implementation backed by three [`KvStore`] namespaces.
 ///
 /// - `records`: primary store keyed by `consent_id`
-/// - `pending_index`: secondary index keyed by `{installation_id}:{bank_id}`
+/// - `pending_index`: secondary index keyed by `{installation_id}:{institution_id}`
 ///   → `consent_id` (for fast pending consent lookup)
 /// - `provider_ref_index`: secondary index keyed by a provider-specific
 ///   reference string → `consent_id` (for O(1) callback/webhook lookup)
@@ -71,8 +71,8 @@ impl<S: KvStore> ConsentStoreKv<S> {
         }
     }
 
-    fn pending_key(installation_id: &str, bank_id: &str) -> Vec<u8> {
-        format!("{}:{}", installation_id, bank_id).into_bytes()
+    fn pending_key(installation_id: &str, institution_id: &str) -> Vec<u8> {
+        format!("{}:{}", installation_id, institution_id).into_bytes()
     }
 }
 
@@ -87,7 +87,7 @@ where
         self.records.put(key, &value).await.map_err(kv_to_domain)?;
 
         if record.status() == ConsentRecordStatus::AwaitingAuthorization {
-            let idx_key = Self::pending_key(&record.installation_id, &record.bank_id);
+            let idx_key = Self::pending_key(&record.installation_id, &record.institution_id);
             self.pending_index
                 .put(&idx_key, record.consent_id.as_bytes())
                 .await
@@ -109,12 +109,12 @@ where
         }
     }
 
-    async fn find_pending_by_installation_and_bank(
+    async fn find_pending_by_installation_and_institution(
         &self,
         installation_id: &str,
-        bank_id: &str,
+        institution_id: &str,
     ) -> Result<Option<ConsentRecord<D>>, DomainError> {
-        let idx_key = Self::pending_key(installation_id, bank_id);
+        let idx_key = Self::pending_key(installation_id, institution_id);
         match self
             .pending_index
             .get(&idx_key)
@@ -172,7 +172,7 @@ where
             .await
             .map_err(kv_to_domain)?;
 
-        let idx_key = Self::pending_key(&record.installation_id, &record.bank_id);
+        let idx_key = Self::pending_key(&record.installation_id, &record.institution_id);
         if old_record.status() == ConsentRecordStatus::AwaitingAuthorization
             && record.status() != ConsentRecordStatus::AwaitingAuthorization
         {
@@ -275,12 +275,12 @@ mod tests {
     fn make_record(
         consent_id: &str,
         installation_id: &str,
-        bank_id: &str,
+        institution_id: &str,
     ) -> ConsentRecord<TestProviderData> {
         let now = Utc::now();
         ConsentRecord {
             consent_id: consent_id.to_string(),
-            bank_id: bank_id.to_string(),
+            institution_id: institution_id.to_string(),
             installation_id: installation_id.to_string(),
             created_at: now,
             updated_at: now,
@@ -338,19 +338,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_find_pending_by_installation_and_bank() {
+    async fn test_find_pending_by_installation_and_institution() {
         let store = make_store();
         let record = make_record("c-1", "installation-1", "bank-1");
         store.save(record).await.unwrap();
 
         let found: Option<ConsentRecord<TestProviderData>> = store
-            .find_pending_by_installation_and_bank("installation-1", "bank-1")
+            .find_pending_by_installation_and_institution("installation-1", "bank-1")
             .await
             .unwrap();
         assert!(found.is_some());
 
         let not_found: Option<ConsentRecord<TestProviderData>> = store
-            .find_pending_by_installation_and_bank("installation-1", "bank-2")
+            .find_pending_by_installation_and_institution("installation-1", "bank-2")
             .await
             .unwrap();
         assert!(not_found.is_none());
@@ -364,7 +364,7 @@ mod tests {
         store.save(record).await.unwrap();
 
         let result: Option<ConsentRecord<TestProviderData>> = store
-            .find_pending_by_installation_and_bank("installation-1", "bank-1")
+            .find_pending_by_installation_and_institution("installation-1", "bank-1")
             .await
             .unwrap();
         assert!(result.is_none());
@@ -403,7 +403,7 @@ mod tests {
         store.save(record).await.unwrap();
 
         let found: Option<ConsentRecord<TestProviderData>> = store
-            .find_pending_by_installation_and_bank("installation-1", "bank-1")
+            .find_pending_by_installation_and_institution("installation-1", "bank-1")
             .await
             .unwrap();
         assert!(found.is_some());
@@ -414,13 +414,13 @@ mod tests {
         store.update(updated).await.unwrap();
 
         let not_found: Option<ConsentRecord<TestProviderData>> = store
-            .find_pending_by_installation_and_bank("installation-1", "bank-1")
+            .find_pending_by_installation_and_institution("installation-1", "bank-1")
             .await
             .unwrap();
         assert!(not_found.is_none());
     }
 
-    /// Verifies that creating a new consent for the same (installation_id, bank_id)
+    /// Verifies that creating a new consent for the same (installation_id, institution_id)
     /// succeeds when the previous consent has been transitioned to a terminal state.
     #[tokio::test]
     async fn test_new_consent_allowed_after_terminal_states() {
@@ -439,7 +439,7 @@ mod tests {
 
             // Verify the pending index entry exists
             let found: Option<ConsentRecord<TestProviderData>> = store
-                .find_pending_by_installation_and_bank("installation-1", "bank-1")
+                .find_pending_by_installation_and_institution("installation-1", "bank-1")
                 .await
                 .unwrap();
             assert!(found.is_some(), "pending index should contain old consent");
@@ -466,7 +466,7 @@ mod tests {
 
             // 3. Verify the pending check returns None
             let result: Option<ConsentRecord<TestProviderData>> = store
-                .find_pending_by_installation_and_bank("installation-1", "bank-1")
+                .find_pending_by_installation_and_institution("installation-1", "bank-1")
                 .await
                 .unwrap();
             assert!(
@@ -475,13 +475,13 @@ mod tests {
                 terminal_status,
             );
 
-            // 4. Save a new consent for the same (installation_id, bank_id)
+            // 4. Save a new consent for the same (installation_id, institution_id)
             let new_record = make_record("c-new", "installation-1", "bank-1");
             store.save(new_record).await.unwrap();
 
             // 5. Verify the new consent is now pending
             let found: Option<ConsentRecord<TestProviderData>> = store
-                .find_pending_by_installation_and_bank("installation-1", "bank-1")
+                .find_pending_by_installation_and_institution("installation-1", "bank-1")
                 .await
                 .unwrap();
             assert!(found.is_some(), "new consent should be found as pending");

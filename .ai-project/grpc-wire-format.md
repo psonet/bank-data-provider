@@ -32,7 +32,6 @@ programmatic consumption:
 
 | Variant | Code | gRPC Status |
 |---------|------|-------------|
-| `BankNotSupported` | 1001 | `NOT_FOUND` |
 | `PendingConsentExists` | 1002 | `ALREADY_EXISTS` |
 | `ConsentNotFound` | 1003 | `NOT_FOUND` |
 | `InvalidConsentStatus` | 1004 | `FAILED_PRECONDITION` |

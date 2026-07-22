@@ -33,5 +33,5 @@ pub(crate) mod webhook;
 pub use client::PlaidClient;
 pub use consent_callback_handler::{callback_router, PlaidCallbackHandler};
 pub use date_filter::PlaidDateRangeFilter;
-pub use integration::{InstitutionMapping, PlaidBatchInfo, PlaidIntegration, PlaidProviderData};
+pub use integration::{PlaidBatchInfo, PlaidIntegration, PlaidProviderData};
 pub use webhook::{webhook_router_raw, JwkKeyCache, PlaidWebhookHandler};

@@ -28,8 +28,8 @@ use bdp_sync_prover::TransactionSyncProver;
 use bdp_sync_prover_local::LocalEnclave;
 use bdp_teller::config::{ConfigRoot, StoreConfig, TellerConfig};
 use bdp_teller::{
-    connect_router, webhook_router, InstitutionMapping, TellerClient, TellerConnectHandler,
-    TellerIntegration, TellerProviderData, TellerWebhookHandler,
+    connect_router, webhook_router, TellerClient, TellerConnectHandler, TellerIntegration,
+    TellerProviderData, TellerWebhookHandler,
 };
 use clap::Parser;
 use hocon::HoconLoader;
@@ -88,7 +88,6 @@ async fn run_server<CS, SS, SSS>(
     sync_state_store: Arc<SSS>,
     integration: Arc<TellerIntegration>,
     client: Arc<TellerClient>,
-    institution_mapping: Arc<InstitutionMapping>,
     metrics: Arc<Metrics>,
 ) where
     CS: ConsentStore<TellerProviderData> + 'static,
@@ -185,7 +184,6 @@ async fn run_server<CS, SS, SSS>(
     let connect_handler = Arc::new(TellerConnectHandler::new(
         Arc::clone(&consent_store),
         client,
-        institution_mapping,
         config.application_id.clone(),
         config.environment.clone(),
         &config.products,
@@ -246,13 +244,10 @@ async fn main() {
         TellerClient::new(&api_base_url, cert_pem.as_deref())
             .expect("failed to build Teller client"),
     );
-    let institution_mapping = Arc::new(InstitutionMapping::new(config.institution_mapping.clone()));
-
     let metrics = Arc::new(Metrics::new());
 
     let integration = Arc::new(TellerIntegration::new(
         Arc::clone(&client),
-        Arc::clone(&institution_mapping),
         config.connect_base_url.clone(),
         config.authorization_url_ttl_secs,
         Arc::clone(&metrics),
@@ -287,7 +282,6 @@ async fn main() {
                 commitment_store,
                 integration,
                 client,
-                institution_mapping,
                 metrics,
             )
             .await;
@@ -330,7 +324,6 @@ async fn main() {
                 commitment_store,
                 integration,
                 client,
-                institution_mapping,
                 metrics,
             )
             .await;

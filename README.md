@@ -162,7 +162,7 @@ trait. No domain crate depends on a concrete storage backend.
 | Store | Persists | Key | Namespace |
 |-------|----------|-----|-----------|
 | `ConsentStoreKv` | Consent records + credentials | `{consent_id}` | `consent_records` |
-| `ConsentStoreKv` | Pending-consent index for deduplication | `{installation_id}:{bank_id}` | `pending_index` |
+| `ConsentStoreKv` | Pending-consent index for deduplication | `{installation_id}:{institution_id}` | `pending_index` |
 | `SnapshotStoreKv` | `tx_id → content_hash` maps | `{consent}:{account}:{cursor}` | `snapshots` |
 | `CommitmentStoreKv` | Serialized Verkle tree state | `{consent}:{account}:{cursor}` | `sync_state` |
 
@@ -188,7 +188,7 @@ service ConsentService {
 ```
 
 ```
-InitializeConsent(bank_id, installation_id, redirect_url)
+InitializeConsent(institution_id, country_code, installation_id, redirect_url)
   → { consent_id, authorization_url }
 
 User opens authorization_url in browser, grants access at the bank.
@@ -434,7 +434,8 @@ cargo run -p bdp-mock --bin mock-server -- -vvv
 
 # In another terminal, use the CLI to interact with the server
 cargo run -p cli -- consent init \
-    --bank mock-bank \
+    --institution mock-bank \
+    --country-code GB \
     --installation my-app-01 \
     --redirect-url http://localhost:8081/callback
 

@@ -21,8 +21,7 @@ use bdp_sync_prover::TransactionSyncProver;
 use bdp_sync_prover_local::LocalEnclave;
 use bdp_yapily::config::{ConfigRoot, StoreConfig, YapilyConfig};
 use bdp_yapily::{
-    callback_router, InstitutionMapping, YapilyCallbackHandler, YapilyClient, YapilyIntegration,
-    YapilyProviderData,
+    callback_router, YapilyCallbackHandler, YapilyClient, YapilyIntegration, YapilyProviderData,
 };
 use clap::Parser;
 use hocon::HoconLoader;
@@ -228,8 +227,6 @@ async fn main() {
         &config.api_key,
         &config.api_secret,
     ));
-    let institution_mapping = Arc::new(InstitutionMapping::new(config.institutions.clone()));
-
     info!(
         strategy = ?config.mutability.strategy,
         immutable_after_days = config.mutability.immutable_after_days,
@@ -241,7 +238,6 @@ async fn main() {
     // Provider (pure API client — no storage access)
     let integration = Arc::new(YapilyIntegration::new(
         Arc::clone(&api_client),
-        institution_mapping,
         config.callback_url.clone(),
         config.mutability.clone(),
         config.accounts.unsupported_types.iter().cloned().collect(),

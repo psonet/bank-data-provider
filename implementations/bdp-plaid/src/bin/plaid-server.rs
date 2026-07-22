@@ -20,8 +20,8 @@ use bdp_kv_store_sql::SqlKvStore;
 use bdp_metrics::{start_management_server, Metrics, ProviderInfo};
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
-    callback_router, webhook_router_raw, InstitutionMapping, JwkKeyCache, PlaidCallbackHandler,
-    PlaidClient, PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
+    callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
+    PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
 };
 use bdp_store::{CommitmentStoreKv, ConsentStoreKv};
 use bdp_sync_commitment::SyncCommitmentStore;
@@ -94,7 +94,6 @@ async fn run_server<CS, SSS>(
     consent_store: Arc<CS>,
     sync_state_store: Arc<SSS>,
     integration: Arc<PlaidIntegration>,
-    institution_mapping: Arc<InstitutionMapping>,
     client: Arc<PlaidClient>,
     metrics: Arc<Metrics>,
 ) where
@@ -188,7 +187,6 @@ async fn run_server<CS, SSS>(
     let callback_handler = Arc::new(PlaidCallbackHandler::new(
         Arc::clone(&client),
         Arc::clone(&consent_store),
-        institution_mapping,
         config.consent.default_consent_expiration_days,
     ));
     let callback_app = callback_router(callback_handler);
@@ -253,25 +251,6 @@ async fn main() {
         &config.client_id,
         &config.secret,
     ));
-    let institution_mapping = Arc::new(InstitutionMapping::new(config.institution_mapping.clone()));
-
-    if config.institution_mapping.is_empty() {
-        info!("Institution mapping: none configured");
-    } else {
-        info!(
-            count = config.institution_mapping.len(),
-            "Institution mapping configured"
-        );
-        for (bic, entry) in &config.institution_mapping {
-            info!(
-                bic = %bic,
-                institution_id = %entry.institution_id,
-                name = ?entry.name,
-                "  mapped BIC",
-            );
-        }
-    }
-
     info!(
         base_url = %base_url,
         "Plaid client configured",
@@ -283,7 +262,6 @@ async fn main() {
     let integration = Arc::new(PlaidIntegration::new(
         Arc::clone(&client),
         config.clone(),
-        Arc::clone(&institution_mapping),
         Arc::clone(&metrics),
     ));
 
@@ -312,7 +290,6 @@ async fn main() {
                 consent_store,
                 commitment_store,
                 integration,
-                institution_mapping,
                 client,
                 metrics,
             )
@@ -351,7 +328,6 @@ async fn main() {
                 consent_store,
                 commitment_store,
                 integration,
-                institution_mapping,
                 client,
                 metrics,
             )

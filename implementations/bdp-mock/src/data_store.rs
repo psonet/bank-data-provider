@@ -87,6 +87,14 @@ impl MockBankDataStore {
         Ok(Self { pool })
     }
 
+    /// Wrap an existing pool without applying the schema. Test-only: lets
+    /// unit tests of code paths that never query the store build one around
+    /// a lazy pool that never connects.
+    #[cfg(test)]
+    pub(crate) fn new_unconnected(pool: Arc<PgPool>) -> Self {
+        Self { pool }
+    }
+
     // ── Consent state ─────────────────────────────────────────────────
 
     /// Record consent state (links consent_id ↔ consent_token, sets expiration).

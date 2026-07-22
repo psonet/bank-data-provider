@@ -37,7 +37,7 @@ use bdp_integration::{
 use crate::client::{
     AuthGetResponse, CreateLinkTokenRequest, PlaidClient, PlaidError, PlaidTransaction,
 };
-use crate::config::{InstitutionMappingEntry, PlaidConfig};
+use crate::config::PlaidConfig;
 use crate::cursor::{compute_scope_hash, PlaidCursorState};
 
 /// Maximum number of transactions to fetch per sync page.
@@ -144,50 +144,6 @@ impl BatchInfo for PlaidBatchInfo {
     }
 }
 
-// ── Institution mapping ───────────────────────────────────────────────
-
-/// Maps BIC codes to Plaid institution IDs.
-///
-/// Same pattern as Yapily's `InstitutionMapping`.
-pub struct InstitutionMapping {
-    bic_to_entry: HashMap<String, InstitutionMappingEntry>,
-    institution_id_to_bic: HashMap<String, String>,
-}
-
-impl InstitutionMapping {
-    /// Create a new mapping from the configuration.
-    pub fn new(entries: HashMap<String, InstitutionMappingEntry>) -> Self {
-        let institution_id_to_bic: HashMap<String, String> = entries
-            .iter()
-            .map(|(bic, entry)| (entry.institution_id.clone(), bic.clone()))
-            .collect();
-
-        Self {
-            bic_to_entry: entries,
-            institution_id_to_bic,
-        }
-    }
-
-    /// Look up the Plaid institution_id for a BIC.
-    pub fn get_institution_id(&self, bic: &str) -> Option<&str> {
-        self.bic_to_entry
-            .get(bic)
-            .map(|e| e.institution_id.as_str())
-    }
-
-    /// Reverse lookup: find the BIC for a Plaid institution_id.
-    pub fn get_bic(&self, institution_id: &str) -> Option<&str> {
-        self.institution_id_to_bic
-            .get(institution_id)
-            .map(String::as_str)
-    }
-
-    /// Check if a BIC is mapped.
-    pub fn contains_bic(&self, bic: &str) -> bool {
-        self.bic_to_entry.contains_key(bic)
-    }
-}
-
 // ── PlaidIntegration ──────────────────────────────────────────────────
 
 /// Plaid provider integration (Path B — Native Sync).
@@ -199,22 +155,15 @@ impl InstitutionMapping {
 pub struct PlaidIntegration {
     client: Arc<PlaidClient>,
     config: PlaidConfig,
-    institution_mapping: Arc<InstitutionMapping>,
     metrics: Arc<Metrics>,
 }
 
 impl PlaidIntegration {
     /// Create a new Plaid integration.
-    pub fn new(
-        client: Arc<PlaidClient>,
-        config: PlaidConfig,
-        institution_mapping: Arc<InstitutionMapping>,
-        metrics: Arc<Metrics>,
-    ) -> Self {
+    pub fn new(client: Arc<PlaidClient>, config: PlaidConfig, metrics: Arc<Metrics>) -> Self {
         Self {
             client,
             config,
-            institution_mapping,
             metrics,
         }
     }
@@ -227,7 +176,10 @@ impl ConsentIntegration for PlaidIntegration {
 
     fn initialize(
         &self,
-        bank_id: &str,
+        institution_id: &str,
+        // Unused: Plaid Link country coverage comes from the deployment's
+        // `jurisdiction` config, not from the per-consent country.
+        _country_code: &str,
         installation_id: &str,
         redirect_url: &str,
         locale: &str,
@@ -235,26 +187,17 @@ impl ConsentIntegration for PlaidIntegration {
            + Send {
         let client = Arc::clone(&self.client);
         let config = self.config.clone();
-        let institution_mapping = Arc::clone(&self.institution_mapping);
-        let bank_id = bank_id.to_string();
+        // The caller-supplied institution_id is trusted and persisted by the
+        // orchestration layer; it is not sent to Plaid (a legacy field
+        // incompatible with Hosted Link) — the user picks the institution in
+        // the Link UI and the callback records the actual selection.
+        let institution_id = institution_id.to_string();
         let installation_id = installation_id.to_string();
         // redirect_url not used: Plaid Hosted Link uses callback_url from config
         let _ = redirect_url;
         let locale = locale.to_string();
 
         async move {
-            // Validate that the BIC is known when an institution mapping is
-            // configured.  We no longer send institution_id to Plaid (it is a
-            // legacy field incompatible with Hosted Link), but we still use the
-            // mapping to verify the BIC and later reverse-map in the callback.
-            if !institution_mapping.bic_to_entry.is_empty()
-                && !institution_mapping.contains_bic(&bank_id)
-            {
-                return Err(DomainError::BankNotSupported {
-                    bank_id: bank_id.clone(),
-                });
-            }
-
             let language = if locale.is_empty() {
                 &config.language
             } else {
@@ -331,14 +274,14 @@ impl ConsentIntegration for PlaidIntegration {
             if config.jurisdiction == "US" {
                 features.push(ConsentFeature::Extension);
                 debug!(
-                    bank_id = %bank_id,
+                    institution_id = %institution_id,
                     "US jurisdiction: Extension feature enabled for this consent",
                 );
             }
 
             info!(
                 %consent_id,
-                bank_id = %bank_id,
+                institution_id = %institution_id,
                 "Plaid consent initialized via Hosted Link",
             );
 
@@ -696,7 +639,7 @@ impl ConsentIntegration for PlaidIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &Self::ProviderData,
-        _bank_id: &str,
+        _institution_id: &str,
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         // Defensive guard: an empty `account_id` cannot match any Plaid
@@ -1578,26 +1521,6 @@ mod tests {
     }
 
     #[test]
-    fn test_institution_mapping_bidirectional() {
-        let mut entries = HashMap::new();
-        entries.insert(
-            "DEUTDEFF".to_string(),
-            InstitutionMappingEntry {
-                institution_id: "ins_3".to_string(),
-                name: Some("Deutsche Bank".to_string()),
-            },
-        );
-        let mapping = InstitutionMapping::new(entries);
-
-        assert_eq!(mapping.get_institution_id("DEUTDEFF"), Some("ins_3"));
-        assert_eq!(mapping.get_bic("ins_3"), Some("DEUTDEFF"));
-        assert!(mapping.contains_bic("DEUTDEFF"));
-        assert!(!mapping.contains_bic("UNKNOWN"));
-        assert_eq!(mapping.get_institution_id("UNKNOWN"), None);
-        assert_eq!(mapping.get_bic("unknown_id"), None);
-    }
-
-    #[test]
     fn test_provider_data_debug_redacts_secrets() {
         let data = PlaidProviderData {
             access_token: Some("access-sandbox-secret-value".into()),
@@ -1634,7 +1557,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -1644,7 +1566,6 @@ mod tests {
             callback_url: "https://example.com/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: ManagementConfig::default(),
         };
 
@@ -1695,7 +1616,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -1705,30 +1625,19 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: ManagementConfig::default(),
         };
 
-        let mut mapping_entries = HashMap::new();
-        mapping_entries.insert(
-            "DEUTDEFF".to_string(),
-            InstitutionMappingEntry {
-                institution_id: "ins_109508".to_string(),
-                name: Some("First Platypus Bank".to_string()),
-            },
-        );
-        let institution_mapping = Arc::new(InstitutionMapping::new(mapping_entries));
+        let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::new()));
 
-        let integration = PlaidIntegration::new(
-            client,
-            config,
-            institution_mapping,
-            Arc::new(Metrics::new()),
-        );
-
-        // Act: initialize consent for a mapped BIC
         let result = integration
-            .initialize("DEUTDEFF", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "ins_109508",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await;
 
         // Assert: the call succeeds (no INVALID_INSTITUTION error)
@@ -1766,11 +1675,28 @@ mod tests {
         );
     }
 
-    /// Verify that `initialize()` returns `BankNotSupported` when a BIC is
-    /// not in the configured institution mapping.
+    /// Verify that `initialize()` accepts any caller-supplied institution id:
+    /// the value is trusted, never validated against configuration.
     #[tokio::test]
-    async fn test_initialize_unknown_bic_returns_bank_not_supported() {
-        let client = Arc::new(PlaidClient::new_without_auth("http://unused"));
+    async fn test_initialize_accepts_any_institution_id() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-test",
+                "expiration": "2099-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=test",
+                "request_id": "req-test-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
 
         let config = PlaidConfig {
             #[cfg(feature = "devmode")]
@@ -1783,7 +1709,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -1793,39 +1718,25 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: ManagementConfig::default(),
         };
 
-        let mut mapping_entries = HashMap::new();
-        mapping_entries.insert(
-            "DEUTDEFF".to_string(),
-            InstitutionMappingEntry {
-                institution_id: "ins_109508".to_string(),
-                name: Some("First Platypus Bank".to_string()),
-            },
-        );
-        let institution_mapping = Arc::new(InstitutionMapping::new(mapping_entries));
+        let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::new()));
 
-        let integration = PlaidIntegration::new(
-            client,
-            config,
-            institution_mapping,
-            Arc::new(Metrics::new()),
-        );
-
-        // Act: try to initialize with a BIC not in the mapping
         let result = integration
-            .initialize("BNPAFRPP", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "ins_never_seen_before",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await;
 
-        // Assert: BankNotSupported error
-        match result {
-            Err(DomainError::BankNotSupported { bank_id }) => {
-                assert_eq!(bank_id, "BNPAFRPP");
-            }
-            other => panic!("expected BankNotSupported, got: {other:?}"),
-        }
+        assert!(
+            result.is_ok(),
+            "any institution id must be accepted, got: {result:?}"
+        );
     }
 
     /// US region includes the Extension feature in the consent init result.
@@ -1860,7 +1771,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -1870,18 +1780,18 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: Default::default(),
         };
-        let integration = PlaidIntegration::new(
-            client,
-            config,
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
         let (init_result, _) = integration
-            .initialize("SOME_BIC", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "SOME_BIC",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await
             .unwrap();
 
@@ -1923,7 +1833,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -1933,18 +1842,18 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: Default::default(),
         };
-        let integration = PlaidIntegration::new(
-            client,
-            config,
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
         let (init_result, _) = integration
-            .initialize("SOME_BIC", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "SOME_BIC",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await
             .unwrap();
 
@@ -2013,7 +1922,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -2023,15 +1931,9 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: Default::default(),
         };
-        let integration = PlaidIntegration::new(
-            client,
-            config,
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
         let provider_data = PlaidProviderData {
             access_token: None,
@@ -2085,7 +1987,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -2095,15 +1996,9 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: Default::default(),
         };
-        let integration = PlaidIntegration::new(
-            client,
-            config,
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
         let now = Utc::now();
         let provider_data = PlaidProviderData {
@@ -2180,7 +2075,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -2190,15 +2084,9 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: Default::default(),
         };
-        let integration = PlaidIntegration::new(
-            client,
-            config,
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
         // Provider data simulating an authorized consent whose link_token was
         // cleared after the original authorization (the realistic state at
@@ -2300,7 +2188,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -2310,7 +2197,6 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: Default::default(),
         }
     }
@@ -2349,12 +2235,8 @@ mod tests {
             .await;
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
-        let integration = PlaidIntegration::new(
-            client,
-            delete_test_config(),
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration =
+            PlaidIntegration::new(client, delete_test_config(), Arc::new(Metrics::default()));
 
         integration
             .delete(&authorized_provider_data())
@@ -2385,12 +2267,8 @@ mod tests {
             .await;
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
-        let integration = PlaidIntegration::new(
-            client,
-            delete_test_config(),
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration =
+            PlaidIntegration::new(client, delete_test_config(), Arc::new(Metrics::default()));
 
         integration
             .delete(&authorized_provider_data())
@@ -2419,12 +2297,8 @@ mod tests {
             .await;
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
-        let integration = PlaidIntegration::new(
-            client,
-            delete_test_config(),
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration =
+            PlaidIntegration::new(client, delete_test_config(), Arc::new(Metrics::default()));
 
         integration
             .delete(&authorized_provider_data())
@@ -2454,12 +2328,8 @@ mod tests {
             .await;
 
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
-        let integration = PlaidIntegration::new(
-            client,
-            delete_test_config(),
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration =
+            PlaidIntegration::new(client, delete_test_config(), Arc::new(Metrics::default()));
 
         let result = integration.delete(&authorized_provider_data()).await;
         assert!(result.is_err(), "non-tolerated errors must propagate");
@@ -2470,12 +2340,8 @@ mod tests {
     #[tokio::test]
     async fn test_delete_noop_when_no_access_token() {
         let client = Arc::new(PlaidClient::new_without_auth("http://unused"));
-        let integration = PlaidIntegration::new(
-            client,
-            delete_test_config(),
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        );
+        let integration =
+            PlaidIntegration::new(client, delete_test_config(), Arc::new(Metrics::default()));
 
         let mut data = authorized_provider_data();
         data.access_token = None;
@@ -2617,7 +2483,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -2627,15 +2492,9 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: Default::default(),
         };
-        PlaidIntegration::new(
-            client,
-            config,
-            Arc::new(InstitutionMapping::new(HashMap::new())),
-            Arc::new(Metrics::default()),
-        )
+        PlaidIntegration::new(client, config, Arc::new(Metrics::default()))
     }
 
     /// Provider data with an access_token suitable for the
@@ -3708,14 +3567,6 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut mapping_entries = HashMap::new();
-        mapping_entries.insert(
-            "DEUTDEFF".to_string(),
-            InstitutionMappingEntry {
-                institution_id: "ins_109508".to_string(),
-                name: Some("First Platypus Bank".to_string()),
-            },
-        );
         let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
         let config = PlaidConfig {
             #[cfg(feature = "devmode")]
@@ -3728,7 +3579,6 @@ mod tests {
             version: "v1".into(),
             service_endpoint: "test:50051".into(),
             consent_price: 0.20,
-            config: Default::default(),
             language: "en".into(),
             grpc: Default::default(),
             store: Default::default(),
@@ -3738,18 +3588,18 @@ mod tests {
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
             consent: Default::default(),
-            institution_mapping: HashMap::new(),
             management: Default::default(),
         };
-        let integration = PlaidIntegration::new(
-            client,
-            config,
-            Arc::new(InstitutionMapping::new(mapping_entries)),
-            Arc::new(Metrics::default()),
-        );
+        let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
         integration
-            .initialize("DEUTDEFF", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "ins_109508",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await
             .expect("initialize must succeed for EU jurisdiction");
 
@@ -3796,7 +3646,13 @@ mod tests {
         let expected = integration.config.bank_identifier_scheme();
 
         let (init_result, _data) = integration
-            .initialize("ANY_BIC", "install-1", "http://redirect.example.com", "en")
+            .initialize(
+                "ANY_BIC",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
             .await
             .expect("initialize must succeed");
 

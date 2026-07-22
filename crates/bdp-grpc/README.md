@@ -54,7 +54,6 @@ trailer.
 
 | DomainError variant | gRPC code | Proto detail type |
 |---|---|---|
-| `BankNotSupported` | `INVALID_ARGUMENT` | `BankNotSupportedError` |
 | `PendingConsentExists` | `ALREADY_EXISTS` | `PendingConsentExists` |
 | `ConsentNotFound` | `NOT_FOUND` | `ConsentNotFoundError` |
 | `InvalidConsentStatus` | `FAILED_PRECONDITION` | `InvalidConsentStatus` |

@@ -12,17 +12,13 @@ use crate::consent::ConsentStatus;
 /// in the gRPC wrapper layer (see `bdp-grpc::domain_error`).
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DomainError {
-    /// The bank_id is not supported by this provider.
-    #[error("Bank not supported: {bank_id}")]
-    BankNotSupported { bank_id: String },
-
-    /// A pending consent already exists for this installation + bank.
+    /// A pending consent already exists for this installation + institution.
     #[error(
-        "Pending consent already exists for installation {installation_id} and bank {bank_id}"
+        "Pending consent already exists for installation {installation_id} and institution {institution_id}"
     )]
     PendingConsentExists {
         installation_id: String,
-        bank_id: String,
+        institution_id: String,
     },
 
     /// The consent was not found.
@@ -130,12 +126,9 @@ mod tests {
     fn test_all_variants_display() {
         // Verify every variant produces a non-empty Display string.
         let variants: Vec<DomainError> = vec![
-            DomainError::BankNotSupported {
-                bank_id: "X".into(),
-            },
             DomainError::PendingConsentExists {
                 installation_id: "i".into(),
-                bank_id: "b".into(),
+                institution_id: "b".into(),
             },
             DomainError::ConsentNotFound {
                 consent_id: "c".into(),

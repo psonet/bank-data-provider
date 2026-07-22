@@ -4,7 +4,7 @@
 //! the consent flow. Displays the PSO Network logo and bank name.
 //!
 //! Three HTTP routes:
-//! - `GET /consent?consent_id={id}&bank={bank_id}` — displays the consent page
+//! - `GET /consent?consent_id={id}&bank={institution_id}` — displays the consent page
 //! - `GET /consent/authorize?consent_id={id}` — generates a consent token,
 //!   updates the consent record, and redirects to the redirect_url with
 //!   `success=true`

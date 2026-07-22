@@ -40,9 +40,8 @@ use bdp_grpc::net::pso::sra::provider::common::v1::Locale;
 // Error detail types
 use bdp_grpc::error::ProtoTypeUrl;
 use bdp_grpc::net::pso::sra::provider::common::v1::{
-    BankNotSupportedError, ConsentFeatureNotSupportedError, ConsentNotFoundError,
-    InvalidConsentStatus, InvalidRequestError, OperationNotSupportedError, PendingConsentExists,
-    ReauthorizationRequired,
+    ConsentFeatureNotSupportedError, ConsentNotFoundError, InvalidConsentStatus,
+    InvalidRequestError, OperationNotSupportedError, PendingConsentExists, ReauthorizationRequired,
 };
 use pilota::pb::well_known_types::any::Any;
 
@@ -88,9 +87,12 @@ enum Command {
 enum ConsentAction {
     /// Initialize a new consent (returns authorization URL)
     Init {
-        /// SRA bank ID
+        /// Provider-native institution identifier
         #[arg(long)]
-        bank: String,
+        institution: String,
+        /// ISO 3166-1 alpha-2 country code of the institution
+        #[arg(long)]
+        country_code: String,
         /// Installation identifier
         #[arg(long)]
         installation: String,
@@ -221,16 +223,20 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
 
     match action {
         ConsentAction::Init {
-            bank,
+            institution,
+            country_code,
             installation,
             redirect_url,
             locale,
         } => {
             eprintln!("Connecting to {addr} ...");
-            eprintln!("Initializing consent for bank={bank} installation={installation}");
+            eprintln!(
+                "Initializing consent for institution={institution} installation={installation}"
+            );
 
             let req = InitializeConsentRequest {
-                bank_id: bank.into(),
+                institution_id: institution.into(),
+                country_code: country_code.into(),
                 installation_id: installation.into(),
                 locale: Locale::from(locale),
                 redirect_url: redirect_url.into(),
@@ -1071,7 +1077,7 @@ fn format_error_code(code: ConsentErrorCode) -> &'static str {
 
 fn print_consent(consent: &Consent) {
     eprintln!("  Consent ID:   {}", consent.consent_id);
-    eprintln!("  Bank ID:      {}", consent.bank_id);
+    eprintln!("  Institution ID: {}", consent.institution_id);
     eprintln!("  Installation ID: {}", consent.installation_id);
     eprintln!("  Status:       {}", format_status(consent.status));
     eprintln!("  Redirect URL: {}", consent.redirect_url);
@@ -1138,16 +1144,11 @@ fn print_grpc_error(status: &volo_grpc::Status) {
             eprintln!("  Error:      ConsentNotFound");
             eprintln!("  Consent ID: {}", err.consent_id);
         }
-    } else if type_url == BankNotSupportedError::type_url() {
-        if let Ok(err) = BankNotSupportedError::decode(value) {
-            eprintln!("  Error:   BankNotSupported");
-            eprintln!("  Bank ID: {}", err.bank_id);
-        }
     } else if type_url == PendingConsentExists::type_url() {
         if let Ok(err) = PendingConsentExists::decode(value) {
             eprintln!("  Error:       PendingConsentExists");
             eprintln!("  Installation ID: {}", err.installation_id);
-            eprintln!("  Bank ID:     {}", err.bank_id);
+            eprintln!("  Institution ID: {}", err.institution_id);
         }
     } else if type_url == InvalidConsentStatus::type_url() {
         if let Ok(err) = InvalidConsentStatus::decode(value) {
