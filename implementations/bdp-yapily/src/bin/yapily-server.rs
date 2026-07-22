@@ -9,6 +9,7 @@ use std::time::Duration;
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::integration::instance::Quarantine;
+use bdp_grpc::auth::{AuthLayer, JwtVerifier};
 use bdp_grpc::grpc::health::v1::HealthServer;
 use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
 use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
@@ -240,10 +241,15 @@ async fn run_server<S>(
     ))
     .build();
 
+    // Every inbound RPC must carry a service token verified against the
+    // authorization server's JWKS (see the `auth` config block).
+    let verifier = JwtVerifier::new(&config.auth);
+
     let grpc_handle = tokio::spawn(async move {
         config
             .grpc
             .apply(volo_grpc::server::Server::new())
+            .layer(AuthLayer::new(verifier))
             .add_service(transaction_grpc)
             .add_service(account_grpc)
             .add_service(consent_grpc)
@@ -333,6 +339,13 @@ async fn main() {
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
     let config = root.yapily;
     config.validate().expect("invalid Yapily configuration");
+
+    // Fail fast on missing/invalid auth settings (devmode builds may use a
+    // plain-http JWKS URL).
+    config
+        .auth
+        .validate(cfg!(feature = "devmode"))
+        .expect("invalid auth configuration");
 
     #[cfg(feature = "devmode")]
     let api_base_url = config.api_base_url.as_str();

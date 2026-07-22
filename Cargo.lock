@@ -1427,6 +1427,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ark-ff 0.5.0",
+ "base64 0.22.1",
  "bdp-core",
  "bdp-exchange-rate",
  "bdp-idl-build",
@@ -1436,15 +1437,21 @@ dependencies = [
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
  "chrono",
+ "k256",
  "mockall",
  "pilota",
+ "reqwest 0.13.2",
  "serde",
+ "serde_json",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
  "tracing",
+ "url",
  "volo",
  "volo-build",
  "volo-grpc",
+ "wiremock",
 ]
 
 [[package]]

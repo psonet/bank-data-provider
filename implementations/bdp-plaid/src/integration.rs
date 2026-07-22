@@ -1871,6 +1871,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: ManagementConfig::default(),
+            auth: Default::default(),
         };
 
         let debug_output = format!("{config:?}");
@@ -1928,6 +1929,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: ManagementConfig::default(),
+            auth: Default::default(),
         };
 
         let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::new()));
@@ -2019,6 +2021,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: ManagementConfig::default(),
+            auth: Default::default(),
         };
 
         let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::new()));
@@ -2079,6 +2082,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: Default::default(),
+            auth: Default::default(),
         };
         let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
@@ -2139,6 +2143,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: Default::default(),
+            auth: Default::default(),
         };
         let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
@@ -2226,6 +2231,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: Default::default(),
+            auth: Default::default(),
         };
         let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
@@ -2289,6 +2295,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: Default::default(),
+            auth: Default::default(),
         };
         let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
@@ -2375,6 +2382,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: Default::default(),
+            auth: Default::default(),
         };
         let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
@@ -2486,6 +2494,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: Default::default(),
+            auth: Default::default(),
         }
     }
 
@@ -2779,6 +2788,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: Default::default(),
+            auth: Default::default(),
         };
         PlaidIntegration::new(client, config, Arc::new(Metrics::default()))
             .with_cursor_keys(crate::cursor::test_keys())
@@ -4164,6 +4174,7 @@ mod tests {
             webhook_url: None,
             consent: Default::default(),
             management: Default::default(),
+            auth: Default::default(),
         };
         let integration = PlaidIntegration::new(client, config, Arc::new(Metrics::default()));
 
