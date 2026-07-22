@@ -86,7 +86,8 @@ struct Cli {
 
     /// Service token (JWT) sent as `authorization: Bearer <token>` metadata.
     /// The server rejects unauthenticated requests. Falls back to the
-    /// BDP_AUTH_TOKEN environment variable.
+    /// BDP_AUTH_TOKEN environment variable — prefer the variable on shared
+    /// hosts, where command-line arguments are visible to other users.
     #[arg(long, global = true)]
     auth_token: Option<String>,
 

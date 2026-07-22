@@ -154,8 +154,12 @@ impl GrpcServerConfig {
 ///
 /// Verification is always enforced: `jwks_url` and `allowed_issuers` are
 /// required, and an empty configuration is a startup error, never a bypass.
+///
+/// `deny_unknown_fields` does not recurse from parent configs, so it is
+/// declared here too: a typo'd tuning key must fail at startup instead of
+/// silently falling back to its default.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
     /// URL of the authorization server's JWKS document,
     /// e.g. `https://auth.example.com/.well-known/jwks.json`. Required.
@@ -229,6 +233,18 @@ mod tests {
     #[test]
     fn auth_validate_accepts_https_config() {
         assert!(valid_auth_config().validate(false).is_ok());
+    }
+
+    #[test]
+    fn auth_config_rejects_unknown_fields() {
+        let result = serde_json::from_value::<AuthConfig>(serde_json::json!({
+            "jwks_url": "https://auth.example.com/.well-known/jwks.json",
+            "allowed_issuers": ["https://auth.example.com"],
+            "jwks_ttl_sec": 60,
+        }));
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("jwks_ttl_sec"), "got: {err}");
     }
 
     #[test]
