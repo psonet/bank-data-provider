@@ -33,8 +33,8 @@ use std::fs;
 
 use bdp_institution_catalog::cli::CommonArgs;
 use bdp_institution_catalog::{
-    apply_overrides, format_hocon, format_override_csv, parse_override_csv, unique_sorted,
-    Override, Record,
+    apply_overrides, format_hocon, format_override_csv, parse_override_csv, resolve_brand,
+    unique_sorted, Override, Record,
 };
 use bdp_yapily::YapilyClient;
 use clap::Parser;
@@ -97,8 +97,11 @@ async fn main() {
                 .clone()
                 .or_else(|| inst.name.clone())
                 .unwrap_or_else(|| inst.id.clone());
+            // `brand` = the API short name when present, else derived from the
+            // (full) name; both routed through the shared normalization.
+            let brand = resolve_brand(inst.name.as_deref(), &name);
             Record {
-                brand: inst.name.clone(),
+                brand,
                 iid: inst.id,
                 countries,
                 name,

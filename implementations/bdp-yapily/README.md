@@ -97,9 +97,11 @@ cargo run -p bdp-yapily --bin yapily-institutions -- \
 ```
 
 Record keys: `iid` (institution id), `c` (country codes), `name` (official
-name, from Yapily `fullName`), optional `brand` (short `name`, omitted when
-unknown or identical to `name`), and `gids` (global bank identifiers in
-canonical `scheme:value` form):
+name, from Yapily `fullName`), optional `brand`, and `gids` (global bank
+identifiers in canonical `scheme:value` form). `brand` is the Yapily short
+`name` when present (normalized to strip legal-entity suffixes like `plc`,
+`S.A.`, `GmbH`), otherwise derived from the name; it is omitted when unknown or
+identical to `name`:
 
 ```hocon
 institutions = [

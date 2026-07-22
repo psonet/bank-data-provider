@@ -101,6 +101,11 @@ institution id (US `name` column, Europe `brand_name` column). Because `brand`
 is optional, a failed download only warns. Use `--coverage-csv FILE`
 (repeatable) to supply local CSVs instead, or `--no-coverage` to skip it.
 
+When no coverage brand is available, `brand` is **derived from the institution
+name**: the segment before the first ` - ` (the `Brand - Region` convention)
+with legal-entity suffixes stripped (`plc`, `S.A.`, `GmbH`, …). It is omitted
+when the result equals `name`.
+
 **Override CSV (`--override`).** A CSV keyed by institution id (`iid`, or
 `institution_id`) whose columns map to record fields (`c`, `name`, `brand`,
 `gids`). Any recognized column with a non-empty cell **replaces** the

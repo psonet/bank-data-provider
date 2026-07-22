@@ -34,8 +34,8 @@ use std::fs;
 
 use bdp_institution_catalog::cli::CommonArgs;
 use bdp_institution_catalog::{
-    apply_overrides, format_hocon, format_override_csv, parse_override_csv, unique_sorted,
-    Override, Record,
+    apply_overrides, format_hocon, format_override_csv, parse_override_csv, resolve_brand,
+    unique_sorted, Override, Record,
 };
 use bdp_plaid::{PlaidClient, PlaidInstitution};
 use clap::{Parser, ValueEnum};
@@ -192,6 +192,7 @@ async fn main() {
 
     // Build catalog records. gids come from valid ABA routing numbers (US);
     // other jurisdictions may have none until an override supplies them.
+    // `brand` = the coverage-CSV brand when known, else derived from the name.
     let fetched = institutions.len();
     let mut records: Vec<Record> = institutions
         .into_iter()
@@ -202,7 +203,7 @@ async fn main() {
                     .filter(|r| is_valid_aba(r))
                     .map(|r| format!("aba:{r}")),
             ),
-            brand: brands.get(&i.institution_id).cloned(),
+            brand: resolve_brand(brands.get(&i.institution_id).map(String::as_str), &i.name),
             iid: i.institution_id,
             countries: i.country_codes,
             name: i.name,

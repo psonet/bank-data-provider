@@ -79,6 +79,82 @@ pub fn split_multi(cell: &str) -> Vec<String> {
         .collect()
 }
 
+// ── Brand derivation ───────────────────────────────────────────────────
+
+/// Legal-entity suffixes stripped from brand candidates, matched
+/// case-insensitively and ignoring punctuation (so `S.A.`, `S.p.A.`, `plc`,
+/// `GmbH` all match). Kept conservative to avoid stripping real name words.
+const LEGAL_SUFFIXES: &[&str] = &[
+    "plc",
+    "ltd",
+    "limited",
+    "llc",
+    "inc",
+    "incorporated",
+    "corp",
+    "corporation",
+    "gmbh",
+    "ag",
+    "sa",
+    "spa",
+    "srl",
+    "nv",
+    "bv",
+    "oyj",
+    "sarl",
+    "sas",
+];
+
+/// Strip trailing legal-entity suffixes from a name.
+///
+/// `HSBC Holdings plc` → `HSBC Holdings`, `Foo S.p.A.` → `Foo`,
+/// `Deutsche Bank AG` → `Deutsche Bank`. A single-token name is returned
+/// unchanged, and matching ignores case and punctuation.
+pub fn strip_legal_suffix(name: &str) -> String {
+    let mut s = name.trim().to_string();
+    loop {
+        let trimmed = s.trim_end_matches([' ', ',', '.']);
+        let Some(idx) = trimmed.rfind(char::is_whitespace) else {
+            return trimmed.to_string();
+        };
+        let last = &trimmed[idx + 1..];
+        let norm: String = last
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if LEGAL_SUFFIXES.contains(&norm.as_str()) {
+            s = trimmed[..idx].trim_end().to_string();
+        } else {
+            return trimmed.to_string();
+        }
+    }
+}
+
+/// Derive a brand from an institution name: take the segment before the first
+/// ` - ` (the `Brand - Region` convention) and strip legal suffixes. Returns
+/// `None` when the result is empty or unchanged from `name` (no useful brand).
+pub fn derive_brand(name: &str) -> Option<String> {
+    let head = name.split(" - ").next().unwrap_or(name).trim();
+    let candidate = strip_legal_suffix(head);
+    if candidate.is_empty() || candidate == name {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+/// Resolve a record's brand: use the `explicit` (authoritative) brand when
+/// present — normalized via [`strip_legal_suffix`] — otherwise derive one from
+/// `name` via [`derive_brand`]. A brand equal to `name` is dropped later at
+/// format time, so this may return a value equal to `name`.
+pub fn resolve_brand(explicit: Option<&str>, name: &str) -> Option<String> {
+    explicit
+        .map(strip_legal_suffix)
+        .filter(|b| !b.is_empty())
+        .or_else(|| derive_brand(name))
+}
+
 /// Parse an override CSV into `map`, keyed by `iid` (or `institution_id`).
 ///
 /// Recognized value columns are `c`, `name`, `brand`, `gids`; `c` and `gids`
@@ -364,6 +440,51 @@ mod tests {
         assert_eq!(root.institutions[0].gids, vec!["aba:261170371"]);
         assert_eq!(root.institutions[1].name, r#"Chase "Bank""#);
         assert_eq!(root.institutions[1].brand, None);
+    }
+
+    #[test]
+    fn strips_legal_suffixes() {
+        assert_eq!(strip_legal_suffix("HSBC Holdings plc"), "HSBC Holdings");
+        assert_eq!(strip_legal_suffix("Foo S.p.A."), "Foo");
+        assert_eq!(strip_legal_suffix("Deutsche Bank AG"), "Deutsche Bank");
+        assert_eq!(strip_legal_suffix("Banco Foo, S.A."), "Banco Foo");
+        // Unchanged: no legal suffix, and single-token names.
+        assert_eq!(strip_legal_suffix("Modelo Bank"), "Modelo Bank");
+        assert_eq!(strip_legal_suffix("HSBC"), "HSBC");
+    }
+
+    #[test]
+    fn derives_brand_from_name() {
+        assert_eq!(
+            derive_brand("Banque Populaire - Bourgogne Franche Comté").as_deref(),
+            Some("Banque Populaire"),
+        );
+        assert_eq!(
+            derive_brand("Sparkasse - Berliner Sparkasse - Landesbank Berlin").as_deref(),
+            Some("Sparkasse"),
+        );
+        assert_eq!(derive_brand("Foo Ltd").as_deref(), Some("Foo"));
+        // No delimiter and no legal suffix -> nothing to derive.
+        assert_eq!(derive_brand("Modelo Bank"), None);
+    }
+
+    #[test]
+    fn resolves_brand_explicit_then_derived() {
+        // Explicit (authoritative) brand wins and is normalized.
+        assert_eq!(
+            resolve_brand(Some("HSBC"), "HSBC Holdings plc").as_deref(),
+            Some("HSBC"),
+        );
+        assert_eq!(
+            resolve_brand(Some("Foo Ltd"), "Foo Bank").as_deref(),
+            Some("Foo"),
+        );
+        // No explicit brand -> derive from the name.
+        assert_eq!(
+            resolve_brand(None, "Crédit Agricole - Alpes Provence").as_deref(),
+            Some("Crédit Agricole"),
+        );
+        assert_eq!(resolve_brand(None, "Modelo Bank"), None);
     }
 
     #[test]
