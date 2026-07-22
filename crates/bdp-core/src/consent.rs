@@ -2193,6 +2193,50 @@ mod tests {
         assert_eq!(saved.installation_id, "inst-1");
     }
 
+    /// Verifies in isolation that the orchestrator forwards `institution_id`
+    /// and `country_code` (and the remaining request arguments) verbatim to
+    /// the provider's `initialize()`.
+    #[tokio::test]
+    async fn test_initialize_consent_forwards_arguments_to_provider() {
+        let init_result = ConsentInitResult {
+            consent_id: "c-new".to_string(),
+            authorization_url: "https://bank.example.com/auth".to_string(),
+            authorization_url_expires_at: None,
+            features: vec![],
+            provider_ref: None,
+            processing_version: ProcessingVersion::Legacy,
+            bank_identifier_scheme: None,
+        };
+        let mut provider = MockProvider::new();
+        provider
+            .expect_initialize()
+            .times(1)
+            .withf(
+                |institution_id, country_code, installation_id, redirect_url, locale| {
+                    institution_id == "TESTBANK"
+                        && country_code == "US"
+                        && installation_id == "inst-1"
+                        && redirect_url == "https://example.com"
+                        && locale == "en"
+                },
+            )
+            .returning(move |_, _, _, _, _| {
+                let r = init_result.clone();
+                Box::pin(async move { Ok((r, TestProviderData { token: None })) })
+            });
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(provider),
+            Arc::new(MockStore::empty()),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        service
+            .initialize_consent("TESTBANK", "US", "inst-1", "https://example.com", "en")
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn test_initialize_consent_duplicate_pending_rejected() {
         let mut record = make_record(ConsentRecordStatus::AwaitingAuthorization);
