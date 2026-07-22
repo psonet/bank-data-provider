@@ -47,8 +47,16 @@ struct JwtHeader {
 
 #[derive(Debug, Deserialize)]
 struct JwtClaims {
+    /// RFC 7519 NumericDate — may carry fractional seconds, which some
+    /// issuers emit; truncated to whole seconds.
+    #[serde(deserialize_with = "numeric_date")]
     exp: i64,
     iss: String,
+}
+
+fn numeric_date<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    let seconds = f64::deserialize(deserializer)?;
+    Ok(seconds as i64)
 }
 
 /// Verifies inbound service tokens against the authorization server's JWKS.
@@ -134,6 +142,9 @@ impl JwtVerifier {
         let signature = Signature::from_slice(&signature_bytes)
             .or_else(|_| Signature::from_der(&signature_bytes))
             .map_err(|_| AuthError::SignatureVerificationFailed)?;
+        // OpenSSL-based signers emit high-S signatures about half the time,
+        // which k256 rejects as malleable unless normalized first.
+        let signature = signature.normalize_s().unwrap_or(signature);
         let signing_input = format!("{header_b64}.{claims_b64}");
         verifying_key
             .verify(signing_input.as_bytes(), &signature)
@@ -202,6 +213,38 @@ mod tests {
         let token = valid_token(&signing_key(7), KID);
 
         assert!(verifier.verify(&metadata_with(&token)).await.is_ok());
+    }
+
+    /// Some issuers emit RFC 7519 NumericDates with fractional seconds.
+    #[tokio::test]
+    async fn accepts_fractional_exp_claim() {
+        let (verifier, _server) = test_verifier().await;
+        let exp = chrono::Utc::now().timestamp() as f64 + 60.25;
+        let token = mint_token(
+            &signing_key(7),
+            &serde_json::json!({ "alg": "ES256K", "kid": KID }),
+            &serde_json::json!({ "iss": TEST_ISSUER, "exp": exp }),
+        );
+
+        assert!(verifier.verify(&metadata_with(&token)).await.is_ok());
+    }
+
+    /// OpenSSL-based signers (e.g. josekit) emit high-S signatures about
+    /// half the time; k256 rejects those as malleable unless normalized.
+    #[tokio::test]
+    async fn accepts_high_s_signature() {
+        let (verifier, _server) = test_verifier().await;
+        let token = valid_token(&signing_key(7), KID);
+        let (signing_input, signature_b64) = token.rsplit_once('.').unwrap();
+        let signature_bytes = URL_SAFE_NO_PAD.decode(signature_b64).unwrap();
+        let signature = Signature::from_slice(&signature_bytes).unwrap();
+        let (r, s) = signature.split_scalars();
+        let high_s = Signature::from_scalars(r.to_bytes(), (-*s).to_bytes()).unwrap();
+        assert!(high_s.normalize_s().is_some(), "signature must be high-S");
+        let high_s_b64 = URL_SAFE_NO_PAD.encode(high_s.to_bytes());
+        let high_s_token = format!("{signing_input}.{high_s_b64}");
+
+        assert!(verifier.verify(&metadata_with(&high_s_token)).await.is_ok());
     }
 
     #[tokio::test]
