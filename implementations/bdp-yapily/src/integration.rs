@@ -1087,16 +1087,21 @@ impl AccountIntegration for YapilyIntegration {
                     .observe(api_start.elapsed().as_secs_f64());
 
                 warn!(error = %e, "Yapily list accounts API call failed");
-                if let crate::client::YapilyError::Api { ref message, .. } = e {
-                    if message.contains("401") || message.contains("403") {
-                        self.metrics
-                            .provider_auth_failures_total
-                            .get_or_create(&ProviderReasonLabel {
-                                provider: "yapily".to_string(),
-                                reason: "token_rejected".to_string(),
-                            })
-                            .inc();
+                let token_rejected = matches!(
+                    e,
+                    crate::client::YapilyError::Api {
+                        http_status: Some(401 | 403),
+                        ..
                     }
+                );
+                if token_rejected {
+                    self.metrics
+                        .provider_auth_failures_total
+                        .get_or_create(&ProviderReasonLabel {
+                            provider: "yapily".to_string(),
+                            reason: "token_rejected".to_string(),
+                        })
+                        .inc();
                 }
                 if let Some(class) = yapily_error_status_class(&e) {
                     self.metrics
@@ -1107,6 +1112,16 @@ impl AccountIntegration for YapilyIntegration {
                             status_class: class.to_string(),
                         })
                         .inc();
+                }
+                // 401/403 means Yapily no longer accepts the consent token
+                // (bank consent expired or revoked, e.g. PSD2 90-day expiry):
+                // recoverable via re-authorization, so don't surface it as an
+                // internal provider error. The consent id is not known at this
+                // layer; the account orchestrator stamps it in.
+                if token_rejected {
+                    return DomainError::ReauthorizationRequired {
+                        consent_id: String::new(),
+                    };
                 }
                 match e {
                     crate::client::YapilyError::NotFound { message } => {
@@ -2543,10 +2558,10 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/accounts"))
-            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
                 "error": {
-                    "code": 401,
-                    "message": "Unauthorized"
+                    "code": 500,
+                    "message": "Internal Server Error"
                 }
             })))
             .expect(1)
@@ -2562,6 +2577,39 @@ mod tests {
             "Expected ProviderError, got: {:?}",
             err
         );
+    }
+
+    /// Yapily rejects the consent token with 401/403 once the underlying bank
+    /// consent has expired or been revoked (e.g. PSD2 90-day expiry). This
+    /// must surface as `ReauthorizationRequired`, not an internal error.
+    #[tokio::test]
+    async fn test_list_accounts_auth_error_maps_to_reauthorization_required() {
+        for status in [401, 403] {
+            let server = MockServer::start().await;
+            let (integration, _consent_service, _store) = setup(&server).await;
+
+            Mock::given(method("GET"))
+                .and(path("/accounts"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                    "error": {
+                        "code": status,
+                        "message": "Forbidden"
+                    }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let err = integration
+                .list_accounts("expired-token")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, DomainError::ReauthorizationRequired { .. }),
+                "Expected ReauthorizationRequired for HTTP {status}, got: {:?}",
+                err
+            );
+        }
     }
 
     // ── RevokeConsent Tests ──────────────────────────────────────────────

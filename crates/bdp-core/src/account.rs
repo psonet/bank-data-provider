@@ -64,7 +64,21 @@ where
         let accounts = self
             .account_integration
             .list_accounts(&consent_token)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // Integrations signal a rejected consent token without
+                // knowing the consent id; stamp it in here.
+                DomainError::ReauthorizationRequired { .. } => {
+                    warn!(
+                        consent_id,
+                        "Provider rejected consent token; reauthorization required"
+                    );
+                    DomainError::ReauthorizationRequired {
+                        consent_id: consent_id.to_string(),
+                    }
+                }
+                other => other,
+            })?;
 
         info!(consent_id, count = accounts.len(), "Accounts listed");
 
@@ -212,6 +226,35 @@ mod tests {
         assert!(
             matches!(err, DomainError::ConsentNotFound { ref consent_id } if consent_id == "missing"),
             "Expected ConsentNotFound, got: {:?}",
+            err
+        );
+    }
+
+    /// Integrations signal a rejected consent token with
+    /// `ReauthorizationRequired` but don't know the consent id; the
+    /// orchestrator must stamp it in.
+    #[tokio::test]
+    async fn test_list_accounts_reauthorization_error_gets_consent_id() {
+        let mut consent_ops = MockConsentOps::new();
+        consent_ops
+            .expect_get_auth_token()
+            .returning(|_| Box::pin(async { Ok(Some("test-token".to_string())) }));
+
+        let mut integration = MockAccountInteg::new();
+        integration.expect_list_accounts().returning(|_| {
+            Box::pin(async {
+                Err(DomainError::ReauthorizationRequired {
+                    consent_id: String::new(),
+                })
+            })
+        });
+
+        let service = AccountServiceOrchestrator::new(Arc::new(consent_ops), Arc::new(integration));
+
+        let err = service.list_accounts("consent-123").await.unwrap_err();
+        assert!(
+            matches!(err, DomainError::ReauthorizationRequired { ref consent_id } if consent_id == "consent-123"),
+            "Expected ReauthorizationRequired with the consent id stamped in, got: {:?}",
             err
         );
     }
