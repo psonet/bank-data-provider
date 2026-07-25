@@ -27,3 +27,10 @@ entries:
             - proto
         codegen_option:
           keep_unknown_fields: true
+      - idl:
+          source: local
+          path: proto/grpc/health/v1/health.proto
+          includes:
+            - proto
+        codegen_option:
+          keep_unknown_fields: true
