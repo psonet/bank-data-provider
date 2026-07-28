@@ -120,13 +120,6 @@ pub struct TellerConfig {
     #[serde(default)]
     pub token_signing_key: String,
 
-    // Provider identity served from the management `/info` endpoint.
-    pub name: String,
-    pub company_name: String,
-    pub version: String,
-    pub service_endpoint: String,
-    pub consent_price: f64,
-
     /// gRPC server configuration.
     #[serde(default)]
     pub grpc: GrpcServerConfig,
@@ -467,11 +460,6 @@ mod tests {
             teller {
                 application_id = "app_test"
                 environment = "sandbox"
-                name = "teller"
-                company_name = "Teller"
-                version = "v1"
-                service_endpoint = "teller:50051"
-                consent_price = 0.20
                 connect_base_url = "https://example.com"
             }
         "#
@@ -509,11 +497,6 @@ mod tests {
             teller {
                 application_id = "app_test"
                 environment = "production"
-                name = "teller"
-                company_name = "Teller"
-                version = "v1"
-                service_endpoint = "teller:50051"
-                consent_price = 0.20
                 connect_base_url = "https://example.com"
             }
         "#;
@@ -536,11 +519,6 @@ mod tests {
                 cert_pem_path = "/etc/teller/cert.pem"
                 key_pem_path = "/etc/teller/key.pem"
                 webhook_signing_secret = "{webhook_secret}"
-                name = "teller"
-                company_name = "Teller"
-                version = "v1"
-                service_endpoint = "teller:50051"
-                consent_price = 0.20
                 connect_base_url = "{connect_base_url}"
             }}
         "#
@@ -575,11 +553,6 @@ mod tests {
         let hocon = r#"
             teller {
                 application_id = "app_test"
-                name = "teller"
-                company_name = "Teller"
-                version = "v1"
-                service_endpoint = "teller:50051"
-                consent_price = 0.20
                 connect_base_url = "https://x.example"
                 webhook_signing_secret = "whsec"
             }

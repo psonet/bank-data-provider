@@ -18,7 +18,7 @@ use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, HealthRegistry, Tra
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_sql::SqlKvStore;
-use bdp_metrics::{start_management_server, Metrics, ProviderInfo};
+use bdp_metrics::{start_management_server, Metrics};
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
     callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
@@ -101,16 +101,8 @@ async fn run_server<CS, SSS>(
     CS: ConsentStore<PlaidProviderData> + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
 {
-    // ── Management HTTP server (metrics + health + info) ─────────────────
-    let provider_info = ProviderInfo {
-        name: config.name.clone(),
-        company_name: config.company_name.clone(),
-        version: config.version.clone(),
-        service_endpoint: config.service_endpoint.clone(),
-        consent_price: config.consent_price,
-    };
-    let management_handle =
-        start_management_server(&config.management, Arc::clone(&metrics), provider_info);
+    // ── Management HTTP server (metrics + health) ────────────────────────
+    let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
 
     let consent_service = Arc::new(ConsentServiceOrchestrator::new(
         Arc::clone(&integration),

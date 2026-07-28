@@ -235,19 +235,6 @@ pub struct PlaidConfig {
     /// Plaid API secret (from the Plaid dashboard).
     pub secret: String,
 
-    // Provider identity served from the management `/info` endpoint for
-    // provider discovery.
-    /// Provider key (e.g. "plaid").
-    pub name: String,
-    /// Human-readable provider name.
-    pub company_name: String,
-    /// Provider config version tag.
-    pub version: String,
-    /// gRPC endpoint other services dial this provider on.
-    pub service_endpoint: String,
-    /// Price charged per consent.
-    pub consent_price: f64,
-
     /// Deployment jurisdiction. Single source of truth for both the
     /// Plaid Link `country_codes` parameter and the bank-identifier
     /// scheme stamped on every consent.
@@ -612,11 +599,6 @@ mod tests {
             client_id: "test".to_string(),
             secret: "test".to_string(),
             jurisdiction: jurisdiction.to_string(),
-            name: "plaid".to_string(),
-            company_name: "Plaid".to_string(),
-            version: "v1".to_string(),
-            service_endpoint: "test:50051".to_string(),
-            consent_price: 0.20,
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -689,11 +671,6 @@ mod tests {
             client_id: "test-client-id".to_string(),
             secret: "super-secret-value".to_string(),
             jurisdiction: "US".to_string(),
-            name: "plaid".to_string(),
-            company_name: "Plaid".to_string(),
-            version: "v1".to_string(),
-            service_endpoint: "test:50051".to_string(),
-            consent_price: 0.20,
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -917,11 +894,6 @@ mod tests {
             r#"plaid {{
                 client_id = "test"
                 secret = "test"
-                name = "plaid"
-                company_name = "Plaid"
-                version = "v1"
-                service_endpoint = "test:50051"
-                consent_price = 0.20
                 callback_url = "https://example.com/callback"
                 {plaid_body}
             }}"#,
@@ -970,18 +942,35 @@ mod tests {
         );
     }
 
-    /// The full shared config — provider identity fields included — must
-    /// deserialize under `deny_unknown_fields`. The `config { … }` sync block
-    /// and the `institution_mapping` block are no longer modelled:
-    /// deployments must stop emitting them in the same rollout as this
-    /// version.
+    /// The controller-owned provider identity keys are no longer modelled.
+    /// Like the `config { … }` sync block and `institution_mapping` before
+    /// them, they must now be rejected — deployments have to stop emitting
+    /// them in the same rollout as this version.
     #[test]
-    fn test_full_shared_config_deserializes() {
-        let hocon = hocon_envelope(r#"jurisdiction = "US""#);
-        let root = load_hocon(&hocon).expect("full shared config must deserialize");
-        root.plaid.validate();
-        assert_eq!(root.plaid.name, "plaid");
-        assert_eq!(root.plaid.consent_price, 0.20);
+    fn test_hocon_provider_identity_keys_fail_deserialization() {
+        for (key, value) in [
+            ("name", r#""plaid""#),
+            ("company_name", r#""Plaid""#),
+            ("version", r#""v1""#),
+            ("service_endpoint", r#""test:50051""#),
+            ("consent_price", "0.20"),
+        ] {
+            let hocon = hocon_envelope(&format!(
+                r#"jurisdiction = "US"
+            {key} = {value}"#,
+            ));
+            let msg = load_hocon(&hocon)
+                .expect_err("removed provider identity key must surface a deserialization error")
+                .to_string();
+            assert!(
+                msg.contains(key),
+                "error message must name the offending field '{key}'; got: {msg}",
+            );
+            assert!(
+                msg.contains("unknown field") || msg.contains("unknown"),
+                "error must indicate an unknown field; got: {msg}",
+            );
+        }
     }
 
     /// P1-16.
