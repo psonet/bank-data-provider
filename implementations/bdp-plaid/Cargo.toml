@@ -53,6 +53,14 @@ b58 = "0.1.2"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# CSV parsing — used by the `plaid-institutions` tool to enrich the catalog
+# with brand names from Plaid's downloadable institution coverage CSVs.
+csv = "1"
+
+# Shared institution-catalog model, override merge, and common CLI flags
+# (used by the `plaid-institutions` tool; mirrors `yapily-institutions`).
+bdp-institution-catalog = { version = "0.1", path = "../../crates/bdp-institution-catalog" }
 uuid = { version = "1", features = ["serde", "v4"] }
 base64 = "0.22"
 

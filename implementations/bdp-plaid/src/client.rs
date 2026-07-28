@@ -354,6 +354,41 @@ pub struct WebhookJwk {
     pub expired_at: Option<i64>,
 }
 
+/// One institution from `POST /institutions/get`.
+///
+/// Compact projection of the Plaid `Institution` object carrying only the
+/// fields the supported-FI catalog needs: the Plaid `institution_id`, the
+/// display name, the supported country codes, and the known ABA routing
+/// numbers. All other institution metadata (logo, colours, product list,
+/// status) is intentionally dropped — the catalog exists solely to advertise
+/// which FIs the provider supports.
+#[derive(Debug, Clone)]
+pub struct PlaidInstitution {
+    /// Plaid institution_id (e.g. "ins_127254").
+    pub institution_id: String,
+    /// Official institution name.
+    pub name: String,
+    /// ISO 3166-1 alpha-2 country codes supported by the institution.
+    pub country_codes: Vec<String>,
+    /// ABA routing numbers known to be associated with the institution.
+    ///
+    /// May be empty — Plaid does not guarantee routing-number coverage for
+    /// every institution, and non-US institutions carry none.
+    pub routing_numbers: Vec<String>,
+}
+
+/// One page of results from `POST /institutions/get`.
+///
+/// The Plaid catalog is paginated via `count`/`offset`; [`Self::total`] lets
+/// callers detect when every institution has been fetched.
+#[derive(Debug, Clone)]
+pub struct InstitutionsGetPage {
+    /// Institutions returned in this page.
+    pub institutions: Vec<PlaidInstitution>,
+    /// Total number of institutions available for the query, across all pages.
+    pub total: u64,
+}
+
 // ── Request types ─────────────────────────────────────────────────────
 
 /// Parameters for creating a Plaid Link token.
@@ -1007,6 +1042,85 @@ impl PlaidClient {
         Ok(())
     }
 
+    // ── Institutions ──────────────────────────────────────────────────
+
+    /// `POST /institutions/get` — fetch one page of the supported-institution
+    /// catalog.
+    ///
+    /// `country_codes` filters the catalog to the given ISO 3166-1 alpha-2
+    /// codes (Plaid requires at least one). `products` applies Plaid's
+    /// server-side product filter: when non-empty, only institutions that
+    /// support **all** listed products are returned (e.g. `["auth",
+    /// "transactions", "transactions_refresh"]`). Pass `&[]` to disable the
+    /// product filter. `count` is clamped to the Plaid range `1..=500`;
+    /// `offset` skips that many institutions for pagination.
+    ///
+    /// Returns the institutions in the page plus the `total` count so callers
+    /// can drive pagination until every institution has been fetched.
+    pub async fn institutions_get(
+        &self,
+        count: u32,
+        offset: u64,
+        country_codes: &[&str],
+        products: &[&str],
+    ) -> Result<InstitutionsGetPage, PlaidError> {
+        debug!(count, offset, "POST /institutions/get");
+
+        let country_codes: Vec<api_client::types::CountryCode> = country_codes
+            .iter()
+            .map(|c| c.parse())
+            .collect::<Result<_, _>>()
+            .map_err(|e| PlaidError::Deserialization(format!("invalid country code: {e}")))?;
+
+        let products: Vec<api_client::types::Products> = products
+            .iter()
+            .map(|p| serde_json::from_value(serde_json::json!(p)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| PlaidError::Deserialization(format!("invalid product: {e}")))?;
+
+        let count = NonZeroU64::new(u64::from(count.clamp(1, 500))).expect("count clamped to >= 1");
+
+        // Only attach `options` when a product filter is requested; an empty
+        // `products` list must not send an (invalid) empty filter array.
+        let options = if products.is_empty() {
+            None
+        } else {
+            Some(api_client::types::InstitutionsGetRequestOptions {
+                products: Some(products),
+                ..Default::default()
+            })
+        };
+
+        let body = api_client::types::InstitutionsGetRequest {
+            count,
+            offset,
+            country_codes,
+            client_id: None,
+            secret: None,
+            options,
+        };
+
+        let response = self
+            .call_with_retry("/institutions/get", || self.inner.institutions_get(&body))
+            .await?;
+
+        let institutions = response
+            .institutions
+            .into_iter()
+            .map(|i| PlaidInstitution {
+                institution_id: i.institution_id,
+                name: i.name,
+                country_codes: i.country_codes.iter().map(ToString::to_string).collect(),
+                routing_numbers: i.routing_numbers,
+            })
+            .collect();
+
+        Ok(InstitutionsGetPage {
+            institutions,
+            total: u64::try_from(response.total).unwrap_or(0),
+        })
+    }
+
     // ── Webhook verification ─────────────────────────────────────────
 
     /// Get a webhook verification key by key ID from Plaid.
@@ -1587,6 +1701,127 @@ mod tests {
         );
         assert_eq!(result.accounts[1].account_id, "acct-2");
         assert!(result.accounts[1].official_name.is_none());
+    }
+
+    // ── institutions_get ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_institutions_get_happy_path() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/institutions/get"))
+            .and(body_partial_json(json!({
+                "count": 500,
+                "offset": 0,
+                "country_codes": ["US"],
+                "options": { "products": ["auth", "transactions", "transactions_refresh"] }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "institutions": [
+                    {
+                        "institution_id": "ins_127254",
+                        "name": "Newton Federal Bank",
+                        "products": ["auth", "transactions", "transactions_refresh"],
+                        "country_codes": ["US"],
+                        "routing_numbers": ["261170371"],
+                        "oauth": false
+                    },
+                    {
+                        "institution_id": "ins_3",
+                        "name": "Chase",
+                        "products": ["auth", "transactions", "transactions_refresh"],
+                        "country_codes": ["US"],
+                        "routing_numbers": [],
+                        "oauth": true
+                    }
+                ],
+                "total": 2,
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let page = client
+            .institutions_get(
+                500,
+                0,
+                &["US"],
+                &["auth", "transactions", "transactions_refresh"],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(page.total, 2);
+        assert_eq!(page.institutions.len(), 2);
+        assert_eq!(page.institutions[0].institution_id, "ins_127254");
+        assert_eq!(page.institutions[0].name, "Newton Federal Bank");
+        assert_eq!(page.institutions[0].country_codes, vec!["US"]);
+        assert_eq!(page.institutions[0].routing_numbers, vec!["261170371"]);
+        assert!(page.institutions[1].routing_numbers.is_empty());
+    }
+
+    /// `count` above the Plaid maximum of 500 is clamped before the request
+    /// is sent, so the API never rejects an out-of-range page size.
+    #[tokio::test]
+    async fn test_institutions_get_clamps_count_to_500() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/institutions/get"))
+            .and(body_partial_json(json!({ "count": 500 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "institutions": [],
+                "total": 0,
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client
+            .institutions_get(10_000, 0, &["US"], &[])
+            .await
+            .unwrap();
+    }
+
+    /// Plaid's live API returns product values (e.g. `deposit_switch`) that are
+    /// absent from the published `Products` enum. The generated type must be
+    /// permissive enough to deserialize them rather than failing with an
+    /// `unknown variant` error — see `relax_permissive_enums` in `build.rs`.
+    #[tokio::test]
+    async fn test_institutions_get_accepts_unknown_product() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/institutions/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "institutions": [
+                    {
+                        "institution_id": "ins_127254",
+                        "name": "Newton Federal Bank",
+                        // `deposit_switch` is not in Plaid's published Products enum.
+                        "products": ["auth", "transactions", "deposit_switch"],
+                        "country_codes": ["US"],
+                        "routing_numbers": ["261170371"],
+                        "oauth": false
+                    }
+                ],
+                "total": 1,
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let page = client
+            .institutions_get(500, 0, &["US"], &["auth", "transactions"])
+            .await
+            .expect("unknown product variants must not break deserialization");
+
+        assert_eq!(page.institutions.len(), 1);
+        assert_eq!(page.institutions[0].institution_id, "ins_127254");
     }
 
     // ── item_get ─────────────────────────────────────────────────────

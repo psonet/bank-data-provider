@@ -57,6 +57,85 @@ The build script (`build.rs`) reads the Plaid OpenAPI specification and
 generates a typed Rust client using `progenitor`. Generated code is placed
 in `OUT_DIR` and included at compile time.
 
+## Tools
+
+### `plaid-institutions`
+
+CLI that generates a HOCON catalog of Plaid-supported financial institutions
+from the live `/institutions/get` API. It paginates the full list for the
+requested country codes, keeps only institutions that support **all** requested
+products (default `auth`, `transactions`, `transactions_refresh`, applied as
+Plaid's server-side product filter) and that carry at least one **valid ABA
+routing number** (9 digits, mod-10 checksum), enriches each record with a
+**brand name** from Plaid's institution coverage CSV, and emits one compact
+record per survivor — the catalog the BDP can serve as its list of supported FIs.
+
+It shares its record model, override merge, HOCON formatting, and common CLI
+flags (`--client-id`, `--secret`, `--base-url`, `--override`, `--output`) with
+`yapily-institutions` via the `bdp-institution-catalog` crate.
+
+```sh
+cargo run -p bdp-plaid --bin plaid-institutions -- \
+    --client-id YOUR_CLIENT_ID --secret YOUR_SECRET \
+    --env production --country US --output resources/institutions.conf
+```
+
+Each record uses short keys: `iid` (institution_id), `c` (country codes),
+`name` (official name), optional `brand` (brand name), and `gids` (global bank
+identifiers in canonical `scheme:value` form). `brand` is omitted when unknown,
+so records share one schema with or without it:
+
+```hocon
+institutions = [
+  {iid:"ins_127254",c:["US"],name:"Newton Federal Bank",brand:"Newton Federal Bank",gids:["aba:261170371"]}
+  {iid:"ins_3",c:["US"],name:"Chase",gids:["aba:021000021"]}
+]
+```
+
+**Brand names / coverage CSV.** By default the tool downloads Plaid's
+institution coverage CSV for the requested countries — US
+(`https://plaid.com/documents/us_institution_coverage.csv`) and/or Europe
+(`https://plaid.com/documents/eu_institution_coverage.csv`,
+see <https://plaid.com/docs/institutions/europe/>) — and maps `brand` by
+institution id (US `name` column, Europe `brand_name` column). Because `brand`
+is optional, a failed download only warns. Use `--coverage-csv FILE`
+(repeatable) to supply local CSVs instead, or `--no-coverage` to skip it.
+
+When no coverage brand is available, `brand` is **derived from the institution
+name**: the segment before the first ` - ` (the `Brand - Region` convention)
+with legal-entity suffixes stripped (`plc`, `S.A.`, `GmbH`, …). It is omitted
+when the result equals `name`.
+
+**Override CSV (`--override`).** A CSV keyed by institution id (`iid`, or
+`institution_id`) whose columns map to record fields (`c`, `name`, `brand`,
+`gids`). Any recognized column with a non-empty cell **replaces** the
+API-derived value; unrecognized columns are ignored, so the file may carry
+helper columns. Multi-value fields (`c`, `gids`) are `;`-separated. The
+"must have a gid" filter runs **after** the merge, so an override that supplies
+`gids` rescues a record the API left without one — e.g. giving a Plaid **EU**
+institution (no ABA) a `bic:` gid so it appears in the catalog:
+
+```csv
+iid,brand,gids
+ins_122874,Banque Populaire,bic:CCBPFRPPDJN
+```
+
+**Country groups.** `--country` accepts ISO 3166-1 alpha-2 codes plus two group
+aliases: `EU` (expands to Plaid's European coverage set — IE, FR, ES, NL, DE,
+IT, PL, DK, NO, SE, EE, LT, LV, PT, BE, AT, FI) and `UK` (→ `GB`). Since Plaid
+exposes no ABA/BIC for EU institutions, `--country EU` yields an empty catalog
+plus a full `--dropped-output` CSV to fill with BICs and feed back via
+`--override`.
+
+Flags: `--env` (`sandbox`/`development`/`production`, default `production`),
+`--base-url` (explicit URL, overrides `--env`), `--country` (repeatable,
+default `US`; accepts `EU`/`UK` groups), `--product` (repeatable, default `auth transactions
+transactions_refresh`; pass `--product ""` to disable product filtering),
+`--coverage-csv` (repeatable local CSV, overrides auto-download),
+`--no-coverage` (skip brand enrichment), `--override` (repeatable override CSV),
+`--dropped-output` (write no-gid institutions as an override-ready CSV),
+`--page-size` (1..=500, default 500), `--output` (omit to write to stdout).
+
 ## Cursor Design
 
 Compact binary format mirroring the Yapily cursor:
