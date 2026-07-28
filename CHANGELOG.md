@@ -2,6 +2,18 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v2.1.0 - 2026-07-28
+#### Features
+- (**institutions**) brand derivation with legal-suffix normalization - (6c91817) - Anton Velichko
+- (**institutions**) --dropped-output for no-gid institutions - (2622d31) - Anton Velichko
+- (**plaid-institutions**) EU/UK country group aliases - (ced2b54) - Anton Velichko
+#### Miscellaneous Chores
+- (**institutions**) unify plaid/yapily list-institutions CLIs - (65b09c6) - Anton Velichko
+#### Style
+- (**institutions**) rustfmt + clippy fixes - (14b033c) - Anton Velichko
+
+- - -
+
 ## v2.0.0 - 2026-07-22
 #### Features
 - <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**grpc**) replace bank_id with institution_id and country_code in consent API - (5f2156a) - Eduard Ruzsa
