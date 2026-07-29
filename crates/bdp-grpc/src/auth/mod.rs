@@ -1,7 +1,7 @@
 //! Mandatory authentication of inbound gRPC requests.
 //!
 //! Every request must carry an ES256K JWT issued by the authorization
-//! server (e.g. the consent service's service-to-service token) in the
+//! server (e.g. a calling service's service-to-service token) in the
 //! `authorization` metadata, either bare or as an RFC 6750 `Bearer`
 //! credential. The token is verified against the authorization server's
 //! JWKS document; requests that fail verification are rejected with
