@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v2.1.1 - 2026-07-30
+#### Bug Fixes
+- (**institutions**) keep legal-suffix stripping on char boundaries - (d3d40f2) - Qooqoot
+
+- - -
+
 ## v2.1.0 - 2026-07-28
 #### Features
 - (**institutions**) brand derivation with legal-suffix normalization - (6c91817) - Anton Velichko
