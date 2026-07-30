@@ -114,17 +114,18 @@ pub fn strip_legal_suffix(name: &str) -> String {
     let mut s = name.trim().to_string();
     loop {
         let trimmed = s.trim_end_matches([' ', ',', '.']);
-        let Some(idx) = trimmed.rfind(char::is_whitespace) else {
+        // `rsplit_once` keeps us on char boundaries: names carry non-ASCII
+        // whitespace (e.g. U+00A0) that byte-offset arithmetic would split.
+        let Some((head, last)) = trimmed.rsplit_once(char::is_whitespace) else {
             return trimmed.to_string();
         };
-        let last = &trimmed[idx + 1..];
         let norm: String = last
             .chars()
             .filter(char::is_ascii_alphanumeric)
             .map(|c| c.to_ascii_lowercase())
             .collect();
         if LEGAL_SUFFIXES.contains(&norm.as_str()) {
-            s = trimmed[..idx].trim_end().to_string();
+            s = head.trim_end().to_string();
         } else {
             return trimmed.to_string();
         }
@@ -451,6 +452,15 @@ mod tests {
         // Unchanged: no legal suffix, and single-token names.
         assert_eq!(strip_legal_suffix("Modelo Bank"), "Modelo Bank");
         assert_eq!(strip_legal_suffix("HSBC"), "HSBC");
+        // Multi-byte whitespace must not be sliced mid-char.
+        assert_eq!(
+            strip_legal_suffix("Sparkasse\u{a0}Celle-Gifhorn-Wolfsburg"),
+            "Sparkasse\u{a0}Celle-Gifhorn-Wolfsburg",
+        );
+        assert_eq!(
+            strip_legal_suffix("Deutsche\u{a0}Bank\u{a0}AG"),
+            "Deutsche\u{a0}Bank"
+        );
     }
 
     #[test]
