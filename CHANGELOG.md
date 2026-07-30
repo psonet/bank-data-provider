@@ -2,6 +2,11 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v1.13.2 - 2026-07-30
+#### Bug Fixes
+- (**plaid**) stamp resolved bank identifier in date-range filter - (5837028) - Eduard Ruzsa
+
+- - -
 ## v1.13.1 - 2026-07-21
 #### Bug Fixes
 - (**plaid**) map INVALID_REQUEST errors to InvalidRequest domain error - (8d7b195) - Eduard Ruzsa
