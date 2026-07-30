@@ -59,6 +59,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
+use bdp_integration::bank_identifier::BankIdentifier;
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Cursor, Transaction, TransactionChange};
 use bdp_integration::{
@@ -193,8 +194,13 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
                 + sync_response.modified.len()
                 + sync_response.removed.len();
 
-            // BIC is not populated per-transaction (same as PlaidIntegration).
-            let bic = String::new();
+            // Bank identifier resolved from LoadingOptions (populated by the
+            // orchestration layer from ConsentOperations::get_bank_identifier).
+            let bank_id_str = options
+                .bank_identifier
+                .as_ref()
+                .map(BankIdentifier::to_wire_string)
+                .unwrap_or_default();
 
             // 2. Convert to domain + account filter + date filter
             let mut changes = Vec::new();
@@ -202,7 +208,7 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
 
             for tx in &sync_response.added {
                 if tx.account_id == account_id {
-                    let domain_tx = plaid_transaction_to_domain(tx, &bic)?;
+                    let domain_tx = plaid_transaction_to_domain(tx, &bank_id_str)?;
                     if is_past_end(&domain_tx, end_timestamp) {
                         post_end_count += 1;
                     } else if is_before_start(&domain_tx, start_date) {
@@ -215,7 +221,7 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
 
             for tx in &sync_response.modified {
                 if tx.account_id == account_id {
-                    let domain_tx = plaid_transaction_to_domain(tx, &bic)?;
+                    let domain_tx = plaid_transaction_to_domain(tx, &bank_id_str)?;
                     if is_past_end(&domain_tx, end_timestamp) {
                         post_end_count += 1;
                     } else if is_before_start(&domain_tx, start_date) {
@@ -528,5 +534,92 @@ mod tests {
 
         assert!(result.is_err());
         assert!(matches!(result, Err(DomainError::InvalidCursor { .. })));
+    }
+
+    /// The resolved bank identifier from `LoadingOptions` must be stamped on
+    /// every emitted transaction. Regression test: the filter used to hardcode
+    /// an empty identifier, so downstream fingerprinting rejected every Plaid
+    /// transaction with `INVALID_ARGUMENT: no scheme separator`.
+    #[tokio::test]
+    async fn test_load_changes_stamps_bank_identifier_from_options() {
+        use bdp_integration::bank_identifier::BankIdentifierScheme;
+        use bdp_integration::processing_version::ProcessingVersion;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accounts": [],
+                "added": [{
+                    "account_id": "acct-1",
+                    "account_owner": null,
+                    "amount": 12.34,
+                    "authorized_date": null,
+                    "authorized_datetime": null,
+                    "date": "2025-01-15",
+                    "datetime": null,
+                    "iso_currency_code": "USD",
+                    "location": {
+                        "address": null, "city": null, "country": null,
+                        "lat": null, "lon": null, "postal_code": null,
+                        "region": null, "store_number": null
+                    },
+                    "name": "Test Transaction",
+                    "payment_channel": "other",
+                    "payment_meta": {
+                        "by_order_of": null, "payee": null, "payer": null,
+                        "payment_method": null, "payment_processor": null,
+                        "ppd_id": null, "reason": null, "reference_number": null
+                    },
+                    "pending": false,
+                    "pending_transaction_id": null,
+                    "transaction_id": "txn-1",
+                    "unofficial_currency_code": null
+                }],
+                "modified": [],
+                "removed": [],
+                "next_cursor": "next-cursor-final",
+                "has_more": false,
+                "request_id": "req-sync-1",
+                "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let filter =
+            PlaidDateRangeFilter::new(Arc::new(PlaidClient::new_without_auth(&server.uri())));
+        let batch = filter
+            .load_changes(
+                "consent-1",
+                "acct-1",
+                "access-token",
+                LoadingOptions {
+                    batch_info: FilterBatchInfo {
+                        plaid_cursor: None,
+                        scope_hash: 0,
+                        start_date: None,
+                    },
+                    end_timestamp: Utc::now(),
+                    processing_version: ProcessingVersion::current(),
+                    bank_identifier: Some(BankIdentifier::new(
+                        BankIdentifierScheme::Aba,
+                        "011401533".to_string(),
+                    )),
+                },
+            )
+            .await
+            .expect("sync must succeed");
+
+        assert_eq!(batch.changes.len(), 1);
+        match &batch.changes[0] {
+            TransactionChange::Added(tx) => {
+                assert_eq!(tx.bank_identifier, "aba:011401533");
+            }
+            other => panic!("expected Added, got {other:?}"),
+        }
     }
 }
