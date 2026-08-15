@@ -40,7 +40,7 @@ impl From<SerializableAccount> for bdp_core::account::Account {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableTransaction {
     pub id: Uuid,
-    /// Bank identifier in `{scheme}:{value}` format (e.g. `"bic:MOCKGB2L"`).
+    /// Bank identifier in `{scheme}:{value}` format (e.g. `"dbc:GB:MOCK"`).
     /// Accepts legacy field name `bic` for backward-compatible deserialization.
     #[serde(alias = "bic")]
     pub bank_identifier: String,
