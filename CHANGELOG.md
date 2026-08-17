@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v2.1.3 - 2026-08-17
+#### Bug Fixes
+- (**mock**) emit consent-consistent dbc bank identifiers - (6e47e63) - Anton Velichko
+
+- - -
+
 ## v2.1.2 - 2026-07-30
 #### Bug Fixes
 - (**plaid**) stamp resolved bank identifier in date-range filter - (709eecd) - Eduard Ruzsa
