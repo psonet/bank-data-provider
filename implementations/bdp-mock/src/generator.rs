@@ -33,13 +33,27 @@ fn generate_iban(rng: &mut StdRng) -> String {
         .to_string()
 }
 
-/// Generate a mock bank identifier in `bic:{value}` wire format.
-fn generate_bank_identifier(rng: &mut StdRng) -> String {
-    let letters: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect();
-    let bank: String = (0..4)
-        .map(|_| letters[rng.random_range(0..letters.len())])
-        .collect();
-    format!("bic:{}GB2L", bank)
+/// Derive the consent-level 4-letter mock bank code from the consent id.
+///
+/// Seeded from the consent id alone so every account and transaction under
+/// one consent resolves to the same code (one consent = one institution).
+fn mock_bank_code(consent_id: Uuid) -> String {
+    let mut rng = seeded_rng(&format!("{consent_id}:bank"));
+    (0..4)
+        .map(|_| char::from(b'A' + rng.random_range(0..26u8)))
+        .collect()
+}
+
+/// Raw dbc value `"{country_code}:{bank_code}"` for a consent, without the
+/// scheme prefix (the orchestrator combines it with the consent's scheme).
+pub fn mock_dbc_value(consent_id: Uuid) -> String {
+    format!("GB:{}", mock_bank_code(consent_id))
+}
+
+/// Consent-level mock bank identifier in `dbc:{country_code}:{bank_code}`
+/// wire format, stamped on every generated transaction.
+pub fn mock_bank_identifier(consent_id: Uuid) -> String {
+    format!("dbc:{}", mock_dbc_value(consent_id))
 }
 
 /// Build a deterministic UUID v7 from a timestamp and seeded RNG.
@@ -197,7 +211,7 @@ pub fn generate_transactions(
     let mut rng = seeded_rng(&seed);
 
     let num_transactions = rng.random_range(config.min_transactions..=config.max_transactions);
-    let bank_identifier = generate_bank_identifier(&mut rng);
+    let bank_identifier = mock_bank_identifier(consent_id);
     let total_seconds = (end_date - start_date).num_seconds().max(1);
 
     let raw_delays: Vec<f64> = (0..num_transactions)
@@ -271,7 +285,7 @@ pub fn generate_hourly_transactions(
         return vec![];
     }
 
-    let bank_identifier = generate_bank_identifier(&mut rng);
+    let bank_identifier = mock_bank_identifier(consent_id);
     let hour_start = DateTime::from_timestamp(epoch_hour * 3600, 0).unwrap_or_else(|| Utc::now());
 
     (0..hourly_count)
@@ -475,6 +489,55 @@ mod tests {
             assert!(tx.is_pending);
             assert_eq!(tx.id.get_version(), Some(uuid::Version::SortRand));
         }
+    }
+
+    #[test]
+    fn test_bank_identifier_is_valid_dbc() {
+        use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
+
+        let cid = test_consent_id();
+        let wire = mock_bank_identifier(cid);
+        let parsed = BankIdentifier::parse(&wire).expect("wire format must parse");
+        assert_eq!(parsed.scheme, BankIdentifierScheme::Dbc);
+        assert_eq!(parsed.value, mock_dbc_value(cid));
+
+        let (country, bank_code) = parsed.value.split_once(':').expect("dbc value format");
+        assert_eq!(country, "GB");
+        assert_eq!(bank_code.len(), 4);
+        assert!(bank_code.chars().all(|c| c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn test_bank_identifier_consistent_across_accounts_and_hours() {
+        let config = test_config();
+        let cid = test_consent_id();
+        let ref_time = test_reference_time();
+        let start = ref_time - Duration::days(30);
+        let expected = mock_bank_identifier(cid);
+
+        let other_account = Uuid::parse_str("01942f1e-bbb0-7000-8000-000000000003").unwrap();
+        for aid in [test_account_id(), other_account] {
+            let txs = generate_transactions(cid, aid, &config, start, ref_time, ref_time);
+            for tx in &txs {
+                assert_eq!(tx.bank_identifier, expected);
+            }
+        }
+
+        for epoch_hour in [482000i64, 482001] {
+            let txs = generate_hourly_transactions(cid, test_account_id(), &config, epoch_hour);
+            for tx in &txs {
+                assert_eq!(tx.bank_identifier, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_bank_identifier_differs_between_consents() {
+        let other_consent = Uuid::parse_str("01942f1e-bbb0-7000-8000-00000000000f").unwrap();
+        assert_ne!(
+            mock_bank_identifier(test_consent_id()),
+            mock_bank_identifier(other_consent)
+        );
     }
 
     #[test]

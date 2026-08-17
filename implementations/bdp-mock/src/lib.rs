@@ -46,8 +46,9 @@ use crate::data_store::{MockBankDataStore, SerializableTransaction};
 /// Page size for transaction pagination.
 const PAGE_SIZE: usize = 100;
 
-/// Constant BIC returned as the per-account bank identifier.
-const MOCK_BANK_IDENTIFIER: &str = "MOCKGB2L";
+/// Fallback dbc value (`{country_code}:{bank_code}`) returned as the
+/// per-account bank identifier when provider data carries no consent_id.
+const MOCK_BANK_IDENTIFIER: &str = "GB:MOCK";
 
 // ── Provider Data ──────────────────────────────────────────────────────
 
@@ -213,7 +214,7 @@ impl ConsentIntegration for MockIntegration {
             features: vec![],
             provider_ref: None,
             processing_version: ProcessingVersion::current(),
-            bank_identifier_scheme: Some(BankIdentifierScheme::Bic),
+            bank_identifier_scheme: Some(BankIdentifierScheme::Dbc),
         };
 
         let provider_data = MockProviderData {
@@ -354,16 +355,23 @@ impl ConsentIntegration for MockIntegration {
         provider_data.consent_token.clone()
     }
 
-    // The generator emits its own per-account BICs on transactions; this
-    // override only satisfies the orchestrator's requirement that every
-    // non-legacy account resolves a bank identifier.
+    // Returns the same consent-derived dbc value the generator stamps on
+    // every transaction, so account-level and transaction-level bank
+    // identifiers agree. Legacy provider data without a consent_id falls
+    // back to a constant value.
     async fn resolve_bank_identifier(
         &self,
-        _provider_data: &MockProviderData,
+        provider_data: &MockProviderData,
         _institution_id: &str,
         _account_id: &str,
     ) -> Result<Option<String>, DomainError> {
-        Ok(Some(MOCK_BANK_IDENTIFIER.to_string()))
+        let value = provider_data
+            .consent_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .map(generator::mock_dbc_value)
+            .unwrap_or_else(|| MOCK_BANK_IDENTIFIER.to_string());
+        Ok(Some(value))
     }
 }
 
@@ -574,7 +582,7 @@ mod tests {
     fn test_domain_mapping_posted() {
         let tx = SerializableTransaction {
             id: Uuid::now_v7(),
-            bank_identifier: "bic:MOCKGB2L".to_string(),
+            bank_identifier: "dbc:GB:MOCK".to_string(),
             currency: "GBP".to_string(),
             amount_base: 42,
             amount_atto: 500_000_000_000_000_000,
@@ -593,7 +601,7 @@ mod tests {
     fn test_domain_mapping_pending() {
         let tx = SerializableTransaction {
             id: Uuid::now_v7(),
-            bank_identifier: "bic:MOCKGB2L".to_string(),
+            bank_identifier: "dbc:GB:MOCK".to_string(),
             currency: "GBP".to_string(),
             amount_base: 10,
             amount_atto: 0,
@@ -612,7 +620,7 @@ mod tests {
     fn test_domain_mapping_cancelled() {
         let tx = SerializableTransaction {
             id: Uuid::now_v7(),
-            bank_identifier: "bic:MOCKGB2L".to_string(),
+            bank_identifier: "dbc:GB:MOCK".to_string(),
             currency: "GBP".to_string(),
             amount_base: 5,
             amount_atto: 0,
@@ -677,5 +685,59 @@ mod tests {
         );
         assert_eq!(provider_data.institution_id, "any-institution");
         assert!(init_result.authorization_url_expires_at.is_some());
+    }
+
+    /// Consents declare the dbc scheme, and the resolved per-account value
+    /// matches the identifier the generator stamps on transactions.
+    #[tokio::test]
+    async fn test_bank_identifier_is_consent_consistent_dbc() {
+        let integration = make_integration();
+
+        let (init_result, provider_data) = integration
+            .initialize(
+                "mock-bank",
+                "GB",
+                "inst-1",
+                "https://app.example.com/done",
+                "en",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            init_result.bank_identifier_scheme,
+            Some(BankIdentifierScheme::Dbc)
+        );
+
+        let consent_id = Uuid::parse_str(&init_result.consent_id).unwrap();
+        let resolved = integration
+            .resolve_bank_identifier(&provider_data, "mock-bank", "any-account")
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(resolved, generator::mock_dbc_value(consent_id));
+        assert_eq!(
+            format!("dbc:{resolved}"),
+            generator::mock_bank_identifier(consent_id)
+        );
+    }
+
+    /// Legacy provider data without a consent_id still resolves to a value.
+    #[tokio::test]
+    async fn test_resolve_bank_identifier_fallback_without_consent_id() {
+        let integration = make_integration();
+        let provider_data = MockProviderData {
+            consent_token: None,
+            institution_id: "mock-bank".to_string(),
+            consent_id: None,
+        };
+
+        let resolved = integration
+            .resolve_bank_identifier(&provider_data, "mock-bank", "any-account")
+            .await
+            .unwrap();
+
+        assert_eq!(resolved.as_deref(), Some(MOCK_BANK_IDENTIFIER));
     }
 }
