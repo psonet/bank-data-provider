@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v2.2.0 - 2026-08-21
+#### Features
+- add gRPC health service implementation for all providers - (bae53ab) - Qooqoot
+#### Miscellaneous Chores
+- remove unnecessary provider identity properties and `/info` endpoint - (8fd33d0) - Qooqoot
+
+- - -
+
 ## v2.1.3 - 2026-08-17
 #### Bug Fixes
 - (**mock**) emit consent-consistent dbc bank identifiers - (6e47e63) - Anton Velichko
