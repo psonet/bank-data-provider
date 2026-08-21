@@ -10,14 +10,15 @@ use std::time::Duration;
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::ConsentStore;
+use bdp_grpc::grpc::health::v1::HealthServer;
 use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
 use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
 use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer;
-use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, TransactionGrpcApi};
+use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, HealthRegistry, TransactionGrpcApi};
 use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_sql::SqlKvStore;
-use bdp_metrics::{start_management_server, Metrics, ProviderInfo};
+use bdp_metrics::{start_management_server, Metrics};
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
     callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
@@ -100,16 +101,8 @@ async fn run_server<CS, SSS>(
     CS: ConsentStore<PlaidProviderData> + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
 {
-    // ── Management HTTP server (metrics + health + info) ─────────────────
-    let provider_info = ProviderInfo {
-        name: config.name.clone(),
-        company_name: config.company_name.clone(),
-        version: config.version.clone(),
-        service_endpoint: config.service_endpoint.clone(),
-        consent_price: config.consent_price,
-    };
-    let management_handle =
-        start_management_server(&config.management, Arc::clone(&metrics), provider_info);
+    // ── Management HTTP server (metrics + health) ────────────────────────
+    let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
 
     let consent_service = Arc::new(ConsentServiceOrchestrator::new(
         Arc::clone(&integration),
@@ -163,6 +156,10 @@ async fn run_server<CS, SSS>(
         volo_grpc::server::ServiceBuilder::new(AccountServiceServer::new(account_grpc)).build();
     let consent_grpc =
         volo_grpc::server::ServiceBuilder::new(ConsentServiceServer::new(consent_grpc)).build();
+    let health_grpc = volo_grpc::server::ServiceBuilder::new(HealthServer::new(
+        HealthRegistry::with_provider_services(),
+    ))
+    .build();
 
     let grpc_handle = tokio::spawn(async move {
         config
@@ -171,6 +168,7 @@ async fn run_server<CS, SSS>(
             .add_service(transaction_grpc)
             .add_service(account_grpc)
             .add_service(consent_grpc)
+            .add_service(health_grpc)
             .run(volo::net::Address::from(grpc_addr))
             .await
             .expect("gRPC server exited with error");
