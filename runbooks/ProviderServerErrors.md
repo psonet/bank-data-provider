@@ -3,32 +3,85 @@
 **Severity:** critical
 **Service:** Psonet Bank Data Provider
 
+> Deployment-neutral. Each provider runs as its own binary reading its own top-level key from the
+> HOCON config passed with `-c` (`mock`, `yapily`, `plaid`, `teller`), so "the service" below means
+> the one that alerted. Substitute your own commands for reading logs, restarting, and reaching
+> endpoints. Two endpoints are referenced throughout, both from the management interface
+> (`management { enabled = true, port = 9090 }` by default): `GET /metrics` and `GET /health`.
+
 ## What this alert means
 
-The `provider_api_errors_total{status_class="5xx"}` rate exceeds 10% of total API calls for 5 minutes. The upstream bank API (Yapily/Plaid) is returning server errors.
+More than 10% of upstream API calls have returned 5xx for 5 minutes:
+
+```promql
+sum(rate(provider_api_errors_total{status_class="5xx"}[5m])) / sum(rate(provider_api_calls_total[5m])) > 0.1
+```
+
+A 5xx is the aggregator failing, not this service — the request was well-formed and accepted.
+
+## Cause
+
+- The aggregator is having an incident, partial or total.
+- One downstream bank behind the aggregator is failing, and the aggregator surfaces that as 5xx. The
+  overall rate then tracks how much of your traffic touches that institution.
+- A single operation is affected — a newly used endpoint, or one the aggregator has degraded.
+- The aggregator is shedding load, which some return as 5xx rather than 429.
 
 ## Impact
 
-Bank data fetches are failing. Syncs will retry but continued 5xx errors indicate a provider-side outage. Existing synced data becomes stale.
+Bank data fetches fail. Syncs retry, so short bursts self-heal, but a sustained rate means synced data
+goes stale for as long as it lasts.
 
-## Investigation
+## Investigation / Remediation
 
-1. Check pod logs for provider errors:
-   ```bash
-   kubectl -n $NAMESPACE logs -l app=psonet-bank-data-provider --tail=200 | grep -i "5xx\|500\|502\|503\|error"
-   ```
-2. Check the provider API status page:
-   - Yapily: https://status.yapily.com
-   - Plaid: https://status.plaid.com
-3. Check the Grafana dashboard (SRA > Psonet Bank Data Provider) for error rate trends and which operations are failing.
-4. Check if the issue is isolated to specific operations (load_batch, list_accounts) or affects all API calls.
+Establish the blast radius first — whether this is everything or one operation:
 
-## Remediation
+```
+GET http://<service-host>:9090/metrics
+# provider_api_errors_total and provider_api_calls_total, both by operation
+```
 
-1. If the provider API is experiencing an outage, wait for recovery and monitor the status page.
-2. If errors are intermittent, check if a specific bank institution is causing failures.
-3. If errors persist after provider recovery, restart the BDP pods to clear any stale connections.
+Then read the logs for what the aggregator actually returned:
+
+```
+grep -i "5xx\|500\|502\|503\|error"    # in however you collect this service's logs
+```
+
+### If errors span every operation
+
+The aggregator is broadly down. Confirm on its status page, then wait — the service retries and will
+recover on its own. Nothing to change here. If the outage is long enough to matter to your consumers,
+that is a communication task, not a remediation one.
+
+### If errors are confined to one operation
+
+Either the aggregator has degraded that endpoint, or this service is calling it in a way that now
+fails. Check the aggregator's changelog for a change to that endpoint around when the rate rose, and
+compare the failing operation against the version of this service you are running. A newly introduced
+call that fails immediately is a defect worth an issue against this repository, with the operation
+name and the aggregator's response body.
+
+### If errors correlate with specific institutions
+
+A single bank behind the aggregator is failing and the aggregator reports it as its own 5xx. The
+service cannot route around it. Confirm by correlating failures against the institutions in the
+affected consents, then raise it with the aggregator — only they can see the bank-side fault.
+**Contact the aggregator's support.** Example message: *"since `<time>` we see `<status>` responses
+from `<operation>` confined to institution `<institution id>`; other institutions on the same
+credentials succeed. Please confirm whether that institution's connection is degraded."*
+
+### If errors persist after the aggregator recovers
+
+Restart the service to drop connections pinned to failed upstreams. Do this only after the aggregator
+reports recovery — restarting during an outage achieves nothing and loses in-flight retries.
+
+## Metrics to chart
+
+`provider_api_errors_total{status_class="5xx"}` and `provider_api_calls_total`, both by `operation`, as
+a rate and as a ratio. `provider_api_latency_seconds` alongside them shows whether the aggregator is
+failing fast or timing out.
 
 ## Escalation
 
-Platform team. If the provider API is down, also notify the provider's support channel.
+Whoever operates this deployment. If the aggregator API is down, also notify the aggregator's support
+channel — for institution-specific failures they are the only party who can see the cause.
