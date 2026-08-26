@@ -20,6 +20,8 @@ enum GrpcStatusCode {
   GRPC_STATUS_CODE_FAILED_PRECONDITION = 9;
   GRPC_STATUS_CODE_UNIMPLEMENTED = 12;
   GRPC_STATUS_CODE_INTERNAL = 13;
+  // The operation could not be served now but may succeed on a retry.
+  GRPC_STATUS_CODE_UNAVAILABLE = 14;
   GRPC_STATUS_CODE_UNAUTHENTICATED = 16;
 }
 

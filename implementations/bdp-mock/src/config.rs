@@ -5,6 +5,7 @@
 //! store backend, consent page server address, bank data store
 //! connection settings, and data generation parameters.
 
+use bdp_fingerprint::FingerprintConfig;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
@@ -126,6 +127,12 @@ pub struct MockConfig {
     /// ```
     #[serde(default)]
     pub tee: TeeConfig,
+
+    /// Fingerprint-service client configuration.
+    ///
+    /// Required — there is no default endpoint, and no on/off switch. See
+    /// `bdp_fingerprint::FingerprintConfig`.
+    pub fingerprint: FingerprintConfig,
 
     /// Address for the HTTP consent page server to bind to.
     ///
@@ -550,4 +557,48 @@ fn default_commitment_retention_days() -> u32 {
 
 fn default_sealing_key() -> String {
     "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use hocon::HoconLoader;
+
+    use super::*;
+
+    /// The embedded `default.conf` deliberately supplies no fingerprint
+    /// endpoint, so it does not deserialize on its own: a deployment must name
+    /// the service it claims against, and the process refuses to start until it
+    /// does. Everything else in the file is still valid, which the next test
+    /// shows by supplying only the missing section.
+    #[test]
+    fn the_embedded_default_config_has_no_fingerprint_endpoint() {
+        let err = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .resolve::<ConfigRoot>()
+            .expect_err("no endpoint is supplied, and none is invented");
+        assert!(
+            err.to_string().contains("fingerprint"),
+            "the error must name the missing section: {err}"
+        );
+    }
+
+    #[test]
+    fn the_embedded_default_config_deserializes_once_an_endpoint_is_supplied() {
+        // What a deployment does: its own file layered over the embedded one.
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .load_str(
+                r#"mock { fingerprint {
+                    endpoint = "fingerprint.example:8443"
+                    tls_enabled = true
+                    attester = "0x00112233445566778899aabbccddeeff00112233"
+                } }"#,
+            )
+            .expect("the overlay is valid HOCON")
+            .resolve()
+            .expect("default.conf matches this schema");
+        assert_eq!(root.mock.fingerprint.endpoint, "fingerprint.example:8443");
+    }
 }

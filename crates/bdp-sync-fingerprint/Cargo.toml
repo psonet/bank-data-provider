@@ -1,0 +1,33 @@
+[package]
+name = "bdp-sync-fingerprint"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Workspace crates — domain, the fingerprint client, observability
+bdp-integration.workspace = true
+bdp-fingerprint.workspace = true
+bdp-metrics.workspace = true
+bdp-sync-commitment.workspace = true
+bdp-sync-prover.workspace = true
+
+# Date/time — settlement-age eligibility
+chrono.workspace = true
+
+# Hashing — batch-context derivation
+sha2.workspace = true
+
+# Observability
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
+
+# A stand-in fingerprint service for the integration tests: the generated server
+# half of the same vendored IDL the client is built from.
+volo.workspace = true
+volo-grpc.workspace = true
+
+[lints]
+workspace = true

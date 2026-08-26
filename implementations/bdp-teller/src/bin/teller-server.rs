@@ -11,6 +11,7 @@ use std::time::Duration;
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::ConsentStore;
+use bdp_fingerprint::FingerprintClient;
 use bdp_grpc::grpc::health::v1::HealthServer;
 use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
 use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
@@ -25,6 +26,7 @@ use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrc
 use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
+use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::TransactionSyncProver;
 use bdp_sync_prover_local::LocalEnclave;
 use bdp_teller::config::{ConfigRoot, StoreConfig, TellerConfig};
@@ -34,7 +36,7 @@ use bdp_teller::{
 };
 use clap::Parser;
 use hocon::HoconLoader;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use volo_http::server::Server as HttpServer;
 
@@ -118,10 +120,34 @@ async fn run_server<CS, SS, SSS>(
             Arc::clone(&metrics),
         ),
     );
+
+    // Fingerprinting sits between the commitment stage and the prover. `F` is
+    // derived, so it has no place in the commitment root; the prover signs
+    // straight through this stage, leaving the signing payload untouched — see
+    // `bdp_sync_fingerprint` for both, and for what will attest `F` later.
+    let fingerprint_client = Arc::new(
+        FingerprintClient::new(&config.fingerprint)
+            .expect("Failed to build fingerprint client from `fingerprint` config"),
+    );
+    if config.fingerprint.exceeds_safe_age_window() {
+        warn!(
+            max_settlement_age_days = config.fingerprint.max_settlement_age_days,
+            "fingerprint.max_settlement_age_days exceeds the service's guaranteed window; \
+             pages containing a record settled late in an epoch will be rejected whole",
+        );
+    }
+    let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
+        commitment,
+        fingerprint_client,
+        config.fingerprint.attester,
+        config.fingerprint.window(),
+        Arc::clone(&metrics),
+    ));
+
     let sealing_key = config.tee.parse_sealing_key();
     let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));
     let prover = Arc::new(TransactionSyncProver::new(
-        commitment,
+        fingerprinter,
         enclave,
         Arc::clone(&metrics),
     ));

@@ -597,6 +597,22 @@ When `prev_proof` is absent (e.g. `ADDED` changes during initial sync
 where the key path does not yet exist in the tree), `prev_proof_len` is
 zero and no proof bytes follow.
 
+**What the payload does not cover yet.** `TransactionChange.fingerprint`
+— the cross-provider deduplication fingerprint — is *not* covered by this
+signature, even though the stage that produces it runs before the prover.
+Binding it belongs to the wider attestation and identity work, not here:
+it changes these bytes for every change on the wire, so every verifier
+has to move in the same release, and that coordination is that feature's
+to carry. Until it lands, a consumer that needs a fingerprint bound to
+the enclave identity cannot rely on this field.
+
+The pipeline stage that adds it therefore signs *through* the prover
+rather than around it: it implements `ProvedChange`, which yields the
+`CommitmentChange` the payload is built from, so inserting it leaves
+these bytes untouched. `crates/bdp-sync-prover/src/signing.rs` pins the
+layout in a test for exactly that reason — any stage added between the
+commitment stage and the prover must not be able to move a signature.
+
 **3rd-party verification of a single change:**
 
 A transaction processor receives a `SignedChange` and verifies it

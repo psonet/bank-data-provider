@@ -1,0 +1,183 @@
+syntax = "proto3";
+
+package net.pso.transaction_fingerprinting.fingerprint.v2;
+
+import "net/pso/transaction_fingerprinting/common/v1/money.proto";
+import "net/pso/transaction_fingerprinting/common/v1/errors.proto";
+
+// v2 — the **trust surface** on top of v1's compute-only fingerprinting: in-context
+// dedup storage (`loader_context`), the two-step seal (`SealBatch`), and the optional
+// BDP/TEE attestation fields the later "identity on the wire" milestone will verify.
+//
+// The compute half is identical to v1 (blind → threshold OPRF → F); v2 adds the
+// consensus-backed dedup claim on every batch and the sealed-batch finalization.
+// The signature/attestation fields below are carried on the wire now so the shape is
+// stable, but the FS does NOT verify them yet — verification arrives with the identity
+// enforcement milestone. Empty ⇒ absent.
+
+// The raw debit/credit signal (spec-0001 §4.3).
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_DEBIT = 1;   // money out
+  DIRECTION_CREDIT = 2;  // money in
+}
+
+message TransactionFingerprintData {
+  // Self-describing `{scheme}:{value}` bank identifier; the network accepts a
+  // configured scheme set (`fingerprint.financial_institution_id_schemes`, default `dbc` + `aba`).
+  string bank_identifier = 1;
+
+  // Amount of transaction (non signed).
+  net.pso.transaction_fingerprinting.common.v1.Money amount = 10;
+
+  // Settlement (booking/value) date as UTC Unix seconds; key epoch + worldwide_day
+  // derive from it. MUST be the settlement date, never the initiation date.
+  uint64 settlement_date = 20;
+
+  // Raw debit/credit direction.
+  Direction direction = 30;
+}
+
+message Fingerprint {
+  bytes fingerprint = 1;
+  string compact_fingerprint = 2;
+}
+
+// The dedup outcome of recording a computed F into the replicated store, in the
+// batch's loader_context (decided by the finalized consensus order).
+enum DedupStatus {
+  DEDUP_STATUS_UNSPECIFIED = 0;  // dedup not run
+  DEDUP_STATUS_FIRST = 1;        // first claim of this (epoch, F) — recorded
+  DEDUP_STATUS_DUPLICATE = 2;    // already claimed under a *different* context
+  DEDUP_STATUS_IDEMPOTENT = 3;   // re-claimed under the *same* context (retry)
+}
+
+message ComputeBatchFingerprintRequest {
+  message Item {
+    string item_id = 1;
+    TransactionFingerprintData transaction_data = 10;
+  }
+
+  repeated Item transaction_batch = 10;
+
+  // The per-batch start cursor (a 32-byte opaque value identifying one SRA's one
+  // batch attempt). Each computed F is recorded/deduplicated in this context via
+  // consensus and the response carries the first/duplicate outcome.
+  bytes loader_context = 20;
+
+  // OPTIONAL BDP enclave signature over the page (identity milestone — carried now,
+  // NOT verified yet). Empty ⇒ absent. (Plain `bytes`, not proto3 `optional`, which
+  // the pilota codegen drops; empty-means-absent matches `loader_context` above.)
+  bytes bdp_sig = 30;
+
+  // OPTIONAL per-page signature (identity milestone — carried now, NOT verified yet).
+  // Empty ⇒ absent.
+  bytes page_sig = 31;
+}
+
+message ComputeBatchFingerprintResponse {
+  message ItemFingerprint {
+    string item_id = 1;
+    Fingerprint fingerprint = 10;
+    // The dedup outcome of recording this F.
+    DedupStatus dedup_status = 20;
+    // When DUPLICATE: the loader_context that already holds this F.
+    bytes winning_context = 21;
+  }
+
+  // One result per request item. Order is not guaranteed.
+  repeated ItemFingerprint results = 1;
+}
+
+// Finalize a sealed batch (the BDP-attested aggregates). Records the batch as sealed
+// in the replicated store once finalized through consensus.
+message SealBatchRequest {
+  bytes loader_context = 1;  // the batch cursor being sealed
+  uint64 count = 4;          // BDP-attested record count
+
+  // Removed: the pre-plan `cfold` and `total_c`. Both ranged over `C`, which the FS does not hold,
+  // so it could neither recompute nor refute them — it only relayed them. The batch's amount
+  // aggregate is computed in the BDP enclave and reaches L2 through the enclave's per-batch quote,
+  // so the FS is not in that path at all and has no reason to carry them.
+  //
+  // Reserved so the numbers cannot be reused for something that means anything different. A
+  // producer still sending them is unaffected: v2 is generated with `keep_unknown_fields`, so the
+  // bytes land in the message's unknown-field set instead of erroring.
+  reserved 2, 3;
+  reserved "cfold", "total_c";
+
+  // REQUIRED. The batch's fold over its won records — the one aggregate on this message the FS
+  // can **recompute and verify**, because it holds every finalized `F`. Always enforced: a seal
+  // whose fold does not match the cursor's finalized claims is refused.
+  //
+  // **Cross-repo contract — the producer must match this bit-exactly.** It is the
+  // order-independent sum, over the BN254 scalar field, of one Poseidon2 leaf per won record:
+  //
+  //     f_fold = Σ  Poseidon2( domain, F[0..16], F[16..32], ctx[0..16], ctx[16..32] )
+  //     domain = Field( SHA-256("PSO-FP-v1-DEDUP-LEAF")[0..31] )
+  //
+  // serialized as the 32-byte big-endian field element. Note it folds `(F, ctx)` pairs, not
+  // `F` alone: the cursor is bound into every leaf, so the fold identifies not just which
+  // fingerprints the batch claims but that they were claimed under *this* cursor. That is the
+  // FS's existing per-`(ctx, fs_epoch)` pool accumulator, reused rather than a second
+  // structure — which is why this check costs no extra per-claim state.
+  //
+  // Only **won** records count: a record that lost first-claim to another batch, and a
+  // re-claim of one this batch already holds, contribute nothing. So the fold pins the
+  // batch's deduplicated contents, which is exactly what a seal should be unable to misstate.
+  bytes f_fold = 5;
+
+  // OPTIONAL enclave attestation over the seal (identity milestone — carried now,
+  // NOT verified yet). Empty ⇒ absent. (Plain `bytes`; see the note in
+  // ComputeBatchFingerprintRequest on why not proto3 `optional`.)
+  bytes attestation = 10;
+
+  // OPTIONAL BDP enclave signature over the seal message (identity milestone —
+  // carried now, NOT verified yet). Empty ⇒ absent.
+  bytes bdp_sig = 11;
+}
+
+message SealBatchResponse {
+  bool sealed = 1;           // true once finalized
+  uint64 applied_height = 2; // the finalized height the seal was applied at
+}
+
+// Recover a sealed batch's finalized record from FS state (so a lost SealBatch response
+// is recoverable — FR-3). A pure read of finalized state; nothing is submitted.
+message GetSealedBatchRequest {
+  bytes loader_context = 1;  // the batch cursor to look up
+}
+
+message GetSealedBatchResponse {
+  bool sealed = 1;            // false ⇒ the cursor is not (yet) sealed; the fields below are unset
+  uint64 count = 4;           // the record count the FS bound to its claim pool
+  uint64 applied_height = 5;  // the finalized height the seal was applied at
+
+  // The batch's fold as the FS recomputed it (see SealBatchRequest.f_fold).
+  bytes f_fold = 6;
+
+  // Removed with the seal record's unverifiable fields — the FS never checked these and no longer
+  // stores them, so it has nothing truthful to return here. Reserved so the numbers cannot be
+  // reused for something that means anything different.
+  reserved 2, 3;
+  reserved "cfold", "total_c";
+}
+
+/**
+ * v2 trust-surface fingerprint service: compute + in-context dedup + two-step seal.
+ *
+ * INVALID_ARGUMENT - when the input data is wrong
+ * ABORTED - when the computation, dedup, or seal could not complete
+ */
+service FingerprintService {
+  // Compute a batch of fingerprints AND record/deduplicate each F in the batch's
+  // loader_context via consensus, returning the first/duplicate outcome per item.
+  rpc ComputeBatchFingerprint(ComputeBatchFingerprintRequest) returns (ComputeBatchFingerprintResponse);
+
+  // Finalize a sealed batch (BDP-attested aggregates) in the replicated store.
+  rpc SealBatch(SealBatchRequest) returns (SealBatchResponse);
+
+  // Read a sealed batch's finalized record by cursor — recovers a lost SealBatch response
+  // from finalized state (a pure read; nothing is submitted to consensus).
+  rpc GetSealedBatch(GetSealedBatchRequest) returns (GetSealedBatchResponse);
+}

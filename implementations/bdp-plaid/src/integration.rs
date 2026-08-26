@@ -1205,6 +1205,7 @@ pub(crate) fn plaid_to_domain(err: PlaidError) -> DomainError {
 mod tests {
     use super::*;
     use crate::client::PersonalFinanceCategory;
+    use bdp_fingerprint::FingerprintConfig;
     use bdp_integration::bank_identifier::BankIdentifierScheme;
     use bdp_metrics::ManagementConfig;
     use chrono::Timelike;
@@ -1557,6 +1558,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "https://example.com/callback".into(),
             webhook_url: None,
@@ -1611,6 +1613,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1699,6 +1702,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1756,6 +1760,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1813,6 +1818,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1897,6 +1903,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1957,6 +1964,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -2040,6 +2048,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -2148,6 +2157,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -2438,6 +2448,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -3529,6 +3540,7 @@ mod tests {
             store: Default::default(),
             commitment: Default::default(),
             tee: Default::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,

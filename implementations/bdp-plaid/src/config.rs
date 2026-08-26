@@ -4,7 +4,7 @@
 //! a HOCON config file. Covers Plaid API credentials, gRPC server
 //! settings, consent store backend, and callback server address.
 
-use std::collections::HashMap;
+use bdp_fingerprint::FingerprintConfig;
 
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_integration::bank_identifier::BankIdentifierScheme;
@@ -268,6 +268,12 @@ pub struct PlaidConfig {
     /// TEE (Trusted Execution Environment) configuration.
     #[serde(default)]
     pub tee: TeeConfig,
+
+    /// Fingerprint-service client configuration.
+    ///
+    /// Required — there is no default endpoint, and no on/off switch. See
+    /// `bdp_fingerprint::FingerprintConfig`.
+    pub fingerprint: FingerprintConfig,
 
     /// Address for the HTTP callback server (consent redirect handler).
     ///
@@ -604,6 +610,7 @@ mod tests {
             store: StoreConfig::default(),
             commitment: CommitmentConfig::default(),
             tee: TeeConfig::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".to_string(),
             callback_url: callback_url.to_string(),
             webhook_url: webhook_url.map(String::from),
@@ -676,6 +683,7 @@ mod tests {
             store: StoreConfig::default(),
             commitment: CommitmentConfig::default(),
             tee: TeeConfig::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             callback_listen_address: "[::1]:8081".to_string(),
             callback_url: "https://example.com/callback".to_string(),
             webhook_url: None,
@@ -887,6 +895,30 @@ mod tests {
             .and_then(|l| l.resolve())
     }
 
+    /// The one section `default.conf` refuses to supply, as a deployment's own
+    /// file would.
+    fn fingerprint_overlay() -> &'static str {
+        r#"plaid { fingerprint {
+            endpoint = "fingerprint.example:8443"
+            attester = "0x00112233445566778899aabbccddeeff00112233"
+        } }"#
+    }
+
+    /// The embedded `default.conf` names no fingerprint service, so it does not
+    /// deserialize on its own — a deployment must say what it claims against,
+    /// and the process refuses to start until it does. A placeholder endpoint
+    /// would start cleanly and fingerprint nothing, which is the failure this
+    /// absence exists to prevent.
+    #[test]
+    fn the_embedded_default_config_has_no_fingerprint_endpoint() {
+        let err = load_hocon(include_str!("../resources/default.conf"))
+            .expect_err("no endpoint is supplied, and none is invented");
+        assert!(
+            err.to_string().contains("fingerprint"),
+            "the error must name the missing section: {err}"
+        );
+    }
+
     /// Minimal HOCON envelope wrapping the contents of a `plaid { ... }`
     /// block. Tests pass just the body.
     fn hocon_envelope(plaid_body: &str) -> String {
@@ -895,6 +927,7 @@ mod tests {
                 client_id = "test"
                 secret = "test"
                 callback_url = "https://example.com/callback"
+                fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }}
                 {plaid_body}
             }}"#,
         )
@@ -1036,10 +1069,16 @@ mod tests {
     /// verifies only that the embedded HOCON parses against the new
     /// schema (i.e. release-sequencing constraint between P1 and P4 is
     /// upheld).
+    ///
+    /// The fingerprint endpoint is supplied here rather than by the file:
+    /// `default.conf` deliberately names no service to claim against, so a
+    /// deployment that omits it fails to start. See
+    /// `the_embedded_default_config_has_no_fingerprint_endpoint`.
     #[test]
     fn test_default_conf_deserializes_with_new_schema() {
         let raw = include_str!("../resources/default.conf");
-        let root = load_hocon(raw).expect("default.conf must deserialize against the new schema");
+        let root = load_hocon(&format!("{raw}\n{}", fingerprint_overlay()))
+            .expect("default.conf must deserialize against the new schema");
 
         assert_eq!(
             root.plaid.jurisdiction, "US",

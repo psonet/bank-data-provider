@@ -1,0 +1,40 @@
+[package]
+name = "bdp-fingerprint"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# gRPC transport (Volo framework)
+pilota.workspace = true
+volo.workspace = true
+# `rustls` brings in the client TLS stack: a deployment whose fingerprint
+# service terminates TLS configures it, one whose service is plaintext does not,
+# and the feature costs nothing when unused beyond compile time.
+volo-grpc = { workspace = true, features = ["rustls"] }
+
+# Async runtime
+tokio.workspace = true
+
+# Date/time — settlement-age eligibility window
+chrono.workspace = true
+
+# Serialization — config deserialization
+serde.workspace = true
+
+# Observability
+tracing.workspace = true
+
+# Error handling
+thiserror.workspace = true
+
+[dev-dependencies]
+# Exercises the required/optional split in config deserialization.
+serde_json.workspace = true
+
+[build-dependencies]
+# gRPC code generation
+volo-build.workspace = true
+
+[lints]
+workspace = true

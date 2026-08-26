@@ -13,13 +13,17 @@ graph TD
     PI["PlaidIntegration<br/><i>bdp-plaid</i>"]
     COMMIT["TransactionSyncCommitment<br/><i>bdp-sync-commitment-verkle</i>"]
     PROVER["TransactionSyncProver<br/><i>bdp-sync-prover</i>"]
+    FINGERPRINT["TransactionSyncFingerprinter<br/><i>bdp-sync-fingerprint</i>"]
     STORES["Domain Store Adapters<br/><i>bdp-store</i>"]
     KV["KvStore trait<br/><i>bdp-kv-store</i>"]
+    FS["Fingerprint Service<br/><i>cross-provider dedup</i>"]
     API["Plaid REST API"]
     WH["Webhook Handler<br/><i>ES256 JWT</i>"]
 
     GRPC --> PROVER
-    PROVER --> COMMIT
+    PROVER --> FINGERPRINT
+    FINGERPRINT --> COMMIT
+    FINGERPRINT --> FS
     COMMIT --> PI
     PI --> STORES
     PI --> API
@@ -33,7 +37,8 @@ Path B pipeline (no `TransactionSyncAdapter`, no `SnapshotStore`):
 ```text
 PlaidIntegration (TransactionSyncIntegration)
   -> TransactionSyncCommitment (Verkle tree KZG proofs)
-    -> TransactionSyncProver (Ed25519 signing + TEE attestation)
+    -> TransactionSyncFingerprinter (deduplication fingerprint per claimed record)
+      -> TransactionSyncProver (Ed25519 signing + TEE attestation)
       -> TransactionSyncOrchestrator (consent resolution, pagination)
 ```
 

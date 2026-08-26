@@ -10,6 +10,8 @@
 
 use std::sync::Arc;
 
+use pilota::Bytes;
+
 use crate::error;
 use crate::google::protobuf::Timestamp;
 use crate::net::pso::sra::provider::attestation::v1::{
@@ -18,9 +20,10 @@ use crate::net::pso::sra::provider::attestation::v1::{
 use crate::net::pso::sra::provider::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
 use crate::net::pso::sra::provider::transaction::v1::{
-    list_transactions_response_item, ChangeType as ProtoChangeType,
-    CommitmentProof as ProtoCommitmentProof, ListTransactionsRequest, ListTransactionsResponseItem,
-    RefreshTransactionsRequest, RefreshTransactionsResponse, SyncCommitment as ProtoSyncCommitment,
+    list_transactions_response_item, BatchSeal as ProtoBatchSeal, ChangeType as ProtoChangeType,
+    CommitmentProof as ProtoCommitmentProof, FingerprintSkipReason as ProtoFingerprintSkipReason,
+    ListTransactionsRequest, ListTransactionsResponseItem, RefreshTransactionsRequest,
+    RefreshTransactionsResponse, SyncCommitment as ProtoSyncCommitment,
     Transaction as ProtoTransaction, TransactionChange as ProtoTransactionChange,
     TransactionStatus as ProtoTransactionStatus,
 };
@@ -35,6 +38,7 @@ use bdp_sync_commitment::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment::{
     BatchCommitment, CommitmentChange, CommitmentSupport, SyncCommitment, SyncCommitmentState,
 };
+use bdp_sync_fingerprint::{NotFingerprinted, TransactionSyncFingerprinter};
 use bdp_sync_prover::{EnclaveOperations, TeePlatform, TransactionSyncProver};
 use chrono::{MappedLocalTime, TimeZone, Utc};
 use tracing::{info, warn};
@@ -44,21 +48,21 @@ use volo_grpc::{BoxStream, Request, Response, Status};
 /// gRPC implementation of the Transaction Service.
 ///
 /// Delegates to a [`TransactionSyncOrchestrator`] which runs the full
-/// pipeline (adapter → commitment → prover) and streams changes through
+/// pipeline (adapter → commitment → fingerprint → prover) and streams changes through
 /// a channel. The orchestrator's completion handle yields the pipeline's
 /// `Summary` type directly — no separate commitment reference or
 /// oneshot channel needed.
+/// The composed sync pipeline this service serves from, outermost stage first:
+/// prover over fingerprinter over commitment.
+type SyncPipeline<B, SS, T, E> =
+    TransactionSyncProver<TransactionSyncFingerprinter<TransactionSyncCommitment<B, SS, T>>, E>;
+
 pub struct TransactionGrpcApi<C, B, SS, T, E>
 where
     T: SyncCommitment + SyncCommitmentState,
     E: EnclaveOperations,
 {
-    orchestrator: Arc<
-        TransactionSyncOrchestrator<
-            C,
-            TransactionSyncProver<TransactionSyncCommitment<B, SS, T>, E>,
-        >,
-    >,
+    orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, E>>>,
 }
 
 impl<C, B, SS, T, E> TransactionGrpcApi<C, B, SS, T, E>
@@ -67,14 +71,48 @@ where
     E: EnclaveOperations,
 {
     pub fn new(
-        orchestrator: Arc<
-            TransactionSyncOrchestrator<
-                C,
-                TransactionSyncProver<TransactionSyncCommitment<B, SS, T>, E>,
-            >,
-        >,
+        orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, E>>>,
     ) -> Self {
         Self { orchestrator }
+    }
+}
+
+/// Convert the reason a record carries no fingerprint onto the wire.
+///
+/// `None` means the record has one, which is what UNSPECIFIED says here.
+fn skip_reason_to_proto(reason: Option<NotFingerprinted>) -> ProtoFingerprintSkipReason {
+    match reason {
+        None => ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_UNSPECIFIED,
+        Some(NotFingerprinted::NoRecord) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_NO_RECORD
+        }
+        Some(NotFingerprinted::NotConsumption) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_NOT_CONSUMPTION
+        }
+        Some(NotFingerprinted::Cancelled) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_CANCELLED
+        }
+        Some(NotFingerprinted::ZeroAmount) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_ZERO_AMOUNT
+        }
+        Some(NotFingerprinted::NotSettled) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_NOT_SETTLED
+        }
+        Some(NotFingerprinted::FutureDated) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_FUTURE_DATED
+        }
+        Some(NotFingerprinted::SettledTooLongAgo) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_SETTLED_TOO_LONG_AGO
+        }
+        Some(NotFingerprinted::UnsupportedCurrency) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_UNSUPPORTED_CURRENCY
+        }
+        Some(NotFingerprinted::ClaimedElsewhere) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_CLAIMED_ELSEWHERE
+        }
+        Some(NotFingerprinted::ServiceError) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_SERVICE_ERROR
+        }
     }
 }
 
@@ -212,7 +250,8 @@ where
         tokio::spawn(async move {
             // Stream signed proved changes to the client.
             while let Some(signed_change) = change_rx.recv().await {
-                let proved = &signed_change.change;
+                let fingerprinted = &signed_change.change;
+                let proved = &fingerprinted.change;
 
                 let (change_type, proto_tx) = match &proved.change {
                     DomainTransactionChange::Added(tx) => {
@@ -249,6 +288,16 @@ where
                             prev_proof,
                             curr_proof,
                             signature: signed_change.signature.into(),
+                            // Present only for records this sync claimed — see
+                            // `bdp_sync_fingerprint`. Absence is routine, and it
+                            // travels with the reason for it.
+                            fingerprint: fingerprinted
+                                .fingerprint
+                                .map(|f| Bytes::from(f.into_bytes().to_vec()))
+                                .unwrap_or_default(),
+                            fingerprint_skip_reason: skip_reason_to_proto(
+                                fingerprinted.fingerprint.err(),
+                            ),
                             _unknown_fields: Default::default(),
                         },
                     )),
@@ -292,6 +341,10 @@ where
                         attestation: proto_attestation,
                         enclave_public_key: summary.enclave_public_key.to_vec().into(),
                         sync_timestamp,
+                        // No certificate is produced yet: a batch total has
+                        // to be stated in one currency, and the conversion
+                        // that makes that possible is not implemented here.
+                        seals: Vec::new(),
                         _unknown_fields: Default::default(),
                     };
 

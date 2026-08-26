@@ -29,7 +29,7 @@ use bdp_sync_commitment::{BatchCommitment, CommitmentChange};
 
 use crate::attestation::{AttestationReport, AttestedBatchCommitment, EnclaveType, TeePlatform};
 use crate::enclave::{EnclaveError, EnclaveOperations};
-use crate::signing::{signing_payload, SignedChange};
+use crate::signing::{signing_payload, ProvedChange, SignedChange};
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
 
@@ -43,8 +43,9 @@ use crate::signing::{signing_payload, SignedChange};
 ///
 /// # Type Parameters
 ///
-/// - `B`: The inner pipeline stage — must produce
-///   `CommitmentChange<TransactionChange>` as changes and
+/// - `B`: The inner pipeline stage — must produce changes that expose a
+///   `CommitmentChange<TransactionChange>` via [`ProvedChange`] (the
+///   commitment stage itself, or any stage wrapping it) and
 ///   `BatchCommitment<R>` as the summary.
 /// - `E`: The enclave implementation providing signing and attestation.
 pub struct TransactionSyncProver<B, E> {
@@ -63,17 +64,15 @@ impl<B, E> TransactionSyncProver<B, E> {
     }
 }
 
-impl<B, E, R> TransactionSyncIntegration for TransactionSyncProver<B, E>
+impl<B, C, E, R> TransactionSyncIntegration for TransactionSyncProver<B, E>
 where
-    B: TransactionSyncIntegration<
-            Change = CommitmentChange<TransactionChange>,
-            Summary = BatchCommitment<R>,
-        > + 'static,
+    B: TransactionSyncIntegration<Change = C, Summary = BatchCommitment<R>> + 'static,
+    C: ProvedChange + Send + Sync + 'static,
     R: AsRef<[u8]> + Clone + Debug + Send + Sync + 'static,
     E: EnclaveOperations + 'static,
 {
     type BatchInfo = B::BatchInfo;
-    type Change = SignedChange<CommitmentChange<TransactionChange>>;
+    type Change = SignedChange<C>;
     type Summary = AttestedBatchCommitment<R>;
 
     async fn load_changes(
@@ -89,13 +88,15 @@ where
             .load_changes(consent_id, account_id, consent_token, options)
             .await?;
 
-        // Sign each proved change with the enclave's Ed25519 key.
-        let signed_changes: Vec<SignedChange<CommitmentChange<TransactionChange>>> = batch
+        // Sign each proved change with the enclave's Ed25519 key.  The payload
+        // covers the commitment change only, so a stage between the commitment
+        // stage and this one cannot move a signature.
+        let signed_changes: Vec<SignedChange<C>> = batch
             .changes
             .into_iter()
             .map(|change| {
                 let sig_start = Instant::now();
-                let payload = signing_payload(&change);
+                let payload = signing_payload(change.commitment_change());
                 let signature = self
                     .enclave
                     .sign(&payload)

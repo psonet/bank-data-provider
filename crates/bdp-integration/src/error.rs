@@ -75,6 +75,17 @@ pub enum DomainError {
     #[error("Consent {consent_id} does not support feature: {feature}")]
     ConsentFeatureNotSupported { consent_id: String, feature: String },
 
+    /// A dependency this operation needs could not be reached, and the same
+    /// request may succeed later.
+    ///
+    /// Distinct from [`Internal`](Self::Internal) because the difference is the
+    /// caller's to act on: this one says "ask again", and reaches the wire as
+    /// `UNAVAILABLE`, the status a client's retry policy acts on. Returning it
+    /// for a fault that will repeat would turn a permanent failure into a retry
+    /// loop, so it is only for the transient case.
+    #[error("Temporarily unavailable: {message}")]
+    TemporarilyUnavailable { message: String },
+
     /// An internal/unexpected error occurred.
     #[error("Internal error: {message}")]
     Internal { message: String },

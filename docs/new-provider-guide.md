@@ -64,7 +64,9 @@ bdp-kv-store-inmemory.workspace = true
 bdp-kv-store-sql.workspace = true
 bdp-store.workspace = true
 
-# Sync pipeline (commitment + attestation)
+# Sync pipeline (commitment + fingerprinting + attestation)
+bdp-fingerprint.workspace = true
+bdp-sync-fingerprint.workspace = true
 bdp-sync-prover.workspace = true
 bdp-sync-prover-local.workspace = true
 
@@ -604,6 +606,8 @@ use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_sql::SqlKvStore;
 use bdp_store::{ConsentStoreKv, SnapshotStoreKv, CommitmentStoreKv};
+use bdp_fingerprint::FingerprintClient;
+use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::TransactionSyncProver;
 use bdp_sync_prover_local::LocalEnclave;
 
@@ -651,18 +655,30 @@ async fn run_server<CS, SS, SSS>(
         TransactionSyncCommitment::new(tracked_integration, commitment_store)
     );
 
-    // 4. Wrap with TEE attestation + per-change signing (RFC-0004)
-    let enclave = Arc::new(LocalEnclave::new(config.sealing_key));
-    let prover_pipeline = Arc::new(
-        TransactionSyncProver::new(commitment_pipeline, enclave)
+    // 4. Wrap with cross-provider deduplication fingerprints
+    let fingerprint_client = Arc::new(FingerprintClient::new(&config.fingerprint));
+    let fingerprint_pipeline = Arc::new(
+        TransactionSyncFingerprinter::new(
+            commitment_pipeline,
+            fingerprint_client,
+            config.fingerprint.attester,
+            config.fingerprint.window(),
+            metrics.clone(),
+        )
     );
 
-    // 5. Account service
+    // 5. Wrap with TEE attestation + per-change signing (RFC-0004)
+    let enclave = Arc::new(LocalEnclave::new(config.sealing_key));
+    let prover_pipeline = Arc::new(
+        TransactionSyncProver::new(fingerprint_pipeline, enclave)
+    );
+
+    // 6. Account service
     let account_service = Arc::new(
         AccountServiceOrchestrator::new(consent_service.clone(), integration.clone())
     );
 
-    // 6. gRPC wrappers and server startup ...
+    // 7. gRPC wrappers and server startup ...
     // Use prover_pipeline as the TransactionSyncIntegration for
     // the TransactionSyncOrchestrator.
 }
@@ -671,6 +687,8 @@ async fn run_server<CS, SS, SSS>(
 ### Path B wiring (TransactionSyncIntegration — native sync)
 
 ```rust
+use bdp_fingerprint::FingerprintClient;
+use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::TransactionSyncProver;
 use bdp_sync_prover_local::LocalEnclave;
 
@@ -698,9 +716,20 @@ async fn run_server<CS, SSS>(
         TransactionSyncCommitment::new(integration.clone(), commitment_store)
     );
 
+    let fingerprint_client = Arc::new(FingerprintClient::new(&config.fingerprint));
+    let fingerprint_pipeline = Arc::new(
+        TransactionSyncFingerprinter::new(
+            commitment_pipeline,
+            fingerprint_client,
+            config.fingerprint.attester,
+            config.fingerprint.window(),
+            metrics.clone(),
+        )
+    );
+
     let enclave = Arc::new(LocalEnclave::new(config.sealing_key));
     let prover_pipeline = Arc::new(
-        TransactionSyncProver::new(commitment_pipeline, enclave)
+        TransactionSyncProver::new(fingerprint_pipeline, enclave)
     );
 
     let account_service = Arc::new(
@@ -773,10 +802,16 @@ async fn main() {
 - **Path B**: No `SnapshotStore` or `TransactionSyncAdapter` needed.
   Your integration is passed directly to the commitment pipeline because
   it already implements `TransactionSyncIntegration`.
-- **Both paths**: The `TransactionSyncProver` wraps the commitment
-  pipeline to add per-change Ed25519 signing and TEE attestation
-  (RFC-0004). The `LocalEnclave` is used for development; production
-  deployments will use a platform-specific enclave implementation.
+- **Both paths**: `TransactionSyncFingerprinter` wraps the commitment
+  pipeline to add each claimed record's cross-provider deduplication
+  fingerprint, and `TransactionSyncProver` wraps that to add per-change
+  Ed25519 signing and TEE attestation (RFC-0004). An unreachable fingerprint
+  service fails the sync request with `UNAVAILABLE` so the consumer can retry
+  it, rather than delivering records it cannot claim and will never be sent
+  again; the stage signs straight through to the prover, so the signing
+  payload is the same whether it is present or not. The `LocalEnclave` is
+  used for development; production deployments will use a
+  platform-specific enclave implementation.
 - Store backends are selected via HOCON config: `InMemoryBackend` for
   testing, `SqlKvStore` (Postgres-backed) for production (with
   per-namespace TTL for automatic retention cleanup).
@@ -789,17 +824,21 @@ graph TD
     INT["AcmeIntegration<br/><i>ConsentIntegration +<br/>TransactionIntegration +<br/>AccountIntegration</i>"]
     TSA["TransactionSyncAdapter<br/><i>adds delta sync via snapshots</i>"]
     TSC["TransactionSyncCommitment<br/><i>Verkle tree proofs</i>"]
+    TSF["TransactionSyncFingerprinter<br/><i>deduplication fingerprints</i>"]
     TSP["TransactionSyncProver<br/><i>Ed25519 signing + TEE attestation</i>"]
     CS["ConsentService"]
     AS["AccountService"]
     STORES["ConsentStoreKv / SnapshotStoreKv / CommitmentStoreKv<br/><i>bdp-store</i>"]
     KV["KvStore<br/><i>InMemoryBackend or SqlKvStore</i>"]
+    FS["Fingerprint Service<br/><i>cross-provider dedup</i>"]
 
     CLIENT --> INT
     INT --> CS
     INT --> TSA
     TSA --> TSC
-    TSC --> TSP
+    TSC --> TSF
+    TSF --> TSP
+    TSF --> FS
     INT --> AS
     CS --> STORES
     TSA --> STORES
@@ -814,16 +853,20 @@ graph TD
     CLIENT["AcmeClient"]
     INT["AcmeIntegration<br/><i>ConsentIntegration +<br/>TransactionSyncIntegration +<br/>AccountIntegration</i>"]
     TSC["TransactionSyncCommitment<br/><i>Verkle tree proofs</i>"]
+    TSF["TransactionSyncFingerprinter<br/><i>deduplication fingerprints</i>"]
     TSP["TransactionSyncProver<br/><i>Ed25519 signing + TEE attestation</i>"]
     CS["ConsentService"]
     AS["AccountService"]
     STORES["ConsentStoreKv / CommitmentStoreKv<br/><i>bdp-store</i>"]
     KV["KvStore<br/><i>InMemoryBackend or SqlKvStore</i>"]
+    FS["Fingerprint Service<br/><i>cross-provider dedup</i>"]
 
     CLIENT --> INT
     INT --> CS
     INT --> TSC
-    TSC --> TSP
+    TSC --> TSF
+    TSF --> TSP
+    TSF --> FS
     INT --> AS
     CS --> STORES
     TSC --> STORES

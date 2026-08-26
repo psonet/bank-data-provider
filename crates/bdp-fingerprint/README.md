@@ -1,0 +1,123 @@
+# bdp-fingerprint
+
+Client for the cross-provider deduplication fingerprint service. Computes a
+fingerprint for each pulled record by calling the service once per page, so
+the value is produced where the record data already is.
+
+The pipeline stage that uses it is
+[`bdp-sync-fingerprint`](../bdp-sync-fingerprint/). This crate classifies
+failures — `FingerprintError::is_retryable` separates a service that is down
+from a response that is malformed — and the stage decides what to do with the
+distinction.
+
+## Architecture
+
+```mermaid
+graph TD
+    STAGE["TransactionSyncFingerprinter<br/><i>bdp-sync-fingerprint</i>"]
+    CLIENT["FingerprintClient<br/><i>bdp-fingerprint</i>"]
+    ELIG["eligibility<br/><i>settlement window</i>"]
+    IDL["Vendored IDL<br/><i>proto/</i>"]
+    FS["Fingerprint Service"]
+
+    STAGE --> ELIG
+    STAGE --> CLIENT
+    CLIENT --> IDL
+    CLIENT -->|"one call per page"| FS
+
+    style CLIENT fill:#e1f5fe,stroke:#0288d1
+```
+
+## Modules
+
+| Module | Purpose |
+|--------|---------|
+| `client` | The client and its wire mapping (`FingerprintClient`, `DedupVerdict`, `RecordFingerprint`) |
+| `config` | Connection and window settings, deserialized from the app config |
+| `eligibility` | Which records may be sent, and why that filter is load-bearing |
+| `error` | Failure classification, for metrics and for telling an operator where to look |
+
+## Eligibility is not an optimisation
+
+The service rejects a claim batch **whole** when any record in it names an
+epoch outside the served window, so one stale record costs the entire page its
+fingerprints. Records are therefore filtered before the call rather than
+discovered from its failure.
+
+`MAX_SETTLEMENT_AGE_DAYS` (21) is the largest settlement age the service
+accepts under *every* epoch phase. Lowering it is safe; raising it is a
+correctness bug, not a tuning decision -- a record settled on an epoch's final
+day is already expired at 22 days, and sending it fails the whole page.
+
+## Configuration
+
+```hocon
+fingerprint {
+    endpoint = "fingerprint.example:8443"  # required — host:port
+    tls_enabled = true                     # optional, defaults to false (plaintext)
+    attester = "0x…"                       # required — this SRA's address, 20 bytes of hex
+
+    # optional — canonical values, rarely set
+    timeout_secs = 10
+    max_settlement_age_days = 21
+    future_skew_secs = 300
+}
+```
+
+There is no on/off switch and no `Default` impl, and the providers' embedded
+`default.conf` supplies no endpoint either: a deployment that omits this
+section fails to start naming the missing key, rather than resolving to a
+placeholder and quietly fingerprinting nothing.
+
+The endpoint is one key rather than a host and a port because that is what it
+is downstream: it is passed to the client as the *service name* with no address
+set, so the transport's DNS resolver handles it -- the service is addressed by
+domain name. Nothing resolves or connects at construction, so a service that is
+down at startup cannot stop the process from starting. What is checked at
+startup is the shape: an endpoint naming no port, or written as a URL, is a
+configuration error rather than a provider that dials nothing.
+
+A URL is rejected rather than trimmed because the scheme would read as the
+thing that selects TLS, which `tls_enabled` does.
+
+## Transport security
+
+`tls_enabled` decides it, and defaults to `false` — plaintext HTTP/2, for a
+service reachable only over a trusted network path. A service behind an ingress
+with a publicly issued certificate needs nothing but the flag: it is then
+verified against the platform's root certificates the way a browser would,
+under the host being dialled.
+
+The optional `tls` section exists only for what the flag cannot say:
+
+```hocon
+tls {
+    ca_certificate = "/etc/ssl/fingerprint-ca.pem"  # a private CA, added to the platform roots
+    server_name = "fingerprint.internal"            # when the certificate names something else
+}
+```
+
+Three things are handled here rather than left to configuration. ALPN advertises
+`h2`, without which a TLS-terminating gRPC server has nothing to negotiate. A
+TLS setting that cannot be honoured — a CA file that is missing or unreadable —
+fails at startup, since the alternative is a provider that starts and then
+cannot reach the service at all. And a `tls` section without `tls_enabled` is
+refused rather than ignored: it reads as a secured connection, and silently
+making it a plaintext one is the kind of difference nobody notices until it
+matters.
+
+## Vendored IDL
+
+`proto/` is copied verbatim from the fingerprint service and never edited
+here, so a plain `diff -r` is a complete drift check. See
+[`proto/VENDORED.md`](proto/VENDORED.md) for the source revision and the
+resync procedure.
+
+## Dependencies
+
+| Dependency | Purpose |
+|------------|---------|
+| `volo-grpc` / `volo` / `pilota` | gRPC transport and generated bindings |
+| `chrono` | Settlement-age eligibility window |
+| `serde` | Config deserialization |
+| `thiserror` | Error classification |

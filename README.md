@@ -46,11 +46,13 @@ graph TD
 
     subgraph SYNC_PIPELINE["Sync Pipeline"]
         PROVER["TransactionSyncProver"]
+        FINGERPRINT["TransactionSyncFingerprinter"]
         COMMIT["TransactionSyncCommitment"]
         ADAPTER["TransactionSyncAdapter"]
     end
 
     VERKLE["Verkle Tree — KZG over BLS12-381"]
+    FS["Fingerprint Service — cross-provider deduplication"]
 
     TX_INT["TransactionIntegration"]
     TX_SYNC_INT["TransactionSyncIntegration"]
@@ -78,7 +80,9 @@ graph TD
     ACCOUNT_ORCH -->|"AccountIntegration"| PROVIDER
 
     TX_ORCH --> PROVER
-    PROVER --> COMMIT
+    PROVER --> FINGERPRINT
+    FINGERPRINT --> COMMIT
+    FINGERPRINT --> FS
 
     COMMIT --> VERKLE
     COMMIT --> COMMITMENT_KV
@@ -112,6 +116,7 @@ graph TD
     SVC["TransactionService<br/>gRPC server-side streaming"]
     ORCH["TransactionSyncOrchestrator<br/>consent resolution, pagination,<br/>bounded channel with backpressure"]
     PROVER["TransactionSyncProver<br/>per-change Ed25519 signatures,<br/>TEE attestation report"]
+    FINGERPRINT["TransactionSyncFingerprinter<br/>deduplication fingerprint<br/>per claimed record"]
     COMMIT["TransactionSyncCommitment<br/>prev_proof, mutate tree,<br/>curr_proof per change"]
     ADAPTER["TransactionSyncAdapter<br/>snapshot diff,<br/>Added/Modified/Removed"]
     TX_INT["TransactionIntegration<br/>raw transaction batches<br/>by date range"]
@@ -122,10 +127,14 @@ graph TD
     COMMITMENT_KV["CommitmentStoreKv"]
     SNAPSHOT_KV["SnapshotStoreKv"]
     VERKLE["Verkle Tree<br/>KZG over BLS12-381"]
+    FS["Fingerprint Service<br/>threshold OPRF,<br/>first-claim deduplication"]
 
     SVC --> ORCH
     ORCH --> PROVER
-    PROVER --> COMMIT
+    PROVER --> FINGERPRINT
+
+    FINGERPRINT -->|"one call per page"| FS
+    FINGERPRINT --> COMMIT
 
     COMMIT --> VERKLE
     COMMIT --> COMMITMENT_KV
@@ -368,6 +377,7 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-integration`](crates/bdp-integration/) | Abstract integration traits and domain models (no concrete implementations) |
 | [`bdp-grpc`](crates/bdp-grpc/) | gRPC transport layer (volo-grpc), proto definitions, error mapping |
 | [`bdp-misc`](crates/bdp-misc/) | Utilities: MCC-based transaction categorization |
+| [`bdp-fingerprint`](crates/bdp-fingerprint/) | Client for the cross-provider deduplication fingerprint service: eligibility window, per-page batch calls, vendored IDL |
 
 ### Sync & Commitment Crates
 
@@ -376,6 +386,7 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-sync-adapter`](crates/bdp-sync-adapter/) | Composable sync pipeline: snapshot diff, commitment proofs, pagination orchestration |
 | [`bdp-sync-commitment`](crates/bdp-sync-commitment/) | Abstract commitment traits (`SyncCommitment`, `SyncCommitmentState`, `CommitmentSupport`) |
 | [`bdp-sync-commitment-verkle`](crates/bdp-sync-commitment-verkle/) | Verkle tree implementation using KZG over BLS12-381 |
+| [`bdp-sync-fingerprint`](crates/bdp-sync-fingerprint/) | Fingerprinting pipeline stage: enriches each claimed record with its cross-provider deduplication fingerprint |
 | [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs, Ed25519 change signatures, TEE attestation reports (Rust + C FFI) |
 | [`bdp-sync-prover`](crates/bdp-sync-prover/) | TEE attestation pipeline stage: per-change Ed25519 signing, attestation generation, enclave abstraction trait, verification registry (RFC-0004) |
 | [`bdp-sync-prover-local`](crates/bdp-sync-prover-local/) | Local/development `EnclaveOperations` implementation using HKDF-derived Ed25519 keys and COSE_Sign1 attestation format |

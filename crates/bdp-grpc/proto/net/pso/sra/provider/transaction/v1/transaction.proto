@@ -11,6 +11,57 @@ option go_package = "net.pso.sra/provider/transaction/v1;transactionv1";
 option csharp_namespace = "Net.Pso.Sra.Provider.Transaction.V1";
 option optimize_for = SPEED;
 
+// Why a TransactionChange carries no fingerprint.
+//
+// Every value is permanent for the delivery it appears on: a transient failure
+// of the deduplication network never produces one, because the provider fails
+// the whole request instead. So a consumer may act on any of these at once —
+// skip the record, report it, advance its cursor — without wondering whether
+// waiting would have helped.
+//
+// NOT_SETTLED and FUTURE_DATED do resolve on their own, but through a later
+// delivery of the same record rather than a retry of this one.
+enum FingerprintSkipReason {
+  // The change carries a fingerprint, or this provider does not report reasons.
+  FINGERPRINT_SKIP_REASON_UNSPECIFIED = 0;
+
+  // The change is REMOVED and names only a transaction id.
+  FINGERPRINT_SKIP_REASON_NO_RECORD = 1;
+
+  // Not a consumption record, so it is outside the claim batch by scope.
+  FINGERPRINT_SKIP_REASON_NOT_CONSUMPTION = 2;
+
+  // Cancelled, so it is not consumption that will ever settle.
+  FINGERPRINT_SKIP_REASON_CANCELLED = 3;
+
+  // The amount is zero, so there is nothing to settle.
+  FINGERPRINT_SKIP_REASON_ZERO_AMOUNT = 4;
+
+  // No settlement date yet, and the settlement date selects the epoch key.
+  // Resolves once the provider posts the record.
+  FINGERPRINT_SKIP_REASON_NOT_SETTLED = 5;
+
+  // Dated further ahead than the permitted clock skew. Resolves once local
+  // time reaches it.
+  FINGERPRINT_SKIP_REASON_FUTURE_DATED = 6;
+
+  // Settled longer ago than the deduplication window allows. The epoch key is
+  // destroyed, so no party can compute this record's fingerprint, ever.
+  FINGERPRINT_SKIP_REASON_SETTLED_TOO_LONG_AGO = 7;
+
+  // A currency the deduplication network does not know, so no party can
+  // fingerprint the record consistently.
+  FINGERPRINT_SKIP_REASON_UNSUPPORTED_CURRENCY = 8;
+
+  // Another party claimed this record first: it belongs to that party's batch
+  // and not to this one.
+  FINGERPRINT_SKIP_REASON_CLAIMED_ELSEWHERE = 9;
+
+  // The deduplication network failed in a way retrying cannot fix. A retryable
+  // failure never appears here — it fails the request.
+  FINGERPRINT_SKIP_REASON_SERVICE_ERROR = 10;
+}
+
 enum TransactionStatus {
   TRANSACTION_STATUS_UNSPECIFIED = 0;
   TRANSACTION_STATUS_PENDING = 1;
@@ -35,9 +86,11 @@ message Transaction {
   TransactionStatus status = 5;
 
   // Bank identifier string (scheme-prefixed, e.g. "bic:NWBKGB2L").
-  // The transaction processor uses this field (along with amount,
-  // currency, and datetime) to compute the fingerprint for cross-SRA
-  // deduplication.
+  // One of the fields the cross-SRA deduplication fingerprint is derived
+  // from, along with amount, currency, direction and settlement date.
+  // The provider computes that fingerprint itself and delivers it on
+  // TransactionChange.fingerprint; a consumer that receives none derives
+  // its own from these fields.
   string bank_identifier = 6;
 
   // The transaction amount and currency.
@@ -94,4 +147,48 @@ message TransactionChange {
   // Binds this change to the enclave's attestation identity.
   // Verifiable with the enclave_public_key from the SyncCommitment.
   bytes signature = 5;
+
+  // The transaction's cross-SRA deduplication fingerprint: the 32-byte
+  // field element the provider obtained for this record, in the canonical
+  // big-endian encoding a consumer uses directly as a record identifier.
+  //
+  // OPTIONAL — empty means absent, and absent is routine rather than
+  // exceptional. When it is empty, `fingerprint_skip_reason` says why.
+  //
+  // Presence carries one meaning: this record is in this sync's
+  // deduplication claim pool, so a total computed over the records that
+  // carry a fingerprint is a total over exactly the records the
+  // deduplication network agrees this provider won.
+  //
+  // Absence is always final for this delivery. The provider does not serve a
+  // page whose fingerprints were lost to a *retryable* failure: it fails the
+  // request, so that retrying the request is what recovers them and a consumer
+  // never has to tell a lost fingerprint from an absent one. A consumer that
+  // would rather derive its own fingerprint than skip the record may still do
+  // so, but it no longer has to in order to be correct.
+  //
+  // Not part of the transaction's content hash or the commitment root: it
+  // is a derived value carried alongside the change, not part of the state
+  // being committed to.
+  //
+  // Not covered by `signature` yet either — binding it to the enclave
+  // identity arrives with the wider attestation work, and until then a
+  // consumer that needs that binding cannot rely on this field.
+  //
+  // Plain `bytes` rather than proto3 `optional`, which the codegen drops;
+  // empty-means-absent matches the convention used elsewhere on this wire.
+  bytes fingerprint = 6;
+
+  // Why `fingerprint` is empty, or UNSPECIFIED when it is not.
+  //
+  // Informational: every value is permanent for this delivery, so a consumer
+  // that only skips unfingerprinted records needs nothing here. It exists so
+  // that a consumer reporting to an end user can say which kind of record was
+  // left out, and so an operator reading a consumer's report and this
+  // provider's metrics sees the same vocabulary in both.
+  //
+  // A consumer MUST tolerate a value it does not know: the list grows as the
+  // deduplication network gains reasons, and an unrecognised one means only
+  // "absent for a reason this build cannot name".
+  FingerprintSkipReason fingerprint_skip_reason = 7;
 }
