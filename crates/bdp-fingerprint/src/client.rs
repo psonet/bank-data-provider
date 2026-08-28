@@ -262,6 +262,16 @@ impl FingerprintClient {
     /// and require the endpoint to already be an IP — which the service, being
     /// addressed by domain name, is not.
     ///
+    /// # Why the authority is pinned to the endpoint
+    ///
+    /// Left alone, volo-grpc derives the HTTP/2 `:authority` from the *resolved*
+    /// peer address, so a service fronted by a host-routed gateway is asked for
+    /// `10.42.3.17:8443` and the gateway, matching on virtual host, has no route
+    /// by that name. It cannot be corrected with a `host` header — HTTP/2 takes
+    /// `:authority` solely from the request URI. Pinning it to the configured
+    /// `host:port` is what the vendored patch in `third_party/volo-grpc` adds;
+    /// an endpoint that is already an `ip:port` is unaffected.
+    ///
     /// # Errors
     ///
     /// Only a TLS configuration that cannot be honoured: a CA file that is
@@ -272,7 +282,7 @@ impl FingerprintClient {
     /// plaintext.
     pub fn new(config: &FingerprintConfig) -> Result<Self, FingerprintError> {
         let endpoint = &config.endpoint;
-        let mut builder = FingerprintServiceClientBuilder::new(endpoint);
+        let mut builder = FingerprintServiceClientBuilder::new(endpoint).authority(endpoint);
 
         if !config.uses_tls() && config.tls.is_some() {
             return Err(FingerprintError::TlsSettingsWithoutTls);
@@ -619,6 +629,8 @@ mod tests {
     fn a_domain_name_endpoint_builds_without_resolving() {
         // The deployed service is addressed by name, and nothing resolves or
         // connects at construction: an unresolvable name must not stop startup.
+        // The name is also what `:authority` is pinned to, so a host-routed
+        // gateway sees it rather than a resolved IP — see `FingerprintClient::new`.
         let client = FingerprintClient::new(&FingerprintConfig::new("fingerprint.invalid:9090"))
             .expect("plaintext needs no TLS setup");
         assert_eq!(client.timeout_secs, 10);

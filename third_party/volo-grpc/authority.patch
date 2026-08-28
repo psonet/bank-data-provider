@@ -1,0 +1,333 @@
+volo-grpc: allow overriding the HTTP/2 :authority pseudo-header
+
+Against volo-grpc 0.12.2 (crates.io). Adds ClientBuilder::authority(), which
+sets :authority independently of the dial address, so calls can be routed by a
+TLS-terminating proxy that matches on virtual host.
+
+Background: build_uri() derives the request URI from the resolved peer address,
+and Connector::call() parses that same authority back into a SocketAddr to dial.
+The authority is therefore both the routing identity and the dial target. HTTP/2
+takes :authority solely from the URI (h2's Pseudo::request reads parts.authority,
+with no `host` header fallback), so this cannot be fixed at the header level.
+
+When the override is set the connector resolves the authority with
+tokio::net::lookup_host instead of parsing a SocketAddr. Default is None, which
+reproduces the existing behaviour exactly.
+
+Usage:
+
+    let client = MyServiceClientBuilder::new("grpc.internal.example.com:50051")
+        .authority("grpc.internal.example.com:50051")
+        .tls_config(ClientTlsConfig::new(
+            "grpc.internal.example.com",
+            TlsConnector::builder().build()?,
+        ))
+        .build();
+
+Apply from inside the volo-grpc crate root:
+
+    patch -p1 < volo-grpc-authority.patch
+
+or from a checkout of cloudwego/volo:
+
+    git apply --directory=volo-grpc volo-grpc-authority.patch
+---
+diff -u -r '--unified=6' a/src/client/mod.rs b/src/client/mod.rs
+--- a/src/client/mod.rs
++++ b/src/client/mod.rs
+@@ -279,12 +279,52 @@
+     /// Default is the empty string.
+     pub fn caller_name(mut self, name: impl AsRef<str>) -> Self {
+         self.caller_name = FastStr::new(name);
+         self
+     }
+ 
++    /// Overrides the HTTP/2 `:authority` pseudo-header for every call.
++    ///
++    /// By default the authority is the resolved peer address (e.g.
++    /// `10.42.3.17:50051`), because volo-grpc uses the request URI both as the
++    /// routing identity and as the dial target. That breaks any proxy that
++    /// routes on `:authority` (ingress virtual hosts, Envoy route tables), and
++    /// it cannot be worked around at the header level: HTTP/2 derives
++    /// `:authority` solely from the URI, with no `host` header fallback.
++    ///
++    /// Set this to the DNS name the peer is fronted by, including the port:
++    ///
++    /// ```ignore
++    /// let client = MyServiceClientBuilder::new("grpc.internal.example.com:50051")
++    ///     .authority("grpc.internal.example.com:50051")
++    ///     .tls_config(ClientTlsConfig::new(
++    ///         "grpc.internal.example.com",
++    ///         TlsConnector::builder().build()?,
++    ///     ))
++    ///     .build();
++    /// ```
++    ///
++    /// The value MUST include the port: the connector resolves it with
++    /// [`tokio::net::lookup_host`], which requires one. It must also be a valid
++    /// HTTP authority, so no scheme, path or userinfo.
++    ///
++    /// Note that when this is set, the connector dials the authority rather
++    /// than the address chosen by service discovery, and hyper pools one
++    /// connection per authority. Client-side load balancing across several
++    /// discovered instances therefore collapses to a single connection, which
++    /// is the intended behaviour when a proxy is doing the balancing.
++    ///
++    /// Has no effect on Unix-socket targets, where the authority is the
++    /// encoded socket path.
++    ///
++    /// Default is `None`, which preserves the address-derived authority.
++    pub fn authority(mut self, authority: impl AsRef<str>) -> Self {
++        self.rpc_config.authority = Some(FastStr::new(authority));
++        self
++    }
++
+     /// Sets the send compression encodings for the request, and will self-adaptive with config of
+     /// the server.
+     ///
+     /// Default is disable the send compression.
+     pub fn send_compressions(mut self, config: Vec<CompressionEncoding>) -> Self {
+         self.rpc_config.send_compressions = Some(config);
+diff -u -r '--unified=6' a/src/context.rs b/src/context.rs
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -1,12 +1,12 @@
+ use std::time::Duration;
+ 
+ use chrono::{DateTime, Local};
+ use paste::paste;
+ pub use volo::context::*;
+-use volo::newtype_impl_context;
++use volo::{FastStr, newtype_impl_context};
+ 
+ use crate::codec::compression::CompressionEncoding;
+ 
+ macro_rules! stat_impl {
+     ($t: ident) => {
+         paste! {
+@@ -154,12 +154,18 @@
+     pub(crate) read_timeout: Option<Duration>,
+     /// Amount of time to wait reading response.
+     pub(crate) write_timeout: Option<Duration>,
+ 
+     pub(crate) accept_compressions: Option<Vec<CompressionEncoding>>,
+     pub(crate) send_compressions: Option<Vec<CompressionEncoding>>,
++
++    /// Overrides the HTTP/2 `:authority` pseudo-header sent with each call.
++    ///
++    /// When `None` (the default), the authority is derived from the resolved
++    /// peer address, which preserves the historical behaviour.
++    pub(crate) authority: Option<FastStr>,
+ }
+ 
+ impl Reusable for Config {
+     fn clear(&mut self) {
+         self.rpc_timeout = None;
+         self.connect_timeout = None;
+@@ -168,12 +174,13 @@
+         if let Some(v) = self.accept_compressions.as_mut() {
+             v.clear();
+         }
+         if let Some(v) = self.send_compressions.as_mut() {
+             v.clear();
+         }
++        self.authority = None;
+     }
+ }
+ 
+ impl Config {
+     pub fn merge(&mut self, other: Self) {
+         if let Some(t) = other.rpc_timeout {
+@@ -191,12 +198,15 @@
+         if let Some(e) = other.accept_compressions {
+             self.accept_compressions = Some(e);
+         }
+         if let Some(e) = other.send_compressions {
+             self.send_compressions = Some(e);
+         }
++        if let Some(a) = other.authority {
++            self.authority = Some(a);
++        }
+     }
+ 
+     #[inline]
+     pub fn rpc_timeout(&self) -> Option<Duration> {
+         self.rpc_timeout
+     }
+@@ -210,7 +220,21 @@
+     }
+ 
+     #[inline]
+     pub fn rpc_timeout_or_default(&self) -> Duration {
+         self.rpc_timeout.unwrap_or(DEFAULT_RPC_TIMEOUT)
+     }
++
++    /// The `:authority` override, if any.
++    #[inline]
++    pub fn authority(&self) -> Option<&FastStr> {
++        self.authority.as_ref()
++    }
++
++    /// Sets the `:authority` override.
++    ///
++    /// This can be set both by the client builder and the CallOpt.
++    #[inline]
++    pub fn set_authority(&mut self, authority: Option<FastStr>) {
++        self.authority = authority;
++    }
+ }
+diff -u -r '--unified=6' a/src/transport/client.rs b/src/transport/client.rs
+--- a/src/transport/client.rs
++++ b/src/transport/client.rs
+@@ -128,12 +128,13 @@
+             io::Error::new(std::io::ErrorKind::InvalidData, "address is required")
+         })?;
+ 
+         let (metadata, extensions, message) = volo_req.into_parts();
+         let path = cx.rpc_info.method();
+         let rpc_config = cx.rpc_info.config();
++        let authority = rpc_config.authority.clone();
+         let accept_compressions = &rpc_config.accept_compressions;
+ 
+         // select the compression algorithm with the highest priority by user's config
+         let send_compression = rpc_config
+             .send_compressions
+             .as_ref()
+@@ -141,13 +142,13 @@
+ 
+         let body = http_body_util::StreamBody::new(message.into_body(send_compression));
+ 
+         let mut req = http::Request::builder()
+             .version(http::Version::HTTP_2)
+             .method(http::Method::POST)
+-            .uri(build_uri(target.clone(), path))
++            .uri(build_uri(target.clone(), authority.as_deref(), path))
+             .extension(extensions)
+             .body(body)
+             .map_err(|err| Status::from_error(err.into()))?;
+         *req.headers_mut() = metadata.into_headers();
+         req.headers_mut()
+             .insert(TE, HeaderValue::from_static("trailers"));
+@@ -211,20 +212,26 @@
+         )?;
+         let resp = hyper::Response::from_parts(parts, body);
+         Ok(Response::from_http(resp))
+     }
+ }
+ 
+-fn build_uri(addr: Address, path: &str) -> hyper::Uri {
++/// Builds the request URI.
++///
++/// The authority doubles as the dial target for [`super::connect::Connector`],
++/// so overriding it with a hostname also moves address resolution into the
++/// connector. See [`crate::client::ClientBuilder::authority`].
++fn build_uri(addr: Address, authority: Option<&str>, path: &str) -> hyper::Uri {
+     match addr {
+         Address::Ip(ip) => hyper::Uri::builder()
+             .scheme(http::uri::Scheme::HTTP)
+-            .authority(ip.to_string())
++            .authority(authority.map_or_else(|| ip.to_string(), ToOwned::to_owned))
+             .path_and_query(path)
+             .build()
+             .expect("fail to build ip uri"),
++        // Not overridable: for Unix sockets the authority *is* the socket path.
+         #[cfg(target_family = "unix")]
+         Address::Unix(unix) => hyper::Uri::builder()
+             .scheme("http+unix")
+             .authority(hex::encode(
+                 unix.as_pathname()
+                     .expect("target address is an invalid unix socket")
+@@ -246,13 +253,33 @@
+     fn test_build_uri_ip() {
+         let addr = "127.0.0.1:8000".parse::<std::net::SocketAddr>().unwrap();
+         let path = "/path?query=1";
+         let uri = "http://127.0.0.1:8000/path?query=1"
+             .parse::<hyper::Uri>()
+             .unwrap();
+-        assert_eq!(super::build_uri(volo::net::Address::from(addr), path), uri);
++        assert_eq!(
++            super::build_uri(volo::net::Address::from(addr), None, path),
++            uri
++        );
++    }
++
++    #[test]
++    fn test_build_uri_authority_override() {
++        let addr = "127.0.0.1:8000".parse::<std::net::SocketAddr>().unwrap();
++        let path = "/path?query=1";
++        let uri = "http://grpc.example.com:50051/path?query=1"
++            .parse::<hyper::Uri>()
++            .unwrap();
++        assert_eq!(
++            super::build_uri(
++                volo::net::Address::from(addr),
++                Some("grpc.example.com:50051"),
++                path
++            ),
++            uri
++        );
+     }
+ 
+     #[cfg(target_family = "unix")]
+     #[test]
+     fn test_build_uri_unix() {
+         let addr = "/tmp/rpc.sock".parse::<std::path::PathBuf>().unwrap();
+@@ -262,12 +289,13 @@
+             .unwrap();
+         assert_eq!(
+             super::build_uri(
+                 volo::net::Address::from(
+                     std::os::unix::net::SocketAddr::from_pathname(addr).unwrap()
+                 ),
++                None,
+                 path
+             ),
+             uri
+         );
+     }
+ 
+diff -u -r '--unified=6' a/src/transport/connect.rs b/src/transport/connect.rs
+--- a/src/transport/connect.rs
++++ b/src/transport/connect.rs
+@@ -85,18 +85,35 @@
+ 
+     fn call(&mut self, uri: hyper::Uri) -> Self::Future {
+         let connector = self.clone();
+         Box::pin(async move {
+             let authority = uri.authority().expect("authority required").as_str();
+             let target: Address = match uri.scheme_str() {
+-                Some("http") => Address::Ip(authority.parse::<SocketAddr>().map_err(|_| {
+-                    io::Error::new(
+-                        io::ErrorKind::InvalidInput,
+-                        "authority must be valid SocketAddr",
+-                    )
+-                })?),
++                // The authority is normally a literal `SocketAddr`. When the
++                // caller overrides `:authority` with a DNS name via
++                // `ClientBuilder::authority`, resolve it here instead.
++                Some("http") => match authority.parse::<SocketAddr>() {
++                    Ok(addr) => Address::Ip(addr),
++                    Err(_) => Address::Ip(
++                        tokio::net::lookup_host(authority)
++                            .await
++                            .map_err(|err| {
++                                io::Error::new(
++                                    io::ErrorKind::InvalidInput,
++                                    format!("cannot resolve authority {authority:?}: {err}"),
++                                )
++                            })?
++                            .next()
++                            .ok_or_else(|| {
++                                io::Error::new(
++                                    io::ErrorKind::AddrNotAvailable,
++                                    format!("no address resolved for authority {authority:?}"),
++                                )
++                            })?,
++                    ),
++                },
+                 #[cfg(target_family = "unix")]
+                 Some("http+unix") => {
+                     use hex::FromHex;
+ 
+                     let bytes = Vec::from_hex(authority).map_err(|_| {
+                         io::Error::new(

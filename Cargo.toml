@@ -170,3 +170,11 @@ enum_glob_use = "warn"
 lto = "fat"
 codegen-units = 1
 opt-level = 3
+
+# ── Vendored dependency patches ─────────────────────────────────────────
+# volo-grpc 0.12.2 derives the HTTP/2 `:authority` pseudo-header from the
+# resolved peer address, so calls cannot be routed by a proxy that matches on
+# virtual host. The vendored copy adds `ClientBuilder::authority()`; see
+# third_party/volo-grpc/AUTHORITY-PATCH.md.
+[patch.crates-io]
+volo-grpc = { path = "third_party/volo-grpc" }

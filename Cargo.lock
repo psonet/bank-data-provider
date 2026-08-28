@@ -6366,8 +6366,6 @@ dependencies = [
 [[package]]
 name = "volo-grpc"
 version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74ddaa4e9a3b36f011ef92503f01b3dc35df14bcf3314340fb13eb017825dc87"
 dependencies = [
  "anyhow",
  "async-broadcast",
