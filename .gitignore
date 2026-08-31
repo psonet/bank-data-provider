@@ -7,10 +7,6 @@
 .serena
 .mise/
 
-# Vendored crates build standalone (see third_party/volo-grpc/AUTHORITY-PATCH.md)
-third_party/*/target/
-third_party/*/Cargo.lock
-
 # AI Rules - Generated Files
 /.agents/commands/*-ai-rules.md
 /.agents/skills/ai-rules-generated-*

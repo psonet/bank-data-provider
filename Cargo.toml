@@ -171,10 +171,14 @@ lto = "fat"
 codegen-units = 1
 opt-level = 3
 
-# ── Vendored dependency patches ─────────────────────────────────────────
+# ── Dependency patches ──────────────────────────────────────────────────
 # volo-grpc 0.12.2 derives the HTTP/2 `:authority` pseudo-header from the
 # resolved peer address, so calls cannot be routed by a proxy that matches on
-# virtual host. The vendored copy adds `ClientBuilder::authority()`; see
-# third_party/volo-grpc/AUTHORITY-PATCH.md.
+# virtual host. The fix (`:authority` from the callee endpoint: TLS server
+# name, else service name, else dialed address) is on a fork branch pending
+# upstream release. `volo` is patched from the same revision because the
+# branch's volo-grpc builds on the transport pool it adds to `volo`.
+# Drop both once a volo-grpc release carries the change.
 [patch.crates-io]
-volo-grpc = { path = "third_party/volo-grpc" }
+volo = { git = "https://github.com/tonyvelichko/volo.git", rev = "8d7d6528353306c700b18c3e2ee333433b05ac44" }
+volo-grpc = { git = "https://github.com/tonyvelichko/volo.git", rev = "8d7d6528353306c700b18c3e2ee333433b05ac44" }
