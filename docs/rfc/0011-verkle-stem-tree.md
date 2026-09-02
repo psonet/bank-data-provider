@@ -1,6 +1,6 @@
 # RFC-0011: Verkle Stem Tree — Collision-Free Keying and True Non-Membership
 
-- **Status**: In Progress (two stacked PRs; see "Stages")
+- **Status**: Implemented (two stacked PRs; see "Stages")
 - **Created**: 2026-09-02
 - **Depends on**: RFC-0003 (Verkle commitment), RFC-0010 (SRS provenance,
   proofs against the batch roots)
@@ -105,7 +105,7 @@ and the CLI already verify those.
 
 Two stacked pull requests on RFC-0010's stack (PR #84).
 
-### Stage 1 — Stem tree, proofs, state v2
+### Stage 1 — Stem tree, proofs, state v2 — *implemented*
 
 - `bdp-sync-commitment-verkle::tree` rewritten as above; both KZG backends
   (arkworks and blst) unchanged behind `VectorCommitment`.
@@ -117,11 +117,12 @@ Two stacked pull requests on RFC-0010's stack (PR #84).
   a membership proof presented as absence (or the reverse) fails; a
   version-1 blob loads with every entry present.
 
-### Stage 2 — Pipeline and verification
+### Stage 2 — Pipeline and verification — *implemented*
 
-- `SyncCommitment::get`; the commitment stage guard; `ADDED` changes
-  carry absence proofs; RFC-0003 updated; CLI reports previous-state
-  absence proofs.
+- RFC-0003 updated; the validator documents an `ADDED` without a previous
+  proof as unable to show the key was new, and the CLI rejects it under
+  `--require-production`. (`SyncCommitment::get`, the guard and the
+  absence proofs themselves landed with stage 1.)
 - **Milestone**: a mock sync's `ADDED` changes all show
   `previous-state absence proofs` in the CLI; the validator rejects an
   `ADDED` whose previous proof opens to a value.

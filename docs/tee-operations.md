@@ -22,7 +22,7 @@ that applies now.
 | Instances of one deployment | `local`: instances sharing a sealing key share one identity. `snp`: one enclave key per deployment, kept across restarts in a sealed cache and handed to attested joiners over RA-TLS (RFC-0009) | Roster and eviction by resharing (design §5.3) |
 | Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment` | Submission to L2 |
 | Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain, registration and, under the disclosed SRS, the RFC-0003 proofs; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
-| Commitment SRS | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS | True non-membership proofs and the stem-keying fix (design OQ-S5) |
+| Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under a key derived from the enclave secret (RFC-0010); transactions never persisted; hashes and commitment state only | Epoch KEKs via threshold OPRF, provable erasure, index-key blinding (design §5–6) |
 
 ---
@@ -694,6 +694,28 @@ must agree, or they will refuse each other's RA-TLS handshakes because
 `rm_digest` differs), and re-sign the registration (section 4.2) since
 it binds `rm_digest`. On SNP the enclave key survives the restart, so the
 `enclave_public_key` does not change.
+
+## Known gaps to plan around
+
+- **SNP certificate table.** `cert_chain_from_table` requires the
+  hypervisor-provisioned VCEK/ASK/ARK table in the extended report. On
+  hosts that do not provision it (AWS, some GCP images) startup fails with
+  `incomplete certificate chain`; the fallback that fetches the VCEK from
+  AMD's KDS is not written yet. The same table feeds the RA-TLS evidence,
+  so joining is affected too.
+- **First SNP boot on hardware** has not been done; the report, derived-key
+  and RA-TLS paths are exercised only through their traits and a
+  generated AMD-shaped PKI in tests.
+- **No cross-instance serialization** of syncs per consent (design OQ-S1).
+- **No revocation and no L2** (sections 3 and 4); the runtime registration
+  endpoint is a convenience now that the SNP key is stable, not a
+  prerequisite.
+- **Whole-cohort restart of an SNP deployment** whose members all lost
+  their caches (for example a simultaneous host migration) is a re-genesis
+  that must be re-registered; stagger such operations.
+- **Previous-state proofs of MODIFIED and REMOVED changes** cannot be
+  checked by a verifier that does not know the previous content hash; only
+  ADDED changes' absence proofs are verified end to end (RFC-0011).
 
 ---
 

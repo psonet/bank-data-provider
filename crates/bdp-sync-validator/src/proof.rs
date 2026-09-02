@@ -1,17 +1,22 @@
-//! RFC-0003 proof verification for a transaction change (RFC-0010).
+//! RFC-0003 proof verification for a transaction change (RFC-0010,
+//! RFC-0011).
 //!
 //! Every `TransactionChange` on the wire carries a post-mutation proof
-//! (`curr_proof`) and, when the key existed in the previous tree, a
-//! pre-mutation proof (`prev_proof`). Both are KZG openings under the SRS
-//! the prover disclosed in its runtime manifest (`srs_digest`); a verifier
-//! first loads the same SRS (see [`check_srs_digest`]) and then checks:
+//! (`curr_proof`) and a pre-mutation proof (`prev_proof`). Both are KZG
+//! openings under the SRS the prover disclosed in its runtime manifest
+//! (`srs_digest`); a verifier first loads the same SRS (see
+//! [`check_srs_digest`]) and then checks:
 //!
 //! - `curr_proof` opens `commitment_root` at `SHA-256(transaction_id)` to
 //!   `content_hash` (ADDED / MODIFIED) or to absence (REMOVED);
 //! - `prev_proof`, for an ADDED change, opens `prev_commitment_root` at the
-//!   same key to absence. For MODIFIED and REMOVED the previous value is
-//!   not on the wire, so the previous proof is reported as unverifiable
-//!   rather than checked against a guess.
+//!   same key to absence: the transaction was genuinely new, not silently
+//!   swallowed and re-announced. Since RFC-0011 every key has an absence
+//!   proof, so an ADDED change without one is reported as
+//!   [`PreviousProof::Absent`] for the caller to treat as it sees fit
+//!   (the CLI rejects it under `--require-production`). For MODIFIED and
+//!   REMOVED the previous value is not on the wire, so the previous proof
+//!   is reported as unverifiable rather than checked against a guess.
 
 use std::fmt;
 
@@ -46,7 +51,8 @@ pub struct ProofFields<'a> {
 /// What could be established about the pre-mutation proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviousProof {
-    /// The change carried no previous proof.
+    /// The change carried no previous proof. Provers before RFC-0011 sent
+    /// none for an ADDED key without a leaf; a current prover always does.
     Absent,
     /// An ADDED change's previous proof opens the previous root to absence.
     VerifiedAbsence,

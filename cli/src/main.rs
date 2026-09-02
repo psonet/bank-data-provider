@@ -1484,6 +1484,22 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 if ok != total {
                     source_policy_failed = true;
                 }
+                // RFC-0011: every ADDED change can prove the key was absent
+                // before; one that does not is hiding whether it was.
+                let added_without_absence = proof_results
+                    .iter()
+                    .zip(&buffered_changes)
+                    .filter(|(r, bc)| bc.change_type == 1 && matches!(r, Ok(PreviousProof::Absent)))
+                    .count();
+                if added_without_absence > 0 {
+                    eprintln!(
+                        "  Absence:        {added_without_absence} ADDED change(s) carry no \
+                         previous-state absence proof \u{2717}"
+                    );
+                    if require_production {
+                        source_policy_failed = true;
+                    }
+                }
             }
             (Some(d), Some(Err(_))) => {
                 eprintln!(
