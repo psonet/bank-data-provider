@@ -682,6 +682,9 @@ async fn run_server<CS, SS, SSS>(
         peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
         srs_digest, // from install_srs_from_spec(&config.commitment.srs).await
     };
+    // RFC-0012: the commitment stage takes `SyncHeadStoreKv` over the
+    // `sync_heads` namespace and a lease duration, and serializes syncs
+    // per (consent, account); see the `-server.rs` binaries.
     // `tee.platform` picks the software enclave or the AMD SEV-SNP profile.
     let enclave = Arc::new(build_enclave(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(

@@ -27,9 +27,9 @@ use bdp_plaid::{
 };
 use bdp_store::{
     CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, StoreKek,
-    STORE_KEK_LABEL,
+    SyncHeadStoreKv, STORE_KEK_LABEL,
 };
-use bdp_sync_commitment::SyncCommitmentStore;
+use bdp_sync_commitment::{SyncCommitmentStore, SyncHeadStore};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
@@ -89,6 +89,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("pending_index"),
         NamespaceConfig::new("provider_ref_index"),
         NamespaceConfig::new("sync_state").with_ttl(retention),
+        NamespaceConfig::new("sync_heads"),
     ]
 }
 
@@ -98,10 +99,11 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
 /// allowing both in-memory and RocksDB backends.
 ///
 /// Note: Path B providers do NOT need a snapshot store parameter.
-async fn run_server<CS, SSS>(
+async fn run_server<CS, SSS, HS>(
     config: PlaidConfig,
     consent_store: Arc<CS>,
     sync_state_store: Arc<SSS>,
+    head_store: Arc<HS>,
     integration: Arc<PlaidIntegration>,
     client: Arc<PlaidClient>,
     metrics: Arc<Metrics>,
@@ -109,6 +111,7 @@ async fn run_server<CS, SSS>(
 ) where
     CS: ConsentStore<PlaidProviderData> + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
+    HS: SyncHeadStore + 'static,
 {
     // ── Management HTTP server (metrics + health) ────────────────────────
     let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
@@ -125,9 +128,11 @@ async fn run_server<CS, SSS>(
     // and re-call cursor positioning. No TransactionSyncAdapter, no SnapshotStore.
     let date_filter = Arc::new(PlaidDateRangeFilter::new(Arc::clone(&client)));
     let commitment = Arc::new(
-        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
             date_filter,
             sync_state_store,
+            head_store,
+            Duration::from_secs(u64::from(config.commitment.sync_lease_secs)),
             Arc::clone(&metrics),
         ),
     );
@@ -426,10 +431,12 @@ async fn main() {
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state"),
             ));
+            let head_store = Arc::new(SyncHeadStoreKv::new(backend.namespace("sync_heads")));
             run_server(
                 config,
                 consent_store,
                 commitment_store,
+                head_store,
                 integration,
                 client,
                 metrics,
@@ -480,10 +487,16 @@ async fn main() {
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state").expect("invalid namespace"),
             ));
+            let head_store = Arc::new(SyncHeadStoreKv::new(
+                backend
+                    .namespace("sync_heads")
+                    .expect("sync_heads namespace"),
+            ));
             run_server(
                 config,
                 consent_store,
                 commitment_store,
+                head_store,
                 integration,
                 client,
                 metrics,

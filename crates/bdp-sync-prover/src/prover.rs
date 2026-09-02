@@ -154,6 +154,7 @@ where
                     transaction_count: summary.transaction_count,
                     sync_timestamp_secs: sync_timestamp.timestamp(),
                     rm_digest: &rm_digest,
+                    sequence: summary.sequence,
                 };
                 let message = commitment_signing_message(&ctx, &payload);
                 let signed = self.enclave.sign(&message);
@@ -415,6 +416,7 @@ mod tests {
                 commitment_root: root,
                 prev_commitment_root: vec![0x00; 48],
                 transaction_count: 1,
+                sequence: 1,
             }),
         }
     }
@@ -536,6 +538,7 @@ mod tests {
                 transaction_count: 1,
                 sync_timestamp_secs: summary.sync_timestamp.timestamp(),
                 rm_digest: &rm,
+                sequence: 1,
             },
         );
         assert_eq!(commitment_msg, &expected);

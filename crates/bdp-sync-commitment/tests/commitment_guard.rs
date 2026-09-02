@@ -24,10 +24,10 @@ use bdp_core::integration::types::{Currency, Money};
 use bdp_core::integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
 };
-use bdp_kv_store::NamespaceConfig;
+use bdp_kv_store::{KvStore, NamespaceConfig};
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_metrics::Metrics;
-use bdp_store::CommitmentStoreKv;
+use bdp_store::{CommitmentStoreKv, SyncHeadStoreKv};
 use bdp_sync_commitment::commitment::{CommitmentBatchInfo, TransactionSyncCommitment};
 use bdp_sync_commitment::{
     CommitmentChange, CommitmentProof, CommitmentSupport, SyncCommitment, SyncCommitmentStore,
@@ -122,7 +122,16 @@ impl TransactionSyncIntegration for MockIntegration {
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 type TestStore = CommitmentStoreKv<bdp_kv_store_inmemory::InMemoryNamespace, VerkleTreeState>;
-type TestStage<B> = TransactionSyncCommitment<B, TestStore, VerkleSyncCommitment>;
+type TestHeads = SyncHeadStoreKv<bdp_kv_store_inmemory::InMemoryNamespace>;
+type TestStage<B> = TransactionSyncCommitment<B, TestStore, VerkleSyncCommitment, TestHeads>;
+
+/// A fresh in-memory sync head store.
+fn make_heads() -> Arc<TestHeads> {
+    let backend = InMemoryBackend::open(&[NamespaceConfig::new("sync_heads")]);
+    Arc::new(SyncHeadStoreKv::new(backend.namespace("sync_heads")))
+}
+
+const LEASE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Create a fresh in-memory `CommitmentStoreKv` keyed by `VerkleTreeState`.
 fn make_store() -> Arc<TestStore> {
@@ -138,7 +147,13 @@ async fn run_fresh(
 ) -> Vec<CommitmentChange<TransactionChange>> {
     let inner = Arc::new(MockIntegration::new(changes));
     let metrics = Arc::new(Metrics::new());
-    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(inner, store, metrics);
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+        inner,
+        store,
+        make_heads(),
+        LEASE,
+        metrics,
+    );
 
     let batch_info = CommitmentBatchInfo::<MockBatchInfo, VerkleSyncCommitment>::try_from_after(
         After::StartDate(Utc::now()),
@@ -171,9 +186,11 @@ async fn seed_store(store: Arc<TestStore>, seed_id: &str) {
         "seed-cursor",
     ));
     let metrics = Arc::new(Metrics::new());
-    let seed_stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+    let seed_stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
         seed_inner,
         Arc::clone(&store),
+        make_heads(),
+        LEASE,
         metrics,
     );
 
@@ -206,9 +223,11 @@ async fn run_from_seed(
 ) -> Vec<CommitmentChange<TransactionChange>> {
     let inner = Arc::new(MockIntegration::new(changes));
     let metrics = Arc::new(Metrics::new());
-    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
         inner,
         Arc::clone(&store),
+        make_heads(),
+        LEASE,
         metrics,
     );
 
@@ -400,9 +419,11 @@ async fn test_commitment_metrics_batches_total_incremented() {
     let inner = Arc::new(MockIntegration::new(vec![TransactionChange::Added(
         make_tx("tx-metrics"),
     )]));
-    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
         Arc::clone(&inner),
         Arc::clone(&store),
+        make_heads(),
+        LEASE,
         Arc::clone(&metrics),
     );
 
@@ -457,9 +478,11 @@ async fn test_commitment_metrics_tree_size_updated_after_added() {
         TransactionChange::Added(make_tx("tx-a")),
         TransactionChange::Added(make_tx("tx-b")),
     ]));
-    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
         Arc::clone(&inner),
         Arc::clone(&store),
+        make_heads(),
+        LEASE,
         Arc::clone(&metrics),
     );
 
@@ -565,9 +588,11 @@ async fn test_proofs_open_the_batch_roots_across_pages() {
             .into(),
         ),
     });
-    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
         inner,
         Arc::clone(&store),
+        make_heads(),
+        LEASE,
         Arc::new(Metrics::new()),
     );
     let mut batch_info =
@@ -638,4 +663,229 @@ async fn test_proofs_open_the_batch_roots_across_pages() {
         ),
         "prev_proof opens prev_commitment_root to the old value"
     );
+}
+
+// ── Sync head, lease and sequence (RFC-0012) ──────────────────────────────
+
+/// An inner integration that parks inside `load_changes` until released,
+/// so a second sync of the same account can be attempted meanwhile.
+struct ParkedIntegration {
+    gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    entered: tokio::sync::Notify,
+    fail: bool,
+}
+
+impl TransactionSyncIntegration for ParkedIntegration {
+    type BatchInfo = MockBatchInfo;
+    type Change = TransactionChange;
+    type Summary = Cursor;
+
+    async fn load_changes(
+        &self,
+        _consent_id: &str,
+        _account_id: &str,
+        _consent_token: &str,
+        _options: LoadingOptions<MockBatchInfo>,
+    ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        self.entered.notify_one();
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(rx) = gate {
+            let _ = rx.await;
+        }
+        if self.fail {
+            return Err(DomainError::ProviderError {
+                message: "bank down".into(),
+            });
+        }
+        Ok(ChangeBatch {
+            changes: vec![TransactionChange::Added(make_tx("parked"))],
+            state: BatchLoadingState::Finished("parked-cursor".to_string()),
+        })
+    }
+}
+
+fn options() -> LoadingOptions<CommitmentBatchInfo<MockBatchInfo, VerkleSyncCommitment>> {
+    LoadingOptions {
+        batch_info: CommitmentBatchInfo::try_from_after(After::StartDate(Utc::now())).unwrap(),
+        end_timestamp: Utc::now(),
+        processing_version: ProcessingVersion::default(),
+        bank_identifier: None,
+    }
+}
+
+fn parked_stage(
+    heads: Arc<TestHeads>,
+    lease: std::time::Duration,
+    fail: bool,
+) -> (
+    Arc<TestStage<ParkedIntegration>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let inner = Arc::new(ParkedIntegration {
+        gate: std::sync::Mutex::new(Some(rx)),
+        entered: tokio::sync::Notify::new(),
+        fail,
+    });
+    let stage = Arc::new(
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+            inner,
+            make_store(),
+            heads,
+            lease,
+            Arc::new(Metrics::new()),
+        ),
+    );
+    (stage, tx)
+}
+
+/// While one sync of an account is running, a second one of the same
+/// account is refused with `SyncInProgress`; another account is not.
+#[tokio::test]
+async fn test_concurrent_sync_of_one_account_is_refused() {
+    let heads = make_heads();
+    let (stage_a, release_a) = parked_stage(Arc::clone(&heads), LEASE, false);
+    let a = {
+        let stage = Arc::clone(&stage_a);
+        tokio::spawn(async move { stage.load_changes("c", "a", "t", options()).await })
+    };
+    entered(&stage_a).await;
+
+    let (stage_b, _release_b) = parked_stage(Arc::clone(&heads), LEASE, false);
+    let err = stage_b
+        .load_changes("c", "a", "t", options())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::SyncInProgress { ref consent_id, ref account_id, retry_after_secs } if consent_id == "c" && account_id == "a" && retry_after_secs > 0),
+        "{err:?}"
+    );
+
+    // A different account of the same consent proceeds.
+    let (stage_c, release_c) = parked_stage(Arc::clone(&heads), LEASE, false);
+    let c = tokio::spawn({
+        let stage = Arc::clone(&stage_c);
+        async move { stage.load_changes("c", "other", "t", options()).await }
+    });
+    entered(&stage_c).await;
+    release_c.send(()).unwrap();
+    let c = c.await.unwrap().unwrap();
+    assert!(matches!(c.state, BatchLoadingState::Finished(ref s) if s.sequence == 1));
+
+    release_a.send(()).unwrap();
+    let a = a.await.unwrap().unwrap();
+    let BatchLoadingState::Finished(summary) = a.state else {
+        panic!("finished")
+    };
+    assert_eq!(summary.sequence, 1);
+
+    // After A advanced the head, B's account is free again and follows A.
+    let (stage_b2, release_b2) = parked_stage(Arc::clone(&heads), LEASE, false);
+    let b2 = tokio::spawn({
+        let stage = Arc::clone(&stage_b2);
+        async move { stage.load_changes("c", "a", "t", options()).await }
+    });
+    entered(&stage_b2).await;
+    release_b2.send(()).unwrap();
+    let b2 = b2.await.unwrap().unwrap();
+    let BatchLoadingState::Finished(s2) = b2.state else {
+        panic!("finished")
+    };
+    assert_eq!(s2.sequence, 2);
+}
+
+/// Wait until the inner integration has been entered (the lease is held).
+async fn entered(stage: &TestStage<ParkedIntegration>) {
+    stage.inner_ref().entered.notified().await;
+}
+
+/// An expired lease is taken over, and the crashed holder's late advance
+/// is refused rather than overwriting the newer head.
+#[tokio::test]
+async fn test_expired_lease_is_taken_over_and_late_advance_fails() {
+    let heads = make_heads();
+    let no_lease = std::time::Duration::from_secs(0);
+    let (stale, release_stale) = parked_stage(Arc::clone(&heads), no_lease, false);
+    let stale_task = tokio::spawn({
+        let stage = Arc::clone(&stale);
+        async move { stage.load_changes("c", "a", "t", options()).await }
+    });
+    entered(&stale).await;
+
+    let (fresh, release_fresh) = parked_stage(Arc::clone(&heads), LEASE, false);
+    let fresh_task = tokio::spawn({
+        let stage = Arc::clone(&fresh);
+        async move { stage.load_changes("c", "a", "t", options()).await }
+    });
+    entered(&fresh).await;
+    release_fresh.send(()).unwrap();
+    let fresh_out = fresh_task.await.unwrap().unwrap();
+    assert!(matches!(fresh_out.state, BatchLoadingState::Finished(ref s) if s.sequence == 1));
+
+    release_stale.send(()).unwrap();
+    let err = stale_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, DomainError::TemporarilyUnavailable { .. }),
+        "{err:?}"
+    );
+}
+
+/// A failed sync releases the lease immediately.
+#[tokio::test]
+async fn test_failed_sync_releases_the_lease() {
+    let heads = make_heads();
+    let (failing, release) = parked_stage(Arc::clone(&heads), LEASE, true);
+    release.send(()).unwrap();
+    let err = failing
+        .load_changes("c", "a", "t", options())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::ProviderError { .. }));
+
+    let (next, release_next) = parked_stage(Arc::clone(&heads), LEASE, false);
+    release_next.send(()).unwrap();
+    let out = next.load_changes("c", "a", "t", options()).await.unwrap();
+    assert!(matches!(out.state, BatchLoadingState::Finished(ref s) if s.sequence == 1));
+}
+
+/// A head rolled back beneath the mark this process advanced it to is
+/// refused: the store went backwards under a running enclave.
+#[tokio::test]
+async fn test_regressed_head_is_refused() {
+    let backend = InMemoryBackend::open(&[NamespaceConfig::new("sync_heads")]);
+    let heads = Arc::new(SyncHeadStoreKv::new(backend.namespace("sync_heads")));
+    let (stage, release) = parked_stage(Arc::clone(&heads), LEASE, false);
+    release.send(()).unwrap();
+    let out = stage.load_changes("c", "a", "t", options()).await.unwrap();
+    assert!(matches!(out.state, BatchLoadingState::Finished(ref s) if s.sequence == 1));
+
+    // The operator restores yesterday's database.
+    backend
+        .namespace("sync_heads")
+        .delete(b"c:a")
+        .await
+        .unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(()).unwrap();
+    *stage.inner_ref().gate.lock().unwrap() = Some(rx);
+    let err = stage
+        .load_changes("c", "a", "t", options())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DomainError::StateRegressed {
+                expected: 1,
+                actual: 0,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    // Nothing is left leased behind the refusal.
+    let (other, release_other) = parked_stage(Arc::clone(&heads), LEASE, false);
+    release_other.send(()).unwrap();
+    other.load_changes("c", "a", "t", options()).await.unwrap();
 }

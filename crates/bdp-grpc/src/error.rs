@@ -114,6 +114,31 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
             internal_error(format!("Commitment error: {message}"))
         }
         DomainError::TemporarilyUnavailable { message } => unavailable_error(message),
+        // ABORTED: the client retries after the lease window (RFC-0012).
+        DomainError::SyncInProgress {
+            consent_id,
+            account_id,
+            retry_after_secs,
+        } => Status::new(
+            Code::Aborted,
+            format!(
+                "a sync of consent {consent_id} account {account_id} is in progress; \
+                 retry in {retry_after_secs}s"
+            ),
+        ),
+        // Not retryable: the deployment's store went backwards.
+        DomainError::StateRegressed {
+            consent_id,
+            account_id,
+            expected,
+            actual,
+        } => Status::new(
+            Code::FailedPrecondition,
+            format!(
+                "sync head of consent {consent_id} account {account_id} regressed: \
+                 this enclave advanced it to {expected}, the store holds {actual}"
+            ),
+        ),
 
         DomainError::ProviderError { message } | DomainError::Internal { message } => {
             internal_error(message)

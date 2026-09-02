@@ -33,6 +33,13 @@ use bdp_core::integration::transaction::{After, Cursor, TransactionChange, NO_CU
 use bdp_core::integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
 };
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use rand_core::{OsRng, RngCore};
+
+use crate::store::{HeadHandle, SyncHead, SyncHeadStore};
 
 // ── CommitmentBatchInfo ─────────────────────────────────────────────────
 
@@ -65,6 +72,8 @@ pub struct CommitmentBatchInfo<BI: BatchInfo, T: SyncCommitment> {
     /// tree stays at its previous state until the last page (see
     /// [`TransactionSyncCommitment`]).
     pub pending: Vec<TransactionChange>,
+    /// The account's lease, taken on the first page (RFC-0012).
+    pub head: Option<HeadHandle>,
 }
 
 impl<BI: BatchInfo, T: SyncCommitment> fmt::Debug for CommitmentBatchInfo<BI, T> {
@@ -93,6 +102,7 @@ impl<BI: BatchInfo, T: SyncCommitment + SyncCommitmentState> BatchInfo
             tree: None,
             prev_commitment_root: None,
             pending: Vec::new(),
+            head: None,
         })
     }
 }
@@ -124,23 +134,109 @@ impl<BI: BatchInfo, T: SyncCommitment + SyncCommitmentState> BatchInfo
 /// pre-mutation proofs against the previous tree, all mutations, then
 /// post-mutation proofs against the final tree. Pages before the last one
 /// therefore return no changes.
-pub struct TransactionSyncCommitment<B, SS, T: SyncCommitment + SyncCommitmentState> {
+pub struct TransactionSyncCommitment<B, SS, T: SyncCommitment + SyncCommitmentState, HS> {
     inner: Arc<B>,
     sync_state_store: Arc<SS>,
+    head_store: Arc<HS>,
+    lease: Duration,
+    /// Highest `sequence` this process advanced each account to: a head
+    /// read back below it means the store went backwards (RFC-0012).
+    seen: Mutex<HashMap<(String, String), u64>>,
     metrics: Arc<Metrics>,
     _tree: std::marker::PhantomData<T>,
 }
 
-impl<B, SS, T: SyncCommitment + SyncCommitmentState> TransactionSyncCommitment<B, SS, T> {
-    /// Create a new commitment enrichment stage wrapping the given pipeline
-    /// and sync state store.
-    pub fn new(inner: Arc<B>, sync_state_store: Arc<SS>, metrics: Arc<Metrics>) -> Self {
+impl<B, SS, T: SyncCommitment + SyncCommitmentState, HS> TransactionSyncCommitment<B, SS, T, HS> {
+    /// Create a new commitment enrichment stage wrapping the given pipeline,
+    /// sync state store and sync head store. `lease` is how long a crashed
+    /// sync keeps other syncs of its account waiting.
+    pub fn new(
+        inner: Arc<B>,
+        sync_state_store: Arc<SS>,
+        head_store: Arc<HS>,
+        lease: Duration,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             inner,
             sync_state_store,
+            head_store,
+            lease,
+            seen: Mutex::new(HashMap::new()),
             metrics,
             _tree: std::marker::PhantomData,
         }
+    }
+}
+
+impl<B, SS, T: SyncCommitment + SyncCommitmentState, HS> TransactionSyncCommitment<B, SS, T, HS> {
+    /// The wrapped stage.
+    pub fn inner_ref(&self) -> &B {
+        &self.inner
+    }
+}
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+impl<B, SS, T, HS> TransactionSyncCommitment<B, SS, T, HS>
+where
+    T: SyncCommitment + SyncCommitmentState,
+    HS: SyncHeadStore,
+{
+    /// Take the account's lease and check the store has not gone backwards.
+    async fn acquire_head(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+    ) -> Result<HeadHandle, DomainError> {
+        let mut holder = [0u8; 16];
+        OsRng.fill_bytes(&mut holder);
+        let lease_secs = i64::try_from(self.lease.as_secs()).unwrap_or(i64::MAX);
+        let handle = self
+            .head_store
+            .acquire(consent_id, account_id, holder, unix_now(), lease_secs)
+            .await?;
+
+        let key = (consent_id.to_string(), account_id.to_string());
+        let seen = self.seen.lock().expect("lock poisoned").get(&key).copied();
+        if let Some(seen) = seen {
+            if handle.head.sequence < seen {
+                warn!(
+                    consent_id,
+                    account_id,
+                    seen,
+                    stored = handle.head.sequence,
+                    "sync head regressed beneath this enclave's mark: refusing to extend it",
+                );
+                let _ = self
+                    .head_store
+                    .release(consent_id, account_id, &handle)
+                    .await;
+                return Err(DomainError::StateRegressed {
+                    consent_id: consent_id.to_string(),
+                    account_id: account_id.to_string(),
+                    expected: seen,
+                    actual: handle.head.sequence,
+                });
+            }
+        }
+        Ok(handle)
+    }
+
+    fn mark_seen(&self, consent_id: &str, account_id: &str, sequence: u64) {
+        let mut seen = self.seen.lock().expect("lock poisoned");
+        let entry = seen
+            .entry((consent_id.to_string(), account_id.to_string()))
+            .or_insert(0);
+        *entry = (*entry).max(sequence);
     }
 }
 
@@ -211,10 +307,11 @@ where
         .collect()
 }
 
-impl<B, SS, T> TransactionSyncIntegration for TransactionSyncCommitment<B, SS, T>
+impl<B, SS, T, HS> TransactionSyncIntegration for TransactionSyncCommitment<B, SS, T, HS>
 where
     B: TransactionSyncIntegration<Change = TransactionChange, Summary = Cursor> + 'static,
     SS: SyncCommitmentStore<T::State> + 'static,
+    HS: SyncHeadStore + 'static,
     T: SyncCommitment + SyncCommitmentState + 'static,
     TransactionChange: CommitmentSupport<T::F>,
 {
@@ -227,8 +324,56 @@ where
         consent_id: &str,
         account_id: &str,
         consent_token: &str,
-        options: LoadingOptions<Self::BatchInfo>,
+        mut options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        // RFC-0012: the account's lease comes before any state is read, so
+        // no two syncs of one account overlap across the deployment.
+        if options.batch_info.head.is_none() {
+            options.batch_info.head = Some(self.acquire_head(consent_id, account_id).await?);
+        }
+        let handle = options.batch_info.head.clone().expect("lease taken above");
+        match self
+            .load_changes_leased(consent_id, account_id, consent_token, options)
+            .await
+        {
+            Ok(batch) => Ok(batch),
+            Err(e) => {
+                // The sync failed: give the account back.
+                if let Err(release_err) = self
+                    .head_store
+                    .release(consent_id, account_id, &handle)
+                    .await
+                {
+                    warn!(consent_id, account_id, error = %release_err, "could not release the sync lease");
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<B, SS, T, HS> TransactionSyncCommitment<B, SS, T, HS>
+where
+    B: TransactionSyncIntegration<Change = TransactionChange, Summary = Cursor> + 'static,
+    SS: SyncCommitmentStore<T::State> + 'static,
+    HS: SyncHeadStore + 'static,
+    T: SyncCommitment + SyncCommitmentState + 'static,
+    TransactionChange: CommitmentSupport<T::F>,
+{
+    async fn load_changes_leased(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: LoadingOptions<CommitmentBatchInfo<B::BatchInfo, T>>,
+    ) -> Result<
+        ChangeBatch<
+            CommitmentChange<TransactionChange>,
+            CommitmentBatchInfo<B::BatchInfo, T>,
+            BatchCommitment<T::Commitment>,
+        >,
+        DomainError,
+    > {
         let start = Instant::now();
         let end_timestamp = options.end_timestamp;
         let processing_version = options.processing_version;
@@ -338,6 +483,7 @@ where
                         tree: commitment_info.tree,
                         prev_commitment_root: commitment_info.prev_commitment_root,
                         pending: commitment_info.pending,
+                        head: commitment_info.head,
                     }),
                 })
             }
@@ -354,11 +500,36 @@ where
                     .store(consent_id, account_id, &cursor, &state)
                     .await?;
 
+                // RFC-0012: advance the account's head under our lease. A
+                // conflict means the lease expired and was taken over, so
+                // this commitment must not be emitted.
+                let handle = commitment_info
+                    .head
+                    .take()
+                    .expect("lease taken on the first page");
+                let sequence = handle.head.sequence + 1;
+                self.head_store
+                    .advance(
+                        consent_id,
+                        account_id,
+                        &handle,
+                        SyncHead {
+                            sequence,
+                            cursor: cursor.clone(),
+                            commitment_root: commitment_root.as_ref().to_vec(),
+                            updated_at: unix_now(),
+                            lease: None,
+                        },
+                    )
+                    .await?;
+                self.mark_seen(consent_id, account_id, sequence);
+
                 info!(
                     consent_id,
                     account_id,
                     transaction_count,
                     next_cursor = %cursor,
+                    sequence,
                     commitment_root = hex::encode(commitment_root.as_ref()),
                     prev_commitment_root = hex::encode(prev_commitment_root.as_ref()),
                     "Commitment state persisted",
@@ -379,6 +550,7 @@ where
                     commitment_root,
                     prev_commitment_root,
                     transaction_count,
+                    sequence,
                 };
 
                 Ok(ChangeBatch {

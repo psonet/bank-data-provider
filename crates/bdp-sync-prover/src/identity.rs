@@ -153,11 +153,14 @@ pub struct CommitmentPayload<'a> {
     pub sync_timestamp_secs: i64,
     /// Digest of the runtime manifest bound in the IDENTITY report.
     pub rm_digest: &'a [u8; 32],
+    /// Position in the account's chain of commitments (RFC-0012).
+    pub sequence: u64,
 }
 
 impl CommitmentPayload<'_> {
     /// Serialize as `u32le(len) ‖ prev_root ‖ u32le(len) ‖ root ‖ u32le(len)
-    /// ‖ next_cursor ‖ u64le(count) ‖ i64le(timestamp) ‖ rm_digest`.
+    /// ‖ next_cursor ‖ u64le(count) ‖ i64le(timestamp) ‖ rm_digest ‖
+    /// u64le(sequence)`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             4 + self.prev_commitment_root.len()
@@ -167,7 +170,8 @@ impl CommitmentPayload<'_> {
                 + self.next_cursor.len()
                 + 8
                 + 8
-                + 32,
+                + 32
+                + 8,
         );
         push_len_prefixed(&mut out, self.prev_commitment_root);
         push_len_prefixed(&mut out, self.commitment_root);
@@ -175,6 +179,7 @@ impl CommitmentPayload<'_> {
         out.extend_from_slice(&self.transaction_count.to_le_bytes());
         out.extend_from_slice(&self.sync_timestamp_secs.to_le_bytes());
         out.extend_from_slice(self.rm_digest);
+        out.extend_from_slice(&self.sequence.to_le_bytes());
         out
     }
 }
@@ -274,6 +279,7 @@ mod tests {
             transaction_count: 7,
             sync_timestamp_secs: -5,
             rm_digest: &rm,
+            sequence: 9,
         };
         let mut expected = Vec::new();
         expected.extend_from_slice(&2u32.to_le_bytes());
@@ -285,6 +291,7 @@ mod tests {
         expected.extend_from_slice(&7u64.to_le_bytes());
         expected.extend_from_slice(&(-5i64).to_le_bytes());
         expected.extend_from_slice(&rm);
+        expected.extend_from_slice(&9u64.to_le_bytes());
         assert_eq!(payload.to_bytes(), expected);
 
         let ctx = SessionContext::new("c", "a");
@@ -309,6 +316,7 @@ mod tests {
                 transaction_count: 0,
                 sync_timestamp_secs: 0,
                 rm_digest: &[0; 32],
+                sequence: 0,
             },
         );
         assert_ne!(change[14], commitment[14]);

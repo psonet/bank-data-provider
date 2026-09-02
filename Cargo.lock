@@ -807,6 +807,8 @@ dependencies = [
  "bdp-sync-commitment-verkle",
  "chrono",
  "hex",
+ "rand_core 0.6.4",
+ "serde",
  "sha2",
  "thiserror 2.0.18",
  "tokio",

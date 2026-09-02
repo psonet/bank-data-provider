@@ -21,10 +21,12 @@ bdp-metrics.workspace = true
 
 # Error handling
 thiserror = { workspace = true }
+serde = { workspace = true }
+rand_core = { workspace = true }
 
 [dev-dependencies]
 # Async runtime — needed for #[tokio::test]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
 # Cryptography — concrete field type for CommitmentSupport<F> tests
 ark-bls12-381 = { workspace = true }

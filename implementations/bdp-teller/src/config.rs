@@ -343,6 +343,12 @@ pub struct CommitmentConfig {
     /// production verifiers reject).
     #[serde(default)]
     pub srs: SrsSpec,
+
+    /// How long a sync holds its account's lease before another sync may
+    /// take it over (RFC-0012): the wait after a crashed sync. Defaults to
+    /// 120 seconds.
+    #[serde(default = "default_sync_lease_secs")]
+    pub sync_lease_secs: u32,
 }
 
 impl Default for CommitmentConfig {
@@ -350,8 +356,13 @@ impl Default for CommitmentConfig {
         Self {
             retention_days: default_commitment_retention_days(),
             srs: SrsSpec::default(),
+            sync_lease_secs: default_sync_lease_secs(),
         }
     }
+}
+
+fn default_sync_lease_secs() -> u32 {
+    120
 }
 
 fn default_commitment_retention_days() -> u32 {

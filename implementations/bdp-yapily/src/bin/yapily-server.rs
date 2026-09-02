@@ -16,10 +16,10 @@ use bdp_kv_store_sql::SqlKvStore;
 use bdp_metrics::{start_management_server, Metrics};
 use bdp_store::{
     CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore,
-    SnapshotStoreKv, StoreKek, STORE_KEK_LABEL,
+    SnapshotStoreKv, StoreKek, SyncHeadStoreKv, STORE_KEK_LABEL,
 };
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
-use bdp_sync_commitment::SyncCommitmentStore;
+use bdp_sync_commitment::{SyncCommitmentStore, SyncHeadStore};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
@@ -95,6 +95,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("provider_ref_index").with_ttl(retention),
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
+        NamespaceConfig::new("sync_heads"),
     ]
 }
 
@@ -102,11 +103,12 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
 ///
 /// Generic over the consent store (`CS`), snapshot store (`SS`), and
 /// sync state store (`SSS`), allowing both in-memory and RocksDB backends.
-async fn run_server<CS, SS, SSS>(
+async fn run_server<CS, SS, SSS, HS>(
     config: YapilyConfig,
     consent_store: Arc<CS>,
     snapshot_store: Arc<SS>,
     sync_state_store: Arc<SSS>,
+    head_store: Arc<HS>,
     integration: Arc<YapilyIntegration>,
     api_client: Arc<YapilyClient>,
     metrics: Arc<Metrics>,
@@ -115,6 +117,7 @@ async fn run_server<CS, SS, SSS>(
     CS: ConsentStore<YapilyProviderData> + 'static,
     SS: SnapshotStore + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
+    HS: SyncHeadStore + 'static,
 {
     // ── Management HTTP server (metrics + health) ────────────────────────
     let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
@@ -133,9 +136,11 @@ async fn run_server<CS, SS, SSS>(
         Arc::clone(&metrics),
     ));
     let commitment = Arc::new(
-        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
             tracked_integration,
             sync_state_store,
+            head_store,
+            Duration::from_secs(u64::from(config.commitment.sync_lease_secs)),
             Arc::clone(&metrics),
         ),
     );
@@ -426,11 +431,13 @@ async fn main() {
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state"),
             ));
+            let head_store = Arc::new(SyncHeadStoreKv::new(backend.namespace("sync_heads")));
             run_server(
                 config,
                 consent_store,
                 snapshot_store,
                 commitment_store,
+                head_store,
                 integration,
                 Arc::clone(&api_client),
                 metrics,
@@ -484,11 +491,17 @@ async fn main() {
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state").expect("invalid namespace"),
             ));
+            let head_store = Arc::new(SyncHeadStoreKv::new(
+                backend
+                    .namespace("sync_heads")
+                    .expect("sync_heads namespace"),
+            ));
             run_server(
                 config,
                 consent_store,
                 snapshot_store,
                 commitment_store,
+                head_store,
                 integration,
                 Arc::clone(&api_client),
                 metrics,

@@ -14,6 +14,7 @@ pub mod consent;
 pub mod consent_proto;
 pub mod envelope;
 pub mod snapshot;
+pub mod sync_head;
 
 pub use commitment::CommitmentStoreKv;
 pub use consent::ConsentStoreKv;
@@ -21,6 +22,7 @@ pub use envelope::{
     EnvelopeConfig, EnvelopeError, EnvelopeKeyring, EnvelopeKvStore, StoreKek, STORE_KEK_LABEL,
 };
 pub use snapshot::SnapshotStoreKv;
+pub use sync_head::SyncHeadStoreKv;
 
 use bdp_integration::error::DomainError;
 use bdp_kv_store::KvError;

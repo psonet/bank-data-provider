@@ -15,7 +15,7 @@ use bdp_core::integration::transaction::{Transaction, TransactionChange};
 pub mod commitment;
 pub mod store;
 
-pub use store::SyncCommitmentStore;
+pub use store::{HeadHandle, Lease, SyncCommitmentStore, SyncHead, SyncHeadStore};
 
 // ── CommitmentProof ──────────────────────────────────────────────────────
 
@@ -219,6 +219,9 @@ pub struct BatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync> {
     pub prev_commitment_root: R,
     /// Total number of live transactions in the commitment.
     pub transaction_count: u64,
+    /// Position of this commitment in the account's chain (RFC-0012):
+    /// 1 for the first commitment ever emitted for the account, then +1.
+    pub sequence: u64,
 }
 
 // ── CommitmentSupport impls ──────────────────────────────────────────────

@@ -292,6 +292,11 @@ enum TransactionAction {
         /// SHA-256 (hex) of the `--srs` bytes. Required with `--srs`.
         #[arg(long = "srs-sha256", value_name = "HEX")]
         srs_sha256: Option<String>,
+        /// The last commitment accepted for this account, as
+        /// `<sequence>:<commitment_root hex>` (RFC-0012): the stream must
+        /// carry sequence + 1 with that root as its previous root.
+        #[arg(long = "after", value_name = "SEQ:ROOT")]
+        after: Option<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -330,7 +335,29 @@ enum TransactionAction {
         /// SHA-256 (hex) of the `--srs` bytes. Required with `--srs`.
         #[arg(long = "srs-sha256", value_name = "HEX")]
         srs_sha256: Option<String>,
+        /// The last commitment accepted, `<sequence>:<commitment_root hex>`
+        /// (RFC-0012).
+        #[arg(long = "after", value_name = "SEQ:ROOT")]
+        after: Option<String>,
     },
+}
+
+/// Parse `--after <sequence>:<root hex>`.
+fn parse_after(after: Option<String>) -> Option<(u64, Vec<u8>)> {
+    let after = after?;
+    let (seq, root) = after.split_once(':').unwrap_or_else(|| {
+        eprintln!("--after must be <sequence>:<commitment_root hex>");
+        std::process::exit(2);
+    });
+    let seq: u64 = seq.parse().unwrap_or_else(|_| {
+        eprintln!("--after: '{seq}' is not a sequence number");
+        std::process::exit(2);
+    });
+    let root = hex::decode(root.trim_start_matches("0x")).unwrap_or_else(|_| {
+        eprintln!("--after: the root must be hex");
+        std::process::exit(2);
+    });
+    Some((seq, root))
 }
 
 /// Build the SRS spec from the CLI flags.
@@ -886,6 +913,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         tcb_floor,
         trusted_attester,
         srs,
+        after_head,
     ) = match action {
         TransactionAction::Load {
             consent,
@@ -899,6 +927,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs,
             srs_format,
             srs_sha256,
+            after,
         } => (
             consent,
             account,
@@ -913,6 +942,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             tcb_floor,
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
+            parse_after(after),
         ),
         TransactionAction::Continue {
             consent,
@@ -926,6 +956,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs,
             srs_format,
             srs_sha256,
+            after,
         } => (
             consent,
             account,
@@ -936,6 +967,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             tcb_floor,
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
+            parse_after(after),
         ),
     };
 
@@ -1000,6 +1032,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let mut next_cursor = String::new();
     let mut commitment_root = Vec::new();
     let mut prev_commitment_root = Vec::new();
+    let mut commitment_sequence: u64 = 0;
     let mut commitment_tx_count = 0u64;
 
     // Timing accumulators.
@@ -1242,6 +1275,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     commitment_root = commitment.commitment_root.to_vec();
                     prev_commitment_root = commitment.prev_commitment_root.to_vec();
                     commitment_tx_count = commitment.transaction_count;
+                    commitment_sequence = commitment.sequence;
 
                     // Extract enclave public key.
                     let pk_bytes: &[u8] = commitment.enclave_public_key.as_ref();
@@ -1448,6 +1482,21 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         eprintln!("  Root:           {}", hex::encode(&commitment_root));
         eprintln!("  Prev root:      {}", hex::encode(&prev_commitment_root));
         eprintln!("  Transactions:   {commitment_tx_count}");
+        eprintln!("  Sequence:       {commitment_sequence}");
+        // RFC-0012: continuity against what the caller last accepted.
+        if let Some((after_seq, after_root)) = &after_head {
+            let follows =
+                commitment_sequence == after_seq + 1 && prev_commitment_root == *after_root;
+            if follows {
+                eprintln!("  Continuity:     follows #{after_seq} \u{2713}");
+            } else {
+                eprintln!(
+                    "  Continuity:     does NOT follow #{after_seq} \u{2717} (sequence {commitment_sequence}, prev root {})",
+                    hex::encode(&prev_commitment_root)
+                );
+                source_policy_failed = true;
+            }
+        }
 
         // RFC-0010: which SRS the proofs are under, and whether they hold.
         let srs_label = |d: &[u8; 32]| {
@@ -1614,6 +1663,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     transaction_count: commitment_tx_count,
                     sync_timestamp_secs: ts,
                     rm_digest: rm,
+                    sequence: commitment_sequence,
                 };
                 match verify_commitment_signature(&consent_id, &account_id, &fields, cs, &pk) {
                     Ok(()) => eprintln!(

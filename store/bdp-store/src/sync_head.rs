@@ -1,0 +1,227 @@
+//! [`SyncHeadStore`] adapter backed by [`KvStore`] compare-and-swap (RFC-0012).
+//!
+//! Key format: `{consent_id}:{account_id}`. Value: bincode `SyncHead`.
+//! Every write is conditioned on the record's version, so two syncs of one
+//! account cannot both take the lease, and an advance after a lease was
+//! taken over fails instead of overwriting.
+
+use bdp_integration::error::DomainError;
+use bdp_kv_store::{CasOutcome, KvStore, Versioned};
+use bdp_sync_commitment::{HeadHandle, Lease, SyncHead, SyncHeadStore};
+
+use crate::{deserialize, kv_to_domain, serialize};
+
+/// [`SyncHeadStore`] over one KV namespace (`sync_heads`, no TTL).
+pub struct SyncHeadStoreKv<S> {
+    store: S,
+}
+
+impl<S: KvStore> SyncHeadStoreKv<S> {
+    pub fn new(store: S) -> Self {
+        Self { store }
+    }
+
+    fn key(consent_id: &str, account_id: &str) -> Vec<u8> {
+        format!("{consent_id}:{account_id}").into_bytes()
+    }
+
+    /// The record and its version, or the genesis head when absent.
+    async fn current(&self, key: &[u8]) -> Result<(SyncHead, Option<u64>), DomainError> {
+        match self.store.get_versioned(key).await.map_err(kv_to_domain)? {
+            Some(Versioned { value, version }) => Ok((deserialize(&value)?, Some(version))),
+            None => Ok((SyncHead::genesis(), None)),
+        }
+    }
+}
+
+impl<S: KvStore> SyncHeadStore for SyncHeadStoreKv<S> {
+    async fn acquire(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        holder: [u8; 16],
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<HeadHandle, DomainError> {
+        let key = Self::key(consent_id, account_id);
+        // One retry absorbs a concurrent writer that finished (released or
+        // advanced) between our read and our write.
+        for _ in 0..2 {
+            let (head, version) = self.current(&key).await?;
+            if let Some(lease) = head.lease.as_ref().filter(|l| l.holder != holder) {
+                if lease.expires_at > now {
+                    return Err(DomainError::SyncInProgress {
+                        consent_id: consent_id.to_string(),
+                        account_id: account_id.to_string(),
+                        retry_after_secs: (lease.expires_at - now).max(1),
+                    });
+                }
+                tracing::warn!(
+                    consent_id,
+                    account_id,
+                    expired_secs_ago = now - lease.expires_at,
+                    "taking over an expired sync lease"
+                );
+            }
+            let mut leased = head.clone();
+            leased.lease = Some(Lease {
+                holder,
+                expires_at: now.saturating_add(lease_secs),
+            });
+            let bytes = serialize(&leased)?;
+            match self
+                .store
+                .put_if_version(&key, version, &bytes)
+                .await
+                .map_err(kv_to_domain)?
+            {
+                CasOutcome::Stored { version } => {
+                    let mut head = head;
+                    head.lease = None;
+                    return Ok(HeadHandle {
+                        head,
+                        version,
+                        holder,
+                    });
+                }
+                CasOutcome::Conflict { .. } => continue,
+            }
+        }
+        Err(DomainError::SyncInProgress {
+            consent_id: consent_id.to_string(),
+            account_id: account_id.to_string(),
+            retry_after_secs: 1,
+        })
+    }
+
+    async fn advance(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &HeadHandle,
+        head: SyncHead,
+    ) -> Result<(), DomainError> {
+        let key = Self::key(consent_id, account_id);
+        let bytes = serialize(&head)?;
+        match self
+            .store
+            .put_if_version(&key, Some(handle.version), &bytes)
+            .await
+            .map_err(kv_to_domain)?
+        {
+            CasOutcome::Stored { .. } => Ok(()),
+            CasOutcome::Conflict { .. } => Err(DomainError::TemporarilyUnavailable {
+                message: format!(
+                    "sync lease of consent {consent_id} account {account_id} was taken over \
+                     before the commitment could be recorded; retry the sync"
+                ),
+            }),
+        }
+    }
+
+    async fn release(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &HeadHandle,
+    ) -> Result<(), DomainError> {
+        let key = Self::key(consent_id, account_id);
+        let (mut head, version) = self.current(&key).await?;
+        if head.lease.as_ref().map(|l| l.holder) != Some(handle.holder) {
+            return Ok(());
+        }
+        head.lease = None;
+        let bytes = serialize(&head)?;
+        // A conflict means someone else already changed the record.
+        let _ = self
+            .store
+            .put_if_version(&key, version, &bytes)
+            .await
+            .map_err(kv_to_domain)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdp_kv_store::NamespaceConfig;
+    use bdp_kv_store_inmemory::InMemoryBackend;
+
+    fn make_store() -> SyncHeadStoreKv<bdp_kv_store_inmemory::InMemoryNamespace> {
+        let backend = InMemoryBackend::open(&[NamespaceConfig::new("sync_heads")]);
+        SyncHeadStoreKv::new(backend.namespace("sync_heads"))
+    }
+
+    fn head(sequence: u64) -> SyncHead {
+        SyncHead {
+            sequence,
+            cursor: format!("cur-{sequence}"),
+            commitment_root: vec![sequence as u8; 48],
+            updated_at: 1_000 + sequence as i64,
+            lease: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_acquire_advance_and_sequence() {
+        let store = make_store();
+        let h = store.acquire("c", "a", [1; 16], 100, 60).await.unwrap();
+        assert_eq!(h.head, SyncHead::genesis());
+        store.advance("c", "a", &h, head(1)).await.unwrap();
+
+        let h2 = store.acquire("c", "a", [2; 16], 200, 60).await.unwrap();
+        assert_eq!(h2.head.sequence, 1);
+        assert_eq!(
+            h2.head.lease, None,
+            "the handle carries the head without our lease"
+        );
+        store.advance("c", "a", &h2, head(2)).await.unwrap();
+        let (current, _) = store.current(b"c:a").await.unwrap();
+        assert_eq!(current, head(2));
+    }
+
+    #[tokio::test]
+    async fn test_second_acquire_is_refused_while_leased() {
+        let store = make_store();
+        let _h = store.acquire("c", "a", [1; 16], 100, 60).await.unwrap();
+        let err = store.acquire("c", "a", [2; 16], 130, 60).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DomainError::SyncInProgress {
+                    retry_after_secs: 30,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // Other accounts are unaffected.
+        store.acquire("c", "b", [2; 16], 130, 60).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_expired_lease_is_taken_over_and_the_old_advance_fails() {
+        let store = make_store();
+        let stale = store.acquire("c", "a", [1; 16], 100, 60).await.unwrap();
+        let fresh = store.acquire("c", "a", [2; 16], 161, 60).await.unwrap();
+        // The crashed holder comes back late: its version is gone.
+        let err = store.advance("c", "a", &stale, head(1)).await.unwrap_err();
+        assert!(matches!(err, DomainError::TemporarilyUnavailable { .. }));
+        store.advance("c", "a", &fresh, head(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_release_clears_only_own_lease() {
+        let store = make_store();
+        let h = store.acquire("c", "a", [1; 16], 100, 60).await.unwrap();
+        store.release("c", "a", &h).await.unwrap();
+        let (current, _) = store.current(b"c:a").await.unwrap();
+        assert_eq!(current.lease, None);
+        // Releasing again, after another holder took the lease, is a no-op.
+        let other = store.acquire("c", "a", [2; 16], 110, 60).await.unwrap();
+        store.release("c", "a", &h).await.unwrap();
+        let (current, _) = store.current(b"c:a").await.unwrap();
+        assert_eq!(current.lease.map(|l| l.holder), Some(other.holder));
+    }
+}
