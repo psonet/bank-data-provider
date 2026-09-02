@@ -130,6 +130,13 @@ enum TeeAction {
         /// Virtual machine monitor: qemu, ec2 or krun.
         #[arg(long, default_value = "qemu")]
         vmm: String,
+        /// Emit a verifier-registry fragment (RFC-0013) with this one
+        /// measurement on stdout instead of the bare hex.
+        #[arg(long)]
+        json: bool,
+        /// Label for the registry entry (with --json). Default: the profile.
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
         /// Precomputed OVMF hash (hex) to use instead of hashing --ovmf's pages.
         #[arg(long = "ovmf-hash", value_name = "HEX")]
         ovmf_hash: Option<String>,
@@ -493,6 +500,8 @@ fn handle_tee(action: TeeAction) {
             vcpus,
             cpu_type,
             vmm,
+            json,
+            label,
             ovmf_hash,
         } => {
             let vcpu_type = CpuType::try_from(cpu_type.as_str()).unwrap_or_else(|e| {
@@ -530,8 +539,31 @@ fn handle_tee(action: TeeAction) {
                 eprintln!("  Cmdline:    {c}");
             }
             eprintln!("  vCPUs:      {vcpus} × {cpu_type} on {vmm}");
-            eprintln!("  Measurement (hex, stdout):");
-            println!("{digest:x}");
+            if json {
+                // A registry fragment: what a release publishes and a
+                // verifier passes to --registry (RFC-0013).
+                let label = label.unwrap_or_else(|| {
+                    let boot = if kernel.is_some() {
+                        "direct boot"
+                    } else {
+                        "OVMF"
+                    };
+                    format!("{vcpus} vCPU · {cpu_type} · {vmm} · {boot}")
+                });
+                let fragment = VerifierRegistry {
+                    measurements: vec![bdp_sync_validator::MeasurementEntry {
+                        measurement: format!("{digest:x}"),
+                        label,
+                        platform: Some("snp".to_string()),
+                    }],
+                    ..VerifierRegistry::default()
+                };
+                eprintln!("  Registry fragment (JSON, stdout):");
+                println!("{}", fragment.to_json());
+            } else {
+                eprintln!("  Measurement (hex, stdout):");
+                println!("{digest:x}");
+            }
         }
     }
 }

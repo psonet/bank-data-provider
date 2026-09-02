@@ -1,6 +1,6 @@
 # RFC-0013: Hardware and Verifier Readiness
 
-- **Status**: In Progress (three stacked PRs; see "Stages")
+- **Status**: Implemented (three stacked PRs; see "Stages")
 - **Created**: 2026-09-02
 - **Depends on**: RFC-0008 (SEV-SNP profile, verifier policy), RFC-0010
   (`srs_digest`), RFC-0012 (`sequence`)
@@ -111,9 +111,9 @@ attestation-registry-v1.4.0.json`.
 ### Published measurements (Stage 3)
 
 `deploy/snp/reference-guest.json` declares the reference confidential VM
-profile: the OVMF build (source repository, commit, and the hash of its
-measured pages, `--ovmf-hash`), the VMM, the vCPU types and counts a
-deployment may use. `cli tee measure --json` emits a registry fragment for
+profile: the OVMF build (Ubuntu's `ovmf` package, the AmdSev target
+`OVMF.amdsev.fd`, with the SHA-256 of the file), the VMM, the vCPU types
+and counts a deployment may use. `cli tee measure --json` emits a registry fragment for
 one profile entry. The release workflow runs it for every entry of the
 reference profile and attaches `attestation-registry-<version>.json` to
 the GitHub release, labelled with the version, vCPU count, CPU type and
@@ -151,7 +151,7 @@ Three stacked pull requests on RFC-0012's stack (PR #90).
   rejected with the field named; `cli transaction load --registry
   policy.json` behaves as the flags did.
 
-### Stage 3 — Published measurements
+### Stage 3 — Published measurements — *implemented*
 
 - `cli tee measure --json`; `deploy/snp/reference-guest.json`; the release
   workflow's `measurements` job and release asset; documentation.

@@ -304,6 +304,20 @@ only when the crate version does.
 
 ---
 
+### 2.4 Published measurements
+
+Each release publishes `attestation-registry-<version>.json` (RFC-0013): the
+launch measurements of the **reference guest profile** in
+`deploy/snp/reference-guest.json` (Ubuntu's `OVMF.amdsev.fd`, `qemu`, the
+listed vCPU counts and CPU types; the label of every entry names the
+version, the profile entry and the SHA-256 of the OVMF that was measured)
+and the SHA-256 of every release binary. It is a verifier-registry
+fragment (section 5.1): a verifier passes it next to its own policy, an
+operator launching the reference profile lands on one of its
+measurements, and `scripts/measure-release.sh` reproduces it from the
+same inputs. A deployment that uses another firmware, kernel or vCPU
+count computes its own with `cli tee measure --json` and publishes that.
+
 ## 3. Removing an instance from an enclave
 
 Design target: eviction by resharing, making the departed member's share
