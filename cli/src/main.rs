@@ -88,6 +88,50 @@ enum Command {
         #[command(subcommand)]
         action: AttesterAction,
     },
+    /// TEE image tooling
+    Tee {
+        #[command(subcommand)]
+        action: TeeAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum TeeAction {
+    /// Precompute the SEV-SNP launch measurement of a guest image, before it
+    /// ever boots: the value for `tee.snp.peer_measurements`, for
+    /// `attester sign --measurement`, and for `--accept-measurement`.
+    ///
+    /// The measurement covers the whole initial guest memory (OVMF, and with
+    /// measured direct boot the kernel, initrd and command line) plus the
+    /// vCPU count and model — not just the BDP binary. Use the exact files
+    /// and settings the VMM will launch with.
+    Measure {
+        /// OVMF firmware image (the AmdSev/SEV-SNP build with metadata).
+        #[arg(long, value_name = "PATH")]
+        ovmf: String,
+        /// Kernel image, for measured direct boot.
+        #[arg(long, value_name = "PATH")]
+        kernel: Option<String>,
+        /// Initrd, for measured direct boot (requires --kernel).
+        #[arg(long, value_name = "PATH", requires = "kernel")]
+        initrd: Option<String>,
+        /// Kernel command line, for measured direct boot (requires --kernel).
+        #[arg(long, value_name = "STRING", requires = "kernel")]
+        cmdline: Option<String>,
+        /// Number of vCPUs the guest is launched with.
+        #[arg(long, default_value_t = 1)]
+        vcpus: u32,
+        /// vCPU model as the `sev` crate names it, e.g. EPYC-Milan, EPYC-Genoa,
+        /// EPYC-Turin, EPYC-v4.
+        #[arg(long = "cpu-type", default_value = "EPYC-Milan")]
+        cpu_type: String,
+        /// Virtual machine monitor: qemu, ec2 or krun.
+        #[arg(long, default_value = "qemu")]
+        vmm: String,
+        /// Precomputed OVMF hash (hex) to use instead of hashing --ovmf's pages.
+        #[arg(long = "ovmf-hash", value_name = "HEX")]
+        ovmf_hash: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -322,6 +366,66 @@ async fn main() {
         Command::Account { action } => handle_account(cli.addr, action).await,
         Command::Transaction { action } => handle_transaction(cli.addr, action).await,
         Command::Attester { action } => handle_attester(action),
+        Command::Tee { action } => handle_tee(action),
+    }
+}
+
+fn handle_tee(action: TeeAction) {
+    use std::path::PathBuf;
+
+    use sev::measurement::snp::{snp_calc_launch_digest, SnpMeasurementArgs};
+    use sev::measurement::vcpu_types::CpuType;
+    use sev::measurement::vmsa::{GuestFeatures, VMMType};
+
+    match action {
+        TeeAction::Measure {
+            ovmf,
+            kernel,
+            initrd,
+            cmdline,
+            vcpus,
+            cpu_type,
+            vmm,
+            ovmf_hash,
+        } => {
+            let vcpu_type = CpuType::try_from(cpu_type.as_str()).unwrap_or_else(|e| {
+                eprintln!("--cpu-type {cpu_type}: {e}");
+                std::process::exit(2);
+            });
+            let vmm_type: VMMType = vmm.parse().unwrap_or_else(|e| {
+                eprintln!("--vmm {vmm}: {e}");
+                std::process::exit(2);
+            });
+            let args = SnpMeasurementArgs {
+                vcpus,
+                vcpu_type,
+                ovmf_file: PathBuf::from(&ovmf),
+                guest_features: GuestFeatures::default(),
+                kernel_file: kernel.as_ref().map(PathBuf::from),
+                initrd_file: initrd.as_ref().map(PathBuf::from),
+                append: cmdline.as_deref(),
+                ovmf_hash_str: ovmf_hash.as_deref(),
+                vmm_type: Some(vmm_type),
+            };
+            let digest = snp_calc_launch_digest(args).unwrap_or_else(|e| {
+                eprintln!("cannot compute the launch measurement: {e}");
+                std::process::exit(1);
+            });
+            eprintln!("SEV-SNP launch measurement");
+            eprintln!("  OVMF:       {ovmf}");
+            if let Some(k) = &kernel {
+                eprintln!("  Kernel:     {k}");
+            }
+            if let Some(i) = &initrd {
+                eprintln!("  Initrd:     {i}");
+            }
+            if let Some(c) = &cmdline {
+                eprintln!("  Cmdline:    {c}");
+            }
+            eprintln!("  vCPUs:      {vcpus} × {cpu_type} on {vmm}");
+            eprintln!("  Measurement (hex, stdout):");
+            println!("{digest:x}");
+        }
     }
 }
 

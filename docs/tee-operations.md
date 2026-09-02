@@ -248,15 +248,40 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    a stream. Simplest, but only after the image has booted once, so for a
    rolling upgrade boot the new image once in isolation (no `peers`, and
    not yet listed by the members), read the value, then roll.
-2. **Precomputed from the image**, before it ever boots. The `sev` crate
-   this project already depends on ships the calculator
-   (`sev::measurement::snp::snp_calc_launch_digest`, the same one behind
-   the `sev-snp-measure` tool): give it the OVMF file, kernel, initrd,
-   command line, vCPU count and CPU type, and it returns the digest the
-   PSP will produce. This is the right way to update members' allow-lists
-   ahead of a rollout and to publish an expected measurement alongside a
-   release (design §9.1 reproducible builds; the CI step that does so is
-   not written yet).
+2. **Precomputed from the image**, before it ever boots, with
+   `cli tee measure` (a wrapper over the `sev` crate's calculator, the same
+   one behind `sev-snp-measure`). Give it exactly the files and settings
+   the VMM launches with, and it prints the digest the PSP will produce.
+   This is the right way to update members' allow-lists ahead of a
+   rollout and to publish an expected measurement alongside a release
+   (design §9.1 reproducible builds; the CI step that does so is not
+   written yet).
+
+   ```sh
+   # Measured direct boot on QEMU, 4 vCPUs, Milan hosts:
+   cli tee measure \
+     --ovmf /usr/share/OVMF/OVMF.amdsev.fd \
+     --kernel /boot/vmlinuz-6.8.0 --initrd /boot/initrd.img-6.8.0 \
+     --cmdline "console=ttyS0 root=/dev/vda1 ro" \
+     --vcpus 4 --cpu-type EPYC-Milan --vmm qemu
+   #   → 48-byte hex on stdout
+
+   # Firmware-only image (kernel inside the disk, not measured):
+   cli tee measure --ovmf ./OVMF.fd --vcpus 2 --cpu-type EPYC-Genoa
+
+   # Reuse a published OVMF hash instead of hashing the file's pages:
+   cli tee measure --ovmf ./OVMF.fd --ovmf-hash 3a9f… --vcpus 4
+
+   # Feed it straight into a registration or the allow-list:
+   M=$(cli tee measure --ovmf ./OVMF.fd --kernel ./vmlinuz --initrd ./initrd.img \
+        --cmdline "$CMDLINE" --vcpus 4 2>/dev/null)
+   cli attester sign --key attester.seed --enclave-pk … --rm-digest … --measurement "$M" --out registration.hex
+   ```
+
+   The result is only as good as the inputs: a different vCPU count, CPU
+   model, VMM, OVMF build or command line gives a different digest, and the
+   value must be compared with what a booted instance actually reports
+   (method 1) at least once per image.
 3. **From the registration.** `cli attester show` lists the measurements
    the attester certified; if the deployment is registered, that set and
    the allow-list should agree.

@@ -654,6 +654,37 @@ The audit shows the document describes a **target** whose confidentiality, key-m
 10. DKG, threshold OPRF, epoch KEKs, blinded index, roster/anchor, `SK_policy` governance (OQ-K1–K4, OQ-M*, OQ-G1/G2). **Reuse, don't rebuild:** `fingerprint-service-next`'s `fp-core`/`fp-consensus` already implement dealerless DKG + proactive resharing + Simplex over BLS12-381 using **threshold BLS (`commonware-cryptography`)** — adopt that stack for BDP's `s`/`K_index` layer rather than starting from `frost-*`.
 - **Trust-model caveat:** the committee is BFT-threshold, not TEE-attested (§2.1 divergence 1). BDP's own plane is TEE-attested. The combined system has **two independent trust roots**; document which guarantees rest on which, and avoid implying the committee inherits BDP's attestation or vice-versa.
 
+### 12.10 Implementation status (2026-09-02, RFC-0008 + RFC-0009)
+
+What the priority list above looks like after the eight-PR stack
+(`docs/rfc/0008-tee-attestation-plane.md`, `docs/rfc/0009-stable-enclave-identity.md`).
+"Built" means merged into the stack with tests; hardware validation of the
+SEV-SNP device paths is still outstanding.
+
+| Item | Status | Notes |
+|---|---|---|
+| P0-1 Insecure Verkle SRS (OQ-S5.1) | **Open** | Untouched; RFC-0003 proofs remain forgeable. |
+| P0-2 Plaintext provider tokens at rest, no TTL (§3.1, §6) | **Open** | No AEAD envelopes, no epoch KEKs. Operators rely on volume/connection encryption (`tee-operations.md` §6). |
+| P0-3 All-zero sealing key (OQ-K6) | Built | Refused at startup unless explicitly allowed; never logged; disclosed in the manifest. |
+| P0-4 Unbound per-change signature (OQ-S2) | Built | Domain-separated, bound to consent/account; commitment signature over roots, cursor, count, timestamp, manifest. |
+| P0-5 Verkle stem collisions (OQ-S5.3) | **Open** | Untouched. |
+| P1-6 CAS / per-consent serialization (OQ-S1, OQ-D1) | **Open** | Store is still last-writer-wins; no cross-instance lock. |
+| P1-7 SNP attestation verifier, policy engine (OQ-A1/A2/A3) | Built | SNP profile, chain to AMD roots, measurement/TCB/policy-bit engine; one IDENTITY report per boot. First boot on hardware not done. |
+| P1-7 Reproducible measurement (OQ-A4, §9.1) | Partial | `cli tee measure` precomputes the launch digest; the CI step that publishes it per release does not exist. |
+| P1-7b Attested runtime manifest (§4.5, A13) | Built | Bound at boot, disclosed in every commitment, source policy in the validator. Yapily prod/sandbox tell remains a credential commitment only. |
+| P1-8 True non-membership proofs (OQ-S5.2) | **Open** | Moot for dedup after R1/R3; still a read-integrity gap. |
+| P1-8b BDP → fingerprint committee (§2.1, §7.4) | Built (PR #74) | Claims per page; seals not yet consumed. |
+| §2.2 / OQ-M3 Attester certification | Built | Offline attester key signs `(enclave_pk, measurements, TCB, rm_digest)`; loaded at boot, disclosed on the wire, verified against a trusted set. No L2, no revocation record, no runtime registration endpoint. |
+| §4.4 RA-TLS | Built (intra-deployment) | Mutually attested TLS between instances, used for key distribution. Client-facing TLS terminating in-TEE and RA-TLS to consumers: open. |
+| §10.3 Scale-out join | Built | `enclave_sk` distributed to attested joiners with the allow-list disclosed in the manifest; sealed per-host cache for restarts. No `s` share (no DKG). |
+| §7.5 / §7.6 Cursor monotonicity in-TEE, reconciliation on snapshot restore | **Open** | A cloned or restored guest is not detected. |
+| §7.3 / OQ-S7 L2 settlement contract, nullifiers, posting window; settlement signature (tag 0x12) | **Open** | Tag reserved; nothing produced or verified. |
+| §5 DKG, threshold OPRF, epoch KEKs, roster, `SK_policy` governance (OQ-K*, OQ-M*, OQ-G*) | **Open** | Reuse of the fingerprint service's BLS stack still the plan. |
+| §5.5 / G8 Crypto-shredding; `delete_consent` leaving snapshots (OQ-K5) | **Open** | |
+| A10 Measured runtime surface (§9.3) | Partial | Data-source config is bound via the manifest; the rest is classified inert but the config file itself is not measured. Measured direct boot is a deployment property. |
+| Verifier-side registries (trusted attesters, measurements) | **Open** | CLI flags only. |
+| SNP certificate table fallback (KDS) | **Open** | Hosts that do not provision the table fail at boot. |
+
 **Framing note:** the biggest single risk is a **credibility gap** — the README and RFC-0003/0004 present forgeable proofs and a self-signed stand-in as delivered "cryptographic integrity" and "trusted execution." Until P0/P1 land, the docs (and any consumer-facing claims) should state that RFC-0003 proofs use a dev SRS and RFC-0004 attestation is a non-TEE development stand-in.
 
 ---

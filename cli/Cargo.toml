@@ -10,6 +10,9 @@ bdp-grpc.workspace = true
 bdp-sync-validator.workspace = true
 bdp-sync-prover.workspace = true
 
+# `cli tee measure`: the SEV-SNP launch-digest calculator
+sev.workspace = true
+
 # gRPC transport (Volo framework)
 pilota.workspace = true
 volo.workspace = true

@@ -1315,6 +1315,7 @@ dependencies = [
  "clap",
  "hex",
  "pilota",
+ "sev",
  "sha2",
  "tabular",
  "tokio",
