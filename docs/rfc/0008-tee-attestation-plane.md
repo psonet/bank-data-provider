@@ -1,0 +1,229 @@
+# RFC-0008: TEE Attestation Plane — Staged Implementation
+
+- **Status**: In Progress (staged; see "Stages" for per-stage status)
+- **Created**: 2026-09-02
+- **Depends on**: RFC-0003 (Verkle tree commitment), RFC-0004 (TEE attestation)
+- **Implements**: `docs/tee-state-integrity-design.md` §2.2, §4.0–4.5, §9.3,
+  §10.1, and remediation items P0-3, P0-4, P1-7, P1-7b of §12.9
+
+## Problem Statement
+
+RFC-0004 shipped a software-only stand-in for TEE attestation. The design
+audit in `docs/tee-state-integrity-design.md` §12 found that, as built:
+
+1. The enclave signing identity derives from a plaintext `sealing_key`
+   whose shipped default is all zeros, accepted without complaint and
+   partially logged at startup (P0-3, OQ-K6).
+2. `report_data` is an ad-hoc `SHA-256(root) ‖ pk` generated once per sync,
+   and nothing binds *which data source* the attested code ran against
+   (A13, OQ-A2, §4.5).
+3. The per-change Ed25519 signature covers only the change and its proofs,
+   so a signed change replays into another consent, account or session and
+   still verifies. `prev_commitment_root`, `next_cursor`,
+   `transaction_count` and `sync_timestamp` are signed by nothing (P0-4,
+   OQ-S2).
+4. There is no hardware profile behind `TeePlatform::AmdSevSnp`, no policy
+   engine, and the only verifier accepts a self-signed COSE document
+   (OQ-A1, OQ-A3).
+5. Nothing certifies the enclave key under an operator identity, so
+   re-genesis is invisible (A7, §2.2).
+
+This RFC turns the design's attestation plane into code in five stacked
+stages. Each stage is independently buildable and testable and lands as its
+own pull request; the stack is reviewed and merged together.
+
+## Out of Scope
+
+Deliberately **not** part of this RFC (tracked by the design document as
+later work): DKG / threshold OPRF / epoch KEKs (§5), AEAD envelopes over
+the KV store (§6), the L2 settlement contract and registry (§7.3, §10.3
+on-chain side), cursor reconciliation against L2 (§7.6), the Verkle SRS
+and stem-collision fixes (OQ-S5), and RA-TLS (§4.4). The `BatchSeal`
+settlement signature (`tag 0x12`) is *defined* here so the domain
+separation is fixed, but nothing produces it yet.
+
+## Design Summary
+
+### Domain separation
+
+Every byte string the enclave signs or binds carries a fixed prefix and a
+one-byte tag, so a verifier can never mistake one artefact for another:
+
+```text
+DST = "bdp-enclave-v1"                       (14 ASCII bytes)
+
+IDENTITY        tag 0x01   report_data = SHA-512(DST ‖ 0x01 ‖ enclave_pk ‖ rm_digest)
+SYNC_CHANGE     tag 0x11   sig = Ed25519(DST ‖ 0x11 ‖ ctx ‖ change_payload)
+SETTLEMENT      tag 0x12   sig = Ed25519(DST ‖ 0x12 ‖ handle_hash ‖ amount ‖ currency ‖ wwd)   [reserved]
+SYNC_COMMITMENT tag 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
+
+ctx            = SHA-256(consent_id) ‖ SHA-256(account_id)           (64 bytes)
+change_payload = the RFC-0004 layout: change_type ‖ id_hash ‖ content_hash
+                 ‖ u32le(len) ‖ prev_proof ‖ u32le(len) ‖ curr_proof
+commitment_payload
+               = u32le(len) ‖ prev_commitment_root ‖ u32le(len) ‖ commitment_root
+                 ‖ u32le(len) ‖ next_cursor ‖ u64le(transaction_count)
+                 ‖ i64le(sync_timestamp_unix_secs) ‖ rm_digest
+```
+
+`rm_digest = SHA-256(canonical(RM))` where `RM` is the runtime manifest of
+design §4.5 (Stage 3 defines `canonical`). Until Stage 3 the enclave is
+handed a digest by the binary; Stage 3 makes it the real manifest digest.
+
+### One hardware report per boot
+
+The enclave takes exactly one attestation report, at construction, with
+the IDENTITY `report_data`. Every later artefact (per-change signatures,
+the commitment signature, later the settlement signature) is a signature
+under the boot-attested `enclave_pk`; the prover no longer requests a
+report per sync. `SyncCommitment.attestation` therefore carries the same
+report for every sync of a boot, and clients may cache its verification
+per `(enclave_pk, rm_digest)`.
+
+### Abstract attestation contract
+
+`AttestationReport` grows the platform-neutral fields of design §4.0:
+`platform_tcb` (named components), `policy_bits` (debug / migration / SMT
+flags) and `cert_chain` (DER, leaf first). Each hardware profile maps its
+native format onto them; the Local profile fills them with fixed values
+and an empty chain. Verifiers dispatch on `platform`, then check the
+common contract (measurement in policy, policy bits, TCB floors,
+`report_data` binding) identically for every profile.
+
+### Where verification lives
+
+`bdp-sync-validator` remains the single verifier library (Rust + C FFI)
+and gains, stage by stage: the identity binding check, the
+domain-separated signature checks, manifest recomputation and source
+policy, the SNP profile, and attester certification. The CLI is the
+reference consumer and must verify everything the library can.
+
+## Stages
+
+Each stage is one branch and one pull request, stacked on the previous
+(the first on `feat/add-fingerprinting`, PR #74). "Milestone" is what a
+reviewer can run to see the stage working.
+
+### Stage 1 — Enclave identity hygiene (P0-3, OQ-K6, OQ-A3 version drift)
+
+- One shared `TeeConfig` in `bdp-sync-prover-local` replaces the four
+  per-provider copies; it parses to a `SealingKey` newtype with redacted
+  `Debug`.
+- An all-zero sealing key is **rejected at startup** unless
+  `tee.allow_insecure_sealing_key = true` is set explicitly. The mock
+  provider's embedded defaults set it; every real provider's defaults do
+  not, so an unconfigured plaid/yapily/teller deployment refuses to boot.
+- `LocalEnclave::new` refuses a zero key; `LocalEnclave::new_insecure`
+  exists for development and tests and is the only way to get the
+  world-known identity.
+- Servers stop logging the sealing-key prefix and log the derived
+  `enclave_public_key` instead.
+- The Local measurement is derived from the crate version constant, so it
+  can no longer drift from what the validator recomputes.
+- **Milestone**: `cargo test --workspace` green; new `TeeConfig` /
+  `LocalEnclave` tests prove zero-key rejection and the explicit override;
+  no `sealing_key` bytes appear in any log line.
+
+### Stage 2 — Abstract contract, IDENTITY report per boot, bound signatures (§4.0, §4.2, P0-4)
+
+- `AttestationReport` gains `platform_tcb`, `policy_bits`, `cert_chain`.
+- `EnclaveOperations` becomes: `identity_report()` (the boot report),
+  `sign_tagged(tag, body)` (domain-separated), `public_key()`,
+  `enclave_type()`. `generate_attestation(report_data)` is removed.
+- `LocalEnclave::new(key, rm_digest)` takes the boot report at
+  construction with `report_data = SHA-512(DST ‖ 0x01 ‖ pk ‖ rm_digest)`.
+- The prover signs each change under `SYNC_CHANGE` with `ctx` and, on
+  `Finished`, signs the commitment under `SYNC_COMMITMENT`.
+- Wire (`attestation.proto`, `transaction_service.proto`): additive
+  fields `TcbComponent platform_tcb`, `PolicyFlags policy_bits`,
+  `repeated bytes cert_chain`, `SyncCommitment.rm_digest`,
+  `SyncCommitment.commitment_signature`; **semantic change** to
+  `AttestationReport.report_data` and `TransactionChange.signature`
+  (documented in the proto comments as RFC-0008 v2).
+- `bdp-sync-validator`: `verify_identity_binding`,
+  `verify_change_signature` (v2, takes `consent_id`/`account_id`),
+  `verify_commitment_signature`; the Local verifier no longer takes a
+  commitment root.
+- **Milestone**: CLI `transaction list` against `mock-server` reports all
+  three checks verified; a test proves a change signed for consent A fails
+  under consent B, and that tampering `next_cursor` or `transaction_count`
+  fails the commitment signature.
+
+### Stage 3 — Attested runtime manifest (§4.5, §9.3, P1-7b, A13)
+
+- `RuntimeManifest` in `bdp-sync-prover` with the exact field set of
+  design §4.5 and a canonical, versioned, length-prefixed byte encoding;
+  `rm_digest = SHA-256(canonical(RM))`.
+- Each provider binary assembles its manifest at boot from its resolved
+  config (provider, build profile, effective base URL, provider
+  environment, bank identifier scheme, credential id, zero-key flag) and
+  hands `rm_digest` to the enclave.
+- Wire: `SyncCommitment.runtime_manifest` (cleartext, no secrets).
+- `bdp-sync-validator`: recompute `rm_digest` from the disclosed manifest,
+  check it matches the bound digest, and evaluate a `SourcePolicy`
+  (provider ≠ mock, release build, base URL in an allow-list, production
+  environment, non-zero sealing key). The Yapily limitation (no non-secret
+  prod/sandbox tell) is carried as a documented `credential_id`
+  commitment only.
+- **Milestone**: CLI prints the manifest and a policy verdict;
+  `mock-server` output is *provably* `provider = mock` and the CLI's
+  `--require-production` flag rejects it while accepting a release
+  provider build.
+
+### Stage 4 — AMD SEV-SNP profile and verifier policy engine (§4.1–4.3, OQ-A1)
+
+- New crate `bdp-sync-prover-snp`: obtains the IDENTITY report from
+  `/dev/sev-guest` (via the `sev` crate) at boot, with the extended
+  report's VCEK/ASK/ARK chain, and maps it onto the abstract contract.
+  `tee.platform = local | snp` selects the profile at startup.
+- `bdp-sync-validator` gains an `AttestationPolicy` (accepted
+  measurements per enclave type, TCB floors, required policy bits) and an
+  SNP verifier: parse, verify the report signature against the VCEK,
+  chain VCEK → ASK → ARK to an injectable root (AMD's built-in roots in
+  production, a test root in tests), check policy bits and TCB floors,
+  measurement in policy, `report_data` binding.
+- **Milestone**: verifier tests against fixture reports for every §4.3
+  check (debug bit set, TCB below floor, unknown measurement, wrong
+  `report_data`, bad chain) each fail with a distinct error; the Local
+  profile runs through the same policy engine so the CLI's `--policy`
+  file works today.
+
+### Stage 5 — Attester certification of the enclave key (§2.2, A7, OQ-M3)
+
+- `DeploymentRegistration { enclave_pk, measurement_set, platform_tcb,
+  rm_digest, attester_pk, signature }` signed offline by the operator's
+  attester Ed25519 key; `attester_address = SHA-256(attester_pk)[..20]`.
+- CLI subcommands `attester keygen` and `attester sign` produce the
+  registration; `tee.deployment_registration` loads it at boot and the
+  enclave refuses to start if it does not certify its own `enclave_pk`
+  and `rm_digest`.
+- Wire: `SyncCommitment.deployment_registration`.
+- `bdp-sync-validator` checks the registration signature, that it covers
+  the presented `enclave_pk`, measurement and `rm_digest`, and that the
+  attester address is in the consumer's trusted set.
+- **Milestone**: CLI `--trusted-attester` accepts a correctly certified
+  mock deployment and rejects one whose enclave key was rotated without
+  re-signing.
+
+## Wire Compatibility
+
+Stages 2, 3 and 5 change the wire. All new fields are additive; the two
+*semantic* changes (the meaning of `report_data` and of
+`TransactionChange.signature`) are breaking for any consumer that verifies
+them, which is why the stack lands together and why the proto comments
+name this RFC. Consumers that only read transaction content are
+unaffected.
+
+## Security Notes
+
+- Rejecting the zero key at startup is fail-closed by default; the
+  override is a named, greppable config key, not an environment variable.
+- The IDENTITY report binds `rm_digest` so the manifest cannot be swapped
+  after boot; the manifest is disclosed so the binding is checkable.
+- `ctx` uses hashes of `consent_id`/`account_id` so the signed bytes never
+  carry identifiers in the clear, matching REQ-DP2.
+- The commitment signature closes the "signed by nothing" gap for
+  `prev_commitment_root`, `next_cursor`, `transaction_count` and
+  `sync_timestamp`; the cursor progression is therefore bound at the
+  session level, and per-change proofs bind each change to the session
+  root.
