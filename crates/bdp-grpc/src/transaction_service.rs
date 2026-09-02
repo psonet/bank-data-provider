@@ -15,7 +15,8 @@ use pilota::Bytes;
 use crate::error;
 use crate::google::protobuf::Timestamp;
 use crate::net::pso::sra::provider::attestation::v1::{
-    AttestationReport as ProtoAttestationReport, TeePlatform as ProtoTeePlatform,
+    AttestationReport as ProtoAttestationReport, PolicyFlags as ProtoPolicyFlags,
+    TcbComponent as ProtoTcbComponent, TeePlatform as ProtoTeePlatform,
 };
 use crate::net::pso::sra::provider::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
@@ -319,6 +320,26 @@ where
                         report_data: attestation.report_data.to_vec().into(),
                         enclave_type_id: attestation.enclave_type.id.clone().into(),
                         enclave_type_version: attestation.enclave_type.version.clone().into(),
+                        platform_tcb: attestation
+                            .platform_tcb
+                            .iter()
+                            .map(|c| ProtoTcbComponent {
+                                name: c.name.clone().into(),
+                                version: c.version,
+                                _unknown_fields: Default::default(),
+                            })
+                            .collect(),
+                        policy_bits: Some(ProtoPolicyFlags {
+                            debug_enabled: attestation.policy_bits.debug_enabled,
+                            migration_enabled: attestation.policy_bits.migration_enabled,
+                            smt_enabled: attestation.policy_bits.smt_enabled,
+                            _unknown_fields: Default::default(),
+                        }),
+                        cert_chain: attestation
+                            .cert_chain
+                            .iter()
+                            .map(|c| Bytes::from(c.clone()))
+                            .collect(),
                         _unknown_fields: Default::default(),
                     });
 
@@ -345,6 +366,8 @@ where
                         // to be stated in one currency, and the conversion
                         // that makes that possible is not implemented here.
                         seals: Vec::new(),
+                        rm_digest: summary.rm_digest.to_vec().into(),
+                        commitment_signature: summary.commitment_signature.into(),
                         _unknown_fields: Default::default(),
                     };
 

@@ -77,14 +77,16 @@ message SyncCommitment {
   // Total number of live transactions in the commitment.
   uint64 transaction_count = 4;
 
-  // TEE attestation report binding the commitment root and enclave
-  // signing key to the measured binary (RFC-0004).
+  // The enclave's boot IDENTITY report (RFC-0004, RFC-0008): binds
+  // `enclave_public_key` and `rm_digest` to the measured binary. The same
+  // report is carried by every SyncCommitment of one enclave boot.
   net.pso.sra.provider.attestation.v1.AttestationReport attestation = 5;
   // Ed25519 public key of the enclave signing key.
-  // Used to verify per-change signatures on TransactionChange items.
-  // Also bound into attestation.report_data[32..64).
+  // Verifies every TransactionChange.signature of this stream and
+  // `commitment_signature` below. Bound into attestation.report_data.
   bytes enclave_public_key = 6;
-  // Timestamp of the sync session completion.
+  // Timestamp of the sync session completion. Covered by
+  // `commitment_signature` (seconds only).
   google.protobuf.Timestamp sync_timestamp = 7;
 
   // Settlement certificates for the batches this sync claimed, one per
@@ -97,6 +99,29 @@ message SyncCommitment {
   // ALWAYS EMPTY for now: nothing here is produced yet. A consumer MUST
   // treat an empty list as a normal outcome and never as an error.
   repeated BatchSeal seals = 8;
+
+  // SHA-256 of the canonical runtime manifest the enclave booted with
+  // (RFC-0008). Bound into attestation.report_data, so a verifier
+  // recomputes report_data from (enclave_public_key, rm_digest) and
+  // rejects the report on mismatch. All zeros means "no manifest bound":
+  // the data source is undisclosed and the payload must be treated as a
+  // sandbox one. The manifest itself is disclosed in a later field.
+  bytes rm_digest = 9;
+
+  // Ed25519 signature under enclave_public_key over the session-level
+  // facts of this commitment (RFC-0008, tag SYNC_COMMITMENT = 0x13):
+  //
+  //   "bdp-enclave-v1" || 0x13
+  //     || SHA-256(consent_id) || SHA-256(account_id)
+  //     || u32le(len) || prev_commitment_root
+  //     || u32le(len) || commitment_root
+  //     || u32le(len) || next_cursor
+  //     || u64le(transaction_count)
+  //     || i64le(sync_timestamp.seconds)
+  //     || rm_digest
+  //
+  // Closes the RFC-0004 gap where these fields were signed by nothing.
+  bytes commitment_signature = 10;
 }
 
 // The settlement certificate for one sealed batch.

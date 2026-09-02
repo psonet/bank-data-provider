@@ -21,6 +21,11 @@
 //! ```
 //!
 //! Length-prefixing the proofs prevents ambiguity when proof sizes vary.
+//!
+//! This is the *change payload*. What the enclave actually signs is the
+//! session-bound frame of RFC-0008, built by
+//! [`crate::identity::change_signing_message`]:
+//! `DST ‖ 0x11 ‖ SHA-256(consent_id) ‖ SHA-256(account_id) ‖ payload`.
 
 use bdp_integration::transaction::TransactionChange;
 use bdp_sync_commitment::CommitmentChange;

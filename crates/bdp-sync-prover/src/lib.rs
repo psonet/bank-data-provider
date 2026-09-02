@@ -1,23 +1,25 @@
-//! TEE prover pipeline stage (RFC-0004).
+//! TEE prover pipeline stage (RFC-0004, RFC-0008).
 //!
-//! Signs each commitment-proved change with the enclave's Ed25519 key
-//! and generates a TEE attestation report at sync completion.  The
-//! attestation binds the final commitment root and enclave public key
-//! to a measured binary.
+//! Signs each commitment-proved change with the enclave's Ed25519 key,
+//! bound to the sync session, and signs the session-level commitment at
+//! sync completion. The enclave's one-per-boot IDENTITY report binds the
+//! signing key and the runtime-manifest digest to the measured binary.
 //!
 //! # Pipeline position
 //!
 //! ```text
 //! TransactionSyncAdapter  (raw changes)
 //!   → TransactionSyncCommitment  (commitment proofs — RFC-0003)
-//!     → TransactionSyncProver  (enclave signatures + attestation — RFC-0004)
+//!     → TransactionSyncProver  (enclave signatures + identity — RFC-0004/0008)
 //!       → TransactionSyncOrchestrator  (pagination, streaming)
 //! ```
 //!
 //! # Modules
 //!
 //! - [`attestation`] — domain types (`AttestationReport`, `EnclaveType`,
-//!   `TeePlatform`, `AttestedBatchCommitment`).
+//!   `TeePlatform`, `TcbComponent`, `PolicyFlags`, `AttestedBatchCommitment`).
+//! - [`identity`] — domain separation, IDENTITY `report_data`, session
+//!   context and the commitment payload (the cross-repo byte contract).
 //! - [`enclave`] — `EnclaveOperations` trait and `EnclaveError`.
 //! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`,
 //!   and the `ProvedChange` seam that lets a stage sit under the prover).
@@ -31,13 +33,20 @@
 
 pub mod attestation;
 pub mod enclave;
+pub mod identity;
 pub mod prover;
 pub mod signing;
 pub mod verification;
 
 // Re-export the main types at crate root.
-pub use attestation::{AttestationReport, AttestedBatchCommitment, EnclaveType, TeePlatform};
+pub use attestation::{
+    AttestationReport, AttestedBatchCommitment, EnclaveType, PolicyFlags, TcbComponent, TeePlatform,
+};
 pub use enclave::{EnclaveError, EnclaveOperations};
+pub use identity::{
+    identity_report_data, CommitmentPayload, SessionContext, SigningTag, DOMAIN_SEPARATOR,
+    NO_RUNTIME_MANIFEST,
+};
 pub use prover::TransactionSyncProver;
 pub use signing::{ProvedChange, SignedChange};
 pub use verification::{

@@ -104,7 +104,7 @@ Each stage is one branch and one pull request, stacked on the previous
 (the first on `feat/add-fingerprinting`, PR #74). "Milestone" is what a
 reviewer can run to see the stage working.
 
-### Stage 1 — Enclave identity hygiene (P0-3, OQ-K6, OQ-A3 version drift)
+### Stage 1 — Enclave identity hygiene (P0-3, OQ-K6, OQ-A3 version drift) — *implemented*
 
 - One shared `TeeConfig` in `bdp-sync-prover-local` replaces the four
   per-provider copies; it parses to a `SealingKey` newtype with redacted
@@ -124,7 +124,7 @@ reviewer can run to see the stage working.
   `LocalEnclave` tests prove zero-key rejection and the explicit override;
   no `sealing_key` bytes appear in any log line.
 
-### Stage 2 — Abstract contract, IDENTITY report per boot, bound signatures (§4.0, §4.2, P0-4)
+### Stage 2 — Abstract contract, IDENTITY report per boot, bound signatures (§4.0, §4.2, P0-4) — *implemented*
 
 - `AttestationReport` gains `platform_tcb`, `policy_bits`, `cert_chain`.
 - `EnclaveOperations` becomes: `identity_report()` (the boot report),

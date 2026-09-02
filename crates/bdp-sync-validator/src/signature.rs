@@ -1,47 +1,72 @@
-//! Per-change signature verification (RFC-0004).
+//! Signature verification (RFC-0004, RFC-0008).
 //!
-//! Provides client-side verification of the Ed25519 signatures that the
-//! enclave attaches to each [`CommitmentChange<TransactionChange>`].
+//! Provides client-side verification of the two Ed25519 signatures the
+//! enclave produces during a sync:
 //!
-//! The signing payload format is a canonical byte concatenation documented
-//! in RFC-0004 and implemented server-side in
-//! `bdp_sync_prover::signing::signing_payload()`.  This module
-//! re-implements the same payload construction from raw components so
-//! that a verifier can work without domain-type dependencies.
+//! - the **per-change signature** on every `TransactionChange`, bound to
+//!   the change, its proofs, and the sync session (`SYNC_CHANGE`, `0x11`);
+//! - the **commitment signature** on the final `SyncCommitment`, bound to
+//!   the root pair, cursor, count, timestamp and manifest digest
+//!   (`SYNC_COMMITMENT`, `0x13`).
 //!
-//! # Signing payload
+//! Both are re-implemented here from raw wire components so that a
+//! verifier can work without domain-type dependencies. The server side is
+//! `bdp_sync_prover::identity` and `bdp_sync_prover::signing`.
+//!
+//! # Per-change signing message
 //!
 //! ```text
-//! [change_type: 1 byte]        1=ADDED, 2=MODIFIED, 3=REMOVED
-//! [id_hash: 32 bytes]          SHA-256(transaction_id)
-//! [content_hash: 32 bytes]     SHA-256(content fields) or zeros for REMOVED
-//! [prev_proof_len: 4 bytes LE]
-//! [prev_proof: variable]
-//! [curr_proof_len: 4 bytes LE]
-//! [curr_proof: variable]
+//! "bdp-enclave-v1" ‖ 0x11
+//!   ‖ SHA-256(consent_id) ‖ SHA-256(account_id)
+//!   ‖ [change_type: 1 byte]        1=ADDED, 2=MODIFIED, 3=REMOVED
+//!   ‖ [id_hash: 32 bytes]          SHA-256(transaction_id)
+//!   ‖ [content_hash: 32 bytes]     SHA-256(content fields) or zeros for REMOVED
+//!   ‖ [prev_proof_len: 4 bytes LE] ‖ [prev_proof]
+//!   ‖ [curr_proof_len: 4 bytes LE] ‖ [curr_proof]
+//! ```
+//!
+//! # Commitment signing message
+//!
+//! ```text
+//! "bdp-enclave-v1" ‖ 0x13
+//!   ‖ SHA-256(consent_id) ‖ SHA-256(account_id)
+//!   ‖ u32le(len) ‖ prev_commitment_root
+//!   ‖ u32le(len) ‖ commitment_root
+//!   ‖ u32le(len) ‖ next_cursor
+//!   ‖ u64le(transaction_count)
+//!   ‖ i64le(sync_timestamp_secs)
+//!   ‖ rm_digest (32 bytes)
 //! ```
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+use crate::domain::{
+    push_len_prefixed, session_context, tagged_message, TAG_SYNC_CHANGE, TAG_SYNC_COMMITMENT,
+};
 use crate::error::SignatureVerificationError;
 
-// ── Signing payload ─────────────────────────────────────────────────────
+// ── ChangeFields ────────────────────────────────────────────────────────
 
-/// Build the canonical signing payload from raw components.
+/// The wire fields of one `TransactionChange` that its signature covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeFields<'a> {
+    /// `1` for ADDED, `2` for MODIFIED, `3` for REMOVED.
+    pub change_type: u8,
+    /// SHA-256 of the transaction ID.
+    pub id_hash: &'a [u8; 32],
+    /// SHA-256 of the transaction content fields, or all zeros for REMOVED.
+    pub content_hash: &'a [u8; 32],
+    /// Serialized commitment proof before the change (empty if absent).
+    pub prev_proof: &'a [u8],
+    /// Serialized commitment proof after the change.
+    pub curr_proof: &'a [u8],
+}
+
+/// Build the canonical change payload from raw components.
 ///
-/// This produces the exact byte sequence that the server-side enclave
-/// signs with its Ed25519 key.  The format is intentionally simple —
-/// a flat concatenation with length-prefixed proof bytes.
-///
-/// # Arguments
-///
-/// * `change_type` — `1` for ADDED, `2` for MODIFIED, `3` for REMOVED.
-/// * `id_hash` — SHA-256 of the transaction ID.
-/// * `content_hash` — SHA-256 of the transaction content fields, or
-///   all zeros for REMOVED changes.
-/// * `prev_proof` — serialized commitment proof before the change.
-/// * `curr_proof` — serialized commitment proof after the change.
+/// This is the RFC-0004 layout that follows the session context in the
+/// signed message: a flat concatenation with length-prefixed proof bytes.
 pub fn build_signing_payload(
     change_type: u8,
     id_hash: &[u8; 32],
@@ -55,53 +80,109 @@ pub fn build_signing_payload(
     payload.push(change_type);
     payload.extend_from_slice(id_hash);
     payload.extend_from_slice(content_hash);
-
-    #[allow(clippy::cast_possible_truncation)]
-    let prev_len = prev_proof.len() as u32;
-    payload.extend_from_slice(&prev_len.to_le_bytes());
-    payload.extend_from_slice(prev_proof);
-
-    #[allow(clippy::cast_possible_truncation)]
-    let curr_len = curr_proof.len() as u32;
-    payload.extend_from_slice(&curr_len.to_le_bytes());
-    payload.extend_from_slice(curr_proof);
+    push_len_prefixed(&mut payload, prev_proof);
+    push_len_prefixed(&mut payload, curr_proof);
 
     payload
 }
 
-/// Verify an Ed25519 signature over the canonical signing payload.
+/// Build the exact bytes the enclave signed for one change (RFC-0008).
+pub fn build_change_signing_message(
+    consent_id: &str,
+    account_id: &str,
+    change: &ChangeFields<'_>,
+) -> Vec<u8> {
+    let payload = build_signing_payload(
+        change.change_type,
+        change.id_hash,
+        change.content_hash,
+        change.prev_proof,
+        change.curr_proof,
+    );
+    let ctx = session_context(consent_id, account_id);
+    let mut body = Vec::with_capacity(ctx.len() + payload.len());
+    body.extend_from_slice(&ctx);
+    body.extend_from_slice(&payload);
+    tagged_message(TAG_SYNC_CHANGE, &body)
+}
+
+/// Verify a per-change Ed25519 signature.
 ///
-/// Reconstructs the payload from the given components and verifies the
-/// signature against the enclave's public key.  Returns `Ok(())` on
-/// success, or a descriptive error on failure.
-///
-/// # Arguments
-///
-/// * `change_type` — `1` for ADDED, `2` for MODIFIED, `3` for REMOVED.
-/// * `id_hash` — SHA-256 of the transaction ID.
-/// * `content_hash` — SHA-256 of the transaction content fields (or
-///   all zeros for REMOVED).
-/// * `prev_proof` / `curr_proof` — serialized commitment proofs.
-/// * `signature` — 64-byte Ed25519 signature from the stream.
-/// * `public_key` — 32-byte Ed25519 verifying key from the attestation.
+/// Reconstructs the session-bound signing message and verifies the
+/// signature against the enclave's public key. `consent_id` and
+/// `account_id` are the ones the verifier itself requested; a signature
+/// made for any other session fails.
 pub fn verify_change_signature(
-    change_type: u8,
-    id_hash: &[u8; 32],
-    content_hash: &[u8; 32],
-    prev_proof: &[u8],
-    curr_proof: &[u8],
+    consent_id: &str,
+    account_id: &str,
+    change: &ChangeFields<'_>,
+    signature: &[u8; 64],
+    public_key: &[u8; 32],
+) -> Result<(), SignatureVerificationError> {
+    let message = build_change_signing_message(consent_id, account_id, change);
+    verify_ed25519(&message, signature, public_key)
+}
+
+// ── CommitmentFields ────────────────────────────────────────────────────
+
+/// The wire fields of a `SyncCommitment` that `commitment_signature`
+/// covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitmentFields<'a> {
+    /// Root before this session's changes.
+    pub prev_commitment_root: &'a [u8],
+    /// Root after this session's changes.
+    pub commitment_root: &'a [u8],
+    /// Cursor the client resumes from.
+    pub next_cursor: &'a str,
+    /// Live transactions after this session.
+    pub transaction_count: u64,
+    /// `sync_timestamp.seconds`.
+    pub sync_timestamp_secs: i64,
+    /// Digest of the runtime manifest the enclave booted with.
+    pub rm_digest: &'a [u8; 32],
+}
+
+/// Build the exact bytes the enclave signed for a commitment (RFC-0008).
+pub fn build_commitment_signing_message(
+    consent_id: &str,
+    account_id: &str,
+    fields: &CommitmentFields<'_>,
+) -> Vec<u8> {
+    let ctx = session_context(consent_id, account_id);
+    let mut body = Vec::with_capacity(ctx.len() + 128);
+    body.extend_from_slice(&ctx);
+    push_len_prefixed(&mut body, fields.prev_commitment_root);
+    push_len_prefixed(&mut body, fields.commitment_root);
+    push_len_prefixed(&mut body, fields.next_cursor.as_bytes());
+    body.extend_from_slice(&fields.transaction_count.to_le_bytes());
+    body.extend_from_slice(&fields.sync_timestamp_secs.to_le_bytes());
+    body.extend_from_slice(fields.rm_digest);
+    tagged_message(TAG_SYNC_COMMITMENT, &body)
+}
+
+/// Verify the commitment signature of a `SyncCommitment`.
+pub fn verify_commitment_signature(
+    consent_id: &str,
+    account_id: &str,
+    fields: &CommitmentFields<'_>,
+    signature: &[u8; 64],
+    public_key: &[u8; 32],
+) -> Result<(), SignatureVerificationError> {
+    let message = build_commitment_signing_message(consent_id, account_id, fields);
+    verify_ed25519(&message, signature, public_key)
+}
+
+fn verify_ed25519(
+    message: &[u8],
     signature: &[u8; 64],
     public_key: &[u8; 32],
 ) -> Result<(), SignatureVerificationError> {
     let verifying_key = VerifyingKey::from_bytes(public_key)
         .map_err(|e| SignatureVerificationError::InvalidPublicKey(e.to_string()))?;
-
     let sig = Signature::from_bytes(signature);
-
-    let payload = build_signing_payload(change_type, id_hash, content_hash, prev_proof, curr_proof);
-
     verifying_key
-        .verify_strict(&payload, &sig)
+        .verify_strict(message, &sig)
         .map_err(|_| SignatureVerificationError::VerificationFailed)
 }
 
@@ -169,21 +250,29 @@ pub fn compute_content_hash(
 
 // ── C FFI ───────────────────────────────────────────────────────────────
 
-/// Verify an Ed25519 signature over the canonical signing payload (C FFI).
+/// Verify a per-change Ed25519 signature (C FFI).
+///
+/// `consent_id` / `account_id` are UTF-8 byte strings of the request the
+/// change was served for.
 ///
 /// # Returns
 ///
 /// * `1` — signature is valid.
-/// * `0` — signature is invalid or a null pointer was provided.
+/// * `0` — signature is invalid, a pointer was null, or an id was not UTF-8.
 ///
 /// # Safety
 ///
 /// All pointer parameters must point to valid, readable memory of the
 /// specified size.  `id_hash` must be 32 bytes, `content_hash` 32 bytes,
-/// `signature` 64 bytes, `public_key` 32 bytes.  Proof pointers must
-/// have at least the corresponding `_len` bytes.
+/// `signature` 64 bytes, `public_key` 32 bytes.  Length-qualified pointers
+/// must have at least the corresponding `_len` bytes.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)] // flat C ABI mirrors the wire fields
 pub unsafe extern "C" fn bdp_verify_change_signature(
+    consent_id: *const u8,
+    consent_id_len: usize,
+    account_id: *const u8,
+    account_id_len: usize,
     change_type: u8,
     id_hash: *const u8,
     content_hash: *const u8,
@@ -194,7 +283,9 @@ pub unsafe extern "C" fn bdp_verify_change_signature(
     signature: *const u8,
     public_key: *const u8,
 ) -> i32 {
-    if id_hash.is_null()
+    if consent_id.is_null()
+        || account_id.is_null()
+        || id_hash.is_null()
         || content_hash.is_null()
         || prev_proof.is_null()
         || curr_proof.is_null()
@@ -204,6 +295,14 @@ pub unsafe extern "C" fn bdp_verify_change_signature(
         return 0;
     }
 
+    let consent_id = unsafe { std::slice::from_raw_parts(consent_id, consent_id_len) };
+    let account_id = unsafe { std::slice::from_raw_parts(account_id, account_id_len) };
+    let (Ok(consent_id), Ok(account_id)) = (
+        std::str::from_utf8(consent_id),
+        std::str::from_utf8(account_id),
+    ) else {
+        return 0;
+    };
     let id_hash = unsafe { &*(id_hash as *const [u8; 32]) };
     let content_hash = unsafe { &*(content_hash as *const [u8; 32]) };
     let prev_proof = unsafe { std::slice::from_raw_parts(prev_proof, prev_proof_len) };
@@ -211,15 +310,90 @@ pub unsafe extern "C" fn bdp_verify_change_signature(
     let signature = unsafe { &*(signature as *const [u8; 64]) };
     let public_key = unsafe { &*(public_key as *const [u8; 32]) };
 
-    match verify_change_signature(
+    let change = ChangeFields {
         change_type,
         id_hash,
         content_hash,
         prev_proof,
         curr_proof,
-        signature,
-        public_key,
-    ) {
+    };
+    match verify_change_signature(consent_id, account_id, &change, signature, public_key) {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
+}
+
+/// Verify the commitment signature of a `SyncCommitment` (C FFI).
+///
+/// # Returns
+///
+/// * `1` — signature is valid.
+/// * `0` — signature is invalid, a pointer was null, or an id was not UTF-8.
+///
+/// # Safety
+///
+/// All pointer parameters must point to valid, readable memory of the
+/// specified size. `rm_digest` must be 32 bytes, `signature` 64 bytes,
+/// `public_key` 32 bytes. Length-qualified pointers must have at least the
+/// corresponding `_len` bytes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)] // flat C ABI mirrors the wire fields
+pub unsafe extern "C" fn bdp_verify_commitment_signature(
+    consent_id: *const u8,
+    consent_id_len: usize,
+    account_id: *const u8,
+    account_id_len: usize,
+    prev_commitment_root: *const u8,
+    prev_commitment_root_len: usize,
+    commitment_root: *const u8,
+    commitment_root_len: usize,
+    next_cursor: *const u8,
+    next_cursor_len: usize,
+    transaction_count: u64,
+    sync_timestamp_secs: i64,
+    rm_digest: *const u8,
+    signature: *const u8,
+    public_key: *const u8,
+) -> i32 {
+    if consent_id.is_null()
+        || account_id.is_null()
+        || prev_commitment_root.is_null()
+        || commitment_root.is_null()
+        || next_cursor.is_null()
+        || rm_digest.is_null()
+        || signature.is_null()
+        || public_key.is_null()
+    {
+        return 0;
+    }
+
+    let consent_id = unsafe { std::slice::from_raw_parts(consent_id, consent_id_len) };
+    let account_id = unsafe { std::slice::from_raw_parts(account_id, account_id_len) };
+    let next_cursor = unsafe { std::slice::from_raw_parts(next_cursor, next_cursor_len) };
+    let (Ok(consent_id), Ok(account_id), Ok(next_cursor)) = (
+        std::str::from_utf8(consent_id),
+        std::str::from_utf8(account_id),
+        std::str::from_utf8(next_cursor),
+    ) else {
+        return 0;
+    };
+    let prev_commitment_root =
+        unsafe { std::slice::from_raw_parts(prev_commitment_root, prev_commitment_root_len) };
+    let commitment_root =
+        unsafe { std::slice::from_raw_parts(commitment_root, commitment_root_len) };
+    let rm_digest = unsafe { &*(rm_digest as *const [u8; 32]) };
+    let signature = unsafe { &*(signature as *const [u8; 64]) };
+    let public_key = unsafe { &*(public_key as *const [u8; 32]) };
+
+    let fields = CommitmentFields {
+        prev_commitment_root,
+        commitment_root,
+        next_cursor,
+        transaction_count,
+        sync_timestamp_secs,
+        rm_digest,
+    };
+    match verify_commitment_signature(consent_id, account_id, &fields, signature, public_key) {
         Ok(()) => 1,
         Err(_) => 0,
     }
@@ -228,28 +402,12 @@ pub unsafe extern "C" fn bdp_verify_change_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
 
-    #[test]
-    fn test_build_signing_payload_deterministic() {
-        let id_hash = [0xAA; 32];
-        let content_hash = [0xBB; 32];
-        let prev_proof = vec![0x01; 16];
-        let curr_proof = vec![0x02; 16];
-
-        let p1 = build_signing_payload(1, &id_hash, &content_hash, &prev_proof, &curr_proof);
-        let p2 = build_signing_payload(1, &id_hash, &content_hash, &prev_proof, &curr_proof);
-        assert_eq!(p1, p2);
-    }
-
-    #[test]
-    fn test_build_signing_payload_starts_with_change_type() {
-        let id_hash = [0; 32];
-        let content_hash = [0; 32];
-
-        for ct in [1u8, 2, 3] {
-            let payload = build_signing_payload(ct, &id_hash, &content_hash, &[], &[]);
-            assert_eq!(payload[0], ct);
-        }
+    fn keypair() -> (SigningKey, [u8; 32]) {
+        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+        let public_key = signing_key.verifying_key().to_bytes();
+        (signing_key, public_key)
     }
 
     #[test]
@@ -277,39 +435,37 @@ mod tests {
     }
 
     #[test]
-    fn test_different_change_types_produce_different_payloads() {
+    fn test_change_signing_message_layout() {
         let id_hash = [0xAA; 32];
         let content_hash = [0xBB; 32];
-
-        let p1 = build_signing_payload(1, &id_hash, &content_hash, &[], &[]);
-        let p2 = build_signing_payload(2, &id_hash, &content_hash, &[], &[]);
-        let p3 = build_signing_payload(3, &id_hash, &content_hash, &[], &[]);
-
-        assert_ne!(p1, p2);
-        assert_ne!(p1, p3);
-        assert_ne!(p2, p3);
+        let change = ChangeFields {
+            change_type: 1,
+            id_hash: &id_hash,
+            content_hash: &content_hash,
+            prev_proof: &[],
+            curr_proof: &[0x22; 8],
+        };
+        let msg = build_change_signing_message("c", "a", &change);
+        assert_eq!(&msg[..14], b"bdp-enclave-v1");
+        assert_eq!(msg[14], 0x11);
+        assert_eq!(&msg[15..79], &session_context("c", "a"));
+        assert_eq!(
+            &msg[79..],
+            &build_signing_payload(1, &id_hash, &content_hash, &[], &[0x22; 8])[..]
+        );
     }
 
     #[test]
     fn test_compute_id_hash() {
         let hash = compute_id_hash("tx-001");
-        // SHA-256 of "tx-001" — deterministic
         let expected: [u8; 32] = Sha256::digest(b"tx-001").into();
         assert_eq!(hash, expected);
-    }
-
-    #[test]
-    fn test_compute_content_hash_deterministic() {
-        let h1 = compute_content_hash("tx-001", "BIC1", "Payment", 2, 978, 100, 0, 0, 0, true);
-        let h2 = compute_content_hash("tx-001", "BIC1", "Payment", 2, 978, 100, 0, 0, 0, true);
-        assert_eq!(h1, h2);
     }
 
     #[test]
     fn test_compute_content_hash_sensitive_to_all_fields() {
         let base = compute_content_hash("tx", "BIC", "Name", 2, 978, 100, 0, 1000, 2000, true);
 
-        // Change each field and verify the hash changes
         let tests = vec![
             compute_content_hash("tx2", "BIC", "Name", 2, 978, 100, 0, 1000, 2000, true),
             compute_content_hash("tx", "BIC2", "Name", 2, 978, 100, 0, 1000, 2000, true),
@@ -329,64 +485,222 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_change_signature_roundtrip() {
-        use ed25519_dalek::SigningKey;
-
-        // Generate a deterministic signing key
-        let seed = [42u8; 32];
-        let signing_key = SigningKey::from_bytes(&seed);
-        let public_key = signing_key.verifying_key().to_bytes();
-
+    fn test_verify_change_signature_roundtrip_and_session_binding() {
+        let (signing_key, public_key) = keypair();
         let id_hash = compute_id_hash("tx-001");
         let content_hash = [0xCC; 32];
-        let prev_proof = vec![0xAA; 16];
-        let curr_proof = vec![0xBB; 16];
+        let change = ChangeFields {
+            change_type: 1,
+            id_hash: &id_hash,
+            content_hash: &content_hash,
+            prev_proof: &[0xAA; 16],
+            curr_proof: &[0xBB; 16],
+        };
 
-        // Sign the payload
-        let payload = build_signing_payload(1, &id_hash, &content_hash, &prev_proof, &curr_proof);
-        use ed25519_dalek::Signer;
-        let signature = signing_key.sign(&payload);
+        let message = build_change_signing_message("consent-A", "account-1", &change);
+        let signature = signing_key.sign(&message).to_bytes();
 
-        // Verify should succeed
-        let result = verify_change_signature(
-            1,
-            &id_hash,
-            &content_hash,
-            &prev_proof,
-            &curr_proof,
-            &signature.to_bytes(),
-            &public_key,
-        );
-        assert!(result.is_ok());
+        assert!(verify_change_signature(
+            "consent-A",
+            "account-1",
+            &change,
+            &signature,
+            &public_key
+        )
+        .is_ok());
+
+        // The very same signed change is worthless in any other session.
+        assert!(verify_change_signature(
+            "consent-B",
+            "account-1",
+            &change,
+            &signature,
+            &public_key
+        )
+        .is_err());
+        assert!(verify_change_signature(
+            "consent-A",
+            "account-2",
+            &change,
+            &signature,
+            &public_key
+        )
+        .is_err());
+
+        // And a legacy (unbound, unprefixed) signature does not verify.
+        let legacy_payload =
+            build_signing_payload(1, &id_hash, &content_hash, &[0xAA; 16], &[0xBB; 16]);
+        let legacy_sig = signing_key.sign(&legacy_payload).to_bytes();
+        assert!(verify_change_signature(
+            "consent-A",
+            "account-1",
+            &change,
+            &legacy_sig,
+            &public_key
+        )
+        .is_err());
     }
 
     #[test]
-    fn test_verify_change_signature_rejects_tampered() {
-        use ed25519_dalek::SigningKey;
-
-        let seed = [42u8; 32];
-        let signing_key = SigningKey::from_bytes(&seed);
-        let public_key = signing_key.verifying_key().to_bytes();
-
+    fn test_verify_change_signature_rejects_tampered_change() {
+        let (signing_key, public_key) = keypair();
         let id_hash = compute_id_hash("tx-001");
         let content_hash = [0xCC; 32];
-        let prev_proof = vec![0xAA; 16];
-        let curr_proof = vec![0xBB; 16];
+        let change = ChangeFields {
+            change_type: 1,
+            id_hash: &id_hash,
+            content_hash: &content_hash,
+            prev_proof: &[0xAA; 16],
+            curr_proof: &[0xBB; 16],
+        };
+        let signature = signing_key
+            .sign(&build_change_signing_message("c", "a", &change))
+            .to_bytes();
 
-        let payload = build_signing_payload(1, &id_hash, &content_hash, &prev_proof, &curr_proof);
-        use ed25519_dalek::Signer;
-        let signature = signing_key.sign(&payload);
+        let tampered = ChangeFields {
+            change_type: 2,
+            ..change
+        };
+        assert!(verify_change_signature("c", "a", &tampered, &signature, &public_key).is_err());
+    }
 
-        // Tamper with change_type
-        let result = verify_change_signature(
-            2, // was 1
+    #[test]
+    fn test_verify_commitment_signature_roundtrip_and_tamper() {
+        let (signing_key, public_key) = keypair();
+        let rm = [0x5A; 32];
+        let fields = CommitmentFields {
+            prev_commitment_root: &[0x01; 48],
+            commitment_root: &[0x02; 48],
+            next_cursor: "cursor-7",
+            transaction_count: 7,
+            sync_timestamp_secs: 1_700_000_000,
+            rm_digest: &rm,
+        };
+        let signature = signing_key
+            .sign(&build_commitment_signing_message("c", "a", &fields))
+            .to_bytes();
+
+        assert!(verify_commitment_signature("c", "a", &fields, &signature, &public_key).is_ok());
+
+        // Each session-level fact is covered.
+        let variants = [
+            CommitmentFields {
+                next_cursor: "cursor-8",
+                ..fields
+            },
+            CommitmentFields {
+                transaction_count: 8,
+                ..fields
+            },
+            CommitmentFields {
+                sync_timestamp_secs: 1_700_000_001,
+                ..fields
+            },
+            CommitmentFields {
+                prev_commitment_root: &[0x03; 48],
+                ..fields
+            },
+            CommitmentFields {
+                commitment_root: &[0x03; 48],
+                ..fields
+            },
+            CommitmentFields {
+                rm_digest: &[0x00; 32],
+                ..fields
+            },
+        ];
+        for (i, v) in variants.iter().enumerate() {
+            assert!(
+                verify_commitment_signature("c", "a", v, &signature, &public_key).is_err(),
+                "variant {i} must fail"
+            );
+        }
+        assert!(verify_commitment_signature("c2", "a", &fields, &signature, &public_key).is_err());
+    }
+
+    /// The message layouts must match what the prover crate signs.
+    #[test]
+    fn test_messages_match_prover_crate() {
+        use bdp_sync_prover::identity::{
+            change_signing_message, commitment_signing_message, CommitmentPayload, SessionContext,
+        };
+
+        let id_hash = [0xAA; 32];
+        let content_hash = [0xBB; 32];
+        let change = ChangeFields {
+            change_type: 3,
+            id_hash: &id_hash,
+            content_hash: &content_hash,
+            prev_proof: &[0x01; 3],
+            curr_proof: &[0x02; 5],
+        };
+        let ctx = SessionContext::new("c", "a");
+        let payload = build_signing_payload(3, &id_hash, &content_hash, &[0x01; 3], &[0x02; 5]);
+        assert_eq!(
+            build_change_signing_message("c", "a", &change),
+            change_signing_message(&ctx, &payload)
+        );
+
+        let rm = [0x5A; 32];
+        let fields = CommitmentFields {
+            prev_commitment_root: &[0x01; 48],
+            commitment_root: &[0x02; 48],
+            next_cursor: "cursor-7",
+            transaction_count: 7,
+            sync_timestamp_secs: -1,
+            rm_digest: &rm,
+        };
+        assert_eq!(
+            build_commitment_signing_message("c", "a", &fields),
+            commitment_signing_message(
+                &ctx,
+                &CommitmentPayload {
+                    prev_commitment_root: &[0x01; 48],
+                    commitment_root: &[0x02; 48],
+                    next_cursor: "cursor-7",
+                    transaction_count: 7,
+                    sync_timestamp_secs: -1,
+                    rm_digest: &rm,
+                }
+            )
+        );
+    }
+
+    /// End to end against the real development enclave.
+    #[test]
+    fn test_local_enclave_signatures_verify() {
+        use bdp_sync_prover::enclave::EnclaveOperations;
+        use bdp_sync_prover::identity::SigningTag;
+        use bdp_sync_prover_local::LocalEnclave;
+
+        let rm = [0x5A; 32];
+        let enclave = LocalEnclave::new([9u8; 32].into(), rm).expect("enclave");
+        let pk = enclave.public_key();
+
+        let id_hash = compute_id_hash("tx-9");
+        let content_hash = [0x77; 32];
+        let change = ChangeFields {
+            change_type: 1,
+            id_hash: &id_hash,
+            content_hash: &content_hash,
+            prev_proof: &[],
+            curr_proof: &[0xBB; 16],
+        };
+        // The prover frames as ctx ‖ payload under SYNC_CHANGE.
+        let mut body = session_context("c", "a").to_vec();
+        body.extend_from_slice(&build_signing_payload(
+            1,
             &id_hash,
             &content_hash,
-            &prev_proof,
-            &curr_proof,
-            &signature.to_bytes(),
-            &public_key,
-        );
-        assert!(result.is_err());
+            &[],
+            &[0xBB; 16],
+        ));
+        let sig: [u8; 64] = enclave
+            .sign_tagged(SigningTag::SyncChange, &body)
+            .expect("sign")
+            .try_into()
+            .expect("64 bytes");
+        assert!(verify_change_signature("c", "a", &change, &sig, &pk).is_ok());
+        assert!(verify_change_signature("other", "a", &change, &sig, &pk).is_err());
     }
 }

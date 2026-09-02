@@ -220,7 +220,7 @@ impl Default for EnclaveVerifierRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attestation::EnclaveType;
+    use crate::attestation::{EnclaveType, PolicyFlags};
 
     /// Stub verifier that always succeeds.
     struct AcceptAllVerifier;
@@ -266,7 +266,10 @@ mod tests {
             },
             report: vec![],
             measurement: [0xAA; 32],
+            platform_tcb: vec![],
+            policy_bits: PolicyFlags::LOCAL_DEVELOPMENT,
             report_data: [0u8; 64],
+            cert_chain: vec![],
         }
     }
 

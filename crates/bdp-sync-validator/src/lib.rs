@@ -1,14 +1,16 @@
-//! Sync validation library (RFC-0003, RFC-0004).
+//! Sync validation library (RFC-0003, RFC-0004, RFC-0008).
 //!
-//! Provides standalone verification of the three cryptographic artifacts
+//! Provides standalone verification of the cryptographic artifacts
 //! produced by the sync pipeline:
 //!
 //! - **Commitment proofs** — Verkle tree KZG proofs proving that a key
 //!   maps to a value (or is absent) under a given root.
 //! - **Per-change signatures** — Ed25519 signatures binding each change
-//!   to the enclave's attestation identity.
-//! - **Attestation reports** — TEE attestation documents binding the
-//!   commitment root and Ed25519 public key to the enclave measurement.
+//!   to the enclave identity and to the sync session it was served in.
+//! - **Commitment signatures** — the enclave's signature over the
+//!   session-level facts of the final `SyncCommitment`.
+//! - **Attestation reports** — the enclave's boot IDENTITY report binding
+//!   its Ed25519 public key and runtime-manifest digest to the measurement.
 //!
 //! The crate is designed for dual use:
 //!
@@ -19,14 +21,17 @@
 #![allow(unsafe_code)] // C FFI boundary (cdylib) requires unsafe + #[no_mangle]
 
 pub mod attestation;
+pub mod domain;
 pub mod error;
 pub mod signature;
 
 // Re-export key public types and functions for convenience.
-pub use attestation::{verify_local_attestation, verify_report_data_binding};
+pub use attestation::{identity_report_data, verify_identity_binding, verify_local_attestation};
 pub use error::{AttestationVerificationError, SignatureVerificationError};
 pub use signature::{
-    build_signing_payload, compute_content_hash, compute_id_hash, verify_change_signature,
+    build_change_signing_message, build_commitment_signing_message, build_signing_payload,
+    compute_content_hash, compute_id_hash, verify_change_signature, verify_commitment_signature,
+    ChangeFields, CommitmentFields,
 };
 
 // ── Commitment proof verification ───────────────────────────────────────

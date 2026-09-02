@@ -23,20 +23,17 @@ pub enum SignatureVerificationError {
 /// Errors produced during attestation report verification.
 #[derive(Debug, thiserror::Error)]
 pub enum AttestationVerificationError {
-    /// SHA-256(commitment_root) does not match report_data[0..32].
+    /// `report_data` is not the IDENTITY binding of the presented
+    /// `enclave_public_key` and `rm_digest` (RFC-0008).
     #[error(
-        "Root hash mismatch: expected {}, actual {}",
+        "Identity binding mismatch: expected report_data {}, actual {}",
         hex::encode(.expected),
         hex::encode(.actual),
     )]
-    RootHashMismatch {
-        expected: [u8; 32],
-        actual: [u8; 32],
+    IdentityBindingMismatch {
+        expected: [u8; 64],
+        actual: [u8; 64],
     },
-
-    /// enclave_public_key does not match report_data[32..64].
-    #[error("Public key does not match report_data[32..64]")]
-    PublicKeyMismatch,
 
     /// Measurement does not match expected value for the enclave version.
     #[error(

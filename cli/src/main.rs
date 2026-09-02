@@ -47,8 +47,8 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    compute_content_hash, compute_id_hash, verify_change_signature, verify_local_attestation,
-    verify_report_data_binding,
+    compute_content_hash, compute_id_hash, verify_change_signature, verify_commitment_signature,
+    verify_identity_binding, verify_local_attestation, ChangeFields, CommitmentFields,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -521,8 +521,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     eprintln!();
 
     let req = ListTransactionsRequest {
-        consent_id: consent_id.into(),
-        account_id: account_id.into(),
+        consent_id: consent_id.clone().into(),
+        account_id: account_id.clone().into(),
         after: Some(after),
         end_timestamp: Some(Timestamp {
             seconds: end,
@@ -560,6 +560,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     // Attestation data (populated when SyncCommitment arrives).
     let mut enclave_public_key: Option<[u8; 32]> = None;
+    let mut rm_digest: Option<[u8; 32]> = None;
+    let mut commitment_signature: Option<[u8; 64]> = None;
+    let mut sync_timestamp_secs: Option<i64> = None;
     let mut attestation_report: Option<Vec<u8>> = None;
     let mut attestation_measurement: Option<[u8; 32]> = None;
     let mut attestation_report_data: Option<[u8; 64]> = None;
@@ -741,6 +744,22 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         enclave_public_key = Some(pk);
                     }
 
+                    // Extract the identity binding inputs and the commitment
+                    // signature (RFC-0008).
+                    let rm_bytes: &[u8] = commitment.rm_digest.as_ref();
+                    if rm_bytes.len() == 32 {
+                        let mut rm = [0u8; 32];
+                        rm.copy_from_slice(rm_bytes);
+                        rm_digest = Some(rm);
+                    }
+                    let cs_bytes: &[u8] = commitment.commitment_signature.as_ref();
+                    if cs_bytes.len() == 64 {
+                        let mut cs = [0u8; 64];
+                        cs.copy_from_slice(cs_bytes);
+                        commitment_signature = Some(cs);
+                    }
+                    sync_timestamp_secs = commitment.sync_timestamp.as_ref().map(|t| t.seconds);
+
                     // Extract attestation fields.
                     if let Some(att) = commitment.attestation.as_ref() {
                         attestation_report = Some(att.report.to_vec());
@@ -788,11 +807,15 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             let ok = if sig.len() == 64 {
                 let sig_arr: &[u8; 64] = sig.try_into().expect("length checked");
                 verify_change_signature(
-                    bc.change_type,
-                    &bc.id_hash,
-                    &bc.content_hash,
-                    &bc.prev_proof,
-                    &bc.curr_proof,
+                    &consent_id,
+                    &account_id,
+                    &ChangeFields {
+                        change_type: bc.change_type,
+                        id_hash: &bc.id_hash,
+                        content_hash: &bc.content_hash,
+                        prev_proof: &bc.prev_proof,
+                        curr_proof: &bc.curr_proof,
+                    },
                     sig_arr,
                     pubkey,
                 )
@@ -872,7 +895,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     if enclave_public_key.is_some() || attestation_report_data.is_some() {
         eprintln!();
-        eprintln!("--- Verification (RFC-0004) ---");
+        eprintln!("--- Verification (RFC-0004 / RFC-0008) ---");
 
         // Signature summary.
         let verified = sig_results.iter().filter(|v| **v).count();
@@ -883,17 +906,54 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             eprintln!("  Signatures:     {verified}/{total} verified \u{2717}");
         }
 
-        // Report-data binding.
-        if let (Some(ref rd), Some(ref pk)) = (&attestation_report_data, &enclave_public_key) {
-            match verify_report_data_binding(&commitment_root, pk, rd) {
+        // Commitment signature over the session-level facts.
+        match (
+            &enclave_public_key,
+            &rm_digest,
+            &commitment_signature,
+            sync_timestamp_secs,
+        ) {
+            (Some(pk), Some(rm), Some(cs), Some(ts)) => {
+                let fields = CommitmentFields {
+                    prev_commitment_root: &prev_commitment_root,
+                    commitment_root: &commitment_root,
+                    next_cursor: &next_cursor,
+                    transaction_count: commitment_tx_count,
+                    sync_timestamp_secs: ts,
+                    rm_digest: rm,
+                };
+                match verify_commitment_signature(&consent_id, &account_id, &fields, cs, pk) {
+                    Ok(()) => eprintln!(
+                        "  Commitment sig: roots + cursor + count + time verified \u{2713}"
+                    ),
+                    Err(e) => eprintln!("  Commitment sig: FAILED \u{2717} ({e})"),
+                }
+            }
+            _ => eprintln!("  Commitment sig: not available"),
+        }
+
+        // Identity binding: report_data = SHA-512(DST ‖ 0x01 ‖ pk ‖ rm_digest).
+        if let (Some(ref rd), Some(ref pk), Some(ref rm)) =
+            (&attestation_report_data, &enclave_public_key, &rm_digest)
+        {
+            match verify_identity_binding(pk, rm, rd) {
                 Ok(()) => {
                     report_data_ok = true;
-                    eprintln!("  Report data:    root + pubkey binding verified \u{2713}");
+                    eprintln!(
+                        "  Identity:       pubkey + manifest digest binding verified \u{2713}"
+                    );
                 }
-                Err(e) => eprintln!("  Report data:    FAILED \u{2717} ({e})"),
+                Err(e) => eprintln!("  Identity:       FAILED \u{2717} ({e})"),
+            }
+            if rm.iter().all(|b| *b == 0) {
+                eprintln!(
+                    "  Manifest:       none bound (rm_digest is zero) — data source undisclosed"
+                );
+            } else {
+                eprintln!("  Manifest:       rm_digest {}", hex::encode(rm));
             }
         } else {
-            eprintln!("  Report data:    not available");
+            eprintln!("  Identity:       not available");
         }
 
         // Platform-specific attestation verification.
@@ -903,6 +963,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             Some(ref rd),
             Some(ref version),
             Some(ref pk),
+            Some(ref rm),
             Some(platform),
         ) = (
             &attestation_report,
@@ -910,19 +971,13 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             &attestation_report_data,
             &attestation_enclave_type_version,
             &enclave_public_key,
+            &rm_digest,
             attestation_platform,
         ) {
             let enclave_label = attestation_enclave_type_id.as_deref().unwrap_or("unknown");
 
             if platform == ProtoTeePlatform::TEE_PLATFORM_LOCAL {
-                match verify_local_attestation(
-                    report_bytes,
-                    meas,
-                    rd,
-                    version,
-                    &commitment_root,
-                    pk,
-                ) {
+                match verify_local_attestation(report_bytes, meas, rd, version, pk, rm) {
                     Ok(()) => {
                         attestation_ok = true;
                         eprintln!("  Attestation:    Local TEE COSE_Sign1 verified \u{2713}");

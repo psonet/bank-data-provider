@@ -143,9 +143,21 @@ message TransactionChange {
   // Proof of the key's state *after* this change (RFC-0003).
   CommitmentProof curr_proof = 4;
 
-  // Ed25519 signature over the canonical signing payload (RFC-0004).
-  // Binds this change to the enclave's attestation identity.
-  // Verifiable with the enclave_public_key from the SyncCommitment.
+  // Ed25519 signature binding this change to the enclave identity AND to
+  // the sync session it was served in (RFC-0004, RFC-0008 tag
+  // SYNC_CHANGE = 0x11). The signed bytes are:
+  //
+  //   "bdp-enclave-v1" || 0x11
+  //     || SHA-256(consent_id) || SHA-256(account_id)      (of the request)
+  //     || change_type (1 byte: 1=ADDED, 2=MODIFIED, 3=REMOVED)
+  //     || id_hash (32) || content_hash (32; zeros for REMOVED)
+  //     || u32le(len) || prev_proof.proof_data
+  //     || u32le(len) || curr_proof.proof_data
+  //
+  // Verifiable with the enclave_public_key from the SyncCommitment. A
+  // signature lifted from another consent, account or session does not
+  // verify. RFC-0008 changed these bytes: before, only the change and its
+  // proofs were signed, without prefix or session binding.
   bytes signature = 5;
 
   // The transaction's cross-SRA deduplication fingerprint: the 32-byte

@@ -669,7 +669,7 @@ async fn run_server<CS, SS, SSS>(
 
     // 5. Wrap with TEE attestation + per-change signing (RFC-0004)
     // Refuses the all-zero key unless `tee.allow_insecure_sealing_key` is set.
-    let enclave = Arc::new(LocalEnclave::from_config(&config.tee).expect("tee config"));
+    let enclave = Arc::new(LocalEnclave::from_config(&config.tee, NO_RUNTIME_MANIFEST).expect("tee config"));
     let prover_pipeline = Arc::new(
         TransactionSyncProver::new(fingerprint_pipeline, enclave)
     );
@@ -729,7 +729,7 @@ async fn run_server<CS, SSS>(
     );
 
     // Refuses the all-zero key unless `tee.allow_insecure_sealing_key` is set.
-    let enclave = Arc::new(LocalEnclave::from_config(&config.tee).expect("tee config"));
+    let enclave = Arc::new(LocalEnclave::from_config(&config.tee, NO_RUNTIME_MANIFEST).expect("tee config"));
     let prover_pipeline = Arc::new(
         TransactionSyncProver::new(fingerprint_pipeline, enclave)
     );

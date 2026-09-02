@@ -1,34 +1,39 @@
-//! TEE prover pipeline stage (RFC-0004).
+//! TEE prover pipeline stage (RFC-0004, RFC-0008).
 //!
 //! Wraps any `TransactionSyncIntegration<Change = CommitmentChange<TransactionChange>>`
 //! and enriches the pipeline with:
 //!
 //! 1. **Per-change Ed25519 signatures** — each proved change is signed
-//!    with the enclave's deterministic signing key.
-//! 2. **Attestation generation** — on the final batch, a TEE attestation
-//!    report is produced binding the commitment root and public key to
-//!    the enclave measurement.
+//!    under [`SigningTag::SyncChange`], bound to the sync session's
+//!    `(consent_id, account_id)` so it cannot be replayed elsewhere.
+//! 2. **The commitment signature** — on the final batch, the session-level
+//!    facts (roots, cursor, count, timestamp, manifest digest) are signed
+//!    under [`SigningTag::SyncCommitment`].
+//! 3. **The boot identity** — the enclave's one-per-boot IDENTITY report
+//!    and the manifest digest it binds are attached to the summary.
 //!
 //! The prover is a separate pipeline stage so that commitment proof
 //! generation (pure crypto, no hardware dependency) stays decoupled from
-//! TEE attestation (hardware-bound, enclave lifecycle, remote attestation).
+//! TEE identity (hardware-bound, enclave lifecycle, remote attestation).
 
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
-use sha2::{Digest, Sha256};
 use tracing::info;
 
 use bdp_integration::error::DomainError;
-use bdp_integration::transaction::TransactionChange;
 use bdp_integration::{BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration};
 use bdp_metrics::{Metrics, OutcomeLabel};
-use bdp_sync_commitment::{BatchCommitment, CommitmentChange};
+use bdp_sync_commitment::BatchCommitment;
 
-use crate::attestation::{AttestationReport, AttestedBatchCommitment, EnclaveType, TeePlatform};
-use crate::enclave::{EnclaveError, EnclaveOperations};
+use crate::attestation::AttestedBatchCommitment;
+use crate::enclave::EnclaveOperations;
+use crate::identity::{
+    change_signing_message, commitment_signing_message, CommitmentPayload, SessionContext,
+    SigningTag,
+};
 use crate::signing::{signing_payload, ProvedChange, SignedChange};
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
@@ -37,9 +42,8 @@ use crate::signing::{signing_payload, ProvedChange, SignedChange};
 ///
 /// Sits between `TransactionSyncCommitment`
 /// (which produces `CommitmentChange<TransactionChange>`) and the
-/// orchestration layer.  Signs each proved change with the enclave's
-/// Ed25519 key and generates a TEE attestation report at sync
-/// completion.
+/// orchestration layer. Signs each proved change under the session
+/// context and signs the commitment at sync completion.
 ///
 /// # Type Parameters
 ///
@@ -47,7 +51,7 @@ use crate::signing::{signing_payload, ProvedChange, SignedChange};
 ///   `CommitmentChange<TransactionChange>` via [`ProvedChange`] (the
 ///   commitment stage itself, or any stage wrapping it) and
 ///   `BatchCommitment<R>` as the summary.
-/// - `E`: The enclave implementation providing signing and attestation.
+/// - `E`: The enclave implementation providing signing and identity.
 pub struct TransactionSyncProver<B, E> {
     inner: Arc<B>,
     enclave: Arc<E>,
@@ -88,18 +92,24 @@ where
             .load_changes(consent_id, account_id, consent_token, options)
             .await?;
 
-        // Sign each proved change with the enclave's Ed25519 key.  The payload
-        // covers the commitment change only, so a stage between the commitment
-        // stage and this one cannot move a signature.
+        // Every signature of this call is bound to the session it belongs to
+        // (design OQ-S2): a change signed for one consent/account verifies for
+        // no other.
+        let ctx = SessionContext::new(consent_id, account_id);
+
+        // Sign each proved change. The payload covers the commitment change
+        // only, so a stage between the commitment stage and this one cannot
+        // move a signature.
         let signed_changes: Vec<SignedChange<C>> = batch
             .changes
             .into_iter()
             .map(|change| {
                 let sig_start = Instant::now();
                 let payload = signing_payload(change.commitment_change());
+                let message = change_signing_message(&ctx, &payload);
                 let signature = self
                     .enclave
-                    .sign(&payload)
+                    .sign(&message)
                     .map_err(|e| DomainError::Internal {
                         message: format!("enclave signing: {e}"),
                     })?;
@@ -117,44 +127,37 @@ where
                 state: BatchLoadingState::HasMore(next_bi),
             }),
             BatchLoadingState::Finished(summary) => {
-                // Build report_data: [SHA-256(commitment_root) | public_key]
-                let attestation_start = Instant::now();
-                let mut report_data = [0u8; 64];
-                let root_hash: [u8; 32] = Sha256::digest(summary.commitment_root.as_ref()).into();
-                report_data[..32].copy_from_slice(&root_hash);
-                report_data[32..64].copy_from_slice(&self.enclave.public_key());
-
-                let attestation = match self.enclave.generate_attestation(&report_data) {
-                    Ok(att) => {
-                        self.metrics
-                            .prover_attestation_duration_seconds
-                            .observe(attestation_start.elapsed().as_secs_f64());
-                        self.metrics
-                            .prover_attestations_total
-                            .get_or_create(&OutcomeLabel {
-                                outcome: "success".to_string(),
-                            })
-                            .inc();
-                        att
-                    }
-                    Err(e) => {
-                        self.metrics
-                            .prover_attestation_duration_seconds
-                            .observe(attestation_start.elapsed().as_secs_f64());
-                        self.metrics
-                            .prover_attestations_total
-                            .get_or_create(&OutcomeLabel {
-                                outcome: "failure".to_string(),
-                            })
-                            .inc();
-                        return Err(DomainError::Internal {
-                            message: format!("attestation generation: {e}"),
-                        });
-                    }
-                };
-
+                let attest_start = Instant::now();
                 let enclave_public_key = self.enclave.public_key();
+                let rm_digest = *self.enclave.rm_digest();
                 let sync_timestamp = Utc::now();
+
+                // Sign the session-level facts that RFC-0004 left unsigned.
+                let payload = CommitmentPayload {
+                    prev_commitment_root: summary.prev_commitment_root.as_ref(),
+                    commitment_root: summary.commitment_root.as_ref(),
+                    next_cursor: &summary.next_cursor,
+                    transaction_count: summary.transaction_count,
+                    sync_timestamp_secs: sync_timestamp.timestamp(),
+                    rm_digest: &rm_digest,
+                };
+                let message = commitment_signing_message(&ctx, &payload);
+                let signed = self.enclave.sign(&message);
+                self.metrics
+                    .prover_attestation_duration_seconds
+                    .observe(attest_start.elapsed().as_secs_f64());
+                let outcome = if signed.is_ok() { "success" } else { "failure" };
+                self.metrics
+                    .prover_attestations_total
+                    .get_or_create(&OutcomeLabel {
+                        outcome: outcome.to_string(),
+                    })
+                    .inc();
+                let commitment_signature = signed.map_err(|e| DomainError::Internal {
+                    message: format!("commitment signing ({:?}): {e}", SigningTag::SyncCommitment),
+                })?;
+
+                let attestation = self.enclave.identity_report().clone();
 
                 info!(
                     consent_id,
@@ -162,14 +165,17 @@ where
                     platform = ?attestation.platform,
                     enclave_type = %attestation.enclave_type,
                     enclave_public_key = hex::encode(enclave_public_key),
-                    "Attestation report generated",
+                    rm_digest = hex::encode(rm_digest),
+                    "Attested sync commitment produced",
                 );
 
                 let attested_summary = AttestedBatchCommitment {
                     batch: summary,
                     attestation,
                     enclave_public_key,
+                    rm_digest,
                     sync_timestamp,
+                    commitment_signature,
                 };
 
                 Ok(ChangeBatch {
@@ -195,6 +201,10 @@ mod tests {
     use bdp_metrics::{Metrics, OutcomeLabel};
     use bdp_sync_commitment::{CommitmentChange, CommitmentProof};
     use chrono::Utc;
+
+    use crate::attestation::{AttestationReport, EnclaveType, PolicyFlags, TeePlatform};
+    use crate::enclave::EnclaveError;
+    use crate::identity::{identity_report_data, DOMAIN_SEPARATOR};
 
     // ── Test fixtures ──────────────────────────────────────────────────
 
@@ -247,48 +257,66 @@ mod tests {
     /// Mock enclave that records signed messages and returns fixed values.
     struct MockEnclave {
         public_key: [u8; 32],
+        rm_digest: [u8; 32],
+        identity: AttestationReport,
         should_fail_sign: bool,
-        should_fail_attestation: bool,
+        signed_messages: Mutex<Vec<Vec<u8>>>,
     }
 
     impl MockEnclave {
         fn new() -> Self {
+            let public_key = [0x42; 32];
+            let rm_digest = [0x07; 32];
             Self {
-                public_key: [0x42; 32],
+                public_key,
+                rm_digest,
+                identity: AttestationReport {
+                    platform: TeePlatform::Local,
+                    enclave_type: EnclaveType {
+                        id: "test-enclave".into(),
+                        version: "0.1.0".into(),
+                    },
+                    report: vec![0xDE, 0xAD],
+                    measurement: [0xAA; 32],
+                    platform_tcb: vec![],
+                    policy_bits: PolicyFlags::LOCAL_DEVELOPMENT,
+                    report_data: identity_report_data(&public_key, &rm_digest),
+                    cert_chain: vec![],
+                },
                 should_fail_sign: false,
-                should_fail_attestation: false,
+                signed_messages: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                should_fail_sign: true,
+                ..Self::new()
             }
         }
     }
 
     impl EnclaveOperations for MockEnclave {
         fn enclave_type(&self) -> EnclaveType {
-            EnclaveType {
-                id: "test-enclave".into(),
-                version: "0.1.0".into(),
-            }
+            self.identity.enclave_type.clone()
         }
 
-        fn generate_attestation(
-            &self,
-            report_data: &[u8; 64],
-        ) -> Result<AttestationReport, EnclaveError> {
-            if self.should_fail_attestation {
-                return Err(EnclaveError::Attestation("test failure".into()));
-            }
-            Ok(AttestationReport {
-                platform: TeePlatform::Local,
-                enclave_type: self.enclave_type(),
-                report: vec![0xDE, 0xAD],
-                measurement: [0xAA; 32],
-                report_data: *report_data,
-            })
+        fn identity_report(&self) -> &AttestationReport {
+            &self.identity
+        }
+
+        fn rm_digest(&self) -> &[u8; 32] {
+            &self.rm_digest
         }
 
         fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveError> {
             if self.should_fail_sign {
                 return Err(EnclaveError::Signing("test failure".into()));
             }
+            self.signed_messages
+                .lock()
+                .expect("lock poisoned")
+                .push(message.to_vec());
             // Return a deterministic "signature" based on message length.
             let mut sig = vec![0u8; 64];
             sig[0] = (message.len() & 0xFF) as u8;
@@ -337,6 +365,22 @@ mod tests {
         }
     }
 
+    fn finished_batch(
+        changes: Vec<CommitmentChange<TransactionChange>>,
+        root: Vec<u8>,
+    ) -> ChangeBatch<CommitmentChange<TransactionChange>, TestBatchInfo, BatchCommitment<Vec<u8>>>
+    {
+        ChangeBatch {
+            changes,
+            state: BatchLoadingState::Finished(BatchCommitment {
+                next_cursor: "cursor-out".into(),
+                commitment_root: root,
+                prev_commitment_root: vec![0x00; 48],
+                transaction_count: 1,
+            }),
+        }
+    }
+
     // ── Tests ──────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -374,21 +418,46 @@ mod tests {
         }
     }
 
+    /// The signed bytes are `DST ‖ 0x11 ‖ ctx ‖ payload` — bound to the
+    /// session, not just the change (design OQ-S2, P0-4).
     #[tokio::test]
-    async fn test_finished_generates_attestation() {
-        let changes = vec![make_commitment_change("tx-1")];
-        let commitment_root = vec![0x11; 48]; // Simulated KZG root
-
+    async fn test_change_signatures_are_session_bound() {
+        let change = make_commitment_change("tx-1");
+        let expected_payload = signing_payload(&change);
         let mock_inner = Arc::new(MockInner {
             batch: Mutex::new(Some(ChangeBatch {
-                changes,
-                state: BatchLoadingState::Finished(BatchCommitment {
-                    next_cursor: "cursor-out".into(),
-                    commitment_root: commitment_root.clone(),
-                    prev_commitment_root: vec![0x00; 48],
-                    transaction_count: 1,
-                }),
+                changes: vec![change],
+                state: BatchLoadingState::HasMore(TestBatchInfo),
             })),
+        });
+        let enclave = Arc::new(MockEnclave::new());
+        let prover =
+            TransactionSyncProver::new(mock_inner, Arc::clone(&enclave), Arc::new(Metrics::new()));
+
+        prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await
+            .expect("load_changes should succeed");
+
+        let signed = enclave.signed_messages.lock().expect("lock");
+        assert_eq!(signed.len(), 1);
+        let ctx = SessionContext::new("consent-1", "account-1");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(DOMAIN_SEPARATOR);
+        expected.push(0x11);
+        expected.extend_from_slice(ctx.as_bytes());
+        expected.extend_from_slice(&expected_payload);
+        assert_eq!(signed[0], expected);
+    }
+
+    #[tokio::test]
+    async fn test_finished_attaches_identity_and_commitment_signature() {
+        let commitment_root = vec![0x11; 48]; // Simulated KZG root
+        let mock_inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(finished_batch(
+                vec![make_commitment_change("tx-1")],
+                commitment_root.clone(),
+            ))),
         });
 
         let enclave = Arc::new(MockEnclave::new());
@@ -405,22 +474,32 @@ mod tests {
             _ => panic!("expected Finished state"),
         };
 
-        // Verify attestation was generated
-        assert_eq!(summary.attestation.platform, TeePlatform::Local);
+        // The boot identity report travels unchanged.
+        assert_eq!(summary.attestation, enclave.identity);
         assert_eq!(summary.enclave_public_key, [0x42; 32]);
+        assert_eq!(summary.rm_digest, [0x07; 32]);
+        assert_eq!(
+            summary.attestation.report_data,
+            identity_report_data(&[0x42; 32], &[0x07; 32]),
+        );
 
-        // Verify report_data layout: [SHA-256(root) | public_key]
-        let expected_root_hash: [u8; 32] = Sha256::digest(&commitment_root).into();
-        assert_eq!(
-            &summary.attestation.report_data[..32],
-            &expected_root_hash,
-            "first 32 bytes of report_data must be SHA-256(commitment_root)"
+        // The commitment signature covers exactly the session facts.
+        let signed = enclave.signed_messages.lock().expect("lock");
+        let commitment_msg = signed.last().expect("commitment signed last");
+        let ctx = SessionContext::new("consent-1", "account-1");
+        let expected = commitment_signing_message(
+            &ctx,
+            &CommitmentPayload {
+                prev_commitment_root: &[0x00; 48],
+                commitment_root: &commitment_root,
+                next_cursor: "cursor-out",
+                transaction_count: 1,
+                sync_timestamp_secs: summary.sync_timestamp.timestamp(),
+                rm_digest: &[0x07; 32],
+            },
         );
-        assert_eq!(
-            &summary.attestation.report_data[32..64],
-            &[0x42; 32],
-            "last 32 bytes of report_data must be the enclave public key"
-        );
+        assert_eq!(commitment_msg, &expected);
+        assert_eq!(summary.commitment_signature.len(), 64);
 
         // Verify inner commitment data is preserved
         assert_eq!(summary.batch.next_cursor, "cursor-out");
@@ -429,20 +508,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_signing_failure_propagates_as_domain_error() {
-        let changes = vec![make_commitment_change("tx-1")];
-
         let mock_inner = Arc::new(MockInner {
             batch: Mutex::new(Some(ChangeBatch {
-                changes,
+                changes: vec![make_commitment_change("tx-1")],
                 state: BatchLoadingState::HasMore(TestBatchInfo),
             })),
         });
 
-        let enclave = Arc::new(MockEnclave {
-            should_fail_sign: true,
-            ..MockEnclave::new()
-        });
-
+        let enclave = Arc::new(MockEnclave::failing());
         let metrics = Arc::new(Metrics::new());
         let prover = TransactionSyncProver::new(mock_inner, enclave, metrics);
 
@@ -464,44 +537,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_attestation_failure_propagates_as_domain_error() {
-        let changes = vec![make_commitment_change("tx-1")];
-
+    async fn test_commitment_signing_failure_propagates_as_domain_error() {
+        // No changes, so the only signing call is the commitment one.
         let mock_inner = Arc::new(MockInner {
-            batch: Mutex::new(Some(ChangeBatch {
-                changes,
-                state: BatchLoadingState::Finished(BatchCommitment {
-                    next_cursor: "cursor-out".into(),
-                    commitment_root: vec![0x11; 48],
-                    prev_commitment_root: vec![0x00; 48],
-                    transaction_count: 1,
-                }),
-            })),
+            batch: Mutex::new(Some(finished_batch(vec![], vec![0x11; 48]))),
         });
 
-        let enclave = Arc::new(MockEnclave {
-            should_fail_attestation: true,
-            ..MockEnclave::new()
-        });
-
+        let enclave = Arc::new(MockEnclave::failing());
         let metrics = Arc::new(Metrics::new());
-        let prover = TransactionSyncProver::new(mock_inner, enclave, metrics);
+        let prover = TransactionSyncProver::new(mock_inner, enclave, Arc::clone(&metrics));
 
         let result = prover
             .load_changes("consent-1", "account-1", "token", make_options())
             .await;
 
-        assert!(result.is_err(), "should fail when attestation fails");
-        let err = result.unwrap_err();
+        let err = result.expect_err("should fail when commitment signing fails");
         match err {
             DomainError::Internal { message } => {
                 assert!(
-                    message.contains("attestation generation"),
-                    "error should mention attestation, got: {message}"
+                    message.contains("commitment signing"),
+                    "error should mention commitment signing, got: {message}"
                 );
             }
             other => panic!("expected DomainError::Internal, got: {other:?}"),
         }
+        let failures = metrics
+            .prover_attestations_total
+            .get_or_create(&OutcomeLabel {
+                outcome: "failure".to_string(),
+            })
+            .get();
+        assert_eq!(failures, 1);
     }
 
     #[tokio::test]
@@ -531,20 +597,15 @@ mod tests {
     // ── Metrics-specific tests ──────────────────────────────────────────
 
     /// After `load_changes` signs one `CommitmentChange`, `prover_signatures_total`
-    /// must be 1.
+    /// must be 1 — the commitment signature is counted separately.
     #[tokio::test]
     async fn test_prover_metrics_signatures_total_incremented() {
         let metrics = Arc::new(Metrics::new());
         let inner = Arc::new(MockInner {
-            batch: Mutex::new(Some(ChangeBatch {
-                changes: vec![make_commitment_change("tx-1")],
-                state: BatchLoadingState::Finished(BatchCommitment {
-                    next_cursor: "cursor-1".to_string(),
-                    commitment_root: vec![0u8; 32],
-                    prev_commitment_root: vec![0u8; 32],
-                    transaction_count: 1,
-                }),
-            })),
+            batch: Mutex::new(Some(finished_batch(
+                vec![make_commitment_change("tx-1")],
+                vec![0u8; 32],
+            ))),
         });
         let enclave = Arc::new(MockEnclave::new());
         let prover = TransactionSyncProver::new(
@@ -553,19 +614,12 @@ mod tests {
             Arc::clone(&metrics),
         );
 
-        let batch_info = TestBatchInfo;
-
         TransactionSyncIntegration::load_changes(
             &prover,
             "consent-1",
             "account-1",
             "token-xyz",
-            LoadingOptions {
-                batch_info,
-                end_timestamp: Utc::now(),
-                processing_version: ProcessingVersion::default(),
-                bank_identifier: None,
-            },
+            make_options(),
         )
         .await
         .expect("load_changes must succeed");
@@ -583,19 +637,14 @@ mod tests {
     async fn test_prover_metrics_signatures_total_multiple_changes() {
         let metrics = Arc::new(Metrics::new());
         let inner = Arc::new(MockInner {
-            batch: Mutex::new(Some(ChangeBatch {
-                changes: vec![
+            batch: Mutex::new(Some(finished_batch(
+                vec![
                     make_commitment_change("tx-1"),
                     make_commitment_change("tx-2"),
                     make_commitment_change("tx-3"),
                 ],
-                state: BatchLoadingState::Finished(BatchCommitment {
-                    next_cursor: "cursor-1".to_string(),
-                    commitment_root: vec![0u8; 32],
-                    prev_commitment_root: vec![0u8; 32],
-                    transaction_count: 3,
-                }),
-            })),
+                vec![0u8; 32],
+            ))),
         });
         let enclave = Arc::new(MockEnclave::new());
         let prover = TransactionSyncProver::new(
@@ -609,12 +658,7 @@ mod tests {
             "consent-1",
             "account-1",
             "token-xyz",
-            LoadingOptions {
-                batch_info: TestBatchInfo,
-                end_timestamp: Utc::now(),
-                processing_version: ProcessingVersion::default(),
-                bank_identifier: None,
-            },
+            make_options(),
         )
         .await
         .expect("load_changes must succeed");
@@ -628,20 +672,15 @@ mod tests {
     }
 
     /// On a `Finished` batch, `prover_attestations_total{{outcome=success}}`
-    /// must be incremented after a successful attestation generation.
+    /// must be incremented once the attested commitment is produced.
     #[tokio::test]
     async fn test_prover_metrics_attestation_success_incremented() {
         let metrics = Arc::new(Metrics::new());
         let inner = Arc::new(MockInner {
-            batch: Mutex::new(Some(ChangeBatch {
-                changes: vec![make_commitment_change("tx-att")],
-                state: BatchLoadingState::Finished(BatchCommitment {
-                    next_cursor: "cursor-1".to_string(),
-                    commitment_root: vec![0u8; 32],
-                    prev_commitment_root: vec![0u8; 32],
-                    transaction_count: 1,
-                }),
-            })),
+            batch: Mutex::new(Some(finished_batch(
+                vec![make_commitment_change("tx-att")],
+                vec![0u8; 32],
+            ))),
         });
         let enclave = Arc::new(MockEnclave::new());
         let prover = TransactionSyncProver::new(
@@ -655,12 +694,7 @@ mod tests {
             "consent-1",
             "account-1",
             "token-xyz",
-            LoadingOptions {
-                batch_info: TestBatchInfo,
-                end_timestamp: Utc::now(),
-                processing_version: ProcessingVersion::default(),
-                bank_identifier: None,
-            },
+            make_options(),
         )
         .await
         .expect("load_changes must succeed");
@@ -673,7 +707,7 @@ mod tests {
             .get();
         assert_eq!(
             success_count, 1,
-            "prover_attestations_total{{outcome=success}} must be 1 after successful attestation"
+            "prover_attestations_total{{outcome=success}} must be 1 after the attested commitment"
         );
     }
 }

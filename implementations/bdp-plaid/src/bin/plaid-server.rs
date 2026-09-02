@@ -30,7 +30,7 @@ use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
-use bdp_sync_prover::{EnclaveOperations, TransactionSyncProver};
+use bdp_sync_prover::{EnclaveOperations, TransactionSyncProver, NO_RUNTIME_MANIFEST};
 use bdp_sync_prover_local::LocalEnclave;
 use clap::Parser;
 use hocon::HoconLoader;
@@ -150,8 +150,10 @@ async fn run_server<CS, SSS>(
 
     // The enclave applies the operator's sealing-key policy: the all-zero
     // placeholder is refused unless `tee.allow_insecure_sealing_key` is set.
+    // It takes its one IDENTITY report here, at boot. No runtime manifest is
+    // bound yet (RFC-0008 Stage 3 assembles it).
     let enclave = Arc::new(
-        LocalEnclave::from_config(&config.tee)
+        LocalEnclave::from_config(&config.tee, NO_RUNTIME_MANIFEST)
             .expect("Failed to create local enclave from `tee` config"),
     );
     info!(

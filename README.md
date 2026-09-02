@@ -248,7 +248,8 @@ ListTransactions(consent_id, account_id, start_timestamp, end_timestamp)
       TransactionChange { change_type: MODIFIED, transaction: {...}, prev_proof, curr_proof, signature }
       ...
       SyncCommitment { next_cursor, commitment_root, prev_commitment_root,
-                        transaction_count, attestation, enclave_public_key, sync_timestamp }
+                        transaction_count, attestation, enclave_public_key, sync_timestamp,
+                        rm_digest, commitment_signature }
 ```
 
 For subsequent syncs, the client passes `next_cursor` instead of
@@ -270,13 +271,16 @@ ListTransactions(consent_id, account_id, cursor: "abc123", end_timestamp)
 Each `TransactionChange` is independently verifiable. The client can:
 
 1. **Verify Ed25519 signatures** -- each change carries an Ed25519
-   signature from the enclave. Verify it against the `enclave_public_key`
-   from the `SyncCommitment` to confirm the change was produced by the
-   attested enclave.
-2. **Verify TEE attestation** -- the `SyncCommitment` includes a TEE
-   attestation report that binds the `commitment_root` and
-   `enclave_public_key` to the enclave's measurement (binary hash).
-   The signature chain links back to the hardware vendor's CA.
+   signature from the enclave, bound to the consent and account it was
+   served for. Verify it against the `enclave_public_key` from the
+   `SyncCommitment` to confirm the change was produced by the attested
+   enclave for this session. The `SyncCommitment` itself carries a
+   `commitment_signature` over the roots, cursor, count and timestamp.
+2. **Verify TEE attestation** -- the `SyncCommitment` includes the
+   enclave's boot attestation report, which binds `enclave_public_key`
+   and the runtime-manifest digest `rm_digest` to the enclave's
+   measurement (binary hash). The signature chain links back to the
+   hardware vendor's CA (RFC-0008).
 3. **Verify each change against the commitment root** -- use the
    `prev_proof` and `curr_proof` with the `commitment_root` from the
    final `SyncCommitment` message.
