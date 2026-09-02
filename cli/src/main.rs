@@ -52,7 +52,7 @@ use bdp_sync_validator::{
     verify_local_attestation, verify_registration, verify_registration_trusted,
     verify_snp_attestation, AttestationPolicy, AttesterAddress, ChangeFields, CommitmentFields,
     ManifestFields, PreviousProof, ProofFields, ProofVerificationError, RegistrationFields,
-    SnpRoots, SourcePolicy, SrsFormat, SrsSpec,
+    SnpRoots, SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -297,6 +297,11 @@ enum TransactionAction {
         /// carry sequence + 1 with that root as its previous root.
         #[arg(long = "after", value_name = "SEQ:ROOT")]
         after: Option<String>,
+        /// Verifier registry file (RFC-0013; repeatable, merged): trusted
+        /// attesters, accepted measurements, TCB floors, accepted SRS
+        /// digests, require_production. The flags above add to it.
+        #[arg(long = "registry", value_name = "FILE")]
+        registry: Vec<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -339,7 +344,25 @@ enum TransactionAction {
         /// (RFC-0012).
         #[arg(long = "after", value_name = "SEQ:ROOT")]
         after: Option<String>,
+        /// Verifier registry file (RFC-0013; repeatable, merged).
+        #[arg(long = "registry", value_name = "FILE")]
+        registry: Vec<String>,
     },
+}
+
+/// Load and merge `--registry` files.
+fn load_registries(paths: &[String]) -> VerifierRegistry {
+    let mut merged = VerifierRegistry::default();
+    for path in paths {
+        match VerifierRegistry::load(path) {
+            Ok(r) => merged.merge(r),
+            Err(e) => {
+                eprintln!("--registry {path}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    merged
 }
 
 /// Parse `--after <sequence>:<root hex>`.
@@ -392,18 +415,20 @@ fn attestation_policy(
     require_production: bool,
     accept_measurement: &[String],
     tcb_floor: &[String],
+    registry: &VerifierRegistry,
 ) -> Result<AttestationPolicy, String> {
-    let mut measurements = Vec::with_capacity(accept_measurement.len());
+    let mut measurements = registry.measurement_bytes().map_err(|e| e.to_string())?;
     for m in accept_measurement {
         measurements.push(hex::decode(m).map_err(|e| format!("--accept-measurement {m}: {e}"))?);
     }
-    let mut floor = std::collections::BTreeMap::new();
+    let mut floor = registry.tcb_floors.clone();
     for f in tcb_floor {
         let (name, ver) = f
             .split_once('=')
             .ok_or_else(|| format!("--tcb-floor {f}: expected name=version"))?;
         let ver: u32 = ver.parse().map_err(|e| format!("--tcb-floor {f}: {e}"))?;
-        floor.insert(name.to_string(), ver);
+        let entry = floor.entry(name.to_string()).or_insert(0);
+        *entry = (*entry).max(ver);
     }
     if require_production {
         Ok(AttestationPolicy::production(measurements, floor))
@@ -914,6 +939,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         trusted_attester,
         srs,
         after_head,
+        registry,
     ) = match action {
         TransactionAction::Load {
             consent,
@@ -928,6 +954,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_format,
             srs_sha256,
             after,
+            registry,
         } => (
             consent,
             account,
@@ -943,6 +970,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after(after),
+            load_registries(&registry),
         ),
         TransactionAction::Continue {
             consent,
@@ -957,6 +985,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_format,
             srs_sha256,
             after,
+            registry,
         } => (
             consent,
             account,
@@ -968,8 +997,25 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after(after),
+            load_registries(&registry),
         ),
     };
+    // RFC-0013: the registry is the base; the flags add to it.
+    let require_production = require_production || registry.require_production;
+    if !registry.measurements.is_empty() || !registry.attesters.is_empty() {
+        eprintln!(
+            "Verifier registry: {} attester(s), {} measurement(s), {} TCB floor(s), {} SRS digest(s){}",
+            registry.attesters.len(),
+            registry.measurements.len(),
+            registry.tcb_floors.len(),
+            registry.srs_digests.len(),
+            if registry.require_production {
+                ", require_production"
+            } else {
+                ""
+            }
+        );
+    }
 
     // Load the SRS the proofs will be checked under (RFC-0010) before the
     // stream so a bad pin fails fast and the digest is known for the
@@ -983,16 +1029,21 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         }
     };
     let srs_load_elapsed = srs_load_start.elapsed();
-    let trusted_attesters: Vec<AttesterAddress> = trusted_attester
-        .iter()
-        .map(|a| {
-            AttesterAddress::parse(a).unwrap_or_else(|e| {
-                eprintln!("--trusted-attester {a}: {e}");
-                std::process::exit(2);
-            })
+    let mut trusted_attesters: Vec<AttesterAddress> = registry
+        .trusted_attesters()
+        .expect("registry validated on load");
+    trusted_attesters.extend(trusted_attester.iter().map(|a| {
+        AttesterAddress::parse(a).unwrap_or_else(|e| {
+            eprintln!("--trusted-attester {a}: {e}");
+            std::process::exit(2);
         })
-        .collect();
-    let policy = match attestation_policy(require_production, &accept_measurement, &tcb_floor) {
+    }));
+    let policy = match attestation_policy(
+        require_production,
+        &accept_measurement,
+        &tcb_floor,
+        &registry,
+    ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
@@ -1619,11 +1670,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         .join(", ")
                 );
             }
-            let source_policy = if require_production {
+            let mut source_policy = if require_production {
                 SourcePolicy::production()
             } else {
                 SourcePolicy::permissive()
             };
+            source_policy.accepted_srs_digests = registry
+                .srs_digest_bytes()
+                .expect("registry validated on load");
             match source_policy.evaluate(&fields) {
                 Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),
                 Ok(()) => {

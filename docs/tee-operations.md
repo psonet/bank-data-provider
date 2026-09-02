@@ -167,7 +167,8 @@ the prover disclosed and, when it is the one the CLI loaded (`--srs`,
 section 7), whether every change's proof opens the root (the `PRF`
 column) and how many `ADDED` changes proved their key absent before.
 Pass `--after <sequence>:<root>` from the previous run to check
-`Continuity`. Add `--require-production` to turn all of it into a gate
+`Continuity`, and `--registry <file>` (section 5.1) instead of repeating
+the policy flags. Add `--require-production` to turn all of it into a gate
 (exit code 1 on any rejection); against the mock provider that gate fails
 by design (`provider is mock`, `all-zero sealing key`, development SRS).
 
@@ -494,7 +495,34 @@ exactly these changes; authenticity of the upstream rests on the
 measurement (approved binary) and the manifest (approved data source). See
 design §10.2.
 
-### 5.1 Between instances: what a peer checks (RA-TLS)
+### 5.1 The verifier registry
+
+The policy inputs of the steps above (trusted attesters, accepted
+measurements, TCB floors, accepted SRS digests, the production switch)
+are one reviewed JSON document rather than a set of flags (RFC-0013):
+
+```json
+{
+  "schema_version": 1,
+  "require_production": true,
+  "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+  "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
+  "tcb_floors":   { "snp": 21, "microcode": 209 },
+  "srs_digests":  [ "61c0…" ]
+}
+```
+
+`cli transaction load … --registry policy.json --registry
+attestation-registry-v1.4.0.json` merges the files (lists union, floors
+take the maximum, `require_production` if any says so) and the flags add
+to the result. Library consumers load the same file with
+`VerifierRegistry::load` and derive `attestation_policy()`,
+`source_policy()` and `trusted_attesters()`. A malformed file is refused
+naming the field. `deploy/verifier/registry.example.json` is a template;
+each release publishes its measurements as a registry fragment (section
+2.3).
+
+### 5.2 Between instances: what a peer checks (RA-TLS)
 
 When one instance talks to another (today: only to hand over the enclave
 key), each side presents a certificate for a fresh TLS key whose evidence

@@ -132,7 +132,7 @@ instead of computed by hand.
 
 Three stacked pull requests on RFC-0012's stack (PR #90).
 
-### Stage 1 — KDS fallback
+### Stage 1 — KDS fallback — *implemented*
 
 - `bdp-sync-prover-snp::kds`: URL construction, product inference, PEM
   chain splitting, a report-source wrapper that completes an incomplete
@@ -143,7 +143,7 @@ Three stacked pull requests on RFC-0012's stack (PR #90).
   that is complete never triggers a fetch; a wrong product, a 404 and a
   VCEK for another chip fail the boot with the reason.
 
-### Stage 2 — Verifier registry
+### Stage 2 — Verifier registry — *implemented*
 
 - `bdp-sync-validator::registry`; CLI `--registry`.
 - **Milestone**: a registry file yields the same policy objects as the

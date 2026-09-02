@@ -36,6 +36,7 @@ pub mod manifest;
 pub mod policy;
 pub mod proof;
 pub mod registration;
+pub mod registry;
 pub mod signature;
 pub mod snp;
 #[cfg(any(test, feature = "test-util"))]
@@ -59,6 +60,10 @@ pub use proof::{
 pub use registration::{
     verify_registration, verify_registration_trusted, AttesterAddress, RegistrationFields,
     RegistrationVerificationError,
+};
+pub use registry::{
+    AttesterEntry, BinaryEntry, MeasurementEntry, RegistryError, VerifierRegistry,
+    REGISTRY_SCHEMA_VERSION,
 };
 pub use signature::{
     build_change_signing_message, build_commitment_signing_message, build_signing_payload,

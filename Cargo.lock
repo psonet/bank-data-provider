@@ -932,6 +932,8 @@ dependencies = [
  "p384",
  "rand_core 0.6.4",
  "rsa",
+ "serde",
+ "serde_json",
  "sev",
  "sha2",
  "thiserror 2.0.18",

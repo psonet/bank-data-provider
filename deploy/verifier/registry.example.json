@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "require_production": true,
+  "attesters": [
+    { "address": "0x0000000000000000000000000000000000000000", "label": "replace with the operator's attester address (cli attester keygen)" }
+  ],
+  "measurements": [
+    {
+      "measurement": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "label": "replace with a launch measurement from the release's attestation-registry-<version>.json",
+      "platform": "snp"
+    }
+  ],
+  "tcb_floors": { "bootloader": 3, "tee": 0, "snp": 21, "microcode": 209 },
+  "srs_digests": [],
+  "binaries": []
+}
