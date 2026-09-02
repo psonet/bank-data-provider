@@ -11,6 +11,9 @@
 //!   session-level facts of the final `SyncCommitment`.
 //! - **Attestation reports** — the enclave's boot IDENTITY report binding
 //!   its Ed25519 public key and runtime-manifest digest to the measurement.
+//! - **Runtime manifests** — the disclosed data-source manifest: digest
+//!   recomputation and a consumer-chosen source policy (production vs
+//!   sandbox/mock).
 //!
 //! The crate is designed for dual use:
 //!
@@ -23,11 +26,16 @@
 pub mod attestation;
 pub mod domain;
 pub mod error;
+pub mod manifest;
 pub mod signature;
 
 // Re-export key public types and functions for convenience.
 pub use attestation::{identity_report_data, verify_identity_binding, verify_local_attestation};
 pub use error::{AttestationVerificationError, SignatureVerificationError};
+pub use manifest::{
+    verify_manifest_digest, ManifestFields, ManifestVerificationError, SourcePolicy,
+    SourceViolation, MANIFEST_SCHEMA_VERSION,
+};
 pub use signature::{
     build_change_signing_message, build_commitment_signing_message, build_signing_payload,
     compute_content_hash, compute_id_hash, verify_change_signature, verify_commitment_signature,

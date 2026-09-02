@@ -15,6 +15,7 @@
 
 use crate::attestation::{AttestationReport, EnclaveType};
 use crate::identity::{tagged_message, SigningTag};
+use crate::manifest::RuntimeManifest;
 
 // ── EnclaveError ─────────────────────────────────────────────────────────
 
@@ -55,9 +56,10 @@ pub enum EnclaveError {
 /// # Implementation Contract
 ///
 /// `identity_report().report_data` must equal
-/// `identity_report_data(&public_key(), rm_digest())` for the life of the
-/// enclave, and `sign` must be a plain Ed25519 signature over exactly the
-/// bytes given (no hashing, no extra framing).
+/// `identity_report_data(&public_key(), rm_digest())`, `rm_digest()` must
+/// equal `runtime_manifest().digest()`, both for the life of the enclave,
+/// and `sign` must be a plain Ed25519 signature over exactly the bytes
+/// given (no hashing, no extra framing).
 pub trait EnclaveOperations: Send + Sync {
     /// Return the enclave type identifying this software implementation.
     ///
@@ -68,6 +70,9 @@ pub trait EnclaveOperations: Send + Sync {
 
     /// The IDENTITY report taken at boot (design §4.2).
     fn identity_report(&self) -> &AttestationReport;
+
+    /// The runtime manifest this enclave booted with (design §4.5).
+    fn runtime_manifest(&self) -> &RuntimeManifest;
 
     /// Digest of the runtime manifest bound into the identity report.
     fn rm_digest(&self) -> &[u8; 32];
@@ -94,6 +99,10 @@ impl<E: EnclaveOperations + ?Sized> EnclaveOperations for Box<E> {
 
     fn identity_report(&self) -> &AttestationReport {
         (**self).identity_report()
+    }
+
+    fn runtime_manifest(&self) -> &RuntimeManifest {
+        (**self).runtime_manifest()
     }
 
     fn rm_digest(&self) -> &[u8; 32] {

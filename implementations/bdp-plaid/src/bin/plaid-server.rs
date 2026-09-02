@@ -30,7 +30,7 @@ use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
-use bdp_sync_prover::{EnclaveOperations, TransactionSyncProver, NO_RUNTIME_MANIFEST};
+use bdp_sync_prover::{BuildProfile, EnclaveOperations, RuntimeManifest, TransactionSyncProver};
 use bdp_sync_prover_local::LocalEnclave;
 use clap::Parser;
 use hocon::HoconLoader;
@@ -148,17 +148,35 @@ async fn run_server<CS, SSS>(
         Arc::clone(&metrics),
     ));
 
+    // The runtime manifest (design §4.5) discloses which data source this
+    // measured binary is configured against; its digest is bound into the
+    // enclave's boot IDENTITY report so a verifier can tell production from
+    // sandbox or mock. Secrets never enter it.
+    let runtime_manifest = RuntimeManifest {
+        provider: "plaid".to_string(),
+        build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
+        effective_base_url: config.effective_base_url().to_string(),
+        // Plaid selects the environment by base URL; the jurisdiction is the
+        // in-binary semantics selector (it fixes the bank identifier scheme).
+        provider_environment: config.jurisdiction.clone(),
+        bank_identifier_scheme: config.bank_identifier_scheme().to_string(),
+        // Public half of the credential; `secret` stays out.
+        credential_id: config.client_id.clone(),
+        sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+    };
+
     // The enclave applies the operator's sealing-key policy: the all-zero
     // placeholder is refused unless `tee.allow_insecure_sealing_key` is set.
-    // It takes its one IDENTITY report here, at boot. No runtime manifest is
-    // bound yet (RFC-0008 Stage 3 assembles it).
+    // It takes its one IDENTITY report here, at boot.
     let enclave = Arc::new(
-        LocalEnclave::from_config(&config.tee, NO_RUNTIME_MANIFEST)
+        LocalEnclave::from_config(&config.tee, runtime_manifest)
             .expect("Failed to create local enclave from `tee` config"),
     );
     info!(
         enclave_type = %enclave.enclave_type(),
         enclave_public_key = %hex::encode(enclave.public_key()),
+        rm_digest = %hex::encode(enclave.rm_digest()),
+        runtime_manifest = ?enclave.runtime_manifest(),
         "Local enclave ready",
     );
     let prover = Arc::new(TransactionSyncProver::new(

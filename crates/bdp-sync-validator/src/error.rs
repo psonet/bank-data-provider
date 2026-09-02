@@ -27,12 +27,14 @@ pub enum AttestationVerificationError {
     /// `enclave_public_key` and `rm_digest` (RFC-0008).
     #[error(
         "Identity binding mismatch: expected report_data {}, actual {}",
-        hex::encode(.expected),
-        hex::encode(.actual),
+        hex::encode(.expected.as_ref()),
+        hex::encode(.actual.as_ref()),
     )]
     IdentityBindingMismatch {
-        expected: [u8; 64],
-        actual: [u8; 64],
+        // Boxed: two 64-byte arrays would make every `Result` in this
+        // module carry 128 bytes of error payload.
+        expected: Box<[u8; 64]>,
+        actual: Box<[u8; 64]>,
     },
 
     /// Measurement does not match expected value for the enclave version.

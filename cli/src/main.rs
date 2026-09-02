@@ -48,7 +48,8 @@ use pilota::pb::well_known_types::any::Any;
 // Verification
 use bdp_sync_validator::{
     compute_content_hash, compute_id_hash, verify_change_signature, verify_commitment_signature,
-    verify_identity_binding, verify_local_attestation, ChangeFields, CommitmentFields,
+    verify_identity_binding, verify_local_attestation, verify_manifest_digest, ChangeFields,
+    CommitmentFields, ManifestFields, SourcePolicy,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -165,6 +166,11 @@ enum TransactionAction {
         /// End date: "now", -Nd/-Nw/-Nh/-Nm, DD.MM.YYYY, YYYY-MM-DD, or epoch seconds
         #[arg(long, value_parser = parse_timestamp)]
         end: i64,
+        /// Reject the stream unless the disclosed runtime manifest passes the
+        /// production source policy (RFC-0008 §4.5): real provider, release
+        /// build, production host and environment, non-zero sealing key.
+        #[arg(long)]
+        require_production: bool,
     },
     /// Continue from a previous cursor
     Continue {
@@ -177,6 +183,10 @@ enum TransactionAction {
         end: i64,
         #[arg(long)]
         cursor: String,
+        /// Reject the stream unless the disclosed runtime manifest passes the
+        /// production source policy (RFC-0008 §4.5).
+        #[arg(long)]
+        require_production: bool,
     },
 }
 
@@ -492,12 +502,13 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             .address(volo::net::Address::from(addr))
             .build();
 
-    let (consent_id, account_id, end, after) = match action {
+    let (consent_id, account_id, end, after, require_production) = match action {
         TransactionAction::Load {
             consent,
             account,
             start,
             end,
+            require_production,
         } => (
             consent,
             account,
@@ -507,13 +518,21 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 nanos: 0,
                 ..Default::default()
             }),
+            require_production,
         ),
         TransactionAction::Continue {
             consent,
             account,
             end,
             cursor,
-        } => (consent, account, end, After::Cursor(cursor.into())),
+            require_production,
+        } => (
+            consent,
+            account,
+            end,
+            After::Cursor(cursor.into()),
+            require_production,
+        ),
     };
 
     eprintln!("Connecting to {addr} ...");
@@ -563,6 +582,33 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let mut rm_digest: Option<[u8; 32]> = None;
     let mut commitment_signature: Option<[u8; 64]> = None;
     let mut sync_timestamp_secs: Option<i64> = None;
+
+    /// The disclosed runtime manifest, owned so it outlives the stream.
+    struct DisclosedManifest {
+        schema_version: u16,
+        provider: String,
+        build_profile: String,
+        effective_base_url: String,
+        provider_environment: String,
+        bank_identifier_scheme: String,
+        credential_id: String,
+        sealing_key_is_zero: bool,
+    }
+    impl DisclosedManifest {
+        fn fields(&self) -> ManifestFields<'_> {
+            ManifestFields {
+                schema_version: self.schema_version,
+                provider: &self.provider,
+                build_profile: &self.build_profile,
+                effective_base_url: &self.effective_base_url,
+                provider_environment: &self.provider_environment,
+                bank_identifier_scheme: &self.bank_identifier_scheme,
+                credential_id: &self.credential_id,
+                sealing_key_is_zero: self.sealing_key_is_zero,
+            }
+        }
+    }
+    let mut runtime_manifest: Option<DisclosedManifest> = None;
     let mut attestation_report: Option<Vec<u8>> = None;
     let mut attestation_measurement: Option<[u8; 32]> = None;
     let mut attestation_report_data: Option<[u8; 64]> = None;
@@ -759,6 +805,20 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         commitment_signature = Some(cs);
                     }
                     sync_timestamp_secs = commitment.sync_timestamp.as_ref().map(|t| t.seconds);
+                    runtime_manifest =
+                        commitment
+                            .runtime_manifest
+                            .as_ref()
+                            .map(|m| DisclosedManifest {
+                                schema_version: u16::try_from(m.schema_version).unwrap_or(u16::MAX),
+                                provider: m.provider.to_string(),
+                                build_profile: m.build_profile.to_string(),
+                                effective_base_url: m.effective_base_url.to_string(),
+                                provider_environment: m.provider_environment.to_string(),
+                                bank_identifier_scheme: m.bank_identifier_scheme.to_string(),
+                                credential_id: m.credential_id.to_string(),
+                                sealing_key_is_zero: m.sealing_key_is_zero,
+                            });
 
                     // Extract attestation fields.
                     if let Some(att) = commitment.attestation.as_ref() {
@@ -892,6 +952,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let attestation_start = Instant::now();
     let mut report_data_ok = false;
     let mut attestation_ok = false;
+    let mut source_policy_failed = false;
 
     if enclave_public_key.is_some() || attestation_report_data.is_some() {
         eprintln!();
@@ -945,15 +1006,69 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
                 Err(e) => eprintln!("  Identity:       FAILED \u{2717} ({e})"),
             }
-            if rm.iter().all(|b| *b == 0) {
-                eprintln!(
-                    "  Manifest:       none bound (rm_digest is zero) — data source undisclosed"
-                );
-            } else {
-                eprintln!("  Manifest:       rm_digest {}", hex::encode(rm));
-            }
+            eprintln!("  Manifest:       rm_digest {}", hex::encode(rm));
         } else {
             eprintln!("  Identity:       not available");
+        }
+
+        // Runtime manifest: recompute the digest, then apply the source policy.
+        match (&runtime_manifest, &rm_digest) {
+            (Some(m), Some(rm)) => {
+                let fields = m.fields();
+                match verify_manifest_digest(&fields, rm) {
+                    Ok(()) => eprintln!(
+                        "  Manifest:       disclosed manifest matches bound digest \u{2713}"
+                    ),
+                    Err(e) => {
+                        eprintln!("  Manifest:       FAILED \u{2717} ({e})");
+                        source_policy_failed = true;
+                    }
+                }
+                eprintln!(
+                    "    provider={} build={} base_url={} env={} scheme={} credential={} zero_key={}",
+                    m.provider,
+                    m.build_profile,
+                    if m.effective_base_url.is_empty() {
+                        "-"
+                    } else {
+                        &m.effective_base_url
+                    },
+                    m.provider_environment,
+                    m.bank_identifier_scheme,
+                    if m.credential_id.is_empty() {
+                        "-"
+                    } else {
+                        &m.credential_id
+                    },
+                    m.sealing_key_is_zero,
+                );
+                let policy = if require_production {
+                    SourcePolicy::production()
+                } else {
+                    SourcePolicy::permissive()
+                };
+                match policy.evaluate(&fields) {
+                    Ok(()) if require_production => {
+                        eprintln!("  Source policy:  production \u{2713}")
+                    }
+                    Ok(()) => eprintln!(
+                        "  Source policy:  permissive (pass --require-production to enforce)"
+                    ),
+                    Err(violations) => {
+                        source_policy_failed = true;
+                        eprintln!("  Source policy:  REJECTED \u{2717}");
+                        for v in violations {
+                            eprintln!("    - {v}");
+                        }
+                    }
+                }
+            }
+            _ => {
+                eprintln!("  Manifest:       not disclosed");
+                if require_production {
+                    source_policy_failed = true;
+                }
+            }
         }
 
         // Platform-specific attestation verification.
@@ -1022,6 +1137,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         eprintln!();
         eprintln!("Next cursor:");
         println!("{next_cursor}");
+    }
+
+    if source_policy_failed {
+        eprintln!();
+        eprintln!("Rejected: the disclosed data source does not satisfy the requested policy.");
+        std::process::exit(1);
     }
 }
 

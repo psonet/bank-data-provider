@@ -38,6 +38,50 @@ message PolicyFlags {
   bool smt_enabled = 3;
 }
 
+// The runtime manifest the enclave booted with (RFC-0008, design §4.5).
+//
+// Attestation proves code; this discloses WHICH DATA SOURCE the code was
+// configured against, so a consumer can tell production from sandbox or
+// mock. It holds no secrets. Its digest
+//
+//   rm_digest = SHA-256(
+//       u16le(schema_version)
+//       || u32le(len) || provider
+//       || u32le(len) || build_profile
+//       || u32le(len) || effective_base_url
+//       || u32le(len) || provider_environment
+//       || u32le(len) || bank_identifier_scheme
+//       || u32le(len) || credential_id
+//       || sealing_key_is_zero (1 byte))
+//
+// is bound into the enclave's IDENTITY report (AttestationReport.report_data),
+// so a verifier recomputes it and rejects a manifest that does not match.
+message RuntimeManifest {
+  // Version of the canonical form above. Currently 1.
+  uint32 schema_version = 1;
+  // Provider type: "mock", "plaid", "yapily", "teller". "mock" means
+  // fabricated data.
+  string provider = 2;
+  // "release" or "devmode". A devmode build can override the upstream URL
+  // at runtime.
+  string build_profile = 3;
+  // The upstream host actually in use. In a release build this is the
+  // provider's production constant; anything else is non-production.
+  string effective_base_url = 4;
+  // The provider's own sandbox/production selector: Teller `environment`
+  // verbatim; Yapily "fix_sandbox_iban_checksums=<bool>"; Plaid
+  // `jurisdiction`; "mock" for the mock provider.
+  string provider_environment = 5;
+  // Effective bank identifier scheme ("bic", "aba", "dbc", ...).
+  string bank_identifier_scheme = 6;
+  // Non-secret identity of the API credential in use (Plaid client_id,
+  // Teller application_id) or a one-way commitment to it (Yapily). Never
+  // the secret.
+  string credential_id = 7;
+  // Whether the enclave runs on the all-zero development sealing key.
+  bool sealing_key_is_zero = 8;
+}
+
 // Hardware-backed attestation report binding the enclave signing key and
 // the runtime-manifest digest to a measured binary running inside a TEE.
 //

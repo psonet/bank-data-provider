@@ -164,6 +164,16 @@ impl TeeConfig {
         Ok(key)
     }
 
+    /// Whether the configured key is the all-zero placeholder.
+    ///
+    /// For the runtime manifest's `sealing_key_is_zero` field. A malformed
+    /// key reports `false` here and fails [`TeeConfig::sealing_key`].
+    pub fn sealing_key_is_zero(&self) -> bool {
+        hex::decode(&self.sealing_key)
+            .map(|b| b.len() == SEALING_KEY_LEN && b.iter().all(|x| *x == 0))
+            .unwrap_or(false)
+    }
+
     /// Decode and validate the sealing key, panicking on failure.
     ///
     /// Startup-boundary convenience for binaries (AR-2, RS-E4): a bad key
@@ -198,6 +208,21 @@ mod tests {
         assert_eq!(cfg.sealing_key.len(), SEALING_KEY_HEX_LEN);
         assert!(cfg.sealing_key.chars().all(|c| c == '0'));
         assert!(!cfg.allow_insecure_sealing_key);
+    }
+
+    #[test]
+    fn test_sealing_key_is_zero_reports_the_placeholder_only() {
+        assert!(TeeConfig::default().sealing_key_is_zero());
+        assert!(!TeeConfig {
+            sealing_key: VALID_KEY.to_string(),
+            allow_insecure_sealing_key: false,
+        }
+        .sealing_key_is_zero());
+        assert!(!TeeConfig {
+            sealing_key: "zz".to_string(),
+            allow_insecure_sealing_key: false,
+        }
+        .sealing_key_is_zero());
     }
 
     #[test]

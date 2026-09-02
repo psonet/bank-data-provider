@@ -105,7 +105,7 @@ message SyncCommitment {
   // recomputes report_data from (enclave_public_key, rm_digest) and
   // rejects the report on mismatch. All zeros means "no manifest bound":
   // the data source is undisclosed and the payload must be treated as a
-  // sandbox one. The manifest itself is disclosed in a later field.
+  // sandbox one. The manifest itself is disclosed in `runtime_manifest`.
   bytes rm_digest = 9;
 
   // Ed25519 signature under enclave_public_key over the session-level
@@ -122,6 +122,11 @@ message SyncCommitment {
   //
   // Closes the RFC-0004 gap where these fields were signed by nothing.
   bytes commitment_signature = 10;
+
+  // The runtime manifest the enclave booted with, in cleartext (RFC-0008).
+  // A verifier recomputes its digest, checks it equals `rm_digest`, and
+  // applies its own source policy (production only, or sandbox tolerated).
+  net.pso.sra.provider.attestation.v1.RuntimeManifest runtime_manifest = 11;
 }
 
 // The settlement certificate for one sealed batch.

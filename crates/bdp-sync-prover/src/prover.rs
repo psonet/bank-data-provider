@@ -158,6 +158,7 @@ where
                 })?;
 
                 let attestation = self.enclave.identity_report().clone();
+                let runtime_manifest = self.enclave.runtime_manifest().clone();
 
                 info!(
                     consent_id,
@@ -173,6 +174,7 @@ where
                     batch: summary,
                     attestation,
                     enclave_public_key,
+                    runtime_manifest,
                     rm_digest,
                     sync_timestamp,
                     commitment_signature,
@@ -205,6 +207,7 @@ mod tests {
     use crate::attestation::{AttestationReport, EnclaveType, PolicyFlags, TeePlatform};
     use crate::enclave::EnclaveError;
     use crate::identity::{identity_report_data, DOMAIN_SEPARATOR};
+    use crate::manifest::{BuildProfile, RuntimeManifest};
 
     // ── Test fixtures ──────────────────────────────────────────────────
 
@@ -220,15 +223,7 @@ mod tests {
 
     /// Mock inner pipeline that returns pre-built `CommitmentChange` batches.
     struct MockInner {
-        batch: Mutex<
-            Option<
-                ChangeBatch<
-                    CommitmentChange<TransactionChange>,
-                    TestBatchInfo,
-                    BatchCommitment<Vec<u8>>,
-                >,
-            >,
-        >,
+        batch: Mutex<Option<TestBatch>>,
     }
 
     impl TransactionSyncIntegration for MockInner {
@@ -257,6 +252,7 @@ mod tests {
     /// Mock enclave that records signed messages and returns fixed values.
     struct MockEnclave {
         public_key: [u8; 32],
+        manifest: RuntimeManifest,
         rm_digest: [u8; 32],
         identity: AttestationReport,
         should_fail_sign: bool,
@@ -264,11 +260,25 @@ mod tests {
     }
 
     impl MockEnclave {
+        fn manifest() -> RuntimeManifest {
+            RuntimeManifest {
+                provider: "mock".into(),
+                build_profile: BuildProfile::Release,
+                effective_base_url: String::new(),
+                provider_environment: "mock".into(),
+                bank_identifier_scheme: "dbc".into(),
+                credential_id: String::new(),
+                sealing_key_is_zero: true,
+            }
+        }
+
         fn new() -> Self {
             let public_key = [0x42; 32];
-            let rm_digest = [0x07; 32];
+            let manifest = Self::manifest();
+            let rm_digest = manifest.digest();
             Self {
                 public_key,
+                manifest,
                 rm_digest,
                 identity: AttestationReport {
                     platform: TeePlatform::Local,
@@ -303,6 +313,10 @@ mod tests {
 
         fn identity_report(&self) -> &AttestationReport {
             &self.identity
+        }
+
+        fn runtime_manifest(&self) -> &RuntimeManifest {
+            &self.manifest
         }
 
         fn rm_digest(&self) -> &[u8; 32] {
@@ -365,11 +379,13 @@ mod tests {
         }
     }
 
+    type TestBatch =
+        ChangeBatch<CommitmentChange<TransactionChange>, TestBatchInfo, BatchCommitment<Vec<u8>>>;
+
     fn finished_batch(
         changes: Vec<CommitmentChange<TransactionChange>>,
         root: Vec<u8>,
-    ) -> ChangeBatch<CommitmentChange<TransactionChange>, TestBatchInfo, BatchCommitment<Vec<u8>>>
-    {
+    ) -> TestBatch {
         ChangeBatch {
             changes,
             state: BatchLoadingState::Finished(BatchCommitment {
@@ -474,13 +490,15 @@ mod tests {
             _ => panic!("expected Finished state"),
         };
 
-        // The boot identity report travels unchanged.
+        // The boot identity report and manifest travel unchanged.
+        let rm = MockEnclave::manifest().digest();
         assert_eq!(summary.attestation, enclave.identity);
         assert_eq!(summary.enclave_public_key, [0x42; 32]);
-        assert_eq!(summary.rm_digest, [0x07; 32]);
+        assert_eq!(summary.runtime_manifest, MockEnclave::manifest());
+        assert_eq!(summary.rm_digest, rm);
         assert_eq!(
             summary.attestation.report_data,
-            identity_report_data(&[0x42; 32], &[0x07; 32]),
+            identity_report_data(&[0x42; 32], &rm),
         );
 
         // The commitment signature covers exactly the session facts.
@@ -495,7 +513,7 @@ mod tests {
                 next_cursor: "cursor-out",
                 transaction_count: 1,
                 sync_timestamp_secs: summary.sync_timestamp.timestamp(),
-                rm_digest: &[0x07; 32],
+                rm_digest: &rm,
             },
         );
         assert_eq!(commitment_msg, &expected);

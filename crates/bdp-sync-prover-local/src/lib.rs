@@ -58,6 +58,7 @@ use tracing::warn;
 use bdp_sync_prover::attestation::{AttestationReport, EnclaveType, PolicyFlags, TeePlatform};
 use bdp_sync_prover::enclave::{EnclaveError, EnclaveOperations};
 use bdp_sync_prover::identity::identity_report_data;
+use bdp_sync_prover::manifest::RuntimeManifest;
 
 pub mod config;
 
@@ -108,6 +109,8 @@ pub struct LocalEnclave {
     measurement: [u8; 32],
     /// PCR0 value: SHA-384 of the enclave image (Nitro uses 48-byte PCRs).
     pcr0: [u8; 48],
+    /// The runtime manifest this enclave booted with.
+    manifest: RuntimeManifest,
     /// Digest of the runtime manifest bound into the identity report.
     rm_digest: [u8; 32],
     /// The one IDENTITY report of this boot.
@@ -123,14 +126,14 @@ impl LocalEnclave {
     /// enclave identity. The all-zero key is refused with
     /// [`EnclaveError::InsecureSealingKey`]; see [`Self::new_insecure`].
     ///
-    /// `rm_digest` is the SHA-256 of the canonical runtime manifest (design
-    /// §4.5) and is bound into the boot report; pass
-    /// [`bdp_sync_prover::NO_RUNTIME_MANIFEST`] when no manifest exists.
-    pub fn new(sealing_key: SealingKey, rm_digest: [u8; 32]) -> Result<Self, EnclaveError> {
+    /// `manifest` is the runtime manifest of design §4.5; its digest is
+    /// bound into the boot report and the manifest is disclosed with every
+    /// commitment.
+    pub fn new(sealing_key: SealingKey, manifest: RuntimeManifest) -> Result<Self, EnclaveError> {
         if sealing_key.is_zero() {
             return Err(EnclaveError::InsecureSealingKey);
         }
-        Self::derive(sealing_key, rm_digest)
+        Self::derive(sealing_key, manifest)
     }
 
     /// Create a `LocalEnclave` from a sealing key, accepting the all-zero key.
@@ -140,7 +143,7 @@ impl LocalEnclave {
     /// [`Self::from_config`] with `allow_insecure_sealing_key = true`.
     pub fn new_insecure(
         sealing_key: SealingKey,
-        rm_digest: [u8; 32],
+        manifest: RuntimeManifest,
     ) -> Result<Self, EnclaveError> {
         if sealing_key.is_zero() {
             warn!(
@@ -148,19 +151,26 @@ impl LocalEnclave {
                 "LocalEnclave built from the all-zero sealing key: enclave identity is world-known"
             );
         }
-        Self::derive(sealing_key, rm_digest)
+        Self::derive(sealing_key, manifest)
     }
 
     /// Create a `LocalEnclave` from the `tee` configuration section.
     ///
     /// Applies the operator's zero-key policy: the all-zero key is
     /// accepted only when `allow_insecure_sealing_key` is set.
-    pub fn from_config(config: &TeeConfig, rm_digest: [u8; 32]) -> Result<Self, LocalEnclaveError> {
+    ///
+    /// The manifest's `sealing_key_is_zero` is forced to the truth about the
+    /// configured key, so a binary cannot misreport it.
+    pub fn from_config(
+        config: &TeeConfig,
+        mut manifest: RuntimeManifest,
+    ) -> Result<Self, LocalEnclaveError> {
         let key = config.sealing_key()?;
+        manifest.sealing_key_is_zero = key.is_zero();
         let enclave = if config.allow_insecure_sealing_key {
-            Self::new_insecure(key, rm_digest)?
+            Self::new_insecure(key, manifest)?
         } else {
-            Self::new(key, rm_digest)?
+            Self::new(key, manifest)?
         };
         Ok(enclave)
     }
@@ -177,7 +187,8 @@ impl LocalEnclave {
         format!("{ENCLAVE_TYPE_ID}-v{ENCLAVE_VERSION}")
     }
 
-    fn derive(sealing_key: SealingKey, rm_digest: [u8; 32]) -> Result<Self, EnclaveError> {
+    fn derive(sealing_key: SealingKey, manifest: RuntimeManifest) -> Result<Self, EnclaveError> {
+        let rm_digest = manifest.digest();
         let hk = Hkdf::<Sha256>::new(None, sealing_key.as_bytes());
 
         // Derive Ed25519 signing key (32-byte seed).
@@ -204,6 +215,7 @@ impl LocalEnclave {
             attestation_key,
             measurement,
             pcr0,
+            manifest,
             rm_digest,
             // Placeholder until the boot report below is taken.
             identity: AttestationReport {
@@ -343,6 +355,10 @@ impl EnclaveOperations for LocalEnclave {
         &self.identity
     }
 
+    fn runtime_manifest(&self) -> &RuntimeManifest {
+        &self.manifest
+    }
+
     fn rm_digest(&self) -> &[u8; 32] {
         &self.rm_digest
     }
@@ -362,7 +378,26 @@ mod tests {
     use super::*;
     use ed25519_dalek::VerifyingKey;
 
-    const RM: [u8; 32] = [0x5A; 32];
+    use bdp_sync_prover::manifest::BuildProfile;
+
+    fn manifest() -> RuntimeManifest {
+        RuntimeManifest {
+            provider: "test".into(),
+            build_profile: BuildProfile::Release,
+            effective_base_url: "https://example.test".into(),
+            provider_environment: "production".into(),
+            bank_identifier_scheme: "bic".into(),
+            credential_id: "cred".into(),
+            sealing_key_is_zero: false,
+        }
+    }
+
+    fn other_manifest() -> RuntimeManifest {
+        RuntimeManifest {
+            provider_environment: "sandbox".into(),
+            ..manifest()
+        }
+    }
 
     fn key(byte: u8) -> SealingKey {
         SealingKey::new([byte; 32])
@@ -370,8 +405,8 @@ mod tests {
 
     #[test]
     fn deterministic_key_derivation() {
-        let e1 = LocalEnclave::new(key(42), RM).unwrap();
-        let e2 = LocalEnclave::new(key(42), RM).unwrap();
+        let e1 = LocalEnclave::new(key(42), manifest()).unwrap();
+        let e2 = LocalEnclave::new(key(42), manifest()).unwrap();
 
         assert_eq!(e1.public_key(), e2.public_key());
         assert_eq!(e1.measurement, e2.measurement);
@@ -379,15 +414,15 @@ mod tests {
 
     #[test]
     fn different_sealing_keys_produce_different_identities() {
-        let e1 = LocalEnclave::new(key(1), RM).unwrap();
-        let e2 = LocalEnclave::new(key(2), RM).unwrap();
+        let e1 = LocalEnclave::new(key(1), manifest()).unwrap();
+        let e2 = LocalEnclave::new(key(2), manifest()).unwrap();
 
         assert_ne!(e1.public_key(), e2.public_key());
     }
 
     #[test]
     fn test_new_refuses_all_zero_sealing_key() {
-        let err = LocalEnclave::new(key(0), RM)
+        let err = LocalEnclave::new(key(0), manifest())
             .err()
             .expect("zero key must be refused");
         assert!(matches!(err, EnclaveError::InsecureSealingKey));
@@ -395,9 +430,9 @@ mod tests {
 
     #[test]
     fn test_new_insecure_accepts_all_zero_sealing_key() {
-        let enclave = LocalEnclave::new_insecure(key(0), RM).expect("explicitly insecure");
+        let enclave = LocalEnclave::new_insecure(key(0), manifest()).expect("explicitly insecure");
         // Same identity `new` would have derived, had it not refused.
-        let reference = LocalEnclave::derive(key(0), RM).expect("derive");
+        let reference = LocalEnclave::derive(key(0), manifest()).expect("derive");
         assert_eq!(enclave.public_key(), reference.public_key());
     }
 
@@ -405,7 +440,7 @@ mod tests {
     fn test_from_config_applies_operator_policy() {
         let refused = TeeConfig::default();
         assert!(matches!(
-            LocalEnclave::from_config(&refused, RM),
+            LocalEnclave::from_config(&refused, manifest()),
             Err(LocalEnclaveError::Config(TeeConfigError::InsecureZeroKey))
         ));
 
@@ -413,34 +448,37 @@ mod tests {
             allow_insecure_sealing_key: true,
             ..TeeConfig::default()
         };
-        assert!(LocalEnclave::from_config(&allowed, RM).is_ok());
+        let insecure = LocalEnclave::from_config(&allowed, manifest()).expect("allowed");
+        // The manifest cannot lie about the key: the enclave stamps the truth.
+        assert!(insecure.runtime_manifest().sealing_key_is_zero);
 
         let real = TeeConfig {
             sealing_key: "ab".repeat(32),
             allow_insecure_sealing_key: false,
         };
-        assert!(LocalEnclave::from_config(&real, RM).is_ok());
+        assert!(LocalEnclave::from_config(&real, manifest()).is_ok());
     }
 
     /// One report per boot: it binds `enclave_pk ‖ rm_digest` and is the
     /// same object on every call.
     #[test]
     fn test_identity_report_binds_public_key_and_manifest_digest() {
-        let enclave = LocalEnclave::new(key(9), RM).unwrap();
+        let enclave = LocalEnclave::new(key(9), manifest()).unwrap();
         let report = enclave.identity_report();
         assert_eq!(report.platform, TeePlatform::Local);
         assert_eq!(
             report.report_data,
-            identity_report_data(&enclave.public_key(), &RM)
+            identity_report_data(&enclave.public_key(), &manifest().digest())
         );
-        assert_eq!(*enclave.rm_digest(), RM);
+        assert_eq!(*enclave.rm_digest(), manifest().digest());
+        assert_eq!(*enclave.runtime_manifest(), manifest());
         assert!(report.platform_tcb.is_empty());
         assert!(report.cert_chain.is_empty());
         assert_eq!(report.policy_bits, PolicyFlags::LOCAL_DEVELOPMENT);
         assert!(std::ptr::eq(report, enclave.identity_report()));
 
-        // A different manifest digest changes the binding, not the key.
-        let other = LocalEnclave::new(key(9), [0x11; 32]).unwrap();
+        // A different manifest changes the binding, not the key.
+        let other = LocalEnclave::new(key(9), other_manifest()).unwrap();
         assert_eq!(other.public_key(), enclave.public_key());
         assert_ne!(
             other.identity_report().report_data,
@@ -450,7 +488,7 @@ mod tests {
 
     #[test]
     fn test_measurement_tracks_crate_version() {
-        let enclave = LocalEnclave::new(key(7), RM).unwrap();
+        let enclave = LocalEnclave::new(key(7), manifest()).unwrap();
         let expected: [u8; 32] = Sha256::digest(format!(
             "bdp-sync-prover-local-v{}",
             env!("CARGO_PKG_VERSION")
@@ -462,7 +500,7 @@ mod tests {
 
     #[test]
     fn sign_and_verify() {
-        let enclave = LocalEnclave::new(key(99), RM).unwrap();
+        let enclave = LocalEnclave::new(key(99), manifest()).unwrap();
         let message = b"hello world";
         let sig_bytes = enclave.sign(message).unwrap();
 
@@ -474,7 +512,7 @@ mod tests {
 
     #[test]
     fn enclave_type_identity() {
-        let enclave = LocalEnclave::new(key(42), RM).unwrap();
+        let enclave = LocalEnclave::new(key(42), manifest()).unwrap();
         let et = enclave.enclave_type();
         assert_eq!(et.id, "bdp-sync-prover-local");
         assert_eq!(et.version, env!("CARGO_PKG_VERSION"));
@@ -482,7 +520,7 @@ mod tests {
 
     #[test]
     fn attestation_report_structure() {
-        let enclave = LocalEnclave::new(key(7), RM).unwrap();
+        let enclave = LocalEnclave::new(key(7), manifest()).unwrap();
         let report = enclave.identity_report();
 
         assert_eq!(report.platform, TeePlatform::Local);
@@ -490,7 +528,7 @@ mod tests {
         assert_eq!(report.enclave_type.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(
             report.report_data,
-            identity_report_data(&enclave.public_key(), &RM)
+            identity_report_data(&enclave.public_key(), &manifest().digest())
         );
         assert_eq!(report.measurement, enclave.measurement);
         // Report should be valid CBOR (COSE_Sign1 tag 18)
@@ -509,7 +547,7 @@ mod tests {
 
     #[test]
     fn attestation_contains_user_data() {
-        let enclave = LocalEnclave::new(key(5), RM).unwrap();
+        let enclave = LocalEnclave::new(key(5), manifest()).unwrap();
         let report = enclave.identity_report();
         let report_data = report.report_data;
 

@@ -673,8 +673,16 @@ mod tests {
         use bdp_sync_prover::identity::SigningTag;
         use bdp_sync_prover_local::LocalEnclave;
 
-        let rm = [0x5A; 32];
-        let enclave = LocalEnclave::new([9u8; 32].into(), rm).expect("enclave");
+        let manifest = bdp_sync_prover::manifest::RuntimeManifest {
+            provider: "test".into(),
+            build_profile: bdp_sync_prover::manifest::BuildProfile::Release,
+            effective_base_url: "https://example.test".into(),
+            provider_environment: "production".into(),
+            bank_identifier_scheme: "bic".into(),
+            credential_id: "cred".into(),
+            sealing_key_is_zero: false,
+        };
+        let enclave = LocalEnclave::new([9u8; 32].into(), manifest).expect("enclave");
         let pk = enclave.public_key();
 
         let id_hash = compute_id_hash("tx-9");

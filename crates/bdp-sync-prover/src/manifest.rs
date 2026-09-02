@@ -1,0 +1,287 @@
+//! Attested runtime manifest (design §4.5, RFC-0008 Stage 3).
+//!
+//! Attestation proves *code*; the runtime manifest `RM` discloses **which
+//! data source and semantics** that code was configured against, so a
+//! verifier can tell a production deployment from a sandbox or mock one
+//! (threat A13). Its digest is bound into the enclave's boot IDENTITY
+//! report and the manifest itself travels in cleartext in every
+//! `SyncCommitment`; a verifier recomputes the digest and rejects any
+//! mismatch.
+//!
+//! The manifest carries exactly the behaviour-determining configuration
+//! that the launch measurement does **not** already fix, with secrets
+//! replaced by non-secret identities or commitments. Everything else
+//! (bind addresses, store knobs, log level, retention) is allow-listed
+//! inert and deliberately excluded.
+//!
+//! # Canonical encoding
+//!
+//! ```text
+//! u16le(schema_version)
+//! ‖ u32le(len) ‖ provider
+//! ‖ u32le(len) ‖ build_profile           ("release" | "devmode")
+//! ‖ u32le(len) ‖ effective_base_url
+//! ‖ u32le(len) ‖ provider_environment
+//! ‖ u32le(len) ‖ bank_identifier_scheme
+//! ‖ u32le(len) ‖ credential_id
+//! ‖ sealing_key_is_zero (1 byte)
+//!
+//! rm_digest = SHA-256(canonical bytes)
+//! ```
+//!
+//! The field order is fixed by this module and by `bdp-sync-validator`,
+//! which re-implements it from wire fields without depending on this
+//! crate. Evolving the manifest means a new `schema_version`, never an
+//! in-place change (design §9.3).
+
+use std::fmt;
+
+use sha2::{Digest, Sha256};
+
+use crate::identity::DOMAIN_SEPARATOR;
+
+// ── Constants ────────────────────────────────────────────────────────────
+
+/// Version of the canonical form. Bump on any change to the field set or
+/// encoding.
+pub const MANIFEST_SCHEMA_VERSION: u16 = 1;
+
+/// Domain label for [`RuntimeManifest::credential_commitment`].
+const CREDENTIAL_COMMITMENT_LABEL: &[u8] = b"credential-id-v1";
+
+// ── BuildProfile ─────────────────────────────────────────────────────────
+
+/// Whether the binary was built with the `devmode` cargo feature.
+///
+/// `devmode` makes the upstream base URL runtime-overridable. It also
+/// changes the measurement, but it is disclosed here too so a verifier
+/// without a measurement policy still sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuildProfile {
+    /// Release build: the upstream base URL is a compiled-in constant.
+    Release,
+    /// `devmode` build: the upstream base URL may be overridden at runtime.
+    Devmode,
+}
+
+impl BuildProfile {
+    /// Map `cfg!(feature = "devmode")` onto a profile.
+    pub fn from_devmode(devmode: bool) -> Self {
+        if devmode {
+            Self::Devmode
+        } else {
+            Self::Release
+        }
+    }
+
+    /// Wire spelling of the profile.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Devmode => "devmode",
+        }
+    }
+
+    /// Parse the wire spelling.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "release" => Some(Self::Release),
+            "devmode" => Some(Self::Devmode),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for BuildProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ── RuntimeManifest ──────────────────────────────────────────────────────
+
+/// The runtime manifest `RM` of design §4.5.
+///
+/// Holds no secrets: `credential_id` is a public identifier (Plaid
+/// `client_id`, Teller `application_id`) or a one-way commitment
+/// ([`RuntimeManifest::credential_commitment`]) to one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RuntimeManifest {
+    /// Provider type: `mock`, `plaid`, `yapily`, `teller`. Cross-checked
+    /// against the measurement; `mock` means fabricated data.
+    pub provider: String,
+    /// Release or `devmode` build.
+    pub build_profile: BuildProfile,
+    /// The upstream host actually in use. In a release build this is the
+    /// provider's production constant; anything else is non-production.
+    pub effective_base_url: String,
+    /// The provider's in-binary sandbox/production selector: Teller
+    /// `environment` verbatim; Yapily `fix_sandbox_iban_checksums=<bool>`;
+    /// Plaid `jurisdiction`; `mock` for the mock provider.
+    pub provider_environment: String,
+    /// Effective bank identifier scheme (`bic`, `aba`, `dbc`, …). Changes
+    /// the canonical fingerprint preimage, so it must match the fingerprint
+    /// committee's accepted schemes.
+    pub bank_identifier_scheme: String,
+    /// Non-secret identity of the API credential in use, or a commitment
+    /// to it. Never the secret itself.
+    pub credential_id: String,
+    /// Whether the enclave runs on the all-zero sealing key — the
+    /// development tell (design P0-3).
+    pub sealing_key_is_zero: bool,
+}
+
+impl RuntimeManifest {
+    /// Canonical, versioned, length-prefixed serialization (see module docs).
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&MANIFEST_SCHEMA_VERSION.to_le_bytes());
+        for field in [
+            self.provider.as_str(),
+            self.build_profile.as_str(),
+            self.effective_base_url.as_str(),
+            self.provider_environment.as_str(),
+            self.bank_identifier_scheme.as_str(),
+            self.credential_id.as_str(),
+        ] {
+            let len = u32::try_from(field.len()).expect("manifest field exceeds u32");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(field.as_bytes());
+        }
+        out.push(u8::from(self.sealing_key_is_zero));
+        out
+    }
+
+    /// `rm_digest = SHA-256(canonical_bytes)`.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.canonical_bytes()).into()
+    }
+
+    /// One-way commitment to a credential that has no public identity
+    /// (e.g. the Yapily `api_key`): `hex(SHA-256(DST ‖ "credential-id-v1"
+    /// ‖ secret))`.
+    ///
+    /// A verifier that keeps a registry of production credential
+    /// commitments can decide production-vs-sandbox without the operator
+    /// disclosing the credential (design §4.5, Yapily caveat).
+    pub fn credential_commitment(secret: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(DOMAIN_SEPARATOR);
+        hasher.update(CREDENTIAL_COMMITMENT_LABEL);
+        hasher.update(secret.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> RuntimeManifest {
+        RuntimeManifest {
+            provider: "teller".into(),
+            build_profile: BuildProfile::Release,
+            effective_base_url: "https://api.teller.io".into(),
+            provider_environment: "production".into(),
+            bank_identifier_scheme: "aba".into(),
+            credential_id: "app_123".into(),
+            sealing_key_is_zero: false,
+        }
+    }
+
+    #[test]
+    fn test_canonical_layout_is_pinned() {
+        let m = sample();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&1u16.to_le_bytes());
+        for f in [
+            "teller",
+            "release",
+            "https://api.teller.io",
+            "production",
+            "aba",
+            "app_123",
+        ] {
+            expected.extend_from_slice(&u32::try_from(f.len()).expect("fits").to_le_bytes());
+            expected.extend_from_slice(f.as_bytes());
+        }
+        expected.push(0);
+        assert_eq!(m.canonical_bytes(), expected);
+        let digest: [u8; 32] = Sha256::digest(&expected).into();
+        assert_eq!(m.digest(), digest);
+    }
+
+    #[test]
+    fn test_every_field_changes_the_digest() {
+        let base = sample();
+        let variants = [
+            RuntimeManifest {
+                provider: "mock".into(),
+                ..base.clone()
+            },
+            RuntimeManifest {
+                build_profile: BuildProfile::Devmode,
+                ..base.clone()
+            },
+            RuntimeManifest {
+                effective_base_url: "https://sandbox.teller.io".into(),
+                ..base.clone()
+            },
+            RuntimeManifest {
+                provider_environment: "sandbox".into(),
+                ..base.clone()
+            },
+            RuntimeManifest {
+                bank_identifier_scheme: "bic".into(),
+                ..base.clone()
+            },
+            RuntimeManifest {
+                credential_id: "app_456".into(),
+                ..base.clone()
+            },
+            RuntimeManifest {
+                sealing_key_is_zero: true,
+                ..base.clone()
+            },
+        ];
+        for (i, v) in variants.iter().enumerate() {
+            assert_ne!(v.digest(), base.digest(), "variant {i}");
+        }
+    }
+
+    /// Length prefixes stop two manifests from colliding by moving a
+    /// boundary between adjacent fields.
+    #[test]
+    fn test_field_boundaries_are_unambiguous() {
+        let a = RuntimeManifest {
+            provider: "ab".into(),
+            provider_environment: "c".into(),
+            ..sample()
+        };
+        let b = RuntimeManifest {
+            provider: "a".into(),
+            provider_environment: "bc".into(),
+            ..sample()
+        };
+        assert_ne!(a.digest(), b.digest());
+    }
+
+    #[test]
+    fn test_build_profile_round_trips() {
+        for p in [BuildProfile::Release, BuildProfile::Devmode] {
+            assert_eq!(BuildProfile::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(BuildProfile::parse("debug"), None);
+        assert_eq!(BuildProfile::from_devmode(true), BuildProfile::Devmode);
+        assert_eq!(BuildProfile::from_devmode(false), BuildProfile::Release);
+    }
+
+    #[test]
+    fn test_credential_commitment_hides_and_pins_the_secret() {
+        let c = RuntimeManifest::credential_commitment("api-key-secret");
+        assert_eq!(c.len(), 64);
+        assert!(!c.contains("api-key"));
+        assert_eq!(c, RuntimeManifest::credential_commitment("api-key-secret"));
+        assert_ne!(c, RuntimeManifest::credential_commitment("api-key-secret2"));
+    }
+}

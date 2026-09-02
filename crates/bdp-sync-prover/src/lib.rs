@@ -20,6 +20,8 @@
 //!   `TeePlatform`, `TcbComponent`, `PolicyFlags`, `AttestedBatchCommitment`).
 //! - [`identity`] — domain separation, IDENTITY `report_data`, session
 //!   context and the commitment payload (the cross-repo byte contract).
+//! - [`manifest`] — the attested runtime manifest (`RuntimeManifest`) whose
+//!   digest the IDENTITY report binds (design §4.5).
 //! - [`enclave`] — `EnclaveOperations` trait and `EnclaveError`.
 //! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`,
 //!   and the `ProvedChange` seam that lets a stage sit under the prover).
@@ -34,6 +36,7 @@
 pub mod attestation;
 pub mod enclave;
 pub mod identity;
+pub mod manifest;
 pub mod prover;
 pub mod signing;
 pub mod verification;
@@ -47,6 +50,7 @@ pub use identity::{
     identity_report_data, CommitmentPayload, SessionContext, SigningTag, DOMAIN_SEPARATOR,
     NO_RUNTIME_MANIFEST,
 };
+pub use manifest::{BuildProfile, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
 pub use prover::TransactionSyncProver;
 pub use signing::{ProvedChange, SignedChange};
 pub use verification::{

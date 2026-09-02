@@ -51,8 +51,8 @@ pub fn verify_identity_binding(
     let expected = identity_report_data(enclave_public_key, rm_digest);
     if expected != *report_data {
         return Err(AttestationVerificationError::IdentityBindingMismatch {
-            expected,
-            actual: *report_data,
+            expected: Box::new(expected),
+            actual: Box::new(*report_data),
         });
     }
     Ok(())
@@ -250,13 +250,26 @@ fn extract_bytes_field(
 mod tests {
     use super::*;
     use bdp_sync_prover::enclave::EnclaveOperations;
+    use bdp_sync_prover::manifest::{BuildProfile, RuntimeManifest};
     use bdp_sync_prover_local::LocalEnclave;
 
-    const RM: [u8; 32] = [0x5A; 32];
+    fn manifest() -> RuntimeManifest {
+        RuntimeManifest {
+            provider: "test".into(),
+            build_profile: BuildProfile::Release,
+            effective_base_url: "https://example.test".into(),
+            provider_environment: "production".into(),
+            bank_identifier_scheme: "bic".into(),
+            credential_id: "cred".into(),
+            sealing_key_is_zero: false,
+        }
+    }
 
     fn make_enclave(byte: u8) -> LocalEnclave {
-        LocalEnclave::new([byte; 32].into(), RM).expect("enclave creation")
+        LocalEnclave::new([byte; 32].into(), manifest()).expect("enclave creation")
     }
+
+    const RM: [u8; 32] = [0x5A; 32];
 
     #[test]
     fn test_identity_report_data_matches_prover_crate() {
@@ -311,7 +324,7 @@ mod tests {
             &report.report_data,
             &enclave.enclave_type().version,
             &enclave.public_key(),
-            &RM,
+            &manifest().digest(),
         );
         assert!(result.is_ok(), "verification failed: {result:?}");
     }
@@ -327,7 +340,7 @@ mod tests {
             &report.report_data,
             &enclave.enclave_type().version,
             &enclave.public_key(),
-            &RM,
+            &manifest().digest(),
         );
         assert!(matches!(
             result,
@@ -351,7 +364,7 @@ mod tests {
                 &report.report_data,
                 &version,
                 &other.public_key(),
-                &RM,
+                &manifest().digest(),
             ),
             Err(AttestationVerificationError::IdentityBindingMismatch { .. })
         ));

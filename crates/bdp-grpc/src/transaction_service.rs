@@ -16,7 +16,8 @@ use crate::error;
 use crate::google::protobuf::Timestamp;
 use crate::net::pso::sra::provider::attestation::v1::{
     AttestationReport as ProtoAttestationReport, PolicyFlags as ProtoPolicyFlags,
-    TcbComponent as ProtoTcbComponent, TeePlatform as ProtoTeePlatform,
+    RuntimeManifest as ProtoRuntimeManifest, TcbComponent as ProtoTcbComponent,
+    TeePlatform as ProtoTeePlatform,
 };
 use crate::net::pso::sra::provider::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
@@ -40,7 +41,9 @@ use bdp_sync_commitment::{
     BatchCommitment, CommitmentChange, CommitmentSupport, SyncCommitment, SyncCommitmentState,
 };
 use bdp_sync_fingerprint::{NotFingerprinted, TransactionSyncFingerprinter};
-use bdp_sync_prover::{EnclaveOperations, TeePlatform, TransactionSyncProver};
+use bdp_sync_prover::{
+    EnclaveOperations, TeePlatform, TransactionSyncProver, MANIFEST_SCHEMA_VERSION,
+};
 use chrono::{MappedLocalTime, TimeZone, Utc};
 use tracing::{info, warn};
 use volo_grpc::codegen::{mpsc, ReceiverStream};
@@ -368,6 +371,23 @@ where
                         seals: Vec::new(),
                         rm_digest: summary.rm_digest.to_vec().into(),
                         commitment_signature: summary.commitment_signature.into(),
+                        runtime_manifest: Some(ProtoRuntimeManifest {
+                            schema_version: u32::from(MANIFEST_SCHEMA_VERSION),
+                            provider: summary.runtime_manifest.provider.into(),
+                            build_profile: summary.runtime_manifest.build_profile.as_str().into(),
+                            effective_base_url: summary.runtime_manifest.effective_base_url.into(),
+                            provider_environment: summary
+                                .runtime_manifest
+                                .provider_environment
+                                .into(),
+                            bank_identifier_scheme: summary
+                                .runtime_manifest
+                                .bank_identifier_scheme
+                                .into(),
+                            credential_id: summary.runtime_manifest.credential_id.into(),
+                            sealing_key_is_zero: summary.runtime_manifest.sealing_key_is_zero,
+                            _unknown_fields: Default::default(),
+                        }),
                         _unknown_fields: Default::default(),
                     };
 

@@ -11,6 +11,8 @@ use std::fmt::Debug;
 use bdp_sync_commitment::BatchCommitment;
 use chrono::{DateTime, Utc};
 
+use crate::manifest::RuntimeManifest;
+
 // ── TeePlatform ──────────────────────────────────────────────────────────
 
 /// TEE platform that produced an attestation report.
@@ -149,6 +151,9 @@ pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync>
     pub attestation: AttestationReport,
     /// Ed25519 public key of the enclave signing key.
     pub enclave_public_key: [u8; 32],
+    /// The runtime manifest the enclave booted with, disclosed in cleartext
+    /// so a verifier can recompute `rm_digest` and apply a source policy.
+    pub runtime_manifest: RuntimeManifest,
     /// Digest of the runtime manifest bound in `attestation.report_data`.
     pub rm_digest: [u8; 32],
     /// Timestamp when the sync session completed.

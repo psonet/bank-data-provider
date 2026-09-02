@@ -149,7 +149,7 @@ reviewer can run to see the stage working.
   under consent B, and that tampering `next_cursor` or `transaction_count`
   fails the commitment signature.
 
-### Stage 3 — Attested runtime manifest (§4.5, §9.3, P1-7b, A13)
+### Stage 3 — Attested runtime manifest (§4.5, §9.3, P1-7b, A13) — *implemented*
 
 - `RuntimeManifest` in `bdp-sync-prover` with the exact field set of
   design §4.5 and a canonical, versioned, length-prefixed byte encoding;

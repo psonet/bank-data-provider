@@ -20,7 +20,7 @@ use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
-use bdp_sync_prover::{EnclaveOperations, TransactionSyncProver, NO_RUNTIME_MANIFEST};
+use bdp_sync_prover::{BuildProfile, EnclaveOperations, RuntimeManifest, TransactionSyncProver};
 use bdp_sync_prover_local::LocalEnclave;
 use bdp_yapily::config::{ConfigRoot, StoreConfig, YapilyConfig};
 use bdp_yapily::{
@@ -31,6 +31,20 @@ use hocon::HoconLoader;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use volo_http::server::Server as HttpServer;
+
+/// The Yapily API host this build talks to: the production constant in a
+/// release build, the configured override under `devmode`.
+fn yapily_base_url(config: &YapilyConfig) -> &str {
+    #[cfg(feature = "devmode")]
+    {
+        config.api_base_url.as_str()
+    }
+    #[cfg(not(feature = "devmode"))]
+    {
+        let _ = config;
+        "https://api.yapily.com"
+    }
+}
 
 /// Default configuration embedded into the binary at compile time.
 const DEFAULT_CONFIG: &str = include_str!("../../resources/default.conf");
@@ -142,17 +156,39 @@ async fn run_server<CS, SS, SSS>(
         Arc::clone(&metrics),
     ));
 
+    // The runtime manifest (design §4.5) discloses which data source this
+    // measured binary is configured against; its digest is bound into the
+    // enclave's boot IDENTITY report so a verifier can tell production from
+    // sandbox or mock. Secrets never enter it.
+    let runtime_manifest = RuntimeManifest {
+        provider: "yapily".to_string(),
+        build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
+        effective_base_url: yapily_base_url(&config).to_string(),
+        // Yapily has no non-secret prod/sandbox selector; the checksum fix is
+        // the only plaintext sandbox tell (design §4.5 caveat).
+        provider_environment: format!(
+            "fix_sandbox_iban_checksums={}",
+            config.fix_sandbox_iban_checksums
+        ),
+        bank_identifier_scheme: config.bank_identifier_scheme.to_string(),
+        // The api_key selects the aggregator account; bind a one-way
+        // commitment to it, never the key.
+        credential_id: RuntimeManifest::credential_commitment(&config.api_key),
+        sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+    };
+
     // The enclave applies the operator's sealing-key policy: the all-zero
     // placeholder is refused unless `tee.allow_insecure_sealing_key` is set.
-    // It takes its one IDENTITY report here, at boot. No runtime manifest is
-    // bound yet (RFC-0008 Stage 3 assembles it).
+    // It takes its one IDENTITY report here, at boot.
     let enclave = Arc::new(
-        LocalEnclave::from_config(&config.tee, NO_RUNTIME_MANIFEST)
+        LocalEnclave::from_config(&config.tee, runtime_manifest)
             .expect("Failed to create local enclave from `tee` config"),
     );
     info!(
         enclave_type = %enclave.enclave_type(),
         enclave_public_key = %hex::encode(enclave.public_key()),
+        rm_digest = %hex::encode(enclave.rm_digest()),
+        runtime_manifest = ?enclave.runtime_manifest(),
         "Local enclave ready",
     );
     let prover = Arc::new(TransactionSyncProver::new(
