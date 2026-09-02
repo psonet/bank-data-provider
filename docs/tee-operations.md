@@ -799,12 +799,13 @@ disables the check for a single-instance development setup.
 
 ## Known gaps to plan around
 
-- **SNP certificate table.** `cert_chain_from_table` requires the
-  hypervisor-provisioned VCEK/ASK/ARK table in the extended report. On
-  hosts that do not provision it (AWS, some GCP images) startup fails with
-  `incomplete certificate chain`; the fallback that fetches the VCEK from
-  AMD's KDS is not written yet. The same table feeds the RA-TLS evidence,
-  so joining is affected too.
+- **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
+  table in the extended report (AWS, some GCP images) are covered by the
+  KDS fallback (`tee.snp.kds`, RFC-0013): the guest fetches the chain for
+  its own chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's
+  roots before starting. The guest therefore needs egress to the KDS (or a
+  mirror named in `base_url`) on such hosts; firmware older than report
+  version 3 does not state the product, so set `tee.snp.kds.product` there.
 - **First SNP boot on hardware** has not been done; the report, derived-key
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
@@ -851,6 +852,12 @@ tee {
     peer_measurements     = ["8c1e…", "a04f…"]             # who may join; own measurement always allowed;
                                                            # disclosed in the runtime manifest
     join_timeout_secs     = 10                             # per peer
+    kds {                                                  # RFC-0013: when the host provisions no certificate table
+      enabled      = true                                  # fetch VCEK → ASK → ARK from AMD's KDS
+      base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy
+      product      = "auto"                                # auto | Milan | Genoa | Turin (set for report version < 3)
+      timeout_secs = 10
+    }
   }
 }
 

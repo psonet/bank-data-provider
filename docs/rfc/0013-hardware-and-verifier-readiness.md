@@ -1,0 +1,160 @@
+# RFC-0013: Hardware and Verifier Readiness
+
+- **Status**: In Progress (three stacked PRs; see "Stages")
+- **Created**: 2026-09-02
+- **Depends on**: RFC-0008 (SEV-SNP profile, verifier policy), RFC-0010
+  (`srs_digest`), RFC-0012 (`sequence`)
+- **Implements**: `docs/tee-state-integrity-design.md` §12.10 "SNP
+  certificate table fallback", P1-7 reproducible measurement (§9.1,
+  OQ-A4), and "Verifier-side registries (trusted attesters,
+  measurements)"
+
+## Problem Statement
+
+Three things stand between the stack as built and a first production
+deployment on SEV-SNP hardware:
+
+1. **The certificate table is not always there.** The SNP profile reads
+   the VCEK → ASK → ARK chain from the extended report's certificate
+   table, which the hypervisor provisions from AMD's Key Distribution
+   Service (KDS). Some hosts (AWS, some GCP images, bare metal without
+   `snphost` provisioning) provision nothing, and startup fails with
+   `incomplete certificate chain`. The chain is public material, keyed by
+   the chip id and the TCB the report itself states; the guest can fetch
+   it.
+2. **A measurement is a number nobody published.** `cli tee measure`
+   computes the launch digest of a guest profile, but no release publishes
+   the digests a verifier should accept, so `--accept-measurement` values
+   come from operators by hand and there is no way to check that a
+   measurement corresponds to a release.
+3. **Verifier policy lives in command-line flags.** Trusted attesters,
+   accepted measurements, TCB floors, accepted SRS digests and the
+   production switch are repeated flags on every CLI call, and a library
+   consumer assembles the same structures by hand. Nothing distributes a
+   verifier's policy as a document that can be reviewed and shared.
+
+## Non-Goals
+
+- Anchoring policy on an L2 or signing it with `SK_policy` (design §9.2):
+  the registry file here is the input such a mechanism would sign.
+- Reproducing the *container* image bit-for-bit: the SNP launch
+  measurement covers the guest firmware, kernel, initrd and command line
+  of the confidential VM, not the container layers inside it. This RFC
+  publishes the launch digests of a declared reference guest profile and
+  the digests of the release binaries; the confidential-container policy
+  that pins the container image is a deployment property.
+- A verifier-side KDS fetch: the prover carries the chain on the wire
+  (RFC-0008), and a verifier that gets a stream without one should
+  reject it, not repair it.
+
+## Design
+
+### KDS fallback (Stage 1)
+
+```hocon
+tee.snp.kds {
+  enabled     = true                          # fetch the chain when the host provided none
+  base_url    = "https://kdsintf.amd.com"     # AMD's KDS; override for a mirror or a proxy
+  product     = "auto"                        # auto | Milan | Genoa | Turin
+  timeout_secs = 10
+}
+```
+
+The device report source returns the report with whatever chain the
+certificate table held. When the chain is incomplete and `kds.enabled`,
+the boot fetches the missing material from the KDS the way the hypervisor
+would have:
+
+```text
+VCEK   GET {base}/vcek/v1/{Product}/{chip_id hex}?blSPL=..&teeSPL=..&snpSPL=..&ucodeSPL=..   (DER)
+ASK+ARK GET {base}/vcek/v1/{Product}/cert_chain                                            (PEM, ASK then ARK)
+```
+
+`chip_id` and the four SPL values come from the report's `CHIP_ID` and
+`REPORTED_TCB`, so the fetched VCEK is exactly the one that signed it.
+`Product` is inferred from the report's CPUID family and model (report
+version 3: family 0x19 model 0x00–0x0F Milan, 0x10–0x1F Genoa; family
+0x1A Turin) or, for older firmware that does not report them, taken from
+`product`. The fetched chain goes through the same verification as a
+provisioned one (RFC-0008: ARK pinned to AMD's roots, VCEK → ASK → ARK,
+report signature) before the enclave starts, so a wrong or hostile KDS
+answer is a startup failure, not a weaker identity. The fetch runs on a
+plain thread outside the async runtime, with a bounded timeout, and is
+logged with the product and TCB it asked for. A host that does provision
+the table never contacts the KDS.
+
+### Verifier registry (Stage 2)
+
+A JSON document a verifier reviews once and passes to every check:
+
+```json
+{
+  "schema_version": 1,
+  "require_production": true,
+  "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+  "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
+  "tcb_floors":   { "snp": 21, "microcode": 209 },
+  "srs_digests":  [ "61c0…" ]
+}
+```
+
+`bdp-sync-validator::registry::VerifierRegistry` loads it (`load`,
+`from_json`), merges several (`merge`: unions of lists, maxima of floors,
+`require_production` if any says so), and derives the existing policy
+objects: `attestation_policy()`, `source_policy()` and
+`trusted_attesters()`. The CLI takes `--registry <file>` (repeatable);
+flags still work and add to what the registry says. A release's published
+measurement file (Stage 3) is a registry fragment, so a verifier's policy
+for a new release is `--registry my-policy.json --registry
+attestation-registry-v1.4.0.json`.
+
+### Published measurements (Stage 3)
+
+`deploy/snp/reference-guest.json` declares the reference confidential VM
+profile: the OVMF build (source repository, commit, and the hash of its
+measured pages, `--ovmf-hash`), the VMM, the vCPU types and counts a
+deployment may use. `cli tee measure --json` emits a registry fragment for
+one profile entry. The release workflow runs it for every entry of the
+reference profile and attaches `attestation-registry-<version>.json` to
+the GitHub release, labelled with the version, vCPU count, CPU type and
+VMM, together with the SHA-256 of every release binary. A verifier that
+trusts the repository's releases can accept exactly those measurements; an
+operator launching the reference profile lands on one of them.
+
+What this does and does not prove: the launch digest covers the guest
+firmware, kernel, initrd and command line, so it pins *the confidential VM
+image*, and the published binary digests pin *what the container runs*;
+the link between the two is the confidential-container policy of the
+deployment (design §9.1, A10). Both halves are now published per release
+instead of computed by hand.
+
+## Stages
+
+Three stacked pull requests on RFC-0012's stack (PR #90).
+
+### Stage 1 — KDS fallback
+
+- `bdp-sync-prover-snp::kds`: URL construction, product inference, PEM
+  chain splitting, a report-source wrapper that completes an incomplete
+  chain; `tee.snp.kds` configuration; the device path uses it.
+- **Milestone**: against a local stand-in KDS serving the genuine Milan
+  VCEK and AMD's ASK/ARK, a report source that returns no certificate
+  table boots an enclave whose chain verifies to AMD's roots; a table
+  that is complete never triggers a fetch; a wrong product, a 404 and a
+  VCEK for another chip fail the boot with the reason.
+
+### Stage 2 — Verifier registry
+
+- `bdp-sync-validator::registry`; CLI `--registry`.
+- **Milestone**: a registry file yields the same policy objects as the
+  equivalent flags; two files merge as specified; a malformed file is
+  rejected with the field named; `cli transaction load --registry
+  policy.json` behaves as the flags did.
+
+### Stage 3 — Published measurements
+
+- `cli tee measure --json`; `deploy/snp/reference-guest.json`; the release
+  workflow's `measurements` job and release asset; documentation.
+- **Milestone**: the workflow produces a registry fragment the CLI accepts
+  as `--registry`; the fragment lists one measurement per reference
+  profile entry and the digest of every release binary.

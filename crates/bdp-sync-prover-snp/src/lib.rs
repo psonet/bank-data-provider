@@ -46,9 +46,11 @@ use bdp_sync_prover::identity::identity_report_data;
 use bdp_sync_prover::manifest::RuntimeManifest;
 
 pub mod cluster;
+pub mod kds;
 pub mod seal;
 
 pub use cluster::{boot_cluster, ClusterConfig, SnpCluster};
+pub use kds::{KdsClient, KdsConfig, KdsReportSource, KdsRequest, Product};
 pub use seal::{IdentityCache, SealFlags, Sealer};
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -102,6 +104,9 @@ pub enum SnpError {
     /// The peer path failed (RA-TLS or the JOIN exchange).
     #[error("peer: {0}")]
     Peer(String),
+    /// The KDS fallback (RFC-0013) could not obtain the chain.
+    #[error("KDS: {0}")]
+    Kds(String),
 }
 
 // ── SnpConfig ────────────────────────────────────────────────────────────
@@ -148,6 +153,11 @@ pub struct SnpConfig {
     /// Seconds to wait for one peer before trying the next.
     #[serde(default = "default_join_timeout_secs")]
     pub join_timeout_secs: u64,
+
+    /// Fetch the VCEK chain from AMD's KDS when the host provisions no
+    /// certificate table (RFC-0013).
+    #[serde(default)]
+    pub kds: kds::KdsConfig,
 }
 
 impl Default for SnpConfig {
@@ -159,6 +169,7 @@ impl Default for SnpConfig {
             peers: Vec::new(),
             peer_measurements: Vec::new(),
             join_timeout_secs: default_join_timeout_secs(),
+            kds: kds::KdsConfig::default(),
         }
     }
 }
@@ -260,7 +271,17 @@ impl ReportSource for DeviceReportSource {
         let (report, certs) = firmware
             .get_ext_report(None, Some(report_data), None)
             .map_err(|e| SnpError::Device(e.to_string()))?;
-        let cert_chain = cert_chain_from_table(certs.unwrap_or_default())?;
+        // An incomplete table is not fatal here: the KDS fallback
+        // (RFC-0013) may complete it, and `abstract_report` refuses an
+        // incomplete chain otherwise.
+        let cert_chain = match cert_chain_from_table(certs.unwrap_or_default()) {
+            Ok(chain) => chain,
+            Err(SnpError::IncompleteChain(what)) => {
+                tracing::warn!(%what, "certificate table incomplete");
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
         Ok(RawSnpReport { report, cert_chain })
     }
 }
@@ -530,7 +551,7 @@ impl SnpEnclave {
     ) -> Result<SnpCluster, SnpError> {
         let roots = bdp_ra_tls::SnpRoots::amd().map_err(|e| SnpError::Peer(e.to_string()))?;
         boot_cluster(
-            DeviceReportSource,
+            kds::KdsReportSource::new(DeviceReportSource, config.kds.clone()),
             &seal::DeviceSealer,
             config.identity_cache().as_ref(),
             manifest,

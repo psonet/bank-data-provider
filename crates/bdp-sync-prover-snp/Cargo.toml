@@ -28,6 +28,8 @@ serde.workspace = true
 
 # Async boot sequence (peer path) and the key-distribution listener
 tokio = { workspace = true, features = ["rt", "net", "time"] }
+# RFC-0013: fetch the VCEK chain from AMD\'s KDS when the host provisions none
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "blocking"] }
 
 
 # Observability / errors
