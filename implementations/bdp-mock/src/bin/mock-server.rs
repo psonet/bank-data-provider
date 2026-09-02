@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bdp_core::account::AccountServiceOrchestrator;
-use bdp_core::consent::ConsentServiceOrchestrator;
+use bdp_core::consent::{ConsentServiceOrchestrator, ConsentStateEraser, RetentionPolicy};
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
 use bdp_core::integration::instance::Quarantine;
 use bdp_core::ConsentStore;
@@ -23,8 +23,8 @@ use bdp_mock::data_store::MockBankDataStore;
 use bdp_mock::{MockIntegration, MockProviderData};
 use bdp_store::{
     store_kek_label, CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring,
-    EnvelopeKvStore, EnvelopeRuntime, EpochPlan, Heartbeat, KvEpochLedger, SnapshotStoreKv,
-    StoreKek, SyncHeadStoreKv,
+    EnvelopeKvStore, EnvelopeRuntime, EpochPlan, Heartbeat, KvConsentEraser, KvEpochLedger,
+    SnapshotStoreKv, StoreKek, SyncHeadStoreKv,
 };
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment::{SyncCommitmentStore, SyncHeadStore};
@@ -107,6 +107,7 @@ async fn run_server<CS, SS, SSS, HS>(
     metrics: Arc<Metrics>,
     envelope: EnvelopeRuntime,
     quarantine: Quarantine,
+    eraser: Arc<dyn ConsentStateEraser>,
 ) where
     CS: ConsentStore<MockProviderData> + 'static,
     SS: SnapshotStore + 'static,
@@ -116,12 +117,29 @@ async fn run_server<CS, SS, SSS, HS>(
     // ── Management HTTP server (metrics + health) ────────────────────────
     let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
 
-    let consent_service = Arc::new(ConsentServiceOrchestrator::new(
-        integration.clone(),
-        consent_store.clone(),
-        config.consent.max_confirmation_age_secs,
-        Arc::clone(&metrics),
-    ));
+    let consent_service = Arc::new(
+        ConsentServiceOrchestrator::new(
+            integration.clone(),
+            consent_store.clone(),
+            config.consent.max_confirmation_age_secs,
+            Arc::clone(&metrics),
+        )
+        // RFC-0014: deleting a consent erases its snapshots, tree states and
+        // sync heads too.
+        .with_eraser(eraser),
+    );
+    // RFC-0014: consents that can no longer produce data are deleted after
+    // their retention, through the same path.
+    if config.consent.retention.enabled {
+        let r = &config.consent.retention;
+        tokio::spawn(
+            Arc::clone(&consent_service).run_retention_janitor(RetentionPolicy {
+                terminal_days: r.terminal_days,
+                pending_hours: r.pending_hours,
+                sweep_interval_secs: r.sweep_interval_secs,
+            }),
+        );
+    }
 
     // Composable pipeline: raw → changes → proved changes → prover
     let tracked_integration = Arc::new(TransactionSyncAdapter::new(
@@ -499,6 +517,11 @@ async fn main() {
                 backend.namespace("sync_state"),
             ));
             let head_store = Arc::new(SyncHeadStoreKv::new(backend.namespace("sync_heads")));
+            let eraser: Arc<dyn ConsentStateEraser> = Arc::new(KvConsentEraser::new(
+                backend.namespace("snapshots"),
+                backend.namespace("sync_state"),
+                backend.namespace("sync_heads"),
+            ));
             run_server(
                 config,
                 consent_store,
@@ -510,6 +533,7 @@ async fn main() {
                 metrics,
                 envelope_runtime,
                 quarantine.clone(),
+                eraser,
             )
             .await;
         }
@@ -594,6 +618,15 @@ async fn main() {
                     .namespace("sync_heads")
                     .expect("sync_heads namespace"),
             ));
+            let eraser: Arc<dyn ConsentStateEraser> = Arc::new(KvConsentEraser::new(
+                backend.namespace("snapshots").expect("snapshots namespace"),
+                backend
+                    .namespace("sync_state")
+                    .expect("sync_state namespace"),
+                backend
+                    .namespace("sync_heads")
+                    .expect("sync_heads namespace"),
+            ));
             run_server(
                 config,
                 consent_store,
@@ -605,6 +638,7 @@ async fn main() {
                 metrics,
                 envelope_runtime,
                 quarantine.clone(),
+                eraser,
             )
             .await;
         }

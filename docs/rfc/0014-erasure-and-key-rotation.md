@@ -1,6 +1,6 @@
 # RFC-0014: Erasure and Key Rotation
 
-- **Status**: In Progress (two stacked PRs; see "Stages")
+- **Status**: Implemented (two stacked PRs; see "Stages")
 - **Created**: 2026-09-03
 - **Depends on**: RFC-0010 (store envelope), RFC-0012 (versioned CAS)
 - **Implements**: `docs/tee-state-integrity-design.md` §5.5 / G8
@@ -120,7 +120,7 @@ than wrap destruction), and an epoch's data is unreadable once retired
 
 Two stacked pull requests on RFC-0013's stack (PR #94).
 
-### Stage 1 — Epoch keys, rotation, re-wrap
+### Stage 1 — Epoch keys, rotation, re-wrap — *implemented*
 
 - Envelope keyring with current, open and retired epochs; `rewrap`; the
   `store_meta` epoch ledger; the re-wrap sweep; `tee.store_envelope.epoch`
@@ -133,7 +133,7 @@ Two stacked pull requests on RFC-0013's stack (PR #94).
   sweep is left to its own write; the sweep also seals a pre-RFC-0010
   plaintext record.
 
-### Stage 2 — Erasure and retention
+### Stage 2 — Erasure and retention — *implemented*
 
 - `ConsentEraser` over snapshots, tree states and sync heads; the consent
   service cascades; the retention janitor and its configuration;

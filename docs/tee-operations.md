@@ -640,7 +640,63 @@ tee {
 `enabled = false` writes plaintext and refuses to read sealed records; it
 is for development, not a way to fall back on a sealed store.
 
-### 6.4 What losing the key means
+### 6.4 Rotating and retiring the key (RFC-0014)
+
+The KEK is one of a series of **epochs**. Raise `tee.store_envelope.epoch`
+and restart every instance:
+
+```hocon
+tee.store_envelope { epoch = 2 }
+```
+
+The deployment records the new epoch in `store_meta` (a lower value than
+recorded refuses to start: `configured epoch 1 is below the recorded epoch
+2: a rollback`), seals new writes under epoch 2, keeps opening records under
+epoch 1, and runs a **re-wrap sweep** over the consent namespaces in the
+background: each record's data key is unwrapped under the old KEK and
+wrapped under the new one, in place, conditioned on the record's version;
+the payload bytes never change. Look for
+
+```text
+store envelope re-wrap sweep report=RewrapReport { namespace: "consent_records", scanned: 1204, rewrapped: 1204, conflicts: 0, retired: 0, unreadable: 0 }
+every consent record is sealed under the current epoch; earlier epochs may be retired epoch=2
+```
+
+A sweep that reports `conflicts` or `unreadable` runs again at the next
+boot. Once the ledger has recorded the sweep, **retire** the old epoch:
+
+```hocon
+tee.store_envelope { epoch = 2, retired_epochs = [1] }
+```
+
+From then on no instance derives epoch 1's key; a record still sealed under
+it fails with `record sealed under retired epoch 1: erased by key
+retirement`. Retiring an epoch whose sweep never completed is allowed and
+logged as a warning, because that is how a whole epoch's records are
+erased on purpose (design G8). The ledger recognises retired epochs by the
+key ids it recorded while they were open, so retirement never derives the
+key it retires.
+
+What this does and does not prove: the KEK is derived from the enclave
+seed and the epoch, so the material to re-derive it exists as long as the
+seed does. Retirement is enforced by the attested code refusing to derive,
+on every instance of the deployment, not by destroying key material; the
+setting is not in the runtime manifest, so a verifier cannot see it on the
+wire. The design's threshold variant would make it a destruction.
+
+### 6.5 Retention
+
+Consents that can no longer produce data are deleted by a janitor
+(`consent.retention`, RFC-0014): `Revoked`, `Expired` and `Error` consents
+`terminal_days` (default 30) after their last update, and consents never
+authorized `pending_hours` (default 24) after creation. Deletion goes
+through the same path as `DeleteConsent`: the provider is told, and the
+consent's snapshots, tree states and sync heads are erased with the record
+(`Consent sync state erased snapshots=… sync_states=… sync_heads=…`).
+Authorized consents are never touched. `enabled = false` turns the janitor
+off; `DeleteConsent` still cascades.
+
+### 6.6 What losing the key means
 
 The store key follows the enclave key. If a deployment loses its enclave
 identity (every instance lost its sealed cache and no peer is up; see
@@ -649,7 +705,7 @@ consent record becomes unreadable: users re-consent. The design accepts
 this (OQ-G4: re-fetchable state). Keep at least one member alive during
 host migrations, exactly as for the signing identity.
 
-### 6.5 What an operator must still do
+### 6.7 What an operator must still do
 
 - Encrypt the PostgreSQL volume and connection (`sslmode=require` in the
   store connection string; disk encryption on the host). The envelope
@@ -666,7 +722,7 @@ host migrations, exactly as for the signing identity.
   transaction stream and the store key are protected from the host; on the
   local profile they are not.
 
-### 6.6 What the design adds later
+### 6.8 What the design adds later
 
 Monthly epoch KEKs derived by a threshold OPRF across attested instances
 (no single instance holds the key), record- and epoch-level erasure as

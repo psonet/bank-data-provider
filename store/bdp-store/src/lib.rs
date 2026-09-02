@@ -13,6 +13,7 @@ pub mod commitment;
 pub mod consent;
 pub mod consent_proto;
 pub mod envelope;
+pub mod eraser;
 pub mod heartbeat;
 pub mod snapshot;
 pub mod sync_head;
@@ -24,6 +25,7 @@ pub use envelope::{
     EnvelopeRuntime, EpochKeys, EpochLedger, EpochLedgerState, EpochPlan, KvEpochLedger,
     Reconciled, RewrapReport, Rewrapper, StoreKek, STORE_KEK_LABEL,
 };
+pub use eraser::KvConsentEraser;
 pub use heartbeat::{BeatOutcome, Heartbeat};
 pub use snapshot::SnapshotStoreKv;
 pub use sync_head::SyncHeadStoreKv;

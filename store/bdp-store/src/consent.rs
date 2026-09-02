@@ -199,6 +199,13 @@ where
             .map_err(kv_to_domain)
     }
 
+    async fn list_all(&self) -> Result<Vec<ConsentRecord<D>>, DomainError> {
+        let all = self.records.list_all().await.map_err(kv_to_domain)?;
+        all.iter()
+            .map(|(_, value)| deserialize_consent::<D>(value))
+            .collect()
+    }
+
     async fn find_by<F>(&self, predicate: F) -> Result<Option<ConsentRecord<D>>, DomainError>
     where
         F: Fn(&ConsentRecord<D>) -> bool + Send + Sync,

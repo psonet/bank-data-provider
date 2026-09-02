@@ -63,6 +63,10 @@ pub trait ConsentStore<D: Clone + Send + Sync + Debug>: Send + Sync {
     /// Delete a consent record by its internal ID.
     fn delete(&self, consent_id: &str) -> impl Future<Output = Result<(), DomainError>> + Send;
 
+    /// Every consent record (full scan). Used by the retention janitor
+    /// (RFC-0014); not for request paths.
+    fn list_all(&self) -> impl Future<Output = Result<Vec<ConsentRecord<D>>, DomainError>> + Send;
+
     /// Find a consent record matching a predicate (full scan).
     ///
     /// Used by provider-specific callback handlers that need to locate a
@@ -105,6 +109,58 @@ pub trait ConsentStore<D: Clone + Send + Sync + Debug>: Send + Sync {
 
 // ── ConsentService ──────────────────────────────────────────────────────────
 
+/// What a consent's erasure removed besides the record itself (RFC-0014).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ErasureReport {
+    pub snapshots: usize,
+    pub sync_states: usize,
+    pub sync_heads: usize,
+}
+
+/// Removes everything a consent left behind in the sync stores: its
+/// snapshots, tree states and sync heads for every account (RFC-0014,
+/// design OQ-K5). Object-safe so a binary can hand it to the consent
+/// service whatever the backend.
+pub trait ConsentStateEraser: Send + Sync {
+    fn erase_consent<'a>(
+        &'a self,
+        consent_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ErasureReport, DomainError>> + Send + 'a>>;
+}
+
+/// How long consents that can no longer produce data are kept (RFC-0014).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Delete `Revoked`, `Expired` and `Error` consents this long after
+    /// their last update.
+    pub terminal_days: u32,
+    /// Delete consents still `AwaitingAuthorization` this long after
+    /// creation.
+    pub pending_hours: u32,
+    /// How often the janitor sweeps.
+    pub sweep_interval_secs: u64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            terminal_days: 30,
+            pending_hours: 24,
+            sweep_interval_secs: 3600,
+        }
+    }
+}
+
+/// What one retention sweep did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionSweep {
+    pub scanned: usize,
+    /// Consent ids deleted, with the reason.
+    pub deleted: Vec<(String, &'static str)>,
+    /// Consent ids whose deletion failed, with the error text.
+    pub failed: Vec<(String, String)>,
+}
+
 /// Orchestration layer for the consent lifecycle.
 ///
 /// Coordinates between the provider (bank API calls via
@@ -129,6 +185,8 @@ where
     /// Defaults to 300 seconds (5 minutes). Configurable per provider.
     max_confirmation_age_secs: u64,
     metrics: Arc<Metrics>,
+    /// RFC-0014: cascades a consent's deletion to the sync stores.
+    eraser: Option<Arc<dyn ConsentStateEraser>>,
 }
 
 impl<P, S> ConsentServiceOrchestrator<P, S>
@@ -146,7 +204,14 @@ where
             store,
             max_confirmation_age_secs,
             metrics,
+            eraser: None,
         }
+    }
+
+    /// Erase a consent's sync-store state when it is deleted (RFC-0014).
+    pub fn with_eraser(mut self, eraser: Arc<dyn ConsentStateEraser>) -> Self {
+        self.eraser = Some(eraser);
+        self
     }
 }
 
@@ -188,6 +253,96 @@ fn record_to_consent_info<D: Clone>(record: &ConsentRecord<D>) -> ConsentInfo {
         features: record.features.clone(),
         expires_at,
         bank_identifier_scheme: Some(record.bank_identifier_scheme),
+    }
+}
+
+// ── Retention (RFC-0014) ─────────────────────────────────────────────────────
+
+impl<P, S> ConsentServiceOrchestrator<P, S>
+where
+    P: ConsentIntegration + 'static,
+    S: ConsentStore<P::ProviderData> + 'static,
+    P::ProviderData: Clone + Send + Sync + Debug,
+{
+    /// Whether `record` is past its retention at `now`, and why.
+    fn retention_reason(
+        record: &ConsentRecord<P::ProviderData>,
+        policy: &RetentionPolicy,
+        now: DateTime<Utc>,
+    ) -> Option<&'static str> {
+        match record.status() {
+            ConsentRecordStatus::Revoked
+            | ConsentRecordStatus::Expired
+            | ConsentRecordStatus::Error => {
+                let horizon = chrono::Duration::days(i64::from(policy.terminal_days));
+                (now - record.updated_at >= horizon).then_some("terminal state past retention")
+            }
+            ConsentRecordStatus::AwaitingAuthorization => {
+                let horizon = chrono::Duration::hours(i64::from(policy.pending_hours));
+                (now - record.created_at >= horizon).then_some("never authorized")
+            }
+            ConsentRecordStatus::Authorized | ConsentRecordStatus::ReauthorizationRequired => None,
+        }
+    }
+
+    /// One retention pass: delete every consent past `policy` through the
+    /// ordinary `delete_consent` path (the provider is told, the sync state
+    /// is erased). Authorized consents are never touched.
+    pub async fn sweep_retention(
+        &self,
+        policy: &RetentionPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<RetentionSweep, DomainError> {
+        let mut sweep = RetentionSweep::default();
+        for record in self.store.list_all().await? {
+            sweep.scanned += 1;
+            let Some(reason) = Self::retention_reason(&record, policy, now) else {
+                continue;
+            };
+            match ConsentOperations::delete_consent(self, &record.consent_id).await {
+                Ok(_) => {
+                    info!(consent_id = %record.consent_id, reason, "Consent deleted by retention");
+                    sweep.deleted.push((record.consent_id, reason));
+                }
+                Err(e) => {
+                    warn!(consent_id = %record.consent_id, reason, error = %e, "Retention could not delete consent");
+                    sweep.failed.push((record.consent_id, e.to_string()));
+                }
+            }
+        }
+        Ok(sweep)
+    }
+
+    /// Sweep every `policy.sweep_interval_secs` until the process ends.
+    /// Spawn with `tokio::spawn`.
+    pub async fn run_retention_janitor(self: Arc<Self>, policy: RetentionPolicy) {
+        info!(
+            terminal_days = policy.terminal_days,
+            pending_hours = policy.pending_hours,
+            sweep_interval_secs = policy.sweep_interval_secs,
+            "consent retention janitor started (RFC-0014)"
+        );
+        loop {
+            match self.sweep_retention(&policy, Utc::now()).await {
+                Ok(sweep) if sweep.deleted.is_empty() && sweep.failed.is_empty() => {
+                    debug!(
+                        scanned = sweep.scanned,
+                        "retention sweep: nothing to delete"
+                    );
+                }
+                Ok(sweep) => info!(
+                    scanned = sweep.scanned,
+                    deleted = sweep.deleted.len(),
+                    failed = sweep.failed.len(),
+                    "retention sweep"
+                ),
+                Err(e) => warn!(error = %e, "retention sweep failed"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(
+                policy.sweep_interval_secs.max(1),
+            ))
+            .await;
+        }
     }
 }
 
@@ -496,6 +651,21 @@ where
         let provider_ref = self.provider.provider_ref(&record.provider_data);
 
         self.provider.delete(&record.provider_data).await?;
+
+        // RFC-0014: everything the consent left in the sync stores goes
+        // first, so a failure there never leaves orphans behind a deleted
+        // record.
+        if let Some(eraser) = &self.eraser {
+            let erased = eraser.erase_consent(consent_id).await?;
+            info!(
+                consent_id,
+                snapshots = erased.snapshots,
+                sync_states = erased.sync_states,
+                sync_heads = erased.sync_heads,
+                "Consent sync state erased",
+            );
+        }
+
         self.store.delete(consent_id).await?;
 
         // Drop the index entry too (no-op when the provider registered none).
@@ -982,6 +1152,10 @@ mod tests {
             let mut records = self.records.write().await;
             records.retain(|r| r.consent_id != consent_id);
             Ok(())
+        }
+
+        async fn list_all(&self) -> Result<Vec<ConsentRecord<TestProviderData>>, DomainError> {
+            Ok(self.records.read().await.clone())
         }
 
         async fn find_by<F>(
@@ -1631,6 +1805,16 @@ mod tests {
         async fn delete(&self, _consent_id: &str) -> Result<(), DomainError> {
             *self.record.lock().expect("lock poisoned") = None;
             Ok(())
+        }
+
+        async fn list_all(&self) -> Result<Vec<ConsentRecord<TestProviderData>>, DomainError> {
+            Ok(self
+                .record
+                .lock()
+                .expect("lock poisoned")
+                .clone()
+                .into_iter()
+                .collect())
         }
 
         async fn find_by<F>(
@@ -2611,5 +2795,187 @@ mod tests {
             "Expected ConsentNotFound, got: {:?}",
             err,
         );
+    }
+
+    // ── Retention and erasure (RFC-0014) ────────────────────────────────
+
+    mod retention {
+        use super::*;
+        use bdp_integration::consent::{
+            AuthorizedConsentState, AwaitingAuthorizationConsentState, ConsentRecordState,
+            RevokedConsentState,
+        };
+        use std::sync::Mutex as StdMutex;
+
+        /// A provider whose revoke and delete succeed; nothing else is needed
+        /// by the retention path.
+        struct RetentionProvider;
+        impl ConsentIntegration for RetentionProvider {
+            type ProviderData = TestProviderData;
+            fn initialize(
+                &self,
+                _institution_id: &str,
+                _country_code: &str,
+                _installation_id: &str,
+                _redirect_url: &str,
+                _locale: &str,
+            ) -> impl Future<Output = Result<(ConsentInitResult, TestProviderData), DomainError>> + Send
+            {
+                std::future::ready(Err(DomainError::Internal {
+                    message: "not used".into(),
+                }))
+            }
+            fn refresh_consent_status(
+                &self,
+                _provider_data: &TestProviderData,
+            ) -> impl Future<Output = Result<ConsentRefreshResult<TestProviderData>, DomainError>> + Send
+            {
+                std::future::ready(Err(DomainError::Internal {
+                    message: "not used".into(),
+                }))
+            }
+            fn revoke(
+                &self,
+                _provider_data: &TestProviderData,
+            ) -> impl Future<Output = Result<(), DomainError>> + Send {
+                std::future::ready(Ok(()))
+            }
+            fn recover(
+                &self,
+                _provider_data: &TestProviderData,
+                _locale: &str,
+            ) -> impl Future<Output = Result<(ConsentRecoverResult, TestProviderData), DomainError>> + Send
+            {
+                std::future::ready(Err(DomainError::Internal {
+                    message: "not used".into(),
+                }))
+            }
+            fn consent_access_token(&self, _provider_data: &TestProviderData) -> Option<String> {
+                None
+            }
+        }
+
+        struct CountingEraser(StdMutex<Vec<String>>);
+        impl ConsentStateEraser for CountingEraser {
+            fn erase_consent<'a>(
+                &'a self,
+                consent_id: &'a str,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = Result<ErasureReport, DomainError>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    self.0.lock().unwrap().push(consent_id.to_string());
+                    Ok(ErasureReport {
+                        snapshots: 2,
+                        sync_states: 2,
+                        sync_heads: 1,
+                    })
+                })
+            }
+        }
+
+        fn record(
+            id: &str,
+            state: ConsentRecordState,
+            age: chrono::Duration,
+        ) -> ConsentRecord<TestProviderData> {
+            let then = Utc::now() - age;
+            ConsentRecord {
+                consent_id: id.to_string(),
+                institution_id: "bank".into(),
+                installation_id: "app".into(),
+                created_at: then,
+                updated_at: then,
+                processing_version: Default::default(),
+                bank_identifier_scheme: BankIdentifierScheme::Bic,
+                redirect_url: "https://example.com/cb".parse().unwrap(),
+                features: vec![],
+                provider_data: TestProviderData { token: None },
+                state,
+            }
+        }
+
+        fn revoked(age_days: i64) -> ConsentRecordState {
+            ConsentRecordState::Revoked(RevokedConsentState {
+                revoked_at: Utc::now() - chrono::Duration::days(age_days),
+                was_active_for: chrono::Duration::zero(),
+            })
+        }
+
+        async fn service_with(
+            records: Vec<ConsentRecord<TestProviderData>>,
+        ) -> (
+            Arc<ConsentServiceOrchestrator<RetentionProvider, InMemoryConsentStore>>,
+            Arc<InMemoryConsentStore>,
+            Arc<CountingEraser>,
+        ) {
+            let store = Arc::new(InMemoryConsentStore::new());
+            for r in records {
+                store.seed(r).await;
+            }
+            let eraser = Arc::new(CountingEraser(StdMutex::new(Vec::new())));
+            let service = Arc::new(
+                ConsentServiceOrchestrator::new(
+                    Arc::new(RetentionProvider),
+                    Arc::clone(&store),
+                    300,
+                    Arc::new(Metrics::new()),
+                )
+                .with_eraser(eraser.clone()),
+            );
+            (service, store, eraser)
+        }
+
+        #[tokio::test]
+        async fn test_delete_consent_cascades_to_the_eraser() {
+            let (service, store, eraser) = service_with(vec![record(
+                "c-revoked",
+                revoked(1),
+                chrono::Duration::days(1),
+            )])
+            .await;
+            ConsentOperations::delete_consent(service.as_ref(), "c-revoked")
+                .await
+                .unwrap();
+            assert_eq!(eraser.0.lock().unwrap().as_slice(), ["c-revoked"]);
+            assert!(store.get_by_id("c-revoked").await.unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn test_retention_sweep_deletes_only_what_is_past_the_horizon() {
+            let now = Utc::now();
+            let authorized = ConsentRecordState::Authorized(AuthorizedConsentState {
+                authorized_at: now - chrono::Duration::days(400),
+                expires_at: now + chrono::Duration::days(90),
+            });
+            let pending = |hours: i64| {
+                ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                    provider_ref: String::new(),
+                    authorization_url_expires_at: now - chrono::Duration::hours(hours),
+                })
+            };
+            let (service, store, eraser) = service_with(vec![
+                record("old-revoked", revoked(40), chrono::Duration::days(40)),
+                record("fresh-revoked", revoked(2), chrono::Duration::days(2)),
+                record("old-authorized", authorized, chrono::Duration::days(400)),
+                record("stale-pending", pending(30), chrono::Duration::hours(30)),
+                record("fresh-pending", pending(1), chrono::Duration::hours(1)),
+            ])
+            .await;
+            let sweep = service
+                .sweep_retention(&RetentionPolicy::default(), now)
+                .await
+                .unwrap();
+            assert_eq!(sweep.scanned, 5);
+            let mut deleted: Vec<&str> = sweep.deleted.iter().map(|(id, _)| id.as_str()).collect();
+            deleted.sort_unstable();
+            assert_eq!(deleted, ["old-revoked", "stale-pending"]);
+            assert!(sweep.failed.is_empty());
+            assert_eq!(store.list_all().await.unwrap().len(), 3);
+            assert!(store.get_by_id("old-authorized").await.unwrap().is_some());
+            let mut erased = eraser.0.lock().unwrap().clone();
+            erased.sort_unstable();
+            assert_eq!(erased, ["old-revoked", "stale-pending"]);
+        }
     }
 }
