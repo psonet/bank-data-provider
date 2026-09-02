@@ -85,13 +85,15 @@ pub trait SyncCommitment: Send + Sync {
     /// Return the current root commitment.
     fn root(&self) -> Self::Commitment;
 
+    /// The value at `key`, or `None` when the key is absent (never
+    /// inserted, or removed).
+    fn get(&self, key: &[u8; 32]) -> Option<Self::F>;
+
     /// Generate a proof for the given key. The proof covers membership
     /// (key exists with some value) or non-membership (key absent / zero).
     ///
-    /// Returns `Err(SyncCommitmentError::ProofFailed)` if the proof
-    /// cannot be generated (e.g. the key's path does not exist in the
-    /// tree). This is expected for pre-mutation proofs of newly added
-    /// keys on initial sync.
+    /// Every key has a proof (RFC-0011); `Err(SyncCommitmentError::ProofFailed)`
+    /// only signals a serialization failure.
     fn prove(&self, key: [u8; 32]) -> Result<CommitmentProof, SyncCommitmentError>;
 
     /// Stateless verification: check that `proof` proves key→value under

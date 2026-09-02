@@ -147,9 +147,10 @@ impl<B, SS, T: SyncCommitment + SyncCommitmentState> TransactionSyncCommitment<B
 /// Prove a whole sync's changes against the tree before and after them.
 ///
 /// Pass 1 drops `Modified` / `Removed` changes for keys the committed tree
-/// never held (the guard) and takes each remaining key's pre-mutation proof
-/// against the previous root; pass 2 applies every mutation; pass 3 takes
-/// each key's post-mutation proof against the final root.
+/// does not hold (the guard) and takes each remaining key's pre-mutation
+/// proof against the previous root (membership, or absence for `Added`);
+/// pass 2 applies every mutation; pass 3 takes each key's post-mutation
+/// proof against the final root.
 fn prove_batch<T>(
     tree: &mut T,
     changes: Vec<TransactionChange>,
@@ -161,8 +162,7 @@ where
     let mut staged = Vec::with_capacity(changes.len());
     for change in changes {
         let tree_key = change.key();
-        let prev_proof = tree.prove(tree_key).ok();
-        if prev_proof.is_none()
+        if tree.get(&tree_key).is_none()
             && matches!(
                 &change,
                 TransactionChange::Modified(_) | TransactionChange::Removed { .. }
@@ -179,6 +179,14 @@ where
             );
             continue;
         }
+        // Membership (the old value) or, for an ADDED change, absence
+        // under the previous root (RFC-0011).
+        let prev_proof = Some(
+            tree.prove(tree_key)
+                .map_err(|e| DomainError::CommitmentError {
+                    message: e.to_string(),
+                })?,
+        );
         staged.push((change, prev_proof));
     }
 

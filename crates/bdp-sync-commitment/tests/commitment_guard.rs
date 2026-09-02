@@ -338,8 +338,8 @@ async fn test_commitment_guard_processes_committed_modified() {
 /// is in the tree.  The guard only applies to `Modified` and `Removed`
 /// variants — `Added` bypasses it unconditionally.
 ///
-/// On initial sync (empty tree), the pre-mutation proof is `None` because
-/// the key's path does not yet exist, and the post-mutation proof is Some.
+/// On initial sync (empty tree) the pre-mutation proof is an absence proof
+/// under the empty root (RFC-0011), and the post-mutation proof is present.
 #[tokio::test]
 async fn test_commitment_guard_processes_added_unconditionally() {
     let store = make_store();
@@ -357,11 +357,29 @@ async fn test_commitment_guard_processes_added_unconditionally() {
     );
 
     let proved = &output[0];
-    // On initial sync the key did not exist before insertion.
-    assert!(
-        proved.prev_proof.is_none(),
-        "Added change on initial sync must have no pre-mutation proof (prev_proof = None)"
-    );
+    // On initial sync the key did not exist before insertion: the previous
+    // proof opens the empty tree's root to absence.
+    let prev = proved
+        .prev_proof
+        .as_ref()
+        .expect("an Added change carries an absence proof under the previous root");
+    let empty_root = VerkleSyncCommitment::new().root();
+    assert!(VerkleSyncCommitment::verify(
+        &empty_root,
+        &id_hash("tx-new"),
+        None,
+        prev
+    ));
+    assert!(!VerkleSyncCommitment::verify(
+        &empty_root,
+        &id_hash("tx-new"),
+        Some(&<TransactionChange as CommitmentSupport<
+            ark_bls12_381::Fr,
+        >>::value(&TransactionChange::Added(make_tx(
+            "tx-new"
+        )))),
+        prev
+    ));
     // Post-mutation proof must be present and non-empty.
     assert!(
         !proved.curr_proof.proof_data.is_empty(),
