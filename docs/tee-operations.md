@@ -228,6 +228,46 @@ differs, is refused by every member and falls back to a genesis of its
 own: the log says `generating a NEW deployment identity` and the key is
 not the deployment's. Same store caveat as above.
 
+### 2.3 Where a measurement comes from
+
+On SEV-SNP the **measurement is not a hash of the BDP binary**. It is the
+launch digest the AMD Secure Processor computes over the guest's initial
+memory image when the VM starts: with measured direct boot that is the
+OVMF firmware, the kernel, the initrd and the kernel command line, plus the
+vCPU count and model. The same BDP binary in a different image (other
+kernel, other cmdline, more vCPUs) has a different measurement; the same
+image on another host of the same CPU family has the same one. It is
+48 bytes and appears verbatim in the attestation report; verifiers and
+peers read it from there and only from there.
+
+Three ways to obtain the value for `peer_measurements` (and for the
+CLI's `--accept-measurement` and the registration's `--measurement`):
+
+1. **From a running instance.** The identity request log line prints
+   `measurement=<hex>`, and the CLI prints `Measurement:` after verifying
+   a stream. Simplest, but only after the image has booted once, so for a
+   rolling upgrade boot the new image once in isolation (no `peers`, and
+   not yet listed by the members), read the value, then roll.
+2. **Precomputed from the image**, before it ever boots. The `sev` crate
+   this project already depends on ships the calculator
+   (`sev::measurement::snp::snp_calc_launch_digest`, the same one behind
+   the `sev-snp-measure` tool): give it the OVMF file, kernel, initrd,
+   command line, vCPU count and CPU type, and it returns the digest the
+   PSP will produce. This is the right way to update members' allow-lists
+   ahead of a rollout and to publish an expected measurement alongside a
+   release (design §9.1 reproducible builds; the CI step that does so is
+   not written yet).
+3. **From the registration.** `cli attester show` lists the measurements
+   the attester certified; if the deployment is registered, that set and
+   the allow-list should agree.
+
+Two consequences worth remembering: a **homogeneous deployment needs no
+`peer_measurements` at all**, because an instance's own measurement is
+always allowed and every member boots the same image; and the local
+profile's measurement is synthetic (`SHA-256("bdp-sync-prover-local-v{version}")`),
+derived from the crate version rather than from any image, so it changes
+only when the crate version does.
+
 ---
 
 ## 3. Removing an instance from an enclave
