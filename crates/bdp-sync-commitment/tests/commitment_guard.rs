@@ -29,7 +29,9 @@ use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_metrics::Metrics;
 use bdp_store::CommitmentStoreKv;
 use bdp_sync_commitment::commitment::{CommitmentBatchInfo, TransactionSyncCommitment};
-use bdp_sync_commitment::{CommitmentChange, SyncCommitmentStore};
+use bdp_sync_commitment::{
+    CommitmentChange, CommitmentProof, CommitmentSupport, SyncCommitment, SyncCommitmentStore,
+};
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -469,5 +471,153 @@ async fn test_commitment_metrics_tree_size_updated_after_added() {
         metrics.commitment_tree_size.get(),
         2,
         "commitment_tree_size gauge must equal 2 after inserting 2 Added changes"
+    );
+}
+
+// ── Proofs against the batch roots (RFC-0003, RFC-0010) ───────────────────
+
+/// An inner integration that answers with several pages.
+struct PagedIntegration {
+    pages: std::sync::Mutex<std::collections::VecDeque<Vec<TransactionChange>>>,
+}
+
+impl TransactionSyncIntegration for PagedIntegration {
+    type BatchInfo = MockBatchInfo;
+    type Change = TransactionChange;
+    type Summary = Cursor;
+
+    async fn load_changes(
+        &self,
+        _consent_id: &str,
+        _account_id: &str,
+        _consent_token: &str,
+        _options: LoadingOptions<MockBatchInfo>,
+    ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        let mut pages = self.pages.lock().unwrap();
+        let changes = pages.pop_front().expect("a page");
+        let state = if pages.is_empty() {
+            BatchLoadingState::Finished("final-cursor".to_string())
+        } else {
+            BatchLoadingState::HasMore(MockBatchInfo)
+        };
+        Ok(ChangeBatch { changes, state })
+    }
+}
+
+fn verify_against(
+    root: &[u8; 48],
+    change: &CommitmentChange<TransactionChange>,
+    proof: &CommitmentProof,
+) -> bool {
+    let value: ark_bls12_381::Fr = change.change.value();
+    let value = match &change.change {
+        TransactionChange::Removed { .. } => None,
+        _ => Some(&value),
+    };
+    let key = <TransactionChange as CommitmentSupport<ark_bls12_381::Fr>>::key(&change.change);
+    VerkleSyncCommitment::verify(root, &key, value, proof)
+}
+
+/// Every change of a multi-page sync carries a `curr_proof` that opens the
+/// sync's `commitment_root`, and every `prev_proof` opens its
+/// `prev_commitment_root`; pages before the last return no changes.
+#[tokio::test]
+async fn test_proofs_open_the_batch_roots_across_pages() {
+    let store = make_store();
+    seed_store(Arc::clone(&store), "seeded").await;
+
+    let mut modified = make_tx("seeded");
+    modified.content_hash = [0x99; 32];
+    let inner = Arc::new(PagedIntegration {
+        pages: std::sync::Mutex::new(
+            vec![
+                vec![
+                    TransactionChange::Added(make_tx("a")),
+                    TransactionChange::Added(make_tx("b")),
+                ],
+                vec![
+                    TransactionChange::Modified(modified),
+                    TransactionChange::Added(make_tx("c")),
+                    TransactionChange::Removed {
+                        id: "seeded-never".into(),
+                        id_hash: id_hash("seeded-never"),
+                    },
+                ],
+            ]
+            .into(),
+        ),
+    });
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+        inner,
+        Arc::clone(&store),
+        Arc::new(Metrics::new()),
+    );
+    let mut batch_info =
+        CommitmentBatchInfo::<MockBatchInfo, VerkleSyncCommitment>::try_from_after(After::Cursor(
+            "seed-cursor".to_string(),
+        ))
+        .unwrap();
+    let options = |bi| LoadingOptions {
+        batch_info: bi,
+        end_timestamp: Utc::now(),
+        processing_version: ProcessingVersion::default(),
+        bank_identifier: None,
+    };
+
+    let page1 = stage
+        .load_changes("consent-1", "account-1", "t", options(batch_info))
+        .await
+        .unwrap();
+    assert!(
+        page1.changes.is_empty(),
+        "pages before the last carry no changes"
+    );
+    batch_info = match page1.state {
+        BatchLoadingState::HasMore(bi) => bi,
+        BatchLoadingState::Finished(_) => panic!("expected another page"),
+    };
+    assert_eq!(batch_info.pending.len(), 2);
+
+    let page2 = stage
+        .load_changes("consent-1", "account-1", "t", options(batch_info))
+        .await
+        .unwrap();
+    let summary = match page2.state {
+        BatchLoadingState::Finished(s) => s,
+        BatchLoadingState::HasMore(_) => panic!("expected the last page"),
+    };
+    // a, b, modified seeded, c; the removal of a never-committed key is dropped.
+    assert_eq!(page2.changes.len(), 4);
+    assert_eq!(summary.transaction_count, 4);
+
+    for change in &page2.changes {
+        assert!(
+            verify_against(&summary.commitment_root, change, &change.curr_proof),
+            "curr_proof must open commitment_root"
+        );
+        assert!(
+            !verify_against(&summary.prev_commitment_root, change, &change.curr_proof),
+            "curr_proof must not open the previous root"
+        );
+    }
+    let seeded = page2
+        .changes
+        .iter()
+        .find(|c| matches!(&c.change, TransactionChange::Modified(_)))
+        .unwrap();
+    let prev = seeded
+        .prev_proof
+        .as_ref()
+        .expect("a committed key has a previous proof");
+    let old_value: ark_bls12_381::Fr =
+        CommitmentSupport::value(&TransactionChange::Added(make_tx("seeded")));
+    assert!(
+        VerkleSyncCommitment::verify(
+            &summary.prev_commitment_root,
+            &id_hash("seeded"),
+            Some(&old_value),
+            prev
+        ),
+        "prev_proof opens prev_commitment_root to the old value"
     );
 }

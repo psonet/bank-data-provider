@@ -179,6 +179,13 @@ Two stacked pull requests on RFC-0009's stack (PR #82).
 - Validator: `SourcePolicy` gains `forbid_dev_srs` and an optional accepted
   digest set; proof verification helpers. CLI: `--srs`, digest check,
   per-change proof verification.
+- `TransactionSyncCommitment` proves against the batch roots: the inner
+  pages are held back and, on the last page, pre-mutation proofs are taken
+  against the previous tree, all mutations applied, post-mutation proofs
+  taken against the final tree. Before this, only the last change's proof
+  opened `commitment_root` (the others were against intermediate states
+  that are not on the wire), which the first end-to-end verification
+  exposed.
 - **Milestone**: the crate's dev SRS rebuilt from its own monomial powers is
   bit-identical; a 256-point head of the real ceremony file parses,
   satisfies `e(τ·G₁, G₂) = e(G₁, τ·G₂)`, and commits/proves/verifies; a

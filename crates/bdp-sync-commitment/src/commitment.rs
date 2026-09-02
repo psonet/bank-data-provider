@@ -44,6 +44,8 @@ use bdp_core::integration::{
 ///   correct previous tree state from the store.
 /// - `tree`: the commitment tree, loaded lazily on the first page
 /// - `prev_commitment_root`: the root before any changes were applied
+/// - `pending`: the inner pages' changes, held back until the last page so
+///   every proof can be made against the two roots the wire carries
 ///
 /// Pages are processed sequentially — each `load_changes` call receives
 /// this struct via `options.batch_info` and returns it via
@@ -59,6 +61,10 @@ pub struct CommitmentBatchInfo<BI: BatchInfo, T: SyncCommitment> {
     pub tree: Option<T>,
     /// Commitment root before any changes were applied.
     pub prev_commitment_root: Option<T::Commitment>,
+    /// Changes received from the inner pages so far, not yet applied. The
+    /// tree stays at its previous state until the last page (see
+    /// [`TransactionSyncCommitment`]).
+    pub pending: Vec<TransactionChange>,
 }
 
 impl<BI: BatchInfo, T: SyncCommitment> fmt::Debug for CommitmentBatchInfo<BI, T> {
@@ -66,6 +72,7 @@ impl<BI: BatchInfo, T: SyncCommitment> fmt::Debug for CommitmentBatchInfo<BI, T>
         f.debug_struct("CommitmentBatchInfo")
             .field("inner", &self.inner)
             .field("has_tree", &self.tree.is_some())
+            .field("pending", &self.pending.len())
             .finish_non_exhaustive()
     }
 }
@@ -85,6 +92,7 @@ impl<BI: BatchInfo, T: SyncCommitment + SyncCommitmentState> BatchInfo
             incoming_cursor,
             tree: None,
             prev_commitment_root: None,
+            pending: Vec::new(),
         })
     }
 }
@@ -104,6 +112,18 @@ impl<BI: BatchInfo, T: SyncCommitment + SyncCommitmentState> BatchInfo
 /// On the final batch, the updated state is persisted under the outgoing
 /// cursor and a [`BatchCommitment`] summary is returned as the `Summary`
 /// type.
+///
+/// # Proofs are against the batch roots
+///
+/// The wire carries two roots per sync, `prev_commitment_root` and
+/// `commitment_root`, and a verifier checks every `prev_proof` against the
+/// first and every `curr_proof` against the second (RFC-0003 "streaming
+/// verification"). A proof made against an intermediate state, after some
+/// but not all of the sync's mutations, opens neither. So the inner pages
+/// are held back (`pending`) and, on the last page, proved in three passes:
+/// pre-mutation proofs against the previous tree, all mutations, then
+/// post-mutation proofs against the final tree. Pages before the last one
+/// therefore return no changes.
 pub struct TransactionSyncCommitment<B, SS, T: SyncCommitment + SyncCommitmentState> {
     inner: Arc<B>,
     sync_state_store: Arc<SS>,
@@ -122,6 +142,65 @@ impl<B, SS, T: SyncCommitment + SyncCommitmentState> TransactionSyncCommitment<B
             _tree: std::marker::PhantomData,
         }
     }
+}
+
+/// Prove a whole sync's changes against the tree before and after them.
+///
+/// Pass 1 drops `Modified` / `Removed` changes for keys the committed tree
+/// never held (the guard) and takes each remaining key's pre-mutation proof
+/// against the previous root; pass 2 applies every mutation; pass 3 takes
+/// each key's post-mutation proof against the final root.
+fn prove_batch<T>(
+    tree: &mut T,
+    changes: Vec<TransactionChange>,
+) -> Result<Vec<CommitmentChange<TransactionChange>>, DomainError>
+where
+    T: SyncCommitment,
+    TransactionChange: CommitmentSupport<T::F>,
+{
+    let mut staged = Vec::with_capacity(changes.len());
+    for change in changes {
+        let tree_key = change.key();
+        let prev_proof = tree.prove(tree_key).ok();
+        if prev_proof.is_none()
+            && matches!(
+                &change,
+                TransactionChange::Modified(_) | TransactionChange::Removed { .. }
+            )
+        {
+            warn!(
+                key = %hex::encode(tree_key),
+                change_type = match &change {
+                    TransactionChange::Modified(_) => "Modified",
+                    TransactionChange::Removed { .. } => "Removed",
+                    _ => unreachable!(),
+                },
+                "Change for uncommitted transaction, skipping",
+            );
+            continue;
+        }
+        staged.push((change, prev_proof));
+    }
+
+    for (change, _) in &staged {
+        tree.insert_element(change);
+    }
+
+    staged
+        .into_iter()
+        .map(|(change, prev_proof)| {
+            let curr_proof =
+                tree.prove(change.key())
+                    .map_err(|e| DomainError::CommitmentError {
+                        message: e.to_string(),
+                    })?;
+            Ok(CommitmentChange {
+                change,
+                prev_proof,
+                curr_proof,
+            })
+        })
+        .collect()
 }
 
 impl<B, SS, T> TransactionSyncIntegration for TransactionSyncCommitment<B, SS, T>
@@ -196,80 +275,38 @@ where
             )
             .await?;
 
-        // Enrich each change with commitment proofs.
         let tree = commitment_info
             .tree
             .as_mut()
             .expect("tree must exist after lazy init");
 
-        let proof_start = Instant::now();
-        let change_count = inner_batch.changes.len();
-
-        let proved_changes: Result<Vec<CommitmentChange<TransactionChange>>, DomainError> =
-            inner_batch
-                .changes
-                .into_iter()
-                .map(|change| {
-                    let tree_key = change.key();
-
-                    // Guard: skip Modified/Removed for transactions never committed
-                    if matches!(
-                        &change,
-                        TransactionChange::Modified(_) | TransactionChange::Removed { .. }
-                    ) {
-                        if tree.prove(tree_key).is_err() {
-                            warn!(
-                                key = %hex::encode(tree_key),
-                                change_type = match &change {
-                                    TransactionChange::Modified(_) => "Modified",
-                                    TransactionChange::Removed { .. } => "Removed",
-                                    _ => unreachable!(),
-                                },
-                                "Change for uncommitted transaction, skipping",
-                            );
-                            return Ok(None);
-                        }
-                    }
-
-                    // Pre-mutation proof — may be None when the key does
-                    // not yet exist in the tree (e.g. Added on initial sync).
-                    let prev_proof = tree.prove(tree_key).ok();
-
-                    // Apply mutation
-                    tree.insert_element(&change);
-
-                    // Post-mutation proof — must succeed because the key
-                    // was just inserted.
-                    let curr_proof =
-                        tree.prove(tree_key)
-                            .map_err(|e| DomainError::CommitmentError {
-                                message: e.to_string(),
-                            })?;
-
-                    Ok(Some(CommitmentChange {
-                        change,
-                        prev_proof,
-                        curr_proof,
-                    }))
-                })
-                .filter_map(|r| r.transpose())
-                .collect();
-
-        let proof_elapsed = proof_start.elapsed();
-        info!(
-            consent_id,
-            account_id,
-            change_count,
-            proof_ms = proof_elapsed.as_millis(),
-            per_change_ms = if change_count > 0 {
-                proof_elapsed.as_millis() / change_count as u128
-            } else {
-                0
-            },
-            "Commitment proofs generated",
-        );
-
-        let proved_changes = proved_changes?;
+        // Hold the page back: proofs are made once the whole sync is known
+        // (see the type-level docs).
+        commitment_info.pending.extend(inner_batch.changes);
+        let proved_changes = match &inner_batch.state {
+            BatchLoadingState::HasMore(_) => Vec::new(),
+            BatchLoadingState::Finished(_) => {
+                let proof_start = Instant::now();
+                let pending = std::mem::take(&mut commitment_info.pending);
+                let change_count = pending.len();
+                let proved = prove_batch(tree, pending)?;
+                let proof_elapsed = proof_start.elapsed();
+                info!(
+                    consent_id,
+                    account_id,
+                    change_count,
+                    proved_count = proved.len(),
+                    proof_ms = proof_elapsed.as_millis(),
+                    per_change_ms = if change_count > 0 {
+                        proof_elapsed.as_millis() / change_count as u128
+                    } else {
+                        0
+                    },
+                    "Commitment proofs generated",
+                );
+                proved
+            }
+        };
 
         // Record batch metric
         self.metrics.commitment_batches_total.inc();
@@ -292,6 +329,7 @@ where
                         incoming_cursor: commitment_info.incoming_cursor,
                         tree: commitment_info.tree,
                         prev_commitment_root: commitment_info.prev_commitment_root,
+                        pending: commitment_info.pending,
                     }),
                 })
             }

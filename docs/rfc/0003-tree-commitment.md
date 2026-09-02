@@ -198,6 +198,15 @@ new_root = state.root()
 // Each proved change is then signed by the enclave (RFC-0004)
 ```
 
+> **Implementation note (RFC-0010).** The wire carries only the sync's two
+> roots, so the implementation does not interleave proving and mutation as
+> the sketch above does: it holds the inner pages back, takes every
+> `prev_proof` against the previous tree, applies all mutations, then takes
+> every `curr_proof` against the final tree. Every `prev_proof` therefore
+> opens `prev_commitment_root` and every `curr_proof` opens
+> `commitment_root`, which is what the streaming verification below checks.
+> Pages before the last one return no changes.
+
 This separates concerns cleanly: the existing `TransactionSyncIntegration`
 + `TransactionSyncAdapter` layer decides *what* changed, RFC-0003 proves
 *that* it changed, RFC-0004 signs *who* produced it. Adding a new provider
