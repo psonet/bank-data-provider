@@ -192,8 +192,12 @@ reviewer can run to see the stage working.
 ### Stage 5 — Attester certification of the enclave key (§2.2, A7, OQ-M3) — *implemented*
 
 - `DeploymentRegistration { enclave_pk, measurement_set, platform_tcb,
-  rm_digest, attester_pk, signature }` signed offline by the operator's
+  rm_digest, attester_pk, signature }` signed by the operator with the
   attester Ed25519 key; `attester_address = SHA-256(attester_pk)[..20]`.
+  (RFC-0015 settles what the attester key is: the organisation's
+  credential, held by every system that speaks for the SRA, the BDP
+  included, for authenticating to the deduplication committee and L2. It
+  makes no enclave; the enclave key does.)
 - CLI subcommands `attester keygen` and `attester sign` produce the
   registration; `tee.deployment_registration` loads it at boot and the
   enclave refuses to start if it does not certify its own `enclave_pk`

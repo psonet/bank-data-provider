@@ -25,6 +25,7 @@ that applies now.
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
+| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave against a manifest-pinned committee; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
 
 ---
 
@@ -366,7 +367,7 @@ trusted attester addresses out of band.
 
 ```sh
 cli attester keygen --out /secure/attester.seed
-# Attester seed written to /secure/attester.seed (secret — operator custody only)
+# Attester seed written to /secure/attester.seed (secret — the organisation's credential)
 #   Public key:       9b21…
 #   Attester address: 0x5e4a…  (20 bytes)
 ```
@@ -903,6 +904,71 @@ disables the check for a single-instance development setup.
 
 ---
 
+## 9. Settlement seals (RFC-0015)
+
+A sync's `SyncCommitment` carries one `BatchSeal` per deduplication
+context the sync claimed, once the deduplication committee serves its
+two-step seal. Each seal is one enclave signature over the settlement
+facts:
+
+```text
+settle_sig = Ed25519( DST ‖ 0x12 ‖ ctx ‖ seal_id ‖ fs_epoch ‖ fs_group_key ‖ rm_digest
+                      ‖ commitment_root ‖ sequence ‖ currency ‖ units ‖ atto ‖ worldwide_day )
+```
+
+`fs_group_key` (the committee's key for the epoch) and `rm_digest` (the
+manifest the enclave booted with) are not on the wire: every verifier
+supplies its own, so a seal against another committee, or by the same
+enclave key booted under another manifest, fails. `commitment_root` and
+`sequence` name the committed state the total came from.
+
+### 9.1 What to configure
+
+```hocon
+fingerprint {
+  committee {
+    id         = "psonet-fs-mainnet"                    # the committee's identity
+    group_keys { "1" = "<BLS12-381 G2, hex>" }           # its key per signing epoch
+    # handle_dst = "BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_"
+  }
+  attester_key_file = "/etc/bdp/attester.seed"          # the organisation's credential
+}
+```
+
+The committee is **pinned in the runtime manifest** (`fs_committee`,
+schema 4): the boot log prints `Deduplication committee pinned (RFC-0015)
+committee=… epochs=[…] fs_committee=…`, every stream discloses it, and
+changing it changes `rm_digest`, so the registration must be re-signed
+(section 4.2). The production source policy rejects a stream whose
+deployment pins no committee (`no deduplication committee is pinned`).
+The attester key file must hold the key of `fingerprint.attester`; a
+mismatch is a startup failure.
+
+### 9.2 What a verifier does
+
+Consumers and the CLI verify every seal under the stream's enclave key
+with the committee key from the verifier registry (`fs_group_keys` by
+epoch, RFC-0013), the manifest digest they recompute, and the commitment's
+root and sequence:
+
+```text
+  Seals:          2/2 verified under the enclave key ✓
+```
+
+`epoch N not in the registry (fs_group_keys): not verifiable` means the
+registry lacks that epoch's key; with `--require-production` that is a
+rejection. L2 verifies the same signature with the committee key from its
+own registry and the `rm_digest` of the registration the submitter names,
+spends `context` and `seal_id` once, and checks the posting window; the
+transaction itself is signed with the attester key.
+
+### 9.3 Until the committee serves seals
+
+Every sync logs once `the deduplication committee does not serve seals
+yet: syncs complete without a settlement certificate`, and `seals` is
+empty. A batch whose claimed records span currencies is not sealed either
+(`claimed records span currencies; no total`) until conversion exists.
+
 ## Known gaps to plan around
 
 - **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
@@ -915,6 +981,11 @@ disables the check for a single-instance development setup.
 - **First SNP boot on hardware** has not been done; the report, derived-key
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
+- **Seals wait on the committee.** The BDP side of settlement is built
+  (RFC-0015): the enclave verifies the committee's handle and signs
+  `settle_sig`. The committee's two-step seal is not served yet, so no
+  stream carries a seal; and a batch whose claimed records span currencies
+  has no total until conversion exists.
 - **Continuity is deployment-local.** Syncs of one account are serialized
   and a rolled-back or cloned instance quarantines itself (section 8), but
   nothing outside the deployment anchors the heads: a store restored from
@@ -984,6 +1055,14 @@ consent {
   }
 }
 
+fingerprint {
+  committee {                                  # RFC-0015: the committee to seal against; pinned in the manifest
+    id         = "psonet-fs-mainnet"
+    group_keys { "1" = "…" }                   # BLS12-381 G2 key per signing epoch, hex
+  }
+  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential; address must be `attester`
+}
+
 commitment {
   sync_lease_secs = 120                        # RFC-0012: how long a crashed sync blocks its account
   srs {                                        # RFC-0010; omit for the embedded development SRS
@@ -1011,6 +1090,8 @@ commitment {
 | Epoch rollback (startup failure) | `configured epoch 1 is below the recorded epoch 2: a rollback; restore tee.store_envelope.epoch` |
 | Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
+| Committee pinned | `Deduplication committee pinned (RFC-0015) committee=… epochs=[…] fs_committee=…` |
+| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
 | Quarantined | `… QUARANTINED …` (clone, lost record, or store unreachable 10 times) |
 | Peer refused a joiner | `key distribution: joiner rejected` (member side), `could not obtain the enclave key from peer` (joiner side) |

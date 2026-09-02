@@ -149,8 +149,10 @@ enum AttesterAction {
     /// Generate an attester root key. Writes the 32-byte seed as hex to
     /// `--out`; prints the public key and attester address.
     Keygen {
-        /// Where to write the seed (keep it in operator custody, never in
-        /// an enclave).
+        /// Where to write the seed. The attester key is the organisation's
+        /// credential (RFC-0015): keep it in the secret store, from which the
+        /// BDP (`fingerprint.attester_key_file`), the submitter and this CLI
+        /// load it.
         #[arg(long)]
         out: String,
     },
@@ -591,7 +593,7 @@ fn handle_attester(action: AttesterAction) {
                 eprintln!("cannot write {out}: {e}");
                 std::process::exit(1);
             }
-            eprintln!("Attester seed written to {out} (secret — operator custody only)");
+            eprintln!("Attester seed written to {out} (secret — the organisation's credential)");
             eprintln!("  Public key:       {}", hex::encode(key.public_key()));
             eprintln!("  Attester address: {}", key.address());
         }

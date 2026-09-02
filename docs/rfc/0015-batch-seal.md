@@ -1,6 +1,6 @@
 # RFC-0015: The Batch Seal — One Enclave Signature per Settled Batch
 
-- **Status**: In Progress (three stacked PRs; see "Stages")
+- **Status**: Implemented, BDP side (three stacked PRs; see "Stages"); the committee's two-step seal and the L2 contract are external
 - **Created**: 2026-09-03
 - **Depends on**: RFC-0008 (enclave identity, tag space, registration),
   RFC-0013 (verifier registry)
@@ -201,7 +201,7 @@ Three stacked pull requests on RFC-0014's stack (PR #97).
   accepts; a handle under another key, or a manifest pinned to another
   committee, produces no seal and says why.
 
-### Stage 3 — Documents
+### Stage 3 — Documents — *implemented*
 
 - `blind-batch-sealing-plan.md` §4–§6 revised to this RFC; RFC-0008's
   attester custody wording corrected to the organisational-credential

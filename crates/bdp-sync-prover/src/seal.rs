@@ -91,7 +91,11 @@ pub fn handle_message(attester: &[u8; 20], ctx: &[u8; 32], seal_id: &[u8]) -> Ve
     out.extend_from_slice(HANDLE_DOMAIN);
     out.extend_from_slice(attester);
     out.extend_from_slice(ctx);
-    out.extend_from_slice(&(seal_id.len() as u32).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(seal_id.len())
+            .expect("length fits")
+            .to_le_bytes(),
+    );
     out.extend_from_slice(seal_id);
     out
 }
@@ -193,14 +197,19 @@ impl CommitteeKeys {
     pub fn pin(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(COMMITTEE_PIN_DOMAIN);
-        h.update((self.id.len() as u32).to_le_bytes());
-        h.update(self.id.as_bytes());
-        h.update((self.dst.len() as u32).to_le_bytes());
-        h.update(&self.dst);
+        let lp = |h: &mut Sha256, bytes: &[u8]| {
+            h.update(
+                u32::try_from(bytes.len())
+                    .expect("length fits")
+                    .to_le_bytes(),
+            );
+            h.update(bytes);
+        };
+        lp(&mut h, self.id.as_bytes());
+        lp(&mut h, &self.dst);
         for (epoch, key) in &self.group_keys {
             h.update(epoch.to_le_bytes());
-            h.update((key.len() as u32).to_le_bytes());
-            h.update(key);
+            lp(&mut h, key);
         }
         h.finalize().into()
     }

@@ -16,6 +16,14 @@
 > nothing else. Per-record structures (IMT `R_P`, `cFold`, the leaf layer) and the Pedersen
 > commitment path are removed entirely.
 
+> **Revision note (2026-09-03, RFC-0015).** Steps 3–6 below are revised by
+> [`rfc/0015-batch-seal.md`](rfc/0015-batch-seal.md): the committee's
+> handle is verified inside the enclave against a manifest-pinned committee
+> key, the handle carries no ephemeral submission key, the submission is
+> signed with the organisation's attester key, and L2 verifies one Ed25519
+> settlement signature plus its nullifiers. Sections 1–2 and the claim
+> step are unchanged.
+
 ## 1. Goals and non-goals
 
 Properties this design preserves or strengthens:
@@ -99,10 +107,9 @@ ProposeSeal' {
     attester, ctx, seal_id,
     count, f_fold,
     worldwide_day: names the fs_epoch for the exact per-(ctx, fs_epoch) pool lookup
-    N:             ephemeral submission PUBLIC key for this attempt
-                   (the "nonce" — MUST be provided here, under bdp_sig,
-                   so the FS can bind it into the sealed tuple)
-    bdp_sig:       registry-key signature over ALL fields above
+    attester_sig:  the organisation's attester-key signature over ALL fields above
+                   (RFC-0015: the same credential the FS authenticates every
+                   request with; the ephemeral N of earlier drafts is gone)
 }
 ```
 
@@ -146,130 +153,104 @@ amount-blind; binding settled value to this verified set is the enclave signatur
 
 ### Step 3 — Threshold-signed handle
 
-On success, ≥t validators BLS-sign (partials under `PK_att`, Lagrange-combined):
+> **Revised by RFC-0015.** The handle no longer carries an ephemeral
+> submission key, and it is verified in the enclave rather than on L2.
+
+On success, ≥t validators BLS-sign (partials under `PK_att(fs_epoch)`,
+Lagrange-combined):
 
 ```
-handle' = { attester, ctx (batchId), seal_id, N }
+handle' = { attester, ctx (batchId), seal_id }
+handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
 ```
 
-**The handle contains exactly these four fields — nothing else.** The principle: the FS signs
-only facts it *establishes*, and its signature is **authorization**, not certification — the
-identity of the party it authenticated (`attester`), the batch and attempt (`ctx`,
-`seal_id`), and the submission key it was asked to bind (`N`, taken from the seal request
-under `bdp_sig`). Every field the settled design's handle merely *echoed* leaves the
-signature, and each has an explicit home:
+**The handle contains exactly these three fields.** The FS signs only facts
+it *establishes*, and its signature is **authorization**, not
+certification: the party it authenticated (`attester`), the batch and the
+attempt (`ctx`, `seal_id`). `N` is gone: the submission is authenticated
+by the organisation's attester key (step 5), which the FS authenticated
+in the first place, so a separate one-time key bound into the handle
+protects nothing the attester key does not.
 
 | Dropped field | Where its duty moves |
 |---|---|
-| `currency`, `worldwideDay` | bound by the enclave's **settlement signature** (step 4) — trust-neutral, since they were always BDP-originated; the FS never verified them, only relayed them |
-| `count`, `f_fold` | propose-time FS checks only (checks 3/4). Verified by the FS, but **not signed**: L2 holds no independent value to compare them against, and `settle_sig` carries only what L2 checks. Externally auditable via `GetSealedBatch(ctx)`, which returns the finalized `{f_fold, count, applied_height}` record |
-| `state` | FS-internal lifecycle; the signature itself exists only on sealing success |
-| `fs_epoch` | **unsigned calldata hint** for key selection: the submitter names the epoch, the contract verifies against that epoch's registered `PK_att(e)`; a wrong hint simply fails the pairing. The posting window derives from the validating key's registered `[start_wwd, end_wwd]` — no signed field needed |
-
-Notes:
-
-- `N` is an **ephemeral public key**, one per attempt, generated in-enclave (deterministically
-  from the attempt counter, so siblings have sibling `N`s and everything is regenerable).
-  The FS sees only the public part.
-- Why a keypair and not a hash-preimage nullifier: a revealed preimage authorizes *a*
-  submission, not *this* submission — a mempool observer could replay the nonce with their
-  own `derivedOwner` and steal the settlement. A signature under `N` over the full SU payload
-  is malleability-free at the same cost class (one `ecrecover`).
-- "Selection replaces revocation" is preserved: an unselected sibling's `N` is never spent and
-  goes inert when L2's set-once keys consume the batch.
+| `currency`, `worldwideDay` | the enclave's settlement signature (step 4) |
+| `count`, `f_fold` | propose-time FS checks only (checks 3/4); recoverable via `GetSealedBatch` |
+| `state` | FS-internal lifecycle |
+| `fs_epoch` | on the closing message as a **selector**: which committee key a verifier rebuilds the settlement payload with (step 4) |
+| `N` | removed; the attester signs the L2 transaction (step 5) |
 
 ### Step 4 — In-enclave verification and the closing message
 
 The BDP enclave, **inside the TEE** (the host is untrusted):
 
-1. **Verifies the threshold signature** against `PK_att(fs_epoch)`. Trust anchor: a **signed
-   handoff chain** — genesis `PK_att` pinned in the measured config; each epoch's FS key
-   threshold-signs `(PK_att(e+1), [start_wwd, end_wwd])` at reshare; the enclave follows the
-   chain. (Adds an enclave-side consumer to open item §19.4.)
-2. **Echo-checks every field** against its own proposal: `attester`, `ctx`, `seal_id`,
-   `N == its own ephemeral pubkey`. A valid signature over a *different* tuple (stale
-   sibling, wrong attempt) unlocks nothing.
-3. Only then, **atomically**: advance the cursor · emit the closing message.
-
-This gating is load-bearing: cursor monotonicity is the entire cross-epoch dedup guarantee,
-and it must not advance on a host-forged "seal success" (silent under-reporting) nor stall on
-a forged failure.
-
-**Settlement signature under the boot-attested key (not a fresh per-batch quote).** Aligned
-with the attestation/identity design (revised 2026-08-26): SNP is the primary
-platform, and there is **one hardware report per boot** (the IDENTITY report binding
-`enclave_pk`), registered on L2. Settlement does **not** request a fresh quote per batch;
-instead the enclave signs, under its boot-attested `enclave_pk`:
+1. **Verifies the threshold signature** against the committee's key for
+   `fs_epoch`. The committee a deployment trusts is **pinned in the runtime
+   manifest** (`fs_committee`: identity, DST and key per epoch, RFC-0015),
+   so it is attested, disclosed on every stream and bound into the
+   registration through `rm_digest`; the key actually used is also bound
+   into `settle_sig` below, so a swapped committee is detectable by every
+   verifier even if it were not refused.
+2. **Echo-checks every field** against its own proposal: `attester`, `ctx`,
+   `seal_id`. A valid signature over a *different* tuple unlocks nothing.
+3. Sums the **certified total** over exactly the records this sync claimed
+   (delivered with a fingerprint), in one currency; a batch spanning
+   currencies is not sealed until conversion exists.
+4. Signs, under its boot-attested `enclave_pk` (one hardware report per
+   boot, registered on L2; no per-batch quote):
 
 ```
-handle_hash  = H(attester ‖ ctx ‖ seal_id ‖ N)
-               // hash of the sealed four-field tuple — the same message
-               // the FS threshold-signs. NOT a batch/record root: no
-               // per-record tree exists in this design.
-settle_sig   = Sign_enclave_pk( DST_SETTLEMENT ‖ handle_hash ‖ amount ‖ currency ‖ worldwideDay )
+settle_sig = Sign_enclave_pk( "bdp-enclave-v1" ‖ 0x12
+             ‖ ctx ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key) ‖ rm_digest
+             ‖ lp(commitment_root) ‖ u64le(sequence)
+             ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day) )
 ```
 
-The signed body contains **only fields L2 verifies**: `handle_hash` (recomputed from the
-submitted handle and checked against the FS signature) and the three SU fields (recomputed
-from `SU.amount`/`SU.currency`/`SU.worldwideDay`). Nothing L2 has no independent value to
-check against belongs here.
+The signed body holds three kinds of values. Facts L2 recomputes from the
+submission (`ctx`, `seal_id`, `fs_epoch`, amount, currency, day,
+`commitment_root`, `sequence`). Values L2 holds itself and **never takes
+from the submitter** (`fs_group_key` from the committee's key registry,
+`rm_digest` from the enclave's registration): a seal made against another
+committee, or by the same enclave key booted under another manifest, fails
+the signature. And the committed state the total was computed from
+(`commitment_root`, `sequence`), so a settlement leads back to records
+anyone with the stream can verify through the RFC-0003 proofs, with no
+intermediary's word in between.
 
-The enclave computes `handle_hash` from its own echo-checked values (never from a
-host-supplied blob). `settle_sig` carries the **financial facts the thin handle dropped**:
-with `currency`/`worldwideDay` out of the FS signature, this binding stops an untrusted TP
-from re-currencying or re-dating the SU (declaring a EUR batch as USD would otherwise change
-its value at the same numeric amount), and the amount binding stops it inflating the total.
-Because `enclave_pk` is hardware-rooted once at boot and registered on L2, a signature under
-it is transitively hardware-rooted — the same guarantee the old per-batch quote gave, without
-a `/dev/sev-guest` round-trip or a per-settlement quote verification. `handle_hash` binds this
-exact batch/attempt; the immutable tuple makes the seal-time/submit-time gap harmless.
-
-*Why not a fresh per-batch quote:* under SNP-first with an L2 registry its two benefits
-collapse — key-theft is out of scope if we trust SNP (a boot-bound key in enclave memory is
-as unstealable as the ability to mint a quote), and fail-closed-on-TCB-tightening is provided
-by the registry re-checking the registered `enclave_pk`'s `platform_tcb` against the current
-floor (an SLOAD, not a VCEK-chain verification per settlement). The attestation/identity
-design carries the full argument.
-
-**Closing message** (last message of the batch stream to the TP, **enclave-signed** so the
-untrusted transport can't forge it):
+**Closing message**: the `SyncCommitment` (enclave-signed) carries one
+`BatchSeal` per sealed context:
 
 ```
-{ winner set (or excluded duplicates), handle', certified total, currency,
-  worldwideDay, settle_sig, ephemeral PRIVATE key for N }
+BatchSeal { seal_id, context, fs_epoch, certified_total, worldwide_day, settle_sig }
 ```
 
-The winner set is required: the TP's raw sum must range over the *sealed* records, not
-everything streamed — records lost to another SRA's earlier claim are excluded.
+No winner set travels separately: the records that carry a fingerprint on
+the stream are the winner set, and the seal names the commitment they are
+proved against.
 
 ### Step 5 — TP submission
 
-The TP (untrusted, no TEE):
-
-1. Recomputes the raw sum over the winner set from its plaintext records and compares it
-   against the enclave's certified total — a plaintext equality check, so a mismatch fails
-   here, at the TP, not as a reverted L2 tx against a live handle;
-2. Builds the SU (`derivedOwner`, …), **signs `su_hash` with the ephemeral key**, submits
-   from any address (sender is no longer load-bearing — sponsored/relayed submission works),
-   passing `fs_epoch` as an unsigned calldata hint for `PK_att` key selection.
+The TP is a scheduler, not a verifier: nothing downstream relies on any
+check it makes. It builds the SU from the seal and the commitment
+(`ctx`, `seal_id`, `fs_epoch`, amount, currency, day, `commitment_root`,
+`sequence`, the registration to verify against) and submits it in a
+transaction **signed with the organisation's attester key**, the same
+credential the FS authenticated and the enclave's registration names.
+Nobody without that key can submit; another attester cannot submit this
+one's seal because the registration of `enclave_pk` names its owner.
 
 ### Step 6 — L2 verification
 
 | # | Check | Cost |
 |---|---|---|
-| 1 | Handle threshold signature vs `PK_att(e)`, `e` from the unsigned `fs_epoch` calldata hint (wrong hint ⇒ pairing fails, nothing to exploit) | 1 pairing (as settled) |
-| 2 | Ephemeral-key signature over `su_hash` vs `handle.N` | 1 `ecrecover` |
-| 3 | **Settlement signature + registry (no per-batch quote):** verify `settle_sig` over `DST_SETTLEMENT ‖ handle_hash ‖ SU.amount ‖ SU.currency ‖ SU.worldwideDay` under the **registered** `enclave_pk` (looked up via the handle's `attester`); the registration is `active` and its recorded `measurement`/`platform_tcb` still meets the current anchored floor | 1 sig verify + SLOADs |
-| 4 | Set-once: `batches[ctx]`, `seal_used[seal_id]`, `N` spent | SLOADs |
-| 5 | Posting window: block-day ∧ `SU.worldwideDay` ∈ the validating key's registered `[start_wwd, end_wwd]` | date math |
-| 6 | `SU.amount > 0` | trivial |
+| 1 | Transaction signed by a registered attester | 1 `ecrecover` |
+| 2 | `settle_sig` under an `enclave_pk` registered **under that attester**, rebuilt with the registered `rm_digest` (the registration the submitter names; L2 keeps registrations as history) and the committee key for `fs_epoch` from L2's key registry; the registration active and its `measurement` / `platform_tcb` within the current floor | 1 Ed25519 verify, SLOADs |
+| 3 | Set-once: `batches[ctx]`, `seal_used[seal_id]` | SLOADs |
+| 4 | Posting window: `SU.worldwideDay ∈ [start_wwd, end_wwd]` of the committee epoch; `SU.amount > 0` | SLOADs |
 
-Note that check 3 subsumes the settled design's separate "`SU.amount == proven total`" row:
-the SU fields *are* the signed body, so any substitution fails the signature. There is no sum
-proof and no commitment to open. The enclave's boot IDENTITY quote (SNP/VCEK) is verified
-**once, at deployment registration** — not per settlement; check 3 is a signature verify plus
-registry SLOADs, and the registry lookup is where TCB-floor tightening and revocation take
-effect (§3, and the attestation/identity design).
+No pairing on-chain and no ephemeral key: the committee's authorization is
+carried by the enclave's signature, which the same measured code produced
+that computed the amount.
 
 ## 5. Security argument (delta vs settled design)
 
