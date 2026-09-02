@@ -319,7 +319,7 @@ where
                     let proto_attestation = Some(ProtoAttestationReport {
                         platform: domain_platform_to_proto(attestation.platform),
                         report: attestation.report.clone().into(),
-                        measurement: attestation.measurement.to_vec().into(),
+                        measurement: attestation.measurement.clone().into(),
                         report_data: attestation.report_data.to_vec().into(),
                         enclave_type_id: attestation.enclave_type.id.clone().into(),
                         enclave_type_version: attestation.enclave_type.version.clone().into(),

@@ -62,7 +62,7 @@ use bdp_sync_prover::manifest::RuntimeManifest;
 
 pub mod config;
 
-pub use config::{SealingKey, TeeConfig, TeeConfigError, SEALING_KEY_LEN};
+pub use config::{SealingKey, TeeConfig, TeeConfigError, TeePlatformKind, SEALING_KEY_LEN};
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -81,7 +81,7 @@ const HKDF_INFO_P384: &[u8] = b"bdp-enclave-p384-attestation-v1";
 
 // ── LocalEnclaveError ────────────────────────────────────────────────────
 
-/// Errors from building a [`LocalEnclave`] out of configuration.
+/// Errors from building an enclave out of configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum LocalEnclaveError {
     /// The `tee` section did not yield a usable sealing key.
@@ -90,6 +90,49 @@ pub enum LocalEnclaveError {
     /// Key derivation or enclave construction failed.
     #[error(transparent)]
     Enclave(#[from] EnclaveError),
+    /// The SEV-SNP profile could not boot.
+    #[error(transparent)]
+    Snp(#[from] bdp_sync_prover_snp::SnpError),
+    /// The SEV-SNP profile was selected on a platform without the guest
+    /// device.
+    #[error(
+        "tee.platform = \"snp\" requires a Linux SEV-SNP guest; this binary was built for {0}"
+    )]
+    SnpUnsupported(&'static str),
+}
+
+// ── Enclave selection ────────────────────────────────────────────────────
+
+/// Build the enclave the `tee` section selects (RFC-0008 Stage 4).
+///
+/// `local` derives a [`LocalEnclave`] from the sealing key under the
+/// operator's zero-key policy; `snp` boots the AMD SEV-SNP profile against
+/// `/dev/sev-guest`. Returned boxed because the choice is made at runtime
+/// and the prover is generic over the enclave type.
+pub fn build_enclave(
+    config: &TeeConfig,
+    manifest: RuntimeManifest,
+) -> Result<Box<dyn EnclaveOperations>, LocalEnclaveError> {
+    match config.platform {
+        TeePlatformKind::Local => Ok(Box::new(LocalEnclave::from_config(config, manifest)?)),
+        TeePlatformKind::Snp => build_snp_enclave(manifest),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_snp_enclave(
+    manifest: RuntimeManifest,
+) -> Result<Box<dyn EnclaveOperations>, LocalEnclaveError> {
+    Ok(Box::new(bdp_sync_prover_snp::SnpEnclave::from_device(
+        manifest,
+    )?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_snp_enclave(
+    _manifest: RuntimeManifest,
+) -> Result<Box<dyn EnclaveOperations>, LocalEnclaveError> {
+    Err(LocalEnclaveError::SnpUnsupported(std::env::consts::OS))
 }
 
 // ── LocalEnclave ─────────────────────────────────────────────────────────
@@ -222,7 +265,7 @@ impl LocalEnclave {
                 platform: TeePlatform::Local,
                 enclave_type: Self::enclave_type_static(),
                 report: Vec::new(),
-                measurement,
+                measurement: measurement.to_vec(),
                 platform_tcb: Vec::new(),
                 policy_bits: PolicyFlags::LOCAL_DEVELOPMENT,
                 report_data: [0u8; 64],
@@ -410,6 +453,7 @@ mod tests {
 
         assert_eq!(e1.public_key(), e2.public_key());
         assert_eq!(e1.measurement, e2.measurement);
+        assert_eq!(e1.identity_report().measurement, e1.measurement.to_vec());
     }
 
     #[test]
@@ -454,7 +498,7 @@ mod tests {
 
         let real = TeeConfig {
             sealing_key: "ab".repeat(32),
-            allow_insecure_sealing_key: false,
+            ..TeeConfig::default()
         };
         assert!(LocalEnclave::from_config(&real, manifest()).is_ok());
     }
@@ -484,6 +528,25 @@ mod tests {
             other.identity_report().report_data,
             enclave.identity_report().report_data
         );
+    }
+
+    #[test]
+    fn test_build_enclave_selects_the_configured_profile() {
+        let local = TeeConfig {
+            sealing_key: "ab".repeat(32),
+            ..TeeConfig::default()
+        };
+        let enclave = build_enclave(&local, manifest()).expect("local enclave");
+        assert_eq!(enclave.enclave_type().id, ENCLAVE_TYPE_ID);
+        assert_eq!(enclave.identity_report().platform, TeePlatform::Local);
+
+        // Off a Linux SEV-SNP guest the SNP profile cannot boot; the error
+        // says why instead of falling back to the software enclave.
+        let snp = TeeConfig {
+            platform: TeePlatformKind::Snp,
+            ..local
+        };
+        assert!(build_enclave(&snp, manifest()).is_err());
     }
 
     #[test]
@@ -530,7 +593,7 @@ mod tests {
             report.report_data,
             identity_report_data(&enclave.public_key(), &manifest().digest())
         );
-        assert_eq!(report.measurement, enclave.measurement);
+        assert_eq!(report.measurement, enclave.measurement.to_vec());
         // Report should be valid CBOR (COSE_Sign1 tag 18)
         assert!(!report.report.is_empty());
 

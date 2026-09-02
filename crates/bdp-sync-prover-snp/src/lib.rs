@@ -1,0 +1,491 @@
+//! AMD SEV-SNP enclave profile (design §4.0–4.3, RFC-0008 Stage 4).
+//!
+//! The first hardware profile of the abstract attestation contract. At
+//! boot the enclave:
+//!
+//! 1. generates a fresh Ed25519 signing key **inside the guest** (the
+//!    `enclave_sk` of design §2.2 — never derived from operator-visible
+//!    config);
+//! 2. computes the IDENTITY binding `SHA-512(DST ‖ 0x01 ‖ enclave_pk ‖
+//!    rm_digest)`;
+//! 3. asks the AMD Secure Processor for **one** extended attestation report
+//!    with that binding as `REPORT_DATA`, together with the VCEK → ASK →
+//!    ARK certificate table;
+//! 4. maps the native report onto [`AttestationReport`]: launch measurement
+//!    (48 bytes), reported TCB components, guest policy flags, and the
+//!    DER certificate chain, leaf first.
+//!
+//! Everything the enclave produces afterwards is a signature under the
+//! boot-attested key; nothing on the hot path touches `/dev/sev-guest`.
+//!
+//! The device access is behind the [`ReportSource`] trait so the mapping
+//! and the enclave lifecycle are testable off hardware; the real source
+//! ([`DeviceReportSource`]) exists on Linux only.
+
+use ed25519_dalek::{Signer, SigningKey};
+use rand_core::OsRng;
+use sev::firmware::guest::AttestationReport as SnpReport;
+use sev::parser::ByteParser;
+use tracing::info;
+
+use bdp_sync_prover::attestation::{
+    AttestationReport, EnclaveType, PolicyFlags, TcbComponent, TeePlatform,
+};
+use bdp_sync_prover::enclave::{EnclaveError, EnclaveOperations};
+use bdp_sync_prover::identity::identity_report_data;
+use bdp_sync_prover::manifest::RuntimeManifest;
+
+// ── Constants ────────────────────────────────────────────────────────────
+
+/// Stable enclave type identifier (the crate name; rename = new type).
+pub const ENCLAVE_TYPE_ID: &str = "bdp-sync-prover-snp";
+
+/// Enclave version reported in [`EnclaveType`].
+pub const ENCLAVE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Names of the TCB components as they appear in `platform_tcb`, in the
+/// order the SNP report lists them. Verifier TCB floors key on these.
+pub const TCB_FMC: &str = "fmc";
+pub const TCB_BOOTLOADER: &str = "bootloader";
+pub const TCB_TEE: &str = "tee";
+pub const TCB_SNP: &str = "snp";
+pub const TCB_MICROCODE: &str = "microcode";
+
+/// Number of certificates in a complete chain: VCEK/VLEK, ASK, ARK.
+pub const CERT_CHAIN_LEN: usize = 3;
+
+// ── SnpError ─────────────────────────────────────────────────────────────
+
+/// Errors from obtaining or mapping an SEV-SNP report.
+#[derive(Debug, thiserror::Error)]
+pub enum SnpError {
+    /// The guest device could not be opened or refused the request.
+    #[error("SEV-SNP guest device: {0}")]
+    Device(String),
+    /// The firmware returned bytes that do not parse as an attestation
+    /// report.
+    #[error("malformed SEV-SNP attestation report: {0}")]
+    MalformedReport(String),
+    /// The report's `REPORT_DATA` is not the binding we asked for — the
+    /// device answered a different request, or something sits between us
+    /// and the firmware.
+    #[error("attestation report does not carry the requested identity binding")]
+    ReportDataMismatch,
+    /// The certificate table lacks a complete VCEK/VLEK → ASK → ARK chain.
+    #[error("incomplete certificate chain: {0}")]
+    IncompleteChain(String),
+    /// A certificate in the table could not be decoded.
+    #[error("malformed certificate in chain: {0}")]
+    MalformedCertificate(String),
+}
+
+// ── ReportSource ─────────────────────────────────────────────────────────
+
+/// A native SNP report plus its certificate chain, as returned by the
+/// firmware.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSnpReport {
+    /// The 1184-byte `ATTESTATION_REPORT` structure.
+    pub report: Vec<u8>,
+    /// DER certificates, leaf first: VCEK (or VLEK), ASK, ARK.
+    pub cert_chain: Vec<Vec<u8>>,
+}
+
+/// Where identity reports come from: the guest device in production, a
+/// fixture in tests.
+pub trait ReportSource: Send + Sync {
+    /// Obtain one report whose `REPORT_DATA` is exactly `report_data`.
+    fn identity_report(&self, report_data: [u8; 64]) -> Result<RawSnpReport, SnpError>;
+}
+
+/// `/dev/sev-guest` — the real thing. Linux only.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeviceReportSource;
+
+#[cfg(target_os = "linux")]
+impl ReportSource for DeviceReportSource {
+    fn identity_report(&self, report_data: [u8; 64]) -> Result<RawSnpReport, SnpError> {
+        use sev::firmware::guest::Firmware;
+
+        let mut firmware = Firmware::open().map_err(|e| SnpError::Device(e.to_string()))?;
+        // `None` message version and VMPL let the driver use the guest's
+        // own defaults; the extended request also returns the certificate
+        // table the host provisioned from the AMD KDS.
+        let (report, certs) = firmware
+            .get_ext_report(None, Some(report_data), None)
+            .map_err(|e| SnpError::Device(e.to_string()))?;
+        let cert_chain = cert_chain_from_table(certs.unwrap_or_default())?;
+        Ok(RawSnpReport { report, cert_chain })
+    }
+}
+
+/// Order a firmware certificate table into `[VEK, ASK, ARK]` DER.
+///
+/// The table may carry PEM or DER; both are normalised to DER. A VLEK is
+/// accepted in place of a VCEK.
+pub fn cert_chain_from_table(
+    table: Vec<sev::firmware::host::CertTableEntry>,
+) -> Result<Vec<Vec<u8>>, SnpError> {
+    use sev::firmware::host::CertType;
+
+    let mut vek = None;
+    let mut ask = None;
+    let mut ark = None;
+    for entry in table {
+        let der = normalise_der(&entry.data)?;
+        match entry.cert_type {
+            CertType::VCEK | CertType::VLEK => vek = Some(der),
+            CertType::ASK => ask = Some(der),
+            CertType::ARK => ark = Some(der),
+            _ => {}
+        }
+    }
+    match (vek, ask, ark) {
+        (Some(vek), Some(ask), Some(ark)) => Ok(vec![vek, ask, ark]),
+        (vek, ask, ark) => Err(SnpError::IncompleteChain(format!(
+            "vek={} ask={} ark={}",
+            vek.is_some(),
+            ask.is_some(),
+            ark.is_some()
+        ))),
+    }
+}
+
+fn normalise_der(data: &[u8]) -> Result<Vec<u8>, SnpError> {
+    use sev::certs::snp::Certificate;
+
+    let cert = if data.starts_with(b"-----BEGIN") {
+        Certificate::from_pem(data)
+    } else {
+        Certificate::from_der(data)
+    }
+    .map_err(|e| SnpError::MalformedCertificate(e.to_string()))?;
+    cert.to_der()
+        .map_err(|e| SnpError::MalformedCertificate(e.to_string()))
+}
+
+// ── Mapping onto the abstract contract ───────────────────────────────────
+
+/// Map a native report onto the abstract [`AttestationReport`].
+///
+/// Checks that `REPORT_DATA` is the binding that was requested, so an
+/// enclave can never start with a report for some other key.
+pub fn abstract_report(
+    raw: &RawSnpReport,
+    expected_report_data: &[u8; 64],
+) -> Result<AttestationReport, SnpError> {
+    let report =
+        SnpReport::from_bytes(&raw.report).map_err(|e| SnpError::MalformedReport(e.to_string()))?;
+    if report.report_data != *expected_report_data {
+        return Err(SnpError::ReportDataMismatch);
+    }
+    if raw.cert_chain.len() != CERT_CHAIN_LEN {
+        return Err(SnpError::IncompleteChain(format!(
+            "expected {CERT_CHAIN_LEN} certificates, got {}",
+            raw.cert_chain.len()
+        )));
+    }
+
+    Ok(AttestationReport {
+        platform: TeePlatform::AmdSevSnp,
+        enclave_type: enclave_type(),
+        report: raw.report.clone(),
+        measurement: report.measurement.to_vec(),
+        platform_tcb: tcb_components(&report),
+        policy_bits: PolicyFlags {
+            debug_enabled: report.policy.debug_allowed(),
+            migration_enabled: report.policy.migrate_ma_allowed(),
+            smt_enabled: report.policy.smt_allowed(),
+        },
+        report_data: report.report_data,
+        cert_chain: raw.cert_chain.clone(),
+    })
+}
+
+/// The `reported_tcb` of the report — the TCB the VCEK that signed it was
+/// derived for, which is what a floor must be compared against.
+fn tcb_components(report: &SnpReport) -> Vec<TcbComponent> {
+    let tcb = report.reported_tcb;
+    let mut out = Vec::with_capacity(5);
+    if let Some(fmc) = tcb.fmc {
+        out.push(TcbComponent {
+            name: TCB_FMC.into(),
+            version: u32::from(fmc),
+        });
+    }
+    for (name, version) in [
+        (TCB_BOOTLOADER, tcb.bootloader),
+        (TCB_TEE, tcb.tee),
+        (TCB_SNP, tcb.snp),
+        (TCB_MICROCODE, tcb.microcode),
+    ] {
+        out.push(TcbComponent {
+            name: name.into(),
+            version: u32::from(version),
+        });
+    }
+    out
+}
+
+fn enclave_type() -> EnclaveType {
+    EnclaveType {
+        id: ENCLAVE_TYPE_ID.to_string(),
+        version: ENCLAVE_VERSION.to_string(),
+    }
+}
+
+// ── SnpEnclave ───────────────────────────────────────────────────────────
+
+/// The SEV-SNP enclave: an in-guest Ed25519 key bound by one boot report.
+pub struct SnpEnclave {
+    signing_key: SigningKey,
+    manifest: RuntimeManifest,
+    rm_digest: [u8; 32],
+    identity: AttestationReport,
+}
+
+impl SnpEnclave {
+    /// Boot: generate the enclave key in-guest and take the identity
+    /// report from `source`.
+    pub fn new(source: &dyn ReportSource, manifest: RuntimeManifest) -> Result<Self, SnpError> {
+        Self::with_signing_key(source, manifest, SigningKey::generate(&mut OsRng))
+    }
+
+    /// Boot with a caller-supplied signing key.
+    ///
+    /// Production uses [`SnpEnclave::new`]; this exists so tests can pin the
+    /// key. The key still has to be bound by the report `source` returns.
+    pub fn with_signing_key(
+        source: &dyn ReportSource,
+        manifest: RuntimeManifest,
+        signing_key: SigningKey,
+    ) -> Result<Self, SnpError> {
+        let rm_digest = manifest.digest();
+        let public_key = signing_key.verifying_key().to_bytes();
+        let report_data = identity_report_data(&public_key, &rm_digest);
+        let raw = source.identity_report(report_data)?;
+        let identity = abstract_report(&raw, &report_data)?;
+        info!(
+            enclave_type = ENCLAVE_TYPE_ID,
+            measurement = %hex(&identity.measurement),
+            debug_enabled = identity.policy_bits.debug_enabled,
+            "SEV-SNP identity report taken",
+        );
+        Ok(Self {
+            signing_key,
+            manifest,
+            rm_digest,
+            identity,
+        })
+    }
+
+    /// Boot against `/dev/sev-guest`.
+    #[cfg(target_os = "linux")]
+    pub fn from_device(manifest: RuntimeManifest) -> Result<Self, SnpError> {
+        Self::new(&DeviceReportSource, manifest)
+    }
+}
+
+impl EnclaveOperations for SnpEnclave {
+    fn enclave_type(&self) -> EnclaveType {
+        enclave_type()
+    }
+
+    fn identity_report(&self) -> &AttestationReport {
+        &self.identity
+    }
+
+    fn runtime_manifest(&self) -> &RuntimeManifest {
+        &self.manifest
+    }
+
+    fn rm_digest(&self) -> &[u8; 32] {
+        &self.rm_digest
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveError> {
+        Ok(self.signing_key.sign(message).to_bytes().to_vec())
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdp_sync_prover::manifest::BuildProfile;
+    use sev::firmware::guest::GuestPolicy;
+
+    /// A source that returns an unsigned synthetic report carrying whatever
+    /// `REPORT_DATA` it was asked for (or a fixed wrong one).
+    struct FixtureSource {
+        wrong_report_data: bool,
+        chain_len: usize,
+        debug: bool,
+    }
+
+    impl ReportSource for FixtureSource {
+        fn identity_report(&self, report_data: [u8; 64]) -> Result<RawSnpReport, SnpError> {
+            let mut report = SnpReport {
+                version: 2,
+                ..SnpReport::default()
+            };
+            report.report_data = if self.wrong_report_data {
+                [0xEE; 64]
+            } else {
+                report_data
+            };
+            report.measurement = [0x4D; 48];
+            report.chip_id = [0x11; 64];
+            report.reported_tcb.bootloader = 3;
+            report.reported_tcb.tee = 0;
+            report.reported_tcb.snp = 21;
+            report.reported_tcb.microcode = 209;
+            let mut policy = GuestPolicy::default();
+            policy.set_abi_major(0);
+            policy.set_abi_minor(31);
+            policy.set_debug_allowed(self.debug);
+            policy.set_smt_allowed(true);
+            report.policy = policy;
+            Ok(RawSnpReport {
+                report: report.to_bytes().expect("encode").to_vec(),
+                cert_chain: vec![vec![0x30]; self.chain_len],
+            })
+        }
+    }
+
+    fn manifest() -> RuntimeManifest {
+        RuntimeManifest {
+            provider: "teller".into(),
+            build_profile: BuildProfile::Release,
+            effective_base_url: "https://api.teller.io".into(),
+            provider_environment: "production".into(),
+            bank_identifier_scheme: "aba".into(),
+            credential_id: "app".into(),
+            sealing_key_is_zero: false,
+        }
+    }
+
+    fn good_source() -> FixtureSource {
+        FixtureSource {
+            wrong_report_data: false,
+            chain_len: 3,
+            debug: false,
+        }
+    }
+
+    #[test]
+    fn test_boot_binds_generated_key_and_maps_report() {
+        let enclave = SnpEnclave::new(&good_source(), manifest()).expect("boot");
+        let report = enclave.identity_report();
+        assert_eq!(report.platform, TeePlatform::AmdSevSnp);
+        assert_eq!(report.enclave_type.id, ENCLAVE_TYPE_ID);
+        assert_eq!(report.measurement, vec![0x4D; 48]);
+        assert_eq!(
+            report.report_data,
+            identity_report_data(&enclave.public_key(), &manifest().digest())
+        );
+        assert_eq!(*enclave.rm_digest(), manifest().digest());
+        assert_eq!(report.cert_chain.len(), 3);
+        assert_eq!(
+            report.platform_tcb,
+            vec![
+                TcbComponent {
+                    name: "bootloader".into(),
+                    version: 3
+                },
+                TcbComponent {
+                    name: "tee".into(),
+                    version: 0
+                },
+                TcbComponent {
+                    name: "snp".into(),
+                    version: 21
+                },
+                TcbComponent {
+                    name: "microcode".into(),
+                    version: 209
+                },
+            ]
+        );
+        assert_eq!(
+            report.policy_bits,
+            PolicyFlags {
+                debug_enabled: false,
+                migration_enabled: false,
+                smt_enabled: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_debug_policy_is_reported_honestly() {
+        let enclave = SnpEnclave::new(
+            &FixtureSource {
+                debug: true,
+                ..good_source()
+            },
+            manifest(),
+        )
+        .expect("boot");
+        assert!(enclave.identity_report().policy_bits.debug_enabled);
+    }
+
+    #[test]
+    fn test_two_boots_have_distinct_keys() {
+        let a = SnpEnclave::new(&good_source(), manifest()).expect("boot");
+        let b = SnpEnclave::new(&good_source(), manifest()).expect("boot");
+        assert_ne!(a.public_key(), b.public_key());
+        assert_ne!(
+            a.identity_report().report_data,
+            b.identity_report().report_data
+        );
+    }
+
+    #[test]
+    fn test_report_for_another_binding_is_refused() {
+        let err = SnpEnclave::new(
+            &FixtureSource {
+                wrong_report_data: true,
+                ..good_source()
+            },
+            manifest(),
+        )
+        .err()
+        .expect("must refuse");
+        assert!(matches!(err, SnpError::ReportDataMismatch));
+    }
+
+    #[test]
+    fn test_incomplete_chain_is_refused() {
+        let err = SnpEnclave::new(
+            &FixtureSource {
+                chain_len: 2,
+                ..good_source()
+            },
+            manifest(),
+        )
+        .err()
+        .expect("must refuse");
+        assert!(matches!(err, SnpError::IncompleteChain(_)));
+    }
+
+    #[test]
+    fn test_signatures_verify_under_the_bound_key() {
+        use ed25519_dalek::{Signature, VerifyingKey};
+
+        let enclave = SnpEnclave::new(&good_source(), manifest()).expect("boot");
+        let sig = enclave.sign(b"hello").expect("sign");
+        let vk = VerifyingKey::from_bytes(&enclave.public_key()).expect("vk");
+        assert!(vk
+            .verify_strict(b"hello", &Signature::from_slice(&sig).expect("sig"))
+            .is_ok());
+    }
+}

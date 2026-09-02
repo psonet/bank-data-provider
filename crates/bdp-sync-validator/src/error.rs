@@ -43,10 +43,7 @@ pub enum AttestationVerificationError {
         hex::encode(.expected),
         hex::encode(.actual),
     )]
-    MeasurementMismatch {
-        expected: [u8; 32],
-        actual: [u8; 32],
-    },
+    MeasurementMismatch { expected: Vec<u8>, actual: Vec<u8> },
 
     /// COSE_Sign1 structure could not be decoded from report bytes.
     #[error("COSE_Sign1 decoding failed: {0}")]

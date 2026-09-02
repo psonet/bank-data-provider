@@ -287,7 +287,7 @@ mod tests {
                         version: "0.1.0".into(),
                     },
                     report: vec![0xDE, 0xAD],
-                    measurement: [0xAA; 32],
+                    measurement: vec![0xAA; 32],
                     platform_tcb: vec![],
                     policy_bits: PolicyFlags::LOCAL_DEVELOPMENT,
                     report_data: identity_report_data(&public_key, &rm_digest),

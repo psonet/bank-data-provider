@@ -1,0 +1,23 @@
+[package]
+name = "bdp-sync-prover-snp"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Workspace crates — enclave trait and abstract attestation contract
+bdp-sync-prover.workspace = true
+
+# AMD SEV-SNP report retrieval and parsing
+sev.workspace = true
+
+# In-TEE Ed25519 key generation and signing
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+
+# Observability / errors
+tracing.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

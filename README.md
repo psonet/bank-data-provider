@@ -397,6 +397,7 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs, Ed25519 change signatures, TEE attestation reports (Rust + C FFI) |
 | [`bdp-sync-prover`](crates/bdp-sync-prover/) | TEE attestation pipeline stage: per-change Ed25519 signing, attestation generation, enclave abstraction trait, verification registry (RFC-0004) |
 | [`bdp-sync-prover-local`](crates/bdp-sync-prover-local/) | Local/development `EnclaveOperations` implementation using HKDF-derived Ed25519 keys and COSE_Sign1 attestation format |
+| [`bdp-sync-prover-snp`](crates/bdp-sync-prover-snp/) | AMD SEV-SNP `EnclaveOperations` profile: in-guest Ed25519 key, one extended attestation report per boot from `/dev/sev-guest`, VCEK→ASK→ARK chain carried to verifiers (RFC-0008) |
 
 ### Persistence Crates
 

@@ -48,8 +48,9 @@ use pilota::pb::well_known_types::any::Any;
 // Verification
 use bdp_sync_validator::{
     compute_content_hash, compute_id_hash, verify_change_signature, verify_commitment_signature,
-    verify_identity_binding, verify_local_attestation, verify_manifest_digest, ChangeFields,
-    CommitmentFields, ManifestFields, SourcePolicy,
+    verify_identity_binding, verify_local_attestation, verify_manifest_digest,
+    verify_snp_attestation, AttestationPolicy, ChangeFields, CommitmentFields, ManifestFields,
+    SnpRoots, SourcePolicy,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -171,6 +172,14 @@ enum TransactionAction {
         /// build, production host and environment, non-zero sealing key.
         #[arg(long)]
         require_production: bool,
+        /// Accept only these launch measurements (hex; repeatable). With none
+        /// given any measurement passes (development).
+        #[arg(long = "accept-measurement", value_name = "HEX")]
+        accept_measurement: Vec<String>,
+        /// Minimum TCB component version, `name=version` (repeatable), e.g.
+        /// `snp=21`, `microcode=209`. SEV-SNP only.
+        #[arg(long = "tcb-floor", value_name = "NAME=VER")]
+        tcb_floor: Vec<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -187,7 +196,45 @@ enum TransactionAction {
         /// production source policy (RFC-0008 §4.5).
         #[arg(long)]
         require_production: bool,
+        /// Accept only these launch measurements (hex; repeatable).
+        #[arg(long = "accept-measurement", value_name = "HEX")]
+        accept_measurement: Vec<String>,
+        /// Minimum TCB component version, `name=version` (repeatable).
+        #[arg(long = "tcb-floor", value_name = "NAME=VER")]
+        tcb_floor: Vec<String>,
     },
+}
+
+/// Build the attestation policy from the CLI flags.
+///
+/// With `--require-production` debugging and migration must be disabled;
+/// without it only the explicitly given measurements and floors apply.
+fn attestation_policy(
+    require_production: bool,
+    accept_measurement: &[String],
+    tcb_floor: &[String],
+) -> Result<AttestationPolicy, String> {
+    let mut measurements = Vec::with_capacity(accept_measurement.len());
+    for m in accept_measurement {
+        measurements.push(hex::decode(m).map_err(|e| format!("--accept-measurement {m}: {e}"))?);
+    }
+    let mut floor = std::collections::BTreeMap::new();
+    for f in tcb_floor {
+        let (name, ver) = f
+            .split_once('=')
+            .ok_or_else(|| format!("--tcb-floor {f}: expected name=version"))?;
+        let ver: u32 = ver.parse().map_err(|e| format!("--tcb-floor {f}: {e}"))?;
+        floor.insert(name.to_string(), ver);
+    }
+    if require_production {
+        Ok(AttestationPolicy::production(measurements, floor))
+    } else {
+        Ok(AttestationPolicy {
+            accepted_measurements: measurements,
+            tcb_floor: floor,
+            ..AttestationPolicy::permissive()
+        })
+    }
 }
 
 #[derive(Clone, ValueEnum)]
@@ -502,37 +549,53 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             .address(volo::net::Address::from(addr))
             .build();
 
-    let (consent_id, account_id, end, after, require_production) = match action {
-        TransactionAction::Load {
-            consent,
-            account,
-            start,
-            end,
-            require_production,
-        } => (
-            consent,
-            account,
-            end,
-            After::StartTimestamp(Timestamp {
-                seconds: start,
-                nanos: 0,
-                ..Default::default()
-            }),
-            require_production,
-        ),
-        TransactionAction::Continue {
-            consent,
-            account,
-            end,
-            cursor,
-            require_production,
-        } => (
-            consent,
-            account,
-            end,
-            After::Cursor(cursor.into()),
-            require_production,
-        ),
+    let (consent_id, account_id, end, after, require_production, accept_measurement, tcb_floor) =
+        match action {
+            TransactionAction::Load {
+                consent,
+                account,
+                start,
+                end,
+                require_production,
+                accept_measurement,
+                tcb_floor,
+            } => (
+                consent,
+                account,
+                end,
+                After::StartTimestamp(Timestamp {
+                    seconds: start,
+                    nanos: 0,
+                    ..Default::default()
+                }),
+                require_production,
+                accept_measurement,
+                tcb_floor,
+            ),
+            TransactionAction::Continue {
+                consent,
+                account,
+                end,
+                cursor,
+                require_production,
+                accept_measurement,
+                tcb_floor,
+            } => (
+                consent,
+                account,
+                end,
+                After::Cursor(cursor.into()),
+                require_production,
+                accept_measurement,
+                tcb_floor,
+            ),
+        };
+    let policy = match attestation_policy(require_production, &accept_measurement, &tcb_floor) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
     };
 
     eprintln!("Connecting to {addr} ...");
@@ -610,7 +673,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     }
     let mut runtime_manifest: Option<DisclosedManifest> = None;
     let mut attestation_report: Option<Vec<u8>> = None;
-    let mut attestation_measurement: Option<[u8; 32]> = None;
+    let mut attestation_measurement: Option<Vec<u8>> = None;
+    let mut attestation_cert_chain: Vec<Vec<u8>> = Vec::new();
     let mut attestation_report_data: Option<[u8; 64]> = None;
     let mut attestation_platform: Option<ProtoTeePlatform> = None;
     let mut attestation_enclave_type_id: Option<String> = None;
@@ -828,12 +892,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         attestation_enclave_type_version =
                             Some(att.enclave_type_version.to_string());
 
-                        let meas_bytes: &[u8] = att.measurement.as_ref();
-                        if meas_bytes.len() == 32 {
-                            let mut m = [0u8; 32];
-                            m.copy_from_slice(meas_bytes);
-                            attestation_measurement = Some(m);
-                        }
+                        attestation_measurement = Some(att.measurement.to_vec());
+                        attestation_cert_chain =
+                            att.cert_chain.iter().map(|c| c.to_vec()).collect();
 
                         let rd_bytes: &[u8] = att.report_data.as_ref();
                         if rd_bytes.len() == 64 {
@@ -1095,17 +1156,74 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 match verify_local_attestation(report_bytes, meas, rd, version, pk, rm) {
                     Ok(()) => {
                         attestation_ok = true;
-                        eprintln!("  Attestation:    Local TEE COSE_Sign1 verified \u{2713}");
-                        eprintln!("  Measurement:    {enclave_label}@{version} \u{2713}");
+                        eprintln!("  Attestation:    Local TEE COSE_Sign1 verified \u{2713} (self-signed, no hardware root)");
+                        eprintln!(
+                            "  Measurement:    {enclave_label}@{version} {}",
+                            hex::encode(meas)
+                        );
                     }
                     Err(e) => {
                         eprintln!("  Attestation:    FAILED \u{2717} ({e})");
+                    }
+                }
+                // The Local profile has no hardware policy bits; only the
+                // measurement rule applies, and production forbids it outright.
+                if !policy.accepted_measurements.is_empty()
+                    && !policy.accepted_measurements.iter().any(|m| m == meas)
+                {
+                    eprintln!(
+                        "  Policy:         REJECTED \u{2717} measurement not in the accepted set"
+                    );
+                    source_policy_failed = true;
+                }
+                if require_production {
+                    eprintln!(
+                        "  Policy:         REJECTED \u{2717} Local profile is not a hardware TEE"
+                    );
+                    source_policy_failed = true;
+                }
+            } else if platform == ProtoTeePlatform::TEE_PLATFORM_AMD_SEV_SNP {
+                let roots = SnpRoots::amd().expect("AMD root certificates ship with the verifier");
+                match verify_snp_attestation(
+                    report_bytes,
+                    &attestation_cert_chain,
+                    &roots,
+                    pk,
+                    rm,
+                    &policy,
+                ) {
+                    Ok(summary) => {
+                        attestation_ok = true;
+                        eprintln!("  Attestation:    AMD SEV-SNP chain + report signature verified \u{2713}");
+                        eprintln!(
+                            "  Measurement:    {enclave_label}@{version} {}",
+                            hex::encode(&summary.measurement)
+                        );
+                        eprintln!(
+                            "  Guest policy:   debug={} migration={} smt={}",
+                            summary.policy_bits.debug_enabled,
+                            summary.policy_bits.migration_enabled,
+                            summary.policy_bits.smt_enabled
+                        );
+                        let tcb: Vec<String> = summary
+                            .platform_tcb
+                            .iter()
+                            .map(|(n, v)| format!("{n}={v}"))
+                            .collect();
+                        eprintln!("  Reported TCB:   {}", tcb.join(" "));
+                    }
+                    Err(e) => {
+                        eprintln!("  Attestation:    FAILED \u{2717} ({e})");
+                        source_policy_failed = true;
                     }
                 }
             } else {
                 eprintln!(
                     "  Attestation:    {enclave_label}@{version} (platform verification not implemented)"
                 );
+                if require_production {
+                    source_policy_failed = true;
+                }
             }
         }
 

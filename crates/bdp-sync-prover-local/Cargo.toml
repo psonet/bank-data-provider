@@ -5,8 +5,10 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-# Workspace crates — sync prover trait
+# Workspace crates — sync prover trait and the SEV-SNP profile this crate
+# selects between at startup
 bdp-sync-prover.workspace = true
+bdp-sync-prover-snp.workspace = true
 
 # Crypto — Ed25519 per-change signing + HKDF key derivation
 ed25519-dalek.workspace = true

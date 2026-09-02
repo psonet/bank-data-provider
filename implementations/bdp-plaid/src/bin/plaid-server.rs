@@ -31,7 +31,7 @@ use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::{BuildProfile, EnclaveOperations, RuntimeManifest, TransactionSyncProver};
-use bdp_sync_prover_local::LocalEnclave;
+use bdp_sync_prover_local::build_enclave;
 use clap::Parser;
 use hocon::HoconLoader;
 use tracing::{info, warn};
@@ -165,14 +165,16 @@ async fn run_server<CS, SSS>(
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
     };
 
-    // The enclave applies the operator's sealing-key policy: the all-zero
-    // placeholder is refused unless `tee.allow_insecure_sealing_key` is set.
-    // It takes its one IDENTITY report here, at boot.
+    // `tee.platform` selects the software enclave (sealing-key derived, the
+    // all-zero placeholder refused unless explicitly allowed) or the AMD
+    // SEV-SNP profile (in-guest key, one hardware report). Either way the
+    // enclave takes its one IDENTITY report here, at boot.
     let enclave = Arc::new(
-        LocalEnclave::from_config(&config.tee, runtime_manifest)
-            .expect("Failed to create local enclave from `tee` config"),
+        build_enclave(&config.tee, runtime_manifest)
+            .expect("Failed to create enclave from `tee` config"),
     );
     info!(
+        platform = ?enclave.identity_report().platform,
         enclave_type = %enclave.enclave_type(),
         enclave_public_key = %hex::encode(enclave.public_key()),
         rm_digest = %hex::encode(enclave.rm_digest()),

@@ -15,7 +15,8 @@
 //!
 //! ```hocon
 //! tee {
-//!     sealing_key = "000102...1f"          # 64 hex chars = 32 bytes
+//!     platform = "local"                   # "local" (software) | "snp" (AMD SEV-SNP)
+//!     sealing_key = "000102...1f"          # 64 hex chars = 32 bytes; local only
 //!     allow_insecure_sealing_key = false   # true only for development
 //! }
 //! ```
@@ -23,6 +24,19 @@
 use std::fmt;
 
 use serde::Deserialize;
+
+// ── TeePlatformKind ──────────────────────────────────────────────────────
+
+/// Which enclave profile the binary runs (RFC-0008 Stage 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TeePlatformKind {
+    /// Software-only development enclave keyed from `sealing_key`.
+    #[default]
+    Local,
+    /// AMD SEV-SNP: in-guest key, one hardware report per boot. Linux only.
+    Snp,
+}
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -104,6 +118,11 @@ pub enum TeeConfigError {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TeeConfig {
+    /// Enclave profile. `local` needs a sealing key; `snp` generates its
+    /// key in the guest and ignores `sealing_key`.
+    #[serde(default)]
+    pub platform: TeePlatformKind,
+
     /// 32-byte sealing key in hexadecimal (64 hex characters).
     ///
     /// All enclave keys are derived deterministically from this key, so
@@ -125,6 +144,7 @@ pub struct TeeConfig {
 impl Default for TeeConfig {
     fn default() -> Self {
         Self {
+            platform: TeePlatformKind::Local,
             sealing_key: default_sealing_key(),
             allow_insecure_sealing_key: false,
         }
@@ -136,6 +156,7 @@ impl Default for TeeConfig {
 impl fmt::Debug for TeeConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TeeConfig")
+            .field("platform", &self.platform)
             .field("sealing_key", &"[REDACTED]")
             .field(
                 "allow_insecure_sealing_key",
@@ -215,12 +236,12 @@ mod tests {
         assert!(TeeConfig::default().sealing_key_is_zero());
         assert!(!TeeConfig {
             sealing_key: VALID_KEY.to_string(),
-            allow_insecure_sealing_key: false,
+            ..TeeConfig::default()
         }
         .sealing_key_is_zero());
         assert!(!TeeConfig {
             sealing_key: "zz".to_string(),
-            allow_insecure_sealing_key: false,
+            ..TeeConfig::default()
         }
         .sealing_key_is_zero());
     }
@@ -246,7 +267,7 @@ mod tests {
     fn test_valid_key_parses() {
         let cfg = TeeConfig {
             sealing_key: VALID_KEY.to_string(),
-            allow_insecure_sealing_key: false,
+            ..TeeConfig::default()
         };
         let key = cfg.sealing_key().expect("valid key");
         assert!(!key.is_zero());
@@ -258,7 +279,7 @@ mod tests {
     fn test_invalid_hex_is_reported() {
         let cfg = TeeConfig {
             sealing_key: "not-valid-hex".to_string(),
-            allow_insecure_sealing_key: false,
+            ..TeeConfig::default()
         };
         assert!(matches!(
             cfg.sealing_key(),
@@ -270,7 +291,7 @@ mod tests {
     fn test_wrong_length_is_reported() {
         let cfg = TeeConfig {
             sealing_key: "0102030405".to_string(),
-            allow_insecure_sealing_key: false,
+            ..TeeConfig::default()
         };
         assert_eq!(
             cfg.sealing_key(),
@@ -289,7 +310,7 @@ mod tests {
     fn test_parse_sealing_key_panics_on_invalid_hex() {
         TeeConfig {
             sealing_key: "zz".repeat(32),
-            allow_insecure_sealing_key: false,
+            ..TeeConfig::default()
         }
         .parse_sealing_key();
     }
@@ -298,7 +319,7 @@ mod tests {
     fn test_debug_redacts_sealing_key() {
         let cfg = TeeConfig {
             sealing_key: VALID_KEY.to_string(),
-            allow_insecure_sealing_key: false,
+            ..TeeConfig::default()
         };
         let debug = format!("{cfg:?}");
         assert!(debug.contains("[REDACTED]"));
@@ -313,7 +334,7 @@ mod tests {
     fn test_error_display_never_contains_key_material() {
         let cfg = TeeConfig {
             sealing_key: "0102".to_string(),
-            allow_insecure_sealing_key: false,
+            ..TeeConfig::default()
         };
         let msg = cfg.sealing_key().expect_err("too short").to_string();
         assert!(!msg.contains("0102"));
@@ -342,6 +363,24 @@ mod tests {
             .expect("resolve");
         assert!(root.tee.allow_insecure_sealing_key);
         assert!(root.tee.sealing_key().expect("allowed").is_zero());
+        assert_eq!(root.tee.platform, TeePlatformKind::Local);
+    }
+
+    #[test]
+    fn test_hocon_selects_snp_platform() {
+        use hocon::HoconLoader;
+
+        #[derive(Deserialize)]
+        struct Root {
+            tee: TeeConfig,
+        }
+
+        let root: Root = HoconLoader::new()
+            .load_str(r#"tee { platform = "snp" }"#)
+            .expect("parse")
+            .resolve()
+            .expect("resolve");
+        assert_eq!(root.tee.platform, TeePlatformKind::Snp);
     }
 
     #[test]

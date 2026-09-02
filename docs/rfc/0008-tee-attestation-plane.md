@@ -170,7 +170,7 @@ reviewer can run to see the stage working.
   `--require-production` flag rejects it while accepting a release
   provider build.
 
-### Stage 4 — AMD SEV-SNP profile and verifier policy engine (§4.1–4.3, OQ-A1)
+### Stage 4 — AMD SEV-SNP profile and verifier policy engine (§4.1–4.3, OQ-A1) — *implemented*
 
 - New crate `bdp-sync-prover-snp`: obtains the IDENTITY report from
   `/dev/sev-guest` (via the `sev` crate) at boot, with the extended

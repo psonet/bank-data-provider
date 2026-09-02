@@ -84,7 +84,7 @@ pub fn verify_identity_binding(
 ///
 /// * `report_bytes` — raw COSE_Sign1 bytes from
 ///   `AttestationReport.report`.
-/// * `measurement` — `AttestationReport.measurement` (32 bytes).
+/// * `measurement` — `AttestationReport.measurement` (32 bytes for Local).
 /// * `report_data` — `AttestationReport.report_data` (64 bytes).
 /// * `enclave_type_version` — semantic version string from the report
 ///   (e.g. `"0.1.0"`).
@@ -92,7 +92,7 @@ pub fn verify_identity_binding(
 /// * `rm_digest` — the 32-byte manifest digest from the commitment.
 pub fn verify_local_attestation(
     report_bytes: &[u8],
-    measurement: &[u8; 32],
+    measurement: &[u8],
     report_data: &[u8; 64],
     enclave_type_version: &str,
     enclave_public_key: &[u8; 32],
@@ -136,10 +136,10 @@ pub fn verify_local_attestation(
     // 5. Verify measurement.
     let expected_measurement: [u8; 32] =
         Sha256::digest(format!("bdp-sync-prover-local-v{enclave_type_version}").as_bytes()).into();
-    if *measurement != expected_measurement {
+    if measurement != expected_measurement {
         return Err(AttestationVerificationError::MeasurementMismatch {
-            expected: expected_measurement,
-            actual: *measurement,
+            expected: expected_measurement.to_vec(),
+            actual: measurement.to_vec(),
         });
     }
 

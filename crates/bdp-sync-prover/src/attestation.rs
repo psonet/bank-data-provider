@@ -116,9 +116,9 @@ pub struct AttestationReport {
     pub enclave_type: EnclaveType,
     /// Raw platform-specific attestation document.
     pub report: Vec<u8>,
-    /// Hash of the launched code (SNP launch measurement; for the Local
-    /// profile `SHA-256("{id}-v{version}")`).
-    pub measurement: [u8; 32],
+    /// Hash of the launched code: the 48-byte SNP launch measurement, or
+    /// for the Local profile the 32-byte `SHA-256("{id}-v{version}")`.
+    pub measurement: Vec<u8>,
     /// Firmware / microcode security versions the report was taken under.
     pub platform_tcb: Vec<TcbComponent>,
     /// Guest launch policy flags.

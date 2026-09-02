@@ -18,6 +18,7 @@ members = [
     "crates/bdp-sync-fingerprint",
     "crates/bdp-sync-prover",
     "crates/bdp-sync-prover-local",
+    "crates/bdp-sync-prover-snp",
     "store/bdp-kv-store",
     "store/bdp-kv-store-inmemory",
     "store/bdp-kv-store-sql",
@@ -48,6 +49,7 @@ bdp-sync-validator = { version = "0.1", path = "crates/bdp-sync-validator" }
 bdp-sync-fingerprint = { version = "0.1", path = "crates/bdp-sync-fingerprint" }
 bdp-sync-prover = { version = "0.1", path = "crates/bdp-sync-prover" }
 bdp-sync-prover-local = { version = "0.1", path = "crates/bdp-sync-prover-local" }
+bdp-sync-prover-snp = { version = "0.1", path = "crates/bdp-sync-prover-snp" }
 
 # Workspace crates — persistence
 bdp-kv-store = { version = "0.1", path = "store/bdp-kv-store" }
@@ -72,6 +74,12 @@ sha2 = "0.10"
 hmac = "0.12"
 p384 = { version = "0.13", features = ["ecdsa"] }
 ciborium = "0.2"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+# AMD SEV-SNP — guest report retrieval (/dev/sev-guest, Linux only) and
+# VCEK -> ASK -> ARK chain verification with pure-Rust crypto (no OpenSSL),
+# so it links into the static musl image and the validator cdylib.
+sev = { version = "8", default-features = false, features = ["snp", "crypto_nossl"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
