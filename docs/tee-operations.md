@@ -2,7 +2,7 @@
 
 How to run, grow, shrink, register and verify a BDP enclave deployment, and
 what the store does and does not protect. This guide describes **what the
-code does today** (RFC-0008 and RFC-0009). Where the design document
+code does today** (RFC-0008 through RFC-0013). Where the design document
 (`tee-state-integrity-design.md`) describes a mechanism that is not built
 yet, the section says so explicitly and gives the operational procedure
 that applies now.
@@ -176,11 +176,15 @@ by design (`provider is mock`, `all-zero sealing key`, development SRS).
 
 ## 2. Adding a BDP instance to an existing enclave
 
-The design (§5.3) grows a deployment by attested join and key resharing:
-a new CVM proves its measurement over RA-TLS and receives the enclave key
-share from a peer, invisible to the registry. **None of that is built**:
-there is no roster, no DKG, no RA-TLS. What exists is one process, one
-identity.
+A deployment grows by **attested join** (RFC-0009, design §10.3): a new
+instance proves its measurement and runtime manifest to an existing member
+over RA-TLS and receives the deployment's enclave key, so it carries the
+same `enclave_public_key` and the existing registration covers it. What is
+built is the whole join path (mutually attested TLS, the peer allow-list
+disclosed in the manifest, key hand-over, the sealed identity cache for
+restarts); what is not is the design's threshold variant, in which each
+instance would hold a *share* of a key (roster, DKG, resharing, §5.3).
+The local profile shares the key through configuration instead (2.1).
 
 ### 2.1 Local profile: one deployment, many instances
 
@@ -206,11 +210,12 @@ Procedure:
    registration will have failed to install; fix the config, do not
    re-sign.
 
-All instances must share the KV store (they share snapshots and
-commitment state per consent), and the store has no cross-instance
-serialization yet (design OQ-S1): two instances must not sync the same
-consent concurrently. Route by consent, or run one active instance per
-consent set.
+All instances must share the KV store (they share consents, snapshots,
+commitment state and the sync heads per account). Syncs of one account are
+serialized across instances by the lease in `sync_heads` (RFC-0012,
+section 8.1): a second instance asked for the same account while another
+is syncing it answers `ABORTED` and the client retries, so no routing by
+consent is needed for correctness.
 
 ### 2.2 SNP profile: join over RA-TLS
 
@@ -235,7 +240,7 @@ member over RA-TLS (RFC-0009). To add an instance:
 A joiner whose measurement is not in the allow-list, or whose manifest
 differs, is refused by every member and falls back to a genesis of its
 own: the log says `generating a NEW deployment identity` and the key is
-not the deployment's. Same store caveat as above.
+not the deployment's. The store is shared exactly as in 2.1.
 
 ### 2.3 Where a measurement comes from
 
@@ -851,7 +856,13 @@ disables the check for a single-instance development setup.
 - **First SNP boot on hardware** has not been done; the report, derived-key
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
-- **No cross-instance serialization** of syncs per consent (design OQ-S1).
+- **Continuity is deployment-local.** Syncs of one account are serialized
+  and a rolled-back or cloned instance quarantines itself (section 8), but
+  nothing outside the deployment anchors the heads: a store restored from
+  backup with every instance restarted continues from the restored heads,
+  detectable only by consumers that kept the last `(sequence, root)`.
+  Reconciliation against an external finalized state waits for the
+  settlement path (design §7.6).
 - **No revocation and no L2** (sections 3 and 4); the runtime registration
   endpoint is a convenience now that the SNP key is stable, not a
   prerequisite.
