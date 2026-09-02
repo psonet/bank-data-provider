@@ -173,7 +173,7 @@ ephemeral key `N` the plan bound into the handle is no longer needed.
 
 Three stacked pull requests on RFC-0014's stack (PR #97).
 
-### Stage 1 — Wire, signature, verification
+### Stage 1 — Wire, signature, verification — *implemented*
 
 - `BatchSeal` aligned; `SettlementPayload` and tag `0x12` in
   `bdp-sync-prover`; `verify_settlement_signature` and `SettlementFields`
@@ -186,14 +186,16 @@ Three stacked pull requests on RFC-0014's stack (PR #97).
   another epoch; the layout is pinned by a byte-exact test; the CLI shows
   `Seals: n/n verified` against a stand-in seal source.
 
-### Stage 2 — The enclave side
+### Stage 2 — The enclave side — *implemented*
 
 - BLS12-381 handle verification (RFC 9380 hash-to-curve, DST pinned with
   the committee), the attester key as a BDP credential
   (`fingerprint.attester_key_file`), `fs_committee` in the runtime manifest
-  (schema 4), `seal_id` derivation, the certified total over claimed
-  records, and the fingerprint-service-backed `SealSource` behind the
-  interface above.
+  (schema 4; the production source policy requires it), `seal_id`
+  derivation, the certified total over claimed records, and
+  `CommitteeSealSource` behind a `CommitteeSealer` interface whose
+  production implementation (`NotServedYet`) seals nothing until the
+  committee serves its two-step seal.
 - **Milestone**: against a stand-in committee with a generated BLS key, a
   sync produces a seal whose handle verified and whose `settle_sig` the CLI
   accepts; a handle under another key, or a manifest pinned to another

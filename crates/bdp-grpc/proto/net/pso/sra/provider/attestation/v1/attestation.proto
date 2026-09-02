@@ -43,12 +43,12 @@ message TcbComponent {
 //       || u32le(len) || credential_id
 //       || sealing_key_is_zero (1 byte)
 //       || u32le(n) || [u32le(len) || peer_measurement]*
-//       || srs_digest)
+//       || srs_digest || fs_committee)
 //
 // is bound into the enclave's IDENTITY report (AttestationReport.report_data),
 // so a verifier recomputes it and rejects a manifest that does not match.
 message RuntimeManifest {
-  // Version of the canonical form above. Currently 3.
+  // Version of the canonical form above. Currently 4.
   uint32 schema_version = 1;
   // Provider type: "mock", "plaid", "yapily", "teller". "mock" means
   // fabricated data.
@@ -82,6 +82,12 @@ message RuntimeManifest {
   // policies reject. Part of the canonical form (schema 3): appended after
   // the peer measurements.
   bytes srs_digest = 10;
+  // Pin of the deduplication committee this deployment seals batches
+  // against (RFC-0015): SHA-256 over the committee's identity, hash-to-curve
+  // tag and public key per epoch. All zeros when no committee is
+  // configured; the production source policy requires one. Part of the
+  // canonical form (schema 4): appended after srs_digest.
+  bytes fs_committee = 11;
 }
 
 // The operator's attester root certifying the enclave key (RFC-0008,

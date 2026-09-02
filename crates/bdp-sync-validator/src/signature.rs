@@ -717,6 +717,89 @@ mod tests {
         );
     }
 
+    /// RFC-0015 end to end: a stand-in committee signs a handle, the seal
+    /// source verifies it and hands the facts over, the local enclave signs
+    /// `settle_sig`, and the verifier accepts it with its own copy of the
+    /// committee key and manifest digest.
+    #[tokio::test]
+    async fn test_seal_round_trip_with_the_local_enclave_and_a_stand_in_committee() {
+        use bdp_sync_prover::seal::stand_in::StandInCommittee;
+        use bdp_sync_prover::{
+            settlement_signing_message, tally_claimed, CommitteeSealSource, EnclaveOperations,
+            SealSource, SettlementPayload,
+        };
+        use bdp_sync_prover_local::{LocalEnclave, SealingKey};
+
+        let committee = std::sync::Arc::new(StandInCommittee::new(11, 3));
+        let keys = std::sync::Arc::new(committee.keys());
+        let attester = [0xA7; 20];
+        let source = CommitteeSealSource::new(keys.clone(), committee.clone(), attester);
+        let claimed = tally_claimed([([0xC7; 32], 826, 42, 5), ([0xC7; 32], 826, 8, 7)]);
+        let seals = source.seals_for(&claimed, 2).await;
+        assert_eq!(seals.len(), 1);
+        let input = &seals[0];
+
+        let manifest = bdp_sync_prover::RuntimeManifest {
+            provider: "teller".into(),
+            build_profile: bdp_sync_prover::BuildProfile::Release,
+            effective_base_url: "https://api.teller.io".into(),
+            provider_environment: "production".into(),
+            bank_identifier_scheme: "dbc".into(),
+            credential_id: "app-1".into(),
+            sealing_key_is_zero: false,
+            peer_measurements: Vec::new(),
+            srs_digest: [0xD1; 32],
+            fs_committee: keys.pin(),
+        };
+        let enclave = LocalEnclave::new(SealingKey::new([0x42; 32]), manifest).unwrap();
+        let rm = *enclave.rm_digest();
+        let root = [0x11u8; 48];
+        let payload = SettlementPayload {
+            context: &input.context,
+            seal_id: &input.seal_id,
+            fs_epoch: input.fs_epoch,
+            fs_group_key: &input.fs_group_key,
+            rm_digest: &rm,
+            commitment_root: &root,
+            sequence: 2,
+            currency: input.currency,
+            units: input.units,
+            atto: input.atto,
+            worldwide_day: input.worldwide_day,
+        };
+        let settle_sig: [u8; 64] = enclave
+            .sign(&settlement_signing_message(&payload))
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        // The verifier: its own committee key, its own manifest digest.
+        let fields = SettlementFields {
+            context: &input.context,
+            seal_id: &input.seal_id,
+            fs_epoch: 3,
+            fs_group_key: &committee.group_key(),
+            rm_digest: &rm,
+            commitment_root: &root,
+            sequence: 2,
+            currency: 826,
+            units: 50,
+            atto: 12,
+            worldwide_day: 20_331,
+        };
+        assert!(verify_settlement_signature(&fields, &settle_sig, &enclave.public_key()).is_ok());
+        let other_committee = StandInCommittee::new(12, 3);
+        assert!(verify_settlement_signature(
+            &SettlementFields {
+                fs_group_key: &other_committee.group_key(),
+                ..fields
+            },
+            &settle_sig,
+            &enclave.public_key()
+        )
+        .is_err());
+    }
+
     #[test]
     fn test_verify_commitment_signature_roundtrip_and_tamper() {
         let (signing_key, public_key) = keypair();
@@ -843,6 +926,7 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: Vec::new(),
             srs_digest: [0u8; 32],
+            fs_committee: [0u8; 32],
         };
         let enclave = LocalEnclave::new([9u8; 32].into(), manifest).expect("enclave");
         let pk = enclave.public_key();

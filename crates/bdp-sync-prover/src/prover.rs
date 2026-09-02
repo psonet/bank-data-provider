@@ -36,7 +36,7 @@ use crate::identity::{
     CommitmentPayload, SessionContext, SettlementPayload, SigningTag,
 };
 use crate::registration::RegistrationSlot;
-use crate::signing::{signing_payload, ProvedChange, SignedChange};
+use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange};
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
 
@@ -74,11 +74,12 @@ pub struct SealInput {
 /// committee's two-step seal, verified in the enclave. Object-safe so the
 /// binary can plug in the committee-backed source, or none.
 pub trait SealSource: Send + Sync {
-    /// The batches of this session that are sealed and ready to sign.
+    /// The batches of this session that are sealed and ready to sign, given
+    /// what the session claimed per context and the commitment's sequence.
     fn seals_for<'a>(
         &'a self,
-        consent_id: &'a str,
-        account_id: &'a str,
+        claimed: &'a [crate::seal::ClaimedBatch],
+        sequence: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SealInput>> + Send + 'a>>;
 }
 
@@ -122,7 +123,7 @@ impl<B, E> TransactionSyncProver<B, E> {
 impl<B, C, E, R> TransactionSyncIntegration for TransactionSyncProver<B, E>
 where
     B: TransactionSyncIntegration<Change = C, Summary = BatchCommitment<R>> + 'static,
-    C: ProvedChange + Send + Sync + 'static,
+    C: ProvedChange + ClaimedRecord + Send + Sync + 'static,
     R: AsRef<[u8]> + Clone + Debug + Send + Sync + 'static,
     E: EnclaveOperations + 'static,
 {
@@ -227,7 +228,10 @@ where
                 // hands back (none until the committee serves seals).
                 let mut seals = Vec::new();
                 if let Some(source) = &self.seal_source {
-                    for input in source.seals_for(consent_id, account_id).await {
+                    let claimed = crate::seal::tally_claimed(
+                        signed_changes.iter().filter_map(|c| c.change.claimed()),
+                    );
+                    for input in source.seals_for(&claimed, summary.sequence).await {
                         let payload = SettlementPayload {
                             context: &input.context,
                             seal_id: &input.seal_id,
@@ -371,6 +375,7 @@ mod tests {
                 sealing_key_is_zero: true,
                 peer_measurements: Vec::new(),
                 srs_digest: [0u8; 32],
+                fs_committee: [0u8; 32],
             }
         }
 
@@ -514,8 +519,8 @@ mod tests {
         impl SealSource for OneSeal {
             fn seals_for<'a>(
                 &'a self,
-                _consent_id: &'a str,
-                _account_id: &'a str,
+                _claimed: &'a [crate::seal::ClaimedBatch],
+                _sequence: u64,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SealInput>> + Send + 'a>>
             {
                 Box::pin(async {

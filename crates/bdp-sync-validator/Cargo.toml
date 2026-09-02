@@ -59,7 +59,9 @@ x509-cert = { version = "0.2", features = ["builder"] }
 rsa = { version = "0.9", features = ["sha2"] }
 rand_core.workspace = true
 bdp-sync-prover-local.workspace = true
-bdp-sync-prover.workspace = true
+# RFC-0015: `test-util` brings the stand-in committee for the seal round trip
+bdp-sync-prover = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 bdp-integration.workspace = true
 chrono.workspace = true
 hex.workspace = true

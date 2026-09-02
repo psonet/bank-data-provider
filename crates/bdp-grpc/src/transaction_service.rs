@@ -418,6 +418,7 @@ where
                                 .map(Bytes::from)
                                 .collect(),
                             srs_digest: summary.runtime_manifest.srs_digest.to_vec().into(),
+                            fs_committee: summary.runtime_manifest.fs_committee.to_vec().into(),
                             _unknown_fields: Default::default(),
                         }),
                         deployment_registration: summary.deployment_registration.map(|reg| {

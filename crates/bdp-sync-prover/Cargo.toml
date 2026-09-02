@@ -13,6 +13,12 @@ bdp-sync-commitment.workspace = true
 # Cryptography — hashing, attester-root Ed25519 (deployment registration)
 sha2.workspace = true
 hkdf.workspace = true
+# RFC-0015: BLS12-381 verification of the deduplication committee's handle
+ark-bls12-381.workspace = true
+ark-ec.workspace = true
+ark-ff.workspace = true
+ark-serialize.workspace = true
+ark-std = "0.5"
 ed25519-dalek.workspace = true
 rand_core.workspace = true
 
@@ -27,6 +33,10 @@ tracing.workspace = true
 
 # Error handling
 thiserror.workspace = true
+
+[features]
+# The stand-in committee for tests of dependants.
+test-util = []
 
 [dev-dependencies]
 # Async runtime — needed for #[tokio::test]

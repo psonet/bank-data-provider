@@ -69,6 +69,27 @@ pub struct FingerprintedChange<C> {
     pub change: C,
     /// The record's fingerprint, or why it has none.
     pub fingerprint: Result<RecordFingerprint, NotFingerprinted>,
+    /// The deduplication context the record was claimed under (RFC-0015):
+    /// what a batch seal is made for.
+    pub ctx: [u8; 32],
+}
+
+impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedChange<C> {
+    fn claimed(&self) -> Option<([u8; 32], u16, u64, u64)> {
+        if self.fingerprint.is_err() {
+            return None;
+        }
+        let tx = match &self.change.commitment_change().change {
+            TransactionChange::Added(tx) | TransactionChange::Modified(tx) => tx,
+            TransactionChange::Removed { .. } => return None,
+        };
+        Some((
+            self.ctx,
+            tx.amount.currency as u16,
+            tx.amount.base,
+            tx.amount.atto,
+        ))
+    }
 }
 
 impl<C: HasRecord> HasRecord for FingerprintedChange<C> {
@@ -401,6 +422,7 @@ where
                 FingerprintedChange {
                     change,
                     fingerprint,
+                    ctx,
                 }
             })
             .collect();

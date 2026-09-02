@@ -41,6 +41,7 @@ pub mod identity;
 pub mod manifest;
 pub mod prover;
 pub mod registration;
+pub mod seal;
 pub mod signing;
 pub mod verification;
 
@@ -59,6 +60,10 @@ pub use prover::{SealInput, SealSource, TransactionSyncProver};
 pub use registration::{
     AttesterAddress, AttesterKey, DeploymentRegistration, RegistrationError, RegistrationPayload,
     RegistrationSlot,
+};
+pub use seal::{
+    seal_id, tally_claimed, verify_handle, ClaimedBatch, CommitteeHandle, CommitteeKeys,
+    CommitteeSealSource, CommitteeSealer, NotServedYet, SealError, SealRequest, DEFAULT_HANDLE_DST,
 };
 pub use signing::{ProvedChange, SignedChange};
 pub use verification::{

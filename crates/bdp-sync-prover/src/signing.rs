@@ -65,6 +65,19 @@ impl ProvedChange for CommitmentChange<TransactionChange> {
     }
 }
 
+/// What a change contributes to a settled batch (RFC-0015): the record's
+/// amount under the deduplication context it was claimed in, or `None` when
+/// it was not claimed (no fingerprint, a removal, or no fingerprinting
+/// stage at all).
+pub trait ClaimedRecord {
+    /// `(ctx, currency, units, atto)` of a claimed record.
+    fn claimed(&self) -> Option<([u8; 32], u16, u64, u64)> {
+        None
+    }
+}
+
+impl ClaimedRecord for CommitmentChange<TransactionChange> {}
+
 // ── signing_payload ─────────────────────────────────────────────────────
 
 /// Build the canonical signing payload for a proved transaction change.
@@ -157,6 +170,7 @@ mod tests {
             &self.0
         }
     }
+    impl ClaimedRecord for Wrapper {}
 
     /// The payload is a cross-repo contract (RFC-0004): consumers rebuild these
     /// exact bytes from the wire to verify a signature.  Pinned here so that

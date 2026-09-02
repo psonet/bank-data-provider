@@ -34,7 +34,7 @@ fn push_u32(out: &mut Vec<u8>, n: usize) {
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Version of the canonical form this verifier understands.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 3;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 4;
 
 /// Provider name of the mock data source.
 pub const MOCK_PROVIDER: &str = "mock";
@@ -64,6 +64,9 @@ pub struct ManifestFields<'a> {
     pub peer_measurements: &'a [Vec<u8>],
     /// Digest of the KZG SRS the proofs are made under (RFC-0010).
     pub srs_digest: &'a [u8; 32],
+    /// Pin of the deduplication committee the deployment seals against
+    /// (RFC-0015); all zeros when none is configured.
+    pub fs_committee: &'a [u8; 32],
 }
 
 impl ManifestFields<'_> {
@@ -87,6 +90,7 @@ impl ManifestFields<'_> {
             push_len_prefixed(&mut out, m);
         }
         out.extend_from_slice(self.srs_digest);
+        out.extend_from_slice(self.fs_committee);
         out
     }
 
@@ -174,6 +178,9 @@ pub enum SourceViolation {
     DevelopmentSrs,
     /// The SRS digest is not one the policy accepts.
     UnknownSrs { actual: [u8; 32] },
+    /// No deduplication committee is pinned: the deployment cannot seal
+    /// batches (RFC-0015).
+    NoCommittee,
 }
 
 impl fmt::Display for SourceViolation {
@@ -201,6 +208,7 @@ impl fmt::Display for SourceViolation {
             Self::UnknownSrs { actual } => {
                 write!(f, "SRS digest {} is not accepted", hex::encode(actual))
             }
+            Self::NoCommittee => f.write_str("no deduplication committee is pinned"),
         }
     }
 }
@@ -230,6 +238,8 @@ pub struct SourcePolicy {
     pub forbid_dev_srs: bool,
     /// SRS digests accepted. Empty means any (subject to `forbid_dev_srs`).
     pub accepted_srs_digests: Vec<[u8; 32]>,
+    /// Require a deduplication committee to be pinned (RFC-0015).
+    pub require_committee: bool,
 }
 
 impl SourcePolicy {
@@ -244,6 +254,7 @@ impl SourcePolicy {
             production_environments: BTreeMap::new(),
             forbid_dev_srs: false,
             accepted_srs_digests: Vec::new(),
+            require_committee: false,
         }
     }
 
@@ -281,6 +292,7 @@ impl SourcePolicy {
             production_environments,
             forbid_dev_srs: true,
             accepted_srs_digests: Vec::new(),
+            require_committee: true,
         }
     }
 
@@ -341,6 +353,10 @@ impl SourcePolicy {
             });
         }
 
+        if self.require_committee && *m.fs_committee == [0u8; 32] {
+            violations.push(SourceViolation::NoCommittee);
+        }
+
         if violations.is_empty() {
             Ok(())
         } else {
@@ -355,10 +371,11 @@ mod tests {
 
     const PEERS: &[Vec<u8>] = &[];
     const SRS: &[u8; 32] = &[0xD1; 32];
+    const FS: &[u8; 32] = &[0xF1; 32];
 
     fn teller_prod() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 3,
+            schema_version: 4,
             provider: "teller",
             build_profile: "release",
             effective_base_url: "https://api.teller.io",
@@ -368,12 +385,13 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: PEERS,
             srs_digest: SRS,
+            fs_committee: FS,
         }
     }
 
     fn mock() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 3,
+            schema_version: 4,
             provider: "mock",
             build_profile: "release",
             effective_base_url: "",
@@ -383,6 +401,7 @@ mod tests {
             sealing_key_is_zero: true,
             peer_measurements: PEERS,
             srs_digest: SRS,
+            fs_committee: FS,
         }
     }
 
@@ -400,6 +419,7 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: Vec::new(),
             srs_digest: [0xD1; 32],
+            fs_committee: [0xF1; 32],
         };
         assert_eq!(teller_prod().canonical_bytes(), theirs.canonical_bytes());
         assert_eq!(teller_prod().digest(), theirs.digest());
@@ -425,12 +445,12 @@ mod tests {
         ));
 
         let future = ManifestFields {
-            schema_version: 4,
+            schema_version: 5,
             ..m.clone()
         };
         assert!(matches!(
             verify_manifest_digest(&future, &future.digest()),
-            Err(ManifestVerificationError::UnsupportedSchema { version: 4 })
+            Err(ManifestVerificationError::UnsupportedSchema { version: 5 })
         ));
     }
 
@@ -558,6 +578,20 @@ mod tests {
         ));
         pinned.accepted_srs_digests = vec![*SRS];
         assert_eq!(pinned.evaluate(&teller_prod()), Ok(()));
+    }
+
+    #[test]
+    fn test_production_policy_requires_a_committee() {
+        let policy = SourcePolicy::production();
+        let none = ManifestFields {
+            fs_committee: &[0u8; 32],
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&none),
+            Err(vec![SourceViolation::NoCommittee])
+        );
+        assert_eq!(SourcePolicy::permissive().evaluate(&none), Ok(()));
     }
 
     #[test]

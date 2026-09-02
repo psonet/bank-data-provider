@@ -27,6 +27,7 @@
 //! ‖ sealing_key_is_zero (1 byte)
 //! ‖ u32le(n) ‖ [ u32le(len) ‖ peer_measurement ]*      (schema 2, RFC-0009)
 //! ‖ srs_digest (32 bytes)                                (schema 3, RFC-0010)
+//! ‖ fs_committee (32 bytes)                              (schema 4, RFC-0015)
 //!
 //! rm_digest = SHA-256(canonical bytes)
 //! ```
@@ -46,7 +47,7 @@ use crate::identity::DOMAIN_SEPARATOR;
 
 /// Version of the canonical form. Bump on any change to the field set or
 /// encoding.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 3;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 4;
 
 /// Domain label for [`RuntimeManifest::credential_commitment`].
 const CREDENTIAL_COMMITMENT_LABEL: &[u8] = b"credential-id-v1";
@@ -139,6 +140,10 @@ pub struct RuntimeManifest {
     /// under (RFC-0010). A verifier loads the same SRS by digest; the
     /// development SRS has a known digest that production policies reject.
     pub srs_digest: [u8; 32],
+    /// Pin of the deduplication committee this deployment seals against
+    /// (RFC-0015): `CommitteeKeys::pin()`, all zeros when no committee is
+    /// configured. Changing the committee changes the manifest digest.
+    pub fs_committee: [u8; 32],
 }
 
 impl RuntimeManifest {
@@ -167,6 +172,7 @@ impl RuntimeManifest {
             out.extend_from_slice(m);
         }
         out.extend_from_slice(&self.srs_digest);
+        out.extend_from_slice(&self.fs_committee);
         out
     }
 
@@ -206,6 +212,7 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: vec![vec![0x8C; 48]],
             srs_digest: [0xD1; 32],
+            fs_committee: [0xF1; 32],
         }
     }
 
@@ -213,7 +220,7 @@ mod tests {
     fn test_canonical_layout_is_pinned() {
         let m = sample();
         let mut expected = Vec::new();
-        expected.extend_from_slice(&3u16.to_le_bytes());
+        expected.extend_from_slice(&4u16.to_le_bytes());
         for f in [
             "teller",
             "release",
@@ -230,6 +237,7 @@ mod tests {
         expected.extend_from_slice(&48u32.to_le_bytes());
         expected.extend_from_slice(&[0x8C; 48]);
         expected.extend_from_slice(&[0xD1; 32]);
+        expected.extend_from_slice(&[0xF1; 32]);
         assert_eq!(m.canonical_bytes(), expected);
         let digest: [u8; 32] = Sha256::digest(&expected).into();
         assert_eq!(m.digest(), digest);
@@ -277,6 +285,7 @@ mod tests {
             },
             RuntimeManifest {
                 srs_digest: [0xD2; 32],
+                fs_committee: [0xF2; 32],
                 ..base.clone()
             },
         ];

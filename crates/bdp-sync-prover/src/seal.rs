@@ -1,0 +1,601 @@
+//! The enclave side of a batch seal (RFC-0015 stage 2).
+//!
+//! A sealed batch needs three things the enclave establishes before it
+//! signs `settle_sig`: the deduplication committee's **handle** over the
+//! batch, verified here against the committee key for the handle's epoch;
+//! the **certified total**, the sum of the records this sync claimed, in one
+//! currency; and a **seal id** the submitter cannot reconstruct. The
+//! committee key set is pinned in the runtime manifest ([`CommitteeKeys::pin`]),
+//! so a verifier of any stream sees which committee this deployment seals
+//! against, and the key used is bound into `settle_sig` as well.
+//!
+//! The committee's two-step seal is not served yet; [`NotServedYet`] is the
+//! production sealer until it is, and [`CommitteeSealSource`] is what will
+//! consume it. The handle format is what this crate will accept:
+//!
+//! ```text
+//! handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+//! handle.signature = BLS12-381 threshold signature over handle_message (G1, 48 bytes compressed)
+//! group_key        = the committee's public key for handle.fs_epoch (G2, 96 bytes compressed)
+//! verify:  e(signature, G2) == e(H2C(handle_message), group_key),  H2C per RFC 9380 with `dst`
+//! ```
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use ark_bls12_381::{Bls12_381, Fq, G1Affine, G1Projective, G2Affine};
+use ark_ec::hashing::curve_maps::wb::WBMap;
+use ark_ec::hashing::map_to_curve_hasher::MapToCurveBasedHasher;
+use ark_ec::hashing::HashToCurve;
+use ark_ec::pairing::Pairing;
+use ark_ec::AffineRepr;
+use ark_ff::field_hashers::DefaultFieldHasher;
+use ark_serialize::CanonicalDeserialize;
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
+
+use crate::prover::{SealInput, SealSource};
+
+/// Domain of the handle message.
+pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v1";
+/// Default hash-to-curve domain separation tag for handle signatures; pinned
+/// with the committee's implementation.
+pub const DEFAULT_HANDLE_DST: &[u8] = b"BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_";
+/// Domain of the seal id derivation.
+const SEAL_ID_DOMAIN: &[u8] = b"bdp-seal-id-v1";
+/// Domain of the manifest pin over the committee key set.
+const COMMITTEE_PIN_DOMAIN: &[u8] = b"bdp-fs-committee-v1";
+
+/// Why a batch was not sealed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealError {
+    /// The committee has no key for the handle's epoch in this deployment.
+    UnknownEpoch(u32),
+    /// The handle's signature does not verify under the committee key.
+    HandleInvalid(String),
+    /// The committee could not be reached or refused.
+    Committee(String),
+    /// The batch spans currencies; no total until they are converted.
+    MixedCurrencies,
+}
+
+impl fmt::Display for SealError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownEpoch(e) => write!(f, "no committee key for epoch {e}"),
+            Self::HandleInvalid(why) => write!(f, "committee handle does not verify: {why}"),
+            Self::Committee(why) => write!(f, "committee: {why}"),
+            Self::MixedCurrencies => f.write_str("claimed records span currencies; no total"),
+        }
+    }
+}
+
+impl std::error::Error for SealError {}
+
+/// `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`: distinct per attempt
+/// of a batch, derived from state the submitter does not see.
+pub fn seal_id(ctx: &[u8; 32], sequence: u64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(SEAL_ID_DOMAIN);
+    h.update(ctx);
+    h.update(sequence.to_le_bytes());
+    h.finalize().into()
+}
+
+/// The bytes the committee signs for a handle.
+pub fn handle_message(attester: &[u8; 20], ctx: &[u8; 32], seal_id: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HANDLE_DOMAIN.len() + 20 + 32 + 4 + seal_id.len());
+    out.extend_from_slice(HANDLE_DOMAIN);
+    out.extend_from_slice(attester);
+    out.extend_from_slice(ctx);
+    out.extend_from_slice(&(seal_id.len() as u32).to_le_bytes());
+    out.extend_from_slice(seal_id);
+    out
+}
+
+/// The committee's answer to a seal proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitteeHandle {
+    pub attester: [u8; 20],
+    pub ctx: [u8; 32],
+    pub seal_id: Vec<u8>,
+    /// The committee signing epoch that produced `signature`.
+    pub fs_epoch: u32,
+    /// BLS12-381 G1, compressed.
+    pub signature: Vec<u8>,
+    /// The settlement day the committee dated the batch to.
+    pub worldwide_day: u64,
+}
+
+/// Hash `msg` to G1 per RFC 9380 (SSWU, random oracle) under `dst`.
+fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
+    let hasher = MapToCurveBasedHasher::<
+        G1Projective,
+        DefaultFieldHasher<Sha256, 128>,
+        WBMap<ark_bls12_381::g1::Config>,
+    >::new(dst)
+    .map_err(|e| SealError::HandleInvalid(format!("hash-to-curve setup: {e}")))?;
+    hasher
+        .hash(msg)
+        .map_err(|e| SealError::HandleInvalid(format!("hash-to-curve: {e}")))
+}
+
+/// Verify a committee handle against `group_key` (G2, compressed).
+pub fn verify_handle(
+    handle: &CommitteeHandle,
+    group_key: &[u8],
+    dst: &[u8],
+) -> Result<(), SealError> {
+    let pk = G2Affine::deserialize_compressed(group_key)
+        .map_err(|e| SealError::HandleInvalid(format!("group key: {e}")))?;
+    let sig = G1Affine::deserialize_compressed(handle.signature.as_slice())
+        .map_err(|e| SealError::HandleInvalid(format!("signature: {e}")))?;
+    if sig.is_zero() || pk.is_zero() {
+        return Err(SealError::HandleInvalid("identity element".into()));
+    }
+    let msg = handle_message(&handle.attester, &handle.ctx, &handle.seal_id);
+    let h = hash_to_g1(&msg, dst)?;
+    // e(sig, G2) == e(H(msg), pk)
+    let lhs = Bls12_381::pairing(sig, G2Affine::generator());
+    let rhs = Bls12_381::pairing(h, pk);
+    if lhs == rhs {
+        Ok(())
+    } else {
+        Err(SealError::HandleInvalid(
+            "pairing check failed: not this committee's signature over this handle".into(),
+        ))
+    }
+}
+
+/// The deduplication committee a deployment seals against: its identity,
+/// its public key per signing epoch, and the hash-to-curve tag. Pinned in
+/// the runtime manifest through [`CommitteeKeys::pin`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct CommitteeKeys {
+    pub id: String,
+    /// G2 compressed keys by epoch.
+    pub group_keys: BTreeMap<u32, Vec<u8>>,
+    pub dst: Vec<u8>,
+}
+
+impl fmt::Debug for CommitteeKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommitteeKeys")
+            .field("id", &self.id)
+            .field("epochs", &self.group_keys.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl CommitteeKeys {
+    pub fn new(
+        id: impl Into<String>,
+        group_keys: BTreeMap<u32, Vec<u8>>,
+        dst: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            group_keys,
+            dst: dst.unwrap_or_else(|| DEFAULT_HANDLE_DST.to_vec()),
+        }
+    }
+
+    pub fn group_key(&self, epoch: u32) -> Option<&[u8]> {
+        self.group_keys.get(&epoch).map(Vec::as_slice)
+    }
+
+    /// `SHA-256("bdp-fs-committee-v1" ‖ lp(id) ‖ lp(dst) ‖ [u32le(epoch) ‖ lp(key)]*)`:
+    /// the runtime manifest's `fs_committee`. Any change to the committee a
+    /// deployment trusts changes `rm_digest`, hence the registration.
+    pub fn pin(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(COMMITTEE_PIN_DOMAIN);
+        h.update((self.id.len() as u32).to_le_bytes());
+        h.update(self.id.as_bytes());
+        h.update((self.dst.len() as u32).to_le_bytes());
+        h.update(&self.dst);
+        for (epoch, key) in &self.group_keys {
+            h.update(epoch.to_le_bytes());
+            h.update((key.len() as u32).to_le_bytes());
+            h.update(key);
+        }
+        h.finalize().into()
+    }
+}
+
+/// What the enclave asks the committee to seal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealRequest {
+    pub attester: [u8; 20],
+    pub ctx: [u8; 32],
+    pub seal_id: [u8; 32],
+    /// Records this sync claimed under `ctx`.
+    pub count: u64,
+}
+
+/// The committee's two-step seal, as the enclave consumes it. `Ok(None)`
+/// means the committee does not seal this batch (or does not serve seals
+/// yet); the sync completes without a certificate.
+pub trait CommitteeSealer: Send + Sync {
+    fn seal<'a>(
+        &'a self,
+        request: &'a SealRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>;
+}
+
+/// The production sealer until the committee serves its two-step seal:
+/// holds the organisation's attester credential (it will sign proposals),
+/// seals nothing, and says so once.
+pub struct NotServedYet {
+    attester: [u8; 20],
+    logged: std::sync::atomic::AtomicBool,
+}
+
+impl NotServedYet {
+    pub fn new(attester: [u8; 20]) -> Self {
+        Self {
+            attester,
+            logged: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl CommitteeSealer for NotServedYet {
+    fn seal<'a>(
+        &'a self,
+        request: &'a SealRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>> {
+        Box::pin(async move {
+            debug_assert_eq!(request.attester, self.attester);
+            if !self.logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                info!(
+                    "the deduplication committee does not serve seals yet: syncs complete \
+                     without a settlement certificate"
+                );
+            }
+            Ok(None)
+        })
+    }
+}
+
+/// A batch this sync claimed, as the prover tallies it from the records that
+/// carry a fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedBatch {
+    pub ctx: [u8; 32],
+    pub count: u64,
+    /// ISO 4217 numeric code, or `None` when the records span currencies.
+    pub currency: Option<u16>,
+    pub units: u64,
+    pub atto: u64,
+}
+
+/// [`SealSource`] over the committee: derives the seal id, proposes, verifies
+/// the handle against the pinned committee key for its epoch, and hands the
+/// prover the facts to sign.
+pub struct CommitteeSealSource {
+    keys: Arc<CommitteeKeys>,
+    sealer: Arc<dyn CommitteeSealer>,
+    attester: [u8; 20],
+}
+
+impl CommitteeSealSource {
+    pub fn new(
+        keys: Arc<CommitteeKeys>,
+        sealer: Arc<dyn CommitteeSealer>,
+        attester: [u8; 20],
+    ) -> Self {
+        Self {
+            keys,
+            sealer,
+            attester,
+        }
+    }
+
+    async fn seal_one(
+        &self,
+        batch: &ClaimedBatch,
+        sequence: u64,
+    ) -> Result<Option<SealInput>, SealError> {
+        let Some(currency) = batch.currency else {
+            return Err(SealError::MixedCurrencies);
+        };
+        let id = seal_id(&batch.ctx, sequence);
+        let request = SealRequest {
+            attester: self.attester,
+            ctx: batch.ctx,
+            seal_id: id,
+            count: batch.count,
+        };
+        let Some(handle) = self.sealer.seal(&request).await? else {
+            return Ok(None);
+        };
+        if handle.ctx != batch.ctx || handle.seal_id != id || handle.attester != self.attester {
+            return Err(SealError::HandleInvalid(
+                "handle is for another attester, context or attempt".into(),
+            ));
+        }
+        let group_key = self
+            .keys
+            .group_key(handle.fs_epoch)
+            .ok_or(SealError::UnknownEpoch(handle.fs_epoch))?;
+        verify_handle(&handle, group_key, &self.keys.dst)?;
+        Ok(Some(SealInput {
+            context: batch.ctx,
+            seal_id: id.to_vec(),
+            fs_epoch: handle.fs_epoch,
+            fs_group_key: group_key.to_vec(),
+            currency,
+            units: batch.units,
+            atto: batch.atto,
+            worldwide_day: handle.worldwide_day,
+        }))
+    }
+}
+
+impl SealSource for CommitteeSealSource {
+    fn seals_for<'a>(
+        &'a self,
+        claimed: &'a [ClaimedBatch],
+        sequence: u64,
+    ) -> Pin<Box<dyn Future<Output = Vec<SealInput>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for batch in claimed {
+                match self.seal_one(batch, sequence).await {
+                    Ok(Some(input)) => out.push(input),
+                    Ok(None) => {}
+                    Err(e) => warn!(
+                        ctx = %hex_short(&batch.ctx),
+                        count = batch.count,
+                        error = %e,
+                        "batch not sealed"
+                    ),
+                }
+            }
+            out
+        })
+    }
+}
+
+fn hex_short(bytes: &[u8]) -> String {
+    bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Tally claimed records into one [`ClaimedBatch`] per context.
+pub fn tally_claimed(
+    records: impl IntoIterator<Item = ([u8; 32], u16, u64, u64)>,
+) -> Vec<ClaimedBatch> {
+    const ATTO: u64 = 1_000_000_000_000_000_000;
+    let mut by_ctx: BTreeMap<[u8; 32], ClaimedBatch> = BTreeMap::new();
+    for (ctx, currency, units, atto) in records {
+        let entry = by_ctx.entry(ctx).or_insert(ClaimedBatch {
+            ctx,
+            count: 0,
+            currency: Some(currency),
+            units: 0,
+            atto: 0,
+        });
+        entry.count += 1;
+        if entry.currency != Some(currency) {
+            entry.currency = None;
+        }
+        let atto_sum = entry.atto + atto;
+        entry.units = entry.units + units + atto_sum / ATTO;
+        entry.atto = atto_sum % ATTO;
+    }
+    by_ctx.into_values().collect()
+}
+
+/// A stand-in committee for tests: one BLS12-381 key signs every handle.
+#[cfg(any(test, feature = "test-util"))]
+pub mod stand_in {
+    use super::*;
+    use ark_ec::CurveGroup;
+    use ark_ff::{PrimeField, UniformRand};
+    use ark_serialize::CanonicalSerialize;
+
+    pub struct StandInCommittee {
+        sk: ark_bls12_381::Fr,
+        pub epoch: u32,
+        pub worldwide_day: u64,
+        pub dst: Vec<u8>,
+    }
+
+    impl StandInCommittee {
+        pub fn new(seed: u64, epoch: u32) -> Self {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&seed.to_le_bytes());
+            Self {
+                sk: ark_bls12_381::Fr::from_le_bytes_mod_order(&bytes),
+                epoch,
+                worldwide_day: 20_331,
+                dst: DEFAULT_HANDLE_DST.to_vec(),
+            }
+        }
+
+        pub fn random(epoch: u32) -> Self {
+            Self {
+                sk: ark_bls12_381::Fr::rand(&mut ark_std::rand::rngs::OsRng),
+                epoch,
+                worldwide_day: 20_331,
+                dst: DEFAULT_HANDLE_DST.to_vec(),
+            }
+        }
+
+        /// The committee's public key, G2 compressed.
+        pub fn group_key(&self) -> Vec<u8> {
+            let pk = (G2Affine::generator() * self.sk).into_affine();
+            let mut out = Vec::new();
+            pk.serialize_compressed(&mut out).unwrap();
+            out
+        }
+
+        pub fn keys(&self) -> CommitteeKeys {
+            CommitteeKeys::new(
+                "stand-in",
+                [(self.epoch, self.group_key())].into_iter().collect(),
+                Some(self.dst.clone()),
+            )
+        }
+
+        pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+            let h = hash_to_g1(msg, &self.dst).unwrap();
+            let sig = (h * self.sk).into_affine();
+            let mut out = Vec::new();
+            sig.serialize_compressed(&mut out).unwrap();
+            out
+        }
+
+        pub fn handle(&self, request: &SealRequest) -> CommitteeHandle {
+            CommitteeHandle {
+                attester: request.attester,
+                ctx: request.ctx,
+                seal_id: request.seal_id.to_vec(),
+                fs_epoch: self.epoch,
+                signature: self.sign(&handle_message(
+                    &request.attester,
+                    &request.ctx,
+                    &request.seal_id,
+                )),
+                worldwide_day: self.worldwide_day,
+            }
+        }
+    }
+
+    impl CommitteeSealer for StandInCommittee {
+        fn seal<'a>(
+            &'a self,
+            request: &'a SealRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(Some(self.handle(request))) })
+        }
+    }
+}
+
+// Keep Fq in scope for the field hasher's base field type.
+#[allow(dead_code)]
+type BaseField = Fq;
+
+#[cfg(test)]
+mod tests {
+    use super::stand_in::StandInCommittee;
+    use super::*;
+
+    const ATTESTER: [u8; 20] = [0xA7; 20];
+
+    #[test]
+    fn test_seal_id_and_handle_message_are_pinned() {
+        let ctx = [0xC7; 32];
+        let id = seal_id(&ctx, 5);
+        let mut h = Sha256::new();
+        h.update(b"bdp-seal-id-v1");
+        h.update(ctx);
+        h.update(5u64.to_le_bytes());
+        assert_eq!(id, <[u8; 32]>::from(h.finalize()));
+        assert_ne!(id, seal_id(&ctx, 6));
+        let msg = handle_message(&ATTESTER, &ctx, &id);
+        assert_eq!(&msg[..16], b"bdp-fs-handle-v1");
+        assert_eq!(&msg[16..36], &ATTESTER);
+        assert_eq!(&msg[36..68], &ctx);
+        assert_eq!(&msg[68..72], &32u32.to_le_bytes());
+        assert_eq!(&msg[72..], &id);
+    }
+
+    #[test]
+    fn test_handle_verifies_under_its_committee_only() {
+        let committee = StandInCommittee::new(1, 7);
+        let other = StandInCommittee::new(2, 7);
+        let request = SealRequest {
+            attester: ATTESTER,
+            ctx: [0xC7; 32],
+            seal_id: seal_id(&[0xC7; 32], 1),
+            count: 3,
+        };
+        let handle = committee.handle(&request);
+        assert!(verify_handle(&handle, &committee.group_key(), DEFAULT_HANDLE_DST).is_ok());
+        assert!(matches!(
+            verify_handle(&handle, &other.group_key(), DEFAULT_HANDLE_DST),
+            Err(SealError::HandleInvalid(_))
+        ));
+        let mut tampered = handle.clone();
+        tampered.ctx[0] ^= 1;
+        assert!(verify_handle(&tampered, &committee.group_key(), DEFAULT_HANDLE_DST).is_err());
+        assert!(verify_handle(&handle, &committee.group_key(), b"other-dst").is_err());
+        assert!(verify_handle(&handle, &[0u8; 10], DEFAULT_HANDLE_DST).is_err());
+    }
+
+    #[test]
+    fn test_committee_pin_changes_with_any_key() {
+        let a = StandInCommittee::new(1, 7).keys();
+        let b = StandInCommittee::new(2, 7).keys();
+        assert_ne!(a.pin(), b.pin());
+        let mut c = a.clone();
+        c.id = "another".into();
+        assert_ne!(a.pin(), c.pin());
+        assert_eq!(a.pin(), a.clone().pin());
+    }
+
+    #[test]
+    fn test_tally_sums_per_context_and_flags_mixed_currencies() {
+        const ATTO: u64 = 1_000_000_000_000_000_000;
+        let batches = tally_claimed([
+            ([1u8; 32], 826, 10, ATTO - 1),
+            ([1u8; 32], 826, 5, 2),
+            ([2u8; 32], 826, 1, 0),
+            ([2u8; 32], 978, 1, 0),
+        ]);
+        assert_eq!(batches.len(), 2);
+        let one = &batches[0];
+        assert_eq!(
+            (one.count, one.currency, one.units, one.atto),
+            (2, Some(826), 16, 1)
+        );
+        let two = &batches[1];
+        assert_eq!((two.count, two.currency), (2, None));
+    }
+
+    #[tokio::test]
+    async fn test_seal_source_verifies_then_hands_over_the_facts() {
+        let committee = Arc::new(StandInCommittee::new(3, 9));
+        let keys = Arc::new(committee.keys());
+        let source = CommitteeSealSource::new(keys.clone(), committee.clone(), ATTESTER);
+        let claimed = tally_claimed([
+            ([0xC7; 32], 826, 42, 0),
+            ([0xC8; 32], 826, 1, 0),
+            ([0xC8; 32], 978, 1, 0),
+        ]);
+        let seals = source.seals_for(&claimed, 4).await;
+        // The mixed-currency batch is not sealed; the other is.
+        assert_eq!(seals.len(), 1);
+        let s = &seals[0];
+        assert_eq!(s.context, [0xC7; 32]);
+        assert_eq!(s.seal_id, seal_id(&[0xC7; 32], 4).to_vec());
+        assert_eq!(s.fs_epoch, 9);
+        assert_eq!(s.fs_group_key, committee.group_key());
+        assert_eq!(
+            (s.currency, s.units, s.atto, s.worldwide_day),
+            (826, 42, 0, 20_331)
+        );
+
+        // A committee whose key is not the pinned one seals nothing.
+        let wrong = Arc::new(StandInCommittee::new(4, 9));
+        let source = CommitteeSealSource::new(keys, wrong, ATTESTER);
+        assert!(source.seals_for(&claimed, 4).await.is_empty());
+        // An epoch the deployment has no key for seals nothing.
+        let unknown_epoch = Arc::new(StandInCommittee::new(3, 10));
+        let source = CommitteeSealSource::new(Arc::new(committee.keys()), unknown_epoch, ATTESTER);
+        assert!(source.seals_for(&claimed, 4).await.is_empty());
+        // Not served yet: nothing, no error.
+        let source = CommitteeSealSource::new(
+            Arc::new(committee.keys()),
+            Arc::new(NotServedYet::new(ATTESTER)),
+            ATTESTER,
+        );
+        assert!(source.seals_for(&claimed, 4).await.is_empty());
+    }
+}

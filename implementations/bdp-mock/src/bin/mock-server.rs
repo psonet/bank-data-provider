@@ -33,7 +33,8 @@ use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::{
-    BuildProfile, EnclaveOperations, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
+    AttesterKey, BuildProfile, CommitteeKeys, CommitteeSealSource, EnclaveOperations, NotServedYet,
+    RegistrationSlot, RuntimeManifest, TransactionSyncProver,
 };
 use bdp_sync_prover_local::{build_enclave, install_configured_registration};
 use clap::Parser;
@@ -191,6 +192,46 @@ async fn run_server<CS, SS, SSS, HS>(
     // measured binary is configured against; its digest is bound into the
     // enclave's boot IDENTITY report so a verifier can tell production from
     // sandbox or mock. Secrets never enter it.
+    // RFC-0015: the deduplication committee this deployment seals against,
+    // pinned into the manifest; and the organisation's attester credential,
+    // which must be the configured attester.
+    let committee_keys = config.fingerprint.committee.as_ref().map(|c| {
+        Arc::new(CommitteeKeys::new(
+            c.id.clone(),
+            c.group_key_bytes()
+                .expect("fingerprint.committee.group_keys must be hex"),
+            c.handle_dst.clone().map(String::into_bytes),
+        ))
+    });
+    let fs_committee = committee_keys.as_ref().map_or([0u8; 32], |k| k.pin());
+    if let Some(path) = &config.fingerprint.attester_key_file {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("cannot read fingerprint.attester_key_file {path}: {e}"));
+        let seed: [u8; 32] = hex::decode(text.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .expect("fingerprint.attester_key_file must hold 32 hex bytes");
+        let key = AttesterKey::from_seed(seed);
+        assert_eq!(
+            *key.address().as_bytes(),
+            config.fingerprint.attester,
+            "fingerprint.attester_key_file is not the key of fingerprint.attester"
+        );
+        info!(attester = %key.address(), "Attester credential loaded (RFC-0015)");
+    }
+    match &committee_keys {
+        Some(keys) => info!(
+            committee = %keys.id,
+            epochs = ?keys.group_keys.keys().collect::<Vec<_>>(),
+            fs_committee = %hex::encode(fs_committee),
+            "Deduplication committee pinned (RFC-0015)"
+        ),
+        None => warn!(
+            "no fingerprint.committee configured: batches are not sealed and the production \
+             source policy rejects this stream"
+        ),
+    }
+
     let runtime_manifest = RuntimeManifest {
         provider: "mock".to_string(),
         build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
@@ -206,6 +247,7 @@ async fn run_server<CS, SS, SSS, HS>(
             .peer_measurement_bytes()
             .expect("tee.snp.peer_measurements must be hex measurements"),
         srs_digest,
+        fs_committee,
     };
 
     // `tee.platform` selects the software enclave (sealing-key derived, the
@@ -289,7 +331,19 @@ async fn run_server<CS, SS, SSS, HS>(
     }
     let prover = Arc::new(
         TransactionSyncProver::new(fingerprinter, enclave, Arc::clone(&metrics))
-            .with_registration(registration),
+            .with_registration(registration)
+            .with_seal_source(Arc::new(match committee_keys {
+                Some(keys) => CommitteeSealSource::new(
+                    keys,
+                    Arc::new(NotServedYet::new(config.fingerprint.attester)),
+                    config.fingerprint.attester,
+                ),
+                None => CommitteeSealSource::new(
+                    Arc::new(CommitteeKeys::new("none", Default::default(), None)),
+                    Arc::new(NotServedYet::new(config.fingerprint.attester)),
+                    config.fingerprint.attester,
+                ),
+            })),
     );
     let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
         consent_service.clone(),

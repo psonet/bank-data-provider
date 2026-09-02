@@ -1155,6 +1155,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         sealing_key_is_zero: bool,
         peer_measurements: Vec<Vec<u8>>,
         srs_digest: [u8; 32],
+        fs_committee: [u8; 32],
     }
     impl DisclosedManifest {
         fn fields(&self) -> ManifestFields<'_> {
@@ -1169,6 +1170,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 sealing_key_is_zero: self.sealing_key_is_zero,
                 peer_measurements: &self.peer_measurements,
                 srs_digest: &self.srs_digest,
+                fs_committee: &self.fs_committee,
             }
         }
     }
@@ -1441,6 +1443,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                     .map(|pm| pm.to_vec())
                                     .collect(),
                                 srs_digest: m.srs_digest.as_ref().try_into().unwrap_or([0u8; 32]),
+                                fs_committee: m
+                                    .fs_committee
+                                    .as_ref()
+                                    .try_into()
+                                    .unwrap_or([0u8; 32]),
                             });
 
                     // Extract attestation fields.

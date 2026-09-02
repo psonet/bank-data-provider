@@ -860,6 +860,11 @@ dependencies = [
 name = "bdp-sync-prover"
 version = "0.1.0"
 dependencies = [
+ "ark-bls12-381",
+ "ark-ec",
+ "ark-ff",
+ "ark-serialize",
+ "ark-std",
  "bdp-integration",
  "bdp-metrics",
  "bdp-sync-commitment",
@@ -937,6 +942,7 @@ dependencies = [
  "sev",
  "sha2",
  "thiserror 2.0.18",
+ "tokio",
  "x509-cert",
 ]
 

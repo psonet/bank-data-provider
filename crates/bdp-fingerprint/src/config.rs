@@ -129,6 +129,66 @@ pub struct FingerprintConfig {
     /// connection that is in fact plaintext.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+
+    /// The deduplication committee this deployment seals batches against
+    /// (RFC-0015): its identity and its threshold public key per signing
+    /// epoch. Pinned into the runtime manifest, so changing it changes the
+    /// manifest digest and the registration. Absent: no batch is sealed and
+    /// the production source policy rejects the stream.
+    #[serde(default)]
+    pub committee: Option<CommitteeConfig>,
+
+    /// Path to the organisation's attester key seed (32 bytes, hex; the
+    /// file `cli attester keygen --out` writes). The BDP authenticates to
+    /// the committee with it (RFC-0015); its address must be `attester`.
+    /// Absent: seal proposals cannot be signed once the committee serves
+    /// them.
+    #[serde(default)]
+    pub attester_key_file: Option<String>,
+}
+
+/// The `fingerprint.committee { … }` section (RFC-0015).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitteeConfig {
+    /// The committee's identity (its registry entry or a stable name).
+    pub id: String,
+    /// The committee's threshold public key (BLS12-381 G2, compressed, hex)
+    /// per signing epoch. Keys are epoch numbers written as strings, as
+    /// HOCON object keys are.
+    pub group_keys: std::collections::BTreeMap<String, String>,
+    /// Hash-to-curve domain separation tag for handle signatures; the
+    /// crate's default when absent.
+    #[serde(default)]
+    pub handle_dst: Option<String>,
+}
+
+impl CommitteeConfig {
+    /// The group keys decoded from hex.
+    pub fn group_key_bytes(&self) -> Result<std::collections::BTreeMap<u32, Vec<u8>>, String> {
+        self.group_keys
+            .iter()
+            .map(|(epoch, hex)| {
+                let e: u32 = epoch.trim().parse().map_err(|_| {
+                    format!("fingerprint.committee.group_keys key '{epoch}' is not an epoch number")
+                })?;
+                decode_hex(hex)
+                    .ok_or_else(|| format!("fingerprint.committee.group_keys[{epoch}] is not hex"))
+                    .map(|k| (e, k))
+            })
+            .collect()
+    }
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let t = text.trim().trim_start_matches("0x");
+    if t.len() % 2 != 0 {
+        return None;
+    }
+    (0..t.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// Extra TLS settings for the connection to the fingerprint service.
@@ -269,6 +329,8 @@ impl FingerprintConfig {
             max_settlement_age_days: MAX_SETTLEMENT_AGE_DAYS,
             future_skew_secs: DEFAULT_FUTURE_SKEW_SECS,
             tls: None,
+            committee: None,
+            attester_key_file: None,
         }
     }
 
