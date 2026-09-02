@@ -65,7 +65,9 @@ use bdp_sync_prover::registration::{
 
 pub mod config;
 
-pub use config::{SealingKey, TeeConfig, TeeConfigError, TeePlatformKind, SEALING_KEY_LEN};
+pub use config::{
+    SealingKey, SnpConfig, TeeConfig, TeeConfigError, TeePlatformKind, SEALING_KEY_LEN,
+};
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -147,22 +149,32 @@ pub fn build_enclave(
 ) -> Result<Box<dyn EnclaveOperations>, LocalEnclaveError> {
     match config.platform {
         TeePlatformKind::Local => Ok(Box::new(LocalEnclave::from_config(config, manifest)?)),
-        TeePlatformKind::Snp => build_snp_enclave(manifest),
+        TeePlatformKind::Snp => build_snp_enclave(manifest, &config.snp),
     }
 }
 
 #[cfg(target_os = "linux")]
 fn build_snp_enclave(
     manifest: RuntimeManifest,
+    snp: &SnpConfig,
 ) -> Result<Box<dyn EnclaveOperations>, LocalEnclaveError> {
-    Ok(Box::new(bdp_sync_prover_snp::SnpEnclave::from_device(
-        manifest,
-    )?))
+    let (enclave, origin) = bdp_sync_prover_snp::SnpEnclave::from_device(manifest, snp)?;
+    match origin {
+        bdp_sync_prover_snp::IdentityOrigin::RestoredFromCache => {
+            tracing::info!("SEV-SNP enclave identity restored; registration remains valid")
+        }
+        bdp_sync_prover_snp::IdentityOrigin::Generated => tracing::warn!(
+            "SEV-SNP enclave generated a NEW identity: register it (cli attester sign) \
+             and, to keep it across restarts, set tee.snp.identity_cache_path"
+        ),
+    }
+    Ok(Box::new(enclave))
 }
 
 #[cfg(not(target_os = "linux"))]
 fn build_snp_enclave(
     _manifest: RuntimeManifest,
+    _snp: &SnpConfig,
 ) -> Result<Box<dyn EnclaveOperations>, LocalEnclaveError> {
     Err(LocalEnclaveError::SnpUnsupported(std::env::consts::OS))
 }

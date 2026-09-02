@@ -19,12 +19,15 @@
 //!     sealing_key = "000102...1f"          # 64 hex chars = 32 bytes; local only
 //!     allow_insecure_sealing_key = false   # true only for development
 //!     deployment_registration_file = "/etc/bdp/registration.hex"  # optional
+//!     snp { identity_cache_path = "/var/lib/bdp/identity.seal" }  # snp only
 //! }
 //! ```
 
 use std::fmt;
 
 use serde::Deserialize;
+
+pub use bdp_sync_prover_snp::SnpConfig;
 
 // ── TeePlatformKind ──────────────────────────────────────────────────────
 
@@ -141,6 +144,10 @@ pub struct TeeConfig {
     #[serde(default)]
     pub allow_insecure_sealing_key: bool,
 
+    /// SEV-SNP profile settings (RFC-0009): the sealed identity cache.
+    #[serde(default)]
+    pub snp: SnpConfig,
+
     /// Path of the hex-encoded deployment registration the operator's
     /// attester signed for this enclave (RFC-0008 Stage 5). Startup fails
     /// if the file does not certify this enclave's key, measurement and
@@ -155,6 +162,7 @@ impl Default for TeeConfig {
             platform: TeePlatformKind::Local,
             sealing_key: default_sealing_key(),
             allow_insecure_sealing_key: false,
+            snp: SnpConfig::default(),
             deployment_registration_file: None,
         }
     }
@@ -171,6 +179,7 @@ impl fmt::Debug for TeeConfig {
                 "allow_insecure_sealing_key",
                 &self.allow_insecure_sealing_key,
             )
+            .field("snp", &self.snp)
             .field(
                 "deployment_registration_file",
                 &self.deployment_registration_file,
@@ -389,11 +398,21 @@ mod tests {
         }
 
         let root: Root = HoconLoader::new()
-            .load_str(r#"tee { platform = "snp" }"#)
+            .load_str(
+                r#"tee {
+                    platform = "snp"
+                    snp { identity_cache_path = "/var/lib/bdp/identity.seal", seal_with_measurement = false }
+                }"#,
+            )
             .expect("parse")
             .resolve()
             .expect("resolve");
         assert_eq!(root.tee.platform, TeePlatformKind::Snp);
+        assert_eq!(
+            root.tee.snp.identity_cache_path.as_deref(),
+            Some("/var/lib/bdp/identity.seal")
+        );
+        assert!(!root.tee.snp.seal_with_measurement);
     }
 
     #[test]

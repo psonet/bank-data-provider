@@ -18,15 +18,25 @@
 //! Everything the enclave produces afterwards is a signature under the
 //! boot-attested key; nothing on the hot path touches `/dev/sev-guest`.
 //!
-//! The device access is behind the [`ReportSource`] trait so the mapping
-//! and the enclave lifecycle are testable off hardware; the real source
-//! ([`DeviceReportSource`]) exists on Linux only.
+//! # Identity continuity (RFC-0009)
+//!
+//! A key that only ever lives in guest memory is lost on restart. Boot
+//! therefore follows [`SnpEnclave::boot`]: restore the seed from the
+//! [`seal::IdentityCache`] (sealed under `SNP_GET_DERIVED_KEY`, so only
+//! this guest on this chip can open it), else generate a fresh one and
+//! seal it. Stage 3 of the RFC adds the peer path between those two.
+//!
+//! The device access is behind the [`ReportSource`] and [`seal::Sealer`]
+//! traits so the mapping and the enclave lifecycle are testable off
+//! hardware; the real sources ([`DeviceReportSource`],
+//! [`seal::DeviceSealer`]) exist on Linux only.
 
 use ed25519_dalek::{Signer, SigningKey};
 use rand_core::OsRng;
+use serde::Deserialize;
 use sev::firmware::guest::AttestationReport as SnpReport;
 use sev::parser::ByteParser;
-use tracing::info;
+use tracing::{info, warn};
 
 use bdp_sync_prover::attestation::{
     AttestationReport, EnclaveType, PolicyFlags, TcbComponent, TeePlatform,
@@ -34,6 +44,10 @@ use bdp_sync_prover::attestation::{
 use bdp_sync_prover::enclave::{EnclaveError, EnclaveOperations};
 use bdp_sync_prover::identity::identity_report_data;
 use bdp_sync_prover::manifest::RuntimeManifest;
+
+pub mod seal;
+
+pub use seal::{IdentityCache, SealFlags, Sealer};
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -77,6 +91,72 @@ pub enum SnpError {
     /// A certificate in the table could not be decoded.
     #[error("malformed certificate in chain: {0}")]
     MalformedCertificate(String),
+    /// The sealed identity cache could not be read, written, or opened.
+    #[error("identity cache: {0}")]
+    Seal(String),
+}
+
+// ── SnpConfig ────────────────────────────────────────────────────────────
+
+/// The `tee.snp { ... }` section (RFC-0009).
+///
+/// ```hocon
+/// snp {
+///     identity_cache_path   = "/var/lib/bdp/identity.seal"  # optional
+///     seal_with_measurement = true
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnpConfig {
+    /// Where the sealed enclave seed is cached so a restart on the same
+    /// host keeps its identity. Absent: no cache, a fresh key every boot.
+    #[serde(default)]
+    pub identity_cache_path: Option<String>,
+
+    /// Mix the launch measurement into the seal. On (default): a different
+    /// binary cannot open the cache and the cache does not survive an
+    /// upgrade. Off: the guest policy alone protects it.
+    #[serde(default = "default_seal_with_measurement")]
+    pub seal_with_measurement: bool,
+}
+
+impl Default for SnpConfig {
+    fn default() -> Self {
+        Self {
+            identity_cache_path: None,
+            seal_with_measurement: default_seal_with_measurement(),
+        }
+    }
+}
+
+impl SnpConfig {
+    /// The identity cache this configuration names, if any.
+    pub fn identity_cache(&self) -> Option<IdentityCache> {
+        self.identity_cache_path.as_ref().map(|p| {
+            IdentityCache::new(
+                p,
+                SealFlags {
+                    with_measurement: self.seal_with_measurement,
+                },
+            )
+        })
+    }
+}
+
+fn default_seal_with_measurement() -> bool {
+    true
+}
+
+// ── IdentityOrigin ───────────────────────────────────────────────────────
+
+/// Where the enclave key of this boot came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityOrigin {
+    /// Restored from the sealed cache: same identity as before the restart.
+    RestoredFromCache,
+    /// Freshly generated: a new identity that has to be registered.
+    Generated,
 }
 
 // ── ReportSource ─────────────────────────────────────────────────────────
@@ -280,10 +360,68 @@ impl SnpEnclave {
         })
     }
 
-    /// Boot against `/dev/sev-guest`.
+    /// Boot with identity continuity (RFC-0009): restore the seed from the
+    /// cache when possible, otherwise generate one and seal it.
+    ///
+    /// A cache that exists but cannot be opened (another chip, another
+    /// binary, tampering) is logged and treated as a miss; the key it held
+    /// is simply not this guest's to use.
+    pub fn boot(
+        source: &dyn ReportSource,
+        sealer: &dyn Sealer,
+        cache: Option<&IdentityCache>,
+        manifest: RuntimeManifest,
+    ) -> Result<(Self, IdentityOrigin), SnpError> {
+        if let Some(cache) = cache {
+            match cache.load(sealer, ENCLAVE_TYPE_ID) {
+                Ok(Some(seed)) => {
+                    let enclave =
+                        Self::with_signing_key(source, manifest, SigningKey::from_bytes(&seed))?;
+                    info!(
+                        path = %cache.path().display(),
+                        "enclave identity restored from the sealed cache"
+                    );
+                    return Ok((enclave, IdentityOrigin::RestoredFromCache));
+                }
+                Ok(None) => info!(
+                    path = %cache.path().display(),
+                    "no sealed identity cache; generating a new enclave key"
+                ),
+                Err(e) => warn!(
+                    path = %cache.path().display(),
+                    error = %e,
+                    "sealed identity cache unusable; generating a new enclave key"
+                ),
+            }
+        }
+
+        let enclave = Self::new(source, manifest)?;
+        if let Some(cache) = cache {
+            cache.store(sealer, ENCLAVE_TYPE_ID, &enclave.seed())?;
+            info!(path = %cache.path().display(), "new enclave identity sealed to cache");
+        }
+        Ok((enclave, IdentityOrigin::Generated))
+    }
+
+    /// The 32-byte Ed25519 seed — the secret the sealed cache protects and
+    /// the peer path (RFC-0009 Stage 3) hands to attested joiners. Never
+    /// log it.
+    pub fn seed(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
+    /// Boot against `/dev/sev-guest` with the identity cache `config` names.
     #[cfg(target_os = "linux")]
-    pub fn from_device(manifest: RuntimeManifest) -> Result<Self, SnpError> {
-        Self::new(&DeviceReportSource, manifest)
+    pub fn from_device(
+        manifest: RuntimeManifest,
+        config: &SnpConfig,
+    ) -> Result<(Self, IdentityOrigin), SnpError> {
+        Self::boot(
+            &DeviceReportSource,
+            &seal::DeviceSealer,
+            config.identity_cache().as_ref(),
+            manifest,
+        )
     }
 }
 
@@ -475,6 +613,73 @@ mod tests {
         .err()
         .expect("must refuse");
         assert!(matches!(err, SnpError::IncompleteChain(_)));
+    }
+
+    #[test]
+    fn test_boot_restores_identity_from_cache_and_survives_restart() {
+        use crate::seal::test_support::FakeSealer;
+
+        let dir = std::env::temp_dir().join(format!("bdp-snp-boot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let cache = IdentityCache::new(dir.join("identity.seal"), SealFlags::default());
+        let _ = std::fs::remove_file(cache.path());
+        let sealer = FakeSealer::new(1, 7);
+
+        // First boot: nothing cached → generated and sealed.
+        let (first, origin) =
+            SnpEnclave::boot(&good_source(), &sealer, Some(&cache), manifest()).expect("boot 1");
+        assert_eq!(origin, IdentityOrigin::Generated);
+        assert!(cache.path().exists());
+
+        // "Restart": same host, same binary → same identity, same binding.
+        let (second, origin) =
+            SnpEnclave::boot(&good_source(), &sealer, Some(&cache), manifest()).expect("boot 2");
+        assert_eq!(origin, IdentityOrigin::RestoredFromCache);
+        assert_eq!(second.public_key(), first.public_key());
+        assert_eq!(
+            second.identity_report().report_data,
+            first.identity_report().report_data
+        );
+
+        // Upgraded binary on the same chip (measurement sealed in): the
+        // cache does not open → a new identity, and the cache is re-sealed.
+        let (third, origin) = SnpEnclave::boot(
+            &good_source(),
+            &FakeSealer::new(1, 8),
+            Some(&cache),
+            manifest(),
+        )
+        .expect("boot 3");
+        assert_eq!(origin, IdentityOrigin::Generated);
+        assert_ne!(third.public_key(), first.public_key());
+        let (fourth, origin) = SnpEnclave::boot(
+            &good_source(),
+            &FakeSealer::new(1, 8),
+            Some(&cache),
+            manifest(),
+        )
+        .expect("boot 4");
+        assert_eq!(origin, IdentityOrigin::RestoredFromCache);
+        assert_eq!(fourth.public_key(), third.public_key());
+
+        // Without a cache every boot is a genesis.
+        let (a, _) = SnpEnclave::boot(&good_source(), &sealer, None, manifest()).expect("a");
+        let (b, _) = SnpEnclave::boot(&good_source(), &sealer, None, manifest()).expect("b");
+        assert_ne!(a.public_key(), b.public_key());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_snp_config_defaults_and_cache_mapping() {
+        let cfg = SnpConfig::default();
+        assert!(cfg.identity_cache().is_none());
+        assert!(cfg.seal_with_measurement);
+        let cfg = SnpConfig {
+            identity_cache_path: Some("/tmp/x.seal".into()),
+            seal_with_measurement: false,
+        };
+        let cache = cfg.identity_cache().expect("cache");
+        assert_eq!(cache.path(), std::path::Path::new("/tmp/x.seal"));
     }
 
     #[test]

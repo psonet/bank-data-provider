@@ -15,6 +15,15 @@ sev.workspace = true
 ed25519-dalek.workspace = true
 rand_core.workspace = true
 
+# Sealed identity cache: XChaCha20-Poly1305 under an HKDF of the SNP
+# derived key (RFC-0009 Stage 1)
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+
+# `tee.snp` configuration section
+serde.workspace = true
+
 # Observability / errors
 tracing.workspace = true
 thiserror.workspace = true
