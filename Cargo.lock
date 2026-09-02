@@ -879,6 +879,7 @@ dependencies = [
  "serde",
  "sha2",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
 ]
 
@@ -888,6 +889,7 @@ version = "0.1.0"
 dependencies = [
  "bdp-ra-tls",
  "bdp-sync-prover",
+ "bdp-sync-validator",
  "chacha20poly1305",
  "ed25519-dalek",
  "hkdf",
@@ -896,6 +898,7 @@ dependencies = [
  "sev",
  "sha2",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
 ]
 

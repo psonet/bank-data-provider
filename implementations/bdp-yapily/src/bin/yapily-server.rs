@@ -177,16 +177,25 @@ async fn run_server<CS, SS, SSS>(
         // commitment to it, never the key.
         credential_id: RuntimeManifest::credential_commitment(&config.api_key),
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+        peer_measurements: config
+            .tee
+            .snp
+            .peer_measurement_bytes()
+            .expect("tee.snp.peer_measurements must be hex measurements"),
     };
 
     // `tee.platform` selects the software enclave (sealing-key derived, the
     // all-zero placeholder refused unless explicitly allowed) or the AMD
     // SEV-SNP profile (in-guest key, one hardware report). Either way the
     // enclave takes its one IDENTITY report here, at boot.
-    let enclave = Arc::new(
-        build_enclave(&config.tee, runtime_manifest)
-            .expect("Failed to create enclave from `tee` config"),
-    );
+    let built = build_enclave(&config.tee, runtime_manifest)
+        .await
+        .expect("Failed to create enclave from `tee` config");
+    if let Some(server) = built.key_distribution {
+        info!(addr = ?server.local_addr(), "Serving the enclave key to attested peers (RFC-0009)");
+        tokio::spawn(server.run());
+    }
+    let enclave = Arc::new(built.enclave);
     // The identity request an operator signs with `attester sign` (design
     // §10.3 step 3): everything the registration must cover.
     info!(

@@ -18,8 +18,8 @@ that applies now.
 |---|---|---|
 | Enclave profiles | `local` (software, sealing-key derived) and `snp` (AMD SEV-SNP, in-guest key, one hardware report per boot) | TDX / Nitro profiles |
 | Identity | Ed25519 enclave key, bound with the runtime-manifest digest into the boot report; attester root certifies it (`DeploymentRegistration`) | L2 registry with lifecycle (`active` / `revoked`) |
-| Instances of one deployment | `local`: instances sharing a sealing key share one identity. `snp`: every instance has its own per-boot key and its own registration | Roster, DKG, join/evict by resharing (design §5.3) |
-| Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment` | Submission to L2; runtime registration for per-boot keys |
+| Instances of one deployment | `local`: instances sharing a sealing key share one identity. `snp`: one enclave key per deployment, kept across restarts in a sealed cache and handed to attested joiners over RA-TLS (RFC-0009) | Roster and eviction by resharing (design §5.3) |
+| Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment` | Submission to L2 |
 | Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain and registration | Verifier-side registry of trusted attesters and measurements |
 | Storage | **Not encrypted by the enclave.** Content hashes and commitment state only for transactions; provider tokens in plaintext | Epoch-keyed AEAD envelopes over the KV store (design §5–6) |
 
@@ -96,30 +96,53 @@ see "Known gaps"). The binary must be the release build (`devmode` off) so
 the upstream URL is compiled in.
 
 ```hocon
-tee { platform = "snp" }
+tee {
+  platform = "snp"
+  snp {
+    identity_cache_path   = "/var/lib/bdp/identity.seal"   # keep the key across restarts
+    seal_with_measurement = true
+    peer_listen_address   = "[::]:8443"                     # serve the key to joiners
+    peers                 = ["bdp-a:8443", "bdp-b:8443"]    # ask these when the cache misses
+    peer_measurements     = ["8c1e…"]                       # who may join (own always allowed)
+  }
+}
 ```
 
-What happens at boot:
+What happens at boot (RFC-0009 boot order: cache → peers → genesis):
 
-1. A fresh Ed25519 key is generated **inside the guest**; it never leaves
-   guest memory and never touches the config.
-2. One `SNP_GET_EXT_REPORT` request is made with `REPORT_DATA` set to the
-   identity binding above. The report and the VCEK → ASK → ARK table are
-   kept for the life of the process.
-3. The report is mapped onto the abstract contract (48-byte launch
-   measurement, reported TCB, guest policy bits, DER chain) and logged as
-   the identity request, exactly like the local profile.
+1. **Cache.** If `identity_cache_path` names a blob this guest can unseal,
+   the enclave key is the one from before the restart. The blob is
+   encrypted under a key the AMD Secure Processor derives for this guest
+   (`SNP_GET_DERIVED_KEY`: chip secrets, guest policy, and by default the
+   launch measurement), so another host, another binary, or a tampered
+   file cannot open it; any such failure is logged and boot continues.
+2. **Peers.** Otherwise, if `peers` are configured, the instance issues
+   an RA-TLS certificate bound by its own hardware report and asks each
+   member in turn for the deployment's key. Both sides must prove a
+   measurement in the allow-list and the **same runtime manifest**.
+3. **Genesis.** Otherwise a fresh Ed25519 key is generated **inside the
+   guest** — a new identity that must be registered. The log says so
+   loudly.
 
-Consequences of the per-boot key:
+Then one `SNP_GET_EXT_REPORT` binds the key and manifest digest
+(section 5), the report and the VCEK → ASK → ARK table are kept for the
+life of the process, the key is sealed to the cache, and, if
+`peer_listen_address` is set, the key-distribution listener starts.
 
-- Every boot has a **new identity**. A registration signed for the
-  previous boot does not certify the new key, and startup would fail if
-  `deployment_registration_file` pointed at it. Leave the file unset on
-  SNP for now and follow section 4.3.
-- A snapshot-restored VM carries the old key **and** the old report but a
-  hypervisor-visible clone; the design (§7.6) requires such an instance to
-  reconcile before serving. Nothing enforces that yet: do not snapshot
-  live SNP guests.
+Consequences:
+
+- The identity survives a restart on the same host (cache) and a host
+  replacement or upgrade (peers, if at least one member is up). Only a
+  whole-cohort loss is a re-genesis.
+- `seal_with_measurement = true` means a binary upgrade cannot open the
+  old cache on that host; the peer path covers it. Set it to `false` to
+  let the cache survive upgrades, bound to the guest policy alone.
+- The allow-list `peer_measurements` is part of the runtime manifest
+  (schema 2), so every verifier sees who this instance would hand the key
+  to. Changing it changes `rm_digest` and therefore the registration.
+- A snapshot-restored VM unseals the cache and duplicates the identity;
+  the design (§7.6) requires such an instance to reconcile before
+  serving. Nothing enforces that yet: do not snapshot live SNP guests.
 
 If `platform = "snp"` is set on a host without the device, startup fails
 with `tee.platform = "snp" requires a Linux SEV-SNP guest`.
@@ -177,12 +200,30 @@ serialization yet (design OQ-S1): two instances must not sync the same
 consent concurrently. Route by consent, or run one active instance per
 consent set.
 
-### 2.2 SNP profile: one instance, one identity
+### 2.2 SNP profile: join over RA-TLS
 
-Each SNP instance has its own key and needs its own registration (section
-4.3). Verifiers see several `enclave_public_key` values under the same
-attester address, which is exactly what the design intends ("this
-enclave_pk is registered under this attester"). Same store caveat as above.
+Instances of one SNP deployment share **one** enclave key, obtained from a
+member over RA-TLS (RFC-0009). To add an instance:
+
+1. Add the new binary's launch measurement to `peer_measurements` on the
+   existing members (a rolling restart picks it up; during the roll the
+   list names both measurements, design §9.2). Because the allow-list is
+   in the manifest, the members' `rm_digest` changes, so re-sign the
+   registration (section 4.2) for the new digest.
+2. Give the new instance the same manifest-relevant config, the same
+   `peer_measurements`, `peers` pointing at existing members, and its own
+   `identity_cache_path`.
+3. Start it. The log shows `SEV-SNP enclave identity received from a
+   deployment member`; its identity request line carries the **same**
+   `enclave_public_key` as the members and its own measurement and report.
+   The existing registration certifies it if its measurement is in the
+   registration's measurement set; otherwise add the measurement and
+   re-sign.
+
+A joiner whose measurement is not in the allow-list, or whose manifest
+differs, is refused by every member and falls back to a genesis of its
+own: the log says `generating a NEW deployment identity` and the key is
+not the deployment's. Same store caveat as above.
 
 ---
 
@@ -195,8 +236,8 @@ compromised.
 
 | Situation | Local profile | SNP profile |
 |---|---|---|
-| Planned scale-in, host trusted | Stop the process. The identity is shared, nothing changes for verifiers. | Stop the VM. The per-boot key dies with guest memory; its registration is simply never presented again. |
-| Host or key compromised | Rotate: new `sealing_key` on **every** remaining instance (they share it), new identity request, new registration (section 4), restart. Verifiers that pinned the old `enclave_public_key` must accept the new one; the attester address is unchanged, which is how the design distinguishes rotation from a new operator. | Stop the VM. A registration for its key exists only in the file you signed; delete that file. There is no revocation record for verifiers yet (see below). |
+| Planned scale-in, host trusted | Stop the process. The identity is shared, nothing changes for verifiers. | Stop the VM and delete its identity cache. The key stays with the remaining members; nothing changes for verifiers. Remove the host from other members' `peers`. |
+| Host or key compromised | Rotate: new `sealing_key` on **every** remaining instance (they share it), new identity request, new registration (section 4), restart. Verifiers that pinned the old `enclave_public_key` must accept the new one; the attester address is unchanged, which is how the design distinguishes rotation from a new operator. | The key is shared, so the whole deployment rotates: stop the compromised VM, remove its measurement from `peer_measurements` if it was distinct, delete every member's identity cache, restart the members without `peers` once (genesis) and with `peers` afterwards, register the new key. There is no revocation record for verifiers yet (see below). |
 | Decommissioning the whole deployment | Stop all instances, destroy the sealing key, and stop presenting the registration. | Stop all instances. |
 
 What is missing and how to compensate meanwhile:
@@ -266,17 +307,17 @@ certify the running enclave, startup fails with the exact mismatch
 (`enclave key`, `measurement`, or `rm_digest`), which is the intended
 protection against serving under a stale certificate (threat A7).
 
-### 4.3 Per-boot keys (SNP)
+### 4.3 SNP deployments
 
-Because an SNP enclave's key is new every boot, a file written before boot
-cannot certify it. The prover reads registrations from a shared,
-installable slot precisely so a registration can be installed **after**
-boot, but the management endpoint that would accept it
-(`GET /tee/identity`, `PUT /tee/registration`) is a recorded follow-up in
-RFC-0008 and does not exist yet. Until it does, SNP deployments run
-unregistered: every `SyncCommitment` carries the hardware report and
-manifest, verifiers can check code and data source, but no operator
-identity stands behind the key.
+With RFC-0009 the SNP enclave key is stable (sealed cache, peers), so the
+same file-based flow applies: boot the first member, sign its identity
+request, install the registration on every member. List every member
+measurement in `--measurement` (repeatable) so one registration covers the
+whole deployment. Only a genesis (no cache, no reachable peer) produces a
+key the registration does not certify; the log then says so and the
+process starts unregistered until re-signed. The runtime registration
+endpoint (`GET /tee/identity`, `PUT /tee/registration`) remains a
+convenience follow-up, no longer a prerequisite.
 
 ### 4.4 What consumers do with it
 
@@ -421,8 +462,9 @@ That work needs the roster and DKG of §5 and is not part of RFC-0008.
   hosts that do not provision it (AWS, some GCP images) startup fails with
   `incomplete certificate chain`; the fallback that fetches the VCEK from
   AMD's KDS is not written yet.
-- **First SNP boot on hardware** has not been done; the device path is
-  exercised only through the report-source trait in tests.
+- **First SNP boot on hardware** has not been done; the report, derived-key
+  and RA-TLS paths are exercised only through their traits and a
+  generated AMD-shaped PKI in tests.
 - **No cross-instance serialization** of syncs per consent (design OQ-S1).
 - **No revocation, no L2, no runtime registration** (sections 3 and 4).
 - **Verkle proofs use a development SRS** with a publicly derivable

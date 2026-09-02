@@ -93,6 +93,7 @@ pub fn verify_peer_certificate(
         bank_identifier_scheme: &m.bank_identifier_scheme,
         credential_id: &m.credential_id,
         sealing_key_is_zero: m.sealing_key_is_zero,
+        peer_measurements: &m.peer_measurements,
     };
     let rm_digest = manifest_digest(&fields)?;
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);

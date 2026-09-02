@@ -371,6 +371,12 @@ where
                                 .into(),
                             credential_id: summary.runtime_manifest.credential_id.into(),
                             sealing_key_is_zero: summary.runtime_manifest.sealing_key_is_zero,
+                            peer_measurements: summary
+                                .runtime_manifest
+                                .peer_measurements
+                                .into_iter()
+                                .map(Bytes::from)
+                                .collect(),
                             _unknown_fields: Default::default(),
                         }),
                         deployment_registration: summary.deployment_registration.map(|reg| {

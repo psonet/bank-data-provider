@@ -25,10 +25,16 @@ use sha2::{Digest, Sha256};
 
 use crate::domain::push_len_prefixed;
 
+fn push_u32(out: &mut Vec<u8>, n: usize) {
+    #[allow(clippy::cast_possible_truncation)] // a handful of measurements
+    let n = n as u32;
+    out.extend_from_slice(&n.to_le_bytes());
+}
+
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Version of the canonical form this verifier understands.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 1;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 2;
 
 /// Provider name of the mock data source.
 pub const MOCK_PROVIDER: &str = "mock";
@@ -54,6 +60,8 @@ pub struct ManifestFields<'a> {
     pub credential_id: &'a str,
     /// Whether the enclave runs on the all-zero sealing key.
     pub sealing_key_is_zero: bool,
+    /// Measurements this instance hands the enclave key to (RFC-0009).
+    pub peer_measurements: &'a [Vec<u8>],
 }
 
 impl ManifestFields<'_> {
@@ -72,6 +80,10 @@ impl ManifestFields<'_> {
             push_len_prefixed(&mut out, field.as_bytes());
         }
         out.push(u8::from(self.sealing_key_is_zero));
+        push_u32(&mut out, self.peer_measurements.len());
+        for m in self.peer_measurements {
+            push_len_prefixed(&mut out, m);
+        }
         out
     }
 
@@ -309,9 +321,11 @@ impl SourcePolicy {
 mod tests {
     use super::*;
 
+    const PEERS: &[Vec<u8>] = &[];
+
     fn teller_prod() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 1,
+            schema_version: 2,
             provider: "teller",
             build_profile: "release",
             effective_base_url: "https://api.teller.io",
@@ -319,12 +333,13 @@ mod tests {
             bank_identifier_scheme: "aba",
             credential_id: "app_123",
             sealing_key_is_zero: false,
+            peer_measurements: PEERS,
         }
     }
 
     fn mock() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 1,
+            schema_version: 2,
             provider: "mock",
             build_profile: "release",
             effective_base_url: "",
@@ -332,6 +347,7 @@ mod tests {
             bank_identifier_scheme: "dbc",
             credential_id: "",
             sealing_key_is_zero: true,
+            peer_measurements: PEERS,
         }
     }
 
@@ -347,6 +363,7 @@ mod tests {
             bank_identifier_scheme: "aba".into(),
             credential_id: "app_123".into(),
             sealing_key_is_zero: false,
+            peer_measurements: Vec::new(),
         };
         assert_eq!(teller_prod().canonical_bytes(), theirs.canonical_bytes());
         assert_eq!(teller_prod().digest(), theirs.digest());
@@ -372,12 +389,12 @@ mod tests {
         ));
 
         let future = ManifestFields {
-            schema_version: 2,
+            schema_version: 3,
             ..m.clone()
         };
         assert!(matches!(
             verify_manifest_digest(&future, &future.digest()),
-            Err(ManifestVerificationError::UnsupportedSchema { version: 2 })
+            Err(ManifestVerificationError::UnsupportedSchema { version: 3 })
         ));
     }
 

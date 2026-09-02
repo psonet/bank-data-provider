@@ -1,6 +1,6 @@
 # RFC-0009: Stable Enclave Identity — Sealed Cache, RA-TLS, Key Distribution
 
-- **Status**: In Progress (staged; see "Stages")
+- **Status**: Implemented (three stacked PRs, see "Stages")
 - **Created**: 2026-09-02
 - **Depends on**: RFC-0008 (TEE attestation plane)
 - **Implements**: `docs/tee-state-integrity-design.md` §4.4 (RA-TLS), the
@@ -89,7 +89,7 @@ key and binds that key with a hardware report, exactly as the IDENTITY
 report binds the enclave key:
 
 ```text
-report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(spki_der) ‖ rm_digest)     tag RA_TLS = 0x14
+report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_public_key) ‖ rm_digest)     tag RA_TLS = 0x14
 ```
 
 The certificate carries an **evidence extension** (private OID
@@ -97,8 +97,8 @@ The certificate carries an **evidence extension** (private OID
 the DER certificate chain, and the runtime manifest in canonical form. A
 peer verifies it with the RFC-0008 validator: SNP chain to a trusted root,
 report signature, measurement in the allow-list, `DEBUG` and migration off,
-TCB floors, then recomputes `report_data` from the certificate's own SPKI
-and the disclosed manifest. Both sides present such certificates; the
+TCB floors, then recomputes `report_data` from the certificate's own raw
+subject public key and the disclosed manifest. Both sides present such certificates; the
 handshake is mutual. The Local profile issues an equivalent certificate
 backed by its self-signed COSE document so RA-TLS can be exercised in
 development.
@@ -183,7 +183,7 @@ Three stacked pull requests on RFC-0008's stack (PR #79).
   forged extension is rejected at the handshake. The SNP path is exercised
   with the generated AMD PKI.
 
-### Stage 3 — Key distribution and boot order
+### Stage 3 — Key distribution and boot order — *implemented*
 
 - `bdp-ra-tls::join`: the JOIN exchange; `bdp-sync-prover-local::build_enclave`
   becomes the cache → peers → genesis sequence and returns the

@@ -22,6 +22,7 @@
 //! - [`cert`] — issuing a [`cert::TlsIdentity`] from an [`Attester`].
 //! - [`verify`] — [`verify::PeerPolicy`] and certificate verification.
 //! - [`tls`] — rustls verifiers and client/server configuration builders.
+//! - [`join`] — the key-distribution exchange between a joiner and a member.
 //!
 //! Enclave profiles implement [`Attester`]: `bdp-sync-prover-snp` over its
 //! report source, `bdp-sync-prover-local` over its self-signed document.
@@ -33,11 +34,14 @@ use bdp_sync_prover::manifest::RuntimeManifest;
 
 pub mod cert;
 pub mod evidence;
+pub mod join;
 pub mod tls;
 pub mod verify;
 
+pub use bdp_sync_validator::{AttestationPolicy, SnpRoots};
 pub use cert::{issue_identity, TlsIdentity};
 pub use evidence::Evidence;
+pub use join::{fetch_seed, KeyDistributionServer, SeedProvider};
 pub use tls::{client_config, peer_identity, server_config, RaTlsVerifier};
 pub use verify::{verify_peer_certificate, PeerIdentity, PeerPolicy};
 
@@ -91,6 +95,9 @@ pub enum RaTlsError {
     /// rustls configuration error.
     #[error(transparent)]
     Tls(#[from] rustls::Error),
+    /// The key-distribution exchange with a peer failed.
+    #[error("peer exchange: {0}")]
+    Peer(String),
 }
 
 // ── Binding ──────────────────────────────────────────────────────────────

@@ -285,6 +285,7 @@ mod tests {
                 bank_identifier_scheme: "dbc".into(),
                 credential_id: String::new(),
                 sealing_key_is_zero: true,
+                peer_measurements: Vec::new(),
             }
         }
 

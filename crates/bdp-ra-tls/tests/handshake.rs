@@ -27,6 +27,7 @@ fn manifest(env: &str) -> RuntimeManifest {
         bank_identifier_scheme: "aba".into(),
         credential_id: "app".into(),
         sealing_key_is_zero: false,
+        peer_measurements: Vec::new(),
     }
 }
 

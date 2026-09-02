@@ -26,9 +26,17 @@ sha2.workspace = true
 # `tee.snp` configuration section
 serde.workspace = true
 
+# Async boot sequence (peer path) and the key-distribution listener
+tokio = { workspace = true, features = ["rt", "net", "time"] }
+
+
 # Observability / errors
 tracing.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+bdp-sync-validator = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
 
 [lints]
 workspace = true

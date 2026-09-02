@@ -25,6 +25,7 @@
 //! ‖ u32le(len) ‖ bank_identifier_scheme
 //! ‖ u32le(len) ‖ credential_id
 //! ‖ sealing_key_is_zero (1 byte)
+//! ‖ u32le(n) ‖ [ u32le(len) ‖ peer_measurement ]*      (schema 2, RFC-0009)
 //!
 //! rm_digest = SHA-256(canonical bytes)
 //! ```
@@ -44,7 +45,7 @@ use crate::identity::DOMAIN_SEPARATOR;
 
 /// Version of the canonical form. Bump on any change to the field set or
 /// encoding.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 1;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 2;
 
 /// Domain label for [`RuntimeManifest::credential_commitment`].
 const CREDENTIAL_COMMITMENT_LABEL: &[u8] = b"credential-id-v1";
@@ -129,6 +130,10 @@ pub struct RuntimeManifest {
     /// Whether the enclave runs on the all-zero sealing key — the
     /// development tell (design P0-3).
     pub sealing_key_is_zero: bool,
+    /// Launch measurements this instance will hand the deployment's enclave
+    /// key to over RA-TLS (RFC-0009). Disclosed so a verifier sees the
+    /// admission policy; empty when the instance distributes no key.
+    pub peer_measurements: Vec<Vec<u8>>,
 }
 
 impl RuntimeManifest {
@@ -149,6 +154,13 @@ impl RuntimeManifest {
             out.extend_from_slice(field.as_bytes());
         }
         out.push(u8::from(self.sealing_key_is_zero));
+        let n = u32::try_from(self.peer_measurements.len()).expect("peer count exceeds u32");
+        out.extend_from_slice(&n.to_le_bytes());
+        for m in &self.peer_measurements {
+            let len = u32::try_from(m.len()).expect("measurement exceeds u32");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(m);
+        }
         out
     }
 
@@ -186,6 +198,7 @@ mod tests {
             bank_identifier_scheme: "aba".into(),
             credential_id: "app_123".into(),
             sealing_key_is_zero: false,
+            peer_measurements: vec![vec![0x8C; 48]],
         }
     }
 
@@ -193,7 +206,7 @@ mod tests {
     fn test_canonical_layout_is_pinned() {
         let m = sample();
         let mut expected = Vec::new();
-        expected.extend_from_slice(&1u16.to_le_bytes());
+        expected.extend_from_slice(&2u16.to_le_bytes());
         for f in [
             "teller",
             "release",
@@ -206,6 +219,9 @@ mod tests {
             expected.extend_from_slice(f.as_bytes());
         }
         expected.push(0);
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&48u32.to_le_bytes());
+        expected.extend_from_slice(&[0x8C; 48]);
         assert_eq!(m.canonical_bytes(), expected);
         let digest: [u8; 32] = Sha256::digest(&expected).into();
         assert_eq!(m.digest(), digest);
@@ -241,6 +257,14 @@ mod tests {
             },
             RuntimeManifest {
                 sealing_key_is_zero: true,
+                ..base.clone()
+            },
+            RuntimeManifest {
+                peer_measurements: vec![],
+                ..base.clone()
+            },
+            RuntimeManifest {
+                peer_measurements: vec![vec![0x8C; 48], vec![0x8D; 48]],
                 ..base.clone()
             },
         ];

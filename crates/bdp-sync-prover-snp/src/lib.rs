@@ -45,8 +45,10 @@ use bdp_sync_prover::enclave::{EnclaveError, EnclaveOperations};
 use bdp_sync_prover::identity::identity_report_data;
 use bdp_sync_prover::manifest::RuntimeManifest;
 
+pub mod cluster;
 pub mod seal;
 
+pub use cluster::{boot_cluster, ClusterConfig, SnpCluster};
 pub use seal::{IdentityCache, SealFlags, Sealer};
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -94,6 +96,12 @@ pub enum SnpError {
     /// The sealed identity cache could not be read, written, or opened.
     #[error("identity cache: {0}")]
     Seal(String),
+    /// The `tee.snp` section is invalid.
+    #[error("tee.snp: {0}")]
+    Config(String),
+    /// The peer path failed (RA-TLS or the JOIN exchange).
+    #[error("peer: {0}")]
+    Peer(String),
 }
 
 // ── SnpConfig ────────────────────────────────────────────────────────────
@@ -119,6 +127,27 @@ pub struct SnpConfig {
     /// upgrade. Off: the guest policy alone protects it.
     #[serde(default = "default_seal_with_measurement")]
     pub seal_with_measurement: bool,
+
+    /// Where this instance serves the deployment's enclave key to attested
+    /// joiners over RA-TLS (RFC-0009 Stage 3). Absent: this instance
+    /// distributes no key.
+    #[serde(default)]
+    pub peer_listen_address: Option<String>,
+
+    /// Members to ask for the enclave key when the cache misses, as
+    /// `host:port`. Tried in order; empty means no peer path.
+    #[serde(default)]
+    pub peers: Vec<String>,
+
+    /// Launch measurements (hex) allowed to receive the key from this
+    /// instance, and accepted as servers by this instance. The instance's
+    /// own measurement is always allowed. Disclosed in the runtime manifest.
+    #[serde(default)]
+    pub peer_measurements: Vec<String>,
+
+    /// Seconds to wait for one peer before trying the next.
+    #[serde(default = "default_join_timeout_secs")]
+    pub join_timeout_secs: u64,
 }
 
 impl Default for SnpConfig {
@@ -126,11 +155,45 @@ impl Default for SnpConfig {
         Self {
             identity_cache_path: None,
             seal_with_measurement: default_seal_with_measurement(),
+            peer_listen_address: None,
+            peers: Vec::new(),
+            peer_measurements: Vec::new(),
+            join_timeout_secs: default_join_timeout_secs(),
         }
     }
 }
 
+fn default_join_timeout_secs() -> u64 {
+    10
+}
+
 impl SnpConfig {
+    /// The peer settings as the boot sequence consumes them.
+    pub fn cluster(&self) -> Result<ClusterConfig, SnpError> {
+        Ok(ClusterConfig {
+            peers: self.peers.clone(),
+            peer_measurements: self.peer_measurement_bytes()?,
+            listen_address: self.peer_listen_address.clone(),
+            join_timeout: std::time::Duration::from_secs(self.join_timeout_secs),
+        })
+    }
+
+    /// `peer_measurements` decoded from hex.
+    pub fn peer_measurement_bytes(&self) -> Result<Vec<Vec<u8>>, SnpError> {
+        self.peer_measurements
+            .iter()
+            .map(|m| {
+                let bytes = hex_decode(m).ok_or_else(|| {
+                    SnpError::Config(format!("peer measurement '{m}' is not hex"))
+                })?;
+                if bytes.is_empty() {
+                    return Err(SnpError::Config("empty peer measurement".into()));
+                }
+                Ok(bytes)
+            })
+            .collect()
+    }
+
     /// The identity cache this configuration names, if any.
     pub fn identity_cache(&self) -> Option<IdentityCache> {
         self.identity_cache_path.as_ref().map(|p| {
@@ -155,6 +218,8 @@ fn default_seal_with_measurement() -> bool {
 pub enum IdentityOrigin {
     /// Restored from the sealed cache: same identity as before the restart.
     RestoredFromCache,
+    /// Received from an attested member of the deployment over RA-TLS.
+    ReceivedFromPeer,
     /// Freshly generated: a new identity that has to be registered.
     Generated,
 }
@@ -456,18 +521,23 @@ impl SnpEnclave {
         self.signing_key.to_bytes()
     }
 
-    /// Boot against `/dev/sev-guest` with the identity cache `config` names.
+    /// Boot against `/dev/sev-guest` with the cache and peers `config` names
+    /// (RFC-0009: cache → peers → genesis), trusting AMD's roots for peers.
     #[cfg(target_os = "linux")]
-    pub fn from_device(
+    pub async fn from_device(
         manifest: RuntimeManifest,
         config: &SnpConfig,
-    ) -> Result<(Self, IdentityOrigin), SnpError> {
-        Self::boot(
-            &DeviceReportSource,
+    ) -> Result<SnpCluster, SnpError> {
+        let roots = bdp_ra_tls::SnpRoots::amd().map_err(|e| SnpError::Peer(e.to_string()))?;
+        boot_cluster(
+            DeviceReportSource,
             &seal::DeviceSealer,
             config.identity_cache().as_ref(),
             manifest,
+            &config.cluster()?,
+            roots,
         )
+        .await
     }
 }
 
@@ -499,6 +569,17 @@ impl EnclaveOperations for SnpEnclave {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let t = text.trim().trim_start_matches("0x");
+    if t.len() % 2 != 0 {
+        return None;
+    }
+    (0..t.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -554,6 +635,7 @@ mod tests {
             bank_identifier_scheme: "aba".into(),
             credential_id: "app".into(),
             sealing_key_is_zero: false,
+            peer_measurements: Vec::new(),
         }
     }
 
@@ -723,9 +805,23 @@ mod tests {
         let cfg = SnpConfig {
             identity_cache_path: Some("/tmp/x.seal".into()),
             seal_with_measurement: false,
+            peer_measurements: vec!["8c1e".into(), "0xA04F".into()],
+            ..SnpConfig::default()
         };
         let cache = cfg.identity_cache().expect("cache");
         assert_eq!(cache.path(), std::path::Path::new("/tmp/x.seal"));
+        assert_eq!(
+            cfg.peer_measurement_bytes().expect("hex"),
+            vec![vec![0x8c, 0x1e], vec![0xa0, 0x4f]]
+        );
+        let bad = SnpConfig {
+            peer_measurements: vec!["zz".into()],
+            ..SnpConfig::default()
+        };
+        assert!(matches!(
+            bad.peer_measurement_bytes(),
+            Err(SnpError::Config(_))
+        ));
     }
 
     #[test]

@@ -9,11 +9,13 @@ license.workspace = true
 bdp-sync-prover.workspace = true
 bdp-sync-validator.workspace = true
 
-# TLS with attested peers
+# TLS with attested peers, and the JOIN exchange over it
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rcgen.workspace = true
 x509-cert.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt"] }
+tokio-rustls.workspace = true
 
 # Cryptography — binding hash
 sha2.workspace = true
@@ -28,7 +30,6 @@ bdp-sync-prover-local.workspace = true
 bdp-sync-prover-snp.workspace = true
 bdp-sync-validator = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }
-tokio-rustls.workspace = true
 hex.workspace = true
 
 [lints]

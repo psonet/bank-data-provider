@@ -681,6 +681,7 @@ mod tests {
             bank_identifier_scheme: "bic".into(),
             credential_id: "cred".into(),
             sealing_key_is_zero: false,
+            peer_measurements: Vec::new(),
         };
         let enclave = LocalEnclave::new([9u8; 32].into(), manifest).expect("enclave");
         let pk = enclave.public_key();

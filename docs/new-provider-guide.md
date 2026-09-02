@@ -679,6 +679,7 @@ async fn run_server<CS, SS, SSS>(
         bank_identifier_scheme: config.bank_identifier_scheme.to_string(),
         credential_id: config.public_client_id.clone(), // never a secret
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+        peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
     };
     // `tee.platform` picks the software enclave or the AMD SEV-SNP profile.
     let enclave = Arc::new(build_enclave(&config.tee, runtime_manifest).expect("tee config"));
@@ -751,6 +752,7 @@ async fn run_server<CS, SSS>(
         bank_identifier_scheme: config.bank_identifier_scheme.to_string(),
         credential_id: config.public_client_id.clone(), // never a secret
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+        peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
     };
     let enclave = Arc::new(LocalEnclave::from_config(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(

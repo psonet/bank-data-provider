@@ -30,6 +30,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 hocon = { version = "0.9", features = ["serde-support"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

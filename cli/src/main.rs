@@ -844,6 +844,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         bank_identifier_scheme: String,
         credential_id: String,
         sealing_key_is_zero: bool,
+        peer_measurements: Vec<Vec<u8>>,
     }
     impl DisclosedManifest {
         fn fields(&self) -> ManifestFields<'_> {
@@ -856,6 +857,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 bank_identifier_scheme: &self.bank_identifier_scheme,
                 credential_id: &self.credential_id,
                 sealing_key_is_zero: self.sealing_key_is_zero,
+                peer_measurements: &self.peer_measurements,
             }
         }
     }
@@ -1102,6 +1104,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                 bank_identifier_scheme: m.bank_identifier_scheme.to_string(),
                                 credential_id: m.credential_id.to_string(),
                                 sealing_key_is_zero: m.sealing_key_is_zero,
+                                peer_measurements: m
+                                    .peer_measurements
+                                    .iter()
+                                    .map(|pm| pm.to_vec())
+                                    .collect(),
                             });
 
                     // Extract attestation fields.
@@ -1263,6 +1270,16 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 },
                 m.sealing_key_is_zero,
             );
+            if !m.peer_measurements.is_empty() {
+                eprintln!(
+                    "    peer admission: {}",
+                    m.peer_measurements
+                        .iter()
+                        .map(hex::encode)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             let source_policy = if require_production {
                 SourcePolicy::production()
             } else {

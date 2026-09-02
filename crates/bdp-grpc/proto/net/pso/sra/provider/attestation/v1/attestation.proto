@@ -41,12 +41,13 @@ message TcbComponent {
 //       || u32le(len) || provider_environment
 //       || u32le(len) || bank_identifier_scheme
 //       || u32le(len) || credential_id
-//       || sealing_key_is_zero (1 byte))
+//       || sealing_key_is_zero (1 byte)
+//       || u32le(n) || [u32le(len) || peer_measurement]*)
 //
 // is bound into the enclave's IDENTITY report (AttestationReport.report_data),
 // so a verifier recomputes it and rejects a manifest that does not match.
 message RuntimeManifest {
-  // Version of the canonical form above. Currently 1.
+  // Version of the canonical form above. Currently 2.
   uint32 schema_version = 1;
   // Provider type: "mock", "plaid", "yapily", "teller". "mock" means
   // fabricated data.
@@ -69,6 +70,11 @@ message RuntimeManifest {
   string credential_id = 7;
   // Whether the enclave runs on the all-zero development sealing key.
   bool sealing_key_is_zero = 8;
+  // Launch measurements this instance hands the deployment's enclave key to
+  // over RA-TLS (RFC-0009) — its peer admission policy. Empty when the
+  // instance distributes no key. Part of the canonical form (schema 2):
+  //   ... || sealing_key_is_zero || u32le(n) || [u32le(len) || measurement]*
+  repeated bytes peer_measurements = 9;
 }
 
 // The operator's attester root certifying the enclave key (RFC-0008,

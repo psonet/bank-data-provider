@@ -65,6 +65,7 @@ use bdp_sync_prover::registration::{
 
 pub mod config;
 
+pub use bdp_ra_tls::KeyDistributionServer;
 pub use config::{
     SealingKey, SnpConfig, TeeConfig, TeeConfigError, TeePlatformKind, SEALING_KEY_LEN,
 };
@@ -137,45 +138,78 @@ pub fn install_configured_registration(
 
 // ── Enclave selection ────────────────────────────────────────────────────
 
-/// Build the enclave the `tee` section selects (RFC-0008 Stage 4).
+/// What [`build_enclave`] produced: the enclave and, for a clustered
+/// SEV-SNP member, the key-distribution listener the binary must run.
+pub struct BuiltEnclave {
+    /// The enclave, IDENTITY report taken.
+    pub enclave: Box<dyn EnclaveOperations>,
+    /// Serve it with `tokio::spawn(server.run())`; `None` when the instance
+    /// distributes no key.
+    pub key_distribution: Option<bdp_ra_tls::KeyDistributionServer>,
+}
+
+impl std::fmt::Debug for BuiltEnclave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuiltEnclave")
+            .field("enclave_type", &self.enclave.enclave_type())
+            .field("key_distribution", &self.key_distribution)
+            .finish()
+    }
+}
+
+/// Build the enclave the `tee` section selects (RFC-0008 Stage 4, RFC-0009).
 ///
 /// `local` derives a [`LocalEnclave`] from the sealing key under the
 /// operator's zero-key policy; `snp` boots the AMD SEV-SNP profile against
-/// `/dev/sev-guest`. Returned boxed because the choice is made at runtime
-/// and the prover is generic over the enclave type.
-pub fn build_enclave(
+/// `/dev/sev-guest` with identity continuity: sealed cache, then attested
+/// peers, then a fresh identity. Returned boxed because the choice is made
+/// at runtime and the prover is generic over the enclave type.
+pub async fn build_enclave(
     config: &TeeConfig,
     manifest: RuntimeManifest,
-) -> Result<Box<dyn EnclaveOperations>, LocalEnclaveError> {
+) -> Result<BuiltEnclave, LocalEnclaveError> {
     match config.platform {
-        TeePlatformKind::Local => Ok(Box::new(LocalEnclave::from_config(config, manifest)?)),
-        TeePlatformKind::Snp => build_snp_enclave(manifest, &config.snp),
+        TeePlatformKind::Local => Ok(BuiltEnclave {
+            enclave: Box::new(LocalEnclave::from_config(config, manifest)?),
+            key_distribution: None,
+        }),
+        TeePlatformKind::Snp => build_snp_enclave(manifest, &config.snp).await,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn build_snp_enclave(
+async fn build_snp_enclave(
     manifest: RuntimeManifest,
     snp: &SnpConfig,
-) -> Result<Box<dyn EnclaveOperations>, LocalEnclaveError> {
-    let (enclave, origin) = bdp_sync_prover_snp::SnpEnclave::from_device(manifest, snp)?;
-    match origin {
-        bdp_sync_prover_snp::IdentityOrigin::RestoredFromCache => {
-            tracing::info!("SEV-SNP enclave identity restored; registration remains valid")
+) -> Result<BuiltEnclave, LocalEnclaveError> {
+    use bdp_sync_prover_snp::IdentityOrigin;
+
+    let cluster = bdp_sync_prover_snp::SnpEnclave::from_device(manifest, snp).await?;
+    match cluster.origin {
+        IdentityOrigin::RestoredFromCache => {
+            tracing::info!(
+                "SEV-SNP enclave identity restored from the cache; registration remains valid"
+            )
         }
-        bdp_sync_prover_snp::IdentityOrigin::Generated => tracing::warn!(
-            "SEV-SNP enclave generated a NEW identity: register it (cli attester sign) \
-             and, to keep it across restarts, set tee.snp.identity_cache_path"
+        IdentityOrigin::ReceivedFromPeer => {
+            tracing::info!("SEV-SNP enclave identity received from a deployment member; registration remains valid")
+        }
+        IdentityOrigin::Generated => tracing::warn!(
+            "SEV-SNP enclave generated a NEW identity: register it (cli attester sign); \
+             set tee.snp.identity_cache_path and tee.snp.peers to keep it across restarts"
         ),
     }
-    Ok(Box::new(enclave))
+    Ok(BuiltEnclave {
+        enclave: Box::new(cluster.enclave),
+        key_distribution: cluster.key_distribution,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn build_snp_enclave(
+async fn build_snp_enclave(
     _manifest: RuntimeManifest,
     _snp: &SnpConfig,
-) -> Result<Box<dyn EnclaveOperations>, LocalEnclaveError> {
+) -> Result<BuiltEnclave, LocalEnclaveError> {
     Err(LocalEnclaveError::SnpUnsupported(std::env::consts::OS))
 }
 
@@ -507,6 +541,7 @@ mod tests {
             bank_identifier_scheme: "bic".into(),
             credential_id: "cred".into(),
             sealing_key_is_zero: false,
+            peer_measurements: Vec::new(),
         }
     }
 
@@ -605,15 +640,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_build_enclave_selects_the_configured_profile() {
+    #[tokio::test]
+    async fn test_build_enclave_selects_the_configured_profile() {
         let local = TeeConfig {
             sealing_key: "ab".repeat(32),
             ..TeeConfig::default()
         };
-        let enclave = build_enclave(&local, manifest()).expect("local enclave");
-        assert_eq!(enclave.enclave_type().id, ENCLAVE_TYPE_ID);
-        assert_eq!(enclave.identity_report().platform, TeePlatform::Local);
+        let built = build_enclave(&local, manifest())
+            .await
+            .expect("local enclave");
+        assert_eq!(built.enclave.enclave_type().id, ENCLAVE_TYPE_ID);
+        assert_eq!(built.enclave.identity_report().platform, TeePlatform::Local);
+        assert!(built.key_distribution.is_none());
 
         // Off a Linux SEV-SNP guest the SNP profile cannot boot; the error
         // says why instead of falling back to the software enclave.
@@ -621,7 +659,7 @@ mod tests {
             platform: TeePlatformKind::Snp,
             ..local
         };
-        assert!(build_enclave(&snp, manifest()).is_err());
+        assert!(build_enclave(&snp, manifest()).await.is_err());
     }
 
     #[test]
