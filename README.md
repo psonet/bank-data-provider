@@ -509,6 +509,7 @@ details.
 | [Docker Build Guide](docs/docker-build.md) | Building and running BDP servers as Docker images |
 | [New Provider Guide](docs/new-provider-guide.md) | Step-by-step guide for adding a new bank aggregator integration |
 | [Data Flow & Classification](docs/data-flow-and-classification.md) | Data at rest, data in transit, and compliance classification |
+| [TEE Operations Guide](docs/tee-operations.md) | Starting local and SEV-SNP enclaves, scaling a deployment in and out, attester registration, verifying enclave signatures, and what the store does and does not protect |
 
 ## RFCs
 
