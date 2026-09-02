@@ -201,20 +201,15 @@ pub struct BlstSrs {
 pub static BLST_WEIGHTS: LazyLock<Vec<Fr>> =
     LazyLock::new(|| crate::kzg::deserialize_weights::<Fr>(crate::kzg::BLS12_381_WEIGHTS_BYTES));
 
-/// Pre-deserialized SRS in blst format, converted from the same binary data.
-pub static BLST_SRS: LazyLock<BlstSrs> = LazyLock::new(|| {
-    let bytes = crate::kzg::BLS12_381_SRS_BYTES;
-    deserialize_srs_blst(bytes)
-});
+/// The SRS in blst format, converted from the process-wide installed
+/// arkworks SRS (RFC-0010): whatever `install_bls12_381_srs` installed, or
+/// the embedded development SRS if nothing was.
+pub static BLST_SRS: LazyLock<BlstSrs> = LazyLock::new(|| srs_to_blst(crate::kzg::bls12_381_srs()));
 
-/// Deserialize SRS from the arkworks binary data into blst types.
-///
-/// Uses arkworks to deserialize, then converts each point to blst format
-/// via the Zcash-standard compressed representation (shared by both libraries).
-fn deserialize_srs_blst(data: &[u8]) -> BlstSrs {
+/// Convert an arkworks SRS into blst types via the Zcash-standard
+/// compressed representation (shared by both libraries).
+fn srs_to_blst(ark_srs: &crate::kzg::KzgSrs<ark_bls12_381::Bls12_381>) -> BlstSrs {
     use ark_serialize::CanonicalSerialize;
-
-    let ark_srs = crate::kzg::deserialize_srs::<ark_bls12_381::Bls12_381>(data);
 
     let convert_g1 = |p: &ark_bls12_381::G1Affine| -> blst_p1_affine {
         let mut bytes = [0u8; 48];

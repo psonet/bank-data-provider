@@ -663,7 +663,7 @@ SEV-SNP device paths is still outstanding.
 
 | Item | Status | Notes |
 |---|---|---|
-| P0-1 Insecure Verkle SRS (OQ-S5.1) | **Open** | Untouched; RFC-0003 proofs remain forgeable. |
+| P0-1 Insecure Verkle SRS (OQ-S5.1) | Built (RFC-0010 stage 1) | `commitment.srs` fetches the Ethereum KZG ceremony SRS from a pinned source (SHA-256 checked at startup); its digest is in the runtime manifest (schema 3); the production policy rejects the dev SRS; the CLI verifies every change's proof under `--srs`. |
 | P0-2 Plaintext provider tokens at rest, no TTL (§3.1, §6) | **Open** | No AEAD envelopes, no epoch KEKs. Operators rely on volume/connection encryption (`tee-operations.md` §6). |
 | P0-3 All-zero sealing key (OQ-K6) | Built | Refused at startup unless explicitly allowed; never logged; disclosed in the manifest. |
 | P0-4 Unbound per-change signature (OQ-S2) | Built | Domain-separated, bound to consent/account; commitment signature over roots, cursor, count, timestamp, manifest. |

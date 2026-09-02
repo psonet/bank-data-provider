@@ -230,6 +230,7 @@ mod tests {
             credential_id: "app".into(),
             sealing_key_is_zero: false,
             peer_measurements,
+            srs_digest: [0u8; 32],
         }
     }
 

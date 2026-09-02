@@ -680,6 +680,7 @@ async fn run_server<CS, SS, SSS>(
         credential_id: config.public_client_id.clone(), // never a secret
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
         peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
+        srs_digest, // from install_srs_from_spec(&config.commitment.srs).await
     };
     // `tee.platform` picks the software enclave or the AMD SEV-SNP profile.
     let enclave = Arc::new(build_enclave(&config.tee, runtime_manifest).expect("tee config"));

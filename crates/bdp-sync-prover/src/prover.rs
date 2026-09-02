@@ -286,6 +286,7 @@ mod tests {
                 credential_id: String::new(),
                 sealing_key_is_zero: true,
                 peer_measurements: Vec::new(),
+                srs_digest: [0u8; 32],
             }
         }
 

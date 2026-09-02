@@ -8,6 +8,7 @@
 use bdp_fingerprint::FingerprintConfig;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
+use bdp_sync_commitment_verkle::SrsSpec;
 use serde::Deserialize;
 
 /// Configuration for the store backend.
@@ -397,12 +398,19 @@ pub struct CommitmentConfig {
     /// States older than this are evicted. Defaults to 21 days.
     #[serde(default = "default_commitment_retention_days")]
     pub retention_days: u32,
+
+    /// The KZG SRS the commitment proofs are made under (RFC-0010): a pinned
+    /// trusted source, or the embedded development SRS by default (which
+    /// production verifiers reject).
+    #[serde(default)]
+    pub srs: SrsSpec,
 }
 
 impl Default for CommitmentConfig {
     fn default() -> Self {
         Self {
             retention_days: default_commitment_retention_days(),
+            srs: SrsSpec::default(),
         }
     }
 }

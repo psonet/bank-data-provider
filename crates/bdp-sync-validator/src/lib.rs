@@ -34,6 +34,7 @@ pub mod domain;
 pub mod error;
 pub mod manifest;
 pub mod policy;
+pub mod proof;
 pub mod registration;
 pub mod signature;
 pub mod snp;
@@ -51,6 +52,10 @@ pub use manifest::{
     SourcePolicy, SourceViolation, MANIFEST_SCHEMA_VERSION,
 };
 pub use policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts};
+pub use proof::{
+    check_srs_digest, is_dev_srs, verify_change_proof, PreviousProof, ProofFields,
+    ProofVerificationError,
+};
 pub use registration::{
     verify_registration, verify_registration_trusted, AttesterAddress, RegistrationFields,
     RegistrationVerificationError,
@@ -63,6 +68,12 @@ pub use signature::{
 pub use snp::{
     summarise_snp_report, verify_snp_attestation, verify_snp_report, SnpReportSummary, SnpRoots,
     SnpVerificationError,
+};
+// The SRS loader, so a verifier can install the prover's SRS by digest
+// (RFC-0010) without depending on the verkle crate directly.
+pub use bdp_sync_commitment_verkle::{
+    dev_srs_digest, install_bls12_381_srs, install_srs_from_spec, installed_srs_digest, load_srs,
+    SrsError, SrsFormat, SrsSpec,
 };
 
 // ── Commitment proof verification ───────────────────────────────────────

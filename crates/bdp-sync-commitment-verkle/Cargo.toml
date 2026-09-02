@@ -10,6 +10,9 @@ default = ["bls12_381"]
 bn254 = ["dep:ark-bn254"]
 bls12_381 = ["dep:ark-bls12-381"]
 blst = ["bls12_381", "dep:blst"]
+# Fetch the SRS from http(s) sources at startup (RFC-0010). Off for the
+# validator cdylib; on in binaries and the CLI.
+fetch = ["dep:reqwest"]
 
 [dependencies]
 # Workspace crates — commitment tree traits
@@ -33,10 +36,17 @@ hashbrown = "0.16"
 # Serialization
 serde = { workspace = true }
 bincode = { workspace = true }
+serde_json.workspace = true
+
+# SRS provenance (RFC-0010): errors, startup logging, optional fetching
+thiserror.workspace = true
+tracing.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 
 [dev-dependencies]
 # Cryptography — hashing (test fixtures)
 sha2 = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 # Benchmarking
 criterion = { version = "0.5", features = ["html_reports"] }

@@ -17,14 +17,22 @@ pub mod blst_backend;
 
 pub use bdp_sync_commitment::*;
 
+pub mod srs_source;
+
+pub use kzg::{
+    dev_srs_digest, embedded_dev_srs, install_bls12_381_srs, installed_srs_digest, KzgSrs, SrsError,
+};
+pub use srs_source::{install_srs_from_spec, load_srs, SrsFormat, SrsSpec};
+
 /// Eagerly initialize the KZG SRS and Lagrange weights.
 ///
-/// Deserializes BLS12-381 curve points from the embedded binary data.
-/// Call at server startup to avoid the latency on the first request.
+/// Touches the installed BLS12-381 SRS (installing the embedded development
+/// SRS if none was installed, see [`install_bls12_381_srs`]) and the
+/// Lagrange weights so the first request pays no deserialization latency.
 pub fn warmup_srs() {
     #[cfg(not(feature = "blst"))]
     {
-        let _ = &*kzg::BLS12_381_SRS;
+        let _ = kzg::bls12_381_srs();
         let _ = &*kzg::BLS12_381_WEIGHTS;
     }
     #[cfg(feature = "blst")]

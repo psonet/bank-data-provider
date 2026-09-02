@@ -21,7 +21,8 @@ that applies now.
 | Instance-to-instance channel | RA-TLS: mutually attested TLS, each certificate bound by the peer's own hardware report; peers must run the same runtime manifest | Used for anything beyond key distribution (roster ops, OPRF) |
 | Instances of one deployment | `local`: instances sharing a sealing key share one identity. `snp`: one enclave key per deployment, kept across restarts in a sealed cache and handed to attested joiners over RA-TLS (RFC-0009) | Roster and eviction by resharing (design §5.3) |
 | Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment` | Submission to L2 |
-| Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain and registration; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
+| Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain, registration and, under the disclosed SRS, the RFC-0003 proofs; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
+| Commitment SRS | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS | True non-membership proofs and the stem-keying fix (design OQ-S5) |
 | Storage | **Not encrypted by the enclave.** Content hashes and commitment state only for transactions; provider tokens in plaintext | Epoch-keyed AEAD envelopes over the KV store (design §5–6) |
 
 ---
@@ -159,9 +160,12 @@ The `--- Verification ---` block prints one line per check: per-change
 signatures, manifest and source policy (including the `peer admission`
 list when the instance distributes its key), commitment signature,
 attestation (with the measurement read out of the verified document),
-registration, enclave key. Add `--require-production` to turn the block into a gate
+registration, enclave key. The `--- Sync Commitment ---` block above it
+names the SRS the prover disclosed and, when it is the one the CLI loaded
+(`--srs`, section 7), whether every change's proof opens the root (the
+`PRF` column). Add `--require-production` to turn both into a gate
 (exit code 1 on any rejection); against the mock provider that gate fails
-by design (`provider is mock`, `all-zero sealing key`).
+by design (`provider is mock`, `all-zero sealing key`, development SRS).
 
 ---
 
@@ -569,10 +573,101 @@ That work needs the roster and DKG of §5 and is not part of RFC-0008.
 - **Whole-cohort restart of an SNP deployment** whose members all lost
   their caches (for example a simultaneous host migration) is a re-genesis
   that must be re-registered; stagger such operations.
-- **Verkle proofs use a development SRS** with a publicly derivable
-  trapdoor (design OQ-S5); RFC-0003 proofs are not integrity evidence
-  until it is replaced. Independent of the TEE work, but it bounds what
-  the commitment root proves.
+- **Verkle proofs are only as good as the tree's keying.** The SRS is now
+  a real one (section 7), but the 4-byte stem keying (design OQ-S5.3) and
+  the absence of true non-membership proofs (P1-8) remain; and the
+  previous-state proof of a MODIFIED or REMOVED change cannot be checked
+  by a verifier that does not know the previous content hash.
+
+---
+
+## 7. The Verkle SRS (RFC-0010)
+
+Every RFC-0003 proof is a KZG opening under a structured reference string
+(SRS). Until RFC-0010 the SRS was compiled in with a trapdoor derived from
+a public string, so anyone could forge proofs. Now each binary **loads**
+its SRS at startup from a source you pin, and **discloses** which one it
+loaded:
+
+```text
+srs_digest = SHA-256(canonical SRS bytes)   → runtime manifest (schema 3) → every SyncCommitment
+```
+
+The manifest digest is bound into the boot report and into the
+registration, so an operator cannot change the SRS without a new boot
+(and, because `rm_digest` changes, a re-signed registration).
+
+### 7.1 Choosing and pinning the source
+
+The production curve is BLS12-381 and the tree needs 256 monomial powers
+of τ in G₁ plus τ·G₂. The **Ethereum KZG ceremony** (EIP-4844) provides
+exactly this, published by `ethereum/consensus-specs` as
+`presets/mainnet/trusted_setups/trusted_setup_4096.json`. Fetch it once
+from GitHub, verify it, and host the copy where your deployment can reach
+it (an S3 bucket, a config volume, or the GitHub URL itself):
+
+```sh
+curl -fsSLo trusted_setup_4096.json \
+  https://raw.githubusercontent.com/ethereum/consensus-specs/<tag>/presets/mainnet/trusted_setups/trusted_setup_4096.json
+shasum -a 256 trusted_setup_4096.json
+# f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f
+```
+
+Then pin it:
+
+```hocon
+commitment {
+  srs {
+    source = "s3://…/trusted_setup_4096.json"   # or file:///etc/bdp/…, or the GitHub URL
+    format = "ethereum-kzg-json"
+    sha256 = "f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f"
+  }
+}
+```
+
+At startup the binary fetches the bytes, checks the pin (`SRS pin
+mismatch` is a startup failure), checks `e(τ·G₁, G₂) = e(G₁, τ·G₂)`,
+derives the tree's Lagrange basis and logs
+`KZG SRS installed from pinned source` with the `srs_digest`. Leaving the section out keeps the
+embedded development SRS and logs a warning; the mock provider runs that
+way. (The Aztec Ignition transcript is over BN254, not the production
+curve; it is not usable here.)
+
+### 7.2 Verifying proofs with the CLI
+
+Give the CLI the same file and pin:
+
+```sh
+cli transaction load … \
+  --srs ./trusted_setup_4096.json \
+  --srs-sha256 f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f
+```
+
+```text
+--- Sync Commitment (RFC-0003 / RFC-0010) ---
+  Root:           8f…
+  Prev root:      a3…
+  Transactions:   42
+  SRS loaded:     61c0…
+  SRS disclosed:  61c0… (matches) ✓
+  Proofs:         42/42 verified against the root ✓
+```
+
+`SRS disclosed … DIFFERS` means the prover runs a different SRS than the
+one you loaded: the proofs are not checked (they cannot be), and with
+`--require-production` the stream is rejected. A digest labelled
+`DEVELOPMENT SRS, public trapdoor` is the embedded one;
+`--require-production` rejects it through the source policy
+(`forbid_dev_srs`). Consumers using the validator library do the same
+with `install_srs_from_spec` / `check_srs_digest` / `verify_change_proof`.
+
+### 7.3 Rotating the SRS
+
+Change `commitment.srs`, restart every instance of the deployment (they
+must agree, or they will refuse each other's RA-TLS handshakes because
+`rm_digest` differs), and re-sign the registration (section 4.2) since
+it binds `rm_digest`. On SNP the enclave key survives the restart, so the
+`enclave_public_key` does not change.
 
 ---
 
@@ -600,6 +695,14 @@ tee {
     join_timeout_secs     = 10                             # per peer
   }
 }
+
+commitment {
+  srs {                                        # RFC-0010; omit for the embedded development SRS
+    source = "https://…/trusted_setup_4096.json"   # file:///…, a bare path, s3 via any https URL
+    format = "ethereum-kzg-json"               # | "bdp-srs-bin" | "embedded-dev"
+    sha256 = "f8e44a31…616f"                   # of the raw bytes; startup fails on mismatch
+  }
+}
 ```
 
 | Startup outcome | Log line to look for |
@@ -610,4 +713,5 @@ tee {
 | Registration installed | `Deployment registered under attester 0x…` |
 | Unregistered | `Deployment is unregistered: no tee.deployment_registration_file…` |
 | Serving the key | `Serving the enclave key to attested peers (RFC-0009)` |
+| SRS installed | `KZG SRS installed from pinned source` (a warning names the development SRS) |
 | Peer refused a joiner | `key distribution: joiner rejected` (member side), `could not obtain the enclave key from peer` (joiner side) |

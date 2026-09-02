@@ -13,6 +13,7 @@
 //! lp   provider_environment, lp bank_identifier_scheme, lp credential_id
 //! u8   sealing_key_is_zero
 //! u32  n ‖ lp peer_measurement*
+//! 32   srs_digest
 //! ```
 
 use bdp_sync_prover::attestation::EnclaveType;
@@ -70,6 +71,7 @@ impl Evidence {
         for pm in &m.peer_measurements {
             push_lp(&mut out, pm);
         }
+        out.extend_from_slice(&m.srs_digest);
         out
     }
 
@@ -127,6 +129,7 @@ impl Evidence {
                 }
                 v
             },
+            srs_digest: r.array::<32>()?,
         };
         if r.pos != bytes.len() {
             return Err(RaTlsError::Evidence("trailing bytes".into()));
@@ -211,6 +214,7 @@ mod tests {
                 credential_id: "app".into(),
                 sealing_key_is_zero: false,
                 peer_measurements: vec![vec![0x8C; 48]],
+                srs_digest: [0u8; 32],
             },
         }
     }

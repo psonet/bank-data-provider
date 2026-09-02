@@ -94,6 +94,7 @@ pub fn verify_peer_certificate(
         credential_id: &m.credential_id,
         sealing_key_is_zero: m.sealing_key_is_zero,
         peer_measurements: &m.peer_measurements,
+        srs_digest: &m.srs_digest,
     };
     let rm_digest = manifest_digest(&fields)?;
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);

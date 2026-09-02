@@ -205,7 +205,7 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use sha2::{Digest, Sha256};
 use sprs::CsVec;
 use std::marker::PhantomData;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// Width of each node (number of slots per commitment).
 pub(crate) const NODE_WIDTH: usize = 256;
@@ -274,6 +274,130 @@ pub struct KzgSrs<P: Pairing> {
     pub g2_gen: P::G2Affine,
 }
 
+impl<P: Pairing> KzgSrs<P> {
+    /// Build an SRS from the monomial powers `[G₁, τ·G₁, …, τ²⁵⁵·G₁]`, `τ·G₂`
+    /// and `G₂` — what a trusted-setup ceremony publishes — deriving the
+    /// Lagrange basis over the domain `{0..255}` by a change of basis:
+    /// `Lᵢ(τ)·G₁ = Σₖ cᵢ,ₖ · τᵏ·G₁` where `Lᵢ(X) = Σₖ cᵢ,ₖ Xᵏ`.
+    ///
+    /// No knowledge of `τ` is needed; tests check the result is
+    /// bit-identical to the directly computed dev SRS.
+    pub fn from_monomial(
+        g1_monomial: Vec<P::G1Affine>,
+        tau_g2: P::G2Affine,
+        g2_gen: P::G2Affine,
+    ) -> Result<Self, SrsError> {
+        if g1_monomial.len() != NODE_WIDTH {
+            return Err(SrsError::WrongLength {
+                what: "G1 monomial powers",
+                expected: NODE_WIDTH,
+                actual: g1_monomial.len(),
+            });
+        }
+        let coeffs = lagrange_coefficients::<P::ScalarField>();
+        let mut g1_powers = Vec::with_capacity(NODE_WIDTH);
+        for c in &coeffs {
+            let point = P::G1::msm(&g1_monomial, c)
+                .map_err(|_| SrsError::Malformed("MSM length mismatch".into()))?;
+            g1_powers.push(point.into_affine());
+        }
+        Ok(Self {
+            g1_powers,
+            g1_monomial,
+            tau_g2,
+            g2_gen,
+        })
+    }
+
+    /// Canonical bytes: `[256 × G1 lagrange] [256 × G1 monomial] [tau_g2] [g2_gen]`,
+    /// arkworks compressed. The same layout as the embedded data files.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        serialize_srs(self)
+    }
+
+    /// `SHA-256(canonical_bytes)` — the value the runtime manifest discloses.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.canonical_bytes()).into()
+    }
+
+    /// Parse canonical bytes (the embedded / `bdp-srs-bin` format).
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, SrsError> {
+        try_deserialize_srs(bytes)
+    }
+
+    /// The pairing consistency check `e(τ·G₁, G₂) = e(G₁, τ·G₂)`: catches a
+    /// setup whose G₁ and G₂ halves do not share the same `τ`.
+    pub fn is_consistent(&self) -> bool {
+        if self.g1_monomial.len() < 2 {
+            return false;
+        }
+        P::pairing(self.g1_monomial[1], self.g2_gen) == P::pairing(self.g1_monomial[0], self.tau_g2)
+    }
+}
+
+/// Coefficient vectors of the Lagrange basis polynomials over `{0..255}`:
+/// `Lᵢ(X) = wᵢ · V(X) / (X − i)` with `V(X) = Π_j (X − j)`.
+fn lagrange_coefficients<F: PrimeField>() -> Vec<Vec<F>> {
+    let weights = compute_lagrange_weights::<F>();
+    // V(X) coefficients, low to high degree.
+    let mut vanishing = vec![F::one()];
+    for j in 0..NODE_WIDTH {
+        let root = F::from(j as u64);
+        let mut next = vec![F::zero(); vanishing.len() + 1];
+        for (k, c) in vanishing.iter().enumerate() {
+            next[k + 1] += *c;
+            next[k] -= *c * root;
+        }
+        vanishing = next;
+    }
+    (0..NODE_WIDTH)
+        .map(|i| {
+            // Synthetic division of V(X) by (X − i), then scale by wᵢ.
+            let root = F::from(i as u64);
+            let n = vanishing.len() - 1; // degree of V
+            let mut quotient = vec![F::zero(); n];
+            let mut carry = F::zero();
+            for k in (0..n).rev() {
+                carry = vanishing[k + 1] + carry * root;
+                quotient[k] = carry;
+            }
+            for c in &mut quotient {
+                *c *= weights[i];
+            }
+            quotient
+        })
+        .collect()
+}
+
+// ── SrsError ──────────────────────────────────────────────────────────────
+
+/// Why an SRS could not be built, parsed, or installed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SrsError {
+    /// A point list has the wrong length.
+    #[error("{what}: expected {expected} entries, got {actual}")]
+    WrongLength {
+        what: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    /// Bytes or text do not parse as an SRS.
+    #[error("malformed SRS: {0}")]
+    Malformed(String),
+    /// The G₁ and G₂ halves do not share the same τ.
+    #[error("SRS is inconsistent: e(τ·G₁, G₂) ≠ e(G₁, τ·G₂)")]
+    Inconsistent,
+    /// The fetched bytes do not match the pinned SHA-256.
+    #[error("SRS digest mismatch: expected {expected}, fetched bytes hash to {actual}")]
+    PinMismatch { expected: String, actual: String },
+    /// An SRS was already installed in this process.
+    #[error("an SRS is already installed in this process (digest {0})")]
+    AlreadyInstalled(String),
+    /// The source could not be read.
+    #[error("cannot load SRS from {location}: {reason}")]
+    Source { location: String, reason: String },
+}
+
 // ── Embedded pre-generated binary data ────────────────────────────────────
 //
 // Generated by `cargo run --bin generate-srs`. These files contain the SRS
@@ -291,10 +415,67 @@ static BN254_WEIGHTS_BYTES: &[u8] = include_bytes!("../data/bn254_weights.bin");
 
 // ── Per-curve SRS statics ────────────────────────────────────────────────
 
-/// Global BLS12-381 SRS, deserialized from pre-generated binary data.
+/// The process-wide BLS12-381 SRS (RFC-0010).
+///
+/// Installed once at startup by [`install_bls12_381_srs`] from a pinned
+/// trusted source. If nothing was installed by the time the first
+/// commitment is computed, the **embedded development SRS** — whose `τ`
+/// is public, so proofs under it are forgeable — is installed with a
+/// warning. Its digest ([`dev_srs_digest`]) is what a verifier sees in the
+/// runtime manifest, so a production source policy rejects it.
 #[cfg(feature = "bls12_381")]
-pub static BLS12_381_SRS: LazyLock<KzgSrs<Bls12_381>> =
-    LazyLock::new(|| deserialize_srs::<Bls12_381>(BLS12_381_SRS_BYTES));
+static BLS12_381_SRS: OnceLock<KzgSrs<Bls12_381>> = OnceLock::new();
+
+/// The BLS12-381 SRS in use, installing the embedded dev SRS on first use
+/// if none was installed.
+#[cfg(feature = "bls12_381")]
+pub fn bls12_381_srs() -> &'static KzgSrs<Bls12_381> {
+    BLS12_381_SRS.get_or_init(|| {
+        tracing::warn!(
+            "no KZG SRS installed: using the embedded DEVELOPMENT SRS whose trapdoor is public; \
+             proofs are forgeable and the runtime manifest will disclose the dev SRS digest"
+        );
+        deserialize_srs::<Bls12_381>(BLS12_381_SRS_BYTES)
+    })
+}
+
+/// Install the BLS12-381 SRS for this process. Must run before any
+/// commitment, proof or verification; fails if one is already installed.
+#[cfg(feature = "bls12_381")]
+pub fn install_bls12_381_srs(srs: KzgSrs<Bls12_381>) -> Result<[u8; 32], SrsError> {
+    if !srs.is_consistent() {
+        return Err(SrsError::Inconsistent);
+    }
+    let digest = srs.digest();
+    BLS12_381_SRS
+        .set(srs)
+        .map_err(|_| SrsError::AlreadyInstalled(hex_lower(&bls12_381_srs().digest())))?;
+    Ok(digest)
+}
+
+/// Digest of the SRS currently in use (installing the dev SRS if none is).
+#[cfg(feature = "bls12_381")]
+pub fn installed_srs_digest() -> [u8; 32] {
+    bls12_381_srs().digest()
+}
+
+/// The embedded development SRS, parsed fresh (not the installed one).
+#[cfg(feature = "bls12_381")]
+pub fn embedded_dev_srs() -> KzgSrs<Bls12_381> {
+    deserialize_srs::<Bls12_381>(BLS12_381_SRS_BYTES)
+}
+
+/// Digest of the embedded development SRS: verifiers treat a manifest
+/// carrying it as "proofs are not evidence".
+#[cfg(feature = "bls12_381")]
+pub fn dev_srs_digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| embedded_dev_srs().digest())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// Global BN254 SRS, deserialized from pre-generated binary data.
 #[cfg(feature = "bn254")]
@@ -379,6 +560,38 @@ pub fn serialize_weights<F: PrimeField>(weights: &[F]) -> Vec<u8> {
             .expect("scalar serialization cannot fail");
     }
     buf
+}
+
+/// Fallible deserialization of the canonical layout.
+pub(crate) fn try_deserialize_srs<P: Pairing>(bytes: &[u8]) -> Result<KzgSrs<P>, SrsError> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let mut g1_powers = Vec::with_capacity(NODE_WIDTH);
+    for _ in 0..NODE_WIDTH {
+        g1_powers.push(
+            P::G1Affine::deserialize_compressed(&mut cursor)
+                .map_err(|e| SrsError::Malformed(format!("G1 lagrange: {e}")))?,
+        );
+    }
+    let mut g1_monomial = Vec::with_capacity(NODE_WIDTH);
+    for _ in 0..NODE_WIDTH {
+        g1_monomial.push(
+            P::G1Affine::deserialize_compressed(&mut cursor)
+                .map_err(|e| SrsError::Malformed(format!("G1 monomial: {e}")))?,
+        );
+    }
+    let tau_g2 = P::G2Affine::deserialize_compressed(&mut cursor)
+        .map_err(|e| SrsError::Malformed(format!("tau G2: {e}")))?;
+    let g2_gen = P::G2Affine::deserialize_compressed(&mut cursor)
+        .map_err(|e| SrsError::Malformed(format!("G2 generator: {e}")))?;
+    if cursor.position() as usize != bytes.len() {
+        return Err(SrsError::Malformed("trailing bytes".into()));
+    }
+    Ok(KzgSrs {
+        g1_powers,
+        g1_monomial,
+        tau_g2,
+        g2_gen,
+    })
 }
 
 /// Deserialize an SRS from bytes produced by [`serialize_srs`].
@@ -1017,7 +1230,7 @@ where
 #[cfg(feature = "bls12_381")]
 impl KzgCurveConfig<Bls12_381> for KzgVectorCommitment<Bls12_381> {
     fn srs() -> &'static KzgSrs<Bls12_381> {
-        &BLS12_381_SRS
+        bls12_381_srs()
     }
     fn weights() -> &'static [ark_bls12_381::Fr] {
         &BLS12_381_WEIGHTS
@@ -1313,11 +1526,11 @@ mod tests {
         bls12_381,
         Bls12_381,
         ark_bls12_381::Fr,
-        BLS12_381_SRS,
+        bls12_381_srs(),
         BLS12_381_WEIGHTS
     );
     #[cfg(feature = "bn254")]
-    kzg_unit_tests!(bn254, Bn254, ark_bn254::Fr, BN254_SRS, BN254_WEIGHTS);
+    kzg_unit_tests!(bn254, Bn254, ark_bn254::Fr, &*BN254_SRS, BN254_WEIGHTS);
 
     // ── Regression: embedded data matches freshly generated data ──────────
 
@@ -1330,7 +1543,7 @@ mod tests {
             #[test]
             fn $test_name() {
                 let generated_srs = generate_dev_srs::<$pairing>();
-                let loaded_srs = &*$srs_static;
+                let loaded_srs: &KzgSrs<$pairing> = $srs_static;
                 assert_eq!(
                     generated_srs.g1_powers, loaded_srs.g1_powers,
                     "Embedded SRS g1_powers mismatch — regenerate with: cargo run --bin generate-srs"
@@ -1364,7 +1577,7 @@ mod tests {
         embedded_srs_matches_generated_bls12_381,
         Bls12_381,
         ark_bls12_381::Fr,
-        BLS12_381_SRS,
+        bls12_381_srs(),
         BLS12_381_WEIGHTS
     );
     #[cfg(feature = "bn254")]
@@ -1372,7 +1585,57 @@ mod tests {
         embedded_srs_matches_generated_bn254,
         Bn254,
         ark_bn254::Fr,
-        BN254_SRS,
+        &*BN254_SRS,
         BN254_WEIGHTS
     );
+}
+
+#[cfg(all(test, feature = "bls12_381"))]
+mod srs_provenance_tests {
+    use super::*;
+
+    /// The change of basis reproduces the directly computed Lagrange SRS
+    /// bit for bit, so a ceremony's monomial powers are all we need.
+    #[test]
+    fn test_from_monomial_matches_dev_srs_exactly() {
+        let dev = embedded_dev_srs();
+        let rebuilt =
+            KzgSrs::<Bls12_381>::from_monomial(dev.g1_monomial.clone(), dev.tau_g2, dev.g2_gen)
+                .expect("from_monomial");
+        assert_eq!(rebuilt.g1_powers, dev.g1_powers);
+        assert_eq!(rebuilt.canonical_bytes(), dev.canonical_bytes());
+        assert_eq!(rebuilt.digest(), dev.digest());
+    }
+
+    #[test]
+    fn test_dev_srs_is_consistent_and_round_trips() {
+        let dev = embedded_dev_srs();
+        assert!(dev.is_consistent());
+        let again =
+            KzgSrs::<Bls12_381>::from_canonical_bytes(&dev.canonical_bytes()).expect("parse");
+        assert_eq!(again.digest(), dev.digest());
+        assert_eq!(dev.digest(), dev_srs_digest());
+        assert!(matches!(
+            KzgSrs::<Bls12_381>::from_canonical_bytes(&dev.canonical_bytes()[..100]),
+            Err(SrsError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn test_wrong_length_and_inconsistent_setup_are_rejected() {
+        let dev = embedded_dev_srs();
+        assert!(matches!(
+            KzgSrs::<Bls12_381>::from_monomial(
+                dev.g1_monomial[..10].to_vec(),
+                dev.tau_g2,
+                dev.g2_gen
+            ),
+            Err(SrsError::WrongLength { .. })
+        ));
+        // Swap tau_g2 for the generator: the two halves no longer agree.
+        let broken =
+            KzgSrs::<Bls12_381>::from_monomial(dev.g1_monomial.clone(), dev.g2_gen, dev.g2_gen)
+                .expect("builds");
+        assert!(!broken.is_consistent());
+    }
 }

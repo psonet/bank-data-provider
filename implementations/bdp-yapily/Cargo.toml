@@ -27,7 +27,7 @@ bdp-sync-adapter.workspace = true
 
 # Sync pipeline — commitment (verkle tree proofs)
 bdp-sync-commitment.workspace = true
-bdp-sync-commitment-verkle.workspace = true
+bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 
 # Sync pipeline — prover (TEE attestation)
 bdp-sync-prover.workspace = true

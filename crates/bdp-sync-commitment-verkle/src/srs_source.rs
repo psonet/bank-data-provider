@@ -1,0 +1,321 @@
+//! Loading the KZG SRS from a pinned trusted source (RFC-0010).
+//!
+//! The production curve is BLS12-381 and the Ethereum KZG ceremony
+//! (EIP-4844) published exactly the material the Verkle tree needs:
+//! `g1_monomial` (4096 points, the first 256 are used) and `g2_monomial`
+//! (`G₂`, `τ·G₂`, …). A deployment names the source, its format and the
+//! SHA-256 of the raw bytes:
+//!
+//! ```hocon
+//! commitment.srs {
+//!   source = "https://raw.githubusercontent.com/ethereum/consensus-specs/<commit>/presets/mainnet/trusted_setups/trusted_setup_4096.json"
+//!   format = "ethereum-kzg-json"   # | "bdp-srs-bin" | "embedded-dev"
+//!   sha256 = "f8e44a31…616f"
+//! }
+//! ```
+//!
+//! Startup fetches the bytes, checks the pin, parses, derives the Lagrange
+//! basis and installs the SRS process-wide; the installed SRS's digest goes
+//! into the runtime manifest, so verifiers can tell which SRS the proofs
+//! were made under. `embedded-dev` selects the compiled-in development SRS
+//! (public trapdoor) and needs no pin; its digest is a known constant that
+//! production source policies reject.
+
+use std::path::Path;
+
+use ark_bls12_381::{Bls12_381, G1Affine, G2Affine};
+use ark_serialize::CanonicalDeserialize;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::kzg::{embedded_dev_srs, install_bls12_381_srs, KzgSrs, SrsError, NODE_WIDTH};
+
+// ── SrsFormat / SrsSpec ──────────────────────────────────────────────────
+
+/// How the bytes at `source` are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SrsFormat {
+    /// The Ethereum KZG ceremony JSON (`g1_monomial`, `g2_monomial`, …).
+    EthereumKzgJson,
+    /// This crate's canonical bytes (`[256 G1 lagrange][256 G1 monomial][τG2][G2]`).
+    BdpSrsBin,
+    /// The compiled-in development SRS. Public trapdoor; never for production.
+    #[default]
+    EmbeddedDev,
+}
+
+/// The `commitment.srs { … }` section.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SrsSpec {
+    /// `file:///path`, a bare path, or `http(s)://…` (with the `fetch`
+    /// feature). Ignored for `embedded-dev`.
+    #[serde(default)]
+    pub source: String,
+    /// Layout of the bytes at `source`.
+    #[serde(default)]
+    pub format: SrsFormat,
+    /// SHA-256 (hex) of the raw bytes at `source`. Mandatory for every
+    /// format except `embedded-dev`.
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+impl Default for SrsSpec {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            format: SrsFormat::EmbeddedDev,
+            sha256: None,
+        }
+    }
+}
+
+// ── Parsing ──────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct EthereumKzgSetup {
+    g1_monomial: Vec<String>,
+    g2_monomial: Vec<String>,
+}
+
+/// Parse the Ethereum KZG ceremony JSON into an SRS for this crate: the
+/// first 256 monomial G₁ powers, `G₂ = g2_monomial[0]`, `τ·G₂ = g2_monomial[1]`.
+pub fn parse_ethereum_kzg_json(bytes: &[u8]) -> Result<KzgSrs<Bls12_381>, SrsError> {
+    let setup: EthereumKzgSetup =
+        serde_json::from_slice(bytes).map_err(|e| SrsError::Malformed(format!("json: {e}")))?;
+    if setup.g1_monomial.len() < NODE_WIDTH {
+        return Err(SrsError::WrongLength {
+            what: "g1_monomial",
+            expected: NODE_WIDTH,
+            actual: setup.g1_monomial.len(),
+        });
+    }
+    if setup.g2_monomial.len() < 2 {
+        return Err(SrsError::WrongLength {
+            what: "g2_monomial",
+            expected: 2,
+            actual: setup.g2_monomial.len(),
+        });
+    }
+    let g1_monomial = setup
+        .g1_monomial
+        .iter()
+        .take(NODE_WIDTH)
+        .map(|h| point::<G1Affine>(h, "g1_monomial"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let g2_gen = point::<G2Affine>(&setup.g2_monomial[0], "g2_monomial[0]")?;
+    let tau_g2 = point::<G2Affine>(&setup.g2_monomial[1], "g2_monomial[1]")?;
+    KzgSrs::from_monomial(g1_monomial, tau_g2, g2_gen)
+}
+
+fn point<T: CanonicalDeserialize>(hex_text: &str, what: &str) -> Result<T, SrsError> {
+    let bytes = decode_hex(hex_text.trim().trim_start_matches("0x"))
+        .ok_or_else(|| SrsError::Malformed(format!("{what}: not hex")))?;
+    T::deserialize_compressed(&bytes[..])
+        .map_err(|e| SrsError::Malformed(format!("{what}: not a valid compressed point: {e}")))
+}
+
+/// Parse bytes in the given format (not `EmbeddedDev`).
+pub fn parse_srs(bytes: &[u8], format: SrsFormat) -> Result<KzgSrs<Bls12_381>, SrsError> {
+    match format {
+        SrsFormat::EthereumKzgJson => parse_ethereum_kzg_json(bytes),
+        SrsFormat::BdpSrsBin => KzgSrs::from_canonical_bytes(bytes),
+        SrsFormat::EmbeddedDev => Ok(embedded_dev_srs()),
+    }
+}
+
+// ── Loading ──────────────────────────────────────────────────────────────
+
+/// Fetch the bytes at `source` (`file://`, a bare path, or with the
+/// `fetch` feature `http(s)://`).
+pub async fn fetch_source_bytes(source: &str) -> Result<Vec<u8>, SrsError> {
+    let err = |reason: String| SrsError::Source {
+        location: source.to_string(),
+        reason,
+    };
+    if let Some(path) = source.strip_prefix("file://") {
+        return std::fs::read(path).map_err(|e| err(e.to_string()));
+    }
+    if source.starts_with("http://") || source.starts_with("https://") {
+        #[cfg(feature = "fetch")]
+        {
+            let response = reqwest::get(source).await.map_err(|e| err(e.to_string()))?;
+            if !response.status().is_success() {
+                return Err(err(format!("HTTP {}", response.status())));
+            }
+            return response
+                .bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|e| err(e.to_string()));
+        }
+        #[cfg(not(feature = "fetch"))]
+        {
+            return Err(err(
+                "http(s) sources need the `fetch` feature of bdp-sync-commitment-verkle".into(),
+            ));
+        }
+    }
+    std::fs::read(Path::new(source)).map_err(|e| err(e.to_string()))
+}
+
+/// Fetch, pin-check and parse the SRS a spec names. Does not install it.
+pub async fn load_srs(spec: &SrsSpec) -> Result<KzgSrs<Bls12_381>, SrsError> {
+    if spec.format == SrsFormat::EmbeddedDev {
+        return Ok(embedded_dev_srs());
+    }
+    let expected = spec.sha256.as_deref().ok_or_else(|| SrsError::Source {
+        location: spec.source.clone(),
+        reason: "commitment.srs.sha256 is required for a non-embedded SRS".into(),
+    })?;
+    let bytes = fetch_source_bytes(&spec.source).await?;
+    let actual = hex_lower(&Sha256::digest(&bytes));
+    if actual
+        != expected
+            .trim()
+            .trim_start_matches("0x")
+            .to_ascii_lowercase()
+    {
+        return Err(SrsError::PinMismatch {
+            expected: expected.to_string(),
+            actual,
+        });
+    }
+    let srs = parse_srs(&bytes, spec.format)?;
+    if !srs.is_consistent() {
+        return Err(SrsError::Inconsistent);
+    }
+    Ok(srs)
+}
+
+/// Load and install the SRS for this process; returns its digest for the
+/// runtime manifest.
+pub async fn install_srs_from_spec(spec: &SrsSpec) -> Result<[u8; 32], SrsError> {
+    let srs = load_srs(spec).await?;
+    let digest = install_bls12_381_srs(srs)?;
+    if spec.format == SrsFormat::EmbeddedDev {
+        tracing::warn!(
+            srs_digest = %hex_lower(&digest),
+            "commitment.srs is the embedded DEVELOPMENT SRS: proofs are forgeable and verifiers \\
+             applying a production source policy will reject this deployment"
+        );
+    } else {
+        tracing::info!(
+            source = %spec.source,
+            format = ?spec.format,
+            srs_digest = %hex_lower(&digest),
+            "KZG SRS installed from pinned source"
+        );
+    }
+    Ok(digest)
+}
+
+fn decode_hex(t: &str) -> Option<Vec<u8>> {
+    if t.len() % 2 != 0 {
+        return None;
+    }
+    (0..t.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first 256 monomial G₁ points and the first two G₂ points of the
+    /// Ethereum KZG ceremony's `trusted_setup_4096.json` (consensus-specs).
+    const CEREMONY_HEAD: &[u8] = include_bytes!("../data/ethereum_kzg_4096_head.json");
+
+    #[test]
+    fn test_ceremony_head_parses_and_is_a_genuine_setup() {
+        let srs = parse_ethereum_kzg_json(CEREMONY_HEAD).expect("parse");
+        // e(τ·G₁, G₂) = e(G₁, τ·G₂): the published G₁ and G₂ halves share τ.
+        assert!(srs.is_consistent());
+        // And it is not the dev SRS.
+        assert_ne!(srs.digest(), embedded_dev_srs().digest());
+        // Canonical round trip.
+        let again = KzgSrs::<Bls12_381>::from_canonical_bytes(&srs.canonical_bytes()).expect("bin");
+        assert_eq!(again.digest(), srs.digest());
+    }
+
+    #[test]
+    fn test_malformed_ceremony_files_are_rejected() {
+        assert!(matches!(
+            parse_ethereum_kzg_json(b"{}"),
+            Err(SrsError::Malformed(_))
+        ));
+        let short = r#"{"g1_monomial":["0x97"],"g2_monomial":["0x93","0x93"]}"#;
+        assert!(matches!(
+            parse_ethereum_kzg_json(short.as_bytes()),
+            Err(SrsError::WrongLength {
+                what: "g1_monomial",
+                ..
+            })
+        ));
+        let mut text = String::from_utf8(CEREMONY_HEAD.to_vec()).expect("utf8");
+        // Corrupt one G₁ point (keeps hex, breaks the curve point or τ).
+        text = text.replacen("0x97f1d3a73197d794", "0x97f1d3a73197d795", 1);
+        assert!(
+            parse_ethereum_kzg_json(text.as_bytes()).is_err()
+                || !parse_ethereum_kzg_json(text.as_bytes())
+                    .expect("parsed")
+                    .is_consistent()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_checks_the_pin_and_rejects_the_missing_one() {
+        let dir = std::env::temp_dir().join(format!("bdp-srs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp");
+        let path = dir.join("head.json");
+        std::fs::write(&path, CEREMONY_HEAD).expect("write");
+        let source = format!("file://{}", path.display());
+        let pin = hex_lower(&Sha256::digest(CEREMONY_HEAD));
+
+        let ok = SrsSpec {
+            source: source.clone(),
+            format: SrsFormat::EthereumKzgJson,
+            sha256: Some(format!("0x{}", pin.to_uppercase())),
+        };
+        let srs = load_srs(&ok).await.expect("pinned load");
+        assert!(srs.is_consistent());
+
+        let wrong = SrsSpec {
+            sha256: Some("00".repeat(32)),
+            ..ok.clone()
+        };
+        assert!(matches!(
+            load_srs(&wrong).await,
+            Err(SrsError::PinMismatch { .. })
+        ));
+        let unpinned = SrsSpec {
+            sha256: None,
+            ..ok.clone()
+        };
+        assert!(matches!(
+            load_srs(&unpinned).await,
+            Err(SrsError::Source { .. })
+        ));
+        let missing = SrsSpec {
+            source: format!("file://{}", dir.join("nope").display()),
+            ..ok
+        };
+        assert!(matches!(
+            load_srs(&missing).await,
+            Err(SrsError::Source { .. })
+        ));
+
+        // Embedded dev needs no pin and is the dev digest.
+        let dev = load_srs(&SrsSpec::default()).await.expect("dev");
+        assert_eq!(dev.digest(), crate::kzg::dev_srs_digest());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

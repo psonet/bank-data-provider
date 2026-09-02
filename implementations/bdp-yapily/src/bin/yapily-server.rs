@@ -18,6 +18,7 @@ use bdp_store::{CommitmentStoreKv, ConsentStoreKv, SnapshotStoreKv};
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
+use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::{
@@ -158,6 +159,13 @@ async fn run_server<CS, SS, SSS>(
         Arc::clone(&metrics),
     ));
 
+    // The KZG SRS the commitment proofs are made under (RFC-0010): fetched
+    // from the pinned trusted source and installed process-wide before any
+    // commitment is computed; its digest is bound into the manifest.
+    let srs_digest = install_srs_from_spec(&config.commitment.srs)
+        .await
+        .expect("Failed to install the KZG SRS from `commitment.srs`");
+
     // The runtime manifest (design §4.5) discloses which data source this
     // measured binary is configured against; its digest is bound into the
     // enclave's boot IDENTITY report so a verifier can tell production from
@@ -182,6 +190,7 @@ async fn run_server<CS, SS, SSS>(
             .snp
             .peer_measurement_bytes()
             .expect("tee.snp.peer_measurements must be hex measurements"),
+        srs_digest,
     };
 
     // `tee.platform` selects the software enclave (sealing-key derived, the
