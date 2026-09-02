@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bdp_kv_store::{KvError, KvStore, NamespaceConfig};
+use bdp_kv_store::{CasOutcome, KvError, KvStore, NamespaceConfig, Versioned};
 use sqlx::Row;
 use tracing::{debug, error, warn};
 
@@ -120,6 +120,15 @@ impl SqlKvStore {
     }
 }
 
+/// Row predicate: not expired. Qualified with the table name so it is
+/// unambiguous next to `EXCLUDED` in an upsert.
+fn live_row(table: &str) -> String {
+    format!(
+        "({t}.ttl_seconds IS NULL OR {t}.created_at + INTERVAL '1 second' * {t}.ttl_seconds > NOW())",
+        t = table
+    )
+}
+
 // ── Namespace ──────────────────────────────────────────────────────
 
 /// A single namespace (table) in the PostgreSQL backend.
@@ -151,11 +160,16 @@ impl KvStore for SqlNamespace {
     }
 
     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
+        // An expired row is overwritten as if absent: its version restarts.
         let sql = format!(
-            "INSERT INTO {} (key, value, created_at, ttl_seconds) VALUES ($1, $2, NOW(), $3) \
+            "INSERT INTO {t} (key, value, created_at, ttl_seconds, version) \
+             VALUES ($1, $2, NOW(), $3, 1) \
              ON CONFLICT (key) DO UPDATE \
-             SET value = EXCLUDED.value, created_at = EXCLUDED.created_at, ttl_seconds = EXCLUDED.ttl_seconds",
-            self.table_name
+             SET value = EXCLUDED.value, created_at = EXCLUDED.created_at, \
+                 ttl_seconds = EXCLUDED.ttl_seconds, \
+                 version = CASE WHEN {live} THEN {t}.version + 1 ELSE 1 END",
+            t = self.table_name,
+            live = live_row(&self.table_name),
         );
 
         #[allow(clippy::cast_possible_truncation)]
@@ -188,6 +202,87 @@ impl KvStore for SqlNamespace {
             })?;
 
         Ok(())
+    }
+
+    async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
+        let sql = format!(
+            "SELECT value, version FROM {t} WHERE key = $1 AND {live}",
+            t = self.table_name,
+            live = live_row(&self.table_name),
+        );
+        let row = sqlx::query(&sql)
+            .bind(key)
+            .fetch_optional(self.pool.as_ref())
+            .await
+            .map_err(|e| {
+                error!("get_versioned failed on {}: {}", self.table_name, e);
+                KvError::Backend(format!("Query error: {}", e))
+            })?;
+        Ok(row.map(|row| Versioned {
+            value: row.get::<Vec<u8>, _>(0),
+            version: u64::try_from(row.get::<i64, _>(1)).unwrap_or(0),
+        }))
+    }
+
+    async fn put_if_version(
+        &self,
+        key: &[u8],
+        expected: Option<u64>,
+        value: &[u8],
+    ) -> Result<CasOutcome, KvError> {
+        #[allow(clippy::cast_possible_truncation)]
+        let ttl_i32 = self.ttl_seconds.map(|t| t as i32);
+        let stored: Option<i64> = match expected {
+            // Absent-only: insert, or take over an expired row.
+            None => {
+                let sql = format!(
+                    "INSERT INTO {t} (key, value, created_at, ttl_seconds, version) \
+                     VALUES ($1, $2, NOW(), $3, 1) \
+                     ON CONFLICT (key) DO UPDATE \
+                     SET value = EXCLUDED.value, created_at = EXCLUDED.created_at, \
+                         ttl_seconds = EXCLUDED.ttl_seconds, version = 1 \
+                     WHERE NOT ({live}) \
+                     RETURNING version",
+                    t = self.table_name,
+                    live = live_row(&self.table_name),
+                );
+                sqlx::query_scalar::<_, i64>(&sql)
+                    .bind(key)
+                    .bind(value)
+                    .bind(ttl_i32)
+                    .fetch_optional(self.pool.as_ref())
+                    .await
+            }
+            Some(v) => {
+                let sql = format!(
+                    "UPDATE {t} SET value = $2, created_at = NOW(), ttl_seconds = $3, \
+                         version = version + 1 \
+                     WHERE key = $1 AND version = $4 AND {live} \
+                     RETURNING version",
+                    t = self.table_name,
+                    live = live_row(&self.table_name),
+                );
+                sqlx::query_scalar::<_, i64>(&sql)
+                    .bind(key)
+                    .bind(value)
+                    .bind(ttl_i32)
+                    .bind(i64::try_from(v).unwrap_or(i64::MAX))
+                    .fetch_optional(self.pool.as_ref())
+                    .await
+            }
+        }
+        .map_err(|e| {
+            error!("put_if_version failed on {}: {}", self.table_name, e);
+            KvError::Backend(format!("Query error: {}", e))
+        })?;
+        match stored {
+            Some(version) => Ok(CasOutcome::Stored {
+                version: u64::try_from(version).unwrap_or(0),
+            }),
+            None => Ok(CasOutcome::Conflict {
+                current: self.get_versioned(key).await?,
+            }),
+        }
     }
 
     async fn list_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
@@ -236,7 +331,8 @@ async fn create_namespace_table(
             key BYTEA PRIMARY KEY,
             value BYTEA NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            ttl_seconds INT DEFAULT NULL
+            ttl_seconds INT DEFAULT NULL,
+            version BIGINT NOT NULL DEFAULT 1
         )",
         table_name
     );
@@ -244,6 +340,17 @@ async fn create_namespace_table(
     sqlx::query(&sql).execute(pool).await.map_err(|e| {
         error!("Failed to create table {}: {}", table_name, e);
         KvError::Backend(format!("Table creation error: {}", e))
+    })?;
+
+    // RFC-0012: the version column, added in place on tables created
+    // before it existed (their rows start at version 1).
+    let alter_sql = format!(
+        "ALTER TABLE {} ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1",
+        table_name
+    );
+    sqlx::query(&alter_sql).execute(pool).await.map_err(|e| {
+        error!("Failed to add version column to {}: {}", table_name, e);
+        KvError::Backend(format!("Table migration error: {}", e))
     })?;
 
     // Create partial index for TTL cleanup (only rows with TTL)
