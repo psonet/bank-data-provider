@@ -50,9 +50,10 @@ use bdp_sync_validator::{
     check_srs_digest, compute_content_hash, compute_id_hash, install_srs_from_spec, is_dev_srs,
     manifest_digest, verify_change_proof, verify_change_signature, verify_commitment_signature,
     verify_local_attestation, verify_registration, verify_registration_trusted,
-    verify_snp_attestation, AttestationPolicy, AttesterAddress, ChangeFields, CommitmentFields,
-    ManifestFields, PreviousProof, ProofFields, ProofVerificationError, RegistrationFields,
-    SnpRoots, SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
+    verify_settlement_signature, verify_snp_attestation, AttestationPolicy, AttesterAddress,
+    ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
+    ProofVerificationError, RegistrationFields, SettlementFields, SnpRoots, SourcePolicy,
+    SrsFormat, SrsSpec, VerifierRegistry,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -1116,6 +1117,17 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let mut commitment_root = Vec::new();
     let mut prev_commitment_root = Vec::new();
     let mut commitment_sequence: u64 = 0;
+    struct DisclosedSeal {
+        context: [u8; 32],
+        seal_id: Vec<u8>,
+        fs_epoch: u32,
+        currency: u16,
+        units: u64,
+        atto: u64,
+        worldwide_day: u64,
+        settle_sig: Vec<u8>,
+    }
+    let mut disclosed_seals: Vec<DisclosedSeal> = Vec::new();
     let mut commitment_tx_count = 0u64;
 
     // Timing accumulators.
@@ -1359,6 +1371,25 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     prev_commitment_root = commitment.prev_commitment_root.to_vec();
                     commitment_tx_count = commitment.transaction_count;
                     commitment_sequence = commitment.sequence;
+                    // RFC-0015: the settlement certificates of this sync.
+                    disclosed_seals = commitment
+                        .seals
+                        .iter()
+                        .map(|seal| DisclosedSeal {
+                            context: seal.context.as_ref().try_into().unwrap_or([0u8; 32]),
+                            seal_id: seal.seal_id.to_vec(),
+                            fs_epoch: seal.fs_epoch,
+                            currency: seal
+                                .certified_total
+                                .as_ref()
+                                .map(|m| m.currency.inner() as u16)
+                                .unwrap_or(0),
+                            units: seal.certified_total.as_ref().map(|m| m.units).unwrap_or(0),
+                            atto: seal.certified_total.as_ref().map(|m| m.atto).unwrap_or(0),
+                            worldwide_day: seal.worldwide_day,
+                            settle_sig: seal.settle_sig.to_vec(),
+                        })
+                        .collect();
 
                     // Extract enclave public key.
                     let pk_bytes: &[u8] = commitment.enclave_public_key.as_ref();
@@ -1884,6 +1915,78 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         } else {
             eprintln!("  Registration:   none (unregistered deployment)");
             if !trusted_attesters.is_empty() || require_production {
+                source_policy_failed = true;
+            }
+        }
+
+        // RFC-0015: every seal's settle_sig, under the stream's enclave key,
+        // with the committee key the registry holds for the seal's epoch.
+        if !disclosed_seals.is_empty() {
+            let mut verified = 0usize;
+            let mut unverifiable = 0usize;
+            for (i, seal) in disclosed_seals.iter().enumerate() {
+                let Some(rm) = rm_digest.as_ref() else {
+                    unverifiable += 1;
+                    eprintln!(
+                        "  Seal #{}:        manifest not disclosed: not verifiable",
+                        i + 1
+                    );
+                    continue;
+                };
+                let Some(group_key) = registry.fs_group_key(seal.fs_epoch) else {
+                    unverifiable += 1;
+                    eprintln!(
+                        "  Seal #{}:        epoch {} not in the registry (fs_group_keys): not verifiable",
+                        i + 1,
+                        seal.fs_epoch
+                    );
+                    continue;
+                };
+                let fields = SettlementFields {
+                    context: &seal.context,
+                    seal_id: &seal.seal_id,
+                    fs_epoch: seal.fs_epoch,
+                    fs_group_key: &group_key,
+                    rm_digest: rm,
+                    commitment_root: &commitment_root,
+                    sequence: commitment_sequence,
+                    currency: seal.currency,
+                    units: seal.units,
+                    atto: seal.atto,
+                    worldwide_day: seal.worldwide_day,
+                };
+                let ok = <&[u8; 64]>::try_from(seal.settle_sig.as_slice())
+                    .ok()
+                    .is_some_and(|sig| verify_settlement_signature(&fields, sig, &pk).is_ok());
+                if ok {
+                    verified += 1;
+                } else {
+                    eprintln!(
+                        "  Seal #{}:        settle_sig FAILED \u{2717} (ctx {}, epoch {}, {} units of {} on day {})",
+                        i + 1,
+                        hex::encode(&seal.context[..8]),
+                        seal.fs_epoch,
+                        seal.units,
+                        seal.currency,
+                        seal.worldwide_day
+                    );
+                }
+            }
+            let total = disclosed_seals.len();
+            let mark = if verified + unverifiable == total {
+                "\u{2713}"
+            } else {
+                "\u{2717}"
+            };
+            eprintln!(
+                "  Seals:          {verified}/{total} verified under the enclave key {mark}{}",
+                if unverifiable > 0 {
+                    format!(" ({unverifiable} without a committee key)")
+                } else {
+                    String::new()
+                }
+            );
+            if verified + unverifiable != total || (require_production && unverifiable > 0) {
                 source_policy_failed = true;
             }
         }

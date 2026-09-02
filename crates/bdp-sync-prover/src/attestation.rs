@@ -142,10 +142,37 @@ pub struct AttestationReport {
 /// that report binds, the sync timestamp, and the SYNC_COMMITMENT
 /// signature over all session-level facts (RFC-0008). This is the
 /// `Summary` type produced by the prover pipeline stage.
+/// A settled batch's certificate (RFC-0015): the facts the enclave signed
+/// after verifying the deduplication committee's handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSeal {
+    /// The deduplication context the seal covers.
+    pub context: [u8; 32],
+    /// This sealing attempt.
+    pub seal_id: Vec<u8>,
+    /// The committee signing epoch that verified the batch.
+    pub fs_epoch: u32,
+    /// ISO 4217 numeric currency code of the certified total.
+    pub currency: u16,
+    /// Whole units of the certified total.
+    pub units: u64,
+    /// Atto units of the certified total.
+    pub atto: u64,
+    /// The settlement day the batch is dated to.
+    pub worldwide_day: u64,
+    /// Ed25519 under the enclave key, tag 0x12, over
+    /// [`crate::identity::SettlementPayload`] (the committee key included,
+    /// though not carried here).
+    pub settle_sig: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync> {
     /// Inner batch commitment (cursor, roots, transaction count).
     pub batch: BatchCommitment<R>,
+    /// Settlement certificates for the batches this sync claimed
+    /// (RFC-0015); empty until the committee serves seals.
+    pub seals: Vec<BatchSeal>,
     /// The boot IDENTITY report binding `enclave_public_key` and
     /// `rm_digest` to the measured binary. Identical for every sync of a
     /// boot.

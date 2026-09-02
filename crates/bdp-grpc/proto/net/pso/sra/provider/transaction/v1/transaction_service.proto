@@ -90,14 +90,15 @@ message SyncCommitment {
   google.protobuf.Timestamp sync_timestamp = 7;
 
   // Settlement certificates for the batches this sync claimed, one per
-  // deduplication context.
+  // deduplication context (RFC-0015).
   //
   // Repeated rather than singular because a sync's records may fall into
   // more than one of the deduplication network's settlement epochs, and a
   // certificate is bound to exactly one of them.
   //
-  // ALWAYS EMPTY for now: nothing here is produced yet. A consumer MUST
-  // treat an empty list as a normal outcome and never as an error.
+  // Empty until the deduplication committee serves its two-step seal and
+  // the batch's records share one currency. A consumer MUST treat an empty
+  // list as a normal outcome and never as an error.
   repeated BatchSeal seals = 8;
 
   // Removed by RFC-0008: `rm_digest` (9) is SHA-256 of the canonical
@@ -157,50 +158,72 @@ message SyncCommitment {
 // total until they are converted into the one the batch settles in. The
 // message is on the wire now so that it does not change when they arrive.
 message BatchSeal {
-  // Registry key of the enclave deployment whose key produced `settle_sig`.
-  // Supplied with the wider attestation identity work.
-  bytes deployment_id = 1;
+  // Removed by RFC-0015: `deployment_id` (1) is the SyncCommitment's
+  // `enclave_public_key` and `deployment_registration`; `handle_signature`
+  // (3) is verified inside the enclave before it signs, and the committee
+  // key it was verified against is bound into `settle_sig`;
+  // `submission_private_key` (4) is gone with the ephemeral submission key:
+  // the submitter signs the transaction with the organisation's attester
+  // key, which the enclave's registration already names.
+  reserved 1, 3, 4;
+  reserved "deployment_id", "handle_signature", "submission_private_key";
 
-  // Identifies this sealing attempt. Derived in the enclave from an attempt
-  // counter the submitter cannot see, so it cannot be reconstructed.
+  // Identifies this sealing attempt. Derived in the enclave from the context
+  // and an attempt counter the submitter cannot see, so it cannot be
+  // reconstructed; L2 spends it once.
   bytes seal_id = 2;
 
-  // The deduplication network's threshold signature authorizing this batch
-  // to settle: it attests that the network ran first-claim deduplication
-  // over this context and bound this submission key to this attempt.
-  // Produced by the network, relayed here — no read surface returns it.
-  bytes handle_signature = 3;
-
-  // Private half of the one-time submission key bound into the signature
-  // above. The submitter signs its settlement payload with it, and the
-  // contract checks that signature against the public half.
-  //
-  // One per attempt and never reused: it authorizes exactly this batch's
-  // settlement, which is what stops an observer from replaying the
-  // submission with a different beneficiary.
-  bytes submission_private_key = 4;
-
   // The batch total: the sum over exactly the records this sync claimed —
-  // the ones delivered with a fingerprint — converted into the currency the
-  // batch settles in. The submitter recomputes the same sum from those
-  // records and compares, so a mismatch is caught before anything is
-  // submitted.
+  // the ones delivered with a fingerprint — in the currency the batch
+  // settles in. The submitter recomputes the same sum from those records
+  // and compares, so a mismatch is caught before anything is submitted.
   net.pso.sra.provider.common.v1.Money certified_total = 5;
 
   // The settlement day this batch is dated to, as the enclave certified it.
   uint64 worldwide_day = 6;
 
-  // The enclave's signature over the certified facts, under the key
-  // registered for `deployment_id`. This is what makes the total
-  // hardware-rooted: the contract verifies it against the registered key
-  // and re-checks that registration's standing before accepting the batch.
+  // The enclave's signature over the settlement facts, under the stream's
+  // `enclave_public_key` (RFC-0015, tag SETTLEMENT = 0x12):
+  //
+  //   "bdp-enclave-v1" || 0x12
+  //     || context || u32le(len) || seal_id || u32le(fs_epoch)
+  //     || u32le(len) || fs_group_key || rm_digest
+  //     || u32le(len) || commitment_root || u64le(sequence)
+  //     || u16le(currency) || u64le(units) || u64le(atto) || u64le(worldwide_day)
+  //
+  // `commitment_root` and `sequence` are the enclosing SyncCommitment's:
+  // the seal names the committed state its total was computed from, so a
+  // settlement on L2 leads back to records anyone with the stream can
+  // verify (RFC-0003 proofs), with no intermediary's word in between.
+  // Two more signed values are NOT on the wire, and every verifier supplies
+  // its own: `fs_group_key`, the deduplication committee's threshold public key
+  // for `fs_epoch`, which the enclave verified the committee's handle
+  // against before signing (L2 takes it from the committee's key registry,
+  // a consumer from its verifier registry); and `rm_digest`, the digest of
+  // the runtime manifest the enclave booted with (L2 takes it from the
+  // enclave's registration, a consumer recomputes it from the disclosed
+  // manifest). A seal made against another committee, or by the same
+  // enclave key booted under another manifest (a sandbox data source, say),
+  // fails the signature.
+  //
+  // L2 verifies this under an enclave key registered under the attester
+  // that signed the transaction, spends `context` and `seal_id` once, and
+  // checks the posting window. Nothing else.
   bytes settle_sig = 7;
 
-  // Which of the deduplication network's rotating signing epochs produced
-  // `handle_signature`, so a verifier can select the right key without
-  // reimplementing the network's calendar. Unsigned and merely a hint: a
-  // wrong value fails the signature check and grants nothing.
+  // The submitter carries `commitment_root` and `sequence` to L2 with the
+  // seal; L2 rebuilds the payload with them, its registered `rm_digest` and
+  // its committee key.
+  //
+  // Which of the committee's signing epochs verified this batch; selects
+  // the `fs_group_key` a verifier rebuilds the payload with. Signed through
+  // the payload above.
   uint32 fs_epoch = 8;
+
+  // The deduplication context this seal covers
+  // (`SHA-256(CTX_DOMAIN || attester || prev_cursor)`, bound to the consent
+  // and account). Signed; L2's set-once nullifier key.
+  bytes context = 9;
 }
 
 message ListTransactionsResponseItem {

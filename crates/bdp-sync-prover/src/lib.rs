@@ -46,15 +46,16 @@ pub mod verification;
 
 // Re-export the main types at crate root.
 pub use attestation::{
-    AttestationReport, AttestedBatchCommitment, EnclaveType, PolicyFlags, TcbComponent, TeePlatform,
+    AttestationReport, AttestedBatchCommitment, BatchSeal, EnclaveType, PolicyFlags, TcbComponent,
+    TeePlatform,
 };
 pub use enclave::{EnclaveError, EnclaveOperations};
 pub use identity::{
-    identity_report_data, CommitmentPayload, SessionContext, SigningTag, DOMAIN_SEPARATOR,
-    NO_RUNTIME_MANIFEST,
+    identity_report_data, settlement_signing_message, CommitmentPayload, SessionContext,
+    SettlementPayload, SigningTag, DOMAIN_SEPARATOR, NO_RUNTIME_MANIFEST,
 };
 pub use manifest::{BuildProfile, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
-pub use prover::TransactionSyncProver;
+pub use prover::{SealInput, SealSource, TransactionSyncProver};
 pub use registration::{
     AttesterAddress, AttesterKey, DeploymentRegistration, RegistrationError, RegistrationPayload,
     RegistrationSlot,

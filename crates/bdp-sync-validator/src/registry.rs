@@ -86,6 +86,10 @@ pub struct VerifierRegistry {
     pub srs_digests: Vec<String>,
     #[serde(default)]
     pub binaries: Vec<BinaryEntry>,
+    /// The deduplication committee's threshold public key per signing
+    /// epoch (hex), for verifying `BatchSeal.settle_sig` (RFC-0015).
+    #[serde(default)]
+    pub fs_group_keys: BTreeMap<u32, String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -102,6 +106,7 @@ impl Default for VerifierRegistry {
             tcb_floors: BTreeMap::new(),
             srs_digests: Vec::new(),
             binaries: Vec::new(),
+            fs_group_keys: BTreeMap::new(),
         }
     }
 }
@@ -216,7 +221,17 @@ impl VerifierRegistry {
         for b in &self.binaries {
             decode_hex("binaries.sha256", &b.sha256, Some(&[32]))?;
         }
+        for k in self.fs_group_keys.values() {
+            decode_hex("fs_group_keys", k, None)?;
+        }
         Ok(())
+    }
+
+    /// The committee's public key for `epoch`, if this registry knows it.
+    pub fn fs_group_key(&self, epoch: u32) -> Option<Vec<u8>> {
+        self.fs_group_keys
+            .get(&epoch)
+            .and_then(|k| decode_hex("fs_group_keys", k, None).ok())
     }
 
     /// Fold `other` into this registry: lists union (dedup by value),
@@ -258,6 +273,9 @@ impl VerifierRegistry {
             {
                 self.binaries.push(b);
             }
+        }
+        for (epoch, key) in other.fs_group_keys {
+            self.fs_group_keys.entry(epoch).or_insert(key);
         }
     }
 
@@ -405,6 +423,25 @@ mod tests {
         assert!(err.to_string().contains("srs_digests"), "{err}");
         let err = VerifierRegistry::from_json(r#"{ "unknown": 1 }"#).unwrap_err();
         assert!(matches!(err, RegistryError::Json(_)));
+    }
+
+    #[test]
+    fn test_fs_group_keys_parse_and_merge() {
+        let mut reg =
+            VerifierRegistry::from_json(r#"{ "fs_group_keys": { "7": "aabb" } }"#).unwrap();
+        assert_eq!(reg.fs_group_key(7), Some(vec![0xAA, 0xBB]));
+        assert_eq!(reg.fs_group_key(8), None);
+        reg.merge(
+            VerifierRegistry::from_json(r#"{ "fs_group_keys": { "7": "ffff", "8": "cc" } }"#)
+                .unwrap(),
+        );
+        assert_eq!(
+            reg.fs_group_key(7),
+            Some(vec![0xAA, 0xBB]),
+            "the first file wins"
+        );
+        assert_eq!(reg.fs_group_key(8), Some(vec![0xCC]));
+        assert!(VerifierRegistry::from_json(r#"{ "fs_group_keys": { "1": "zz" } }"#).is_err());
     }
 
     #[test]

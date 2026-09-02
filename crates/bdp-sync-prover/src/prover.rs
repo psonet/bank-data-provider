@@ -29,11 +29,11 @@ use bdp_integration::{BatchLoadingState, ChangeBatch, LoadingOptions, Transactio
 use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_sync_commitment::BatchCommitment;
 
-use crate::attestation::AttestedBatchCommitment;
+use crate::attestation::{AttestedBatchCommitment, BatchSeal};
 use crate::enclave::EnclaveOperations;
 use crate::identity::{
-    change_signing_message, commitment_signing_message, CommitmentPayload, SessionContext,
-    SigningTag,
+    change_signing_message, commitment_signing_message, settlement_signing_message,
+    CommitmentPayload, SessionContext, SettlementPayload, SigningTag,
 };
 use crate::registration::RegistrationSlot;
 use crate::signing::{signing_payload, ProvedChange, SignedChange};
@@ -54,11 +54,41 @@ use crate::signing::{signing_payload, ProvedChange, SignedChange};
 ///   commitment stage itself, or any stage wrapping it) and
 ///   `BatchCommitment<R>` as the summary.
 /// - `E`: The enclave implementation providing signing and identity.
+/// The facts of one batch the enclave is asked to seal (RFC-0015), as the
+/// seal source established them: the committee's handle has been verified
+/// against `fs_group_key` for `fs_epoch`, and the total is the sum of the
+/// claimed records in one currency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealInput {
+    pub context: [u8; 32],
+    pub seal_id: Vec<u8>,
+    pub fs_epoch: u32,
+    pub fs_group_key: Vec<u8>,
+    pub currency: u16,
+    pub units: u64,
+    pub atto: u64,
+    pub worldwide_day: u64,
+}
+
+/// Where sealable batches come from (RFC-0015): the deduplication
+/// committee's two-step seal, verified in the enclave. Object-safe so the
+/// binary can plug in the committee-backed source, or none.
+pub trait SealSource: Send + Sync {
+    /// The batches of this session that are sealed and ready to sign.
+    fn seals_for<'a>(
+        &'a self,
+        consent_id: &'a str,
+        account_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SealInput>> + Send + 'a>>;
+}
+
 pub struct TransactionSyncProver<B, E> {
     inner: Arc<B>,
     enclave: Arc<E>,
     metrics: Arc<Metrics>,
     registration: RegistrationSlot,
+    /// RFC-0015: sealed batches to sign at the end of a session.
+    seal_source: Option<Arc<dyn SealSource>>,
 }
 
 impl<B, E> TransactionSyncProver<B, E> {
@@ -70,7 +100,14 @@ impl<B, E> TransactionSyncProver<B, E> {
             enclave,
             metrics,
             registration: RegistrationSlot::empty(),
+            seal_source: None,
         }
+    }
+
+    /// Sign a `BatchSeal` for every batch `source` reports sealed (RFC-0015).
+    pub fn with_seal_source(mut self, source: Arc<dyn SealSource>) -> Self {
+        self.seal_source = Some(source);
+        self
     }
 
     /// Disclose the deployment registration held in `slot` with every
@@ -186,8 +223,54 @@ where
                     "Attested sync commitment produced",
                 );
 
+                // RFC-0015: sign a seal for every batch the seal source
+                // hands back (none until the committee serves seals).
+                let mut seals = Vec::new();
+                if let Some(source) = &self.seal_source {
+                    for input in source.seals_for(consent_id, account_id).await {
+                        let payload = SettlementPayload {
+                            context: &input.context,
+                            seal_id: &input.seal_id,
+                            fs_epoch: input.fs_epoch,
+                            fs_group_key: &input.fs_group_key,
+                            rm_digest: &rm_digest,
+                            commitment_root: summary.commitment_root.as_ref(),
+                            sequence: summary.sequence,
+                            currency: input.currency,
+                            units: input.units,
+                            atto: input.atto,
+                            worldwide_day: input.worldwide_day,
+                        };
+                        let settle_sig = self
+                            .enclave
+                            .sign(&settlement_signing_message(&payload))
+                            .map_err(|e| DomainError::Internal {
+                            message: format!("settlement signing: {e}"),
+                        })?;
+                        info!(
+                            consent_id,
+                            account_id,
+                            context = hex::encode(input.context),
+                            fs_epoch = input.fs_epoch,
+                            worldwide_day = input.worldwide_day,
+                            "Batch seal signed",
+                        );
+                        seals.push(BatchSeal {
+                            context: input.context,
+                            seal_id: input.seal_id,
+                            fs_epoch: input.fs_epoch,
+                            currency: input.currency,
+                            units: input.units,
+                            atto: input.atto,
+                            worldwide_day: input.worldwide_day,
+                            settle_sig,
+                        });
+                    }
+                }
+
                 let attested_summary = AttestedBatchCommitment {
                     batch: summary,
+                    seals,
                     attestation,
                     enclave_public_key,
                     runtime_manifest,
@@ -422,6 +505,71 @@ mod tests {
     }
 
     // ── Tests ──────────────────────────────────────────────────────────
+
+    /// RFC-0015: every batch the seal source reports is signed under tag
+    /// 0x12 over the settlement payload, committee key included.
+    #[tokio::test]
+    async fn test_prover_signs_batch_seals() {
+        struct OneSeal;
+        impl SealSource for OneSeal {
+            fn seals_for<'a>(
+                &'a self,
+                _consent_id: &'a str,
+                _account_id: &'a str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SealInput>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    vec![SealInput {
+                        context: [0xC7; 32],
+                        seal_id: vec![1, 2, 3],
+                        fs_epoch: 7,
+                        fs_group_key: vec![0xAA; 96],
+                        currency: 826,
+                        units: 42,
+                        atto: 0,
+                        worldwide_day: 20_331,
+                    }]
+                })
+            }
+        }
+        let enclave = Arc::new(MockEnclave::new());
+        let inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(finished_batch(vec![], vec![0x11; 48]))),
+        });
+        let prover =
+            TransactionSyncProver::new(inner, Arc::clone(&enclave), Arc::new(Metrics::new()))
+                .with_seal_source(Arc::new(OneSeal));
+        let result = prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await
+            .expect("load_changes");
+        let BatchLoadingState::Finished(summary) = result.state else {
+            panic!("finished")
+        };
+        assert_eq!(summary.seals.len(), 1);
+        let seal = &summary.seals[0];
+        assert_eq!(seal.fs_epoch, 7);
+        assert_eq!(seal.units, 42);
+        let expected = settlement_signing_message(&SettlementPayload {
+            context: &[0xC7; 32],
+            seal_id: &[1, 2, 3],
+            fs_epoch: 7,
+            fs_group_key: &[0xAA; 96],
+            rm_digest: enclave.rm_digest(),
+            commitment_root: &[0x11; 48],
+            sequence: 1,
+            currency: 826,
+            units: 42,
+            atto: 0,
+            worldwide_day: 20_331,
+        });
+        let signed = enclave.signed_messages.lock().expect("lock");
+        assert!(
+            signed.iter().any(|m| *m == expected),
+            "the settlement message was signed"
+        );
+        assert_eq!(expected[14], 0x12);
+    }
 
     #[tokio::test]
     async fn test_has_more_returns_signed_changes() {

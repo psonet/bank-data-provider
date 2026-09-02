@@ -42,7 +42,8 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::domain::{
-    push_len_prefixed, session_context, tagged_message, TAG_SYNC_CHANGE, TAG_SYNC_COMMITMENT,
+    push_len_prefixed, session_context, tagged_message, TAG_SETTLEMENT, TAG_SYNC_CHANGE,
+    TAG_SYNC_COMMITMENT,
 };
 use crate::error::SignatureVerificationError;
 
@@ -143,6 +144,60 @@ pub struct CommitmentFields<'a> {
     pub rm_digest: &'a [u8; 32],
     /// Position in the account's chain of commitments (RFC-0012).
     pub sequence: u64,
+}
+
+/// The facts of one `BatchSeal` (RFC-0015). `fs_group_key` is the
+/// verifier's own copy of the deduplication committee's public key for
+/// `fs_epoch`; it is not on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettlementFields<'a> {
+    pub context: &'a [u8; 32],
+    pub seal_id: &'a [u8],
+    pub fs_epoch: u32,
+    pub fs_group_key: &'a [u8],
+    /// The digest of the enclave's runtime manifest, as registered (L2) or
+    /// recomputed from the disclosed manifest (consumers).
+    pub rm_digest: &'a [u8; 32],
+    /// The enclosing commitment's root and per-account sequence.
+    pub commitment_root: &'a [u8],
+    pub sequence: u64,
+    /// ISO 4217 numeric currency code.
+    pub currency: u16,
+    pub units: u64,
+    pub atto: u64,
+    pub worldwide_day: u64,
+}
+
+/// Build the exact bytes the enclave signed for a batch seal (RFC-0015).
+pub fn build_settlement_signing_message(fields: &SettlementFields<'_>) -> Vec<u8> {
+    let mut body =
+        Vec::with_capacity(32 + 8 + fields.seal_id.len() + fields.fs_group_key.len() + 30);
+    body.extend_from_slice(fields.context);
+    push_len_prefixed(&mut body, fields.seal_id);
+    body.extend_from_slice(&fields.fs_epoch.to_le_bytes());
+    push_len_prefixed(&mut body, fields.fs_group_key);
+    body.extend_from_slice(fields.rm_digest);
+    push_len_prefixed(&mut body, fields.commitment_root);
+    body.extend_from_slice(&fields.sequence.to_le_bytes());
+    body.extend_from_slice(&fields.currency.to_le_bytes());
+    body.extend_from_slice(&fields.units.to_le_bytes());
+    body.extend_from_slice(&fields.atto.to_le_bytes());
+    body.extend_from_slice(&fields.worldwide_day.to_le_bytes());
+    tagged_message(TAG_SETTLEMENT, &body)
+}
+
+/// Verify a `BatchSeal.settle_sig` under the stream's enclave key, with the
+/// committee key the verifier trusts for the seal's epoch.
+pub fn verify_settlement_signature(
+    fields: &SettlementFields<'_>,
+    signature: &[u8; 64],
+    public_key: &[u8; 32],
+) -> Result<(), SignatureVerificationError> {
+    verify_ed25519(
+        &build_settlement_signing_message(fields),
+        signature,
+        public_key,
+    )
 }
 
 /// Build the exact bytes the enclave signed for a commitment (RFC-0008,
@@ -568,6 +623,98 @@ mod tests {
             ..change
         };
         assert!(verify_change_signature("c", "a", &tampered, &signature, &public_key).is_err());
+    }
+
+    #[test]
+    fn test_verify_settlement_signature_roundtrip_and_tamper() {
+        let (signing_key, public_key) = keypair();
+        let ctx = [0xC7; 32];
+        let rm = [0x5A; 32];
+        let fields = SettlementFields {
+            context: &ctx,
+            seal_id: &[1, 2, 3],
+            fs_epoch: 7,
+            fs_group_key: &[0xAA; 96],
+            rm_digest: &rm,
+            commitment_root: &[0x11; 48],
+            sequence: 3,
+            currency: 826,
+            units: 1_234,
+            atto: 0,
+            worldwide_day: 20_331,
+        };
+        let signature = signing_key
+            .sign(&build_settlement_signing_message(&fields))
+            .to_bytes();
+        assert!(verify_settlement_signature(&fields, &signature, &public_key).is_ok());
+        // The committee key the verifier supplies is part of the statement.
+        let other_committee = SettlementFields {
+            fs_group_key: &[0xBB; 96],
+            ..fields
+        };
+        assert!(verify_settlement_signature(&other_committee, &signature, &public_key).is_err());
+        // So is the manifest the enclave booted with: the same key under a
+        // sandbox data source produces a different statement.
+        let other_manifest = SettlementFields {
+            rm_digest: &[0x00; 32],
+            ..fields
+        };
+        assert!(verify_settlement_signature(&other_manifest, &signature, &public_key).is_err());
+        for variant in [
+            SettlementFields {
+                context: &[0xC8; 32],
+                ..fields
+            },
+            SettlementFields {
+                commitment_root: &[0x12; 48],
+                ..fields
+            },
+            SettlementFields {
+                sequence: 4,
+                ..fields
+            },
+            SettlementFields {
+                seal_id: &[1, 2, 4],
+                ..fields
+            },
+            SettlementFields {
+                fs_epoch: 8,
+                ..fields
+            },
+            SettlementFields {
+                currency: 978,
+                ..fields
+            },
+            SettlementFields {
+                units: 1_235,
+                ..fields
+            },
+            SettlementFields { atto: 1, ..fields },
+            SettlementFields {
+                worldwide_day: 20_332,
+                ..fields
+            },
+        ] {
+            assert!(verify_settlement_signature(&variant, &signature, &public_key).is_err());
+        }
+        // The prover's payload and the verifier's agree byte for byte.
+        let payload = bdp_sync_prover::SettlementPayload {
+            context: &ctx,
+            seal_id: &[1, 2, 3],
+            fs_epoch: 7,
+            fs_group_key: &[0xAA; 96],
+            rm_digest: &rm,
+            commitment_root: &[0x11; 48],
+            sequence: 3,
+            currency: 826,
+            units: 1_234,
+            atto: 0,
+            worldwide_day: 20_331,
+        };
+        assert_eq!(
+            build_settlement_signing_message(&fields),
+            bdp_sync_prover::settlement_signing_message(&payload)
+        );
     }
 
     #[test]

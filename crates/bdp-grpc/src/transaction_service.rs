@@ -374,10 +374,27 @@ where
                         attestation: proto_attestation,
                         enclave_public_key: summary.enclave_public_key.to_vec().into(),
                         sync_timestamp,
-                        // No certificate is produced yet: a batch total has
-                        // to be stated in one currency, and the conversion
-                        // that makes that possible is not implemented here.
-                        seals: Vec::new(),
+                        // RFC-0015: one certificate per sealed batch; empty
+                        // until the committee serves seals and the batch's
+                        // records share one currency.
+                        seals: summary
+                            .seals
+                            .iter()
+                            .map(|seal| ProtoBatchSeal {
+                                seal_id: seal.seal_id.clone().into(),
+                                certified_total: Some(ProtoMoney {
+                                    currency: ProtoCurrency::from(i32::from(seal.currency)),
+                                    units: seal.units,
+                                    atto: seal.atto,
+                                    _unknown_fields: Default::default(),
+                                }),
+                                worldwide_day: seal.worldwide_day,
+                                settle_sig: seal.settle_sig.clone().into(),
+                                fs_epoch: seal.fs_epoch,
+                                context: seal.context.to_vec().into(),
+                                _unknown_fields: Default::default(),
+                            })
+                            .collect(),
                         commitment_signature: summary.commitment_signature.into(),
                         runtime_manifest: Some(ProtoRuntimeManifest {
                             schema_version: u32::from(MANIFEST_SCHEMA_VERSION),

@@ -58,8 +58,8 @@ pub enum SigningTag {
     Identity = 0x01,
     /// A per-change signature within a sync session.
     SyncChange = 0x11,
-    /// The settlement statement of `blind-batch-sealing-plan.md` §4 —
-    /// defined here so the tag space is fixed; nothing produces it yet.
+    /// The settlement statement of a `BatchSeal` (RFC-0015):
+    /// `Ed25519(DST ‖ 0x12 ‖ settlement_payload)`.
     Settlement = 0x12,
     /// The session-level signature over the `SyncCommitment`.
     SyncCommitment = 0x13,
@@ -184,6 +184,82 @@ impl CommitmentPayload<'_> {
     }
 }
 
+/// The settlement facts of one `BatchSeal` (RFC-0015). Two of them never
+/// travel on the wire and are supplied by each verifier: `fs_group_key`
+/// (the deduplication committee's threshold public key for `fs_epoch`) and
+/// the enclave identity (the `SyncCommitment`'s).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettlementPayload<'a> {
+    /// The deduplication context the seal covers.
+    pub context: &'a [u8; 32],
+    /// This sealing attempt.
+    pub seal_id: &'a [u8],
+    /// The committee signing epoch that verified the batch.
+    pub fs_epoch: u32,
+    /// The committee's public key for that epoch, as the enclave verified
+    /// the handle against it.
+    pub fs_group_key: &'a [u8],
+    /// Digest of the runtime manifest the enclave booted with: L2 rebuilds
+    /// it from the registration, so a seal by this key under another
+    /// manifest (another data source) fails.
+    pub rm_digest: &'a [u8; 32],
+    /// The enclosing commitment's root: the committed state the total was
+    /// computed from.
+    pub commitment_root: &'a [u8],
+    /// The enclosing commitment's per-account sequence (RFC-0012).
+    pub sequence: u64,
+    /// ISO 4217 numeric currency code of the certified total.
+    pub currency: u16,
+    /// Whole units of the certified total.
+    pub units: u64,
+    /// Atto (10⁻¹⁸) units of the certified total.
+    pub atto: u64,
+    /// The settlement day the batch is dated to.
+    pub worldwide_day: u64,
+}
+
+impl SettlementPayload<'_> {
+    /// Serialize as `ctx ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key)
+    /// ‖ rm_digest ‖ lp(commitment_root) ‖ u64le(sequence) ‖ u16le(currency)
+    /// ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day)`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            32 + 4
+                + self.seal_id.len()
+                + 4
+                + 4
+                + self.fs_group_key.len()
+                + 32
+                + 4
+                + self.commitment_root.len()
+                + 8
+                + 2
+                + 8
+                + 8
+                + 8,
+        );
+        out.extend_from_slice(self.context);
+        push_len_prefixed(&mut out, self.seal_id);
+        out.extend_from_slice(&self.fs_epoch.to_le_bytes());
+        push_len_prefixed(&mut out, self.fs_group_key);
+        out.extend_from_slice(self.rm_digest);
+        push_len_prefixed(&mut out, self.commitment_root);
+        out.extend_from_slice(&self.sequence.to_le_bytes());
+        out.extend_from_slice(&self.currency.to_le_bytes());
+        out.extend_from_slice(&self.units.to_le_bytes());
+        out.extend_from_slice(&self.atto.to_le_bytes());
+        out.extend_from_slice(&self.worldwide_day.to_le_bytes());
+        out
+    }
+}
+
+/// Message signed under [`SigningTag::Settlement`]: `DST ‖ 0x12 ‖
+/// settlement_payload`. No session context: L2 knows no consent or account,
+/// and the payload's `context` already binds the attester and the cursor.
+pub fn settlement_signing_message(payload: &SettlementPayload<'_>) -> Vec<u8> {
+    tagged_message(SigningTag::Settlement, &payload.to_bytes())
+}
+
 /// Message signed under [`SigningTag::SyncCommitment`]:
 /// `DST ‖ 0x13 ‖ ctx ‖ commitment_payload`.
 pub fn commitment_signing_message(
@@ -300,6 +376,43 @@ mod tests {
         assert_eq!(msg[14], 0x13);
         assert_eq!(&msg[15..79], ctx.as_bytes());
         assert_eq!(&msg[79..], &expected[..]);
+    }
+
+    #[test]
+    fn test_settlement_payload_layout_is_pinned() {
+        let payload = SettlementPayload {
+            context: &[0xC7; 32],
+            seal_id: &[0x01, 0x02, 0x03],
+            fs_epoch: 7,
+            fs_group_key: &[0xAA; 96],
+            rm_digest: &[0x5A; 32],
+            commitment_root: &[0x11; 48],
+            sequence: 9,
+            currency: 826,
+            units: 1_234,
+            atto: 500_000_000_000_000_000,
+            worldwide_day: 20_331,
+        };
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0xC7; 32]);
+        expected.extend_from_slice(&3u32.to_le_bytes());
+        expected.extend_from_slice(&[1, 2, 3]);
+        expected.extend_from_slice(&7u32.to_le_bytes());
+        expected.extend_from_slice(&96u32.to_le_bytes());
+        expected.extend_from_slice(&[0xAA; 96]);
+        expected.extend_from_slice(&[0x5A; 32]);
+        expected.extend_from_slice(&48u32.to_le_bytes());
+        expected.extend_from_slice(&[0x11; 48]);
+        expected.extend_from_slice(&9u64.to_le_bytes());
+        expected.extend_from_slice(&826u16.to_le_bytes());
+        expected.extend_from_slice(&1_234u64.to_le_bytes());
+        expected.extend_from_slice(&500_000_000_000_000_000u64.to_le_bytes());
+        expected.extend_from_slice(&20_331u64.to_le_bytes());
+        assert_eq!(payload.to_bytes(), expected);
+        let msg = settlement_signing_message(&payload);
+        assert_eq!(&msg[..14], DOMAIN_SEPARATOR);
+        assert_eq!(msg[14], 0x12);
+        assert_eq!(&msg[15..], &expected[..]);
     }
 
     #[test]
