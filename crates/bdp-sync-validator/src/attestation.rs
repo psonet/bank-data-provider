@@ -5,15 +5,23 @@
 //!
 //! Two levels of verification are provided:
 //!
-//! 1. **Identity binding** ([`verify_identity_binding`]) — checks that
-//!    `report_data == SHA-512(DST ‖ 0x01 ‖ enclave_public_key ‖ rm_digest)`.
+//! 1. **Identity binding** ([`verify_identity_binding`]) — checks that a
+//!    `report_data` extracted from a verified report equals
+//!    `SHA-512(DST ‖ 0x01 ‖ enclave_public_key ‖ rm_digest)`.
 //!    Platform-independent; every profile carries this binding.
 //!
 //! 2. **Local TEE attestation** ([`verify_local_attestation`]) — full
 //!    COSE_Sign1 (RFC 9052) verification for the development `Local`
-//!    platform: decodes the CBOR envelope, extracts the P-384 signing
-//!    key from the payload, verifies the ECDSA-P384 signature, checks
-//!    the measurement, and verifies the identity binding.
+//!    platform: decodes the CBOR envelope, extracts the P-384 signing key
+//!    from the payload, verifies the ECDSA-P384 signature, checks the
+//!    measured image identifier in `pcrs[0]`, and verifies the identity
+//!    binding of the `user_data`.
+//!
+//! Everything a verifier needs is taken from the signed document itself.
+//! The wire deliberately carries no convenience copies of `measurement` or
+//! `report_data`: a copy the prover wrote is not evidence until the
+//! verifier has re-derived it, and carrying both invites trusting the
+//! wrong one.
 //!
 //! Because the report is taken once per boot, a consumer may cache a
 //! successful verification per `(enclave_public_key, rm_digest)`.
@@ -21,7 +29,7 @@
 use ciborium::Value;
 use p384::ecdsa::signature::Verifier;
 use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::domain::{tagged_message, TAG_IDENTITY};
 use crate::error::AttestationVerificationError;
@@ -39,7 +47,7 @@ pub fn identity_report_data(enclave_public_key: &[u8; 32], rm_digest: &[u8; 32])
 
 /// Verify the identity binding (platform-independent).
 ///
-/// Checks that the 64-byte `report_data` embedded in the attestation
+/// Checks that the 64-byte `report_data` carried by a verified attestation
 /// report is the IDENTITY binding of the presented `enclave_public_key`
 /// and `rm_digest`. On success the verifier knows the hardware report
 /// vouches for exactly this signing key and exactly this manifest digest.
@@ -60,6 +68,16 @@ pub fn verify_identity_binding(
 
 // ── Local TEE attestation ───────────────────────────────────────────────
 
+/// What a verified Local report says, extracted from the signed document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAttestationSummary {
+    /// The measurement the enclave type implies: `SHA-256("{id}-v{version}")`,
+    /// whose SHA-384 counterpart the document commits to in `pcrs[0]`.
+    pub measurement: Vec<u8>,
+    /// The `user_data` of the document — the verified IDENTITY binding.
+    pub report_data: [u8; 64],
+}
+
 /// Verify a Local TEE attestation report (full chain).
 ///
 /// Performs the complete verification sequence for the development
@@ -70,10 +88,11 @@ pub fn verify_identity_binding(
 ///    field.
 /// 3. Reconstruct the COSE `Sig_structure` and verify the ECDSA-P384
 ///    signature.
-/// 4. Check the payload's `user_data` equals `report_data`.
-/// 5. Verify the measurement matches the expected value for the enclave
-///    version: `SHA-256("bdp-sync-prover-local-v{version}")`.
-/// 6. Verify the identity binding.
+/// 4. Check the document's `pcrs[0]` equals
+///    `SHA-384("bdp-sync-prover-local-v{version}")` — the measured image
+///    identifier for the enclave version the report claims.
+/// 5. Read the 64-byte `user_data` and verify it is the identity binding
+///    of `enclave_public_key` and `rm_digest`.
 ///
 /// A Local report is self-signed: passing proves only that *some* holder
 /// of the sealing key produced it, never that approved code ran on
@@ -84,25 +103,22 @@ pub fn verify_identity_binding(
 ///
 /// * `report_bytes` — raw COSE_Sign1 bytes from
 ///   `AttestationReport.report`.
-/// * `measurement` — `AttestationReport.measurement` (32 bytes for Local).
-/// * `report_data` — `AttestationReport.report_data` (64 bytes).
 /// * `enclave_type_version` — semantic version string from the report
 ///   (e.g. `"0.1.0"`).
 /// * `enclave_public_key` — the 32-byte Ed25519 key from the commitment.
-/// * `rm_digest` — the 32-byte manifest digest from the commitment.
+/// * `rm_digest` — the digest of the disclosed runtime manifest.
 pub fn verify_local_attestation(
     report_bytes: &[u8],
-    measurement: &[u8],
-    report_data: &[u8; 64],
     enclave_type_version: &str,
     enclave_public_key: &[u8; 32],
     rm_digest: &[u8; 32],
-) -> Result<(), AttestationVerificationError> {
+) -> Result<LocalAttestationSummary, AttestationVerificationError> {
     // 1. Decode COSE_Sign1 envelope.
     let (protected_bytes, payload_bytes, sig_bytes) = decode_cose_sign1(report_bytes)?;
+    let doc = decode_document(&payload_bytes)?;
 
     // 2. Extract P-384 public key from payload.
-    let p384_pubkey_bytes = extract_bytes_field(&payload_bytes, "certificate")?;
+    let p384_pubkey_bytes = bytes_field(&doc, "certificate")?;
     let p384_verifying_key =
         P384VerifyingKey::from_sec1_bytes(&p384_pubkey_bytes).map_err(|e| {
             AttestationVerificationError::InvalidPayload(format!(
@@ -125,26 +141,33 @@ pub fn verify_local_attestation(
             ))
         })?;
 
-    // 4. Verify user_data in payload matches report_data.
-    let user_data = extract_bytes_field(&payload_bytes, "user_data")?;
-    if user_data.as_slice() != report_data.as_slice() {
-        return Err(AttestationVerificationError::InvalidPayload(
-            "user_data in attestation document does not match report_data".into(),
-        ));
-    }
-
-    // 5. Verify measurement.
-    let expected_measurement: [u8; 32] =
-        Sha256::digest(format!("bdp-sync-prover-local-v{enclave_type_version}").as_bytes()).into();
-    if measurement != expected_measurement {
+    // 4. The measured image identifier: pcrs[0] must be the SHA-384 of the
+    //    identifier the claimed enclave version implies.
+    let image_identifier = format!("bdp-sync-prover-local-v{enclave_type_version}");
+    let expected_pcr0: [u8; 48] = Sha384::digest(image_identifier.as_bytes()).into();
+    let pcr0 = pcr_field(&doc, 0)?;
+    if pcr0.as_slice() != expected_pcr0.as_slice() {
         return Err(AttestationVerificationError::MeasurementMismatch {
-            expected: expected_measurement.to_vec(),
-            actual: measurement.to_vec(),
+            expected: expected_pcr0.to_vec(),
+            actual: pcr0,
         });
     }
+    let measurement: Vec<u8> = Sha256::digest(image_identifier.as_bytes()).to_vec();
 
-    // 6. Verify the identity binding.
-    verify_identity_binding(enclave_public_key, rm_digest, report_data)
+    // 5. The identity binding lives in user_data.
+    let user_data = bytes_field(&doc, "user_data")?;
+    let report_data: [u8; 64] = user_data.as_slice().try_into().map_err(|_| {
+        AttestationVerificationError::InvalidPayload(format!(
+            "user_data must be 64 bytes, got {}",
+            user_data.len()
+        ))
+    })?;
+    verify_identity_binding(enclave_public_key, rm_digest, &report_data)?;
+
+    Ok(LocalAttestationSummary {
+        measurement,
+        report_data,
+    })
 }
 
 // ── COSE_Sign1 decoding helpers ─────────────────────────────────────────
@@ -215,33 +238,64 @@ fn build_sig_structure(
     Ok(sig_input)
 }
 
-/// Extract a `bytes`-valued field from the attestation document payload.
-fn extract_bytes_field(
+/// Decode the attestation document (the COSE payload) as a CBOR map.
+fn decode_document(
     payload_bytes: &[u8],
-    field: &str,
-) -> Result<Vec<u8>, AttestationVerificationError> {
+) -> Result<Vec<(Value, Value)>, AttestationVerificationError> {
     let doc: Value = ciborium::from_reader(payload_bytes).map_err(|e| {
         AttestationVerificationError::InvalidPayload(format!("payload CBOR decode: {e}"))
     })?;
-
-    let Value::Map(entries) = doc else {
-        return Err(AttestationVerificationError::InvalidPayload(
+    match doc {
+        Value::Map(entries) => Ok(entries),
+        _ => Err(AttestationVerificationError::InvalidPayload(
             "attestation document must be a CBOR map".into(),
-        ));
-    };
+        )),
+    }
+}
 
-    let value = entries
-        .iter()
-        .find(|(k, _)| k == &Value::Text(field.into()))
+fn field<'a>(
+    doc: &'a [(Value, Value)],
+    name: &str,
+) -> Result<&'a Value, AttestationVerificationError> {
+    doc.iter()
+        .find(|(k, _)| k == &Value::Text(name.into()))
         .map(|(_, v)| v)
         .ok_or_else(|| {
-            AttestationVerificationError::InvalidPayload(format!("missing '{field}' field"))
-        })?;
+            AttestationVerificationError::InvalidPayload(format!("missing '{name}' field"))
+        })
+}
 
+/// A `bytes`-valued field of the document.
+fn bytes_field(
+    doc: &[(Value, Value)],
+    name: &str,
+) -> Result<Vec<u8>, AttestationVerificationError> {
+    match field(doc, name)? {
+        Value::Bytes(b) => Ok(b.clone()),
+        _ => Err(AttestationVerificationError::InvalidPayload(format!(
+            "'{name}' field must be bytes"
+        ))),
+    }
+}
+
+/// One PCR from the document's `pcrs` map.
+fn pcr_field(doc: &[(Value, Value)], index: u8) -> Result<Vec<u8>, AttestationVerificationError> {
+    let Value::Map(pcrs) = field(doc, "pcrs")? else {
+        return Err(AttestationVerificationError::InvalidPayload(
+            "'pcrs' field must be a map".into(),
+        ));
+    };
+    let value = pcrs
+        .iter()
+        .find(|(k, _)| k == &Value::Integer(index.into()))
+        .map(|(_, v)| v)
+        .ok_or_else(|| {
+            AttestationVerificationError::InvalidPayload(format!("missing pcrs[{index}]"))
+        })?;
     match value {
         Value::Bytes(b) => Ok(b.clone()),
         _ => Err(AttestationVerificationError::InvalidPayload(format!(
-            "'{field}' field must be bytes"
+            "pcrs[{index}] must be bytes"
         ))),
     }
 }
@@ -314,31 +368,33 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_local_attestation_valid() {
+    fn test_verify_local_attestation_valid_and_reports_measurement() {
         let enclave = make_enclave(42);
         let report = enclave.identity_report();
 
-        let result = verify_local_attestation(
+        let summary = verify_local_attestation(
             &report.report,
-            &report.measurement,
-            &report.report_data,
             &enclave.enclave_type().version,
             &enclave.public_key(),
             &manifest().digest(),
-        );
-        assert!(result.is_ok(), "verification failed: {result:?}");
+        )
+        .expect("verification");
+        // The measurement comes from the verified document, and equals what
+        // the enclave itself reports in-process.
+        assert_eq!(summary.measurement, report.measurement);
+        assert_eq!(summary.report_data, report.report_data);
     }
 
+    /// Claiming another enclave version moves the expected pcr0; the signed
+    /// document does not follow, so the measurement check fails.
     #[test]
-    fn test_verify_local_attestation_wrong_measurement() {
+    fn test_verify_local_attestation_wrong_version_fails_measurement() {
         let enclave = make_enclave(42);
         let report = enclave.identity_report();
 
         let result = verify_local_attestation(
             &report.report,
-            &[0xFF; 32],
-            &report.report_data,
-            &enclave.enclave_type().version,
+            "99.0.0",
             &enclave.public_key(),
             &manifest().digest(),
         );
@@ -360,8 +416,6 @@ mod tests {
         assert!(matches!(
             verify_local_attestation(
                 &report.report,
-                &report.measurement,
-                &report.report_data,
                 &version,
                 &other.public_key(),
                 &manifest().digest(),
@@ -369,37 +423,24 @@ mod tests {
             Err(AttestationVerificationError::IdentityBindingMismatch { .. })
         ));
         assert!(matches!(
-            verify_local_attestation(
-                &report.report,
-                &report.measurement,
-                &report.report_data,
-                &version,
-                &enclave.public_key(),
-                &[0x00; 32],
-            ),
+            verify_local_attestation(&report.report, &version, &enclave.public_key(), &[0x00; 32],),
             Err(AttestationVerificationError::IdentityBindingMismatch { .. })
         ));
     }
 
-    /// Swapping in a `report_data` that matches the presented key but not
-    /// the signed document fails the `user_data` check before the binding.
     #[test]
-    fn test_verify_local_attestation_rejects_report_data_not_in_document() {
+    fn test_verify_local_attestation_rejects_tampered_document() {
         let enclave = make_enclave(42);
-        let report = enclave.identity_report();
-        let forged = identity_report_data(&enclave.public_key(), &[0x01; 32]);
-
+        let mut bytes = enclave.identity_report().report.clone();
+        // Somewhere inside the signed payload.
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x01;
         let result = verify_local_attestation(
-            &report.report,
-            &report.measurement,
-            &forged,
+            &bytes,
             &enclave.enclave_type().version,
             &enclave.public_key(),
-            &[0x01; 32],
+            &manifest().digest(),
         );
-        assert!(matches!(
-            result,
-            Err(AttestationVerificationError::InvalidPayload(_))
-        ));
+        assert!(result.is_err());
     }
 }

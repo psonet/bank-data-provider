@@ -101,18 +101,29 @@ pub enum ManifestVerificationError {
     DigestMismatch { computed: [u8; 32], bound: [u8; 32] },
 }
 
-/// Check that the disclosed manifest is the one bound into the identity
-/// report.
-pub fn verify_manifest_digest(
+/// The digest of a disclosed manifest, refusing a canonical form this
+/// verifier does not know.
+///
+/// This is the `rm_digest` a verifier feeds into the identity-binding and
+/// commitment-signature checks; the wire does not carry it separately.
+pub fn manifest_digest(
     manifest: &ManifestFields<'_>,
-    rm_digest: &[u8; 32],
-) -> Result<(), ManifestVerificationError> {
+) -> Result<[u8; 32], ManifestVerificationError> {
     if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         return Err(ManifestVerificationError::UnsupportedSchema {
             version: manifest.schema_version,
         });
     }
-    let computed = manifest.digest();
+    Ok(manifest.digest())
+}
+
+/// Check that a disclosed manifest is the one behind an `rm_digest`
+/// obtained elsewhere (e.g. from a deployment registration file).
+pub fn verify_manifest_digest(
+    manifest: &ManifestFields<'_>,
+    rm_digest: &[u8; 32],
+) -> Result<(), ManifestVerificationError> {
+    let computed = manifest_digest(manifest)?;
     if computed != *rm_digest {
         return Err(ManifestVerificationError::DigestMismatch {
             computed,
@@ -348,6 +359,7 @@ mod tests {
     #[test]
     fn test_verify_manifest_digest() {
         let m = teller_prod();
+        assert_eq!(manifest_digest(&m), Ok(m.digest()));
         assert!(verify_manifest_digest(&m, &m.digest()).is_ok());
 
         let tampered = ManifestFields {

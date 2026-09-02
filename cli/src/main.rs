@@ -47,8 +47,8 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    compute_content_hash, compute_id_hash, verify_change_signature, verify_commitment_signature,
-    verify_identity_binding, verify_local_attestation, verify_manifest_digest, verify_registration,
+    compute_content_hash, compute_id_hash, manifest_digest, verify_change_signature,
+    verify_commitment_signature, verify_local_attestation, verify_registration,
     verify_registration_trusted, verify_snp_attestation, AttestationPolicy, AttesterAddress,
     ChangeFields, CommitmentFields, ManifestFields, RegistrationFields, SnpRoots, SourcePolicy,
 };
@@ -831,7 +831,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     // Attestation data (populated when SyncCommitment arrives).
     let mut enclave_public_key: Option<[u8; 32]> = None;
-    let mut rm_digest: Option<[u8; 32]> = None;
     let mut commitment_signature: Option<[u8; 64]> = None;
     let mut sync_timestamp_secs: Option<i64> = None;
 
@@ -862,22 +861,25 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     }
     let mut runtime_manifest: Option<DisclosedManifest> = None;
 
-    /// The disclosed deployment registration, owned.
+    /// The disclosed deployment registration, owned. The enclave key and
+    /// manifest digest it certifies are the commitment's own (RFC-0008).
     struct DisclosedRegistration {
-        enclave_public_key: [u8; 32],
         measurements: Vec<Vec<u8>>,
         platform_tcb: Vec<(String, u32)>,
-        rm_digest: [u8; 32],
         attester_public_key: [u8; 32],
         signature: Vec<u8>,
     }
     impl DisclosedRegistration {
-        fn fields(&self) -> RegistrationFields<'_> {
+        fn fields<'a>(
+            &'a self,
+            enclave_public_key: &'a [u8; 32],
+            rm_digest: &'a [u8; 32],
+        ) -> RegistrationFields<'a> {
             RegistrationFields {
-                enclave_public_key: &self.enclave_public_key,
+                enclave_public_key,
                 measurements: &self.measurements,
                 platform_tcb: &self.platform_tcb,
-                rm_digest: &self.rm_digest,
+                rm_digest,
                 attester_public_key: &self.attester_public_key,
                 signature: &self.signature,
             }
@@ -885,9 +887,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     }
     let mut deployment_registration: Option<DisclosedRegistration> = None;
     let mut attestation_report: Option<Vec<u8>> = None;
-    let mut attestation_measurement: Option<Vec<u8>> = None;
     let mut attestation_cert_chain: Vec<Vec<u8>> = Vec::new();
-    let mut attestation_report_data: Option<[u8; 64]> = None;
     let mut attestation_platform: Option<ProtoTeePlatform> = None;
     let mut attestation_enclave_type_id: Option<String> = None;
     let mut attestation_enclave_type_version: Option<String> = None;
@@ -1068,12 +1068,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
                     // Extract the identity binding inputs and the commitment
                     // signature (RFC-0008).
-                    let rm_bytes: &[u8] = commitment.rm_digest.as_ref();
-                    if rm_bytes.len() == 32 {
-                        let mut rm = [0u8; 32];
-                        rm.copy_from_slice(rm_bytes);
-                        rm_digest = Some(rm);
-                    }
                     let cs_bytes: &[u8] = commitment.commitment_signature.as_ref();
                     if cs_bytes.len() == 64 {
                         let mut cs = [0u8; 64];
@@ -1083,18 +1077,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     sync_timestamp_secs = commitment.sync_timestamp.as_ref().map(|t| t.seconds);
                     deployment_registration =
                         commitment.deployment_registration.as_ref().and_then(|r| {
-                            let pk: [u8; 32] = r.enclave_public_key.as_ref().try_into().ok()?;
                             let apk: [u8; 32] = r.attester_public_key.as_ref().try_into().ok()?;
-                            let rm: [u8; 32] = r.rm_digest.as_ref().try_into().ok()?;
                             Some(DisclosedRegistration {
-                                enclave_public_key: pk,
                                 measurements: r.measurements.iter().map(|m| m.to_vec()).collect(),
                                 platform_tcb: r
                                     .platform_tcb
                                     .iter()
                                     .map(|c| (c.name.to_string(), c.version))
                                     .collect(),
-                                rm_digest: rm,
                                 attester_public_key: apk,
                                 signature: r.signature.to_vec(),
                             })
@@ -1122,16 +1112,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         attestation_enclave_type_version =
                             Some(att.enclave_type_version.to_string());
 
-                        attestation_measurement = Some(att.measurement.to_vec());
                         attestation_cert_chain =
                             att.cert_chain.iter().map(|c| c.to_vec()).collect();
-
-                        let rd_bytes: &[u8] = att.report_data.as_ref();
-                        if rd_bytes.len() == 64 {
-                            let mut rd = [0u8; 64];
-                            rd.copy_from_slice(rd_bytes);
-                            attestation_report_data = Some(rd);
-                        }
                     }
                 }
                 None => {}
@@ -1241,11 +1223,10 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     // -- Verify attestation and print verification summary --
 
     let attestation_start = Instant::now();
-    let mut report_data_ok = false;
     let mut attestation_ok = false;
     let mut source_policy_failed = false;
 
-    if enclave_public_key.is_some() || attestation_report_data.is_some() {
+    if let Some(pk) = enclave_public_key {
         eprintln!();
         eprintln!("--- Verification (RFC-0004 / RFC-0008) ---");
 
@@ -1258,98 +1239,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             eprintln!("  Signatures:     {verified}/{total} verified \u{2717}");
         }
 
-        // Commitment signature over the session-level facts.
-        match (
-            &enclave_public_key,
-            &rm_digest,
-            &commitment_signature,
-            sync_timestamp_secs,
-        ) {
-            (Some(pk), Some(rm), Some(cs), Some(ts)) => {
-                let fields = CommitmentFields {
-                    prev_commitment_root: &prev_commitment_root,
-                    commitment_root: &commitment_root,
-                    next_cursor: &next_cursor,
-                    transaction_count: commitment_tx_count,
-                    sync_timestamp_secs: ts,
-                    rm_digest: rm,
-                };
-                match verify_commitment_signature(&consent_id, &account_id, &fields, cs, pk) {
-                    Ok(()) => eprintln!(
-                        "  Commitment sig: roots + cursor + count + time verified \u{2713}"
-                    ),
-                    Err(e) => eprintln!("  Commitment sig: FAILED \u{2717} ({e})"),
-                }
-            }
-            _ => eprintln!("  Commitment sig: not available"),
-        }
-
-        // Identity binding: report_data = SHA-512(DST ‖ 0x01 ‖ pk ‖ rm_digest).
-        if let (Some(ref rd), Some(ref pk), Some(ref rm)) =
-            (&attestation_report_data, &enclave_public_key, &rm_digest)
-        {
-            match verify_identity_binding(pk, rm, rd) {
-                Ok(()) => {
-                    report_data_ok = true;
-                    eprintln!(
-                        "  Identity:       pubkey + manifest digest binding verified \u{2713}"
-                    );
-                }
-                Err(e) => eprintln!("  Identity:       FAILED \u{2717} ({e})"),
-            }
-            eprintln!("  Manifest:       rm_digest {}", hex::encode(rm));
-        } else {
-            eprintln!("  Identity:       not available");
-        }
-
-        // Deployment registration: which operator stands behind this enclave.
-        if let (Some(reg), Some(pk), Some(meas), Some(rm)) = (
-            &deployment_registration,
-            &enclave_public_key,
-            &attestation_measurement,
-            &rm_digest,
-        ) {
-            {
-                let fields = reg.fields();
-                let result = if trusted_attesters.is_empty() {
-                    verify_registration(&fields, pk, meas, rm)
-                } else {
-                    verify_registration_trusted(&fields, pk, meas, rm, &trusted_attesters)
-                };
-                match result {
-                    Ok(address) if trusted_attesters.is_empty() => eprintln!(
-                        "  Registration:   certified by attester {address} \u{2713} (pass --trusted-attester to require one)"
-                    ),
-                    Ok(address) => {
-                        eprintln!("  Registration:   certified by trusted attester {address} \u{2713}")
-                    }
-                    Err(e) => {
-                        eprintln!("  Registration:   REJECTED \u{2717} ({e})");
-                        source_policy_failed = true;
-                    }
-                }
-            }
-        } else {
-            eprintln!("  Registration:   none (unregistered deployment)");
-            if !trusted_attesters.is_empty() || require_production {
-                source_policy_failed = true;
-            }
-        }
-
-        // Runtime manifest: recompute the digest, then apply the source policy.
-        if let (Some(m), Some(rm)) = (&runtime_manifest, &rm_digest) {
+        // Runtime manifest: its digest is not on the wire; recompute it, then
+        // apply the source policy. Everything below that binds the manifest
+        // (identity report, commitment signature, registration) uses this
+        // digest, so a swapped manifest fails all of them.
+        let rm_digest: Option<[u8; 32]> = if let Some(m) = &runtime_manifest {
             let fields = m.fields();
-            match verify_manifest_digest(&fields, rm) {
-                Ok(()) => {
-                    eprintln!("  Manifest:       disclosed manifest matches bound digest \u{2713}")
-                }
-                Err(e) => {
-                    eprintln!("  Manifest:       FAILED \u{2717} ({e})");
-                    source_policy_failed = true;
-                }
-            }
             eprintln!(
-                "    provider={} build={} base_url={} env={} scheme={} credential={} zero_key={}",
+                "  Manifest:       provider={} build={} base_url={} env={} scheme={} credential={} zero_key={}",
                 m.provider,
                 m.build_profile,
                 if m.effective_base_url.is_empty() {
@@ -1366,15 +1263,13 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 },
                 m.sealing_key_is_zero,
             );
-            let policy = if require_production {
+            let source_policy = if require_production {
                 SourcePolicy::production()
             } else {
                 SourcePolicy::permissive()
             };
-            match policy.evaluate(&fields) {
-                Ok(()) if require_production => {
-                    eprintln!("  Source policy:  production \u{2713}")
-                }
+            match source_policy.evaluate(&fields) {
+                Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),
                 Ok(()) => {
                     eprintln!("  Source policy:  permissive (pass --require-production to enforce)")
                 }
@@ -1386,56 +1281,81 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     }
                 }
             }
+            match manifest_digest(&fields) {
+                Ok(rm) => Some(rm),
+                Err(e) => {
+                    eprintln!("  Manifest:       REJECTED \u{2717} ({e})");
+                    source_policy_failed = true;
+                    None
+                }
+            }
         } else {
             eprintln!("  Manifest:       not disclosed");
             if require_production {
                 source_policy_failed = true;
             }
+            None
+        };
+
+        // Commitment signature over the session-level facts.
+        match (&rm_digest, &commitment_signature, sync_timestamp_secs) {
+            (Some(rm), Some(cs), Some(ts)) => {
+                let fields = CommitmentFields {
+                    prev_commitment_root: &prev_commitment_root,
+                    commitment_root: &commitment_root,
+                    next_cursor: &next_cursor,
+                    transaction_count: commitment_tx_count,
+                    sync_timestamp_secs: ts,
+                    rm_digest: rm,
+                };
+                match verify_commitment_signature(&consent_id, &account_id, &fields, cs, &pk) {
+                    Ok(()) => eprintln!(
+                        "  Commitment sig: roots + cursor + count + time + manifest verified \u{2713}"
+                    ),
+                    Err(e) => eprintln!("  Commitment sig: FAILED \u{2717} ({e})"),
+                }
+            }
+            _ => eprintln!("  Commitment sig: not available"),
         }
 
-        // Platform-specific attestation verification.
-        if let (
-            Some(ref report_bytes),
-            Some(ref meas),
-            Some(ref rd),
-            Some(ref version),
-            Some(ref pk),
-            Some(ref rm),
-            Some(platform),
-        ) = (
+        // Platform attestation. The measurement comes out of the verified
+        // document, never off the wire; the identity binding of `pk` and the
+        // manifest digest is checked inside.
+        let mut verified_measurement: Option<Vec<u8>> = None;
+        if let (Some(ref report_bytes), Some(ref version), Some(ref rm), Some(platform)) = (
             &attestation_report,
-            &attestation_measurement,
-            &attestation_report_data,
             &attestation_enclave_type_version,
-            &enclave_public_key,
             &rm_digest,
             attestation_platform,
         ) {
             let enclave_label = attestation_enclave_type_id.as_deref().unwrap_or("unknown");
 
             if platform == ProtoTeePlatform::TEE_PLATFORM_LOCAL {
-                match verify_local_attestation(report_bytes, meas, rd, version, pk, rm) {
-                    Ok(()) => {
+                match verify_local_attestation(report_bytes, version, &pk, rm) {
+                    Ok(summary) => {
                         attestation_ok = true;
-                        eprintln!("  Attestation:    Local TEE COSE_Sign1 verified \u{2713} (self-signed, no hardware root)");
+                        eprintln!("  Attestation:    Local TEE COSE_Sign1 + identity binding verified \u{2713} (self-signed, no hardware root)");
                         eprintln!(
                             "  Measurement:    {enclave_label}@{version} {}",
-                            hex::encode(meas)
+                            hex::encode(&summary.measurement)
                         );
+                        // The Local profile has no hardware policy bits; only
+                        // the measurement rule applies.
+                        if !policy.accepted_measurements.is_empty()
+                            && !policy
+                                .accepted_measurements
+                                .iter()
+                                .any(|m| *m == summary.measurement)
+                        {
+                            eprintln!("  Policy:         REJECTED \u{2717} measurement not in the accepted set");
+                            source_policy_failed = true;
+                        }
+                        verified_measurement = Some(summary.measurement);
                     }
                     Err(e) => {
                         eprintln!("  Attestation:    FAILED \u{2717} ({e})");
+                        source_policy_failed = true;
                     }
-                }
-                // The Local profile has no hardware policy bits; only the
-                // measurement rule applies, and production forbids it outright.
-                if !policy.accepted_measurements.is_empty()
-                    && !policy.accepted_measurements.iter().any(|m| m == meas)
-                {
-                    eprintln!(
-                        "  Policy:         REJECTED \u{2717} measurement not in the accepted set"
-                    );
-                    source_policy_failed = true;
                 }
                 if require_production {
                     eprintln!(
@@ -1449,13 +1369,13 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     report_bytes,
                     &attestation_cert_chain,
                     &roots,
-                    pk,
+                    &pk,
                     rm,
                     &policy,
                 ) {
                     Ok(summary) => {
                         attestation_ok = true;
-                        eprintln!("  Attestation:    AMD SEV-SNP chain + report signature verified \u{2713}");
+                        eprintln!("  Attestation:    AMD SEV-SNP chain + report signature + identity binding verified \u{2713}");
                         eprintln!(
                             "  Measurement:    {enclave_label}@{version} {}",
                             hex::encode(&summary.measurement)
@@ -1472,6 +1392,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             .map(|(n, v)| format!("{n}={v}"))
                             .collect();
                         eprintln!("  Reported TCB:   {}", tcb.join(" "));
+                        verified_measurement = Some(summary.measurement);
                     }
                     Err(e) => {
                         eprintln!("  Attestation:    FAILED \u{2717} ({e})");
@@ -1486,12 +1407,49 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     source_policy_failed = true;
                 }
             }
+        } else {
+            eprintln!("  Attestation:    not available");
+            if require_production {
+                source_policy_failed = true;
+            }
+        }
+
+        // Deployment registration: which operator stands behind this enclave.
+        // It certifies the commitment's key and manifest digest and the
+        // measurement the verified report carries.
+        if let (Some(reg), Some(meas), Some(rm)) =
+            (&deployment_registration, &verified_measurement, &rm_digest)
+        {
+            let fields = reg.fields(&pk, rm);
+            let result = if trusted_attesters.is_empty() {
+                verify_registration(&fields, &pk, meas, rm)
+            } else {
+                verify_registration_trusted(&fields, &pk, meas, rm, &trusted_attesters)
+            };
+            match result {
+                Ok(address) if trusted_attesters.is_empty() => eprintln!(
+                    "  Registration:   certified by attester {address} \u{2713} (pass --trusted-attester to require one)"
+                ),
+                Ok(address) => {
+                    eprintln!("  Registration:   certified by trusted attester {address} \u{2713}")
+                }
+                Err(e) => {
+                    eprintln!("  Registration:   REJECTED \u{2717} ({e})");
+                    source_policy_failed = true;
+                }
+            }
+        } else if deployment_registration.is_some() {
+            eprintln!("  Registration:   present but the attestation did not verify, so it cannot be checked");
+            source_policy_failed = true;
+        } else {
+            eprintln!("  Registration:   none (unregistered deployment)");
+            if !trusted_attesters.is_empty() || require_production {
+                source_policy_failed = true;
+            }
         }
 
         // Enclave public key display.
-        if let Some(ref pk) = enclave_public_key {
-            eprintln!("  Enclave key:    {}", hex::encode(pk));
-        }
+        eprintln!("  Enclave key:    {}", hex::encode(pk));
     }
     let attestation_elapsed = attestation_start.elapsed();
     let total_elapsed = rpc_start.elapsed();
@@ -1506,7 +1464,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     eprintln!("  Stream (all changes): {:>8.2?}", stream_elapsed);
     eprintln!("  Hashing ({count} tx):     {:>8.2?}", hash_duration);
     eprintln!("  Sig verify ({count} tx):  {:>8.2?}", sig_verify_elapsed);
-    if report_data_ok || attestation_ok {
+    if attestation_ok {
         eprintln!("  Attestation verify:   {:>8.2?}", attestation_elapsed);
     }
     eprintln!("  ─────────────────────────────");

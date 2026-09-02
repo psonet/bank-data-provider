@@ -50,11 +50,13 @@ each independently buildable with its own verifiable milestone.
 
 ## Wire changes
 
-Additive: `TcbComponent`, `PolicyFlags`, `cert_chain`, `RuntimeManifest`,
-`DeploymentRegistration`; `SyncCommitment.rm_digest`,
-`.commitment_signature`, `.runtime_manifest`, `.deployment_registration`.
-Semantic (breaking for verifiers): the meaning of `report_data` and of
-`TransactionChange.signature`. Both are documented in the protos.
+Additive: `AttestationReport.cert_chain`, `RuntimeManifest`,
+`DeploymentRegistration`; `SyncCommitment.commitment_signature`,
+`.runtime_manifest`, `.deployment_registration`. Removed as derivable
+(numbers reserved): `AttestationReport.measurement` / `.report_data`,
+`SyncCommitment.rm_digest`, and the registration's copies of the enclave
+key and manifest digest. Semantic (breaking for verifiers): the meaning
+of `TransactionChange.signature`. All documented in the protos.
 
 ## Verification
 

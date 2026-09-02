@@ -249,8 +249,7 @@ ListTransactions(consent_id, account_id, start_timestamp, end_timestamp)
       ...
       SyncCommitment { next_cursor, commitment_root, prev_commitment_root,
                         transaction_count, attestation, enclave_public_key, sync_timestamp,
-                        rm_digest, commitment_signature, runtime_manifest,
-                        deployment_registration }
+                        commitment_signature, runtime_manifest, deployment_registration }
 ```
 
 For subsequent syncs, the client passes `next_cursor` instead of
@@ -279,8 +278,8 @@ Each `TransactionChange` is independently verifiable. The client can:
    `commitment_signature` over the roots, cursor, count and timestamp.
 2. **Verify TEE attestation** -- the `SyncCommitment` includes the
    enclave's boot attestation report, which binds `enclave_public_key`
-   and the runtime-manifest digest `rm_digest` to the enclave's
-   measurement (binary hash). The signature chain links back to the
+   and the digest of `runtime_manifest` to the enclave's measurement
+   (binary hash), both read from the verified report itself. The signature chain links back to the
    hardware vendor's CA (RFC-0008). The `runtime_manifest` discloses the
    data source (provider, build profile, upstream host, environment,
    credential identity); recompute its digest and apply a source policy

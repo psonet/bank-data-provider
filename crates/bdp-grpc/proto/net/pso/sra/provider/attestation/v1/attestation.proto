@@ -19,23 +19,12 @@ enum TeePlatform {
   TEE_PLATFORM_LOCAL = 255;
 }
 
-// One versioned component of the platform's trusted computing base.
-//
-// Profile-neutral: an AMD SEV-SNP report carries `bootloader`, `tee`,
-// `snp` and `microcode`; other platforms carry their own SVNs. Verifier
-// policies set a floor per named component.
+// One versioned component of the platform's trusted computing base, as
+// recorded in a DeploymentRegistration. Names follow the SEV-SNP report:
+// `bootloader`, `tee`, `snp`, `microcode` (and `fmc` where present).
 message TcbComponent {
   string name = 1;
   uint32 version = 2;
-}
-
-// Guest launch policy flags a verifier must check. Each flag states what
-// the launch policy PERMITS; a production verifier requires
-// `debug_enabled == false` and `migration_enabled == false`.
-message PolicyFlags {
-  bool debug_enabled = 1;
-  bool migration_enabled = 2;
-  bool smt_enabled = 3;
 }
 
 // The runtime manifest the enclave booted with (RFC-0008, design §4.5).
@@ -82,12 +71,6 @@ message RuntimeManifest {
   bool sealing_key_is_zero = 8;
 }
 
-// One versioned TCB component recorded at registration time.
-message RegisteredTcbComponent {
-  string name = 1;
-  uint32 version = 2;
-}
-
 // The operator's attester root certifying the enclave key (RFC-0008,
 // design §2.2). Identity is a two-level delegation: the long-lived
 // attester key (its address = the operator identity, held off any hot
@@ -97,20 +80,24 @@ message RegisteredTcbComponent {
 // stream, and that the attester address is a trusted operator.
 //
 //   attester_address = SHA-256(attester_public_key)[..20]
-//   payload = 0x01 || enclave_public_key || rm_digest
+//   payload = 0x01 || enclave_public_key || rm_digest        (from the SyncCommitment)
 //           || u32le(n) || [u32le(len) || measurement]*
 //           || u32le(n) || [u32le(len) || name || u32le(version)]*
 //           || attester_public_key
 //   signature = Ed25519_attester("bdp-enclave-v1" || 0x21 || payload)
 message DeploymentRegistration {
-  // The certified in-TEE enclave signing key (SyncCommitment.enclave_public_key).
-  bytes enclave_public_key = 1;
+  // Removed by RFC-0008: `enclave_public_key` (1) and `rm_digest` (4) are
+  // the SyncCommitment's `enclave_public_key` and
+  // SHA-256(canonical(runtime_manifest)); the verifier rebuilds the signed
+  // payload with those, so a registration for another key or manifest
+  // fails the signature check.
+  reserved 1, 4;
+  reserved "enclave_public_key", "rm_digest";
+
   // Accepted launch measurements (several allow a rolling upgrade).
   repeated bytes measurements = 2;
   // TCB level recorded from the identity report at registration.
-  repeated RegisteredTcbComponent platform_tcb = 3;
-  // Runtime-manifest digest the registration binds (SyncCommitment.rm_digest).
-  bytes rm_digest = 4;
+  repeated TcbComponent platform_tcb = 3;
   // The attester's Ed25519 public key.
   bytes attester_public_key = 5;
   // Ed25519 signature over the payload above.
@@ -120,40 +107,38 @@ message DeploymentRegistration {
 // Hardware-backed attestation report binding the enclave signing key and
 // the runtime-manifest digest to a measured binary running inside a TEE.
 //
-// This is the abstract attestation contract of RFC-0008: ONE report is
-// taken per enclave boot, and every SyncCommitment of that boot carries
-// the same report. Everything the enclave produces afterwards is a
-// signature under the boot-attested key; consumers may cache the result
-// of verifying this report per (enclave_public_key, rm_digest).
+// ONE report is taken per enclave boot (RFC-0008), and every
+// SyncCommitment of that boot carries the same report. Everything the
+// enclave produces afterwards is a signature under the boot-attested key;
+// consumers may cache the result of verifying this report per
+// (enclave_public_key, runtime manifest).
 //
-// The `report` field contains the platform-specific attestation
-// document (e.g. COSE_Sign1-encoded Nitro attestation document, or the
-// raw SEV-SNP ATTESTATION_REPORT). The remaining fields are the
-// platform-neutral extractions every verifier checks.
+// The wire carries the platform-native document and the certificates that
+// root it; a verifier extracts measurement, policy bits, TCB level and
+// REPORT_DATA from the document itself. Convenience copies of those values
+// are deliberately not sent: a value the prover wrote is not evidence until
+// the verifier has re-derived it, and carrying both invites trusting the
+// wrong one. What the verifier must find in the document:
+//
+//   REPORT_DATA (user_data for TEE_PLATFORM_LOCAL) =
+//     SHA-512("bdp-enclave-v1" || 0x01 || enclave_public_key
+//             || SHA-256(canonical(runtime_manifest)))
+//
+// with enclave_public_key and runtime_manifest taken from the SyncCommitment.
 message AttestationReport {
   // Platform that produced this report.
   TeePlatform platform = 1;
 
   // Raw platform-specific attestation document.
-  // For AWS Nitro: CBOR-encoded COSE_Sign1 structure containing the
-  // attestation document with PCRs, user_data, and certificate chain.
+  //   TEE_PLATFORM_AMD_SEV_SNP: the 1184-byte ATTESTATION_REPORT.
+  //   TEE_PLATFORM_LOCAL: a self-signed CBOR COSE_Sign1 (Nitro-shaped).
   bytes report = 2;
 
-  // Hash of the enclave binary (extracted from PCR0 / measurement).
-  bytes measurement = 3;
-
-  // Enclave-chosen data bound into the attestation report — the IDENTITY
-  // binding of RFC-0008 (64 bytes):
-  //
-  //   SHA-512("bdp-enclave-v1" || 0x01 || enclave_public_key || rm_digest)
-  //
-  // where `enclave_public_key` and `rm_digest` are the SyncCommitment
-  // fields of the same name. A verifier recomputes this and rejects the
-  // report on mismatch.
-  //
-  // RFC-0008 changed the meaning of this field. Before, it was
-  // SHA-256(commitment_root) || enclave_public_key, taken per sync.
-  bytes report_data = 4;
+  // Removed by RFC-0008: `measurement` (3), `report_data` (4),
+  // `platform_tcb` (7) and `policy_bits` (8) were copies of values that
+  // live in `report`; verifiers read them from the verified document.
+  reserved 3, 4, 7, 8;
+  reserved "measurement", "report_data", "platform_tcb", "policy_bits";
 
   // Enclave software implementation identifier.
   // Together with `platform`, uniquely identifies the attestation source.
@@ -163,14 +148,6 @@ message AttestationReport {
   // Semantic version of the enclave implementation (e.g. "0.1.0").
   // The verifier uses this to select the expected measurement.
   string enclave_type_version = 6;
-
-  // Firmware / microcode security versions the report was taken under.
-  // Empty for TEE_PLATFORM_LOCAL.
-  repeated TcbComponent platform_tcb = 7;
-
-  // Guest launch policy flags. For TEE_PLATFORM_LOCAL every flag is
-  // true: a software-only enclave enforces nothing.
-  PolicyFlags policy_bits = 8;
 
   // Certificates rooting the report to the platform vendor, DER encoded,
   // leaf first (SEV-SNP: VCEK, ASK, ARK). Empty for TEE_PLATFORM_LOCAL.

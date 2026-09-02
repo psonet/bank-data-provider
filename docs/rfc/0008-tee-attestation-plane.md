@@ -135,11 +135,11 @@ reviewer can run to see the stage working.
 - The prover signs each change under `SYNC_CHANGE` with `ctx` and, on
   `Finished`, signs the commitment under `SYNC_COMMITMENT`.
 - Wire (`attestation.proto`, `transaction_service.proto`): additive
-  fields `TcbComponent platform_tcb`, `PolicyFlags policy_bits`,
-  `repeated bytes cert_chain`, `SyncCommitment.rm_digest`,
+  `repeated bytes cert_chain` on `AttestationReport` and
   `SyncCommitment.commitment_signature`; **semantic change** to
-  `AttestationReport.report_data` and `TransactionChange.signature`
-  (documented in the proto comments as RFC-0008 v2).
+  `TransactionChange.signature`. `AttestationReport.measurement` and
+  `.report_data` are removed from the wire (verifiers read them from the
+  verified document) — see "Wire Compatibility".
 - `bdp-sync-validator`: `verify_identity_binding`,
   `verify_change_signature` (v2, takes `consent_id`/`account_id`),
   `verify_commitment_signature`; the Local verifier no longer takes a
@@ -158,7 +158,8 @@ reviewer can run to see the stage working.
   config (provider, build profile, effective base URL, provider
   environment, bank identifier scheme, credential id, zero-key flag) and
   hands `rm_digest` to the enclave.
-- Wire: `SyncCommitment.runtime_manifest` (cleartext, no secrets).
+- Wire: `SyncCommitment.runtime_manifest` (cleartext, no secrets); the
+  digest is not sent separately, verifiers recompute it.
 - `bdp-sync-validator`: recompute `rm_digest` from the disclosed manifest,
   check it matches the bound digest, and evaluate a `SourcePolicy`
   (provider ≠ mock, release build, base URL in an allow-list, production
@@ -197,7 +198,10 @@ reviewer can run to see the stage working.
   registration; `tee.deployment_registration` loads it at boot and the
   enclave refuses to start if it does not certify its own `enclave_pk`
   and `rm_digest`.
-- Wire: `SyncCommitment.deployment_registration`.
+- Wire: `SyncCommitment.deployment_registration`, carrying only what the
+  commitment does not already state (measurement set, TCB, attester key,
+  signature); the certified enclave key and manifest digest are the
+  commitment's own.
 - `bdp-sync-validator` checks the registration signature, that it covers
   the presented `enclave_pk`, measurement and `rm_digest`, and that the
   attester address is in the consumer's trusted set.
@@ -226,12 +230,25 @@ reviewer can run to see the stage working.
 
 ## Wire Compatibility
 
-Stages 2, 3 and 5 change the wire. All new fields are additive; the two
-*semantic* changes (the meaning of `report_data` and of
-`TransactionChange.signature`) are breaking for any consumer that verifies
-them, which is why the stack lands together and why the proto comments
-name this RFC. Consumers that only read transaction content are
+Stages 2, 3 and 5 change the wire. New fields are additive; the semantic
+change to `TransactionChange.signature` is breaking for any consumer that
+verifies it, which is why the stack lands together and why the proto
+comments name this RFC. Consumers that only read transaction content are
 unaffected.
+
+**No derivable value travels twice.** The `SyncCommitment` carries each
+fact once and verifiers re-derive the rest:
+
+| Removed from the wire (field number reserved) | Where a verifier gets it |
+|---|---|
+| `AttestationReport.measurement`, `.report_data`, `.platform_tcb`, `.policy_bits` | parsed out of the verified `report` (SNP: the native report; Local: `pcrs[0]` and `user_data` of the signed document) |
+| `SyncCommitment.rm_digest` | `SHA-256(canonical(runtime_manifest))` |
+| `DeploymentRegistration.enclave_public_key`, `.rm_digest` | the commitment's `enclave_public_key` and the recomputed manifest digest; a registration for another key or manifest therefore fails its signature check |
+
+The rule behind it: a copy the prover wrote is not evidence until the
+verifier has re-derived it, and carrying both invites trusting the wrong
+one. The in-process `AttestationReport` and `RegistrationPayload` types
+keep the full field set; only the transport drops the duplicates.
 
 ## Security Notes
 

@@ -39,11 +39,14 @@ pub mod signature;
 pub mod snp;
 
 // Re-export key public types and functions for convenience.
-pub use attestation::{identity_report_data, verify_identity_binding, verify_local_attestation};
+pub use attestation::{
+    identity_report_data, verify_identity_binding, verify_local_attestation,
+    LocalAttestationSummary,
+};
 pub use error::{AttestationVerificationError, SignatureVerificationError};
 pub use manifest::{
-    verify_manifest_digest, ManifestFields, ManifestVerificationError, SourcePolicy,
-    SourceViolation, MANIFEST_SCHEMA_VERSION,
+    manifest_digest, verify_manifest_digest, ManifestFields, ManifestVerificationError,
+    SourcePolicy, SourceViolation, MANIFEST_SCHEMA_VERSION,
 };
 pub use policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts};
 pub use registration::{
