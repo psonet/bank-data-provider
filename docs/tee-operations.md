@@ -892,6 +892,8 @@ tee {
   store_envelope {
     enabled          = true                    # seal consent records under HKDF(enclave seed)
     accept_plaintext = true                    # read pre-envelope records; false once all are re-sealed
+    epoch            = 1                       # RFC-0014: raise to rotate the key (records re-wrapped in place)
+    retired_epochs   = []                      # RFC-0014: epochs never derived again; their records are erased
   }
 
   heartbeat_secs = 15                          # RFC-0012 clone / restore check; 0 disables
