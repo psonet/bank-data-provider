@@ -84,7 +84,9 @@ set of stacked PRs on this one, all intended to merge together:
 | [RFC-0010 SRS Provenance and Store Envelope](../../rfc/0010-srs-provenance-and-store-envelope.md) | #83–#84 | P0-1 forgeable dev SRS (pinned ceremony SRS, `srs_digest` in the manifest, proofs against the batch roots); P0-2 plaintext tokens (consent store envelope) |
 | [RFC-0011 Verkle Stem Tree](../../rfc/0011-verkle-stem-tree.md) | #85–#86 | P0-5 stem collisions; P1-8 true non-membership proofs |
 | [RFC-0012 State Continuity](../../rfc/0012-state-continuity.md) | #87–#89 | P1-6 CAS and per-consent serialization; §7.5/7.6 cursor monotonicity and quarantine of a cloned or restored instance |
+| [RFC-0013 Hardware and Verifier Readiness](../../rfc/0013-hardware-and-verifier-readiness.md) | #91–#93 | SNP certificate-table fallback (KDS); verifier registry document; release-published measurements (P1-7) |
+| [RFC-0014 Erasure and Key Rotation](../../rfc/0014-erasure-and-key-rotation.md) | #95–#96 | Epoch keys with re-wrap and retirement (§5.5 / G8, derivation-refusal form); cascading erasure on delete and consent retention (OQ-K5) |
 
-Still open after these: SNP certificate-table fallback (KDS), CI-published
-release measurement, verifier-side registries, crypto-shredding and
-consent TTL, L2 settlement, and the threshold key stack (design §12.10).
+Still open after these: L2 settlement, the threshold key stack (DKG and
+OPRF-derived epoch keys), index-key blinding, and the first boot on real
+SEV-SNP hardware (design §12.10).

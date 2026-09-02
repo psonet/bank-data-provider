@@ -429,12 +429,21 @@ Attestation reports and enclave signatures do not contain PII or PFI:
   retrieved via `ConsentService::get_auth_token()` and passed directly to
   provider integration methods. The key exists only where the enclave key
   exists; losing the deployment's enclave identity makes the records
-  unreadable and users re-consent.
+  unreadable and users re-consent. The key rotates by epoch with the
+  records re-wrapped in place, and a retired epoch's records are
+  unreadable on every instance (RFC-0014).
+- Consents that can no longer produce data (revoked, expired, errored, or
+  never authorized) are deleted after a retention horizon, and deleting a
+  consent erases its snapshots, tree states and sync head with it
+  (RFC-0014), so credential-bearing records do not outlive their use.
 - No credential caching layer exists beyond the consent store.
 
-### 5.5 State continuity records (RFC-0012)
+### 5.5 State continuity and envelope records (RFC-0012, RFC-0014)
 
-Two namespaces hold operational state with no PII or PFI:
+Three namespaces hold operational state with no PII or PFI:
+
+- `store_meta`: the envelope epoch ledger (current and retired key epochs,
+  re-wrap progress, the key id of every epoch ever open). Metadata.
 
 - `sync_heads`: per `(consent_id, account_id)`, the number of commitments
   emitted, the last cursor and commitment root, and the lease of a
@@ -468,6 +477,7 @@ Two namespaces hold operational state with no PII or PFI:
 | Verkle tree state | Opaque Hashes | Yes | No | `sync_state` |
 | Sync head (sequence, cursor, root, lease) | Metadata / Cryptographic Material | Yes | `sequence` on the gRPC stream | `sync_heads` |
 | Instance heartbeat | Metadata | Yes | No | `instances` |
+| Envelope epoch ledger | Metadata | Yes | No | `store_meta` |
 | Transaction changes | PFI | No | Yes (gRPC stream) | Memory only |
 | Ed25519 signatures | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
 | Attestation report | Cryptographic Material | No | Yes (gRPC stream) | Memory only |

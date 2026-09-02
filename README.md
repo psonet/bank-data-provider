@@ -179,10 +179,14 @@ trait. No domain crate depends on a concrete storage backend.
 | `CommitmentStoreKv` | Serialized Verkle tree state | `{consent}:{account}:{cursor}` | `sync_state` |
 | `SyncHeadStoreKv` | Per-account sync head: commitment sequence, last cursor and root, lease (RFC-0012) | `{consent}:{account}` | `sync_heads` |
 | `Heartbeat` | One record per running instance, rewritten with compare-and-swap; a clone or a rolled-back store quarantines the instance (RFC-0012) | `instance:{id}` | `instances` |
+| `KvEpochLedger` | The store envelope's epoch ledger: current and retired key epochs, re-wrap progress, the key id of every epoch ever open (RFC-0014) | `envelope` | `store_meta` |
 
 Every record is versioned and the `KvStore` trait offers
-`put_if_version` (RFC-0012), which the sync head and the heartbeat use to
-serialize writers across instances. Backends are swappable at startup:
+`put_if_version` (RFC-0012), which the sync head, the heartbeat and the
+epoch ledger use to serialize writers across instances. Deleting a consent
+erases its snapshots, tree states and sync head (`KvConsentEraser`), and a
+retention janitor deletes consents that can no longer produce data
+(RFC-0014). Backends are swappable at startup:
 `InMemoryBackend` for development and tests, `SqlKvStore`
 (Postgres-backed, with per-namespace TTL) for production.
 
@@ -434,7 +438,7 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-kv-store`](store/bdp-kv-store/) | Backend-agnostic `KvStore` trait with namespace + TTL support and versioned compare-and-swap (`put_if_version`, RFC-0012) |
 | [`bdp-kv-store-inmemory`](store/bdp-kv-store-inmemory/) | In-memory `KvStore` backend for testing and development |
 | [`bdp-kv-store-sql`](store/bdp-kv-store-sql/) | Postgres-backed `KvStore` backend with per-namespace TTL |
-| [`bdp-store`](store/bdp-store/) | Domain store adapters: `ConsentStoreKv`, `SnapshotStoreKv`, `CommitmentStoreKv`, `SyncHeadStoreKv`; the `EnvelopeKvStore` sealing consent records under the enclave key (RFC-0010); the instance `Heartbeat` (RFC-0012) |
+| [`bdp-store`](store/bdp-store/) | Domain store adapters: `ConsentStoreKv`, `SnapshotStoreKv`, `CommitmentStoreKv`, `SyncHeadStoreKv`; the `EnvelopeKvStore` sealing consent records under epoch keys with re-wrap and the `KvEpochLedger` (RFC-0010, RFC-0014); the `KvConsentEraser`; the instance `Heartbeat` (RFC-0012) |
 
 ### Provider Implementations
 

@@ -623,6 +623,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("sync_state").with_ttl(retention),
         NamespaceConfig::new("sync_heads"), // RFC-0012: per-account lease and sequence
         NamespaceConfig::new("instances"),  // RFC-0012: instance heartbeat
+        NamespaceConfig::new("store_meta"), // RFC-0014: envelope epoch ledger
     ]
 }
 
@@ -687,6 +688,11 @@ async fn run_server<CS, SS, SSS>(
     // RFC-0012: the commitment stage takes `SyncHeadStoreKv` over the
     // `sync_heads` namespace and a lease duration, and serializes syncs
     // per (consent, account); see the `-server.rs` binaries.
+    // RFC-0014: the consent service takes `.with_eraser(KvConsentEraser over
+    // snapshots / sync_state / sync_heads)` so deletes cascade, and the binary
+    // spawns `run_retention_janitor` with `consent.retention`; the sealed
+    // namespaces go into an `EnvelopeRuntime` with a `KvEpochLedger` over
+    // `store_meta` so the key can rotate.
     // `tee.platform` picks the software enclave or the AMD SEV-SNP profile.
     let enclave = Arc::new(build_enclave(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
