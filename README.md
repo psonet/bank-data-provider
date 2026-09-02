@@ -86,6 +86,7 @@ graph TD
 
     COMMIT --> VERKLE
     COMMIT --> COMMITMENT_KV
+    COMMIT --> HEAD_KV
 
     COMMIT --> ADAPTER
     COMMIT -.->|"native sync providers"| TX_SYNC_INT
@@ -117,7 +118,7 @@ graph TD
     ORCH["TransactionSyncOrchestrator<br/>consent resolution, pagination,<br/>bounded channel with backpressure"]
     PROVER["TransactionSyncProver<br/>per-change Ed25519 signatures,<br/>TEE attestation report"]
     FINGERPRINT["TransactionSyncFingerprinter<br/>deduplication fingerprint<br/>per claimed record"]
-    COMMIT["TransactionSyncCommitment<br/>prev_proof, mutate tree,<br/>curr_proof per change"]
+    COMMIT["TransactionSyncCommitment<br/>per-account lease, proofs against<br/>the sync's two roots, sequence"]
     ADAPTER["TransactionSyncAdapter<br/>snapshot diff,<br/>Added/Modified/Removed"]
     TX_INT["TransactionIntegration<br/>raw transaction batches<br/>by date range"]
     TX_SYNC["TransactionSyncIntegration<br/>pre-computed change batches"]
@@ -125,6 +126,7 @@ graph TD
     BANK["Bank Aggregator API"]
 
     COMMITMENT_KV["CommitmentStoreKv"]
+    HEAD_KV["SyncHeadStoreKv<br/>lease + sequence (CAS)"]
     SNAPSHOT_KV["SnapshotStoreKv"]
     VERKLE["Verkle Tree<br/>KZG over BLS12-381"]
     FS["Fingerprint Service<br/>threshold OPRF,<br/>first-claim deduplication"]
@@ -170,14 +172,19 @@ trait. No domain crate depends on a concrete storage backend.
 
 | Store | Persists | Key | Namespace |
 |-------|----------|-----|-----------|
-| `ConsentStoreKv` | Consent records + credentials | `{consent_id}` | `consent_records` |
-| `ConsentStoreKv` | Pending-consent index for deduplication | `{installation_id}:{institution_id}` | `pending_index` |
+| `ConsentStoreKv` | Consent records + credentials, **sealed** under an enclave-derived key (RFC-0010) | `{consent_id}` | `consent_records` |
+| `ConsentStoreKv` | Pending-consent index for deduplication (sealed) | `{installation_id}:{institution_id}` | `pending_index` |
+| `ConsentStoreKv` | Provider reference → consent (sealed) | `{provider_ref}` | `provider_ref_index` |
 | `SnapshotStoreKv` | `tx_id → content_hash` maps | `{consent}:{account}:{cursor}` | `snapshots` |
 | `CommitmentStoreKv` | Serialized Verkle tree state | `{consent}:{account}:{cursor}` | `sync_state` |
+| `SyncHeadStoreKv` | Per-account sync head: commitment sequence, last cursor and root, lease (RFC-0012) | `{consent}:{account}` | `sync_heads` |
+| `Heartbeat` | One record per running instance, rewritten with compare-and-swap; a clone or a rolled-back store quarantines the instance (RFC-0012) | `instance:{id}` | `instances` |
 
-Backends are swappable at startup: `InMemoryBackend` for development
-and tests, `SqlKvStore` (Postgres-backed, with per-namespace TTL) for
-production.
+Every record is versioned and the `KvStore` trait offers
+`put_if_version` (RFC-0012), which the sync head and the heartbeat use to
+serialize writers across instances. Backends are swappable at startup:
+`InMemoryBackend` for development and tests, `SqlKvStore`
+(Postgres-backed, with per-namespace TTL) for production.
 
 ## Client Integration
 
@@ -284,19 +291,28 @@ Each `TransactionChange` is independently verifiable. The client can:
    data source (provider, build profile, upstream host, environment,
    credential identity); recompute its digest and apply a source policy
    to tell production from sandbox or mock.
-3. **Verify each change against the commitment root** -- use the
-   `prev_proof` and `curr_proof` with the `commitment_root` from the
-   final `SyncCommitment` message.
-4. **Verify continuity** -- compare `prev_commitment_root` with the
-   `commitment_root` stored from the previous sync session to confirm
-   the server continued from the same tree state.
+3. **Verify each change against the commitment roots** -- load the KZG
+   SRS the prover disclosed (`runtime_manifest.srs_digest`, RFC-0010;
+   the CLI takes `--srs <file|url> --srs-sha256 <pin>`), then check every
+   `curr_proof` against `commitment_root` and every `ADDED` change's
+   `prev_proof` against `prev_commitment_root` as an absence proof
+   (RFC-0011). A prover on the development SRS is rejected by the
+   production source policy.
+4. **Verify continuity** -- the `SyncCommitment` carries a signed
+   per-account `sequence` (RFC-0012). Keep the last `(sequence,
+   commitment_root)` you accepted and require the next stream to carry
+   `sequence + 1` with that root as its `prev_commitment_root` (the CLI's
+   `--after <seq>:<root>`). Anything else is a fork or a rollback, now
+   visible rather than silent.
 5. **Replay and audit** -- recompute the tree by replaying all changes
    and confirm the final root matches `commitment_root`.
 
 A standalone verification library (`bdp-sync-validator`) is provided
-for client-side verification of commitment proofs, Ed25519 change
-signatures, and TEE attestation reports, with both Rust and C FFI
-interfaces.
+for client-side verification of commitment proofs (under the disclosed
+SRS), Ed25519 change and commitment signatures, runtime manifests and
+source policy, TEE attestation reports and deployment registrations,
+with both Rust and C FFI interfaces. The [TEE Operations
+Guide](docs/tee-operations.md) walks through the checks in order.
 
 ## Commitment System (RFC-0003)
 
@@ -315,34 +331,32 @@ curve. Every transaction in the sync scope occupies one leaf:
 | **Leaf value** | `content_hash(transaction)` -- SHA-256 of `id ‖ bic ‖ name ‖ status ‖ currency ‖ amount ‖ initiation_date ‖ settlement_date ‖ is_spending` |
 | **Root commitment** | 48-byte compressed BLS12-381 G1 point -- a single curve element that authenticates the entire tree |
 
-The tree has a fixed 4-level structure with 256-ary branching (~4.3
-billion capacity). Each internal node stores a KZG commitment over its
-256 children.
+The tree is a variable-depth, 256-ary **stem tree** (RFC-0011): a leaf
+commits its 31-byte stem and 256 value slots and sits as high as its stem
+is unique, so no two keys ever share a slot. Each internal node stores a
+KZG commitment over its 256 children. The KZG SRS comes from a pinned
+trusted source, the Ethereum KZG ceremony, configured under
+`commitment.srs` and disclosed by digest in the runtime manifest
+(RFC-0010); the embedded development SRS is for tests and the mock.
 
 ### Proof Generation Per Change
 
-For every `TransactionChange`, two proofs are generated:
+For every `TransactionChange`, two proofs are generated, both against
+the two roots the `SyncCommitment` carries (RFC-0010): the whole sync's
+changes are collected first, then
 
 ```
-ADDED transaction:
-  prev_proof ← tree.prove(key)          // proves key is ABSENT
-  tree.insert(key, content_hash)        // mutate
-  curr_proof ← tree.prove(key)          // proves key is PRESENT with value
-
-MODIFIED transaction:
-  prev_proof ← tree.prove(key)          // proves key is present with OLD value
-  tree.insert(key, new_content_hash)    // mutate
-  curr_proof ← tree.prove(key)          // proves key is present with NEW value
-
-REMOVED transaction:
-  prev_proof ← tree.prove(key)          // proves key is PRESENT
-  tree.remove(key)                      // mutate (insert zero)
-  curr_proof ← tree.prove(key)          // proves key is ABSENT
+for each change:  prev_proof ← tree.prove(key)      // under prev_commitment_root:
+                                                     //   ADDED: key ABSENT; MODIFIED/REMOVED: old value
+for each change:  tree.insert / tree.remove          // apply every mutation
+for each change:  curr_proof ← tree.prove(key)      // under commitment_root:
+                                                     //   ADDED/MODIFIED: new value; REMOVED: ABSENT
 ```
 
-This means every change carries a cryptographic proof of what the tree
-looked like *before* and *after* the mutation, relative to the final
-root commitment sent at the end of the stream.
+Every change therefore carries a proof of what the tree held *before*
+the sync and *after* it, and a verifier needs nothing but the two roots.
+Absence is a real proof (RFC-0011): the path ends in an empty slot, in a
+leaf with another stem, or in a zero slot.
 
 ### Proof Verification
 
@@ -354,18 +368,28 @@ verify(root: [u8; 48], key: [u8; 32], value: Option<[u8; 32]>, proof: Commitment
 ```
 
 - `value = Some(hash)` -- membership proof: the key maps to this hash
-- `value = None` -- non-membership proof: the key is absent (zero)
+- `value = None` -- non-membership proof: the key is absent (an empty
+  slot, another stem's leaf at the end of the path, or a zero slot)
 
-Verification runs in **constant time** via a single KZG pairing check.
+Verification is one KZG multiproof check, independent of the tree size.
+It must run under the same SRS the prover used; the prover discloses its
+digest in the runtime manifest.
 
 ### Tree State Persistence
 
 The tree state (all nodes, KZG commitments, sparse vectors) is
-serialized with bincode and persisted in `CommitmentStoreKv` keyed by
-`(consent_id, account_id, cursor)`. On the next sync, the server loads
-the tree from the previous cursor, applies changes, and persists the
-new state under the outgoing cursor. Tree state is subject to TTL-based
-retention.
+serialized with bincode (format version 2, magic-prefixed; a version-1
+state from the earlier fixed-depth layout is migrated on load) and
+persisted in `CommitmentStoreKv` keyed by `(consent_id, account_id,
+cursor)`. On the next sync, the server loads the tree from the previous
+cursor, applies changes, and persists the new state under the outgoing
+cursor. Tree state is subject to TTL-based retention.
+
+Alongside it, `SyncHeadStoreKv` keeps one head per account: the number
+of commitments emitted (`sequence`), the last cursor and root, and the
+lease a running sync holds (RFC-0012). Syncs of one account are
+serialized across all instances of a deployment; a second one gets
+`ABORTED` and retries.
 
 ### What Is NOT Persisted
 
@@ -391,10 +415,10 @@ contains only `transaction_id → content_hash` maps.
 | Crate | Description |
 |-------|-------------|
 | [`bdp-sync-adapter`](crates/bdp-sync-adapter/) | Composable sync pipeline: snapshot diff, commitment proofs, pagination orchestration |
-| [`bdp-sync-commitment`](crates/bdp-sync-commitment/) | Abstract commitment traits (`SyncCommitment`, `SyncCommitmentState`, `CommitmentSupport`) |
-| [`bdp-sync-commitment-verkle`](crates/bdp-sync-commitment-verkle/) | Verkle tree implementation using KZG over BLS12-381 |
+| [`bdp-sync-commitment`](crates/bdp-sync-commitment/) | Abstract commitment traits (`SyncCommitment`, `SyncCommitmentState`, `CommitmentSupport`, `SyncHeadStore`) and the commitment pipeline stage: per-account lease, proofs against the sync's roots, commitment sequence (RFC-0012) |
+| [`bdp-sync-commitment-verkle`](crates/bdp-sync-commitment-verkle/) | Verkle stem tree over KZG/BLS12-381 with membership and absence proofs (RFC-0011); SRS loading from a pinned source with `srs_digest` (RFC-0010) |
 | [`bdp-sync-fingerprint`](crates/bdp-sync-fingerprint/) | Fingerprinting pipeline stage: enriches each claimed record with its cross-provider deduplication fingerprint |
-| [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs, Ed25519 change signatures, TEE attestation reports (Rust + C FFI) |
+| [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs under the disclosed SRS, Ed25519 change and commitment signatures (with sequence), runtime manifest and source policy, TEE attestation reports, deployment registrations (Rust + C FFI) |
 | [`bdp-sync-prover`](crates/bdp-sync-prover/) | TEE attestation pipeline stage: per-change Ed25519 signing, attestation generation, enclave abstraction trait, verification registry (RFC-0004) |
 | [`bdp-sync-prover-local`](crates/bdp-sync-prover-local/) | Local/development `EnclaveOperations` implementation using HKDF-derived Ed25519 keys and COSE_Sign1 attestation format |
 | [`bdp-sync-prover-snp`](crates/bdp-sync-prover-snp/) | AMD SEV-SNP `EnclaveOperations` profile: in-guest Ed25519 key, one extended attestation report per boot from `/dev/sev-guest`, VCEK→ASK→ARK chain carried to verifiers (RFC-0008) |
@@ -403,10 +427,10 @@ contains only `transaction_id → content_hash` maps.
 
 | Crate | Description |
 |-------|-------------|
-| [`bdp-kv-store`](store/bdp-kv-store/) | Backend-agnostic `KvStore` trait with namespace + TTL support |
+| [`bdp-kv-store`](store/bdp-kv-store/) | Backend-agnostic `KvStore` trait with namespace + TTL support and versioned compare-and-swap (`put_if_version`, RFC-0012) |
 | [`bdp-kv-store-inmemory`](store/bdp-kv-store-inmemory/) | In-memory `KvStore` backend for testing and development |
 | [`bdp-kv-store-sql`](store/bdp-kv-store-sql/) | Postgres-backed `KvStore` backend with per-namespace TTL |
-| [`bdp-store`](store/bdp-store/) | Domain store adapters: `ConsentStoreKv`, `SnapshotStoreKv`, `CommitmentStoreKv` |
+| [`bdp-store`](store/bdp-store/) | Domain store adapters: `ConsentStoreKv`, `SnapshotStoreKv`, `CommitmentStoreKv`, `SyncHeadStoreKv`; the `EnvelopeKvStore` sealing consent records under the enclave key (RFC-0010); the instance `Heartbeat` (RFC-0012) |
 
 ### Provider Implementations
 
@@ -509,7 +533,7 @@ details.
 | [Docker Build Guide](docs/docker-build.md) | Building and running BDP servers as Docker images |
 | [New Provider Guide](docs/new-provider-guide.md) | Step-by-step guide for adding a new bank aggregator integration |
 | [Data Flow & Classification](docs/data-flow-and-classification.md) | Data at rest, data in transit, and compliance classification |
-| [TEE Operations Guide](docs/tee-operations.md) | Starting local and SEV-SNP enclaves, scaling a deployment in and out, attester registration, verifying enclave signatures, and what the store does and does not protect |
+| [TEE Operations Guide](docs/tee-operations.md) | Starting local and SEV-SNP enclaves, scaling a deployment in and out, attester registration, verifying enclave signatures and proofs, how the store is encrypted, choosing and pinning the KZG SRS, and what happens on concurrent syncs, database restores and cloned instances |
 
 ## RFCs
 

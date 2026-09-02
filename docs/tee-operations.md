@@ -162,9 +162,12 @@ signatures, manifest and source policy (including the `peer admission`
 list when the instance distributes its key), commitment signature,
 attestation (with the measurement read out of the verified document),
 registration, enclave key. The `--- Sync Commitment ---` block above it
-names the SRS the prover disclosed and, when it is the one the CLI loaded
-(`--srs`, section 7), whether every change's proof opens the root (the
-`PRF` column). Add `--require-production` to turn both into a gate
+shows the roots, the account's commitment `Sequence` (section 8), the SRS
+the prover disclosed and, when it is the one the CLI loaded (`--srs`,
+section 7), whether every change's proof opens the root (the `PRF`
+column) and how many `ADDED` changes proved their key absent before.
+Pass `--after <sequence>:<root>` from the previous run to check
+`Continuity`. Add `--require-production` to turn all of it into a gate
 (exit code 1 on any rejection); against the mock provider that gate fails
 by design (`provider is mock`, `all-zero sealing key`, development SRS).
 
@@ -447,9 +450,19 @@ Verification order, as the CLI does it and as a consumer should:
    change lifted from another consent, account or session fails here.
 4. **Commitment signature.** `verify_commitment_signature(consent_id,
    account_id, CommitmentFields { prev_commitment_root, commitment_root,
-   next_cursor, transaction_count, sync_timestamp_secs, rm_digest },
-   signature, enclave_pk)`. This is what binds the cursor progression,
-   the live count and the manifest to the session.
+   next_cursor, transaction_count, sync_timestamp_secs, rm_digest,
+   sequence }, signature, enclave_pk)`. This is what binds the cursor
+   progression, the live count, the manifest and the account's sequence
+   number to the session.
+4b. **Proofs.** Load the SRS the prover runs (`install_srs_from_spec`,
+   section 7) and confirm `check_srs_digest(manifest.srs_digest)`; then
+   for every change `verify_change_proof(commitment_root,
+   prev_commitment_root, ProofFields { change_type, id_hash,
+   content_hash, prev_proof, curr_proof })`: the post-mutation proof must
+   open `commitment_root` (to the content hash, or to absence for
+   `REMOVED`), and an `ADDED` change's pre-mutation proof must open
+   `prev_commitment_root` to absence (RFC-0010, RFC-0011). An `ADDED`
+   change without one cannot show the key was new.
 5. **Registration.** `verify_registration_trusted(RegistrationFields {
    enclave_public_key: <the commitment's>, measurements, platform_tcb,
    rm_digest: <recomputed>, attester_public_key, signature }, enclave_pk,
@@ -459,13 +472,21 @@ Verification order, as the CLI does it and as a consumer should:
    or manifest fails its signature.
 6. **Source policy.** `SourcePolicy::production().evaluate(manifest)`:
    provider is not `mock`, release build, production host and environment
-   for the provider, non-zero sealing key.
+   for the provider, non-zero sealing key, not the development SRS
+   (`forbid_dev_srs`; `accepted_srs_digests` pins the SRS further).
+7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
+   for the account and require the next commitment to carry
+   `sequence + 1` with that root as its `prev_commitment_root`
+   (RFC-0012). A different previous root with the next sequence is a
+   fork from an older cursor; a repeated or lower sequence is a replay or
+   a rollback; both are the prover's problem to explain, not yours to
+   accept.
 
 Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
-be cached per `(enclave_public_key, rm_digest)`; steps 3 and 4 run per
-payload. The library is `bdp-sync-validator`; the C FFI exposes
-`bdp_verify_change_signature` and `bdp_verify_commitment_signature` for
-non-Rust consumers.
+be cached per `(enclave_public_key, rm_digest)`; steps 3, 4, 4b and 7 run
+per payload. The library is `bdp-sync-validator`; the C FFI exposes
+`bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
+`bdp_verify_proof` for non-Rust consumers.
 
 What verification does **not** tell you: that the bank data itself is
 genuine. The commitment and signatures prove the attested code emitted

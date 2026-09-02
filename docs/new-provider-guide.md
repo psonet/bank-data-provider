@@ -621,6 +621,8 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("pending_index"),
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
+        NamespaceConfig::new("sync_heads"), // RFC-0012: per-account lease and sequence
+        NamespaceConfig::new("instances"),  // RFC-0012: instance heartbeat
     ]
 }
 
