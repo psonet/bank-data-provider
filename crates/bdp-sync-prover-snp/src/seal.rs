@@ -201,7 +201,7 @@ pub fn seal(
     let aad = aad(flags, enclave_type_id);
     let ciphertext = cipher
         .encrypt(
-            XNonce::from_slice(&nonce),
+            &XNonce::from(nonce),
             Payload {
                 msg: seed,
                 aad: &aad,
@@ -240,7 +240,7 @@ pub fn unseal(
     let cipher = cipher_for(sealer, flags)?;
     let plaintext = cipher
         .decrypt(
-            XNonce::from_slice(nonce),
+            &XNonce::from(<[u8; NONCE_LEN]>::try_from(nonce).expect("split at NONCE_LEN")),
             Payload {
                 msg: ciphertext,
                 aad: &aad(flags, enclave_type_id),
