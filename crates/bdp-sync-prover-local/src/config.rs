@@ -18,6 +18,7 @@
 //!     platform = "local"                   # "local" (software) | "snp" (AMD SEV-SNP)
 //!     sealing_key = "000102...1f"          # 64 hex chars = 32 bytes; local only
 //!     allow_insecure_sealing_key = false   # true only for development
+//!     deployment_registration_file = "/etc/bdp/registration.hex"  # optional
 //! }
 //! ```
 
@@ -139,6 +140,13 @@ pub struct TeeConfig {
     /// Stage 3) discloses that fact to every verifier.
     #[serde(default)]
     pub allow_insecure_sealing_key: bool,
+
+    /// Path of the hex-encoded deployment registration the operator's
+    /// attester signed for this enclave (RFC-0008 Stage 5). Startup fails
+    /// if the file does not certify this enclave's key, measurement and
+    /// manifest digest. Absent means an unregistered deployment.
+    #[serde(default)]
+    pub deployment_registration_file: Option<String>,
 }
 
 impl Default for TeeConfig {
@@ -147,6 +155,7 @@ impl Default for TeeConfig {
             platform: TeePlatformKind::Local,
             sealing_key: default_sealing_key(),
             allow_insecure_sealing_key: false,
+            deployment_registration_file: None,
         }
     }
 }
@@ -161,6 +170,10 @@ impl fmt::Debug for TeeConfig {
             .field(
                 "allow_insecure_sealing_key",
                 &self.allow_insecure_sealing_key,
+            )
+            .field(
+                "deployment_registration_file",
+                &self.deployment_registration_file,
             )
             .finish()
     }

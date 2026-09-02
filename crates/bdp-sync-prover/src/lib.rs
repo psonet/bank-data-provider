@@ -22,6 +22,8 @@
 //!   context and the commitment payload (the cross-repo byte contract).
 //! - [`manifest`] — the attested runtime manifest (`RuntimeManifest`) whose
 //!   digest the IDENTITY report binds (design §4.5).
+//! - [`registration`] — the attester root's certification of the enclave
+//!   key (`DeploymentRegistration`, `AttesterKey`, design §2.2).
 //! - [`enclave`] — `EnclaveOperations` trait and `EnclaveError`.
 //! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`,
 //!   and the `ProvedChange` seam that lets a stage sit under the prover).
@@ -38,6 +40,7 @@ pub mod enclave;
 pub mod identity;
 pub mod manifest;
 pub mod prover;
+pub mod registration;
 pub mod signing;
 pub mod verification;
 
@@ -52,6 +55,10 @@ pub use identity::{
 };
 pub use manifest::{BuildProfile, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
 pub use prover::TransactionSyncProver;
+pub use registration::{
+    AttesterAddress, AttesterKey, DeploymentRegistration, RegistrationError, RegistrationPayload,
+    RegistrationSlot,
+};
 pub use signing::{ProvedChange, SignedChange};
 pub use verification::{
     EnclaveVerificationError, EnclaveVerificationPolicy, EnclaveVerifier, EnclaveVerifierRegistry,

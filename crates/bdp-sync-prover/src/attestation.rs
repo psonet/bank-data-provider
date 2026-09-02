@@ -12,6 +12,7 @@ use bdp_sync_commitment::BatchCommitment;
 use chrono::{DateTime, Utc};
 
 use crate::manifest::RuntimeManifest;
+use crate::registration::DeploymentRegistration;
 
 // ── TeePlatform ──────────────────────────────────────────────────────────
 
@@ -161,4 +162,8 @@ pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync>
     /// Ed25519 signature under [`crate::identity::SigningTag::SyncCommitment`]
     /// over the session context and [`crate::identity::CommitmentPayload`].
     pub commitment_signature: Vec<u8>,
+    /// The attester root's certification of `enclave_public_key`, if this
+    /// deployment is registered (design §2.2). `None` for an unregistered
+    /// deployment; verifiers decide whether that is acceptable.
+    pub deployment_registration: Option<DeploymentRegistration>,
 }

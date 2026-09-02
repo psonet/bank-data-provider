@@ -785,7 +785,9 @@ dependencies = [
  "bdp-metrics",
  "bdp-sync-commitment",
  "chrono",
+ "ed25519-dalek",
  "hex",
+ "rand_core 0.6.4",
  "sha2",
  "thiserror 2.0.18",
  "tokio",
@@ -1185,6 +1187,7 @@ name = "cli"
 version = "0.1.0"
 dependencies = [
  "bdp-grpc",
+ "bdp-sync-prover",
  "bdp-sync-validator",
  "chrono",
  "clap",

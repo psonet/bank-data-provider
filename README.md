@@ -249,7 +249,8 @@ ListTransactions(consent_id, account_id, start_timestamp, end_timestamp)
       ...
       SyncCommitment { next_cursor, commitment_root, prev_commitment_root,
                         transaction_count, attestation, enclave_public_key, sync_timestamp,
-                        rm_digest, commitment_signature, runtime_manifest }
+                        rm_digest, commitment_signature, runtime_manifest,
+                        deployment_registration }
 ```
 
 For subsequent syncs, the client passes `next_cursor` instead of

@@ -11,6 +11,7 @@
 //! SYNC_CHANGE     0x11   sig = Ed25519(DST ‖ 0x11 ‖ ctx ‖ change_payload)
 //! SETTLEMENT      0x12   sig = Ed25519(DST ‖ 0x12 ‖ handle_hash ‖ amount ‖ currency ‖ wwd)
 //! SYNC_COMMITMENT 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
+//! REGISTRATION    0x21   sig = Ed25519_attester(DST ‖ 0x21 ‖ registration_payload)
 //!
 //! ctx = SHA-256(consent_id) ‖ SHA-256(account_id)
 //! ```
@@ -61,6 +62,10 @@ pub enum SigningTag {
     Settlement = 0x12,
     /// The session-level signature over the `SyncCommitment`.
     SyncCommitment = 0x13,
+    /// The attester root's certification of an enclave key (design §2.2).
+    /// Signed by the **attester** key, not the enclave key; it shares the
+    /// tag space so no artefact of one key can be mistaken for the other's.
+    DeploymentRegistration = 0x21,
 }
 
 impl SigningTag {
@@ -211,6 +216,7 @@ mod tests {
         assert_eq!(SigningTag::SyncChange.as_byte(), 0x11);
         assert_eq!(SigningTag::Settlement.as_byte(), 0x12);
         assert_eq!(SigningTag::SyncCommitment.as_byte(), 0x13);
+        assert_eq!(SigningTag::DeploymentRegistration.as_byte(), 0x21);
         assert_eq!(DOMAIN_SEPARATOR, b"bdp-enclave-v1");
     }
 

@@ -26,8 +26,10 @@ use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
-use bdp_sync_prover::{BuildProfile, EnclaveOperations, RuntimeManifest, TransactionSyncProver};
-use bdp_sync_prover_local::build_enclave;
+use bdp_sync_prover::{
+    BuildProfile, EnclaveOperations, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
+};
+use bdp_sync_prover_local::{build_enclave, install_configured_registration};
 use clap::Parser;
 use hocon::HoconLoader;
 use sqlx::postgres::PgPoolOptions;
@@ -168,19 +170,35 @@ async fn run_server<CS, SS, SSS>(
         build_enclave(&config.tee, runtime_manifest)
             .expect("Failed to create enclave from `tee` config"),
     );
+    // The identity request an operator signs with `attester sign` (design
+    // §10.3 step 3): everything the registration must cover.
     info!(
         platform = ?enclave.identity_report().platform,
         enclave_type = %enclave.enclave_type(),
         enclave_public_key = %hex::encode(enclave.public_key()),
+        measurement = %hex::encode(&enclave.identity_report().measurement),
         rm_digest = %hex::encode(enclave.rm_digest()),
         runtime_manifest = ?enclave.runtime_manifest(),
-        "Local enclave ready",
+        "Enclave ready — identity request",
     );
-    let prover = Arc::new(TransactionSyncProver::new(
-        fingerprinter,
-        enclave,
-        Arc::clone(&metrics),
-    ));
+
+    // The attester's certification of this enclave key, if the operator has
+    // issued one. A registration that does not certify this exact enclave
+    // stops the process (design threat A7).
+    let registration = RegistrationSlot::empty();
+    match install_configured_registration(&config.tee, enclave.as_ref(), &registration)
+        .expect("Failed to install `tee.deployment_registration_file`")
+    {
+        Some(attester) => info!(%attester, "Deployment registered under attester"),
+        None => warn!(
+            "Deployment is unregistered: no tee.deployment_registration_file; \
+             consumers that require a known operator will reject this stream"
+        ),
+    }
+    let prover = Arc::new(
+        TransactionSyncProver::new(fingerprinter, enclave, Arc::clone(&metrics))
+            .with_registration(registration),
+    );
     let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
         consent_service.clone(),
         prover,

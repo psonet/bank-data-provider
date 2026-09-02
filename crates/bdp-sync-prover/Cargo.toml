@@ -10,8 +10,10 @@ bdp-integration.workspace = true
 bdp-metrics.workspace = true
 bdp-sync-commitment.workspace = true
 
-# Cryptography — hashing
+# Cryptography — hashing, attester-root Ed25519 (deployment registration)
 sha2.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
 
 # Date/time
 chrono.workspace = true

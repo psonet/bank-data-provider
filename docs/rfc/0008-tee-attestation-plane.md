@@ -188,7 +188,7 @@ reviewer can run to see the stage working.
   profile runs through the same policy engine so the CLI's `--policy`
   file works today.
 
-### Stage 5 — Attester certification of the enclave key (§2.2, A7, OQ-M3)
+### Stage 5 — Attester certification of the enclave key (§2.2, A7, OQ-M3) — *implemented*
 
 - `DeploymentRegistration { enclave_pk, measurement_set, platform_tcb,
   rm_digest, attester_pk, signature }` signed offline by the operator's
@@ -204,6 +204,25 @@ reviewer can run to see the stage working.
 - **Milestone**: CLI `--trusted-attester` accepts a correctly certified
   mock deployment and rejects one whose enclave key was rotated without
   re-signing.
+
+### Follow-ups the stack leaves open
+
+- **Runtime registration for per-boot keys.** The SEV-SNP profile
+  generates a fresh enclave key every boot, so a registration written to
+  disk before boot cannot certify it. The `RegistrationSlot` the prover
+  discloses from is shared and installable after boot; what is missing is
+  the management endpoint pair (`GET /tee/identity` to export the identity
+  request, `PUT /tee/registration` to install the attester's answer) and
+  the operator tooling around it. Until then SNP deployments run
+  unregistered and the Local profile is the one that can be registered
+  from `tee.deployment_registration_file`.
+- **Trusted-attester registry.** The CLI takes trusted attester addresses
+  as flags; the design's home for them is the L2 registry (§10.3), which
+  is outside this RFC.
+- **SNP on hardware.** The device path (`/dev/sev-guest`) is compiled on
+  Linux but has not been exercised on an SEV-SNP guest; the first boot
+  should be done against the CLI with `--accept-measurement` set to the
+  published measurement.
 
 ## Wire Compatibility
 

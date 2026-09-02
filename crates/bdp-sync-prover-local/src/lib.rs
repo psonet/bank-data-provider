@@ -59,6 +59,9 @@ use bdp_sync_prover::attestation::{AttestationReport, EnclaveType, PolicyFlags, 
 use bdp_sync_prover::enclave::{EnclaveError, EnclaveOperations};
 use bdp_sync_prover::identity::identity_report_data;
 use bdp_sync_prover::manifest::RuntimeManifest;
+use bdp_sync_prover::registration::{
+    AttesterAddress, DeploymentRegistration, RegistrationError, RegistrationSlot,
+};
 
 pub mod config;
 
@@ -99,6 +102,35 @@ pub enum LocalEnclaveError {
         "tee.platform = \"snp\" requires a Linux SEV-SNP guest; this binary was built for {0}"
     )]
     SnpUnsupported(&'static str),
+    /// `deployment_registration_file` could not be read.
+    #[error("cannot read tee.deployment_registration_file {path}: {reason}")]
+    RegistrationFile { path: String, reason: String },
+    /// The configured registration does not certify this enclave.
+    #[error("tee.deployment_registration_file: {0}")]
+    Registration(#[from] RegistrationError),
+}
+
+/// Load the registration named by `tee.deployment_registration_file`, if
+/// any, and install it in `slot` after checking it certifies `enclave`.
+///
+/// Returns the attester address when a registration was installed. A
+/// registration for another key, measurement or manifest is a startup
+/// failure: serving under a stale certificate would be the silent
+/// re-genesis of design threat A7.
+pub fn install_configured_registration(
+    config: &TeeConfig,
+    enclave: &dyn EnclaveOperations,
+    slot: &RegistrationSlot,
+) -> Result<Option<AttesterAddress>, LocalEnclaveError> {
+    let Some(path) = &config.deployment_registration_file else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| LocalEnclaveError::RegistrationFile {
+        path: path.clone(),
+        reason: e.to_string(),
+    })?;
+    let registration = DeploymentRegistration::from_hex(&text)?;
+    Ok(Some(slot.install(registration, enclave)?))
 }
 
 // ── Enclave selection ────────────────────────────────────────────────────
@@ -547,6 +579,68 @@ mod tests {
             ..local
         };
         assert!(build_enclave(&snp, manifest()).is_err());
+    }
+
+    #[test]
+    fn test_install_configured_registration() {
+        use bdp_sync_prover::registration::{AttesterKey, RegistrationPayload};
+
+        let cfg = TeeConfig {
+            sealing_key: "ab".repeat(32),
+            ..TeeConfig::default()
+        };
+        let enclave = LocalEnclave::from_config(&cfg, manifest()).expect("enclave");
+        let slot = RegistrationSlot::empty();
+
+        // No file configured: unregistered, not an error.
+        assert_eq!(
+            install_configured_registration(&cfg, &enclave, &slot).expect("ok"),
+            None
+        );
+        assert!(slot.current().is_none());
+
+        // A registration that certifies this enclave installs.
+        let attester = AttesterKey::from_seed([5; 32]);
+        let reg = attester.sign(RegistrationPayload {
+            enclave_public_key: enclave.public_key(),
+            measurements: vec![enclave.identity_report().measurement.clone()],
+            platform_tcb: vec![],
+            rm_digest: *enclave.rm_digest(),
+            attester_public_key: [0; 32],
+        });
+        let dir = std::env::temp_dir().join(format!("bdp-reg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("registration.hex");
+        std::fs::write(&path, reg.to_hex()).expect("write");
+        let cfg_with = TeeConfig {
+            deployment_registration_file: Some(path.to_string_lossy().into_owned()),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            install_configured_registration(&cfg_with, &enclave, &slot).expect("installs"),
+            Some(attester.address())
+        );
+        assert_eq!(slot.current(), Some(reg));
+
+        // A registration for a different manifest is a startup failure.
+        let other = LocalEnclave::from_config(&cfg, other_manifest()).expect("enclave");
+        assert!(matches!(
+            install_configured_registration(&cfg_with, &other, &RegistrationSlot::empty()),
+            Err(LocalEnclaveError::Registration(
+                RegistrationError::ManifestMismatch { .. }
+            ))
+        ));
+
+        // A missing file is a startup failure too.
+        let missing = TeeConfig {
+            deployment_registration_file: Some(dir.join("nope.hex").to_string_lossy().into_owned()),
+            ..cfg
+        };
+        assert!(matches!(
+            install_configured_registration(&missing, &enclave, &slot),
+            Err(LocalEnclaveError::RegistrationFile { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

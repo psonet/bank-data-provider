@@ -9,8 +9,9 @@
 //! 2. **The commitment signature** — on the final batch, the session-level
 //!    facts (roots, cursor, count, timestamp, manifest digest) are signed
 //!    under [`SigningTag::SyncCommitment`].
-//! 3. **The boot identity** — the enclave's one-per-boot IDENTITY report
-//!    and the manifest digest it binds are attached to the summary.
+//! 3. **The boot identity** — the enclave's one-per-boot IDENTITY report,
+//!    the manifest it binds, and the deployment registration (if the
+//!    attester has certified this enclave) are attached to the summary.
 //!
 //! The prover is a separate pipeline stage so that commitment proof
 //! generation (pure crypto, no hardware dependency) stays decoupled from
@@ -34,6 +35,7 @@ use crate::identity::{
     change_signing_message, commitment_signing_message, CommitmentPayload, SessionContext,
     SigningTag,
 };
+use crate::registration::RegistrationSlot;
 use crate::signing::{signing_payload, ProvedChange, SignedChange};
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
@@ -56,15 +58,27 @@ pub struct TransactionSyncProver<B, E> {
     inner: Arc<B>,
     enclave: Arc<E>,
     metrics: Arc<Metrics>,
+    registration: RegistrationSlot,
 }
 
 impl<B, E> TransactionSyncProver<B, E> {
+    /// A prover for an unregistered deployment; see
+    /// [`Self::with_registration`].
     pub fn new(inner: Arc<B>, enclave: Arc<E>, metrics: Arc<Metrics>) -> Self {
         Self {
             inner,
             enclave,
             metrics,
+            registration: RegistrationSlot::empty(),
         }
+    }
+
+    /// Disclose the deployment registration held in `slot` with every
+    /// commitment (design §2.2). The slot is shared, so a registration
+    /// installed after boot is picked up by the next sync.
+    pub fn with_registration(mut self, slot: RegistrationSlot) -> Self {
+        self.registration = slot;
+        self
     }
 }
 
@@ -159,6 +173,7 @@ where
 
                 let attestation = self.enclave.identity_report().clone();
                 let runtime_manifest = self.enclave.runtime_manifest().clone();
+                let deployment_registration = self.registration.current();
 
                 info!(
                     consent_id,
@@ -178,6 +193,7 @@ where
                     rm_digest,
                     sync_timestamp,
                     commitment_signature,
+                    deployment_registration,
                 };
 
                 Ok(ChangeBatch {
@@ -522,6 +538,55 @@ mod tests {
         // Verify inner commitment data is preserved
         assert_eq!(summary.batch.next_cursor, "cursor-out");
         assert_eq!(summary.batch.transaction_count, 1);
+        assert!(summary.deployment_registration.is_none());
+    }
+
+    /// A registration installed in the shared slot is disclosed with the
+    /// commitment, and the slot refuses one that certifies another enclave.
+    #[tokio::test]
+    async fn test_finished_discloses_installed_registration() {
+        use crate::registration::{AttesterKey, RegistrationError, RegistrationPayload};
+
+        let enclave = Arc::new(MockEnclave::new());
+        let slot = RegistrationSlot::empty();
+        let attester = AttesterKey::from_seed([3; 32]);
+        let payload = RegistrationPayload {
+            enclave_public_key: enclave.public_key(),
+            measurements: vec![enclave.identity.measurement.clone()],
+            platform_tcb: vec![],
+            rm_digest: *enclave.rm_digest(),
+            attester_public_key: [0; 32],
+        };
+        let foreign = attester.sign(RegistrationPayload {
+            enclave_public_key: [0x99; 32],
+            ..payload.clone()
+        });
+        assert!(matches!(
+            slot.install(foreign, enclave.as_ref()),
+            Err(RegistrationError::EnclaveKeyMismatch { .. })
+        ));
+        let address = slot
+            .install(attester.sign(payload), enclave.as_ref())
+            .expect("certifies this enclave");
+        assert_eq!(address, attester.address());
+
+        let mock_inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(finished_batch(vec![], vec![0x11; 48]))),
+        });
+        let prover = TransactionSyncProver::new(mock_inner, enclave, Arc::new(Metrics::new()))
+            .with_registration(slot.clone());
+        let result = prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await
+            .expect("load_changes should succeed");
+        let BatchLoadingState::Finished(summary) = result.state else {
+            panic!("expected Finished state");
+        };
+        let disclosed = summary
+            .deployment_registration
+            .expect("registration disclosed");
+        assert_eq!(disclosed.attester_address(), attester.address());
+        assert_eq!(Some(disclosed), slot.current());
     }
 
     #[tokio::test]

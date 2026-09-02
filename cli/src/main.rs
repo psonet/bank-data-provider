@@ -48,9 +48,9 @@ use pilota::pb::well_known_types::any::Any;
 // Verification
 use bdp_sync_validator::{
     compute_content_hash, compute_id_hash, verify_change_signature, verify_commitment_signature,
-    verify_identity_binding, verify_local_attestation, verify_manifest_digest,
-    verify_snp_attestation, AttestationPolicy, ChangeFields, CommitmentFields, ManifestFields,
-    SnpRoots, SourcePolicy,
+    verify_identity_binding, verify_local_attestation, verify_manifest_digest, verify_registration,
+    verify_registration_trusted, verify_snp_attestation, AttestationPolicy, AttesterAddress,
+    ChangeFields, CommitmentFields, ManifestFields, RegistrationFields, SnpRoots, SourcePolicy,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -82,6 +82,52 @@ enum Command {
     Transaction {
         #[command(subcommand)]
         action: TransactionAction,
+    },
+    /// Operator attester key: certify an enclave's identity (RFC-0008 §2.2)
+    Attester {
+        #[command(subcommand)]
+        action: AttesterAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AttesterAction {
+    /// Generate an attester root key. Writes the 32-byte seed as hex to
+    /// `--out`; prints the public key and attester address.
+    Keygen {
+        /// Where to write the seed (keep it in operator custody, never in
+        /// an enclave).
+        #[arg(long)]
+        out: String,
+    },
+    /// Sign a deployment registration for an enclave's identity request
+    /// (the `enclave_public_key`, `measurement` and `rm_digest` a server logs
+    /// at startup).
+    Sign {
+        /// Attester seed file from `keygen`.
+        #[arg(long)]
+        key: String,
+        /// The enclave's Ed25519 public key, hex.
+        #[arg(long = "enclave-pk", value_name = "HEX")]
+        enclave_pk: String,
+        /// Accepted launch measurement, hex (repeatable for rolling upgrades).
+        #[arg(long, value_name = "HEX", required = true)]
+        measurement: Vec<String>,
+        /// The runtime-manifest digest the enclave booted with, hex.
+        #[arg(long = "rm-digest", value_name = "HEX")]
+        rm_digest: String,
+        /// TCB component recorded at registration, `name=version` (repeatable).
+        #[arg(long = "tcb", value_name = "NAME=VER")]
+        tcb: Vec<String>,
+        /// Where to write the hex registration (`tee.deployment_registration_file`).
+        #[arg(long)]
+        out: String,
+    },
+    /// Decode and check a registration file.
+    Show {
+        /// Registration hex file.
+        #[arg(long)]
+        registration: String,
     },
 }
 
@@ -180,6 +226,10 @@ enum TransactionAction {
         /// `snp=21`, `microcode=209`. SEV-SNP only.
         #[arg(long = "tcb-floor", value_name = "NAME=VER")]
         tcb_floor: Vec<String>,
+        /// Trusted operator (attester address, hex; repeatable). With any
+        /// given, the stream must carry a registration by one of them.
+        #[arg(long = "trusted-attester", value_name = "ADDRESS")]
+        trusted_attester: Vec<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -202,6 +252,9 @@ enum TransactionAction {
         /// Minimum TCB component version, `name=version` (repeatable).
         #[arg(long = "tcb-floor", value_name = "NAME=VER")]
         tcb_floor: Vec<String>,
+        /// Trusted operator (attester address, hex; repeatable).
+        #[arg(long = "trusted-attester", value_name = "ADDRESS")]
+        trusted_attester: Vec<String>,
     },
 }
 
@@ -268,6 +321,121 @@ async fn main() {
         Command::Consent { action } => handle_consent(cli.addr, action).await,
         Command::Account { action } => handle_account(cli.addr, action).await,
         Command::Transaction { action } => handle_transaction(cli.addr, action).await,
+        Command::Attester { action } => handle_attester(action),
+    }
+}
+
+fn decode_hex32(what: &str, text: &str) -> [u8; 32] {
+    let bytes = hex::decode(text.trim()).unwrap_or_else(|e| {
+        eprintln!("{what}: invalid hex: {e}");
+        std::process::exit(2);
+    });
+    bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
+        eprintln!("{what}: expected 32 bytes, got {}", v.len());
+        std::process::exit(2);
+    })
+}
+
+fn handle_attester(action: AttesterAction) {
+    use bdp_sync_prover::attestation::TcbComponent;
+    use bdp_sync_prover::{AttesterKey, DeploymentRegistration, RegistrationPayload};
+
+    match action {
+        AttesterAction::Keygen { out } => {
+            let key = AttesterKey::generate();
+            if let Err(e) = std::fs::write(&out, hex::encode(key.seed())) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!("Attester seed written to {out} (secret — operator custody only)");
+            eprintln!("  Public key:       {}", hex::encode(key.public_key()));
+            eprintln!("  Attester address: {}", key.address());
+        }
+        AttesterAction::Sign {
+            key,
+            enclave_pk,
+            measurement,
+            rm_digest,
+            tcb,
+            out,
+        } => {
+            let seed_hex = std::fs::read_to_string(&key).unwrap_or_else(|e| {
+                eprintln!("cannot read {key}: {e}");
+                std::process::exit(1);
+            });
+            let attester = AttesterKey::from_seed(decode_hex32("attester seed", &seed_hex));
+            let measurements = measurement
+                .iter()
+                .map(|m| {
+                    hex::decode(m).unwrap_or_else(|e| {
+                        eprintln!("--measurement {m}: invalid hex: {e}");
+                        std::process::exit(2);
+                    })
+                })
+                .collect();
+            let platform_tcb = tcb
+                .iter()
+                .map(|t| {
+                    let Some((name, ver)) = t.split_once('=') else {
+                        eprintln!("--tcb {t}: expected name=version");
+                        std::process::exit(2);
+                    };
+                    TcbComponent {
+                        name: name.to_string(),
+                        version: ver.parse().unwrap_or_else(|e| {
+                            eprintln!("--tcb {t}: {e}");
+                            std::process::exit(2);
+                        }),
+                    }
+                })
+                .collect();
+            let registration = attester.sign(RegistrationPayload {
+                enclave_public_key: decode_hex32("--enclave-pk", &enclave_pk),
+                measurements,
+                platform_tcb,
+                rm_digest: decode_hex32("--rm-digest", &rm_digest),
+                attester_public_key: [0; 32],
+            });
+            if let Err(e) = std::fs::write(&out, registration.to_hex()) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!("Registration written to {out}");
+            eprintln!("  Attester address: {}", registration.attester_address());
+            eprintln!("  Enclave key:      {enclave_pk}");
+        }
+        AttesterAction::Show { registration } => {
+            let text = std::fs::read_to_string(&registration).unwrap_or_else(|e| {
+                eprintln!("cannot read {registration}: {e}");
+                std::process::exit(1);
+            });
+            let reg = DeploymentRegistration::from_hex(&text).unwrap_or_else(|e| {
+                eprintln!("{registration}: {e}");
+                std::process::exit(1);
+            });
+            let sig = match reg.verify_signature() {
+                Ok(()) => "valid \u{2713}".to_string(),
+                Err(e) => format!("INVALID \u{2717} ({e})"),
+            };
+            eprintln!("Deployment registration");
+            eprintln!("  Attester address: {}", reg.attester_address());
+            eprintln!(
+                "  Attester key:     {}",
+                hex::encode(reg.payload.attester_public_key)
+            );
+            eprintln!("  Signature:        {sig}");
+            eprintln!(
+                "  Enclave key:      {}",
+                hex::encode(reg.payload.enclave_public_key)
+            );
+            eprintln!("  rm_digest:        {}", hex::encode(reg.payload.rm_digest));
+            for m in &reg.payload.measurements {
+                eprintln!("  Measurement:      {}", hex::encode(m));
+            }
+            for c in &reg.payload.platform_tcb {
+                eprintln!("  TCB:              {}={}", c.name, c.version);
+            }
+        }
     }
 }
 
@@ -549,47 +717,68 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             .address(volo::net::Address::from(addr))
             .build();
 
-    let (consent_id, account_id, end, after, require_production, accept_measurement, tcb_floor) =
-        match action {
-            TransactionAction::Load {
-                consent,
-                account,
-                start,
-                end,
-                require_production,
-                accept_measurement,
-                tcb_floor,
-            } => (
-                consent,
-                account,
-                end,
-                After::StartTimestamp(Timestamp {
-                    seconds: start,
-                    nanos: 0,
-                    ..Default::default()
-                }),
-                require_production,
-                accept_measurement,
-                tcb_floor,
-            ),
-            TransactionAction::Continue {
-                consent,
-                account,
-                end,
-                cursor,
-                require_production,
-                accept_measurement,
-                tcb_floor,
-            } => (
-                consent,
-                account,
-                end,
-                After::Cursor(cursor.into()),
-                require_production,
-                accept_measurement,
-                tcb_floor,
-            ),
-        };
+    let (
+        consent_id,
+        account_id,
+        end,
+        after,
+        require_production,
+        accept_measurement,
+        tcb_floor,
+        trusted_attester,
+    ) = match action {
+        TransactionAction::Load {
+            consent,
+            account,
+            start,
+            end,
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            trusted_attester,
+        } => (
+            consent,
+            account,
+            end,
+            After::StartTimestamp(Timestamp {
+                seconds: start,
+                nanos: 0,
+                ..Default::default()
+            }),
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            trusted_attester,
+        ),
+        TransactionAction::Continue {
+            consent,
+            account,
+            end,
+            cursor,
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            trusted_attester,
+        } => (
+            consent,
+            account,
+            end,
+            After::Cursor(cursor.into()),
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            trusted_attester,
+        ),
+    };
+    let trusted_attesters: Vec<AttesterAddress> = trusted_attester
+        .iter()
+        .map(|a| {
+            AttesterAddress::parse(a).unwrap_or_else(|e| {
+                eprintln!("--trusted-attester {a}: {e}");
+                std::process::exit(2);
+            })
+        })
+        .collect();
     let policy = match attestation_policy(require_production, &accept_measurement, &tcb_floor) {
         Ok(p) => p,
         Err(e) => {
@@ -672,6 +861,29 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         }
     }
     let mut runtime_manifest: Option<DisclosedManifest> = None;
+
+    /// The disclosed deployment registration, owned.
+    struct DisclosedRegistration {
+        enclave_public_key: [u8; 32],
+        measurements: Vec<Vec<u8>>,
+        platform_tcb: Vec<(String, u32)>,
+        rm_digest: [u8; 32],
+        attester_public_key: [u8; 32],
+        signature: Vec<u8>,
+    }
+    impl DisclosedRegistration {
+        fn fields(&self) -> RegistrationFields<'_> {
+            RegistrationFields {
+                enclave_public_key: &self.enclave_public_key,
+                measurements: &self.measurements,
+                platform_tcb: &self.platform_tcb,
+                rm_digest: &self.rm_digest,
+                attester_public_key: &self.attester_public_key,
+                signature: &self.signature,
+            }
+        }
+    }
+    let mut deployment_registration: Option<DisclosedRegistration> = None;
     let mut attestation_report: Option<Vec<u8>> = None;
     let mut attestation_measurement: Option<Vec<u8>> = None;
     let mut attestation_cert_chain: Vec<Vec<u8>> = Vec::new();
@@ -869,6 +1081,24 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         commitment_signature = Some(cs);
                     }
                     sync_timestamp_secs = commitment.sync_timestamp.as_ref().map(|t| t.seconds);
+                    deployment_registration =
+                        commitment.deployment_registration.as_ref().and_then(|r| {
+                            let pk: [u8; 32] = r.enclave_public_key.as_ref().try_into().ok()?;
+                            let apk: [u8; 32] = r.attester_public_key.as_ref().try_into().ok()?;
+                            let rm: [u8; 32] = r.rm_digest.as_ref().try_into().ok()?;
+                            Some(DisclosedRegistration {
+                                enclave_public_key: pk,
+                                measurements: r.measurements.iter().map(|m| m.to_vec()).collect(),
+                                platform_tcb: r
+                                    .platform_tcb
+                                    .iter()
+                                    .map(|c| (c.name.to_string(), c.version))
+                                    .collect(),
+                                rm_digest: rm,
+                                attester_public_key: apk,
+                                signature: r.signature.to_vec(),
+                            })
+                        });
                     runtime_manifest =
                         commitment
                             .runtime_manifest
@@ -1072,63 +1302,94 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             eprintln!("  Identity:       not available");
         }
 
-        // Runtime manifest: recompute the digest, then apply the source policy.
-        match (&runtime_manifest, &rm_digest) {
-            (Some(m), Some(rm)) => {
-                let fields = m.fields();
-                match verify_manifest_digest(&fields, rm) {
-                    Ok(()) => eprintln!(
-                        "  Manifest:       disclosed manifest matches bound digest \u{2713}"
-                    ),
-                    Err(e) => {
-                        eprintln!("  Manifest:       FAILED \u{2717} ({e})");
-                        source_policy_failed = true;
-                    }
-                }
-                eprintln!(
-                    "    provider={} build={} base_url={} env={} scheme={} credential={} zero_key={}",
-                    m.provider,
-                    m.build_profile,
-                    if m.effective_base_url.is_empty() {
-                        "-"
-                    } else {
-                        &m.effective_base_url
-                    },
-                    m.provider_environment,
-                    m.bank_identifier_scheme,
-                    if m.credential_id.is_empty() {
-                        "-"
-                    } else {
-                        &m.credential_id
-                    },
-                    m.sealing_key_is_zero,
-                );
-                let policy = if require_production {
-                    SourcePolicy::production()
+        // Deployment registration: which operator stands behind this enclave.
+        if let (Some(reg), Some(pk), Some(meas), Some(rm)) = (
+            &deployment_registration,
+            &enclave_public_key,
+            &attestation_measurement,
+            &rm_digest,
+        ) {
+            {
+                let fields = reg.fields();
+                let result = if trusted_attesters.is_empty() {
+                    verify_registration(&fields, pk, meas, rm)
                 } else {
-                    SourcePolicy::permissive()
+                    verify_registration_trusted(&fields, pk, meas, rm, &trusted_attesters)
                 };
-                match policy.evaluate(&fields) {
-                    Ok(()) if require_production => {
-                        eprintln!("  Source policy:  production \u{2713}")
-                    }
-                    Ok(()) => eprintln!(
-                        "  Source policy:  permissive (pass --require-production to enforce)"
+                match result {
+                    Ok(address) if trusted_attesters.is_empty() => eprintln!(
+                        "  Registration:   certified by attester {address} \u{2713} (pass --trusted-attester to require one)"
                     ),
-                    Err(violations) => {
+                    Ok(address) => {
+                        eprintln!("  Registration:   certified by trusted attester {address} \u{2713}")
+                    }
+                    Err(e) => {
+                        eprintln!("  Registration:   REJECTED \u{2717} ({e})");
                         source_policy_failed = true;
-                        eprintln!("  Source policy:  REJECTED \u{2717}");
-                        for v in violations {
-                            eprintln!("    - {v}");
-                        }
                     }
                 }
             }
-            _ => {
-                eprintln!("  Manifest:       not disclosed");
-                if require_production {
+        } else {
+            eprintln!("  Registration:   none (unregistered deployment)");
+            if !trusted_attesters.is_empty() || require_production {
+                source_policy_failed = true;
+            }
+        }
+
+        // Runtime manifest: recompute the digest, then apply the source policy.
+        if let (Some(m), Some(rm)) = (&runtime_manifest, &rm_digest) {
+            let fields = m.fields();
+            match verify_manifest_digest(&fields, rm) {
+                Ok(()) => {
+                    eprintln!("  Manifest:       disclosed manifest matches bound digest \u{2713}")
+                }
+                Err(e) => {
+                    eprintln!("  Manifest:       FAILED \u{2717} ({e})");
                     source_policy_failed = true;
                 }
+            }
+            eprintln!(
+                "    provider={} build={} base_url={} env={} scheme={} credential={} zero_key={}",
+                m.provider,
+                m.build_profile,
+                if m.effective_base_url.is_empty() {
+                    "-"
+                } else {
+                    &m.effective_base_url
+                },
+                m.provider_environment,
+                m.bank_identifier_scheme,
+                if m.credential_id.is_empty() {
+                    "-"
+                } else {
+                    &m.credential_id
+                },
+                m.sealing_key_is_zero,
+            );
+            let policy = if require_production {
+                SourcePolicy::production()
+            } else {
+                SourcePolicy::permissive()
+            };
+            match policy.evaluate(&fields) {
+                Ok(()) if require_production => {
+                    eprintln!("  Source policy:  production \u{2713}")
+                }
+                Ok(()) => {
+                    eprintln!("  Source policy:  permissive (pass --require-production to enforce)")
+                }
+                Err(violations) => {
+                    source_policy_failed = true;
+                    eprintln!("  Source policy:  REJECTED \u{2717}");
+                    for v in violations {
+                        eprintln!("    - {v}");
+                    }
+                }
+            }
+        } else {
+            eprintln!("  Manifest:       not disclosed");
+            if require_production {
+                source_policy_failed = true;
             }
         }
 

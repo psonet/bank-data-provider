@@ -15,9 +15,10 @@ use pilota::Bytes;
 use crate::error;
 use crate::google::protobuf::Timestamp;
 use crate::net::pso::sra::provider::attestation::v1::{
-    AttestationReport as ProtoAttestationReport, PolicyFlags as ProtoPolicyFlags,
-    RuntimeManifest as ProtoRuntimeManifest, TcbComponent as ProtoTcbComponent,
-    TeePlatform as ProtoTeePlatform,
+    AttestationReport as ProtoAttestationReport,
+    DeploymentRegistration as ProtoDeploymentRegistration, PolicyFlags as ProtoPolicyFlags,
+    RegisteredTcbComponent as ProtoRegisteredTcbComponent, RuntimeManifest as ProtoRuntimeManifest,
+    TcbComponent as ProtoTcbComponent, TeePlatform as ProtoTeePlatform,
 };
 use crate::net::pso::sra::provider::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
@@ -387,6 +388,35 @@ where
                             credential_id: summary.runtime_manifest.credential_id.into(),
                             sealing_key_is_zero: summary.runtime_manifest.sealing_key_is_zero,
                             _unknown_fields: Default::default(),
+                        }),
+                        deployment_registration: summary.deployment_registration.map(|reg| {
+                            ProtoDeploymentRegistration {
+                                enclave_public_key: reg.payload.enclave_public_key.to_vec().into(),
+                                measurements: reg
+                                    .payload
+                                    .measurements
+                                    .into_iter()
+                                    .map(Bytes::from)
+                                    .collect(),
+                                platform_tcb: reg
+                                    .payload
+                                    .platform_tcb
+                                    .into_iter()
+                                    .map(|c| ProtoRegisteredTcbComponent {
+                                        name: c.name.into(),
+                                        version: c.version,
+                                        _unknown_fields: Default::default(),
+                                    })
+                                    .collect(),
+                                rm_digest: reg.payload.rm_digest.to_vec().into(),
+                                attester_public_key: reg
+                                    .payload
+                                    .attester_public_key
+                                    .to_vec()
+                                    .into(),
+                                signature: reg.signature.into(),
+                                _unknown_fields: Default::default(),
+                            }
                         }),
                         _unknown_fields: Default::default(),
                     };
