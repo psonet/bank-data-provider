@@ -30,7 +30,7 @@ use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
-use bdp_sync_prover::TransactionSyncProver;
+use bdp_sync_prover::{EnclaveOperations, TransactionSyncProver};
 use bdp_sync_prover_local::LocalEnclave;
 use clap::Parser;
 use hocon::HoconLoader;
@@ -148,8 +148,17 @@ async fn run_server<CS, SSS>(
         Arc::clone(&metrics),
     ));
 
-    let sealing_key = config.tee.parse_sealing_key();
-    let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));
+    // The enclave applies the operator's sealing-key policy: the all-zero
+    // placeholder is refused unless `tee.allow_insecure_sealing_key` is set.
+    let enclave = Arc::new(
+        LocalEnclave::from_config(&config.tee)
+            .expect("Failed to create local enclave from `tee` config"),
+    );
+    info!(
+        enclave_type = %enclave.enclave_type(),
+        enclave_public_key = %hex::encode(enclave.public_key()),
+        "Local enclave ready",
+    );
     let prover = Arc::new(TransactionSyncProver::new(
         fingerprinter,
         enclave,
@@ -291,7 +300,7 @@ async fn main() {
 
     info!(
         commitment_retention_days = config.commitment.retention_days,
-        tee_sealing_key_prefix = %&config.tee.sealing_key[..8],
+        tee_allow_insecure_sealing_key = config.tee.allow_insecure_sealing_key,
         "Commitment and TEE configured",
     );
 

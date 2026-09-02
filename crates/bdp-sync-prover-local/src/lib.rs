@@ -9,7 +9,7 @@
 //! # Key derivation
 //!
 //! All keys are derived deterministically from a 32-byte *sealing key*
-//! via HKDF-SHA256:
+//! ([`SealingKey`], parsed from the shared [`TeeConfig`]) via HKDF-SHA256:
 //!
 //! - **Ed25519 signing key** — used for per-change signatures.
 //!   Derived with info `b"bdp-enclave-ed25519-v1"`.
@@ -33,6 +33,14 @@
 //! The payload is a CBOR map matching the Nitro attestation document
 //! schema: `module_id`, `digest`, `timestamp`, `pcrs`, `certificate`,
 //! `cabundle`, `public_key`, `user_data`, `nonce`.
+//!
+//! # Sealing-key policy (RFC-0008 Stage 1)
+//!
+//! The all-zero sealing key that ships in embedded defaults derives a
+//! world-known identity. [`LocalEnclave::new`] refuses it;
+//! [`LocalEnclave::new_insecure`] accepts it for development and tests;
+//! [`LocalEnclave::from_config`] applies the operator's
+//! `allow_insecure_sealing_key` choice.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,9 +49,42 @@ use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
 use sha2::{Digest, Sha256, Sha384};
+use tracing::warn;
 
 use bdp_sync_prover::attestation::{AttestationReport, EnclaveType, TeePlatform};
 use bdp_sync_prover::enclave::{EnclaveError, EnclaveOperations};
+
+pub mod config;
+
+pub use config::{SealingKey, TeeConfig, TeeConfigError, SEALING_KEY_LEN};
+
+// ── Constants ────────────────────────────────────────────────────────────
+
+/// Stable enclave type identifier (the crate name; rename = new type).
+pub const ENCLAVE_TYPE_ID: &str = "bdp-sync-prover-local";
+
+/// Enclave version reported in [`EnclaveType`] and folded into the
+/// measurement, so the two can never drift apart (design OQ-A3).
+pub const ENCLAVE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// HKDF info string for the Ed25519 signing key (REQ-SEC2).
+const HKDF_INFO_ED25519: &[u8] = b"bdp-enclave-ed25519-v1";
+
+/// HKDF info string for the P-384 attestation key (REQ-SEC2).
+const HKDF_INFO_P384: &[u8] = b"bdp-enclave-p384-attestation-v1";
+
+// ── LocalEnclaveError ────────────────────────────────────────────────────
+
+/// Errors from building a [`LocalEnclave`] out of configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalEnclaveError {
+    /// The `tee` section did not yield a usable sealing key.
+    #[error(transparent)]
+    Config(#[from] TeeConfigError),
+    /// Key derivation or enclave construction failed.
+    #[error(transparent)]
+    Enclave(#[from] EnclaveError),
+}
 
 // ── LocalEnclave ─────────────────────────────────────────────────────────
 
@@ -65,33 +106,82 @@ pub struct LocalEnclave {
 }
 
 impl LocalEnclave {
-    /// Create a new `LocalEnclave` from a deterministic sealing key.
+    /// Create a `LocalEnclave` from a sealing key, refusing the all-zero key.
     ///
     /// The sealing key simulates the TEE's per-measurement sealing key.
     /// All signing keys are derived from it deterministically via
     /// HKDF-SHA256, so the same sealing key always produces the same
-    /// enclave identity.
-    pub fn new(sealing_key: [u8; 32]) -> Result<Self, EnclaveError> {
-        let hk = Hkdf::<Sha256>::new(None, &sealing_key);
+    /// enclave identity. The all-zero key is refused with
+    /// [`EnclaveError::InsecureSealingKey`]; see [`Self::new_insecure`].
+    pub fn new(sealing_key: SealingKey) -> Result<Self, EnclaveError> {
+        if sealing_key.is_zero() {
+            return Err(EnclaveError::InsecureSealingKey);
+        }
+        Self::derive(sealing_key)
+    }
+
+    /// Create a `LocalEnclave` from a sealing key, accepting the all-zero key.
+    ///
+    /// Development and tests only: the resulting identity is derivable by
+    /// anyone. Production binaries reach this only through
+    /// [`Self::from_config`] with `allow_insecure_sealing_key = true`.
+    pub fn new_insecure(sealing_key: SealingKey) -> Result<Self, EnclaveError> {
+        if sealing_key.is_zero() {
+            warn!(
+                enclave_type = ENCLAVE_TYPE_ID,
+                "LocalEnclave built from the all-zero sealing key: enclave identity is world-known"
+            );
+        }
+        Self::derive(sealing_key)
+    }
+
+    /// Create a `LocalEnclave` from the `tee` configuration section.
+    ///
+    /// Applies the operator's zero-key policy: the all-zero key is
+    /// accepted only when `allow_insecure_sealing_key` is set.
+    pub fn from_config(config: &TeeConfig) -> Result<Self, LocalEnclaveError> {
+        let key = config.sealing_key()?;
+        let enclave = if config.allow_insecure_sealing_key {
+            Self::new_insecure(key)?
+        } else {
+            Self::new(key)?
+        };
+        Ok(enclave)
+    }
+
+    /// Measurement the enclave reports: `SHA-256("{id}-v{version}")`.
+    ///
+    /// A verifier without the binary recomputes this from the enclave type
+    /// carried in the report (`bdp-sync-validator` does exactly that).
+    pub fn expected_measurement() -> [u8; 32] {
+        Sha256::digest(Self::image_identifier().as_bytes()).into()
+    }
+
+    fn image_identifier() -> String {
+        format!("{ENCLAVE_TYPE_ID}-v{ENCLAVE_VERSION}")
+    }
+
+    fn derive(sealing_key: SealingKey) -> Result<Self, EnclaveError> {
+        let hk = Hkdf::<Sha256>::new(None, sealing_key.as_bytes());
 
         // Derive Ed25519 signing key (32-byte seed).
         let mut ed25519_seed = [0u8; 32];
-        hk.expand(b"bdp-enclave-ed25519-v1", &mut ed25519_seed)
+        hk.expand(HKDF_INFO_ED25519, &mut ed25519_seed)
             .map_err(|e| EnclaveError::KeyDerivation(e.to_string()))?;
         let signing_key = SigningKey::from_bytes(&ed25519_seed);
 
         // Derive P-384 attestation key (48-byte scalar).
         let mut p384_seed = [0u8; 48];
-        hk.expand(b"bdp-enclave-p384-attestation-v1", &mut p384_seed)
+        hk.expand(HKDF_INFO_P384, &mut p384_seed)
             .map_err(|e| EnclaveError::KeyDerivation(e.to_string()))?;
         let attestation_key = P384SigningKey::from_slice(&p384_seed)
             .map_err(|e| EnclaveError::KeyDerivation(format!("P-384 key: {e}")))?;
 
-        // Measurement: SHA-256 of a fixed "binary" identifier.
-        let measurement: [u8; 32] = Sha256::digest(b"bdp-sync-prover-local-v0.1.0").into();
+        // Measurement: SHA-256 of the versioned image identifier.
+        let measurement = Self::expected_measurement();
 
         // PCR0: SHA-384 of the same identifier (Nitro PCRs are 48 bytes).
-        let pcr0: [u8; 48] = Sha384::digest(b"bdp-sync-prover-local-v0.1.0").into();
+        let pcr0: [u8; 48] = Sha384::digest(Self::image_identifier().as_bytes()).into();
 
         Ok(Self {
             signing_key,
@@ -124,7 +214,7 @@ impl LocalEnclave {
         let doc = Value::Map(vec![
             (
                 Value::Text("module_id".into()),
-                Value::Text("bdp-sync-prover-local".into()),
+                Value::Text(ENCLAVE_TYPE_ID.into()),
             ),
             (Value::Text("digest".into()), Value::Text("SHA384".into())),
             (
@@ -203,8 +293,8 @@ impl LocalEnclave {
 impl EnclaveOperations for LocalEnclave {
     fn enclave_type(&self) -> EnclaveType {
         EnclaveType {
-            id: "bdp-sync-prover-local".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            id: ENCLAVE_TYPE_ID.to_string(),
+            version: ENCLAVE_VERSION.to_string(),
         }
     }
 
@@ -238,11 +328,14 @@ mod tests {
     use super::*;
     use ed25519_dalek::VerifyingKey;
 
+    fn key(byte: u8) -> SealingKey {
+        SealingKey::new([byte; 32])
+    }
+
     #[test]
     fn deterministic_key_derivation() {
-        let sealing_key = [42u8; 32];
-        let e1 = LocalEnclave::new(sealing_key).unwrap();
-        let e2 = LocalEnclave::new(sealing_key).unwrap();
+        let e1 = LocalEnclave::new(key(42)).unwrap();
+        let e2 = LocalEnclave::new(key(42)).unwrap();
 
         assert_eq!(e1.public_key(), e2.public_key());
         assert_eq!(e1.measurement, e2.measurement);
@@ -250,15 +343,64 @@ mod tests {
 
     #[test]
     fn different_sealing_keys_produce_different_identities() {
-        let e1 = LocalEnclave::new([1u8; 32]).unwrap();
-        let e2 = LocalEnclave::new([2u8; 32]).unwrap();
+        let e1 = LocalEnclave::new(key(1)).unwrap();
+        let e2 = LocalEnclave::new(key(2)).unwrap();
 
         assert_ne!(e1.public_key(), e2.public_key());
     }
 
     #[test]
+    fn test_new_refuses_all_zero_sealing_key() {
+        let err = LocalEnclave::new(key(0))
+            .err()
+            .expect("zero key must be refused");
+        assert!(matches!(err, EnclaveError::InsecureSealingKey));
+    }
+
+    #[test]
+    fn test_new_insecure_accepts_all_zero_sealing_key() {
+        let enclave = LocalEnclave::new_insecure(key(0)).expect("explicitly insecure");
+        // Same identity `new` would have derived, had it not refused.
+        let reference = LocalEnclave::derive(key(0)).expect("derive");
+        assert_eq!(enclave.public_key(), reference.public_key());
+    }
+
+    #[test]
+    fn test_from_config_applies_operator_policy() {
+        let refused = TeeConfig::default();
+        assert!(matches!(
+            LocalEnclave::from_config(&refused),
+            Err(LocalEnclaveError::Config(TeeConfigError::InsecureZeroKey))
+        ));
+
+        let allowed = TeeConfig {
+            allow_insecure_sealing_key: true,
+            ..TeeConfig::default()
+        };
+        assert!(LocalEnclave::from_config(&allowed).is_ok());
+
+        let real = TeeConfig {
+            sealing_key: "ab".repeat(32),
+            allow_insecure_sealing_key: false,
+        };
+        assert!(LocalEnclave::from_config(&real).is_ok());
+    }
+
+    #[test]
+    fn test_measurement_tracks_crate_version() {
+        let enclave = LocalEnclave::new(key(7)).unwrap();
+        let expected: [u8; 32] = Sha256::digest(format!(
+            "bdp-sync-prover-local-v{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .into();
+        assert_eq!(enclave.measurement, expected);
+        assert_eq!(LocalEnclave::expected_measurement(), expected);
+    }
+
+    #[test]
     fn sign_and_verify() {
-        let enclave = LocalEnclave::new([99u8; 32]).unwrap();
+        let enclave = LocalEnclave::new(key(99)).unwrap();
         let message = b"hello world";
         let sig_bytes = enclave.sign(message).unwrap();
 
@@ -270,7 +412,7 @@ mod tests {
 
     #[test]
     fn enclave_type_identity() {
-        let enclave = LocalEnclave::new([42u8; 32]).unwrap();
+        let enclave = LocalEnclave::new(key(42)).unwrap();
         let et = enclave.enclave_type();
         assert_eq!(et.id, "bdp-sync-prover-local");
         assert_eq!(et.version, env!("CARGO_PKG_VERSION"));
@@ -278,7 +420,7 @@ mod tests {
 
     #[test]
     fn attestation_report_structure() {
-        let enclave = LocalEnclave::new([7u8; 32]).unwrap();
+        let enclave = LocalEnclave::new(key(7)).unwrap();
         let mut report_data = [0u8; 64];
         report_data[..32].copy_from_slice(&[0xAA; 32]);
         report_data[32..].copy_from_slice(&enclave.public_key());
@@ -306,7 +448,7 @@ mod tests {
 
     #[test]
     fn attestation_contains_user_data() {
-        let enclave = LocalEnclave::new([5u8; 32]).unwrap();
+        let enclave = LocalEnclave::new(key(5)).unwrap();
         let mut report_data = [0u8; 64];
         report_data[..32].copy_from_slice(&[0xBB; 32]);
         report_data[32..].copy_from_slice(&enclave.public_key());

@@ -66,10 +66,13 @@ Determinism and field sensitivity verified by existing tests.
 
 > Extends AR-2
 
-The TEE sealing key (32-byte hex) must be validated at startup.
-Invalid hex encoding or incorrect length causes an immediate panic
-(startup boundary). The default all-zeros key is for development
-only — production deployments must override it.
+The TEE sealing key (32-byte hex) must be validated at startup through
+the shared `bdp_sync_prover_local::TeeConfig`. Invalid hex encoding or
+incorrect length causes an immediate panic (startup boundary). The
+all-zeros key is **refused** at startup unless
+`tee.allow_insecure_sealing_key = true` is set explicitly; only the mock
+provider ships with that flag on. Key material (including prefixes)
+must never be logged — log the derived `enclave_public_key` instead.
 
 ### REQ-SEC2: Domain-separated key derivation `[CONVENTION]`
 

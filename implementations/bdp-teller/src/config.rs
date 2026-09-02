@@ -350,41 +350,12 @@ fn default_commitment_retention_days() -> u32 {
     21
 }
 
-// ── TEE config ────────────────────────────────────────────────────────────────
+// ── TEE config ────────────────────────────────────────────────────────
 
-/// Sealing-key configuration for the local enclave (deterministic key
-/// derivation; see RFC-0004).
-#[derive(Clone, Deserialize)]
-pub struct TeeConfig {
-    /// 32-byte sealing key in hex (64 chars). Default all-zeros for dev only.
-    #[serde(default = "default_sealing_key")]
-    pub sealing_key: String,
-}
-
-impl Default for TeeConfig {
-    fn default() -> Self {
-        Self {
-            sealing_key: default_sealing_key(),
-        }
-    }
-}
-
-impl TeeConfig {
-    /// Parse the hex sealing key into 32 bytes.
-    ///
-    /// # Panics
-    /// Panics if the key is not valid hex or not exactly 32 bytes.
-    pub fn parse_sealing_key(&self) -> [u8; 32] {
-        let bytes = hex::decode(&self.sealing_key)
-            .unwrap_or_else(|e| panic!("invalid tee.sealing_key hex: {e}"));
-        bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!(
-                "tee.sealing_key must be exactly 32 bytes (64 hex chars), got {} bytes",
-                v.len()
-            )
-        })
-    }
-}
+// The `tee { ... }` section is shared by every provider, and the sealing-key
+// policy (the all-zero key is refused unless explicitly allowed) lives with
+// the local enclave. See `bdp_sync_prover_local::TeeConfig`.
+pub use bdp_sync_prover_local::TeeConfig;
 
 // ── Defaults ──────────────────────────────────────────────────────────────────
 
@@ -410,10 +381,6 @@ fn default_callback_address() -> String {
 
 fn default_authorization_url_ttl_secs() -> u64 {
     1800 // 30 minutes
-}
-
-fn default_sealing_key() -> String {
-    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
 }
 
 fn default_bank_identifier_scheme() -> BankIdentifierScheme {
@@ -444,14 +411,6 @@ impl std::fmt::Debug for TellerConfig {
                 &self.authorization_url_ttl_secs,
             )
             .field("bank_identifier_scheme", &self.bank_identifier_scheme)
-            .finish()
-    }
-}
-
-impl std::fmt::Debug for TeeConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TeeConfig")
-            .field("sealing_key", &"[REDACTED]")
             .finish()
     }
 }

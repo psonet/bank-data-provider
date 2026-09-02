@@ -342,7 +342,7 @@ mod tests {
         use bdp_sync_prover::enclave::EnclaveOperations;
         use bdp_sync_prover_local::LocalEnclave;
 
-        let enclave = LocalEnclave::new([42u8; 32]).expect("enclave creation");
+        let enclave = LocalEnclave::new([42u8; 32].into()).expect("enclave creation");
         let commitment_root = vec![0xAA; 48];
         let enclave_public_key = enclave.public_key();
 
@@ -372,7 +372,7 @@ mod tests {
         use bdp_sync_prover::enclave::EnclaveOperations;
         use bdp_sync_prover_local::LocalEnclave;
 
-        let enclave = LocalEnclave::new([42u8; 32]).expect("enclave creation");
+        let enclave = LocalEnclave::new([42u8; 32].into()).expect("enclave creation");
         let commitment_root = vec![0xAA; 48];
         let enclave_public_key = enclave.public_key();
 

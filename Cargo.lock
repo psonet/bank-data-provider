@@ -799,9 +799,14 @@ dependencies = [
  "bdp-sync-prover",
  "ciborium",
  "ed25519-dalek",
+ "hex",
  "hkdf",
+ "hocon",
  "p384",
+ "serde",
  "sha2",
+ "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]

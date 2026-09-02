@@ -17,5 +17,16 @@ sha2.workspace = true
 ciborium.workspace = true
 p384.workspace = true
 
+# Shared `tee` config section — HOCON/serde deserialization + hex key
+serde.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+# Observability
+tracing.workspace = true
+
+[dev-dependencies]
+hocon = { version = "0.9", features = ["serde-support"] }
+
 [lints]
 workspace = true

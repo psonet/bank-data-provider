@@ -26,6 +26,13 @@ Not yet implemented:
 - ✅ Client-side attestation verification library (`bdp-sync-validator`)
 - ⬜ Reproducible build pipeline
 
+> **Superseded in part by [RFC-0008](0008-tee-attestation-plane.md)**,
+> which hardens the enclave identity (zero-key refusal), replaces the
+> per-sync `report_data` with one IDENTITY report per boot, domain-separates
+> and session-binds the signatures, adds the attested runtime manifest, and
+> introduces the AMD SEV-SNP profile. Read RFC-0008 for the current wire and
+> verification contract; the sections below describe the original design.
+
 > **Note:** Some code examples below still reflect the RFC's original
 > design. Where the implementation diverges, a callout box notes the
 > actual code. See the source files in `crates/bdp-sync-prover/` and

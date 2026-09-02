@@ -122,74 +122,10 @@ impl Default for CommitmentConfig {
 
 // ── TEE config ────────────────────────────────────────────────────────
 
-/// Configuration for the TEE (Trusted Execution Environment).
-///
-/// The local enclave derives all cryptographic keys deterministically
-/// from the sealing key via HKDF-SHA256 (see RFC-0004):
-///
-/// - **Ed25519 signing key** — per-change signatures.
-/// - **P-384 attestation key** — COSE_Sign1 attestation document signing.
-///
-/// The same sealing key always produces the same enclave identity.
-///
-/// # HOCON
-///
-/// ```hocon
-/// tee {
-///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
-/// }
-/// ```
-#[derive(Clone, Deserialize)]
-pub struct TeeConfig {
-    /// 32-byte sealing key in hexadecimal (64 hex characters).
-    ///
-    /// All enclave keys are derived deterministically from this key.
-    /// Default: all zeros (development only — **must** be overridden
-    /// in production with cryptographically random key material).
-    #[serde(default = "default_sealing_key")]
-    pub sealing_key: String,
-}
-
-// Hand-written `Debug` is mandatory: `sealing_key` is secret key material
-// (all enclave keys derive from it), so `#[derive(Debug)]` would leak it
-// into logs (DH-3). Update this impl in place rather than regenerating it.
-impl std::fmt::Debug for TeeConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TeeConfig")
-            .field("sealing_key", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl Default for TeeConfig {
-    fn default() -> Self {
-        Self {
-            sealing_key: default_sealing_key(),
-        }
-    }
-}
-
-impl TeeConfig {
-    /// Parse the hex-encoded sealing key into a 32-byte array.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key is not valid hex or not exactly 32 bytes.
-    // Startup-boundary function: panics are acceptable here because this
-    // is called once during initialization in main(). Invalid sealing keys
-    // must fail fast with a clear error message.
-    #[allow(clippy::panic)]
-    pub fn parse_sealing_key(&self) -> [u8; 32] {
-        let bytes = hex::decode(&self.sealing_key)
-            .unwrap_or_else(|e| panic!("invalid tee.sealing_key hex: {e}"));
-        bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!(
-                "tee.sealing_key must be exactly 32 bytes (64 hex chars), got {} bytes",
-                v.len()
-            )
-        })
-    }
-}
+// The `tee { ... }` section is shared by every provider, and the sealing-key
+// policy (the all-zero key is refused unless explicitly allowed) lives with
+// the local enclave. See `bdp_sync_prover_local::TeeConfig`.
+pub use bdp_sync_prover_local::TeeConfig;
 
 // ── Root config ───────────────────────────────────────────────────────
 
@@ -505,10 +441,6 @@ fn default_commitment_retention_days() -> u32 {
     21
 }
 
-fn default_sealing_key() -> String {
-    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
-}
-
 fn default_language() -> String {
     "en".to_string()
 }
@@ -539,51 +471,6 @@ mod tests {
     fn test_commitment_default_retention_21_days() {
         let config = CommitmentConfig::default();
         assert_eq!(config.retention_days, 21);
-    }
-
-    // ── TeeConfig ────────────────────────────────────────────────────
-
-    #[test]
-    fn test_tee_default_sealing_key_is_all_zeros() {
-        let config = TeeConfig::default();
-        assert_eq!(config.sealing_key.len(), 64);
-        assert!(config.sealing_key.chars().all(|c| c == '0'));
-    }
-
-    #[test]
-    fn test_parse_sealing_key_valid() {
-        let config = TeeConfig {
-            sealing_key: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
-                .to_string(),
-        };
-        let key = config.parse_sealing_key();
-        assert_eq!(key[0], 0x01);
-        assert_eq!(key[31], 0x20);
-    }
-
-    #[test]
-    fn test_parse_sealing_key_all_zeros() {
-        let config = TeeConfig::default();
-        let key = config.parse_sealing_key();
-        assert_eq!(key, [0u8; 32]);
-    }
-
-    #[test]
-    #[should_panic(expected = "invalid tee.sealing_key hex")]
-    fn test_parse_sealing_key_invalid_hex() {
-        let config = TeeConfig {
-            sealing_key: "not-valid-hex".to_string(),
-        };
-        config.parse_sealing_key();
-    }
-
-    #[test]
-    #[should_panic(expected = "must be exactly 32 bytes")]
-    fn test_parse_sealing_key_wrong_length() {
-        let config = TeeConfig {
-            sealing_key: "0102030405".to_string(), // 5 bytes instead of 32
-        };
-        config.parse_sealing_key();
     }
 
     // ── PlaidConfig Debug ────────────────────────────────────────────
@@ -713,19 +600,6 @@ mod tests {
         assert!(debug.contains("\"DE\""));
         assert!(!debug.contains("country_code"));
         assert!(!debug.contains("bank_identifier_scheme"));
-    }
-
-    /// The `TeeConfig` `Debug` impl must redact the secret `sealing_key`
-    /// rather than printing the raw key material (DH-3).
-    #[test]
-    fn test_tee_config_debug_redacts_sealing_key() {
-        let config = TeeConfig {
-            sealing_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
-        };
-        let debug = format!("{config:?}");
-        assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains("0123456789abcdef"));
     }
 
     // ── jurisdiction → country_codes() expansion ─────────────────────

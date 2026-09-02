@@ -21,6 +21,14 @@ pub enum EnclaveError {
     Attestation(String),
     #[error("CBOR encoding failed: {0}")]
     Encoding(String),
+    /// The sealing key is the all-zero placeholder shipped in default
+    /// configs. It derives a world-known enclave identity, so a
+    /// production enclave refuses it (design §12.9 P0-3).
+    #[error(
+        "sealing key is all zeros: this derives a world-known enclave identity; \
+         supply random key material or explicitly allow it for development"
+    )]
+    InsecureSealingKey,
 }
 
 // ── EnclaveOperations trait ──────────────────────────────────────────────

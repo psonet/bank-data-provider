@@ -403,59 +403,10 @@ impl Default for CommitmentConfig {
 
 // ── TEE config ────────────────────────────────────────────────────────
 
-/// Configuration for the TEE (Trusted Execution Environment).
-///
-/// The local enclave derives all cryptographic keys deterministically
-/// from the sealing key via HKDF-SHA256 (see RFC-0004):
-///
-/// - **Ed25519 signing key** — per-change signatures.
-/// - **P-384 attestation key** — COSE_Sign1 attestation document signing.
-///
-/// The same sealing key always produces the same enclave identity.
-///
-/// # HOCON
-///
-/// ```hocon
-/// tee {
-///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
-/// }
-/// ```
-#[derive(Clone, Deserialize)]
-pub struct TeeConfig {
-    /// 32-byte sealing key in hexadecimal (64 hex characters).
-    ///
-    /// All enclave keys are derived deterministically from this key.
-    /// Default: all zeros (development only — **must** be overridden
-    /// in production with cryptographically random key material).
-    #[serde(default = "default_sealing_key")]
-    pub sealing_key: String,
-}
-
-impl Default for TeeConfig {
-    fn default() -> Self {
-        Self {
-            sealing_key: default_sealing_key(),
-        }
-    }
-}
-
-impl TeeConfig {
-    /// Parse the hex-encoded sealing key into a 32-byte array.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key is not valid hex or not exactly 32 bytes.
-    pub fn parse_sealing_key(&self) -> [u8; 32] {
-        let bytes = hex::decode(&self.sealing_key)
-            .unwrap_or_else(|e| panic!("invalid tee.sealing_key hex: {e}"));
-        bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!(
-                "tee.sealing_key must be exactly 32 bytes (64 hex chars), got {} bytes",
-                v.len()
-            )
-        })
-    }
-}
+// The `tee { ... }` section is shared by every provider, and the sealing-key
+// policy (the all-zero key is refused unless explicitly allowed) lives with
+// the local enclave. See `bdp_sync_prover_local::TeeConfig`.
+pub use bdp_sync_prover_local::TeeConfig;
 
 #[cfg(feature = "devmode")]
 fn default_api_base_url() -> String {
@@ -472,10 +423,6 @@ fn default_immutable_after_days() -> u32 {
 
 fn default_commitment_retention_days() -> u32 {
     21
-}
-
-fn default_sealing_key() -> String {
-    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
 }
 
 // ── Debug impls with secret redaction (REQ-DP5) ──────────────────────
@@ -495,14 +442,6 @@ impl std::fmt::Debug for YapilyConfig {
             .field("callback_url", &self.callback_url)
             .field("mutability", &self.mutability)
             .field("accounts", &self.accounts)
-            .finish()
-    }
-}
-
-impl std::fmt::Debug for TeeConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TeeConfig")
-            .field("sealing_key", &"[REDACTED]")
             .finish()
     }
 }
@@ -547,60 +486,6 @@ mod tests {
             !debug_output.contains("super-secret-value"),
             "Debug output must NOT contain the actual api_secret"
         );
-    }
-
-    #[test]
-    fn test_tee_config_debug_redacts_sealing_key() {
-        let config = TeeConfig {
-            sealing_key: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
-                .to_string(),
-        };
-
-        let debug_output = format!("{config:?}");
-        assert!(
-            debug_output.contains("[REDACTED]"),
-            "Debug output must contain [REDACTED]"
-        );
-        assert!(
-            !debug_output.contains("abcdef1234567890"),
-            "Debug output must NOT contain the actual sealing key"
-        );
-    }
-
-    #[test]
-    fn test_parse_sealing_key_valid_hex() {
-        let tee = TeeConfig {
-            sealing_key: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
-                .to_string(),
-        };
-        let key = tee.parse_sealing_key();
-        assert_eq!(
-            key,
-            [
-                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
-                0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
-                0x1d, 0x1e, 0x1f, 0x20,
-            ]
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "invalid tee.sealing_key hex")]
-    fn test_parse_sealing_key_invalid_hex_special_chars() {
-        let tee = TeeConfig {
-            sealing_key: "not-valid-hex-chars!!".to_string(),
-        };
-        tee.parse_sealing_key();
-    }
-
-    #[test]
-    #[should_panic(expected = "must be exactly 32 bytes")]
-    fn test_parse_sealing_key_wrong_length_16_bytes() {
-        // 16 bytes (32 hex chars) instead of 32 bytes (64 hex chars).
-        let tee = TeeConfig {
-            sealing_key: "0102030405060708090a0b0c0d0e0f10".to_string(),
-        };
-        tee.parse_sealing_key();
     }
 
     #[test]
