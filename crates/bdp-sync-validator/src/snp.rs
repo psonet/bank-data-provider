@@ -405,6 +405,11 @@ mod tests {
         SnpRoots::from_der(&[pki().chain[2].clone()]).expect("roots")
     }
 
+    /// The unrelated root of the generated PKI, for the AMD fixture tests.
+    pub(super) fn pki_other_ark() -> Vec<u8> {
+        pki().other_ark.clone()
+    }
+
     fn production_policy() -> AttestationPolicy {
         let mut floor = BTreeMap::new();
         floor.insert("snp".to_string(), 20);
@@ -572,5 +577,128 @@ mod tests {
             )),
             other => panic!("expected policy violation, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod amd_fixture_tests {
+    //! A genuine AMD Milan attestation report and the VCEK that signed it
+    //! (`tests/fixtures/amd/`, from the `sev` crate's test data), verified
+    //! against AMD's **real** ARK/ASK. The generated PKI above proves the
+    //! logic; this proves it against production material.
+
+    use std::collections::BTreeMap;
+
+    use sev::certs::snp::builtin::milan;
+
+    use super::*;
+
+    const REPORT_HEX: &str = include_str!("../tests/fixtures/amd/report_milan.hex");
+    const VCEK_DER: &[u8] = include_bytes!("../tests/fixtures/amd/vcek_milan.der");
+
+    fn report() -> Vec<u8> {
+        hex::decode(REPORT_HEX.trim()).expect("fixture hex")
+    }
+
+    /// `[VCEK, ASK, ARK]` DER, the ASK and ARK being AMD's published Milan
+    /// certificates.
+    fn chain() -> Vec<Vec<u8>> {
+        vec![
+            VCEK_DER.to_vec(),
+            milan::ask().expect("ask").to_der().expect("der"),
+            milan::ark().expect("ark").to_der().expect("der"),
+        ]
+    }
+
+    #[test]
+    fn test_genuine_milan_report_verifies_against_amd_roots() {
+        let amd = SnpRoots::amd().expect("AMD roots");
+        let summary = verify_snp_report(&report(), &chain(), &amd).expect("genuine report");
+
+        assert_eq!(summary.version, 2);
+        assert_eq!(summary.measurement.len(), 48);
+        assert!(summary.measurement.iter().any(|b| *b != 0));
+        let names: Vec<&str> = summary
+            .platform_tcb
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(names, ["bootloader", "tee", "snp", "microcode"]);
+        // A production guest: the report itself says debugging was off.
+        assert!(!summary.policy_bits.debug_enabled);
+    }
+
+    #[test]
+    fn test_genuine_report_is_rejected_by_a_verifier_with_other_roots() {
+        // Only the test PKI's root is trusted: AMD's chain must not pass.
+        let other = SnpRoots::from_der(&[super::tests::pki_other_ark()]).expect("roots");
+        assert!(matches!(
+            verify_snp_report(&report(), &chain(), &other),
+            Err(SnpVerificationError::UntrustedRoot)
+        ));
+    }
+
+    #[test]
+    fn test_genuine_report_tampered_fails_signature() {
+        let amd = SnpRoots::amd().expect("AMD roots");
+        let mut bytes = report();
+        // One bit in the measurement.
+        bytes[0x90] ^= 0x01;
+        assert!(matches!(
+            verify_snp_report(&bytes, &chain(), &amd),
+            Err(SnpVerificationError::ChainVerification(_))
+        ));
+        // And a VCEK from a different product line does not sign it.
+        let mut wrong_vek = chain();
+        wrong_vek[0] = include_bytes!("../tests/fixtures/amd/vcek_milan.der")
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        assert!(verify_snp_report(&report(), &wrong_vek, &amd).is_err());
+    }
+
+    #[test]
+    fn test_policy_engine_runs_on_the_genuine_report() {
+        let amd = SnpRoots::amd().expect("AMD roots");
+        let summary = verify_snp_report(&report(), &chain(), &amd).expect("genuine report");
+
+        // A policy pinned to exactly this report's measurement and TCB passes.
+        let floor: BTreeMap<String, u32> = summary.platform_tcb.iter().cloned().collect();
+        let exact = AttestationPolicy::production(vec![summary.measurement.clone()], floor.clone());
+        assert_eq!(exact.evaluate(&summary.facts()), Ok(()));
+
+        // Raising any floor by one fails on that component alone.
+        let (component, version) = summary.platform_tcb[2].clone();
+        let mut raised = floor;
+        raised.insert(component.clone(), version + 1);
+        let strict = AttestationPolicy::production(vec![summary.measurement.clone()], raised);
+        assert_eq!(
+            strict.evaluate(&summary.facts()),
+            Err(vec![PolicyViolation::TcbBelowFloor {
+                component,
+                floor: version + 1,
+                actual: version,
+            }])
+        );
+    }
+
+    /// A genuine report is still worthless to an enclave that did not
+    /// request it: its REPORT_DATA binds nobody's key.
+    #[test]
+    fn test_genuine_report_cannot_be_borrowed_as_an_identity() {
+        let amd = SnpRoots::amd().expect("AMD roots");
+        let result = verify_snp_attestation(
+            &report(),
+            &chain(),
+            &amd,
+            &[0x42; 32],
+            &[0x5A; 32],
+            &AttestationPolicy::permissive(),
+        );
+        assert!(matches!(
+            result,
+            Err(SnpVerificationError::IdentityBinding(_))
+        ));
     }
 }
