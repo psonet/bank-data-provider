@@ -1,6 +1,6 @@
 # RFC-0012: State Continuity — CAS, Per-Consent Serialization, Cursor Monotonicity
 
-- **Status**: In Progress (three stacked PRs; see "Stages")
+- **Status**: Implemented (three stacked PRs; see "Stages")
 - **Created**: 2026-09-02
 - **Depends on**: RFC-0003 (commitment), RFC-0008 (signed commitment),
   RFC-0010 (proofs against the batch roots), RFC-0011 (stem tree)
@@ -131,8 +131,10 @@ finalized state is left for the settlement path.
 ### Configuration
 
 ```hocon
-tee {
+commitment {
   sync_lease_secs = 120     # Stage 2: how long a crashed sync blocks its account
+}
+tee {
   heartbeat_secs  = 15      # Stage 3: instance heartbeat; 0 disables the clone check
 }
 ```
@@ -141,7 +143,7 @@ tee {
 
 Three stacked pull requests on RFC-0011's stack (PR #86).
 
-### Stage 1 — CAS in the KV layer
+### Stage 1 — CAS in the KV layer — *implemented*
 
 - `bdp-kv-store`: `Versioned`, `CasOutcome`, `get_versioned`,
   `put_if_version`; PostgreSQL (`version` column, in-place migration,
@@ -152,7 +154,7 @@ Three stacked pull requests on RFC-0011's stack (PR #86).
   backends and through the envelope; the PostgreSQL tables of an existing
   deployment gain the column without data loss.
 
-### Stage 2 — Sync head, lease, sequence
+### Stage 2 — Sync head, lease, sequence — *implemented*
 
 - `SyncHead` store and trait; the commitment stage takes the lease, refuses
   a regressed head, advances the head with CAS; `sequence` on the wire
@@ -163,7 +165,7 @@ Three stacked pull requests on RFC-0011's stack (PR #86).
   mark is refused; the CLI rejects a stream whose `sequence` or
   `prev_commitment_root` does not follow `--after`.
 
-### Stage 3 — Quarantine and documentation
+### Stage 3 — Quarantine and documentation — *implemented*
 
 - Instance heartbeat with CAS; `Quarantined` refusal in the transaction
   service; operations guide sections on concurrency, database restore and

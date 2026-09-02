@@ -29,6 +29,8 @@ use crate::net::pso::sra::provider::transaction::v1::{
     Transaction as ProtoTransaction, TransactionChange as ProtoTransactionChange,
     TransactionStatus as ProtoTransactionStatus,
 };
+use bdp_core::integration::error::DomainError;
+use bdp_core::integration::instance::Quarantine;
 use bdp_core::integration::transaction::{
     Transaction as DomainTransaction, TransactionChange as DomainTransactionChange,
     TransactionStatus as DomainTransactionStatus,
@@ -67,6 +69,8 @@ where
     E: EnclaveOperations,
 {
     orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, E>>>,
+    /// RFC-0012: set by the instance heartbeat; syncs are refused while set.
+    quarantine: Quarantine,
 }
 
 impl<C, B, SS, T, HS, E> TransactionGrpcApi<C, B, SS, T, HS, E>
@@ -77,7 +81,16 @@ where
     pub fn new(
         orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, E>>>,
     ) -> Self {
-        Self { orchestrator }
+        Self {
+            orchestrator,
+            quarantine: Quarantine::new(),
+        }
+    }
+
+    /// Refuse syncs while `quarantine` is set (RFC-0012 stage 3).
+    pub fn with_quarantine(mut self, quarantine: Quarantine) -> Self {
+        self.quarantine = quarantine;
+        self
     }
 }
 
@@ -205,6 +218,14 @@ where
         let consent_id: &str = req.consent_id.as_ref();
         let account_id: &str = req.account_id.as_ref();
         info!(consent_id, account_id, "gRPC ListTransactions");
+
+        if self.quarantine.is_quarantined() {
+            return Err(error::domain_error_to_status(DomainError::Quarantined {
+                reason: "this instance's heartbeat found its instance id written by another \
+                         instance or its record gone; an operator must restart it"
+                    .into(),
+            }));
+        }
 
         if consent_id.is_empty() || account_id.is_empty() {
             return Err(error::invalid_request(

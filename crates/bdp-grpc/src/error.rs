@@ -126,6 +126,11 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
                  retry in {retry_after_secs}s"
             ),
         ),
+        // UNAVAILABLE: another instance of the deployment serves; this one
+        // waits for an operator.
+        DomainError::Quarantined { reason } => {
+            unavailable_error(format!("instance quarantined: {reason}"))
+        }
         // Not retryable: the deployment's store went backwards.
         DomainError::StateRegressed {
             consent_id,

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
+use bdp_core::integration::instance::Quarantine;
 use bdp_core::ConsentStore;
 use bdp_fingerprint::FingerprintClient;
 use bdp_grpc::grpc::health::v1::HealthServer;
@@ -15,7 +16,7 @@ use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_sql::SqlKvStore;
 use bdp_metrics::{start_management_server, Metrics};
 use bdp_store::{
-    CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore,
+    CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, Heartbeat,
     SnapshotStoreKv, StoreKek, SyncHeadStoreKv, STORE_KEK_LABEL,
 };
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
@@ -96,6 +97,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
         NamespaceConfig::new("sync_heads"),
+        NamespaceConfig::new("instances"),
     ]
 }
 
@@ -113,6 +115,7 @@ async fn run_server<CS, SS, SSS, HS>(
     api_client: Arc<YapilyClient>,
     metrics: Arc<Metrics>,
     envelope: EnvelopeKeyring,
+    quarantine: Quarantine,
 ) where
     CS: ConsentStore<YapilyProviderData> + 'static,
     SS: SnapshotStore + 'static,
@@ -278,7 +281,7 @@ async fn run_server<CS, SS, SSS, HS>(
     ));
 
     // GRPC API
-    let transaction_grpc = TransactionGrpcApi::new(orchestrator);
+    let transaction_grpc = TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine);
     let account_grpc = AccountServiceGrpcApi::new(account_service);
     let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
 
@@ -398,6 +401,9 @@ async fn main() {
     // RFC-0010: the consent namespaces are sealed under a key the enclave
     // derives once it has booted (see run_server); the keyring is filled then.
     let envelope = EnvelopeKeyring::new();
+    // RFC-0012: the instance heartbeat quarantines a clone or a restored
+    // instance; the transaction service refuses syncs while it is set.
+    let quarantine = Quarantine::new();
     let envelope_config = EnvelopeConfig {
         enabled: config.tee.store_envelope.enabled,
         accept_plaintext: config.tee.store_envelope.accept_plaintext,
@@ -407,6 +413,12 @@ async fn main() {
         StoreConfig::InMemory => {
             info!("Using in-memory stores (data will not persist across restarts)");
             let backend = InMemoryBackend::open(&store_namespaces(retention));
+            if config.tee.heartbeat_secs > 0 {
+                tokio::spawn(
+                    Heartbeat::new(backend.namespace("instances"), quarantine.clone())
+                        .run(Duration::from_secs(u64::from(config.tee.heartbeat_secs))),
+                );
+            }
             let consent_store = Arc::new(ConsentStoreKv::new(
                 EnvelopeKvStore::new(
                     backend.namespace("consent_records"),
@@ -442,6 +454,7 @@ async fn main() {
                 Arc::clone(&api_client),
                 metrics,
                 envelope.clone(),
+                quarantine.clone(),
             )
             .await;
         }
@@ -459,6 +472,15 @@ async fn main() {
             let backend = SqlKvStore::open(Arc::new(pool), &store_namespaces(retention))
                 .await
                 .expect("failed to initialize SQL store");
+            if config.tee.heartbeat_secs > 0 {
+                tokio::spawn(
+                    Heartbeat::new(
+                        backend.namespace("instances").expect("instances namespace"),
+                        quarantine.clone(),
+                    )
+                    .run(Duration::from_secs(u64::from(config.tee.heartbeat_secs))),
+                );
+            }
             let consent_store = Arc::new(ConsentStoreKv::new(
                 EnvelopeKvStore::new(
                     backend
@@ -506,6 +528,7 @@ async fn main() {
                 Arc::clone(&api_client),
                 metrics,
                 envelope.clone(),
+                quarantine.clone(),
             )
             .await;
         }
