@@ -1342,10 +1342,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         // The Local profile has no hardware policy bits; only
                         // the measurement rule applies.
                         if !policy.accepted_measurements.is_empty()
-                            && !policy
-                                .accepted_measurements
-                                .iter()
-                                .any(|m| *m == summary.measurement)
+                            && !policy.accepted_measurements.contains(&summary.measurement)
                         {
                             eprintln!("  Policy:         REJECTED \u{2717} measurement not in the accepted set");
                             source_policy_failed = true;
