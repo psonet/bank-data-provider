@@ -12,10 +12,14 @@
 pub mod commitment;
 pub mod consent;
 pub mod consent_proto;
+pub mod envelope;
 pub mod snapshot;
 
 pub use commitment::CommitmentStoreKv;
 pub use consent::ConsentStoreKv;
+pub use envelope::{
+    EnvelopeConfig, EnvelopeError, EnvelopeKeyring, EnvelopeKvStore, StoreKek, STORE_KEK_LABEL,
+};
 pub use snapshot::SnapshotStoreKv;
 
 use bdp_integration::error::DomainError;

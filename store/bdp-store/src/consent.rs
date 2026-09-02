@@ -312,6 +312,67 @@ mod tests {
         )
     }
 
+    /// RFC-0010: through the envelope, the backend never sees the token.
+    #[tokio::test]
+    async fn test_records_are_sealed_at_rest() {
+        use crate::envelope::{
+            is_sealed, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, StoreKek,
+        };
+
+        let backend = InMemoryBackend::open(&[
+            NamespaceConfig::new("consent_records"),
+            NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
+        ]);
+        let ring = EnvelopeKeyring::with_key(StoreKek::new([7u8; 32]));
+        let seal = |ns: &str| {
+            EnvelopeKvStore::new(
+                backend.namespace(ns),
+                ns,
+                ring.clone(),
+                EnvelopeConfig::default(),
+            )
+        };
+        let store = ConsentStoreKv::new(
+            seal("consent_records"),
+            seal("pending_index"),
+            seal("provider_ref_index"),
+        );
+
+        let mut record = make_record("c-sealed", "inst-1", "bank-1");
+        record.provider_data.token = Some("live-bank-token-SECRET".to_string());
+        store.save(record).await.unwrap();
+        ConsentStore::<TestProviderData>::set_provider_ref(
+            &store,
+            "provider-ref-SECRET",
+            "c-sealed",
+        )
+        .await
+        .unwrap();
+
+        for ns in ["consent_records", "pending_index", "provider_ref_index"] {
+            for (_, raw) in backend.namespace(ns).list_all().await.unwrap() {
+                assert!(is_sealed(&raw), "{ns} holds an unsealed record");
+                assert!(
+                    !raw.windows(6).any(|w| w == b"SECRET"),
+                    "{ns} leaks plaintext"
+                );
+            }
+        }
+        let back: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-sealed").await.unwrap().unwrap();
+        assert_eq!(
+            back.provider_data.token.as_deref(),
+            Some("live-bank-token-SECRET")
+        );
+        let by_ref: ConsentRecord<TestProviderData> = store
+            .get_by_provider_ref("provider-ref-SECRET")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_ref.consent_id, "c-sealed");
+    }
+
     #[tokio::test]
     async fn test_save_and_get_by_id() {
         let store = make_store();

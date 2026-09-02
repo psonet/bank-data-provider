@@ -25,7 +25,10 @@ use bdp_plaid::{
     callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
     PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
 };
-use bdp_store::{CommitmentStoreKv, ConsentStoreKv};
+use bdp_store::{
+    CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, StoreKek,
+    STORE_KEK_LABEL,
+};
 use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::install_srs_from_spec;
@@ -102,6 +105,7 @@ async fn run_server<CS, SSS>(
     integration: Arc<PlaidIntegration>,
     client: Arc<PlaidClient>,
     metrics: Arc<Metrics>,
+    envelope: EnvelopeKeyring,
 ) where
     CS: ConsentStore<PlaidProviderData> + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
@@ -193,6 +197,29 @@ async fn run_server<CS, SSS>(
         tokio::spawn(server.run());
     }
     let enclave = Arc::new(built.enclave);
+    // RFC-0010: the consent store's envelope key is derived from the enclave
+    // secret, so it exists only where the enclave key does. Installed here,
+    // before the first request; the stores were built with an empty keyring.
+    if config.tee.store_envelope.enabled {
+        let kek = StoreKek::new(
+            enclave
+                .derive_key(STORE_KEK_LABEL)
+                .expect("Failed to derive the store envelope key from the enclave"),
+        );
+        info!(
+            kek_id = %hex::encode(kek.id()),
+            accept_plaintext = config.tee.store_envelope.accept_plaintext,
+            "Consent store envelope enabled (RFC-0010)",
+        );
+        envelope
+            .install(kek)
+            .expect("store envelope key installed twice");
+    } else {
+        warn!(
+            "tee.store_envelope.enabled = false: consent records (provider tokens) are \
+             written in PLAINTEXT"
+        );
+    }
     // The identity request an operator signs with `attester sign` (design
     // §10.3 step 3): everything the registration must cover.
     info!(
@@ -364,14 +391,37 @@ async fn main() {
 
     let retention = Duration::from_secs(u64::from(config.commitment.retention_days) * 86400);
 
+    // RFC-0010: the consent namespaces are sealed under a key the enclave
+    // derives once it has booted (see run_server); the keyring is filled then.
+    let envelope = EnvelopeKeyring::new();
+    let envelope_config = EnvelopeConfig {
+        enabled: config.tee.store_envelope.enabled,
+        accept_plaintext: config.tee.store_envelope.accept_plaintext,
+    };
+
     match config.store {
         StoreConfig::InMemory => {
             info!("Using in-memory stores (data will not persist across restarts)");
             let backend = InMemoryBackend::open(&store_namespaces(retention));
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records"),
-                backend.namespace("pending_index"),
-                backend.namespace("provider_ref_index"),
+                EnvelopeKvStore::new(
+                    backend.namespace("consent_records"),
+                    "consent_records",
+                    envelope.clone(),
+                    envelope_config,
+                ),
+                EnvelopeKvStore::new(
+                    backend.namespace("pending_index"),
+                    "pending_index",
+                    envelope.clone(),
+                    envelope_config,
+                ),
+                EnvelopeKvStore::new(
+                    backend.namespace("provider_ref_index"),
+                    "provider_ref_index",
+                    envelope.clone(),
+                    envelope_config,
+                ),
             ));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state"),
@@ -383,6 +433,7 @@ async fn main() {
                 integration,
                 client,
                 metrics,
+                envelope.clone(),
             )
             .await;
         }
@@ -401,15 +452,30 @@ async fn main() {
                 .await
                 .expect("failed to initialize SQL store");
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend
-                    .namespace("consent_records")
-                    .expect("invalid namespace"),
-                backend
-                    .namespace("pending_index")
-                    .expect("invalid namespace"),
-                backend
-                    .namespace("provider_ref_index")
-                    .expect("invalid namespace"),
+                EnvelopeKvStore::new(
+                    backend
+                        .namespace("consent_records")
+                        .expect("invalid namespace"),
+                    "consent_records",
+                    envelope.clone(),
+                    envelope_config,
+                ),
+                EnvelopeKvStore::new(
+                    backend
+                        .namespace("pending_index")
+                        .expect("invalid namespace"),
+                    "pending_index",
+                    envelope.clone(),
+                    envelope_config,
+                ),
+                EnvelopeKvStore::new(
+                    backend
+                        .namespace("provider_ref_index")
+                        .expect("invalid namespace"),
+                    "provider_ref_index",
+                    envelope.clone(),
+                    envelope_config,
+                ),
             ));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state").expect("invalid namespace"),
@@ -421,6 +487,7 @@ async fn main() {
                 integration,
                 client,
                 metrics,
+                envelope.clone(),
             )
             .await;
         }

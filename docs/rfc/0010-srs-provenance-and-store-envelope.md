@@ -1,6 +1,6 @@
 # RFC-0010: Verkle SRS Provenance and the Token Store Envelope
 
-- **Status**: In Progress (two stacked PRs; see "Stages")
+- **Status**: Implemented (two stacked PRs; see "Stages")
 - **Created**: 2026-09-02
 - **Depends on**: RFC-0003 (Verkle commitment), RFC-0008 (attestation
   plane, runtime manifest), RFC-0009 (stable enclave identity)
@@ -107,13 +107,18 @@ store_kek = HKDF-SHA256(enclave_secret, info = "bdp-store-kek-v1")
 kek_id    = SHA-256(store_kek)[..8]
 ```
 
-`enclave_secret` is the seed of the deployment's enclave key: for the
-local profile the sealing key, for SEV-SNP the seed RFC-0009 keeps in
-guest memory, sealed on disk, and shares with attested joiners. The KEK
-therefore exists only where `enclave_sk` exists, never on disk in
-plaintext, and every instance of a deployment derives the same one.
-`EnclaveOperations::derive_key(label)` is the single derivation point;
-the store never sees the enclave secret.
+`enclave_secret` is the 32-byte seed of the deployment's Ed25519 enclave
+key in both profiles: for the local profile it is derived from the
+sealing key, for SEV-SNP it is the seed RFC-0009 keeps in guest memory,
+sealed on disk, and shares with attested joiners. The KEK therefore
+exists only where `enclave_sk` exists, never on disk in plaintext, and
+every instance of a deployment derives the same one.
+`EnclaveOperations::derive_key(label)` is the single derivation point
+(`derive_key_from_seed` in `bdp-sync-prover`); the store never sees the
+enclave secret. Because the stores are constructed before the enclave
+boots, the binary hands every wrapped namespace an `EnvelopeKeyring` and
+installs the derived key into it right after `build_enclave`; reads and
+writes before that fail closed.
 
 ### Envelope
 
@@ -136,11 +141,15 @@ future rotation that re-wraps DEKs only.
 
 `EnvelopeKvStore<S: KvStore>` wraps a namespace: keys pass through, values
 are sealed on `put` and opened on `get` / `list_all`. It is applied to
-`consent_records` at the composition point in each binary. A value
+the three consent namespaces (`consent_records`, `pending_index`,
+`provider_ref_index`) at the composition point in each binary, so the
+consent store is one generic type whichever backend is behind it. A value
 without the magic is treated as **legacy plaintext**: read as is, logged
 once, and re-sealed the next time the record is written. After a
 migration window operators set `accept_plaintext = false` and unsealed
-records become read errors.
+records become read errors. With `enabled = false` records are written in
+plaintext and a sealed record is a read error, so the flag cannot be used
+to silently downgrade a sealed store.
 
 ```hocon
 tee {
@@ -167,7 +176,7 @@ tee {
 
 Two stacked pull requests on RFC-0009's stack (PR #82).
 
-### Stage 1 — SRS provenance
+### Stage 1 — SRS provenance — *implemented*
 
 - `bdp-sync-commitment-verkle`: `KzgSrs::from_monomial` (derived Lagrange
   basis), Ethereum-ceremony JSON parser, canonical bytes and `srs_digest`,
@@ -192,7 +201,7 @@ Two stacked pull requests on RFC-0009's stack (PR #82).
   wrong pin fails startup; the CLI verifies a mock stream's proofs with the
   dev SRS and rejects them under `--require-production`.
 
-### Stage 2 — Token store envelope
+### Stage 2 — Token store envelope — *implemented*
 
 - `EnclaveOperations::derive_key`; `EnvelopeKvStore` in `bdp-store` with
   the format above; `tee.store_envelope` config; wiring for

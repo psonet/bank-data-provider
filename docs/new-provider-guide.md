@@ -783,9 +783,12 @@ async fn main() {
     match config.store_type.as_str() {
         "inmemory" => {
             let backend = InMemoryBackend::open(&store_namespaces(retention));
+            // RFC-0010: seal the consent namespaces under the enclave-derived
+            // key (an `EnvelopeKeyring` filled in after `build_enclave`).
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records"),
-                backend.namespace("pending_index"),
+                EnvelopeKvStore::new(backend.namespace("consent_records"), "consent_records", envelope.clone(), envelope_config),
+                EnvelopeKvStore::new(backend.namespace("pending_index"), "pending_index", envelope.clone(), envelope_config),
+                EnvelopeKvStore::new(backend.namespace("provider_ref_index"), "provider_ref_index", envelope.clone(), envelope_config),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(
                 backend.namespace("snapshots"),

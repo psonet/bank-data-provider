@@ -154,6 +154,42 @@ pub struct TeeConfig {
     /// manifest digest. Absent means an unregistered deployment.
     #[serde(default)]
     pub deployment_registration_file: Option<String>,
+
+    /// Envelope encryption of the consent store under a key derived from
+    /// the enclave secret (RFC-0010 Stage 2).
+    #[serde(default)]
+    pub store_envelope: StoreEnvelopeConfig,
+}
+
+/// The `tee.store_envelope` section (RFC-0010): seal consent records at
+/// rest under `HKDF(enclave_seed, "bdp-store-kek-v1")`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreEnvelopeConfig {
+    /// Seal every consent-store write and open sealed records on read.
+    /// Off means records are written in plaintext and a sealed record
+    /// cannot be read.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Read records written before the envelope existed (no magic prefix)
+    /// as plaintext; they are re-sealed on their next write. Set to
+    /// `false` once every record has been rewritten, after which an
+    /// unsealed record is a read error.
+    #[serde(default = "default_true")]
+    pub accept_plaintext: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for StoreEnvelopeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            accept_plaintext: true,
+        }
+    }
 }
 
 impl Default for TeeConfig {
@@ -164,6 +200,7 @@ impl Default for TeeConfig {
             allow_insecure_sealing_key: false,
             snp: SnpConfig::default(),
             deployment_registration_file: None,
+            store_envelope: StoreEnvelopeConfig::default(),
         }
     }
 }
@@ -184,6 +221,7 @@ impl fmt::Debug for TeeConfig {
                 "deployment_registration_file",
                 &self.deployment_registration_file,
             )
+            .field("store_envelope", &self.store_envelope)
             .finish()
     }
 }

@@ -67,7 +67,8 @@ pub mod config;
 
 pub use bdp_ra_tls::KeyDistributionServer;
 pub use config::{
-    SealingKey, SnpConfig, TeeConfig, TeeConfigError, TeePlatformKind, SEALING_KEY_LEN,
+    SealingKey, SnpConfig, StoreEnvelopeConfig, TeeConfig, TeeConfigError, TeePlatformKind,
+    SEALING_KEY_LEN,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -522,6 +523,10 @@ impl EnclaveOperations for LocalEnclave {
 
     fn public_key(&self) -> [u8; 32] {
         self.signing_key.verifying_key().to_bytes()
+    }
+
+    fn derive_key(&self, label: &[u8]) -> Result<[u8; 32], EnclaveError> {
+        bdp_sync_prover::enclave::derive_key_from_seed(&self.signing_key.to_bytes(), label)
     }
 }
 

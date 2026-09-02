@@ -565,6 +565,10 @@ impl EnclaveOperations for SnpEnclave {
     fn public_key(&self) -> [u8; 32] {
         self.signing_key.verifying_key().to_bytes()
     }
+
+    fn derive_key(&self, label: &[u8]) -> Result<[u8; 32], EnclaveError> {
+        bdp_sync_prover::enclave::derive_key_from_seed(&self.seed(), label)
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

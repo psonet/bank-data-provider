@@ -12,6 +12,7 @@ bdp-sync-commitment.workspace = true
 
 # Cryptography — hashing, attester-root Ed25519 (deployment registration)
 sha2.workspace = true
+hkdf.workspace = true
 ed25519-dalek.workspace = true
 rand_core.workspace = true
 

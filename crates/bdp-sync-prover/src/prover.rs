@@ -358,6 +358,10 @@ mod tests {
         fn public_key(&self) -> [u8; 32] {
             self.public_key
         }
+
+        fn derive_key(&self, label: &[u8]) -> Result<[u8; 32], EnclaveError> {
+            crate::enclave::derive_key_from_seed(&[0x5Eu8; 32], label)
+        }
     }
 
     fn make_tx(id: &str) -> Transaction {

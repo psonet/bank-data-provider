@@ -583,7 +583,7 @@ pub(crate) fn try_deserialize_srs<P: Pairing>(bytes: &[u8]) -> Result<KzgSrs<P>,
         .map_err(|e| SrsError::Malformed(format!("tau G2: {e}")))?;
     let g2_gen = P::G2Affine::deserialize_compressed(&mut cursor)
         .map_err(|e| SrsError::Malformed(format!("G2 generator: {e}")))?;
-    if cursor.position() as usize != bytes.len() {
+    if cursor.position() != bytes.len() as u64 {
         return Err(SrsError::Malformed("trailing bytes".into()));
     }
     Ok(KzgSrs {

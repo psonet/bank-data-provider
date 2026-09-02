@@ -90,6 +90,16 @@ pub trait EnclaveOperations: Send + Sync {
     fn sign_tagged(&self, tag: SigningTag, body: &[u8]) -> Result<Vec<u8>, EnclaveError> {
         self.sign(&tagged_message(tag, body))
     }
+
+    /// Derive a 32-byte secret key for `label` from the enclave's secret
+    /// (RFC-0010): `HKDF-SHA256(enclave_seed, info = label)`.
+    ///
+    /// The enclave seed is the seed of the deployment's Ed25519 key, so the
+    /// derived key exists wherever `enclave_sk` exists and nowhere else:
+    /// every instance of a deployment derives the same key, and it changes
+    /// only on a re-genesis. Labels must be distinct per purpose; the store
+    /// envelope uses `"bdp-store-kek-v1"`. The caller must not log it.
+    fn derive_key(&self, label: &[u8]) -> Result<[u8; 32], EnclaveError>;
 }
 
 impl<E: EnclaveOperations + ?Sized> EnclaveOperations for Box<E> {
@@ -116,4 +126,18 @@ impl<E: EnclaveOperations + ?Sized> EnclaveOperations for Box<E> {
     fn public_key(&self) -> [u8; 32] {
         (**self).public_key()
     }
+
+    fn derive_key(&self, label: &[u8]) -> Result<[u8; 32], EnclaveError> {
+        (**self).derive_key(label)
+    }
+}
+
+/// `HKDF-SHA256(seed, info = label)` truncated to 32 bytes: the derivation
+/// behind [`EnclaveOperations::derive_key`], shared by the profiles.
+pub fn derive_key_from_seed(seed: &[u8; 32], label: &[u8]) -> Result<[u8; 32], EnclaveError> {
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, seed);
+    let mut out = [0u8; 32];
+    hk.expand(label, &mut out)
+        .map_err(|e| EnclaveError::KeyDerivation(e.to_string()))?;
+    Ok(out)
 }
