@@ -1,0 +1,35 @@
+[package]
+name = "bdp-ra-tls"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Workspace crates — identity tags, manifest, and the verifier library
+bdp-sync-prover.workspace = true
+bdp-sync-validator.workspace = true
+
+# TLS with attested peers
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rcgen.workspace = true
+x509-cert.workspace = true
+
+# Cryptography — binding hash
+sha2.workspace = true
+
+# Errors / observability
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# Loopback handshakes between real enclave profiles
+bdp-sync-prover-local.workspace = true
+bdp-sync-prover-snp.workspace = true
+bdp-sync-validator = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }
+tokio-rustls.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

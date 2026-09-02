@@ -113,6 +113,21 @@ pub fn verify_local_attestation(
     enclave_public_key: &[u8; 32],
     rm_digest: &[u8; 32],
 ) -> Result<LocalAttestationSummary, AttestationVerificationError> {
+    let summary = verify_local_document(report_bytes, enclave_type_version)?;
+    verify_identity_binding(enclave_public_key, rm_digest, &summary.report_data)?;
+    Ok(summary)
+}
+
+/// Steps 1–5 of [`verify_local_attestation`] without the identity binding:
+/// the document is genuine for the claimed enclave version, and here is
+/// what it says.
+///
+/// For callers that bind something other than the enclave key (RA-TLS
+/// binds a TLS key, RFC-0009) and check `report_data` themselves.
+pub fn verify_local_document(
+    report_bytes: &[u8],
+    enclave_type_version: &str,
+) -> Result<LocalAttestationSummary, AttestationVerificationError> {
     // 1. Decode COSE_Sign1 envelope.
     let (protected_bytes, payload_bytes, sig_bytes) = decode_cose_sign1(report_bytes)?;
     let doc = decode_document(&payload_bytes)?;
@@ -154,7 +169,7 @@ pub fn verify_local_attestation(
     }
     let measurement: Vec<u8> = Sha256::digest(image_identifier.as_bytes()).to_vec();
 
-    // 5. The identity binding lives in user_data.
+    // 5. The binding lives in user_data.
     let user_data = bytes_field(&doc, "user_data")?;
     let report_data: [u8; 64] = user_data.as_slice().try_into().map_err(|_| {
         AttestationVerificationError::InvalidPayload(format!(
@@ -162,7 +177,6 @@ pub fn verify_local_attestation(
             user_data.len()
         ))
     })?;
-    verify_identity_binding(enclave_public_key, rm_digest, &report_data)?;
 
     Ok(LocalAttestationSummary {
         measurement,

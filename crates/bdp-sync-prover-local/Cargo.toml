@@ -9,6 +9,7 @@ license.workspace = true
 # selects between at startup
 bdp-sync-prover.workspace = true
 bdp-sync-prover-snp.workspace = true
+bdp-ra-tls.workspace = true
 
 # Crypto — Ed25519 per-change signing + HKDF key derivation
 ed25519-dalek.workspace = true

@@ -224,185 +224,39 @@ fn summarise(report: &SnpReport) -> SnpReportSummary {
 
 #[cfg(test)]
 mod tests {
-    //! A complete fake AMD PKI: RSA-PSS ARK (self-signed) → RSA-PSS ASK →
-    //! ECDSA-P384 VCEK, exactly the algorithms AMD uses, so the verifier's
-    //! chain logic runs for real against an injected root.
+    //! Chain logic against the generated AMD-shaped PKI of
+    //! [`crate::test_pki`]: the verifier's real code runs against an
+    //! injected root.
 
     use std::collections::BTreeMap;
-    use std::str::FromStr;
-    use std::sync::OnceLock;
-
-    use p384::ecdsa::signature::DigestSigner;
-    use rand_core::OsRng;
-    use rsa::pss::SigningKey as RsaPssSigningKey;
-    use rsa::sha2::{Digest, Sha384};
-    use rsa::signature::Keypair;
-    use rsa::RsaPrivateKey;
-    use sev::certs::snp::ecdsa::Signature as SnpSignature;
-    use sev::firmware::guest::GuestPolicy;
-    use x509_cert::builder::{Builder, CertificateBuilder, Profile};
-    use x509_cert::der::Encode;
-    use x509_cert::name::Name;
-    use x509_cert::serial_number::SerialNumber;
-    use x509_cert::spki::SubjectPublicKeyInfoOwned;
-    use x509_cert::time::Validity;
 
     use super::*;
     use crate::attestation::identity_report_data;
-
-    /// Number of bytes of the report covered by its signature.
-    const SIGNED_LEN: usize = 0x2a0;
-
-    struct FakePki {
-        vcek_key: p384::ecdsa::SigningKey,
-        /// DER, leaf first.
-        chain: Vec<Vec<u8>>,
-        /// A second, unrelated root.
-        other_ark: Vec<u8>,
-    }
-
-    fn pki() -> &'static FakePki {
-        static PKI: OnceLock<FakePki> = OnceLock::new();
-        PKI.get_or_init(build_pki)
-    }
-
-    fn name(s: &str) -> Name {
-        Name::from_str(s).expect("name")
-    }
-
-    fn validity() -> Validity {
-        Validity::from_now(std::time::Duration::from_secs(3600)).expect("validity")
-    }
-
-    fn rsa_key() -> RsaPssSigningKey<Sha384> {
-        // 2048 bits keeps the test fast; AMD uses 4096 but the verifier is
-        // agnostic to the modulus size.
-        RsaPssSigningKey::<Sha384>::new(RsaPrivateKey::new(&mut OsRng, 2048).expect("rsa key"))
-    }
-
-    fn build_pki() -> FakePki {
-        let ark_key = rsa_key();
-        let ask_key = rsa_key();
-        let vcek_key = p384::ecdsa::SigningKey::random(&mut OsRng);
-
-        let ark = CertificateBuilder::new(
-            Profile::Root,
-            SerialNumber::from(1u32),
-            validity(),
-            name("CN=TEST-ARK,O=BDP Test PKI"),
-            SubjectPublicKeyInfoOwned::from_key(ark_key.verifying_key()).expect("spki"),
-            &ark_key,
-        )
-        .expect("ark builder")
-        .build_with_rng::<rsa::pss::Signature>(&mut OsRng)
-        .expect("ark");
-
-        let ask = CertificateBuilder::new(
-            Profile::SubCA {
-                issuer: name("CN=TEST-ARK,O=BDP Test PKI"),
-                path_len_constraint: Some(0),
-            },
-            SerialNumber::from(2u32),
-            validity(),
-            name("CN=TEST-ASK,O=BDP Test PKI"),
-            SubjectPublicKeyInfoOwned::from_key(ask_key.verifying_key()).expect("spki"),
-            &ark_key,
-        )
-        .expect("ask builder")
-        .build_with_rng::<rsa::pss::Signature>(&mut OsRng)
-        .expect("ask");
-
-        let vcek = CertificateBuilder::new(
-            Profile::Leaf {
-                issuer: name("CN=TEST-ASK,O=BDP Test PKI"),
-                enable_key_agreement: false,
-                enable_key_encipherment: false,
-            },
-            SerialNumber::from(3u32),
-            validity(),
-            name("CN=TEST-VCEK,O=BDP Test PKI"),
-            SubjectPublicKeyInfoOwned::from_key(*vcek_key.verifying_key()).expect("spki"),
-            &ask_key,
-        )
-        .expect("vcek builder")
-        .build_with_rng::<rsa::pss::Signature>(&mut OsRng)
-        .expect("vcek");
-
-        let other_key = rsa_key();
-        let other_ark = CertificateBuilder::new(
-            Profile::Root,
-            SerialNumber::from(9u32),
-            validity(),
-            name("CN=OTHER-ARK,O=Someone Else"),
-            SubjectPublicKeyInfoOwned::from_key(other_key.verifying_key()).expect("spki"),
-            &other_key,
-        )
-        .expect("other builder")
-        .build_with_rng::<rsa::pss::Signature>(&mut OsRng)
-        .expect("other ark");
-
-        FakePki {
-            vcek_key,
-            chain: vec![
-                vcek.to_der().expect("der"),
-                ask.to_der().expect("der"),
-                ark.to_der().expect("der"),
-            ],
-            other_ark: other_ark.to_der().expect("der"),
-        }
-    }
+    use crate::test_pki::{unsigned_report, TestPki};
 
     const MEASUREMENT: [u8; 48] = [0x4D; 48];
     const ENCLAVE_PK: [u8; 32] = [0x42; 32];
     const RM: [u8; 32] = [0x5A; 32];
 
-    fn unsigned_report(report_data: [u8; 64], debug: bool, snp_svn: u8) -> SnpReport {
-        let mut report = SnpReport {
-            version: 2,
-            ..SnpReport::default()
-        };
-        report.sig_algo = 1;
-        report.report_data = report_data;
-        report.measurement = MEASUREMENT;
-        report.chip_id = [0x11; 64];
-        report.reported_tcb.bootloader = 3;
-        report.reported_tcb.snp = snp_svn;
-        report.reported_tcb.microcode = 209;
-        let mut policy = GuestPolicy::default();
-        policy.set_abi_minor(31);
-        policy.set_debug_allowed(debug);
-        policy.set_smt_allowed(true);
-        report.policy = policy;
-        report
+    fn pki() -> &'static TestPki {
+        TestPki::get()
     }
 
-    /// Sign with the fake VCEK exactly as the firmware does: ECDSA-P384 over
-    /// SHA-384 of the first 0x2a0 bytes, `r`/`s` little-endian in 72 bytes.
-    fn signed_report(mut report: SnpReport) -> Vec<u8> {
-        let raw = report.to_bytes().expect("encode").to_vec();
-        let digest = Sha384::new_with_prefix(&raw[..SIGNED_LEN]);
-        let sig: p384::ecdsa::Signature = pki().vcek_key.sign_digest(digest);
-        let le72 = |be: &[u8]| {
-            let mut out = [0u8; 72];
-            for (i, b) in be.iter().rev().enumerate() {
-                out[i] = *b;
-            }
-            out
-        };
-        report.signature = SnpSignature::new(le72(&sig.r().to_bytes()), le72(&sig.s().to_bytes()));
-        report.to_bytes().expect("encode signed").to_vec()
-    }
-
-    fn good_report() -> Vec<u8> {
-        signed_report(unsigned_report(
+    fn signed(debug: bool, snp_svn: u8) -> Vec<u8> {
+        pki().sign_report(unsigned_report(
             identity_report_data(&ENCLAVE_PK, &RM),
-            false,
-            21,
+            MEASUREMENT,
+            debug,
+            snp_svn,
         ))
     }
 
+    fn good_report() -> Vec<u8> {
+        signed(false, 21)
+    }
+
     fn roots() -> SnpRoots {
-        SnpRoots::from_der(&[pki().chain[2].clone()]).expect("roots")
+        pki().roots()
     }
 
     /// The unrelated root of the generated PKI, for the AMD fixture tests.
@@ -440,9 +294,8 @@ mod tests {
 
     #[test]
     fn test_untrusted_root_is_rejected_before_signature_work() {
-        let other = SnpRoots::from_der(&[pki().other_ark.clone()]).expect("roots");
         assert!(matches!(
-            verify_snp_report(&good_report(), &pki().chain, &other),
+            verify_snp_report(&good_report(), &pki().chain, &pki().other_roots()),
             Err(SnpVerificationError::UntrustedRoot)
         ));
     }
@@ -512,13 +365,8 @@ mod tests {
 
     #[test]
     fn test_debug_bit_fails_policy() {
-        let report = signed_report(unsigned_report(
-            identity_report_data(&ENCLAVE_PK, &RM),
-            true,
-            21,
-        ));
         match verify_snp_attestation(
-            &report,
+            &signed(true, 21),
             &pki().chain,
             &roots(),
             &ENCLAVE_PK,
@@ -534,13 +382,8 @@ mod tests {
 
     #[test]
     fn test_tcb_below_floor_fails_policy() {
-        let report = signed_report(unsigned_report(
-            identity_report_data(&ENCLAVE_PK, &RM),
-            false,
-            19,
-        ));
         match verify_snp_attestation(
-            &report,
+            &signed(false, 19),
             &pki().chain,
             &roots(),
             &ENCLAVE_PK,

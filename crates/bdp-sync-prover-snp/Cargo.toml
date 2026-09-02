@@ -5,8 +5,10 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-# Workspace crates — enclave trait and abstract attestation contract
+# Workspace crates — enclave trait, abstract attestation contract, RA-TLS
+# attester trait
 bdp-sync-prover.workspace = true
+bdp-ra-tls.workspace = true
 
 # AMD SEV-SNP report retrieval and parsing
 sev.workspace = true

@@ -315,6 +315,52 @@ fn enclave_type() -> EnclaveType {
     }
 }
 
+// ── SnpAttester ──────────────────────────────────────────────────────────
+
+/// RA-TLS attester for the SEV-SNP profile: a fresh hardware report per
+/// binding (RFC-0009 Stage 2).
+pub struct SnpAttester<S: ReportSource> {
+    source: S,
+    manifest: RuntimeManifest,
+}
+
+impl<S: ReportSource> SnpAttester<S> {
+    /// An attester over `source` for an enclave running `manifest`.
+    pub fn new(source: S, manifest: RuntimeManifest) -> Self {
+        Self { source, manifest }
+    }
+}
+
+impl<S: ReportSource> bdp_ra_tls::Attester for SnpAttester<S> {
+    fn manifest(&self) -> &RuntimeManifest {
+        &self.manifest
+    }
+
+    fn evidence(
+        &self,
+        report_data: &[u8; 64],
+    ) -> Result<bdp_ra_tls::Evidence, bdp_ra_tls::RaTlsError> {
+        let raw = self
+            .source
+            .identity_report(*report_data)
+            .map_err(|e| bdp_ra_tls::RaTlsError::Attester(e.to_string()))?;
+        let report = SnpReport::from_bytes(&raw.report)
+            .map_err(|e| bdp_ra_tls::RaTlsError::Attester(format!("malformed report: {e}")))?;
+        if report.report_data != *report_data {
+            return Err(bdp_ra_tls::RaTlsError::Attester(
+                "report does not carry the requested binding".into(),
+            ));
+        }
+        Ok(bdp_ra_tls::Evidence {
+            platform: TeePlatform::AmdSevSnp,
+            enclave_type: enclave_type(),
+            report: raw.report,
+            cert_chain: raw.cert_chain,
+            manifest: self.manifest.clone(),
+        })
+    }
+}
+
 // ── SnpEnclave ───────────────────────────────────────────────────────────
 
 /// The SEV-SNP enclave: an in-guest Ed25519 key bound by one boot report.

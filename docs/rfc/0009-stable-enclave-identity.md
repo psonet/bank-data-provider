@@ -159,7 +159,7 @@ tee {
 
 Three stacked pull requests on RFC-0008's stack (PR #79).
 
-### Stage 1 — Sealed identity cache
+### Stage 1 — Sealed identity cache — *implemented*
 
 - `bdp-sync-prover-snp`: a `Sealer` trait over `SNP_GET_DERIVED_KEY` with
   the device implementation on Linux; `IdentityCache` (seal / unseal /
@@ -171,7 +171,7 @@ Three stacked pull requests on RFC-0008's stack (PR #79).
   under another derived key, a tampered blob, or a different measurement
   flag falls back to a fresh key with a logged reason.
 
-### Stage 2 — RA-TLS
+### Stage 2 — RA-TLS — *implemented*
 
 - New crate `bdp-ra-tls`: evidence extension encoding; certificate
   issuance for the Local and SNP profiles; rustls client and server

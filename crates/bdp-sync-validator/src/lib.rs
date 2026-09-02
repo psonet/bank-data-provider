@@ -37,10 +37,12 @@ pub mod policy;
 pub mod registration;
 pub mod signature;
 pub mod snp;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_pki;
 
 // Re-export key public types and functions for convenience.
 pub use attestation::{
-    identity_report_data, verify_identity_binding, verify_local_attestation,
+    identity_report_data, verify_identity_binding, verify_local_attestation, verify_local_document,
     LocalAttestationSummary,
 };
 pub use error::{AttestationVerificationError, SignatureVerificationError};

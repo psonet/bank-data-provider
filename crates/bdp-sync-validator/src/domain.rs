@@ -30,6 +30,8 @@ pub const TAG_SYNC_CHANGE: u8 = 0x11;
 pub const TAG_SETTLEMENT: u8 = 0x12;
 /// Tag of the session-level commitment signature.
 pub const TAG_SYNC_COMMITMENT: u8 = 0x13;
+/// Tag of the RA-TLS certificate-key binding (RFC-0009).
+pub const TAG_RA_TLS: u8 = 0x14;
 /// Tag of the attester root's deployment registration (signed by the
 /// attester key, not the enclave key).
 pub const TAG_DEPLOYMENT_REGISTRATION: u8 = 0x21;
@@ -77,6 +79,7 @@ mod tests {
         assert_eq!(TAG_SYNC_CHANGE, SigningTag::SyncChange.as_byte());
         assert_eq!(TAG_SETTLEMENT, SigningTag::Settlement.as_byte());
         assert_eq!(TAG_SYNC_COMMITMENT, SigningTag::SyncCommitment.as_byte());
+        assert_eq!(TAG_RA_TLS, SigningTag::RaTls.as_byte());
         assert_eq!(
             TAG_DEPLOYMENT_REGISTRATION,
             SigningTag::DeploymentRegistration.as_byte()

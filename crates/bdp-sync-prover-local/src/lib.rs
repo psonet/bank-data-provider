@@ -262,6 +262,15 @@ impl LocalEnclave {
         Ok(enclave)
     }
 
+    /// A self-signed attestation document carrying an arbitrary 64-byte
+    /// binding — what the Local profile has instead of a hardware report.
+    ///
+    /// Used for the RA-TLS certificate binding (RFC-0009); the boot
+    /// identity report is taken at construction.
+    pub fn attestation_document(&self, report_data: &[u8; 64]) -> Result<Vec<u8>, EnclaveError> {
+        self.build_cose_sign1(report_data)
+    }
+
     /// Measurement the enclave reports: `SHA-256("{id}-v{version}")`.
     ///
     /// A verifier without the binary recomputes this from the enclave type
@@ -430,6 +439,28 @@ impl LocalEnclave {
             .map_err(|e| EnclaveError::Encoding(format!("COSE_Sign1: {e}")))?;
 
         Ok(cose_bytes)
+    }
+}
+
+impl bdp_ra_tls::Attester for LocalEnclave {
+    fn manifest(&self) -> &RuntimeManifest {
+        &self.manifest
+    }
+
+    fn evidence(
+        &self,
+        report_data: &[u8; 64],
+    ) -> Result<bdp_ra_tls::Evidence, bdp_ra_tls::RaTlsError> {
+        let report = self
+            .attestation_document(report_data)
+            .map_err(|e| bdp_ra_tls::RaTlsError::Attester(e.to_string()))?;
+        Ok(bdp_ra_tls::Evidence {
+            platform: TeePlatform::Local,
+            enclave_type: Self::enclave_type_static(),
+            report,
+            cert_chain: Vec::new(),
+            manifest: self.manifest.clone(),
+        })
     }
 }
 
