@@ -552,7 +552,7 @@ Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
 be cached per `(enclave_public_key, rm_digest)`, for as long as the CRL
 consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload.
 The measurements step 2 accepts should come from a release fragment the
-release signing key key signed (section 10), not from a file someone handed you. The library is `bdp-sync-validator`; the C FFI exposes
+release signing key key signed (section 10), not from a file someone handed you. The library is `bdp-sync-validator`; the C FFI (built with `cargo build -p bdp-sync-validator --features ffi`) exposes
 `bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
 `bdp_verify_proof` for non-Rust consumers.
 
