@@ -33,8 +33,9 @@ pub enum RevocationFacts {
     /// No revocation list for the chain's issuer was available.
     NotChecked,
     /// A list signed by the chain's root was consulted and names none of
-    /// the chain's certificates.
-    Checked,
+    /// the chain's certificates. `current` is false when the list is past
+    /// its `nextUpdate` (the issuer has published a newer one).
+    Checked { current: bool },
     /// A list signed by the chain's root names one of its certificates.
     Revoked { which: String, serial: String },
 }
@@ -53,6 +54,9 @@ pub struct ReportFacts<'a> {
     pub chip_id: Option<&'a [u8]>,
     /// What a revocation check of the chain found.
     pub revocation: RevocationFacts,
+    /// The local profile's document signing key (P-384 SEC1 bytes);
+    /// `None` on hardware platforms.
+    pub local_signing_key: Option<&'a [u8]>,
 }
 
 // ── PolicyViolation ──────────────────────────────────────────────────────
@@ -83,6 +87,17 @@ pub enum PolicyViolation {
     /// The policy requires a revocation check and none could be made
     /// (RFC-0016).
     NoRevocationList,
+    /// The consulted revocation list is past its `nextUpdate` and the
+    /// policy requires a current one (RFC-0016).
+    RevocationListStale,
+    /// The policy requires an accepted-measurement list and has none: a
+    /// production policy with no measurements would accept any code.
+    NoAcceptedMeasurements,
+    /// The policy requires TCB floors and has none.
+    NoTcbFloors,
+    /// The local-profile document was signed by a key the policy does not
+    /// list under `local_attestation_keys` (RFC-0016).
+    LocalKeyNotTrusted { key: Vec<u8> },
 }
 
 impl fmt::Display for PolicyViolation {
@@ -125,6 +140,20 @@ impl fmt::Display for PolicyViolation {
             Self::NoRevocationList => f.write_str(
                 "no revocation list for the chain's root was available (pass the AMD CRL)",
             ),
+            Self::RevocationListStale => {
+                f.write_str("the revocation list is past its next update; fetch a current one")
+            }
+            Self::NoAcceptedMeasurements => f.write_str(
+                "the policy lists no accepted measurement (a production policy must name the code it trusts)",
+            ),
+            Self::NoTcbFloors => {
+                f.write_str("the policy sets no TCB floor (a production policy must)")
+            }
+            Self::LocalKeyNotTrusted { key } => write!(
+                f,
+                "local signing key {} is not in local_attestation_keys",
+                hex::encode(key)
+            ),
         }
     }
 }
@@ -154,6 +183,14 @@ pub struct AttestationPolicy {
     /// setting; a listed set makes the software enclave's document a
     /// statement by a known party.
     pub local_attestation_keys: Vec<Vec<u8>>,
+    /// Refuse to evaluate with an empty `accepted_measurements`: an empty
+    /// list means "any code", which a production policy must never mean.
+    pub require_accepted_measurements: bool,
+    /// Refuse to evaluate with an empty `tcb_floor`.
+    pub require_tcb_floors: bool,
+    /// Reject a chain whose consulted revocation list is past its
+    /// `nextUpdate` (RFC-0016).
+    pub reject_stale_revocation_list: bool,
 }
 
 impl AttestationPolicy {
@@ -168,6 +205,9 @@ impl AttestationPolicy {
             revoked_chip_ids: Vec::new(),
             require_revocation_check: false,
             local_attestation_keys: Vec::new(),
+            require_accepted_measurements: false,
+            require_tcb_floors: false,
+            reject_stale_revocation_list: false,
         }
     }
 
@@ -186,6 +226,9 @@ impl AttestationPolicy {
             revoked_chip_ids: Vec::new(),
             require_revocation_check: true,
             local_attestation_keys: Vec::new(),
+            require_accepted_measurements: true,
+            require_tcb_floors: true,
+            reject_stale_revocation_list: true,
         }
     }
 
@@ -199,6 +242,20 @@ impl AttestationPolicy {
     /// Evaluate the policy; `Ok` means every rule passed.
     pub fn evaluate(&self, facts: &ReportFacts<'_>) -> Result<(), Vec<PolicyViolation>> {
         let mut violations = Vec::new();
+
+        // A policy that names nothing accepts everything; a production
+        // policy says so instead of passing (stack review, RFC-0008).
+        if self.require_accepted_measurements && self.accepted_measurements.is_empty() {
+            violations.push(PolicyViolation::NoAcceptedMeasurements);
+        }
+        if self.require_tcb_floors && self.tcb_floor.is_empty() {
+            violations.push(PolicyViolation::NoTcbFloors);
+        }
+        if let Some(key) = facts.local_signing_key {
+            if !self.accepts_local_key(key) {
+                violations.push(PolicyViolation::LocalKeyNotTrusted { key: key.to_vec() });
+            }
+        }
 
         if !self.accepted_measurements.is_empty()
             && !self
@@ -237,6 +294,9 @@ impl AttestationPolicy {
             }
             RevocationFacts::NotChecked if self.require_revocation_check => {
                 violations.push(PolicyViolation::NoRevocationList);
+            }
+            RevocationFacts::Checked { current: false } if self.reject_stale_revocation_list => {
+                violations.push(PolicyViolation::RevocationListStale);
             }
             _ => {}
         }
@@ -290,8 +350,51 @@ mod tests {
                 smt_enabled: true,
             },
             chip_id: Some(&[0xC1; 64]),
-            revocation: RevocationFacts::Checked,
+            revocation: RevocationFacts::Checked { current: true },
+            local_signing_key: None,
         }
+    }
+
+    #[test]
+    fn test_production_refuses_to_run_on_an_empty_policy() {
+        let tcb = tcb();
+        let f = facts(&tcb, &[0xAA; 48]);
+        let mut empty = AttestationPolicy::production(Vec::new(), BTreeMap::new());
+        let err = empty.evaluate(&f).unwrap_err();
+        assert!(err.contains(&PolicyViolation::NoAcceptedMeasurements));
+        assert!(err.contains(&PolicyViolation::NoTcbFloors));
+        empty.accepted_measurements = vec![vec![0xAA; 48]];
+        empty.tcb_floor.insert("snp".into(), 21);
+        assert_eq!(empty.evaluate(&f), Ok(()));
+        // The permissive policy is allowed to be empty.
+        assert_eq!(AttestationPolicy::permissive().evaluate(&f), Ok(()));
+    }
+
+    #[test]
+    fn test_local_key_and_stale_crl_rules() {
+        let tcb = tcb();
+        let mut f = facts(&tcb, &[0xAA; 48]);
+        let mut policy = production();
+        policy.accepted_measurements.clear();
+        policy.require_accepted_measurements = false;
+
+        f.local_signing_key = Some(b"k2");
+        assert_eq!(policy.evaluate(&f), Ok(()), "no keys listed: any key");
+        policy.local_attestation_keys = vec![b"k1".to_vec()];
+        assert!(matches!(
+            policy.evaluate(&f).unwrap_err()[..],
+            [PolicyViolation::LocalKeyNotTrusted { .. }]
+        ));
+        f.local_signing_key = Some(b"k1");
+        assert_eq!(policy.evaluate(&f), Ok(()));
+
+        f.revocation = RevocationFacts::Checked { current: false };
+        assert_eq!(
+            policy.evaluate(&f),
+            Err(vec![PolicyViolation::RevocationListStale])
+        );
+        policy.reject_stale_revocation_list = false;
+        assert_eq!(policy.evaluate(&f), Ok(()));
     }
 
     #[test]
@@ -299,6 +402,7 @@ mod tests {
         let tcb = tcb();
         let mut policy = production();
         policy.accepted_measurements.clear();
+        policy.require_accepted_measurements = false;
         let mut f = facts(&tcb, &[0xAA; 48]);
         assert_eq!(policy.evaluate(&f), Ok(()));
 
@@ -318,7 +422,7 @@ mod tests {
             [PolicyViolation::CertificateRevoked { .. }]
         ));
 
-        f.revocation = RevocationFacts::Checked;
+        f.revocation = RevocationFacts::Checked { current: true };
         policy.revoked_chip_ids = vec![vec![0xC1; 64]];
         assert!(matches!(
             policy.evaluate(&f).unwrap_err()[..],

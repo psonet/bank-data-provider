@@ -351,10 +351,11 @@ impl VerifierRegistry {
             .collect()
     }
 
-    /// The AMD CRLs as DER.
+    /// The AMD CRLs as DER (a PEM entry may hold several).
     pub fn amd_crl_bytes(&self) -> Result<Vec<Vec<u8>>, RegistryError> {
         use base64::Engine as _;
-        self.amd_crls
+        let per_entry: Vec<Vec<Vec<u8>>> = self
+            .amd_crls
             .iter()
             .map(|text| {
                 let bytes = if text.contains("-----BEGIN") {
@@ -368,20 +369,23 @@ impl VerifierRegistry {
                             reason: format!("neither PEM nor base64: {e}"),
                         })?
                 };
-                let der = crate::crl::crl_der(&bytes).map_err(|e| RegistryError::InvalidHex {
+                let ders = crate::crl::crl_ders(&bytes).map_err(|e| RegistryError::InvalidHex {
                     field: "amd_crls",
                     value: text.chars().take(24).collect(),
                     reason: e.to_string(),
                 })?;
-                <x509_cert::crl::CertificateList as x509_cert::der::Decode>::from_der(&der)
-                    .map_err(|e| RegistryError::InvalidHex {
-                        field: "amd_crls",
-                        value: text.chars().take(24).collect(),
-                        reason: format!("not a CRL: {e}"),
-                    })?;
-                Ok(der)
+                for der in &ders {
+                    <x509_cert::crl::CertificateList as x509_cert::der::Decode>::from_der(der)
+                        .map_err(|e| RegistryError::InvalidHex {
+                            field: "amd_crls",
+                            value: text.chars().take(24).collect(),
+                            reason: format!("not a CRL: {e}"),
+                        })?;
+                }
+                Ok(ders)
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok(per_entry.into_iter().flatten().collect())
     }
 
     /// The accepted local-profile signing keys as SEC1 bytes.

@@ -173,10 +173,15 @@ column) and how many `ADDED` changes proved their key absent before.
 Pass `--after <sequence>:<root>` from the previous run to check
 `Continuity`, `--registry <file>` (section 5.1) instead of repeating the
 policy flags, and `--amd-crl <file>` (section 10) for a SEV-SNP stream.
-Add `--require-production` to turn all of it into a gate (exit code 1 on
-any rejection); against the mock provider that gate fails by design
+The exit code is 1 whenever a signature, a proof or the commitment
+signature fails to verify, whatever the flags. Add `--require-production`
+to also gate on the policies (attestation, source, registration, an
+unattested stream); against the mock provider that gate fails by design
 (`provider is mock`, `all-zero sealing key`, development SRS, no
-jurisdiction rule for `mock`, no upstream pinned).
+jurisdiction rule for `mock`, no upstream pinned). A production registry
+must carry `measurements`, `tcb_floors`, `srs_digests` and `upstream_pins`
+for the provider: the production policies refuse to run on an empty list
+rather than accept anything.
 
 ---
 
@@ -474,7 +479,8 @@ Verification order, as the CLI does it and as a consumer should:
    whose issuer is the chain's ARK is verified under the ARK and consulted
    for the ASK and ARK serials, and the report's `CHIP_ID` is checked
    against the verifier's `revoked_chip_ids` (RFC-0016, section 10); the
-   production policy refuses a chain it could not check. Both return the
+   production policy refuses a chain it could not check, a stale list, an
+   empty measurement list and empty TCB floors. Both return the
    **measurement read from the verified document**; never trust a
    measurement from anywhere else. A local document's summary also names
    the P-384 key that signed it, which `local_attestation_keys` pins.
@@ -498,7 +504,8 @@ Verification order, as the CLI does it and as a consumer should:
    open `commitment_root` (to the content hash, or to absence for
    `REMOVED`), and an `ADDED` change's pre-mutation proof must open
    `prev_commitment_root` to absence (RFC-0010, RFC-0011). An `ADDED`
-   change without one cannot show the key was new.
+   change without one fails (`MissingPreviousProof`): it cannot show the
+   key was new.
 5. **Registration.** `verify_registration_trusted(RegistrationFields {
    enclave_public_key: <the commitment's>, measurements, platform_tcb,
    rm_digest: <recomputed>, attester_public_key, signature }, enclave_pk,
@@ -509,10 +516,11 @@ Verification order, as the CLI does it and as a consumer should:
 6. **Source policy.** `SourcePolicy::production().evaluate(manifest)`:
    provider is not `mock`, release build, production host and environment
    for the provider, non-zero sealing key, not the development SRS
-   (`forbid_dev_srs`; `accepted_srs_digests` pins the SRS further), a
-   committee pinned, the bank-identifier scheme fits the disclosed
-   `jurisdiction`, and the upstream pinned to a CA
-   (`accepted_upstream_pins` lists which, per provider; RFC-0016).
+   (`forbid_dev_srs`; `accepted_srs_digests` must be non-empty and pins
+   the SRS), a committee pinned, the bank-identifier scheme fits the
+   disclosed `jurisdiction`, and the upstream pinned to a CA the policy
+   lists for the provider (`accepted_upstream_pins`; a provider with no
+   list is refused; RFC-0016).
 7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
    for the account and require the next commitment to carry
    `sequence + 1` with that root as its `prev_commitment_root`
@@ -1062,14 +1070,16 @@ certificate, or read them from a trusted deployment's manifest line.
   ARK that lists revoked ASK and ARK certificates
   (`https://kdsintf.amd.com/vcek/v1/<product>/crl`, DER). Keep it in the
   registry (`amd_crls`, PEM or base64 DER) or pass `--amd-crl <file>`. The
-  CLI verifies the CRL that names the chain's ARK under the ARK's key,
-  consults it for the ASK and ARK serials, and prints `Revocation: CRL by
-  the chain's ARK consulted ✓`, adding `past its next update: refresh it`
-  when the list is stale. The production policy rejects a chain it could
-  not check (`no revocation list for the chain's root was available`),
-  any policy rejects a revoked certificate, and a CRL that names the ARK
-  but does not verify makes the stream fail rather than pass. Refresh the
-  list on the cadence AMD states in `nextUpdate`.
+  CLI verifies every CRL that names the chain's ARK under the ARK's key,
+  consults them all for the ASK and ARK serials (a stale list next to a
+  fresh one cannot hide a revocation), and prints `Revocation: CRL by the
+  chain's ARK consulted ✓`, adding `past its next update: refresh it`
+  when no consulted list is current. The production policy rejects a
+  chain it could not check (`no revocation list for the chain's root was
+  available`) and one whose lists are all stale; any policy rejects a
+  revoked certificate; a CRL that names the ARK but does not verify makes
+  the stream fail rather than pass. A PEM file may hold several lists.
+  Refresh on the cadence AMD states in `nextUpdate`.
 - **Chip revocation.** The CLI prints the report's `Chip id:`; an
   organisation that stops trusting a machine lists it under
   `revoked_chip_ids` and its reports are rejected (`chip … is revoked by
@@ -1078,10 +1088,12 @@ certificate, or read them from a trusted deployment's manifest line.
   `Local key:`, the P-384 key that signed the document. With
   `local_attestation_keys` empty any key is accepted (the development
   setting, marked as such in the output); with keys listed, a document
-  under any other key is rejected. This makes a local deployment's
-  statement attributable to a party the verifier chose, but not a
-  hardware statement: `--require-production` still rejects the local
-  profile.
+  under any other key is rejected by the policy engine itself
+  (`LocalKeyNotTrusted`), in the CLI, in RA-TLS and in any library
+  consumer. The local profile runs through the same `evaluate` as
+  hardware, with honest flags (debug, migration and SMT all "enabled"),
+  so it is attributable to a party the verifier chose but never a
+  hardware statement: `--require-production` still rejects it.
 
 ## Known gaps to plan around
 

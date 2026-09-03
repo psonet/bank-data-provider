@@ -193,6 +193,9 @@ fn peer_policy(
             // (RFC-0016), the peer policy is measurement and policy bits.
             let mut policy = AttestationPolicy::production(allowed, Default::default());
             policy.require_revocation_check = false;
+            // No floor is configurable for peers yet; the measurement list
+            // is never empty (it holds at least our own).
+            policy.require_tcb_floors = false;
             policy
         },
         required_rm_digest: Some(manifest.digest()),

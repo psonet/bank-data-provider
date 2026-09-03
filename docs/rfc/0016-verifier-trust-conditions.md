@@ -83,22 +83,34 @@ read from the environment (`--key-env`), never written to disk.
   ARK that lists revoked ASK and ARK certificates. The verifier holds it
   (`amd_crls` in the registry, PEM or base64 DER, or `--amd-crl <file>`);
   the CRL whose issuer is the chain's ARK is verified under the ARK's key
-  (RSASSA-PSS/SHA-384 as AMD signs; the PKCS#1 v1.5 forms for a mirror
-  that re-signs) and consulted for the ASK and ARK serials
-  (`check_revocation`). A CRL that names the ARK but does not verify is an
-  error, never a pass; one by another issuer is ignored. The production
-  policy requires the check (`NoRevocationList` otherwise) and any policy
-  rejects a revoked certificate (`CertificateRevoked`). The consulted
-  list's `nextUpdate` is reported so a stale list is visible.
+  (RSASSA-PSS/SHA-384 as AMD signs; the PKCS#1 v1.5 forms are accepted
+  too) and consulted for the ASK and ARK serials (`check_revocation`).
+  **Every** CRL naming the ARK is consulted, so a stale list kept next to
+  a fresh one cannot shadow it: the chain is revoked if any of them says
+  so. A CRL that names the ARK but does not verify is an error, never a
+  pass; one by another issuer is ignored. The production policy requires
+  the check (`NoRevocationList` otherwise), rejects a list past its
+  `nextUpdate` (`RevocationListStale`), and any policy rejects a revoked
+  certificate (`CertificateRevoked`). A PEM file may hold several lists.
 - **Chip revocation.** `revoked_chip_ids` in the registry lets an
   organisation stop trusting a chip: the report's `CHIP_ID` (now in the
   summary and the CLI output) is checked against it (`ChipRevoked`).
 - **Trusted development roots.** The local-profile document's P-384
-  signing key is now in the verification summary and printed; a verifier
-  that lists `local_attestation_keys` accepts a document only under one of
-  them. Empty means any key, the development setting. The chain of a SNP
-  report still has to reach AMD's roots; instances verifying each other
-  over RA-TLS hold no CRL, so the peer policy does not require the check.
+  signing key is in the verification summary and in `ReportFacts`
+  (`local_signing_key`); `AttestationPolicy::evaluate` rejects a key
+  outside `local_attestation_keys` (`LocalKeyNotTrusted`) wherever the
+  policy runs — the CLI, RA-TLS peers, any library consumer. Empty means
+  any key, the development setting. The chain of a SNP report still has to
+  reach AMD's roots; instances verifying each other over RA-TLS hold no
+  CRL, so the peer policy does not require the check.
+- **A production policy refuses to run empty.** `AttestationPolicy::
+  production` rejects with `NoAcceptedMeasurements` / `NoTcbFloors` when
+  its lists are empty, and `SourcePolicy::production` with `NoAcceptedSrs`
+  / `NoAcceptedUpstreamPins` when the verifier's registry names no SRS
+  digest or no accepted CA for the provider. An empty list used to mean
+  "any", which is what a production verifier must never mean; the lists
+  come from the registry (`measurements`, `tcb_floors`, `srs_digests`,
+  `upstream_pins`).
 
 ### What "trust the enclave signature" then means
 

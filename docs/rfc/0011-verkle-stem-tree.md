@@ -136,10 +136,12 @@ Two stacked pull requests on RFC-0010's stack (PR #84).
 
 ### Stage 2 — Pipeline and verification — *implemented*
 
-- RFC-0003 updated; the validator documents an `ADDED` without a previous
-  proof as unable to show the key was new, and the CLI rejects it under
-  `--require-production`. (`SyncCommitment::get`, the guard and the
-  absence proofs themselves landed with stage 1.)
+- RFC-0003 updated; the validator **fails** an `ADDED` change without a
+  previous-state absence proof (`MissingPreviousProof`): the prover cannot
+  show the key was new, and no policy flag makes that acceptable. (Before
+  the stack review the library reported it and only the CLI rejected it
+  under `--require-production`.) `SyncCommitment::get`, the guard and the
+  absence proofs themselves landed with stage 1.
 - **Milestone**: a mock sync's `ADDED` changes all show
   `previous-state absence proofs` in the CLI; the validator rejects an
   `ADDED` whose previous proof opens to a value.

@@ -102,7 +102,9 @@ pub fn verify_peer_certificate(
     let rm_digest = manifest_digest(&fields)?;
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);
 
-    let (report_data, measurement, facts_tcb, facts_bits, chip_id) = match evidence.platform {
+    let (report_data, measurement, facts_tcb, facts_bits, chip_id, local_key) = match evidence
+        .platform
+    {
         TeePlatform::AmdSevSnp => {
             let summary =
                 verify_snp_report(&evidence.report, &evidence.cert_chain, &policy.snp_roots)?;
@@ -112,6 +114,7 @@ pub fn verify_peer_certificate(
                 summary.platform_tcb,
                 summary.policy_bits,
                 Some(summary.chip_id),
+                None,
             )
         }
         TeePlatform::Local => {
@@ -130,6 +133,7 @@ pub fn verify_peer_certificate(
                     smt_enabled: true,
                 },
                 None,
+                Some(summary.signing_key),
             )
         }
         other => return Err(RaTlsError::PlatformRejected(other)),
@@ -147,6 +151,7 @@ pub fn verify_peer_certificate(
             chip_id: chip_id.as_ref().map(|c| c.as_slice()),
             // Peers hold no CRL; the peer policy does not require one.
             revocation: RevocationFacts::NotChecked,
+            local_signing_key: local_key.as_deref(),
         })
         .map_err(RaTlsError::Policy)?;
     if let Some(required) = policy.required_rm_digest {

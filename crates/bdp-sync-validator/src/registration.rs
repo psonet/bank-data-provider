@@ -180,7 +180,7 @@ pub fn verify_registration(
         .signature
         .try_into()
         .map_err(|_| RegistrationVerificationError::BadSignature)?;
-    key.verify(&reg.signing_message(), &Signature::from_bytes(&sig))
+    key.verify_strict(&reg.signing_message(), &Signature::from_bytes(&sig))
         .map_err(|_| RegistrationVerificationError::BadSignature)?;
 
     if reg.enclave_public_key != enclave_public_key {

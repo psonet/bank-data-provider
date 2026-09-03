@@ -126,8 +126,11 @@ fn test_policy_rejections_on_local_evidence() {
 
     let mut production = permissive();
     production.attestation = AttestationPolicy::production(vec![], Default::default());
-    // Peers hold no CRL (RFC-0016).
+    // Peers hold no CRL (RFC-0016); this test is about the policy bits, not
+    // the lists a production verifier must carry.
     production.attestation.require_revocation_check = false;
+    production.attestation.require_accepted_measurements = false;
+    production.attestation.require_tcb_floors = false;
     match verify_peer_certificate(&identity.certificate, &production) {
         Err(RaTlsError::Policy(v)) => assert!(v.contains(&PolicyViolation::DebugEnabled)),
         other => panic!("a software enclave must fail a production policy: {other:?}"),
@@ -235,6 +238,7 @@ fn snp_policy(required_manifest: Option<&RuntimeManifest>) -> PeerPolicy {
         attestation: {
             let mut p = AttestationPolicy::production(vec![vec![0x4D; 48]], Default::default());
             p.require_revocation_check = false;
+            p.require_tcb_floors = false;
             p
         },
         required_rm_digest: required_manifest.map(RuntimeManifest::digest),

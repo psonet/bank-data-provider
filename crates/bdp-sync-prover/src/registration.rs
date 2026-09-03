@@ -223,7 +223,7 @@ impl DeploymentRegistration {
             .as_slice()
             .try_into()
             .map_err(|_| RegistrationError::BadSignature)?;
-        key.verify(
+        key.verify_strict(
             &self.payload.signing_message(),
             &Signature::from_bytes(&sig),
         )

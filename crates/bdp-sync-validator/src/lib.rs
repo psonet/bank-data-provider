@@ -48,7 +48,7 @@ pub use attestation::{
     identity_report_data, verify_identity_binding, verify_local_attestation, verify_local_document,
     LocalAttestationSummary,
 };
-pub use crl::{check_revocation, crl_der, CrlError, RevocationCheck};
+pub use crl::{check_revocation, crl_der, crl_ders, CrlError, RevocationCheck};
 pub use error::{AttestationVerificationError, SignatureVerificationError};
 pub use manifest::{
     manifest_digest, verify_manifest_digest, ManifestFields, ManifestVerificationError,

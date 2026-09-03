@@ -47,7 +47,7 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    check_srs_digest, compute_content_hash, compute_id_hash, crl_der, install_srs_from_spec,
+    check_srs_digest, compute_content_hash, compute_id_hash, crl_ders, install_srs_from_spec,
     is_dev_srs, manifest_digest, verify_change_proof, verify_change_signature,
     verify_commitment_signature, verify_local_attestation, verify_registration,
     verify_registration_trusted, verify_settlement_signature, verify_snp_attestation_with_crls,
@@ -1254,7 +1254,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             eprintln!("--amd-crl {path}: {e}");
             std::process::exit(2);
         });
-        amd_crls.push(crl_der(&bytes).unwrap_or_else(|e| {
+        amd_crls.extend(crl_ders(&bytes).unwrap_or_else(|e| {
             eprintln!("--amd-crl {path}: {e}");
             std::process::exit(2);
         }));
@@ -1891,20 +1891,17 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     source_policy_failed = true;
                 }
                 // RFC-0011: every ADDED change can prove the key was absent
-                // before; one that does not is hiding whether it was.
+                // before; one that does not fails verification above
+                // (`MissingPreviousProof`), whatever the policy flags say.
                 let added_without_absence = proof_results
                     .iter()
-                    .zip(&buffered_changes)
-                    .filter(|(r, bc)| bc.change_type == 1 && matches!(r, Ok(PreviousProof::Absent)))
+                    .filter(|r| matches!(r, Err(ProofVerificationError::MissingPreviousProof)))
                     .count();
                 if added_without_absence > 0 {
                     eprintln!(
                         "  Absence:        {added_without_absence} ADDED change(s) carry no \
                          previous-state absence proof \u{2717}"
                     );
-                    if require_production {
-                        source_policy_failed = true;
-                    }
                 }
             }
             (Some(d), Some(Err(_))) => {
@@ -1940,6 +1937,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             eprintln!("  Signatures:     {verified}/{total} verified \u{2713}");
         } else {
             eprintln!("  Signatures:     {verified}/{total} verified \u{2717}");
+            // A forged or missing signature is a rejection, whatever the
+            // policy flags say.
+            if total > 0 {
+                source_policy_failed = true;
+            }
         }
 
         // Runtime manifest: its digest is not on the wire; recompute it, then
@@ -2049,10 +2051,18 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     Ok(()) => eprintln!(
                         "  Commitment sig: roots + cursor + count + time + manifest verified \u{2713}"
                     ),
-                    Err(e) => eprintln!("  Commitment sig: FAILED \u{2717} ({e})"),
+                    Err(e) => {
+                        eprintln!("  Commitment sig: FAILED \u{2717} ({e})");
+                        source_policy_failed = true;
+                    }
                 }
             }
-            _ => eprintln!("  Commitment sig: not available"),
+            _ => {
+                eprintln!("  Commitment sig: not available");
+                if require_production {
+                    source_policy_failed = true;
+                }
+            }
         }
 
         // Platform attestation. The measurement comes out of the verified
@@ -2090,17 +2100,30 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                 ""
                             }
                         );
-                        if !policy.accepts_local_key(&summary.signing_key) {
-                            eprintln!("  Policy:         REJECTED \u{2717} local signing key is not in local_attestation_keys");
+                        // The Local profile runs through the same policy
+                        // engine as hardware: honest flags of a software
+                        // enclave (nothing enforced), no TCB, no chip, no
+                        // CRL, its signing key.
+                        let facts = bdp_sync_validator::ReportFacts {
+                            measurement: &summary.measurement,
+                            platform_tcb: &[],
+                            policy_bits: bdp_sync_validator::PolicyBits {
+                                debug_enabled: true,
+                                migration_enabled: true,
+                                smt_enabled: true,
+                            },
+                            chip_id: None,
+                            revocation: RevocationFacts::NotChecked,
+                            local_signing_key: Some(&summary.signing_key),
+                        };
+                        if let Err(violations) = policy.evaluate(&facts) {
+                            eprintln!("  Policy:         REJECTED \u{2717}");
+                            for v in violations {
+                                eprintln!("    - {v}");
+                            }
                             source_policy_failed = true;
-                        }
-                        // The Local profile has no hardware policy bits; only
-                        // the measurement rule applies.
-                        if !policy.accepted_measurements.is_empty()
-                            && !policy.accepted_measurements.contains(&summary.measurement)
-                        {
-                            eprintln!("  Policy:         REJECTED \u{2717} measurement not in the accepted set");
-                            source_policy_failed = true;
+                        } else {
+                            eprintln!("  Policy:         passed");
                         }
                         verified_measurement = Some(summary.measurement);
                     }
@@ -2111,7 +2134,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
                 if require_production {
                     eprintln!(
-                        "  Policy:         REJECTED \u{2717} Local profile is not a hardware TEE"
+                        "  Platform:       REJECTED \u{2717} Local profile is not a hardware TEE"
                     );
                     source_policy_failed = true;
                 }
@@ -2147,13 +2170,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         eprintln!("  Reported TCB:   {}", tcb.join(" "));
                         eprintln!("  Chip id:        {}", hex::encode(summary.chip_id));
                         match &summary.revocation {
-                            RevocationFacts::Checked => {
-                                let stale = summary
-                                    .crl_next_update
-                                    .is_some_and(|t| t < std::time::SystemTime::now());
+                            RevocationFacts::Checked { current } => {
                                 eprintln!(
                                     "  Revocation:     CRL by the chain's ARK consulted \u{2713}{}",
-                                    if stale { " (past its next update: refresh it)" } else { "" }
+                                    if *current {
+                                        ""
+                                    } else {
+                                        " (past its next update: refresh it)"
+                                    }
                                 );
                             }
                             RevocationFacts::NotChecked => eprintln!(
@@ -2293,6 +2317,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
         // Enclave public key display.
         eprintln!("  Enclave key:    {}", hex::encode(pk));
+    } else {
+        eprintln!("  Enclave key:    not disclosed (unattested stream) \u{2717}");
+        if require_production {
+            source_policy_failed = true;
+        }
     }
     let attestation_elapsed = attestation_start.elapsed();
     let total_elapsed = rpc_start.elapsed();

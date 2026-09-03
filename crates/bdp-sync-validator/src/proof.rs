@@ -12,11 +12,12 @@
 //! - `prev_proof`, for an ADDED change, opens `prev_commitment_root` at the
 //!   same key to absence: the transaction was genuinely new, not silently
 //!   swallowed and re-announced. Since RFC-0011 every key has an absence
-//!   proof, so an ADDED change without one is reported as
-//!   [`PreviousProof::Absent`] for the caller to treat as it sees fit
-//!   (the CLI rejects it under `--require-production`). For MODIFIED and
-//!   REMOVED the previous value is not on the wire, so the previous proof
-//!   is reported as unverifiable rather than checked against a guess.
+//!   proof, so an ADDED change without one **fails**
+//!   ([`ProofVerificationError::MissingPreviousProof`]): a prover that
+//!   omits it is hiding whether the key was new. For MODIFIED and REMOVED
+//!   the previous value is not on the wire, so the previous proof is
+//!   reported as not provided or unverifiable rather than checked against
+//!   a guess.
 
 use std::fmt;
 
@@ -51,9 +52,9 @@ pub struct ProofFields<'a> {
 /// What could be established about the pre-mutation proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviousProof {
-    /// The change carried no previous proof. Provers before RFC-0011 sent
-    /// none for an ADDED key without a leaf; a current prover always does.
-    Absent,
+    /// A MODIFIED or REMOVED change carried no previous proof; nothing to
+    /// check. (An ADDED change without one is an error.)
+    NotProvided,
     /// An ADDED change's previous proof opens the previous root to absence.
     VerifiedAbsence,
     /// The previous value is not on the wire (MODIFIED / REMOVED), so the
@@ -75,6 +76,9 @@ pub enum ProofVerificationError {
     UnknownChangeType(u8),
     /// The change has no post-mutation proof.
     MissingCurrentProof,
+    /// An ADDED change has no pre-mutation absence proof (RFC-0011): the
+    /// prover cannot show the key was new.
+    MissingPreviousProof,
     /// `curr_proof` does not open `commitment_root` to the change's value.
     CurrentProofInvalid,
     /// `prev_proof` of an ADDED change does not open `prev_commitment_root`
@@ -96,6 +100,9 @@ impl fmt::Display for ProofVerificationError {
             }
             Self::UnknownChangeType(t) => write!(f, "unknown change type {t}"),
             Self::MissingCurrentProof => f.write_str("change carries no post-mutation proof"),
+            Self::MissingPreviousProof => f.write_str(
+                "ADDED change carries no previous-state absence proof (cannot show the key was new)",
+            ),
             Self::CurrentProofInvalid => {
                 f.write_str("post-mutation proof does not open the commitment root")
             }
@@ -163,7 +170,11 @@ pub fn verify_change_proof(
     }
 
     if fields.prev_proof.is_empty() {
-        return Ok(PreviousProof::Absent);
+        return if fields.change_type == CHANGE_ADDED {
+            Err(ProofVerificationError::MissingPreviousProof)
+        } else {
+            Ok(PreviousProof::NotProvided)
+        };
     }
     if fields.change_type != CHANGE_ADDED {
         return Ok(PreviousProof::Unverifiable);
@@ -208,7 +219,7 @@ mod tests {
         };
         assert_eq!(
             verify_change_proof(&root, &[], &fields),
-            Ok(PreviousProof::Absent)
+            Err(ProofVerificationError::MissingPreviousProof)
         );
 
         let wrong_content = [0x78; 32];
@@ -274,7 +285,7 @@ mod tests {
         };
         assert_eq!(
             verify_change_proof(&root, &[], &fields),
-            Ok(PreviousProof::Absent)
+            Ok(PreviousProof::NotProvided)
         );
         // The same proof does not prove the key is present.
         let as_added = ProofFields {

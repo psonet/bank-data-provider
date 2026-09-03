@@ -139,6 +139,7 @@ impl SnpReportSummary {
             policy_bits: self.policy_bits,
             chip_id: Some(&self.chip_id),
             revocation: self.revocation.clone(),
+            local_signing_key: None,
         }
     }
 }
@@ -222,7 +223,8 @@ pub fn verify_snp_attestation_with_crls(
     verify_identity_binding(enclave_public_key, rm_digest, &summary.report_data)?;
     if !crls.is_empty() {
         let RevocationCheck { facts, next_update } =
-            check_revocation(cert_chain, crls).map_err(SnpVerificationError::Revocation)?;
+            check_revocation(cert_chain, crls, std::time::SystemTime::now())
+                .map_err(SnpVerificationError::Revocation)?;
         summary.revocation = facts;
         summary.crl_next_update = next_update;
     }
@@ -397,7 +399,10 @@ mod tests {
             &production_policy(),
         )
         .expect("good report");
-        assert_eq!(summary.revocation, RevocationFacts::Checked);
+        assert_eq!(
+            summary.revocation,
+            RevocationFacts::Checked { current: true }
+        );
         assert!(summary.crl_next_update.is_some());
         let mut policy = production_policy();
         policy.revoked_chip_ids = vec![summary.chip_id.to_vec()];

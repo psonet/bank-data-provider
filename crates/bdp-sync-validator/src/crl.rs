@@ -63,32 +63,56 @@ pub struct RevocationCheck {
     pub next_update: Option<SystemTime>,
 }
 
-/// Normalize a CRL given as PEM (`-----BEGIN X509 CRL-----`) or DER to DER.
-pub fn crl_der(bytes: &[u8]) -> Result<Vec<u8>, CrlError> {
+/// Normalize a file holding one DER CRL, or one or more PEM CRL blocks
+/// (`-----BEGIN X509 CRL-----`), to a list of DER CRLs.
+pub fn crl_ders(bytes: &[u8]) -> Result<Vec<Vec<u8>>, CrlError> {
     let text = String::from_utf8_lossy(bytes);
-    if text.contains("-----BEGIN") {
-        let body: String = text
-            .lines()
-            .map(str::trim)
-            .skip_while(|l| !l.starts_with("-----BEGIN"))
-            .skip(1)
-            .take_while(|l| !l.starts_with("-----END"))
-            .collect();
-        use base64::Engine as _;
-        return base64::engine::general_purpose::STANDARD
-            .decode(body.as_bytes())
-            .map_err(|e| CrlError::InvalidCrl(format!("PEM body is not base64: {e}")));
+    if !text.contains("-----BEGIN") {
+        return Ok(vec![bytes.to_vec()]);
     }
-    Ok(bytes.to_vec())
+    use base64::Engine as _;
+    let mut out = Vec::new();
+    let mut body: Option<String> = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("-----BEGIN") {
+            body = Some(String::new());
+        } else if line.starts_with("-----END") {
+            if let Some(b) = body.take() {
+                out.push(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b.as_bytes())
+                        .map_err(|e| {
+                            CrlError::InvalidCrl(format!("PEM body is not base64: {e}"))
+                        })?,
+                );
+            }
+        } else if let Some(b) = body.as_mut() {
+            b.push_str(line);
+        }
+    }
+    if out.is_empty() {
+        return Err(CrlError::InvalidCrl("no CRL block in PEM input".into()));
+    }
+    Ok(out)
+}
+
+/// The first CRL of [`crl_ders`]; for inputs known to hold one.
+pub fn crl_der(bytes: &[u8]) -> Result<Vec<u8>, CrlError> {
+    crl_ders(bytes).map(|mut v| v.swap_remove(0))
 }
 
 /// Check the chain `[VEK, ASK, ARK]` (DER) against `crls` (DER).
 ///
-/// Returns `RevocationFacts::NotChecked` when no CRL names this ARK, so
-/// the policy decides whether that is acceptable.
+/// Every CRL whose issuer is the chain's ARK is verified under the ARK and
+/// consulted: the chain is revoked if **any** of them names its ASK or ARK
+/// (a stale list kept next to a fresh one cannot shadow it). `current` is
+/// true only if at least one consulted list is not past its `nextUpdate`
+/// at `now`. Returns `RevocationFacts::NotChecked` when no CRL names this
+/// ARK, so the policy decides whether that is acceptable.
 pub fn check_revocation(
     chain_der: &[Vec<u8>],
     crls: &[Vec<u8>],
+    now: SystemTime,
 ) -> Result<RevocationCheck, CrlError> {
     let [_, ask_der, ark_der] = chain_der else {
         return Err(CrlError::InvalidCertificate(format!(
@@ -113,6 +137,10 @@ pub fn check_revocation(
     let ark_key = rsa::RsaPublicKey::from_public_key_der(&ark_spki)
         .map_err(|e| CrlError::InvalidCertificate(format!("ARK key is not RSA: {e}")))?;
 
+    let mut consulted = 0usize;
+    let mut any_current = false;
+    let mut latest_next_update: Option<SystemTime> = None;
+    let mut revoked_hit: Option<RevocationFacts> = None;
     for der in crls {
         let crl =
             CertificateList::from_der(der).map_err(|e| CrlError::InvalidCrl(e.to_string()))?;
@@ -125,11 +153,24 @@ pub fn check_revocation(
             continue;
         }
         verify_crl_signature(&crl, &ark_key)?;
+        consulted += 1;
 
         let next_update = crl
             .tbs_cert_list
             .next_update
             .map(|t| SystemTime::UNIX_EPOCH + Duration::from_secs(t.to_unix_duration().as_secs()));
+        match next_update {
+            // A list without a next update never expires by its own terms.
+            None => any_current = true,
+            Some(t) => {
+                if t > now {
+                    any_current = true;
+                }
+                if latest_next_update.is_none_or(|l| t > l) {
+                    latest_next_update = Some(t);
+                }
+            }
+        }
         let revoked: Vec<Vec<u8>> = crl
             .tbs_cert_list
             .revoked_certificates
@@ -139,24 +180,25 @@ pub fn check_revocation(
             .collect();
         for (which, cert) in [("ASK", &ask), ("ARK", &ark)] {
             let serial = cert.tbs_certificate.serial_number.as_bytes();
-            if revoked.iter().any(|r| r == serial) {
-                return Ok(RevocationCheck {
-                    facts: RevocationFacts::Revoked {
-                        which: which.to_string(),
-                        serial: hex::encode(serial),
-                    },
-                    next_update,
+            if revoked.iter().any(|r| r == serial) && revoked_hit.is_none() {
+                revoked_hit = Some(RevocationFacts::Revoked {
+                    which: which.to_string(),
+                    serial: hex::encode(serial),
                 });
             }
         }
+    }
+    if consulted == 0 {
         return Ok(RevocationCheck {
-            facts: RevocationFacts::Checked,
-            next_update,
+            facts: RevocationFacts::NotChecked,
+            next_update: None,
         });
     }
     Ok(RevocationCheck {
-        facts: RevocationFacts::NotChecked,
-        next_update: None,
+        facts: revoked_hit.unwrap_or(RevocationFacts::Checked {
+            current: any_current,
+        }),
+        next_update: latest_next_update,
     })
 }
 
@@ -219,7 +261,7 @@ mod tests {
     #[test]
     fn test_crl_naming_the_ask_revokes_the_chain() {
         let crl = pki().crl(&[2]);
-        let check = check_revocation(&pki().chain, &[crl]).unwrap();
+        let check = check_revocation(&pki().chain, &[crl], SystemTime::now()).unwrap();
         assert_eq!(
             check.facts,
             RevocationFacts::Revoked {
@@ -233,20 +275,28 @@ mod tests {
     #[test]
     fn test_crl_without_the_chain_passes_and_a_foreign_crl_is_ignored() {
         let crl = pki().crl(&[77, 78]);
-        let check = check_revocation(&pki().chain, std::slice::from_ref(&crl)).unwrap();
-        assert_eq!(check.facts, RevocationFacts::Checked);
+        let check =
+            check_revocation(&pki().chain, std::slice::from_ref(&crl), SystemTime::now()).unwrap();
+        assert_eq!(check.facts, RevocationFacts::Checked { current: true });
 
         // A CRL by an unrelated issuer says nothing about this chain.
         let foreign = pki().crl_by_other_root(&[2]);
-        let check = check_revocation(&pki().chain, std::slice::from_ref(&foreign)).unwrap();
+        let check = check_revocation(
+            &pki().chain,
+            std::slice::from_ref(&foreign),
+            SystemTime::now(),
+        )
+        .unwrap();
         assert_eq!(check.facts, RevocationFacts::NotChecked);
 
         // Order does not matter: the matching one is found.
-        let check = check_revocation(&pki().chain, &[foreign, crl]).unwrap();
-        assert_eq!(check.facts, RevocationFacts::Checked);
+        let check = check_revocation(&pki().chain, &[foreign, crl], SystemTime::now()).unwrap();
+        assert_eq!(check.facts, RevocationFacts::Checked { current: true });
 
         assert_eq!(
-            check_revocation(&pki().chain, &[]).unwrap().facts,
+            check_revocation(&pki().chain, &[], SystemTime::now())
+                .unwrap()
+                .facts,
             RevocationFacts::NotChecked
         );
     }
@@ -255,13 +305,35 @@ mod tests {
     fn test_crl_that_names_the_ark_but_is_not_signed_by_it_is_refused() {
         let forged = pki().forged_crl(&[]);
         assert_eq!(
-            check_revocation(&pki().chain, &[forged]),
+            check_revocation(&pki().chain, &[forged], SystemTime::now()),
             Err(CrlError::BadSignature)
         );
         assert!(matches!(
-            check_revocation(&pki().chain, &[b"garbage".to_vec()]),
+            check_revocation(&pki().chain, &[b"garbage".to_vec()], SystemTime::now()),
             Err(CrlError::InvalidCrl(_))
         ));
+    }
+
+    #[test]
+    fn test_every_matching_crl_is_consulted_and_staleness_is_reported() {
+        // A stale, clean list next to a fresh one naming the ASK: revoked,
+        // whatever the order.
+        let clean = pki().crl(&[]);
+        let revoking = pki().crl(&[2]);
+        for order in [
+            vec![clean.clone(), revoking.clone()],
+            vec![revoking.clone(), clean.clone()],
+        ] {
+            let check = check_revocation(&pki().chain, &order, SystemTime::now()).unwrap();
+            assert!(
+                matches!(check.facts, RevocationFacts::Revoked { .. }),
+                "{order:?}"
+            );
+        }
+        // Past every list's nextUpdate: consulted but not current.
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(400 * 86_400);
+        let check = check_revocation(&pki().chain, &[clean], far_future).unwrap();
+        assert_eq!(check.facts, RevocationFacts::Checked { current: false });
     }
 
     #[test]
@@ -274,5 +346,13 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&der)
         );
         assert_eq!(crl_der(pem.as_bytes()).unwrap(), der);
+        // Several blocks in one file all come through.
+        let two = format!("{pem}{pem}");
+        assert_eq!(crl_ders(two.as_bytes()).unwrap(), vec![der.clone(), der]);
+        assert!(crl_ders(b"-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n").is_ok());
+        assert!(matches!(
+            crl_ders(b"-----BEGIN NOTHING\n"),
+            Err(CrlError::InvalidCrl(_))
+        ));
     }
 }
