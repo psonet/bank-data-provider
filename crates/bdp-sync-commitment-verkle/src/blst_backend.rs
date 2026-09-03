@@ -503,6 +503,29 @@ pub struct BlstVectorCommitment;
 
 impl VectorCommitment<Fr> for BlstVectorCommitment {
     type Commitment = BlstCommitment;
+
+    /// The same point as the arkworks backend's, taken from its bytes so the
+    /// two backends can never disagree on a root.
+    fn extension_offset() -> Self::Commitment {
+        static OFFSET: LazyLock<blst_p1> = LazyLock::new(|| {
+            use ark_serialize::CanonicalSerialize;
+            let mut bytes = [0u8; 48];
+            crate::kzg::BLS12_381_EXTENSION_OFFSET
+                .serialize_compressed(&mut bytes[..])
+                .expect("48-byte compressed G1");
+            let affine = g1_affine_from_bytes(&bytes).expect("offset is a valid G1 point");
+            g1_from_affine(&affine)
+        });
+        BlstCommitment(*OFFSET)
+    }
+
+    fn add(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment {
+        BlstCommitment(g1_add(&a.0, &b.0))
+    }
+
+    fn sub(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment {
+        BlstCommitment(g1_add(&a.0, &g1_neg(&b.0)))
+    }
     type MultiProof = BlstMultiProof;
 
     fn commitment(values: &CsVec<Fr>) -> BlstCommitment {

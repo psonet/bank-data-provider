@@ -17,10 +17,13 @@
 //! ```
 //!
 //! A release fragment is **signed** (RFC-0016 stage 2): `signatures` carries
-//! Ed25519 signatures over its `measurements` and `binaries`. A verifier
-//! that lists `release_signers` accepts measurements and binaries only from
-//! a document one of those keys signed; everything else in an unsigned
-//! document (floors, attesters, pins) still merges.
+//! Ed25519 signatures over its `measurements` and `binaries`. Two kinds of
+//! document are merged, and the distinction is the verifier's, not the
+//! file's: **policy** documents are the verifier's own (they are the only
+//! source of `release_signers` and of every trust-expanding list), and
+//! **fragments** are what a release publishes — a fragment contributes
+//! only its `measurements` and `binaries`, and only when a listed release
+//! signer signed it; anything else it carries is dropped.
 //!
 //! Several registries merge (a verifier's own policy plus a release's
 //! published measurements): lists union, floors take the maximum, and
@@ -103,12 +106,19 @@ pub const RELEASE_SIGNING_DOMAIN: &[u8] = b"bdp-release-registry-v1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergedRegistries {
     pub registry: VerifierRegistry,
-    /// Documents (by index in the input) whose measurements and binaries
-    /// were dropped because no accepted release signer signed them.
+    /// Fragments (by index in the fragment list) whose measurements and
+    /// binaries were dropped because no accepted release signer signed them.
     pub ignored: Vec<IgnoredFragment>,
+    /// Fragments (by index) that carried policy fields — attesters,
+    /// signers, pins, digests, keys, floors — which were dropped because a
+    /// fragment has no say over them.
+    pub stripped: Vec<usize>,
+    /// No release signer is listed in any policy document: fragments'
+    /// measurements were accepted without a signature check.
+    pub unsigned_fragments_accepted: bool,
 }
 
-/// A document whose measurements did not count.
+/// A fragment whose measurements did not count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IgnoredFragment {
     pub index: usize,
@@ -474,45 +484,71 @@ impl VerifierRegistry {
             .collect()
     }
 
-    /// Merge several documents under the release-signer rule: the accepted
-    /// signers are the union of every document's `release_signers`; when
-    /// any are listed, a document's measurements and binaries count only if
-    /// one of them signed it. Signatures do not survive the merge.
-    pub fn merge_all(docs: Vec<Self>) -> Result<MergedRegistries, RegistryError> {
-        let mut accepted: Vec<[u8; 32]> = Vec::new();
-        for d in &docs {
-            for k in d.release_signer_keys()? {
-                if !accepted.contains(&k) {
-                    accepted.push(k);
-                }
-            }
-        }
+    /// Whether this document carries anything a fragment has no say over.
+    fn carries_policy_fields(&self) -> bool {
+        self.require_production
+            || !self.attesters.is_empty()
+            || !self.tcb_floors.is_empty()
+            || !self.srs_digests.is_empty()
+            || !self.fs_group_keys.is_empty()
+            || !self.upstream_pins.is_empty()
+            || !self.release_signers.is_empty()
+            || !self.revoked_chip_ids.is_empty()
+            || !self.amd_crls.is_empty()
+            || !self.local_attestation_keys.is_empty()
+    }
+
+    /// Merge the verifier's `policy` documents and the release `fragments`
+    /// it was handed (RFC-0016 stage 2).
+    ///
+    /// Policy documents merge in full and are the only source of
+    /// `release_signers`. A fragment contributes its `measurements` and
+    /// `binaries` and nothing else; when any release signer is listed, it
+    /// contributes them only if one of those keys signed it. A fragment can
+    /// therefore neither name its own signer nor add an attester, a pin or
+    /// a key. Signatures do not survive the merge.
+    pub fn merge_all(
+        policy: Vec<Self>,
+        fragments: Vec<Self>,
+    ) -> Result<MergedRegistries, RegistryError> {
         let mut merged = Self::default();
+        for mut p in policy {
+            p.signatures.clear();
+            merged.merge(p);
+        }
+        let accepted = merged.release_signer_keys()?;
+
         let mut ignored = Vec::new();
-        for (index, mut d) in docs.into_iter().enumerate() {
-            if !accepted.is_empty() && (!d.measurements.is_empty() || !d.binaries.is_empty()) {
-                let signed_by = d.verified_release_signers()?;
-                if !signed_by.iter().any(|k| accepted.contains(k)) {
-                    ignored.push(IgnoredFragment {
-                        index,
-                        measurements: d.measurements.len(),
-                        binaries: d.binaries.len(),
-                        reason: if signed_by.is_empty() {
-                            "not signed by a release signer".to_string()
-                        } else {
-                            "signed, but by none of the accepted release signers".to_string()
-                        },
-                    });
-                    d.measurements.clear();
-                    d.binaries.clear();
-                }
+        let mut stripped = Vec::new();
+        for (index, f) in fragments.into_iter().enumerate() {
+            if f.carries_policy_fields() {
+                stripped.push(index);
             }
-            d.signatures.clear();
-            merged.merge(d);
+            let signed_by = f.verified_release_signers()?;
+            if !accepted.is_empty() && !signed_by.iter().any(|k| accepted.contains(k)) {
+                ignored.push(IgnoredFragment {
+                    index,
+                    measurements: f.measurements.len(),
+                    binaries: f.binaries.len(),
+                    reason: if signed_by.is_empty() {
+                        "not signed by a release signer".to_string()
+                    } else {
+                        "signed, but by none of the accepted release signers".to_string()
+                    },
+                });
+                continue;
+            }
+            merged.merge(Self {
+                measurements: f.measurements,
+                binaries: f.binaries,
+                ..Self::default()
+            });
         }
         Ok(MergedRegistries {
             registry: merged,
             ignored,
+            stripped,
+            unsigned_fragments_accepted: accepted.is_empty(),
         })
     }
 
@@ -882,22 +918,19 @@ mod tests {
         unsigned.measurements[0].measurement = "ae".repeat(48);
         unsigned.tcb_floors.insert("snp".into(), 30);
 
-        // The policy file may come after the fragments.
-        let merged = VerifierRegistry::merge_all(vec![
-            signed.clone(),
-            foreign.clone(),
-            unsigned.clone(),
-            policy.clone(),
-        ])
+        let merged = VerifierRegistry::merge_all(
+            vec![policy.clone()],
+            vec![signed.clone(), foreign.clone(), unsigned.clone()],
+        )
         .unwrap();
         assert_eq!(
             merged.registry.measurement_bytes().unwrap(),
             vec![vec![0x8c; 48]],
             "only the devlab-signed measurement counts"
         );
-        assert_eq!(
-            merged.registry.tcb_floors["snp"], 30,
-            "an unsigned document's floors still merge"
+        assert!(
+            !merged.registry.tcb_floors.contains_key("snp"),
+            "a fragment's floors do not merge"
         );
         assert!(merged.registry.signatures.is_empty());
         assert_eq!(merged.ignored.len(), 2);
@@ -905,17 +938,86 @@ mod tests {
         assert!(merged.ignored[0].reason.contains("none of the accepted"));
         assert_eq!(merged.ignored[1].index, 2);
         assert!(merged.ignored[1].reason.contains("not signed"));
+        // SAMPLE carries attesters and floors: fragments that carry policy
+        // fields are reported.
+        assert_eq!(merged.stripped, vec![0, 1, 2]);
+        assert!(!merged.unsigned_fragments_accepted);
 
-        // Without release signers every document's measurements count.
-        let open = VerifierRegistry::merge_all(vec![signed, foreign, unsigned]).unwrap();
+        // Without release signers every fragment's measurements count, and
+        // the result says so.
+        let open =
+            VerifierRegistry::merge_all(Vec::new(), vec![signed, foreign, unsigned]).unwrap();
         assert_eq!(open.registry.measurements.len(), 3);
         assert!(open.ignored.is_empty());
+        assert!(open.unsigned_fragments_accepted);
 
         // A malformed signer key is refused at load.
         assert!(VerifierRegistry::from_json(
             r#"{ "release_signers": [ { "public_key": "abcd" } ] }"#
         )
         .is_err());
+    }
+
+    /// A fragment that names its own signer, or smuggles an attester, a
+    /// pin or a key, gets nothing but its (signed) measurements in.
+    #[test]
+    fn test_a_fragment_cannot_authorize_itself_or_expand_trust() {
+        let devlab = release_key(1);
+        let attacker = release_key(9);
+        let policy = VerifierRegistry::from_json(&format!(
+            r#"{{ "release_signers": [ {{ "public_key": "{}" }} ] }}"#,
+            hex::encode(devlab.verifying_key().as_bytes())
+        ))
+        .unwrap();
+
+        // The substituted release download: lists the attacker's key as a
+        // release signer, is signed by it, and adds an attester and a pin.
+        let mut hostile = VerifierRegistry::from_json(&format!(
+            r#"{{
+                "release_signers": [ {{ "public_key": "{}" }} ],
+                "measurements": [ {{ "measurement": "{}", "platform": "snp" }} ],
+                "attesters": [ {{ "address": "0x{}" }} ],
+                "upstream_pins": {{ "teller": [ "{}" ] }},
+                "local_attestation_keys": [ "04{}" ]
+            }}"#,
+            hex::encode(attacker.verifying_key().as_bytes()),
+            "bd".repeat(48),
+            "bd".repeat(20),
+            "bd".repeat(32),
+            "bd".repeat(96),
+        ))
+        .unwrap();
+        hostile.sign_release(&attacker, "looks official").unwrap();
+
+        let merged =
+            VerifierRegistry::merge_all(vec![policy.clone()], vec![hostile.clone()]).unwrap();
+        assert!(
+            merged.registry.measurements.is_empty(),
+            "self-signed fragment ignored"
+        );
+        assert_eq!(
+            merged.registry.release_signers.len(),
+            1,
+            "attacker key not adopted"
+        );
+        assert!(merged.registry.attesters.is_empty());
+        assert!(merged.registry.upstream_pins.is_empty());
+        assert!(merged.registry.local_attestation_keys.is_empty());
+        assert_eq!(merged.ignored.len(), 1);
+        assert_eq!(merged.stripped, vec![0]);
+
+        // Even a properly signed fragment gets only measurements and
+        // binaries in.
+        let mut signed = hostile.clone();
+        signed.signatures.clear();
+        signed.release_signers.clear();
+        signed.sign_release(&devlab, "release").unwrap();
+        let merged = VerifierRegistry::merge_all(vec![policy], vec![signed]).unwrap();
+        assert_eq!(merged.registry.measurements.len(), 1);
+        assert!(merged.registry.attesters.is_empty());
+        assert!(merged.registry.upstream_pins.is_empty());
+        assert!(merged.ignored.is_empty());
+        assert_eq!(merged.stripped, vec![0]);
     }
 
     #[test]

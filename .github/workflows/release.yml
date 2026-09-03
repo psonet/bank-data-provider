@@ -222,10 +222,10 @@ jobs:
             echo
             echo "\`attestation-registry-${version}.json\` lists the SEV-SNP launch measurements of the"
             echo "reference guest profile (\`deploy/snp/reference-guest.json\`) and the SHA-256 of every"
-            echo "release binary. Verifiers pass it to \`cli transaction load --registry\` next to their"
-            echo "own policy (RFC-0013). It is signed by the devlab release key when one is configured;"
-            echo "check it with \`cli release verify --registry attestation-registry-${version}.json --signer <key>\`"
-            echo "and list the key under \`release_signers\` so only signed measurements count (RFC-0016)."
+            echo "release binary. Verifiers pass it to \`cli transaction load --release-fragment\` next to"
+            echo "their own \`--registry\` policy (RFC-0013). It is signed by the release signing key when one"
+            echo "is configured; check it with \`cli release verify --registry attestation-registry-${version}.json --signer <key>\`"
+            echo "and list the key under \`release_signers\` in your policy so only signed measurements count (RFC-0016)."
           } > body.md
           cat body.md
 

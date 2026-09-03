@@ -233,7 +233,56 @@ pub trait KzgCurveConfig<P: Pairing> {
     fn srs() -> &'static KzgSrs<P>;
     /// Return the precomputed barycentric Lagrange weights `wᵢ = 1/Π_{j≠i}(i-j)`.
     fn weights() -> &'static [P::ScalarField];
+    /// The extension-commitment offset `H` (see
+    /// [`VectorCommitment::extension_offset`]): a point derived from a fixed
+    /// string with no known discrete log with respect to the SRS.
+    fn extension_offset() -> &'static P::G1Affine;
 }
+
+/// The string the extension offset is derived from, on every curve.
+pub const EXTENSION_OFFSET_MESSAGE: &[u8] = b"bdp-verkle-extension-commitment-v1";
+/// The RFC 9380 domain separation tag of the BLS12-381 derivation.
+pub const EXTENSION_OFFSET_DST: &[u8] = b"BDP-VERKLE-EXT-V1_XMD:SHA-256_SSWU_RO_";
+
+/// `H` on BLS12-381: `hash_to_curve_G1(EXTENSION_OFFSET_MESSAGE)` under
+/// `EXTENSION_OFFSET_DST` (RFC 9380 SSWU, random-oracle variant), so any
+/// implementation of the standard suite reproduces the same point.
+#[cfg(feature = "bls12_381")]
+pub static BLS12_381_EXTENSION_OFFSET: LazyLock<ark_bls12_381::G1Affine> = LazyLock::new(|| {
+    use ark_ec::hashing::curve_maps::wb::WBMap;
+    use ark_ec::hashing::map_to_curve_hasher::MapToCurveBasedHasher;
+    use ark_ec::hashing::HashToCurve;
+    use ark_ff::field_hashers::DefaultFieldHasher;
+    let hasher = MapToCurveBasedHasher::<
+        ark_bls12_381::G1Projective,
+        DefaultFieldHasher<Sha256, 128>,
+        WBMap<ark_bls12_381::g1::Config>,
+    >::new(EXTENSION_OFFSET_DST)
+    .expect("hash-to-curve setup");
+    hasher
+        .hash(EXTENSION_OFFSET_MESSAGE)
+        .expect("hash-to-curve of a fixed message")
+});
+
+/// `H` on BN254 (test curve): try-and-increment from SHA-256 of the message
+/// and a counter, with the cofactor cleared. Deterministic and independent
+/// of the SRS.
+#[cfg(feature = "bn254")]
+pub static BN254_EXTENSION_OFFSET: LazyLock<ark_bn254::G1Affine> = LazyLock::new(|| {
+    use ark_ec::AffineRepr;
+    for counter in 0u32..1000 {
+        let mut hasher = Sha256::new();
+        hasher.update(EXTENSION_OFFSET_MESSAGE);
+        hasher.update(counter.to_le_bytes());
+        if let Some(p) = ark_bn254::G1Affine::from_random_bytes(&hasher.finalize()) {
+            let p = p.clear_cofactor();
+            if !p.is_zero() {
+                return p;
+            }
+        }
+    }
+    unreachable!("no curve point in 1000 attempts")
+});
 
 /// KZG Structured Reference String (SRS) for width-256 Verkle tree.
 ///
@@ -1235,6 +1284,9 @@ impl KzgCurveConfig<Bls12_381> for KzgVectorCommitment<Bls12_381> {
     fn weights() -> &'static [ark_bls12_381::Fr] {
         &BLS12_381_WEIGHTS
     }
+    fn extension_offset() -> &'static ark_bls12_381::G1Affine {
+        &BLS12_381_EXTENSION_OFFSET
+    }
 }
 
 #[cfg(feature = "bn254")]
@@ -1245,6 +1297,9 @@ impl KzgCurveConfig<Bn254> for KzgVectorCommitment<Bn254> {
     fn weights() -> &'static [ark_bn254::Fr] {
         &BN254_WEIGHTS
     }
+    fn extension_offset() -> &'static ark_bn254::G1Affine {
+        &BN254_EXTENSION_OFFSET
+    }
 }
 
 impl<P: Pairing> VectorCommitment<P::ScalarField> for KzgVectorCommitment<P>
@@ -1253,6 +1308,18 @@ where
 {
     type Commitment = KZGCommitment<P>;
     type MultiProof = KzgMultiProof<P>;
+
+    fn extension_offset() -> Self::Commitment {
+        KZGCommitment::new((*<Self as KzgCurveConfig<P>>::extension_offset()).into())
+    }
+
+    fn add(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment {
+        KZGCommitment::new(a.0 + b.0)
+    }
+
+    fn sub(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment {
+        KZGCommitment::new(a.0 - b.0)
+    }
 
     /// Commit to a sparse 256-element evaluation vector.
     ///

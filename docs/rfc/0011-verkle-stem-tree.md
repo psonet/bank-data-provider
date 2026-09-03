@@ -39,7 +39,7 @@ Verkle design uses, with our two-commitment leaf:
 ```text
 internal node   256 slots, slot b = scalar(commitment of child at path ‖ b); 0 when empty
 leaf (stem s)   C_v = Commit(values[0..256])            values indexed by key[31]
-                E   = Commit([1, stem_fe(s), scalar(C_v)])   the node's commitment
+                E   = Commit([1, stem_fe(s), scalar(C_v)]) + H   the node's commitment
 path            key[0], key[1], … down to the first slot that is empty or holds a leaf
 ```
 
@@ -55,6 +55,20 @@ compete for a slot.
 smaller than the modulus, so the map is injective). Committing the stem
 into `E` is what makes non-membership provable: the verifier learns which
 stem occupies the end of the path.
+
+`H` is a fixed point with no known discrete log with respect to the SRS
+(`hash_to_curve_G1("bdp-verkle-extension-commitment-v1")` under the DST
+`BDP-VERKLE-EXT-V1_XMD:SHA-256_SSWU_RO_`, RFC 9380; the same point on every
+backend, pinned by test). It separates the two kinds of node a proof path
+can contain. Without it a leaf's `E` could be presented as one more
+internal node: its vector is `[1, stem_fe, scalar(C_v), 0, …]`, so it opens
+to zero at every index ≥ 3, and a prover could "prove" a present key
+absent by ending the path there — the omission RFC-0011 exists to detect.
+With the offset, `E` has no polynomial a prover knows, so it cannot be
+opened at any index; the extension vector opens under `E − H`, which the
+verifier computes, and an internal node presented as a leaf fails the
+same way (`N − H` has no known polynomial). The parent slot still links
+to `scalar(E)`.
 
 ### Proofs
 
@@ -83,15 +97,18 @@ SHA-256 keys *d* is 2 or 3 for any realistic account.
 
 ### State
 
-`VerkleTreeState` version 2 stores the root, the internal nodes by path
+`VerkleTreeState` version 3 stores the root, the internal nodes by path
 and the leaves by path with their stem, values and `E`. The store is
-bincode without a schema, so version 2 starts with a magic value that no
-version-1 blob can begin with (a version-1 blob begins with the root's
-non-zero slot count, at most 256). A version-1 blob is migrated on load by
-re-inserting every leaf entry into a new tree, including the entries the
-old layout had unlinked from its root, with a warning; its root changes,
-so the next sync's `prev_commitment_root` is the migrated root rather than
-the last one disclosed. States age out after `commitment.retention_days`.
+bincode without a schema, so versions 2 and 3 start with a magic value
+(`VERKLEV2`, `VERKLEV3`) that no version-1 blob can begin with (a
+version-1 blob begins with the root's non-zero slot count, at most 256).
+A version-1 blob is migrated on load by re-inserting every leaf entry into
+a new tree, including the entries the old layout had unlinked from its
+root; a version-2 blob (the same layout, committed before `H` was added)
+is rebuilt from its entries the same way, since every stored commitment
+is stale. Both migrations warn and change the root, so the next sync's
+`prev_commitment_root` is the migrated root rather than the last one
+disclosed. States age out after `commitment.retention_days`.
 
 ### Pipeline
 

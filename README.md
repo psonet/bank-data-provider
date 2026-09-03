@@ -313,8 +313,9 @@ Each `TransactionChange` is independently verifiable. The client can:
    signers, AMD CRLs and revoked chip ids live in a verifier registry
    file (RFC-0013, RFC-0016; `--registry`, `VerifierRegistry::load`).
    Each release publishes its measurements as a fragment of that format,
-   signed by the devlab release key; a verifier that lists the key counts
-   measurements only from signed fragments.
+   signed by the release signing key; a verifier lists the key in its own
+   policy and passes the fragment with `--release-fragment`, which
+   contributes measurements and binaries only, and only when signed.
 7. **Know what the manifest says about the source** -- the runtime
    manifest discloses the deployment's jurisdiction and the digests of
    the CA bundle its upstream client trusts exclusively (RFC-0016); the
@@ -511,7 +512,7 @@ cargo run -p cli -- transaction load \
 cargo run -p cli -- transaction load \
     --consent <CONSENT_ID> --account <ACCOUNT_ID> --start -90d --end now \
     --registry deploy/verifier/registry.example.json \
-    --registry attestation-registry-<version>.json \
+    --release-fragment attestation-registry-<version>.json \
     --amd-crl milan.crl --require-production
 
 # For Yapily UK consents, extend the reconfirmation deadline:

@@ -106,8 +106,10 @@ impl Evidence {
             version: r.string()?,
         };
         let report = r.lp()?.to_vec();
+        // Counts come off the wire from an unauthenticated peer: never
+        // pre-allocate from them (RFC-0009 review).
         let n = r.u32()?;
-        let mut cert_chain = Vec::with_capacity(n);
+        let mut cert_chain = Vec::new();
         for _ in 0..n {
             cert_chain.push(r.lp()?.to_vec());
         }
@@ -132,7 +134,7 @@ impl Evidence {
             sealing_key_is_zero: r.u8()? != 0,
             peer_measurements: {
                 let n = r.u32()?;
-                let mut v = Vec::with_capacity(n);
+                let mut v = Vec::new();
                 for _ in 0..n {
                     v.push(r.lp()?.to_vec());
                 }
@@ -143,7 +145,7 @@ impl Evidence {
             jurisdiction: r.string()?,
             upstream_pins: {
                 let n = r.u32()?;
-                let mut v = Vec::with_capacity(n.min(64));
+                let mut v = Vec::new();
                 for _ in 0..n {
                     v.push(r.array::<32>()?);
                 }

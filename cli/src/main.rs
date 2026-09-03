@@ -352,11 +352,17 @@ enum TransactionAction {
         /// carry sequence + 1 with that root as its previous root.
         #[arg(long = "after", value_name = "SEQ:ROOT")]
         after: Option<String>,
-        /// Verifier registry file (RFC-0013; repeatable, merged): trusted
-        /// attesters, accepted measurements, TCB floors, accepted SRS
-        /// digests, require_production. The flags above add to it.
+        /// Verifier registry file (RFC-0013; repeatable, merged): YOUR
+        /// policy — trusted attesters, accepted measurements, TCB floors,
+        /// accepted SRS digests, release signers, require_production. The
+        /// flags above add to it.
         #[arg(long = "registry", value_name = "FILE")]
         registry: Vec<String>,
+        /// A release's published registry fragment (RFC-0016; repeatable):
+        /// contributes measurements and binaries only, and only when a key
+        /// listed under your policy's `release_signers` signed it.
+        #[arg(long = "release-fragment", value_name = "FILE")]
+        release_fragment: Vec<String>,
         /// AMD certificate revocation list, PEM or DER (RFC-0016;
         /// repeatable; the registry's `amd_crls` add to it). The one issued
         /// by the chain's ARK is verified and consulted; the production
@@ -408,37 +414,56 @@ enum TransactionAction {
         /// Verifier registry file (RFC-0013; repeatable, merged).
         #[arg(long = "registry", value_name = "FILE")]
         registry: Vec<String>,
+        /// A release's published registry fragment (RFC-0016; repeatable).
+        #[arg(long = "release-fragment", value_name = "FILE")]
+        release_fragment: Vec<String>,
         /// AMD certificate revocation list, PEM or DER (RFC-0016; repeatable).
         #[arg(long = "amd-crl", value_name = "FILE")]
         amd_crl: Vec<String>,
     },
 }
 
-/// Load and merge `--registry` files under the release-signer rule
-/// (RFC-0016): when any file lists `release_signers`, measurements and
-/// binaries count only from files one of those keys signed.
-fn load_registries(paths: &[String]) -> VerifierRegistry {
-    let docs = paths
-        .iter()
-        .map(|path| {
-            VerifierRegistry::load(path).unwrap_or_else(|e| {
-                eprintln!("--registry {path}: {e}");
-                std::process::exit(2);
-            })
+/// Load and merge the verifier's `--registry` policy files and the
+/// `--release-fragment` files it was handed (RFC-0016): fragments
+/// contribute measurements and binaries only, and only when a listed
+/// release signer signed them.
+fn load_registries(policy_paths: &[String], fragment_paths: &[String]) -> VerifierRegistry {
+    let load = |flag: &str, path: &String| {
+        VerifierRegistry::load(path).unwrap_or_else(|e| {
+            eprintln!("{flag} {path}: {e}");
+            std::process::exit(2);
         })
+    };
+    let policy = policy_paths.iter().map(|p| load("--registry", p)).collect();
+    let fragments = fragment_paths
+        .iter()
+        .map(|p| load("--release-fragment", p))
         .collect();
-    let merged = VerifierRegistry::merge_all(docs).unwrap_or_else(|e| {
+    let merged = VerifierRegistry::merge_all(policy, fragments).unwrap_or_else(|e| {
         eprintln!("--registry: {e}");
         std::process::exit(2);
     });
     for ignored in &merged.ignored {
         eprintln!(
-            "--registry {}: {} measurement(s) and {} binar{} ignored: {}",
-            paths[ignored.index],
+            "--release-fragment {}: {} measurement(s) and {} binar{} ignored: {}",
+            fragment_paths[ignored.index],
             ignored.measurements,
             ignored.binaries,
             if ignored.binaries == 1 { "y" } else { "ies" },
             ignored.reason
+        );
+    }
+    for index in &merged.stripped {
+        eprintln!(
+            "--release-fragment {}: carries policy fields (attesters, signers, pins, keys, \
+             floors); a fragment has no say over them, dropped",
+            fragment_paths[*index]
+        );
+    }
+    if merged.unsigned_fragments_accepted && !fragment_paths.is_empty() {
+        eprintln!(
+            "warning: no release_signers listed in --registry; the release fragments' \
+             measurements were accepted without a signature check"
         );
     }
     merged.registry
@@ -1150,6 +1175,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         after_head,
         registry,
         amd_crl,
+        release_fragment,
     ) = match action {
         TransactionAction::Load {
             consent,
@@ -1165,6 +1191,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_sha256,
             after,
             registry,
+            release_fragment,
             amd_crl,
         } => (
             consent,
@@ -1181,8 +1208,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after(after),
-            load_registries(&registry),
+            load_registries(&registry, &release_fragment),
             amd_crl,
+            release_fragment,
         ),
         TransactionAction::Continue {
             consent,
@@ -1198,6 +1226,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_sha256,
             after,
             registry,
+            release_fragment,
             amd_crl,
         } => (
             consent,
@@ -1210,10 +1239,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after(after),
-            load_registries(&registry),
+            load_registries(&registry, &release_fragment),
             amd_crl,
+            release_fragment,
         ),
     };
+    let _ = release_fragment;
     // RFC-0016: revocation lists from the registry and the flags.
     let mut amd_crls = registry
         .amd_crl_bytes()

@@ -561,20 +561,23 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
 revocation and trust-root inputs of section 10 (RFC-0016).
 
 `release_signers` (RFC-0016) names the Ed25519 keys whose signature a
-release fragment must carry: with any listed, `measurements` and
-`binaries` count only from a file one of those keys signed (its
-`signatures` field), and the CLI says which files it ignored and why.
-Anything else in an unsigned file (floors, attesters, pins) still merges.
+release fragment must carry. Two flags, two kinds of file: `--registry`
+is **your policy** and the only place `release_signers`, attesters, pins,
+digests, keys and floors are read from; `--release-fragment` is a file a
+release published, which contributes `measurements` and `binaries` only,
+and only when a listed signer signed it (its `signatures` field). The CLI
+says which fragments it ignored and why, and which carried policy fields
+it dropped. A fragment can never name its own signer.
 
 `upstream_pins` (RFC-0016) lists, per provider, the SHA-256 of the DER CA
 certificates a deployment may pin its upstream to (section 10); a
 provider absent from it may be pinned to anything, one present only to
 what is listed.
 
-`cli transaction load … --registry policy.json --registry
-attestation-registry-v1.4.0.json` merges the files (lists union, floors
-take the maximum, `require_production` if any says so) and the flags add
-to the result. Library consumers load the same file with
+`cli transaction load … --registry policy.json --release-fragment
+attestation-registry-1.4.0.json` merges the policy files (lists union,
+floors take the maximum, `require_production` if any says so), adds the
+fragment's signed measurements, and the flags add to the result. Library consumers load the same file with
 `VerifierRegistry::load` and derive `attestation_policy()`,
 `source_policy()` and `trusted_attesters()`. A malformed file is refused
 naming the field. `deploy/verifier/registry.example.json` is a template;
@@ -1029,9 +1032,12 @@ check the configuration a deployment runs against:
   measurements and binaries; labels stay editable. `cli release verify
   --registry <file> --signer <key>` checks a fragment; a fragment whose
   signature does not verify is refused outright, wherever it is passed.
-  List the key under `release_signers` in your policy file and a
-  measurement counts only when a signed fragment carries it, whether it
-  came from a release page or from someone's `cli tee measure --json`.
+  List the key under `release_signers` in your policy file, pass the
+  release's file with `--release-fragment`, and a measurement counts only
+  when a signed fragment carries it, whether it came from a release page
+  or from someone's `cli tee measure --json`. A fragment contributes
+  nothing but measurements and binaries: it cannot add a signer, an
+  attester or a pin.
   Generate a key with `cli release keygen --out release.seed`; the public
   key it prints is what verifiers pin, from a channel they trust.
 - **`upstream_pins`** — set `<provider>.upstream_ca_file` to a PEM bundle

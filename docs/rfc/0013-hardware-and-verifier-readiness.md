@@ -111,8 +111,9 @@ signed documents once a signer is listed), `amd_crls`, `revoked_chip_ids`
 and `local_attestation_keys`. The CLI takes `--registry <file>` (repeatable);
 flags still work and add to what the registry says. A release's published
 measurement file (Stage 3) is a registry fragment, so a verifier's policy
-for a new release is `--registry my-policy.json --registry
-attestation-registry-v1.4.0.json`.
+for a new release is `--registry my-policy.json --release-fragment
+attestation-registry-1.4.0.json` (RFC-0016 split the two: a fragment
+contributes measurements and binaries only, and only when signed).
 
 ### Published measurements (Stage 3)
 

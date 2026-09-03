@@ -65,11 +65,14 @@ lp("bdp-release-registry-v1")
 
 so labels stay editable and a changed measurement or digest breaks the
 signature. A fragment whose signature does not verify is refused at load.
-The verifier registry names the accepted release signers
-(`release_signers`); with any listed, measurements and binaries count only
-from a document one of them signed (`VerifierRegistry::merge_all`, which
-also reports what it ignored), and `cli tee measure --json` output that
-nobody signed is a candidate, not a policy. For SEV-SNP this ties the
+The verifier's own **policy** documents (`--registry`) are the only source
+of `release_signers` and of every other trust-expanding list; a release
+**fragment** (`--release-fragment`) contributes its measurements and
+binaries and nothing else, and only when a listed release signer signed
+it (`VerifierRegistry::merge_all(policy, fragments)`, which reports the
+fragments it ignored and the policy fields it dropped from them). A
+fragment therefore cannot name its own signer, and `cli tee measure
+--json` output that nobody signed is a candidate, not a policy. For SEV-SNP this ties the
 launch measurement to a devlab release; for the local profile it ties the
 enclave version string. The seed reaches the workflow as a secret and is
 read from the environment (`--key-env`), never written to disk.
