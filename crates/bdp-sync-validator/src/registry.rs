@@ -10,9 +10,17 @@
 //!   "tcb_floors":   { "snp": 21, "microcode": 209 },
 //!   "srs_digests":  [ "61c0…" ],
 //!   "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
-//!   "upstream_pins": { "teller": [ "sha256 of the DER of the CA the deployment may trust" ] }
+//!   "upstream_pins": { "teller": [ "sha256 of the DER of the CA the deployment may trust" ] },
+//!   "release_signers": [ { "public_key": "ed25519 hex", "label": "devlab release key" } ],
+//!   "signatures": [ { "signer": "ed25519 hex", "signature": "hex", "label": "devlab release 1.4.0" } ]
 //! }
 //! ```
+//!
+//! A release fragment is **signed** (RFC-0016 stage 2): `signatures` carries
+//! Ed25519 signatures over its `measurements` and `binaries`. A verifier
+//! that lists `release_signers` accepts measurements and binaries only from
+//! a document one of those keys signed; everything else in an unsigned
+//! document (floors, attesters, pins) still merges.
 //!
 //! Several registries merge (a verifier's own policy plus a release's
 //! published measurements): lists union, floors take the maximum, and
@@ -23,6 +31,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::SourcePolicy;
@@ -64,6 +73,50 @@ pub struct BinaryEntry {
     pub sha256: String,
 }
 
+/// A key whose signature makes a release fragment's measurements count
+/// (RFC-0016 stage 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseSignerEntry {
+    /// Ed25519 public key, hex (32 bytes).
+    pub public_key: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// A signature over a document's `measurements` and `binaries`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseSignature {
+    /// Ed25519 public key of the signer, hex (32 bytes).
+    pub signer: String,
+    /// Ed25519 signature, hex (64 bytes), over [`release_signing_message`].
+    pub signature: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// Domain label of the release signature.
+pub const RELEASE_SIGNING_DOMAIN: &[u8] = b"bdp-release-registry-v1";
+
+/// A merged set of registries, with what was left out and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedRegistries {
+    pub registry: VerifierRegistry,
+    /// Documents (by index in the input) whose measurements and binaries
+    /// were dropped because no accepted release signer signed them.
+    pub ignored: Vec<IgnoredFragment>,
+}
+
+/// A document whose measurements did not count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoredFragment {
+    pub index: usize,
+    pub measurements: usize,
+    pub binaries: usize,
+    pub reason: String,
+}
+
 /// A verifier's policy as a document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +149,14 @@ pub struct VerifierRegistry {
     /// to these; one not listed may be pinned to anything.
     #[serde(default)]
     pub upstream_pins: BTreeMap<String, Vec<String>>,
+    /// Keys whose signature a release fragment must carry for its
+    /// measurements and binaries to count (RFC-0016). Empty means any
+    /// document's measurements count.
+    #[serde(default)]
+    pub release_signers: Vec<ReleaseSignerEntry>,
+    /// Signatures over this document's `measurements` and `binaries`.
+    #[serde(default)]
+    pub signatures: Vec<ReleaseSignature>,
 }
 
 fn default_schema_version() -> u32 {
@@ -114,6 +175,8 @@ impl Default for VerifierRegistry {
             binaries: Vec::new(),
             fs_group_keys: BTreeMap::new(),
             upstream_pins: BTreeMap::new(),
+            release_signers: Vec::new(),
+            signatures: Vec::new(),
         }
     }
 }
@@ -137,6 +200,11 @@ pub enum RegistryError {
         address: String,
         reason: String,
     },
+    /// A `signatures` entry does not verify over the document's
+    /// measurements and binaries.
+    BadReleaseSignature {
+        signer: String,
+    },
 }
 
 impl fmt::Display for RegistryError {
@@ -156,6 +224,10 @@ impl fmt::Display for RegistryError {
             Self::InvalidAttester { address, reason } => {
                 write!(f, "registry attester '{address}': {reason}")
             }
+            Self::BadReleaseSignature { signer } => write!(
+                f,
+                "release signature by {signer} does not verify over the document's measurements and binaries"
+            ),
         }
     }
 }
@@ -232,7 +304,149 @@ impl VerifierRegistry {
             decode_hex("fs_group_keys", k, None)?;
         }
         self.upstream_pin_bytes()?;
+        for signer in &self.release_signers {
+            decode_hex(
+                "release_signers.public_key",
+                &signer.public_key,
+                Some(&[32]),
+            )?;
+        }
+        self.verified_release_signers()?;
         Ok(())
+    }
+
+    /// The bytes a release signature covers: the domain label, then every
+    /// measurement (bytes and platform) and every binary (name and digest)
+    /// in document order, length-prefixed. Labels are not covered, so a
+    /// verifier may annotate a signed fragment without breaking it.
+    pub fn release_signing_message(&self) -> Result<Vec<u8>, RegistryError> {
+        fn lp(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&u32::try_from(bytes.len()).expect("fits").to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let mut out = Vec::new();
+        lp(&mut out, RELEASE_SIGNING_DOMAIN);
+        out.extend_from_slice(
+            &u32::try_from(self.measurements.len())
+                .expect("fits")
+                .to_le_bytes(),
+        );
+        for m in &self.measurements {
+            lp(
+                &mut out,
+                &decode_hex("measurements.measurement", &m.measurement, Some(&[32, 48]))?,
+            );
+            lp(&mut out, m.platform.as_deref().unwrap_or("").as_bytes());
+        }
+        out.extend_from_slice(
+            &u32::try_from(self.binaries.len())
+                .expect("fits")
+                .to_le_bytes(),
+        );
+        for b in &self.binaries {
+            lp(&mut out, b.name.as_bytes());
+            lp(
+                &mut out,
+                &decode_hex("binaries.sha256", &b.sha256, Some(&[32]))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Append a signature by `key` over this document's measurements and
+    /// binaries (what a release pipeline does; RFC-0016 stage 2).
+    pub fn sign_release(&mut self, key: &SigningKey, label: &str) -> Result<(), RegistryError> {
+        let message = self.release_signing_message()?;
+        let signature = key.sign(&message);
+        self.signatures.push(ReleaseSignature {
+            signer: hex::encode(key.verifying_key().as_bytes()),
+            signature: hex::encode(signature.to_bytes()),
+            label: label.to_string(),
+        });
+        Ok(())
+    }
+
+    /// The public keys whose signature verifies over this document. A
+    /// signature that does not verify is an error: a tampered fragment is
+    /// refused, not quietly demoted.
+    pub fn verified_release_signers(&self) -> Result<Vec<[u8; 32]>, RegistryError> {
+        if self.signatures.is_empty() {
+            return Ok(Vec::new());
+        }
+        let message = self.release_signing_message()?;
+        let mut signers = Vec::with_capacity(self.signatures.len());
+        for s in &self.signatures {
+            let pk: [u8; 32] = decode_hex("signatures.signer", &s.signer, Some(&[32]))?
+                .try_into()
+                .expect("length checked");
+            let sig = decode_hex("signatures.signature", &s.signature, Some(&[64]))?;
+            let key = VerifyingKey::from_bytes(&pk).map_err(|e| RegistryError::InvalidHex {
+                field: "signatures.signer",
+                value: s.signer.clone(),
+                reason: e.to_string(),
+            })?;
+            let sig = Signature::from_slice(&sig).expect("length checked");
+            if key.verify(&message, &sig).is_err() {
+                return Err(RegistryError::BadReleaseSignature {
+                    signer: s.signer.clone(),
+                });
+            }
+            signers.push(pk);
+        }
+        Ok(signers)
+    }
+
+    /// The accepted release signers' public keys.
+    pub fn release_signer_keys(&self) -> Result<Vec<[u8; 32]>, RegistryError> {
+        self.release_signers
+            .iter()
+            .map(|e| {
+                decode_hex("release_signers.public_key", &e.public_key, Some(&[32]))
+                    .map(|b| b.try_into().expect("length checked"))
+            })
+            .collect()
+    }
+
+    /// Merge several documents under the release-signer rule: the accepted
+    /// signers are the union of every document's `release_signers`; when
+    /// any are listed, a document's measurements and binaries count only if
+    /// one of them signed it. Signatures do not survive the merge.
+    pub fn merge_all(docs: Vec<Self>) -> Result<MergedRegistries, RegistryError> {
+        let mut accepted: Vec<[u8; 32]> = Vec::new();
+        for d in &docs {
+            for k in d.release_signer_keys()? {
+                if !accepted.contains(&k) {
+                    accepted.push(k);
+                }
+            }
+        }
+        let mut merged = Self::default();
+        let mut ignored = Vec::new();
+        for (index, mut d) in docs.into_iter().enumerate() {
+            if !accepted.is_empty() && (!d.measurements.is_empty() || !d.binaries.is_empty()) {
+                let signed_by = d.verified_release_signers()?;
+                if !signed_by.iter().any(|k| accepted.contains(k)) {
+                    ignored.push(IgnoredFragment {
+                        index,
+                        measurements: d.measurements.len(),
+                        binaries: d.binaries.len(),
+                        reason: if signed_by.is_empty() {
+                            "not signed by a release signer".to_string()
+                        } else {
+                            "signed, but by none of the accepted release signers".to_string()
+                        },
+                    });
+                    d.measurements.clear();
+                    d.binaries.clear();
+                }
+            }
+            d.signatures.clear();
+            merged.merge(d);
+        }
+        Ok(MergedRegistries {
+            registry: merged,
+            ignored,
+        })
     }
 
     /// The accepted upstream CA pins per provider.
@@ -313,6 +527,18 @@ impl VerifierRegistry {
                 }
             }
         }
+        for s in other.release_signers {
+            if !self
+                .release_signers
+                .iter()
+                .any(|x| x.public_key.eq_ignore_ascii_case(&s.public_key))
+            {
+                self.release_signers.push(s);
+            }
+        }
+        // Signatures cover one document's lists; they mean nothing on a
+        // merged one.
+        self.signatures.clear();
     }
 
     /// The trusted attester addresses.
@@ -507,6 +733,96 @@ mod tests {
             VerifierRegistry::from_json(r#"{ "upstream_pins": { "teller": [ "abcd" ] } }"#)
                 .is_err()
         );
+    }
+
+    fn release_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    #[test]
+    fn test_release_signature_round_trip_and_tamper() {
+        let mut fragment = VerifierRegistry::from_json(SAMPLE).unwrap();
+        fragment.binaries.push(BinaryEntry {
+            name: "teller-server".into(),
+            sha256: "ab".repeat(32),
+        });
+        let key = release_key(7);
+        fragment.sign_release(&key, "devlab release 1.4.0").unwrap();
+        let text = fragment.to_json();
+        let again = VerifierRegistry::from_json(&text).unwrap();
+        assert_eq!(
+            again.verified_release_signers().unwrap(),
+            vec![*key.verifying_key().as_bytes()]
+        );
+
+        // Labels are not covered.
+        let relabelled = text.replace("bdp v1 · 2 vCPU", "renamed by the verifier");
+        assert!(VerifierRegistry::from_json(&relabelled).is_ok());
+
+        // Measurements and binaries are.
+        let tampered = text.replace("8c8c8c8c", "8c8c8c8d");
+        let err = VerifierRegistry::from_json(&tampered).unwrap_err();
+        assert!(
+            matches!(err, RegistryError::BadReleaseSignature { .. }),
+            "{err}"
+        );
+        let tampered = text.replace(&"ab".repeat(32), &"ac".repeat(32));
+        assert!(VerifierRegistry::from_json(&tampered).is_err());
+    }
+
+    #[test]
+    fn test_merge_all_counts_measurements_only_from_accepted_signers() {
+        let devlab = release_key(1);
+        let stranger = release_key(2);
+        let policy = VerifierRegistry::from_json(&format!(
+            r#"{{ "require_production": true, "release_signers": [ {{ "public_key": "{}", "label": "devlab" }} ] }}"#,
+            hex::encode(devlab.verifying_key().as_bytes())
+        ))
+        .unwrap();
+
+        let mut signed = VerifierRegistry::from_json(SAMPLE).unwrap();
+        signed.sign_release(&devlab, "release").unwrap();
+        let mut foreign = VerifierRegistry::from_json(SAMPLE).unwrap();
+        foreign.measurements[0].measurement = "9d".repeat(48);
+        foreign.sign_release(&stranger, "someone else").unwrap();
+        let mut unsigned = VerifierRegistry::from_json(SAMPLE).unwrap();
+        unsigned.measurements[0].measurement = "ae".repeat(48);
+        unsigned.tcb_floors.insert("snp".into(), 30);
+
+        // The policy file may come after the fragments.
+        let merged = VerifierRegistry::merge_all(vec![
+            signed.clone(),
+            foreign.clone(),
+            unsigned.clone(),
+            policy.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            merged.registry.measurement_bytes().unwrap(),
+            vec![vec![0x8c; 48]],
+            "only the devlab-signed measurement counts"
+        );
+        assert_eq!(
+            merged.registry.tcb_floors["snp"], 30,
+            "an unsigned document's floors still merge"
+        );
+        assert!(merged.registry.signatures.is_empty());
+        assert_eq!(merged.ignored.len(), 2);
+        assert_eq!(merged.ignored[0].index, 1);
+        assert!(merged.ignored[0].reason.contains("none of the accepted"));
+        assert_eq!(merged.ignored[1].index, 2);
+        assert!(merged.ignored[1].reason.contains("not signed"));
+
+        // Without release signers every document's measurements count.
+        let open = VerifierRegistry::merge_all(vec![signed, foreign, unsigned]).unwrap();
+        assert_eq!(open.registry.measurements.len(), 3);
+        assert!(open.ignored.is_empty());
+
+        // A malformed signer key is refused at load.
+        assert!(VerifierRegistry::from_json(
+            r#"{ "release_signers": [ { "public_key": "abcd" } ] }"#
+        )
+        .is_err());
     }
 
     #[test]

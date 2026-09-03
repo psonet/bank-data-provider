@@ -14,5 +14,8 @@
   "tcb_floors": { "bootloader": 3, "tee": 0, "snp": 21, "microcode": 209 },
   "srs_digests": [],
   "binaries": [],
-  "upstream_pins": {}
+  "upstream_pins": {},
+  "release_signers": [
+    { "public_key": "0000000000000000000000000000000000000000000000000000000000000000", "label": "replace with the devlab release signing key (cli release keygen); measurements then count only from fragments it signed" }
+  ]
 }

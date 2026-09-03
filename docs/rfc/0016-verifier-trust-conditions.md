@@ -54,14 +54,25 @@ digests of the providers' public CAs, which the operator maintains).
 ### Devlab-signed releases (Stage 2)
 
 The release workflow signs `attestation-registry-<version>.json` with the
-devlab release key (Ed25519): `signature` over the canonical bytes of
-`measurements` and `binaries`, and `signer` (the public key). The verifier
-registry names the accepted release signers (`release_signers`); with any
-listed, a measurement counts only if it appears in a fragment whose
-signature verifies under one of them, and `cli tee measure --json` output
-that nobody signed is a candidate, not a policy. For SEV-SNP this ties the
+devlab release key (Ed25519, `cli release sign`): each entry of
+`signatures` is `{signer, signature, label}` with the signature over
+
+```text
+lp("bdp-release-registry-v1")
+‖ u32le(n) ‖ [ lp(measurement) ‖ lp(platform) ]*     document order
+‖ u32le(m) ‖ [ lp(name) ‖ lp(sha256) ]*
+```
+
+so labels stay editable and a changed measurement or digest breaks the
+signature. A fragment whose signature does not verify is refused at load.
+The verifier registry names the accepted release signers
+(`release_signers`); with any listed, measurements and binaries count only
+from a document one of them signed (`VerifierRegistry::merge_all`, which
+also reports what it ignored), and `cli tee measure --json` output that
+nobody signed is a candidate, not a policy. For SEV-SNP this ties the
 launch measurement to a devlab release; for the local profile it ties the
-enclave version string.
+enclave version string. The seed reaches the workflow as a secret and is
+read from the environment (`--key-env`), never written to disk.
 
 ### Revocation and trusted roots (Stage 3)
 

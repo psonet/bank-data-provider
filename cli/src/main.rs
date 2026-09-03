@@ -96,6 +96,51 @@ enum Command {
         #[command(subcommand)]
         action: TeeAction,
     },
+    /// Devlab release signing of verifier-registry fragments (RFC-0016)
+    Release {
+        #[command(subcommand)]
+        action: ReleaseAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseAction {
+    /// Generate a release signing key. Writes the 32-byte Ed25519 seed as
+    /// hex to `--out`; prints the public key verifiers list under
+    /// `release_signers`.
+    Keygen {
+        #[arg(long)]
+        out: String,
+    },
+    /// Sign a registry fragment's measurements and binaries. Appends to
+    /// its `signatures`; other fields are left as they are.
+    Sign {
+        /// The fragment to sign (e.g. attestation-registry-<version>.json).
+        #[arg(long, value_name = "FILE")]
+        registry: String,
+        /// Seed file written by `release keygen`.
+        #[arg(long, value_name = "FILE", conflicts_with = "key_env")]
+        key: Option<String>,
+        /// Name of an environment variable holding the hex seed (for CI,
+        /// where the secret should not touch the disk).
+        #[arg(long = "key-env", value_name = "VAR")]
+        key_env: Option<String>,
+        /// Label recorded with the signature.
+        #[arg(long, value_name = "TEXT", default_value = "")]
+        label: String,
+        /// Where to write the signed fragment. Default: in place.
+        #[arg(long, value_name = "FILE")]
+        out: Option<String>,
+    },
+    /// Check a fragment's signatures; with `--signer`, require one of them
+    /// to be by that key.
+    Verify {
+        #[arg(long, value_name = "FILE")]
+        registry: String,
+        /// Accepted signer public key, hex (repeatable).
+        #[arg(long, value_name = "HEX")]
+        signer: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -360,19 +405,130 @@ enum TransactionAction {
     },
 }
 
-/// Load and merge `--registry` files.
+/// Load and merge `--registry` files under the release-signer rule
+/// (RFC-0016): when any file lists `release_signers`, measurements and
+/// binaries count only from files one of those keys signed.
 fn load_registries(paths: &[String]) -> VerifierRegistry {
-    let mut merged = VerifierRegistry::default();
-    for path in paths {
-        match VerifierRegistry::load(path) {
-            Ok(r) => merged.merge(r),
-            Err(e) => {
+    let docs = paths
+        .iter()
+        .map(|path| {
+            VerifierRegistry::load(path).unwrap_or_else(|e| {
                 eprintln!("--registry {path}: {e}");
                 std::process::exit(2);
+            })
+        })
+        .collect();
+    let merged = VerifierRegistry::merge_all(docs).unwrap_or_else(|e| {
+        eprintln!("--registry: {e}");
+        std::process::exit(2);
+    });
+    for ignored in &merged.ignored {
+        eprintln!(
+            "--registry {}: {} measurement(s) and {} binar{} ignored: {}",
+            paths[ignored.index],
+            ignored.measurements,
+            ignored.binaries,
+            if ignored.binaries == 1 { "y" } else { "ies" },
+            ignored.reason
+        );
+    }
+    merged.registry
+}
+
+fn handle_release(action: ReleaseAction) {
+    use ed25519_dalek::SigningKey;
+
+    fn load_signing_key(key: Option<String>, key_env: Option<String>) -> SigningKey {
+        let seed_hex = match (key, key_env) {
+            (Some(path), _) => std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(1);
+            }),
+            (None, Some(var)) => std::env::var(&var).unwrap_or_else(|_| {
+                eprintln!("environment variable {var} is not set");
+                std::process::exit(1);
+            }),
+            (None, None) => {
+                eprintln!("pass --key <file> or --key-env <VAR>");
+                std::process::exit(2);
+            }
+        };
+        SigningKey::from_bytes(&decode_hex32("release signing seed", &seed_hex))
+    }
+
+    match action {
+        ReleaseAction::Keygen { out } => {
+            let key = SigningKey::generate(&mut rand_core::OsRng);
+            if let Err(e) = std::fs::write(&out, hex::encode(key.to_bytes())) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!("Release signing seed written to {out} (secret)");
+            eprintln!(
+                "  Public key: {}  (verifiers list it under release_signers)",
+                hex::encode(key.verifying_key().as_bytes())
+            );
+        }
+        ReleaseAction::Sign {
+            registry,
+            key,
+            key_env,
+            label,
+            out,
+        } => {
+            let signing_key = load_signing_key(key, key_env);
+            let mut fragment = VerifierRegistry::load(&registry).unwrap_or_else(|e| {
+                eprintln!("{registry}: {e}");
+                std::process::exit(2);
+            });
+            if let Err(e) = fragment.sign_release(&signing_key, &label) {
+                eprintln!("{registry}: {e}");
+                std::process::exit(2);
+            }
+            let out = out.unwrap_or(registry);
+            if let Err(e) = std::fs::write(&out, fragment.to_json()) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!(
+                "Signed {} measurement(s) and {} binar{} in {out} as {}",
+                fragment.measurements.len(),
+                fragment.binaries.len(),
+                if fragment.binaries.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                hex::encode(signing_key.verifying_key().as_bytes())
+            );
+        }
+        ReleaseAction::Verify { registry, signer } => {
+            // `load` already refuses a signature that does not verify.
+            let fragment = VerifierRegistry::load(&registry).unwrap_or_else(|e| {
+                eprintln!("{registry}: {e}");
+                std::process::exit(2);
+            });
+            let signers = fragment
+                .verified_release_signers()
+                .expect("validated on load");
+            if signers.is_empty() {
+                eprintln!("{registry}: unsigned");
+                std::process::exit(1);
+            }
+            for s in &signers {
+                eprintln!(
+                    "{registry}: signature by {} verified \u{2713}",
+                    hex::encode(s)
+                );
+            }
+            let accepted: Vec<[u8; 32]> =
+                signer.iter().map(|s| decode_hex32("--signer", s)).collect();
+            if !accepted.is_empty() && !signers.iter().any(|s| accepted.contains(s)) {
+                eprintln!("{registry}: signed, but by none of the --signer keys");
+                std::process::exit(1);
             }
         }
     }
-    merged
 }
 
 /// Parse `--after <sequence>:<root hex>`.
@@ -484,6 +640,7 @@ async fn main() {
         Command::Transaction { action } => handle_transaction(cli.addr, action).await,
         Command::Attester { action } => handle_attester(action),
         Command::Tee { action } => handle_tee(action),
+        Command::Release { action } => handle_release(action),
     }
 }
 

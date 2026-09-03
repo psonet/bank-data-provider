@@ -25,7 +25,7 @@ that applies now.
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
-| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists (RFC-0016 stage 1) | Devlab-signed release measurements, chip revocation and trusted development roots (RFC-0016 stages 2–3) |
+| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the devlab key and a verifier that lists it counts measurements only from signed fragments (RFC-0016 stages 1–2) | Chip revocation and trusted development roots (RFC-0016 stage 3) |
 | Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave against a manifest-pinned committee; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
 
 ---
@@ -324,6 +324,10 @@ operator launching the reference profile lands on one of its
 measurements, and `scripts/measure-release.sh` reproduces it from the
 same inputs. A deployment that uses another firmware, kernel or vCPU
 count computes its own with `cli tee measure --json` and publishes that.
+The release fragment is signed by the devlab release key (RFC-0016;
+section 10): a verifier that lists the key under `release_signers` counts
+measurements only from fragments it signed, so a self-computed fragment
+has to be signed by an accepted key too before it counts there.
 
 ## 3. Removing an instance from an enclave
 
@@ -530,9 +534,16 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ],
-  "upstream_pins": { "teller": [ "4f8b…" ] }
+  "upstream_pins": { "teller": [ "4f8b…" ] },
+  "release_signers": [ { "public_key": "5f9c…", "label": "devlab release key" } ]
 }
 ```
+
+`release_signers` (RFC-0016) names the Ed25519 keys whose signature a
+release fragment must carry: with any listed, `measurements` and
+`binaries` count only from a file one of those keys signed (its
+`signatures` field), and the CLI says which files it ignored and why.
+Anything else in an unsigned file (floors, attesters, pins) still merges.
 
 `upstream_pins` (RFC-0016) lists, per provider, the SHA-256 of the DER CA
 certificates a deployment may pin its upstream to (section 10); a
@@ -991,6 +1002,17 @@ check the configuration a deployment runs against:
   and the EU codes → `dbc` or `bic`; `AU` → `aubsb`; …) and rejects a
   pair outside it (`scheme 'dbc' does not fit jurisdiction 'US'`) or a
   jurisdiction it has no rule for.
+- **Signed releases.** The release workflow signs
+  `attestation-registry-<version>.json` with the devlab release key
+  (`cli release sign`, seed from the `RELEASE_SIGNING_SEED` secret) over its
+  measurements and binaries; labels stay editable. `cli release verify
+  --registry <file> --signer <key>` checks a fragment; a fragment whose
+  signature does not verify is refused outright, wherever it is passed.
+  List the key under `release_signers` in your policy file and a
+  measurement counts only when a signed fragment carries it, whether it
+  came from a release page or from someone's `cli tee measure --json`.
+  Generate a key with `cli release keygen --out release.seed`; the public
+  key it prints is what verifiers pin, from a channel they trust.
 - **`upstream_pins`** — set `<provider>.upstream_ca_file` to a PEM bundle
   of the CA certificate(s) the provider's API is served under. The HTTP
   client then trusts **only** those certificates for the upstream (the
@@ -1011,12 +1033,10 @@ certificate, or read them from a trusted deployment's manifest line.
 
 ## Known gaps to plan around
 
-- **Trust conditions still open (RFC-0016 stages 2–3).** Release
-  measurements are published but not signed by devlab; no revocation list
-  is consulted for the SNP chain or for chip ids; and a local-profile
-  document is accepted from any key. Until then a verifier decides these
-  by hand: take measurements only from the release artefacts, and run the
-  local profile only behind the permissive policy.
+- **Trust conditions still open (RFC-0016 stage 3).** No revocation list
+  is consulted for the SNP chain or for chip ids, and a local-profile
+  document is accepted from any key. Until then run the local profile only
+  behind the permissive policy.
 
 - **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
   table in the extended report (AWS, some GCP images) are covered by the

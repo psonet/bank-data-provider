@@ -127,10 +127,8 @@ fn manifest_pins_are_the_digests_of_the_bundle() {
     let b = make_ca("B");
     let bundle = format!("{}{}", a.pem, b.pem);
     let pins = upstream_pins_from_pem(bundle.as_bytes()).expect("pins");
-    let mut expected: Vec<[u8; 32]> = vec![
-        Sha256::digest(&a.der).into(),
-        Sha256::digest(&b.der).into(),
-    ];
+    let mut expected: Vec<[u8; 32]> =
+        vec![Sha256::digest(&a.der).into(), Sha256::digest(&b.der).into()];
     expected.sort_unstable();
     assert_eq!(pins, expected);
 }
