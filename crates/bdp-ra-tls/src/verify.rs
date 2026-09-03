@@ -1,6 +1,6 @@
 //! Verifying a peer's attested certificate.
 
-use x509_cert::der::{Decode, Encode};
+use x509_cert::der::Decode;
 use x509_cert::spki::ObjectIdentifier;
 
 use bdp_sync_prover::attestation::EnclaveType;
@@ -177,7 +177,6 @@ pub fn verify_peer_certificate(
         }
     }
 
-    let _ = Encode::to_der(&cert.tbs_certificate); // keeps the Encode import meaningful for parsers
     Ok(PeerIdentity {
         platform: evidence.platform,
         enclave_type: evidence.enclave_type,

@@ -197,8 +197,11 @@ impl TellerConfig {
         if self.connect_base_url.is_empty() {
             anyhow::bail!("teller.connect_base_url must be set");
         }
-        if self.jurisdiction.is_empty() {
-            anyhow::bail!("teller.jurisdiction must be set (e.g. \"US\")");
+        if !is_jurisdiction(&self.jurisdiction) {
+            anyhow::bail!(
+                "teller.jurisdiction '{}' must be an ISO 3166-1 alpha-2 code or \"EU\"",
+                self.jurisdiction
+            );
         }
         let is_sandbox = self.environment == "sandbox";
         // mTLS is mandatory in development and production.
@@ -762,4 +765,9 @@ mod tests {
             .expect("default.conf matches this schema");
         assert_eq!(root.teller.fingerprint.endpoint, "fingerprint.example:8443");
     }
+}
+
+/// `US`, `GB`, … or `EU`: what the verifier's jurisdiction table is keyed by.
+fn is_jurisdiction(j: &str) -> bool {
+    j == "EU" || (j.len() == 2 && j.bytes().all(|b| b.is_ascii_uppercase()))
 }

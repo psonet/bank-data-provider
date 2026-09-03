@@ -25,7 +25,7 @@ that applies now.
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
-| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the devlab key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
+| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the release signing key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
 | Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave against a manifest-pinned committee; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
 
 ---
@@ -342,9 +342,9 @@ and the SHA-256 of every release binary. It is a verifier-registry
 fragment (section 5.1): a verifier passes it next to its own policy, an
 operator launching the reference profile lands on one of its
 measurements, and `scripts/measure-release.sh` reproduces it from the
-same inputs. A deployment that uses another firmware, kernel or vCPU
+same inputs. The reference profile measures the firmware only (no kernel, initrd or command line: the CVM boots its encrypted image through the firmware's embedded loader), so the published number pins the firmware and the vCPU shape; the kernel is pinned by the image. A deployment that uses another firmware, kernel or vCPU
 count computes its own with `cli tee measure --json` and publishes that.
-The release fragment is signed by the devlab release key (RFC-0016;
+The release fragment is signed by the release signing key (RFC-0016;
 section 10): a verifier that lists the key under `release_signers` counts
 measurements only from fragments it signed, so a self-computed fragment
 has to be signed by an accepted key too before it counts there.
@@ -552,7 +552,7 @@ Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
 be cached per `(enclave_public_key, rm_digest)`, for as long as the CRL
 consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload.
 The measurements step 2 accepts should come from a release fragment the
-devlab key signed (section 10), not from a file someone handed you. The library is `bdp-sync-validator`; the C FFI exposes
+release signing key key signed (section 10), not from a file someone handed you. The library is `bdp-sync-validator`; the C FFI exposes
 `bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
 `bdp_verify_proof` for non-Rust consumers.
 
@@ -577,7 +577,7 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ],
   "upstream_pins": { "teller": [ "4f8b…" ] },
-  "release_signers": [ { "public_key": "5f9c…", "label": "devlab release key" } ],
+  "release_signers": [ { "public_key": "5f9c…", "label": "release signing key" } ],
   "amd_crls": [ "-----BEGIN X509 CRL-----…" ],
   "revoked_chip_ids": [],
   "local_attestation_keys": []
@@ -977,7 +977,7 @@ theirs; that is the intended signal that a rollback happened.
 ### 8.4 Clones and restored snapshots
 
 Each instance draws a random instance id at boot and rewrites
-`instances/<id>` every `tee.heartbeat_secs` (default 15) with a
+`instance:<id>` in the `instances` namespace every `tee.heartbeat_secs` (default 15) with a
 compare-and-swap on the version it wrote last. Two guests running from
 one snapshot share the id and the expectation; the second one to beat
 loses and quarantines itself:
@@ -1087,7 +1087,7 @@ check the configuration a deployment runs against:
   pair outside it (`scheme 'dbc' does not fit jurisdiction 'US'`) or a
   jurisdiction it has no rule for.
 - **Signed releases.** The release workflow signs
-  `attestation-registry-<version>.json` with the devlab release key
+  `attestation-registry-<version>.json` with the release signing key
   (`cli release sign`, seed from the `RELEASE_SIGNING_SEED` secret) over its
   measurements and binaries; labels stay editable. `cli release verify
   --registry <file> --signer <key>` checks a fragment; a fragment whose

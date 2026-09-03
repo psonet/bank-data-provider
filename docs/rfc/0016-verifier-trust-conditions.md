@@ -19,7 +19,7 @@ conditions were stated; the stack meets some and not others:
 |---|---|
 | The provider configuration is production, and the code hardened for production (pinned upstream certificates) | Production is a host name and an environment string; the clients trust the platform root store, and the manifest says nothing about pinning |
 | The bank-identifier scheme matches the jurisdiction | The scheme is disclosed; the jurisdiction is not, so nothing can check the pair |
-| The binary or image is signed by devlab | Measurements and binary digests are published per release (RFC-0013) but signed by nobody |
+| The binary or image is signed with the release signing key | Measurements and binary digests are published per release (RFC-0013) but signed by nobody |
 | The chip is not revoked | The chain is verified and TCB floors enforced; no revocation is consulted |
 | The certificate chain leads to the vendor, or to a trusted development root | SNP: AMD's roots. Local: any self-signed document is accepted |
 
@@ -51,10 +51,10 @@ pair must be in the policy's table (US → `aba`; GB, EU and the EU codes →
 accepts (`upstream_pins` per provider in the verifier registry; the
 digests of the providers' public CAs, which the operator maintains).
 
-### Devlab-signed releases (Stage 2)
+### Signed releases (Stage 2)
 
 The release workflow signs `attestation-registry-<version>.json` with the
-devlab release key (Ed25519, `cli release sign`): each entry of
+release signing key (Ed25519, `cli release sign`): each entry of
 `signatures` is `{signer, signature, label}` with the signature over
 
 ```text
@@ -73,7 +73,7 @@ it (`VerifierRegistry::merge_all(policy, fragments)`, which reports the
 fragments it ignored and the policy fields it dropped from them). A
 fragment therefore cannot name its own signer, and `cli tee measure
 --json` output that nobody signed is a candidate, not a policy. For SEV-SNP this ties the
-launch measurement to a devlab release; for the local profile it ties the
+launch measurement to a signed release; for the local profile it ties the
 enclave version string. The seed reaches the workflow as a secret and is
 read from the environment (`--key-env`), never written to disk.
 
@@ -114,7 +114,7 @@ read from the environment (`--key-env`), never written to disk.
 
 ### What "trust the enclave signature" then means
 
-Measured code from a devlab-signed release, on hardware whose chain
+Measured code from a release-signed release, on hardware whose chain
 reaches the vendor and whose chip is not revoked (or a development root
 the verifier chose), configured for production against a pinned upstream,
 with a scheme that fits its jurisdiction, against the committee it was
@@ -136,7 +136,7 @@ Three stacked pull requests on RFC-0015's stack (PR #100).
   CA file refuses a server whose chain does not reach it and accepts one
   that does; the mock discloses `jurisdiction = mock` and no pins.
 
-### Stage 2 — Devlab-signed releases
+### Stage 2 — Signed releases
 
 - `cli release sign`, the release workflow, `release_signers` in the
   verifier registry, the measurement rule.

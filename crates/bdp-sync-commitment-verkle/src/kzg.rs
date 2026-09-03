@@ -140,8 +140,9 @@
 //!
 //! ## Batched Multi-Proofs
 //!
-//! A Verkle membership proof opens **4 commitments** (one per tree level).
-//! Instead of 4 separate proofs, we aggregate them using a random linear
+//! A Verkle proof opens one commitment per node on the key's path (the
+//! root, `d` internal nodes, and the leaf's `E` and `C_v`; RFC-0011).
+//! Instead of separate proofs, we aggregate them using a random linear
 //! combination (Fiat-Shamir challenge `γ`):
 //!
 //! ```text
@@ -155,7 +156,7 @@
 //! e(-W, τ·G₂) · e(W' + Σᵢ γⁱ·Cᵢ - Σᵢ γⁱ·yᵢ·G₁, G₂) = 1
 //! ```
 //!
-//! This collapses 4 pairing checks into a **single pairing** (plus MSM),
+//! This collapses one pairing check per opening into a **single pairing** (plus MSM),
 //! making verification ~4× cheaper than individual checks.
 //!
 //! ## Fiat-Shamir Transform

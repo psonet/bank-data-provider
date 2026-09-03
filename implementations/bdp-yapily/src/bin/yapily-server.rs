@@ -254,6 +254,13 @@ async fn run_server<CS, SS, SSS, HS>(
         ),
     }
 
+    // AR-2: a jurisdiction the verifier's table cannot know is found now, not
+    // when a verifier rejects the stream.
+    let j = &config.jurisdiction;
+    assert!(
+        j == "EU" || (j.len() == 2 && j.bytes().all(|b| b.is_ascii_uppercase())),
+        "yapily.jurisdiction '{j}' must be an ISO 3166-1 alpha-2 code or \"EU\""
+    );
     let upstream_ca_pem = config.upstream_ca_file.as_ref().map(|path| {
         std::fs::read(path)
             .unwrap_or_else(|e| panic!("failed to read yapily.upstream_ca_file '{path}': {e}"))

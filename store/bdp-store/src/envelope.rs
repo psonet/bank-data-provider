@@ -801,6 +801,10 @@ impl<S: KvStore + 'static> Rewrapper for EnvelopeKvStore<S> {
 // ── Epoch ledger and runtime (RFC-0014) ──────────────────────────────────
 
 /// What the deployment has recorded about its envelope epochs.
+/// Format tag of the stored ledger (AR-5).
+const LEDGER_MAGIC: &[u8; 4] = b"BDPL";
+const LEDGER_VERSION: u8 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct EpochLedgerState {
     /// The epoch new writes are sealed under.
@@ -861,7 +865,8 @@ impl<S: KvStore> KvEpochLedger<S> {
             .map_err(|e| EnvelopeError::Epoch(e.to_string()))?
         {
             Some(Versioned { value, version }) => Ok((
-                bincode::deserialize(&value).map_err(|e| EnvelopeError::Epoch(e.to_string()))?,
+                crate::versioned::deserialize(LEDGER_MAGIC, LEDGER_VERSION, &value)
+                    .map_err(|e| EnvelopeError::Epoch(e.to_string()))?,
                 Some(version),
             )),
             None => Ok((EpochLedgerState::default(), None)),
@@ -873,7 +878,8 @@ impl<S: KvStore> KvEpochLedger<S> {
         version: Option<u64>,
         state: &EpochLedgerState,
     ) -> Result<(), EnvelopeError> {
-        let bytes = bincode::serialize(state).map_err(|e| EnvelopeError::Epoch(e.to_string()))?;
+        let bytes = crate::versioned::serialize(LEDGER_MAGIC, LEDGER_VERSION, state)
+            .map_err(|e| EnvelopeError::Epoch(e.to_string()))?;
         match self
             .store
             .put_if_version(LEDGER_KEY, version, &bytes)

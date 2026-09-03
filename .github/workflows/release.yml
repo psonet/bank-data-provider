@@ -113,7 +113,10 @@ jobs:
   # `cli … --registry`.
   measurements:
     name: Publish attestation registry fragment
-    runs-on: ubuntu-latest
+    # Pinned: the reference profile (deploy/snp/reference-guest.json) names
+    # this distribution's OVMF; a floating runner would silently move the
+    # published measurements.
+    runs-on: ubuntu-24.04
     needs: build
     steps:
       - uses: actions/checkout@v6
@@ -155,30 +158,40 @@ jobs:
             --version "$version" \
             --reference deploy/snp/reference-guest.json \
             --ovmf "$(jq -r .ovmf.path deploy/snp/reference-guest.json)" \
-            --dist dist/nondev \
+            --dist dist \
             --out "attestation-registry-${version}.json"
           cat "attestation-registry-${version}.json"
 
-      # RFC-0016 stage 2: the devlab release key signs the fragment's
+      # RFC-0016 stage 2: the release signing key signs the fragment's
       # measurements and binaries. Verifiers that list the key under
       # `release_signers` count measurements only from signed fragments.
       # The seed never touches the disk: the CLI reads it from the
-      # environment. Skipped, with a notice, when the secret is not set.
-      - name: Sign the registry fragment with the devlab release key
+      # environment. A release without the key is refused: an unsigned
+      # fragment on a release page would be indistinguishable from a
+      # tampered one. The public key is pinned in the repository variable
+      # RELEASE_SIGNING_PUBLIC_KEY so a wrong seed is caught here.
+      - name: Sign the registry fragment with the release signing key
         env:
           TAG: ${{ env.RELEASE_TAG }}
           RELEASE_SIGNING_SEED: ${{ secrets.RELEASE_SIGNING_SEED }}
+          RELEASE_SIGNING_PUBLIC_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
         run: |
+          set -euo pipefail
           version="${TAG#v}"
           if [ -z "${RELEASE_SIGNING_SEED:-}" ]; then
-            echo "::warning::RELEASE_SIGNING_SEED is not set; attestation-registry-${version}.json is published unsigned"
-            exit 0
+            echo "::error::RELEASE_SIGNING_SEED is not set; refusing to publish an unsigned attestation-registry-${version}.json"
+            exit 1
           fi
           target/release/cli release sign \
             --registry "attestation-registry-${version}.json" \
             --key-env RELEASE_SIGNING_SEED \
-            --label "devlab release ${version}"
-          target/release/cli release verify --registry "attestation-registry-${version}.json"
+            --label "release ${version}"
+          if [ -n "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
+            target/release/cli release verify --registry "attestation-registry-${version}.json" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
+          else
+            echo "::warning::RELEASE_SIGNING_PUBLIC_KEY is not set; the signature was checked for self-consistency only"
+            target/release/cli release verify --registry "attestation-registry-${version}.json"
+          fi
 
       - name: Upload registry fragment
         uses: actions/upload-artifact@v4
@@ -223,8 +236,8 @@ jobs:
             echo "\`attestation-registry-${version}.json\` lists the SEV-SNP launch measurements of the"
             echo "reference guest profile (\`deploy/snp/reference-guest.json\`) and the SHA-256 of every"
             echo "release binary. Verifiers pass it to \`cli transaction load --release-fragment\` next to"
-            echo "their own \`--registry\` policy (RFC-0013). It is signed by the release signing key when one"
-            echo "is configured; check it with \`cli release verify --registry attestation-registry-${version}.json --signer <key>\`"
+            echo "their own \`--registry\` policy (RFC-0013). It is signed by the release signing key;"
+            echo "check it with \`cli release verify --registry attestation-registry-${version}.json --signer <key>\`"
             echo "and list the key under \`release_signers\` in your policy so only signed measurements count (RFC-0016)."
           } > body.md
           cat body.md

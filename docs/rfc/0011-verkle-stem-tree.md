@@ -92,7 +92,7 @@ Every key therefore has a proof in every tree, and `prove` no longer fails.
 
 Wire format of `proof_data`: `u8 d ‖ N₁ … N_d ‖ u8 tag ‖ terminal ‖ multiproof`
 (`tag` 0 = Empty, 1 = Leaf followed by `E ‖ C_v`, 2 = OtherStem followed by
-`E ‖ s'`). Proof size is one multiproof plus `(d + 2) × 48` bytes; with
+`E ‖ s'`). Proof size is one multiproof plus `d × 48` bytes for the chain and, per terminal, `2 × 48` (leaf), `48 + 31` (other stem) or nothing (empty), plus two tag bytes; with
 SHA-256 keys *d* is 2 or 3 for any realistic account.
 
 ### State
@@ -128,7 +128,7 @@ Two stacked pull requests on RFC-0010's stack (PR #84).
   (arkworks and blst) unchanged behind `VectorCommitment`.
 - `VerkleTreeState` v2 with the magic prefix and the version-1 migration.
 - **Milestone**: two keys sharing a 3-byte prefix both verify against the
-  root (a test that fails on the old layout); 5 000 random keys insert,
+  root (a test that fails on the old layout); 2 000 random keys insert,
   verify, and survive a state round trip; a key with a leaf pushed down
   three levels verifies; absence verifies in all three terminal cases and
   a membership proof presented as absence (or the reverse) fails; a

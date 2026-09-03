@@ -188,9 +188,19 @@ impl IdentityCache {
     ) -> Result<(), SnpError> {
         let blob = seal(sealer, self.flags, enclave_type_id, seed)?;
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &blob)
-            .and_then(|()| std::fs::rename(&tmp, &self.path))
-            .map_err(|e| SnpError::Seal(format!("write {}: {e}", self.path.display())))
+        let write = || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options.open(&tmp)?.write_all(&blob)?;
+            std::fs::rename(&tmp, &self.path)
+        };
+        write().map_err(|e| SnpError::Seal(format!("write {}: {e}", self.path.display())))
     }
 }
 

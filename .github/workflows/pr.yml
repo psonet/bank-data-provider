@@ -2,7 +2,9 @@ name: PR
 
 on:
   pull_request:
-    branches: [main]
+    # Stacked pull requests target their parent branch; CI must run for them
+    # too, not only for the final merge into main.
+    branches: [main, "feat/**", "fix/**", "docs/**"]
 
 concurrency:
   group: pr-${{ github.ref }}

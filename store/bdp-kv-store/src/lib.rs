@@ -43,16 +43,6 @@ pub enum CasOutcome {
     Conflict { current: Option<Versioned> },
 }
 
-impl CasOutcome {
-    /// `Some(version)` when the write applied.
-    pub fn stored(&self) -> Option<u64> {
-        match self {
-            Self::Stored { version } => Some(*version),
-            Self::Conflict { .. } => None,
-        }
-    }
-}
-
 /// A single key-value namespace.
 ///
 /// Maps to a column family in RocksDB, a key prefix in Redis,

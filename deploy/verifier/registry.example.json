@@ -19,6 +19,6 @@
   "amd_crls": [],
   "local_attestation_keys": [],
   "release_signers": [
-    { "public_key": "0000000000000000000000000000000000000000000000000000000000000000", "label": "replace with the devlab release signing key (cli release keygen); measurements then count only from fragments it signed" }
+    { "public_key": "0000000000000000000000000000000000000000000000000000000000000000", "label": "replace with the release signing key (cli release keygen); measurements then count only from fragments it signed" }
   ]
 }

@@ -26,7 +26,8 @@ use bdp_sync_prover::TeePlatform;
 use crate::RaTlsError;
 
 /// Version of the evidence encoding.
-pub const EVIDENCE_VERSION: u8 = 1;
+/// Bumped whenever the body changes (2: manifest schema 5 fields).
+pub const EVIDENCE_VERSION: u8 = 2;
 
 /// Attestation evidence carried in a certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +251,9 @@ mod tests {
         assert_eq!(Evidence::from_bytes(&bytes).expect("decode"), e);
 
         let mut v = bytes.clone();
-        v[0] = 2;
+        v[0] = EVIDENCE_VERSION + 1;
+        assert!(Evidence::from_bytes(&v).is_err());
+        v[0] = 1; // the schema-4 body under the old version byte
         assert!(Evidence::from_bytes(&v).is_err());
         let mut p = bytes.clone();
         p[1] = 7;

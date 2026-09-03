@@ -89,13 +89,6 @@ impl SyncHead {
             lease: None,
         }
     }
-
-    /// Whether `lease` is held by someone else at `now`.
-    pub fn is_leased_by_other(&self, holder: &[u8; 16], now: i64) -> bool {
-        self.lease
-            .as_ref()
-            .is_some_and(|l| l.holder != *holder && l.expires_at > now)
-    }
 }
 
 /// The lease a sync holds on an account's head.

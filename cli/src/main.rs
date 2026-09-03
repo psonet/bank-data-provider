@@ -96,7 +96,7 @@ enum Command {
         #[command(subcommand)]
         action: TeeAction,
     },
-    /// Devlab release signing of verifier-registry fragments (RFC-0016)
+    /// Release signing of verifier-registry fragments (RFC-0016)
     Release {
         #[command(subcommand)]
         action: ReleaseAction,
@@ -498,7 +498,7 @@ fn handle_release(action: ReleaseAction) {
     match action {
         ReleaseAction::Keygen { out } => {
             let key = SigningKey::generate(&mut rand_core::OsRng);
-            if let Err(e) = std::fs::write(&out, hex::encode(key.to_bytes())) {
+            if let Err(e) = write_secret_file(&out, &hex::encode(key.to_bytes())) {
                 eprintln!("cannot write {out}: {e}");
                 std::process::exit(1);
             }
@@ -775,6 +775,19 @@ fn handle_tee(action: TeeAction) {
     }
 }
 
+/// Write a secret (a seed) readable by its owner only, refusing to overwrite.
+fn write_secret_file(path: &str, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(contents.as_bytes())
+}
+
 fn decode_hex32(what: &str, text: &str) -> [u8; 32] {
     let bytes = hex::decode(text.trim()).unwrap_or_else(|e| {
         eprintln!("{what}: invalid hex: {e}");
@@ -793,7 +806,7 @@ fn handle_attester(action: AttesterAction) {
     match action {
         AttesterAction::Keygen { out } => {
             let key = AttesterKey::generate();
-            if let Err(e) = std::fs::write(&out, hex::encode(key.seed())) {
+            if let Err(e) = write_secret_file(&out, &hex::encode(key.seed())) {
                 eprintln!("cannot write {out}: {e}");
                 std::process::exit(1);
             }

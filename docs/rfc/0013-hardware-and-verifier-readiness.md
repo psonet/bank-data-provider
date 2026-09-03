@@ -37,10 +37,10 @@ deployment on SEV-SNP hardware:
 
 - Anchoring policy on an L2 or signing it with `SK_policy` (design §9.2):
   the registry file here is the input such a mechanism would sign.
-  (RFC-0016 since signs the release fragments with the devlab key;
+  (RFC-0016 since signs the release fragments with the release signing key;
   anchoring stays open.)
 - Reproducing the *container* image bit-for-bit: the SNP launch
-  measurement covers the guest firmware, kernel, initrd and command line
+  measurement covers the guest firmware and, when the profile names them, the kernel, initrd and command line (the shipped reference profile is firmware-only)
   of the confidential VM, not the container layers inside it. This RFC
   publishes the launch digests of a declared reference guest profile and
   the digests of the release binaries; the confidential-container policy
@@ -127,12 +127,14 @@ the GitHub release, labelled with the version, vCPU count, CPU type and
 VMM, together with the SHA-256 of every release binary. A verifier that
 trusts the repository's releases can accept exactly those measurements; an
 operator launching the reference profile lands on one of them. Since
-RFC-0016 the fragment is signed by the devlab release key, so "trusts the
+RFC-0016 the fragment is signed by the release signing key, so "trusts the
 repository's releases" is a key a verifier pins rather than a download it
 believes.
 
 What this does and does not prove: the launch digest covers the guest
-firmware, kernel, initrd and command line, so it pins *the confidential VM
+firmware and whatever else the profile names (the reference profile names
+nothing else: it pins the firmware and vCPU shape, and the kernel is pinned
+by the encrypted image the firmware boots), so it pins *the confidential VM
 image*, and the published binary digests pin *what the container runs*;
 the link between the two is the confidential-container policy of the
 deployment (design §9.1, A10). Both halves are now published per release

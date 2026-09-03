@@ -15,7 +15,11 @@ use bdp_integration::instance::Quarantine;
 use bdp_kv_store::{CasOutcome, KvStore};
 use rand_core::{OsRng, RngCore};
 
-use crate::{kv_to_domain, serialize};
+use crate::{kv_to_domain, versioned};
+
+/// Format tag of a stored `Beat` (AR-5).
+const BEAT_MAGIC: &[u8; 4] = b"BDPB";
+const BEAT_VERSION: u8 = 1;
 
 /// What one heartbeat writes.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -108,10 +112,14 @@ impl<S: KvStore> Heartbeat<S> {
         if self.quarantine.is_quarantined() {
             return Ok(BeatOutcome::RecordLost);
         }
-        let value = serialize(&Beat {
-            at: now,
-            count: self.count + 1,
-        })?;
+        let value = versioned::serialize(
+            BEAT_MAGIC,
+            BEAT_VERSION,
+            &Beat {
+                at: now,
+                count: self.count + 1,
+            },
+        )?;
         let outcome = self
             .store
             .put_if_version(&self.key(), self.expected, &value)

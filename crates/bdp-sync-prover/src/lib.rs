@@ -27,9 +27,8 @@
 //! - [`enclave`] — `EnclaveOperations` trait and `EnclaveError`.
 //! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`,
 //!   and the `ProvedChange` seam that lets a stage sit under the prover).
-//! - [`prover`] — `TransactionSyncProver` pipeline stage.
-//! - [`verification`] — `EnclaveVerifier` trait and
-//!   `EnclaveVerifierRegistry` for multi-enclave attestation dispatch.
+//! - [`prover`] — `TransactionSyncProver` pipeline stage. Verification
+//!   lives in `bdp-sync-validator`, the one verifier library.
 //!
 //! The local development enclave (`LocalEnclave`) lives in the separate
 //! `bdp-sync-prover-local` crate to keep heavy crypto dependencies
@@ -43,7 +42,6 @@ pub mod prover;
 pub mod registration;
 pub mod seal;
 pub mod signing;
-pub mod verification;
 
 // Re-export the main types at crate root.
 pub use attestation::{
@@ -66,6 +64,3 @@ pub use seal::{
     CommitteeSealSource, CommitteeSealer, NotServedYet, SealError, SealRequest, DEFAULT_HANDLE_DST,
 };
 pub use signing::{ProvedChange, SignedChange};
-pub use verification::{
-    EnclaveVerificationError, EnclaveVerificationPolicy, EnclaveVerifier, EnclaveVerifierRegistry,
-};

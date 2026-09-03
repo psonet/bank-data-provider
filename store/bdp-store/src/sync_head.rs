@@ -9,7 +9,19 @@ use bdp_integration::error::DomainError;
 use bdp_kv_store::{CasOutcome, KvStore, Versioned};
 use bdp_sync_commitment::{HeadHandle, Lease, SyncHead, SyncHeadStore};
 
-use crate::{deserialize, kv_to_domain, serialize};
+use crate::{kv_to_domain, versioned};
+
+/// Format tag of a stored `SyncHead` (AR-5).
+const HEAD_MAGIC: &[u8; 4] = b"BDPH";
+const HEAD_VERSION: u8 = 1;
+
+fn serialize(head: &SyncHead) -> Result<Vec<u8>, DomainError> {
+    versioned::serialize(HEAD_MAGIC, HEAD_VERSION, head)
+}
+
+fn deserialize(bytes: &[u8]) -> Result<SyncHead, DomainError> {
+    versioned::deserialize(HEAD_MAGIC, HEAD_VERSION, bytes)
+}
 
 /// [`SyncHeadStore`] over one KV namespace (`sync_heads`, no TTL).
 pub struct SyncHeadStoreKv<S> {

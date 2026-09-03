@@ -11,8 +11,8 @@
 //!   "srs_digests":  [ "61c0…" ],
 //!   "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
 //!   "upstream_pins": { "teller": [ "sha256 of the DER of the CA the deployment may trust" ] },
-//!   "release_signers": [ { "public_key": "ed25519 hex", "label": "devlab release key" } ],
-//!   "signatures": [ { "signer": "ed25519 hex", "signature": "hex", "label": "devlab release 1.4.0" } ]
+//!   "release_signers": [ { "public_key": "ed25519 hex", "label": "release_signer release key" } ],
+//!   "signatures": [ { "signer": "ed25519 hex", "signature": "hex", "label": "release_signer release 1.4.0" } ]
 //! }
 //! ```
 //!
@@ -880,7 +880,9 @@ mod tests {
             sha256: "ab".repeat(32),
         });
         let key = release_key(7);
-        fragment.sign_release(&key, "devlab release 1.4.0").unwrap();
+        fragment
+            .sign_release(&key, "release_signer release 1.4.0")
+            .unwrap();
         let text = fragment.to_json();
         let again = VerifierRegistry::from_json(&text).unwrap();
         assert_eq!(
@@ -905,16 +907,16 @@ mod tests {
 
     #[test]
     fn test_merge_all_counts_measurements_only_from_accepted_signers() {
-        let devlab = release_key(1);
+        let release_signer = release_key(1);
         let stranger = release_key(2);
         let policy = VerifierRegistry::from_json(&format!(
-            r#"{{ "require_production": true, "release_signers": [ {{ "public_key": "{}", "label": "devlab" }} ] }}"#,
-            hex::encode(devlab.verifying_key().as_bytes())
+            r#"{{ "require_production": true, "release_signers": [ {{ "public_key": "{}", "label": "release signing key" }} ] }}"#,
+            hex::encode(release_signer.verifying_key().as_bytes())
         ))
         .unwrap();
 
         let mut signed = VerifierRegistry::from_json(SAMPLE).unwrap();
-        signed.sign_release(&devlab, "release").unwrap();
+        signed.sign_release(&release_signer, "release").unwrap();
         let mut foreign = VerifierRegistry::from_json(SAMPLE).unwrap();
         foreign.measurements[0].measurement = "9d".repeat(48);
         foreign.sign_release(&stranger, "someone else").unwrap();
@@ -930,7 +932,7 @@ mod tests {
         assert_eq!(
             merged.registry.measurement_bytes().unwrap(),
             vec![vec![0x8c; 48]],
-            "only the devlab-signed measurement counts"
+            "only the release-signed measurement counts"
         );
         assert!(
             !merged.registry.tcb_floors.contains_key("snp"),
@@ -966,11 +968,11 @@ mod tests {
     /// pin or a key, gets nothing but its (signed) measurements in.
     #[test]
     fn test_a_fragment_cannot_authorize_itself_or_expand_trust() {
-        let devlab = release_key(1);
+        let release_signer = release_key(1);
         let attacker = release_key(9);
         let policy = VerifierRegistry::from_json(&format!(
             r#"{{ "release_signers": [ {{ "public_key": "{}" }} ] }}"#,
-            hex::encode(devlab.verifying_key().as_bytes())
+            hex::encode(release_signer.verifying_key().as_bytes())
         ))
         .unwrap();
 
@@ -1015,7 +1017,7 @@ mod tests {
         let mut signed = hostile.clone();
         signed.signatures.clear();
         signed.release_signers.clear();
-        signed.sign_release(&devlab, "release").unwrap();
+        signed.sign_release(&release_signer, "release").unwrap();
         let merged = VerifierRegistry::merge_all(vec![policy], vec![signed]).unwrap();
         assert_eq!(merged.registry.measurements.len(), 1);
         assert!(merged.registry.attesters.is_empty());
