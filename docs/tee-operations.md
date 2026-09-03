@@ -124,11 +124,18 @@ What happens at boot (RFC-0009 boot order: cache → peers → genesis):
    file cannot open it; any such failure is logged and boot continues.
 2. **Peers.** Otherwise, if `peers` are configured, the instance issues
    an RA-TLS certificate bound by its own hardware report and asks each
-   member in turn for the deployment's key. Both sides must prove a
-   measurement in the allow-list and the **same runtime manifest**.
-3. **Genesis.** Otherwise a fresh Ed25519 key is generated **inside the
-   guest** — a new identity that must be registered. The log says so
-   loudly.
+   member in turn for the deployment's key, over `join_rounds` rounds
+   with backoff (peers are often still booting during a rolling restart).
+   Both sides must prove a measurement in the allow-list and the **same
+   runtime manifest**; with `peer_tcb_floors` and `amd_crl_file` set,
+   also the floors and a chain not on the revocation list. If no peer
+   answers, the boot **fails**: a new identity here would fork the
+   deployment and could not read a single existing consent (the store key
+   derives from the seed). Set `allow_genesis = true` for the one boot
+   that is meant to start a new deployment.
+3. **Genesis.** With no peers configured (or `allow_genesis`), a fresh
+   Ed25519 key is generated **inside the guest** — a new identity that
+   must be registered. The log says so loudly.
 
 Then one `SNP_GET_EXT_REPORT` binds the key and manifest digest
 (section 5), the report and the VCEK → ASK → ARK table are kept for the
@@ -249,9 +256,11 @@ member over RA-TLS (RFC-0009). To add an instance:
    re-sign.
 
 A joiner whose measurement is not in the allow-list, or whose manifest
-differs, is refused by every member and falls back to a genesis of its
-own: the log says `generating a NEW deployment identity` and the key is
-not the deployment's. The store is shared exactly as in 2.1.
+differs, is refused by every member and **does not start** (`none of the
+N configured peers provided the enclave key … refusing to start a new
+deployment identity`); it would otherwise have minted an identity that is
+not the deployment's and cannot read the shared store. Fix the allow-list
+or the manifest and restart it. The store is shared exactly as in 2.1.
 
 ### 2.3 Where a measurement comes from
 
@@ -1165,11 +1174,19 @@ tee {
     peer_measurements     = ["8c1e…", "a04f…"]             # who may join; own measurement always allowed;
                                                            # disclosed in the runtime manifest
     join_timeout_secs     = 10                             # per peer
+    join_rounds           = 6                              # rounds over the peer list, with backoff
+    allow_genesis         = false                          # peers configured but none answered: refuse (default)
+                                                           # or start a NEW deployment identity (true, one boot)
+    peer_tcb_floors       { snp = 21, microcode = 209 }    # optional: floors a peer must report
+    amd_crl_file          = "/etc/bdp/amd-milan.crl"       # optional: revocation checked for peers' chains
     kds {                                                  # RFC-0013: when the host provisions no certificate table
-      enabled      = true                                  # fetch VCEK → ASK → ARK from AMD's KDS
-      base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy
+      enabled      = true                                  # fetch VCEK → ASK → ARK from AMD's KDS; verified to
+                                                           # AMD's roots before the enclave starts
+      base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy (https unless
+                                                           # allow_insecure_base_url = true, lab only)
       product      = "auto"                                # auto | Milan | Genoa | Turin (set for report version < 3)
       timeout_secs = 10
+      retries      = 4                                     # on 429 / 5xx / connection errors, with backoff
     }
   }
 }

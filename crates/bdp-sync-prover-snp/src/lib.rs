@@ -154,6 +154,31 @@ pub struct SnpConfig {
     #[serde(default = "default_join_timeout_secs")]
     pub join_timeout_secs: u64,
 
+    /// Rounds over the peer list before giving up (with backoff between
+    /// rounds). Peers are often still booting during a rolling restart.
+    #[serde(default = "default_join_rounds")]
+    pub join_rounds: u32,
+
+    /// When `peers` are configured and none answers, start a NEW deployment
+    /// identity anyway. Off by default: a transient outage must not fork
+    /// the deployment (and, with the store key derived from the seed, cut
+    /// this node off from every existing consent). Genesis with no peers
+    /// configured needs no flag.
+    #[serde(default)]
+    pub allow_genesis: bool,
+
+    /// Minimum TCB security versions a peer must report (`bootloader`,
+    /// `tee`, `snp`, `microcode`). Empty means no floor is applied to
+    /// peers.
+    #[serde(default)]
+    pub peer_tcb_floors: std::collections::BTreeMap<String, u32>,
+
+    /// AMD certificate revocation list(s), PEM or DER, consulted for a
+    /// joiner's or member's chain (RFC-0016). Absent: peers' chains are not
+    /// checked for revocation.
+    #[serde(default)]
+    pub amd_crl_file: Option<String>,
+
     /// Fetch the VCEK chain from AMD's KDS when the host provisions no
     /// certificate table (RFC-0013).
     #[serde(default)]
@@ -169,6 +194,10 @@ impl Default for SnpConfig {
             peers: Vec::new(),
             peer_measurements: Vec::new(),
             join_timeout_secs: default_join_timeout_secs(),
+            join_rounds: default_join_rounds(),
+            allow_genesis: false,
+            peer_tcb_floors: std::collections::BTreeMap::new(),
+            amd_crl_file: None,
             kds: kds::KdsConfig::default(),
         }
     }
@@ -177,8 +206,46 @@ impl Default for SnpConfig {
 fn default_join_timeout_secs() -> u64 {
     10
 }
+fn default_join_rounds() -> u32 {
+    6
+}
 
 impl SnpConfig {
+    /// Fail fast on a configuration that would only be found wanting later
+    /// (AR-2): measurements of the wrong length, a zero timeout, a bad KDS
+    /// section, an unreadable CRL file.
+    pub fn validate(&self) -> Result<(), SnpError> {
+        self.peer_measurement_bytes()?;
+        if self.join_timeout_secs == 0 {
+            return Err(SnpError::Config(
+                "join_timeout_secs must be at least 1".into(),
+            ));
+        }
+        if self.join_rounds == 0 {
+            return Err(SnpError::Config("join_rounds must be at least 1".into()));
+        }
+        for name in self.peer_tcb_floors.keys() {
+            if !["fmc", "bootloader", "tee", "snp", "microcode"].contains(&name.as_str()) {
+                return Err(SnpError::Config(format!(
+                    "peer_tcb_floors: unknown TCB component '{name}'"
+                )));
+            }
+        }
+        self.peer_crls()?;
+        self.kds.validate()
+    }
+
+    /// The CRLs named by `amd_crl_file`, as DER.
+    pub fn peer_crls(&self) -> Result<Vec<Vec<u8>>, SnpError> {
+        let Some(path) = &self.amd_crl_file else {
+            return Ok(Vec::new());
+        };
+        let bytes = std::fs::read(path)
+            .map_err(|e| SnpError::Config(format!("amd_crl_file '{path}': {e}")))?;
+        bdp_sync_validator::crl_ders(&bytes)
+            .map_err(|e| SnpError::Config(format!("amd_crl_file '{path}': {e}")))
+    }
+
     /// The peer settings as the boot sequence consumes them.
     pub fn cluster(&self) -> Result<ClusterConfig, SnpError> {
         Ok(ClusterConfig {
@@ -186,10 +253,16 @@ impl SnpConfig {
             peer_measurements: self.peer_measurement_bytes()?,
             listen_address: self.peer_listen_address.clone(),
             join_timeout: std::time::Duration::from_secs(self.join_timeout_secs),
+            join_rounds: self.join_rounds,
+            allow_genesis: self.allow_genesis,
+            peer_tcb_floors: self.peer_tcb_floors.clone(),
+            crls: self.peer_crls()?,
         })
     }
 
-    /// `peer_measurements` decoded from hex.
+    /// `peer_measurements` decoded from hex: 48-byte SEV-SNP launch
+    /// measurements, nothing else (a truncated value would silently never
+    /// match and be baked into the manifest).
     pub fn peer_measurement_bytes(&self) -> Result<Vec<Vec<u8>>, SnpError> {
         self.peer_measurements
             .iter()
@@ -197,8 +270,11 @@ impl SnpConfig {
                 let bytes = hex_decode(m).ok_or_else(|| {
                     SnpError::Config(format!("peer measurement '{m}' is not hex"))
                 })?;
-                if bytes.is_empty() {
-                    return Err(SnpError::Config("empty peer measurement".into()));
+                if bytes.len() != 48 {
+                    return Err(SnpError::Config(format!(
+                        "peer measurement '{m}' is {} bytes, a SEV-SNP measurement is 48",
+                        bytes.len()
+                    )));
                 }
                 Ok(bytes)
             })
@@ -470,9 +546,15 @@ impl SnpEnclave {
     /// key. The key still has to be bound by the report `source` returns.
     pub fn with_signing_key(
         source: &dyn ReportSource,
-        manifest: RuntimeManifest,
+        mut manifest: RuntimeManifest,
         signing_key: SigningKey,
     ) -> Result<Self, SnpError> {
+        // The SNP profile has no sealing key: its identity is generated in
+        // the guest and sealed under the platform's derived key. The
+        // configuration's `sealing_key` (and the shipped all-zero default)
+        // plays no part, so the manifest must not say the identity is the
+        // world-known development one (stack review, RFC-0008).
+        manifest.sealing_key_is_zero = false;
         let rm_digest = manifest.digest();
         let public_key = signing_key.verifying_key().to_bytes();
         let report_data = identity_report_data(&public_key, &rm_digest);
@@ -549,6 +631,7 @@ impl SnpEnclave {
         manifest: RuntimeManifest,
         config: &SnpConfig,
     ) -> Result<SnpCluster, SnpError> {
+        config.validate()?;
         let roots = bdp_ra_tls::SnpRoots::amd().map_err(|e| SnpError::Peer(e.to_string()))?;
         boot_cluster(
             kds::KdsReportSource::new(DeviceReportSource, config.kds.clone()),
@@ -834,15 +917,28 @@ mod tests {
         let cfg = SnpConfig {
             identity_cache_path: Some("/tmp/x.seal".into()),
             seal_with_measurement: false,
-            peer_measurements: vec!["8c1e".into(), "0xA04F".into()],
+            peer_measurements: vec!["8c".repeat(48), format!("0x{}", "A0".repeat(48))],
             ..SnpConfig::default()
         };
         let cache = cfg.identity_cache().expect("cache");
         assert_eq!(cache.path(), std::path::Path::new("/tmp/x.seal"));
         assert_eq!(
             cfg.peer_measurement_bytes().expect("hex"),
-            vec![vec![0x8c, 0x1e], vec![0xa0, 0x4f]]
+            vec![vec![0x8c; 48], vec![0xa0; 48]]
         );
+        // A measurement of the wrong length is refused at startup (AR-2):
+        // it would silently never match and be baked into the manifest.
+        let short = SnpConfig {
+            peer_measurements: vec!["8c1e".into()],
+            ..SnpConfig::default()
+        };
+        assert!(short.validate().unwrap_err().to_string().contains("48"));
+        let zero_timeout = SnpConfig {
+            join_timeout_secs: 0,
+            ..SnpConfig::default()
+        };
+        assert!(zero_timeout.validate().is_err());
+        assert!(SnpConfig::default().validate().is_ok());
         let bad = SnpConfig {
             peer_measurements: vec!["zz".into()],
             ..SnpConfig::default()

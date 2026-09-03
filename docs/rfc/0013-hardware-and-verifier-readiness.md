@@ -146,7 +146,11 @@ Three stacked pull requests on RFC-0012's stack (PR #90).
 
 - `bdp-sync-prover-snp::kds`: URL construction, product inference, PEM
   chain splitting, a report-source wrapper that completes an incomplete
-  chain; `tee.snp.kds` configuration; the device path uses it.
+  chain **and verifies it to AMD's roots before the enclave starts**
+  (`verify_snp_report`, the same check every consumer runs); retries with
+  backoff on 429 / 5xx / connection errors, honouring `Retry-After`;
+  `https://` required unless `allow_insecure_base_url`; `tee.snp.kds`
+  validated at startup; the device path uses it.
 - **Milestone**: against a local stand-in KDS serving the genuine Milan
   VCEK and AMD's ASK/ARK, a report source that returns no certificate
   table boots an enclave whose chain verifies to AMD's roots; a table

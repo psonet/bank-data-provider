@@ -9,6 +9,9 @@ license.workspace = true
 # attester trait
 bdp-sync-prover.workspace = true
 bdp-ra-tls.workspace = true
+# RFC-0013: a KDS-fetched chain is verified to AMD's roots before the enclave
+# starts (the same verifier every consumer runs)
+bdp-sync-validator.workspace = true
 
 # AMD SEV-SNP report retrieval and parsing
 sev.workspace = true

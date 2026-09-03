@@ -146,26 +146,52 @@ impl KeyDistributionServer {
     }
 
     /// Serve joiners until the task is dropped.
+    ///
+    /// Each connection gets one bounded slot and a deadline covering the
+    /// handshake and the exchange: an unauthenticated client cannot hold a
+    /// task forever or flood the listener with handshakes (each of which
+    /// costs a full chain verification).
     pub async fn run(self) {
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_JOINS));
         loop {
             let (tcp, from) = match self.listener.accept().await {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(error = %e, "key distribution: accept failed");
+                    // EMFILE and friends: do not spin.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
                 }
+            };
+            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                warn!(%from, "key distribution: too many concurrent joiners, dropping connection");
+                drop(tcp);
+                continue;
             };
             let acceptor = self.acceptor.clone();
             let policy = self.policy.clone();
             let seeds = Arc::clone(&self.seeds);
             tokio::spawn(async move {
-                if let Err(e) = serve_one(tcp, acceptor, &policy, seeds.as_ref()).await {
-                    warn!(%from, error = %e, "key distribution: joiner rejected");
+                let _permit = permit;
+                match tokio::time::timeout(
+                    JOIN_DEADLINE,
+                    serve_one(tcp, acceptor, &policy, seeds.as_ref()),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warn!(%from, error = %e, "key distribution: joiner rejected"),
+                    Err(_) => warn!(%from, "key distribution: joiner timed out"),
                 }
             });
         }
     }
 }
+
+/// Concurrent joiner handshakes the listener will hold at once.
+const MAX_CONCURRENT_JOINS: usize = 16;
+/// Handshake plus exchange must finish within this.
+const JOIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
 async fn serve_one(
     tcp: TcpStream,

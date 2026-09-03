@@ -707,9 +707,11 @@ mod tests {
         };
         let violations = policy.evaluate(&unknown).unwrap_err();
         assert!(violations.contains(&SourceViolation::UnknownProvider("acme".into())));
-        assert!(violations.contains(&SourceViolation::NoAcceptedUpstreamPins {
-            provider: "acme".into()
-        }));
+        assert!(
+            violations.contains(&SourceViolation::NoAcceptedUpstreamPins {
+                provider: "acme".into()
+            })
+        );
     }
 
     #[test]

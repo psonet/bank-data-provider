@@ -27,6 +27,10 @@ pub struct PeerPolicy {
     /// Accept the software-only Local profile. Development only; a
     /// production policy rejects it through the attestation rules anyway.
     pub accept_local: bool,
+    /// AMD CRLs (DER) to consult for a SEV-SNP peer's chain (RFC-0016).
+    /// Empty: revocation is not checked for peers, and the attestation
+    /// policy must not require it.
+    pub crls: Vec<Vec<u8>>,
 }
 
 impl PeerPolicy {
@@ -37,6 +41,7 @@ impl PeerPolicy {
             attestation: AttestationPolicy::permissive(),
             required_rm_digest: None,
             accept_local: true,
+            crls: Vec::new(),
         })
     }
 }
@@ -102,12 +107,22 @@ pub fn verify_peer_certificate(
     let rm_digest = manifest_digest(&fields)?;
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);
 
+    let mut revocation = RevocationFacts::NotChecked;
     let (report_data, measurement, facts_tcb, facts_bits, chip_id, local_key) = match evidence
         .platform
     {
         TeePlatform::AmdSevSnp => {
             let summary =
                 verify_snp_report(&evidence.report, &evidence.cert_chain, &policy.snp_roots)?;
+            if !policy.crls.is_empty() {
+                let check = bdp_sync_validator::check_revocation(
+                    &evidence.cert_chain,
+                    &policy.crls,
+                    std::time::SystemTime::now(),
+                )
+                .map_err(|e| RaTlsError::Evidence(format!("revocation check: {e}")))?;
+                revocation = check.facts;
+            }
             (
                 summary.report_data,
                 summary.measurement,
@@ -149,8 +164,7 @@ pub fn verify_peer_certificate(
             platform_tcb: &facts_tcb,
             policy_bits: facts_bits,
             chip_id: chip_id.as_ref().map(|c| c.as_slice()),
-            // Peers hold no CRL; the peer policy does not require one.
-            revocation: RevocationFacts::NotChecked,
+            revocation,
             local_signing_key: local_key.as_deref(),
         })
         .map_err(RaTlsError::Policy)?;

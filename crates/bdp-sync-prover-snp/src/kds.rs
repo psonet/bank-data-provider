@@ -45,10 +45,22 @@ pub struct KdsConfig {
     /// Per request.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Retries per request on a transient failure (connection error, 429,
+    /// 5xx), with exponential backoff and jitter (AR-4). The KDS rate-limits.
+    #[serde(default = "default_retries")]
+    pub retries: u32,
+    /// Allow a plain-`http://` `base_url`. The chain is verified to AMD's
+    /// roots afterwards whatever the transport, but a cleartext mirror is
+    /// still an on-path tampering surface; tests and lab proxies only.
+    #[serde(default)]
+    pub allow_insecure_base_url: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+fn default_retries() -> u32 {
+    4
 }
 fn default_base_url() -> String {
     AMD_KDS_URL.to_string()
@@ -67,7 +79,53 @@ impl Default for KdsConfig {
             base_url: default_base_url(),
             product: default_product(),
             timeout_secs: default_timeout_secs(),
+            retries: default_retries(),
+            allow_insecure_base_url: false,
         }
+    }
+}
+
+impl KdsConfig {
+    /// Fail fast on a configuration that would only be found wanting on the
+    /// first table-less boot (AR-2).
+    pub fn validate(&self) -> Result<(), SnpError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let url = reqwest::Url::parse(&self.base_url)
+            .map_err(|e| SnpError::Config(format!("kds.base_url '{}': {e}", self.base_url)))?;
+        match url.scheme() {
+            "https" => {}
+            "http" if self.allow_insecure_base_url => {}
+            "http" => {
+                return Err(SnpError::Config(format!(
+                    "kds.base_url '{}' is plain http; set kds.allow_insecure_base_url = true \
+                     for a lab mirror",
+                    self.base_url
+                )))
+            }
+            other => {
+                return Err(SnpError::Config(format!(
+                    "kds.base_url '{}': unsupported scheme '{other}'",
+                    self.base_url
+                )))
+            }
+        }
+        if self.product != "auto" && Product::parse(&self.product).is_none() {
+            return Err(SnpError::Config(format!(
+                "kds.product '{}' is not auto, Milan, Genoa or Turin",
+                self.product
+            )));
+        }
+        if self.timeout_secs == 0 {
+            return Err(SnpError::Config(
+                "kds.timeout_secs must be at least 1".into(),
+            ));
+        }
+        if self.retries > 10 {
+            return Err(SnpError::Config("kds.retries must be at most 10".into()));
+        }
+        Ok(())
     }
 }
 
@@ -221,9 +279,12 @@ impl KdsClient {
     }
 
     fn get(&self, url: &str) -> Result<Vec<u8>, SnpError> {
-        // Blocking HTTP on a plain thread: the boot runs inside the async
-        // runtime, and a blocking client must not run on one of its workers.
+        // A blocking reqwest client panics when built inside a Tokio runtime
+        // context, and the boot runs inside one, so the fetch lives on a
+        // plain thread. The caller still waits for it: this is boot, and
+        // nothing else can proceed without the chain.
         let timeout = Duration::from_secs(self.config.timeout_secs);
+        let retries = self.config.retries;
         let url_owned = url.to_string();
         std::thread::scope(|s| {
             s.spawn(move || {
@@ -231,34 +292,67 @@ impl KdsClient {
                     .timeout(timeout)
                     .build()
                     .map_err(|e| SnpError::Kds(format!("HTTP client: {e}")))?;
-                let response = client
-                    .get(&url_owned)
-                    .send()
-                    .map_err(|e| SnpError::Kds(format!("GET {url_owned}: {e}")))?;
-                let status = response.status();
-                let body = response
-                    .bytes()
-                    .map_err(|e| SnpError::Kds(format!("GET {url_owned}: reading body: {e}")))?;
-                if !status.is_success() {
-                    let excerpt: String = String::from_utf8_lossy(&body[..body.len().min(120)])
-                        .trim()
-                        .chars()
-                        .take(120)
-                        .collect();
-                    let detail = if excerpt.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({excerpt})")
-                    };
-                    return Err(SnpError::Kds(format!(
-                        "GET {url_owned}: HTTP {status}{detail}"
-                    )));
+                let mut attempt = 0u32;
+                loop {
+                    match Self::get_once(&client, &url_owned) {
+                        Ok(body) => return Ok(body),
+                        Err(Transient(e, retry_after)) if attempt < retries => {
+                            // Exponential backoff with jitter, capped, honouring
+                            // Retry-After when the server states one.
+                            let base = Duration::from_millis(500u64 << attempt.min(4));
+                            let jitter = Duration::from_millis(u64::from(rand_core::RngCore::next_u32(
+                                &mut rand_core::OsRng,
+                            ) % 250));
+                            let wait = retry_after.unwrap_or(base + jitter).min(Duration::from_secs(15));
+                            warn!(url = %url_owned, attempt = attempt + 1, error = %e, wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX), "KDS request failed; retrying");
+                            std::thread::sleep(wait);
+                            attempt += 1;
+                        }
+                        Err(Transient(e, _)) => return Err(SnpError::Kds(format!("GET {url_owned}: {e} (after {retries} retries)"))),
+                        Err(Permanent(e)) => return Err(SnpError::Kds(e)),
+                    }
                 }
-                Ok(body.to_vec())
             })
             .join()
             .unwrap_or_else(|_| Err(SnpError::Kds("fetch thread panicked".into())))
         })
+    }
+
+    /// One attempt; the error says whether another may help.
+    fn get_once(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, GetError> {
+        let response = client
+            .get(url)
+            .send()
+            .map_err(|e| Transient(e.to_string(), None))?;
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let body = response
+            .bytes()
+            .map_err(|e| Transient(format!("reading body: {e}"), None))?;
+        if status.is_success() {
+            return Ok(body.to_vec());
+        }
+        let excerpt: String = String::from_utf8_lossy(&body[..body.len().min(120)])
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        let detail = if excerpt.is_empty() {
+            String::new()
+        } else {
+            format!(" ({excerpt})")
+        };
+        let message = format!("GET {url}: HTTP {status}{detail}");
+        if status.as_u16() == 429 || status.is_server_error() {
+            Err(Transient(message, retry_after))
+        } else {
+            Err(Permanent(message))
+        }
     }
 
     /// Fetch `[VCEK, ASK, ARK]` (DER) for `report`.
@@ -288,18 +382,48 @@ impl KdsClient {
     }
 }
 
-/// A report source that completes an incomplete chain from the KDS.
-#[derive(Debug, Clone)]
+/// Why one request failed, and whether another may help.
+enum GetError {
+    Transient(String, Option<Duration>),
+    Permanent(String),
+}
+use GetError::{Permanent, Transient};
+
+/// A report source that completes an incomplete chain from the KDS and
+/// verifies what it fetched before the enclave starts.
+#[derive(Clone)]
 pub struct KdsReportSource<S> {
     inner: S,
     client: KdsClient,
+    roots: bdp_sync_validator::SnpRoots,
+}
+
+impl<S: std::fmt::Debug> std::fmt::Debug for KdsReportSource<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KdsReportSource")
+            .field("inner", &self.inner)
+            .field("client", &self.client)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S> KdsReportSource<S> {
+    /// Trusting AMD's roots for the fetched chain.
     pub fn new(inner: S, config: KdsConfig) -> Self {
+        Self::with_roots(
+            inner,
+            config,
+            bdp_sync_validator::SnpRoots::amd()
+                .expect("AMD root certificates ship with the verifier"),
+        )
+    }
+
+    /// Trusting `roots` (tests inject a generated PKI).
+    pub fn with_roots(inner: S, config: KdsConfig, roots: bdp_sync_validator::SnpRoots) -> Self {
         Self {
             inner,
             client: KdsClient::new(config),
+            roots,
         }
     }
 }
@@ -320,7 +444,17 @@ impl<S: ReportSource> ReportSource for KdsReportSource<S> {
             provided = raw.cert_chain.len(),
             "the host did not provision a complete certificate table"
         );
-        raw.cert_chain = self.client.fetch_chain(&raw.report)?;
+        let chain = self.client.fetch_chain(&raw.report)?;
+        // The RFC's promise: a wrong or hostile KDS answer is a startup
+        // failure, not a stream every verifier rejects later. Run the same
+        // check a consumer runs — chain to the trusted roots, report signed
+        // by the VCEK — before this chain is ever presented.
+        bdp_sync_validator::verify_snp_report(&raw.report, &chain, &self.roots).map_err(|e| {
+            SnpError::Kds(format!(
+                "the fetched chain does not verify for this report: {e}"
+            ))
+        })?;
+        raw.cert_chain = chain;
         Ok(raw)
     }
 }
@@ -458,7 +592,99 @@ mod tests {
             base_url: base_url.to_string(),
             product: product.to_string(),
             timeout_secs: 5,
+            retries: 2,
+            allow_insecure_base_url: true,
         }
+    }
+
+    /// A stand-in that fails `failures` times with 503, then serves.
+    fn serve_flaky_kds(vcek: Vec<u8>, bundle: Vec<u8>, failures: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut remaining = failures;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                if remaining > 0 {
+                    remaining -= 1;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                let body: Vec<u8> = if path.ends_with("/cert_chain") {
+                    bundle.clone()
+                } else {
+                    vcek.clone()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn test_config_validation_fails_fast() {
+        let mut c = KdsConfig::default();
+        assert!(c.validate().is_ok(), "the default (AMD, https) validates");
+        c.base_url = "http://mirror.internal".into();
+        assert!(c.validate().unwrap_err().to_string().contains("plain http"));
+        c.allow_insecure_base_url = true;
+        assert!(c.validate().is_ok());
+        c.product = "Rome".into();
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("kds.product"));
+        c.product = "Milan".into();
+        c.timeout_secs = 0;
+        assert!(c.validate().is_err());
+        c.timeout_secs = 5;
+        c.base_url = "ftp://x".into();
+        assert!(c.validate().is_err());
+        c.enabled = false;
+        assert!(c.validate().is_ok(), "disabled: nothing to validate");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_transient_kds_failures_are_retried() {
+        let base = serve_flaky_kds(VCEK_DER.to_vec(), milan_bundle_pem(), 2);
+        let source = KdsReportSource::new(
+            TableLess {
+                report: milan_report(),
+                chain: Vec::new(),
+                calls: Default::default(),
+            },
+            config(&base, "Milan"),
+        );
+        let raw = source
+            .identity_report([0u8; 64])
+            .expect("served after two 503s");
+        assert_eq!(raw.cert_chain.len(), 3);
+        // More failures than retries: the boot fails and says so.
+        let base = serve_flaky_kds(VCEK_DER.to_vec(), milan_bundle_pem(), 5);
+        let err = KdsReportSource::new(
+            TableLess {
+                report: milan_report(),
+                chain: Vec::new(),
+                calls: Default::default(),
+            },
+            config(&base, "Milan"),
+        )
+        .identity_report([0u8; 64])
+        .unwrap_err();
+        assert!(err.to_string().contains("after 2 retries"), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -475,7 +701,8 @@ mod tests {
         let raw = source.identity_report([0u8; 64]).unwrap();
         assert_eq!(raw.cert_chain.len(), 3);
         assert_eq!(raw.cert_chain[0], VCEK_DER);
-        // The completed chain is a genuine Milan chain.
+        // The source itself verified the completed chain to AMD's roots
+        // before returning it; a consumer's check agrees.
         let roots = bdp_sync_validator::SnpRoots::amd().unwrap();
         bdp_sync_validator::verify_snp_report(&raw.report, &raw.cert_chain, &roots)
             .expect("fetched chain verifies to AMD's roots");
@@ -543,21 +770,70 @@ mod tests {
             },
             config(&base, "Milan"),
         );
-        // Either the certificate does not decode, or the chain does not verify.
-        match source.identity_report([0u8; 64]) {
-            Err(e) => assert!(
-                matches!(e, SnpError::MalformedCertificate(_) | SnpError::Kds(_)),
-                "{e}"
-            ),
-            Ok(raw) => {
-                let roots = bdp_sync_validator::SnpRoots::amd().unwrap();
-                assert!(bdp_sync_validator::verify_snp_report(
-                    &raw.report,
-                    &raw.cert_chain,
-                    &roots
-                )
-                .is_err());
-            }
+        // The boot fails: either the certificate does not decode, or the
+        // chain does not verify for this report. It never returns a chain
+        // every verifier would reject.
+        let err = source.identity_report([0u8; 64]).unwrap_err();
+        assert!(
+            matches!(err, SnpError::MalformedCertificate(_) | SnpError::Kds(_)),
+            "{err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_chain_from_another_pki_is_refused_at_boot() {
+        // A KDS (or an on-path party) that hands out an internally valid
+        // chain for another root: refused before the enclave starts.
+        let pki = bdp_sync_validator::test_pki::TestPki::get();
+        let bundle = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64_encode(&pki.chain[1]),
+            base64_encode(&pki.chain[2])
+        );
+        let base = serve_kds(pki.chain[0].clone(), bundle.into_bytes());
+        let source = KdsReportSource::new(
+            TableLess {
+                report: milan_report(),
+                chain: Vec::new(),
+                calls: Default::default(),
+            },
+            config(&base, "Milan"),
+        );
+        let err = source.identity_report([0u8; 64]).unwrap_err();
+        assert!(
+            matches!(err, SnpError::Kds(ref m) if m.contains("does not verify")),
+            "{err}"
+        );
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            out.push(T[(n >> 18) as usize & 63] as char);
+            out.push(T[(n >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 {
+                T[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[n as usize & 63] as char
+            } else {
+                '='
+            });
         }
+        // PEM wants 64-character lines.
+        out.as_bytes()
+            .chunks(64)
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }

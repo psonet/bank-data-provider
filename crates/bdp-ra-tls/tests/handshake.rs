@@ -243,6 +243,7 @@ fn snp_policy(required_manifest: Option<&RuntimeManifest>) -> PeerPolicy {
         },
         required_rm_digest: required_manifest.map(RuntimeManifest::digest),
         accept_local: false,
+        crls: Vec::new(),
     }
 }
 

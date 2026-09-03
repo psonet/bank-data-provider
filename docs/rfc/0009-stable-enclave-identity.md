@@ -59,27 +59,42 @@ then       : take the IDENTITY report (RFC-0008), seal enclave_sk to the cache,
 A step is skipped when it is not configured. Step 3 is the only path that
 produces a **new** identity; steps 1 and 2 restore the existing one, so a
 restart on the same host, a host replacement, and a rolling upgrade all
-keep the registration valid.
+keep the registration valid. When peers **are** configured and none of
+them answers (several rounds, with backoff, since peers are often still
+booting during a rolling restart), the boot **fails** rather than falling
+through to genesis: a transient outage must not fork the deployment's
+identity, and with the store key derived from the seed (RFC-0010) a
+fresh identity could not read a single existing consent. An operator who
+means to start a new deployment sets `tee.snp.allow_genesis = true` for
+that boot.
 
 ### Sealed identity cache (Stage 1)
 
 ```text
-derived   = SNP_GET_DERIVED_KEY(root = VCEK, fields = guest_policy [+ measurement])
+derived   = SNP_GET_DERIVED_KEY(root = VCEK, fields = guest_policy + family_id + image_id [+ measurement])
 cache_key = HKDF-SHA256(derived, info = "bdp-identity-cache-v1")
 blob      = "BDPSEAL1" ‖ flags(1) ‖ nonce(24) ‖ XChaCha20-Poly1305(cache_key, nonce, seed(32), aad)
 aad       = "BDPSEAL1" ‖ flags ‖ enclave_type_id
 ```
 
 The derived key is a function of the chip's secrets and of guest
-properties chosen by `flags`: guest policy is always mixed in;
-measurement is mixed in by default (`seal_with_measurement = true`), so a
-different binary on the same host cannot unseal the blob, at the cost of
-the cache not surviving an upgrade. Operators who prefer the cache to
-survive upgrades disable the measurement bit and rely on the guest policy
-(`DEBUG` off) alone; the peer path covers upgrades either way.
+properties chosen by `flags`: the guest policy and the operator's ID
+block (`FAMILY_ID`, `IMAGE_ID`, set by the launcher; zeros for a guest
+launched without one) are always mixed in, so a guest of another operator
+on the same chip does not derive this key even with the same policy byte;
+the measurement is mixed in by default (`seal_with_measurement = true`),
+so a different binary on the same host cannot unseal the blob, at the
+cost of the cache not surviving an upgrade. Operators who prefer the cache
+to survive upgrades disable the measurement bit and rely on the guest
+policy and ID block; the peer path covers upgrades either way.
+
+The blob names the flags it was sealed under, and they must equal the
+flags this guest is configured with: a guest sealing under the
+measurement refuses a policy-only blob, whoever produced it, so nobody
+who can derive the weaker key can hand this guest a seed.
 
 The blob is a cache, not the authority: if it fails to unseal (new host,
-changed measurement, tampering, wrong `flags`) boot continues with step 2.
+changed measurement, tampering, other `flags`) boot continues with step 2.
 It is never written for the local profile.
 
 ### RA-TLS (Stage 2)
@@ -149,7 +164,17 @@ tee {
   the A7 residual the design accepts for identity; state duplication is
   what §7.6 cursor reconciliation (open) addresses.
 - **Whole-cohort loss** (every instance loses cache and peers at once) is a
-  re-genesis: a new key under the same attester, registered as rotation.
+  re-genesis: a new key under the same attester, registered as rotation —
+  and, with `allow_genesis` off by default, an explicit operator action.
+- **Admission is by image and configuration, not by operator.** A peer
+  proves a measurement in the allow-list and the same manifest; the
+  manifest holds no secret. Anyone who can launch the approved image with
+  the same configuration on SEV-SNP hardware and reach
+  `peer_listen_address` obtains `enclave_sk`. Peers can now be held to
+  TCB floors (`peer_tcb_floors`) and a revocation list (`amd_crl_file`);
+  binding admission to the operator's ID block (`ID_KEY_DIGEST` /
+  `AUTHOR_KEY_DIGEST` in the report) or a provisioned join secret remains
+  open until the anchored policy of design §9.2 exists.
 - **The allow-list is operator input.** Disclosing it in the manifest turns
   it from a hidden trust decision into a verifiable one; it does not make
   a bad list good, which is what the anchored `SK_policy` (design §9.2) is
