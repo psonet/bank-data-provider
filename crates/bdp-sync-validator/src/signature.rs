@@ -266,6 +266,7 @@ pub fn compute_content_hash(
 /// specified size.  `id_hash` must be 32 bytes, `content_hash` 32 bytes,
 /// `signature` 64 bytes, `public_key` 32 bytes.  Length-qualified pointers
 /// must have at least the corresponding `_len` bytes.
+#[cfg(feature = "ffi")]
 #[no_mangle]
 #[allow(clippy::too_many_arguments)] // flat C ABI mirrors the wire fields
 pub unsafe extern "C" fn bdp_verify_change_signature(
@@ -336,6 +337,7 @@ pub unsafe extern "C" fn bdp_verify_change_signature(
 /// specified size. `rm_digest` must be 32 bytes, `signature` 64 bytes,
 /// `public_key` 32 bytes. Length-qualified pointers must have at least the
 /// corresponding `_len` bytes.
+#[cfg(feature = "ffi")]
 #[no_mangle]
 #[allow(clippy::too_many_arguments)] // flat C ABI mirrors the wire fields
 pub unsafe extern "C" fn bdp_verify_commitment_signature(
