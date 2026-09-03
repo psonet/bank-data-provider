@@ -157,6 +157,18 @@ pub struct VerifierRegistry {
     /// Signatures over this document's `measurements` and `binaries`.
     #[serde(default)]
     pub signatures: Vec<ReleaseSignature>,
+    /// Chip ids (hex, 64 bytes) this verifier no longer trusts (RFC-0016).
+    #[serde(default)]
+    pub revoked_chip_ids: Vec<String>,
+    /// AMD certificate revocation lists, PEM (`-----BEGIN X509 CRL-----`)
+    /// or base64 DER, one per product (RFC-0016). The one issued by a
+    /// chain's ARK is verified under it and consulted.
+    #[serde(default)]
+    pub amd_crls: Vec<String>,
+    /// Local-profile signing keys (P-384 SEC1, hex) this verifier accepts
+    /// (RFC-0016). Empty means any.
+    #[serde(default)]
+    pub local_attestation_keys: Vec<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -177,6 +189,9 @@ impl Default for VerifierRegistry {
             upstream_pins: BTreeMap::new(),
             release_signers: Vec::new(),
             signatures: Vec::new(),
+            revoked_chip_ids: Vec::new(),
+            amd_crls: Vec::new(),
+            local_attestation_keys: Vec::new(),
         }
     }
 }
@@ -312,7 +327,59 @@ impl VerifierRegistry {
             )?;
         }
         self.verified_release_signers()?;
+        self.revoked_chip_id_bytes()?;
+        self.amd_crl_bytes()?;
+        self.local_attestation_key_bytes()?;
         Ok(())
+    }
+
+    /// The revoked chip ids as bytes.
+    pub fn revoked_chip_id_bytes(&self) -> Result<Vec<Vec<u8>>, RegistryError> {
+        self.revoked_chip_ids
+            .iter()
+            .map(|c| decode_hex("revoked_chip_ids", c, Some(&[64])))
+            .collect()
+    }
+
+    /// The AMD CRLs as DER.
+    pub fn amd_crl_bytes(&self) -> Result<Vec<Vec<u8>>, RegistryError> {
+        use base64::Engine as _;
+        self.amd_crls
+            .iter()
+            .map(|text| {
+                let bytes = if text.contains("-----BEGIN") {
+                    text.as_bytes().to_vec()
+                } else {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(text.trim().as_bytes())
+                        .map_err(|e| RegistryError::InvalidHex {
+                            field: "amd_crls",
+                            value: text.chars().take(24).collect(),
+                            reason: format!("neither PEM nor base64: {e}"),
+                        })?
+                };
+                let der = crate::crl::crl_der(&bytes).map_err(|e| RegistryError::InvalidHex {
+                    field: "amd_crls",
+                    value: text.chars().take(24).collect(),
+                    reason: e.to_string(),
+                })?;
+                <x509_cert::crl::CertificateList as x509_cert::der::Decode>::from_der(&der)
+                    .map_err(|e| RegistryError::InvalidHex {
+                        field: "amd_crls",
+                        value: text.chars().take(24).collect(),
+                        reason: format!("not a CRL: {e}"),
+                    })?;
+                Ok(der)
+            })
+            .collect()
+    }
+
+    /// The accepted local-profile signing keys as SEC1 bytes.
+    pub fn local_attestation_key_bytes(&self) -> Result<Vec<Vec<u8>>, RegistryError> {
+        self.local_attestation_keys
+            .iter()
+            .map(|k| decode_hex("local_attestation_keys", k, Some(&[33, 49, 65, 97])))
+            .collect()
     }
 
     /// The bytes a release signature covers: the domain label, then every
@@ -536,6 +603,29 @@ impl VerifierRegistry {
                 self.release_signers.push(s);
             }
         }
+        for c in other.revoked_chip_ids {
+            if !self
+                .revoked_chip_ids
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&c))
+            {
+                self.revoked_chip_ids.push(c);
+            }
+        }
+        for c in other.amd_crls {
+            if !self.amd_crls.contains(&c) {
+                self.amd_crls.push(c);
+            }
+        }
+        for k in other.local_attestation_keys {
+            if !self
+                .local_attestation_keys
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&k))
+            {
+                self.local_attestation_keys.push(k);
+            }
+        }
         // Signatures cover one document's lists; they mean nothing on a
         // merged one.
         self.signatures.clear();
@@ -582,7 +672,7 @@ impl VerifierRegistry {
     pub fn attestation_policy(&self) -> Result<AttestationPolicy, RegistryError> {
         let measurements = self.measurement_bytes()?;
         let floors = self.tcb_floors.clone();
-        Ok(if self.require_production {
+        let mut policy = if self.require_production {
             AttestationPolicy::production(measurements, floors)
         } else {
             AttestationPolicy {
@@ -590,7 +680,10 @@ impl VerifierRegistry {
                 tcb_floor: floors,
                 ..AttestationPolicy::permissive()
             }
-        })
+        };
+        policy.revoked_chip_ids = self.revoked_chip_id_bytes()?;
+        policy.local_attestation_keys = self.local_attestation_key_bytes()?;
+        Ok(policy)
     }
 
     /// The source policy this registry describes.
@@ -823,6 +916,35 @@ mod tests {
             r#"{ "release_signers": [ { "public_key": "abcd" } ] }"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_revocation_and_local_key_fields() {
+        use base64::Engine as _;
+        let crl = crate::test_pki::TestPki::get().crl(&[2]);
+        let pem = format!(
+            "-----BEGIN X509 CRL-----\n{}\n-----END X509 CRL-----",
+            base64::engine::general_purpose::STANDARD.encode(&crl)
+        );
+        let doc = serde_json::json!({
+            "require_production": true,
+            "revoked_chip_ids": [ "c1".repeat(64) ],
+            "amd_crls": [ pem, base64::engine::general_purpose::STANDARD.encode(&crl) ],
+            "local_attestation_keys": [ "04".to_string() + &"ab".repeat(96) ],
+        });
+        let reg = VerifierRegistry::from_json(&doc.to_string()).unwrap();
+        assert_eq!(reg.amd_crl_bytes().unwrap(), vec![crl.clone(), crl]);
+        let policy = reg.attestation_policy().unwrap();
+        assert_eq!(policy.revoked_chip_ids, vec![vec![0xC1; 64]]);
+        assert!(policy.require_revocation_check);
+        assert_eq!(policy.local_attestation_keys.len(), 1);
+        assert!(!policy.accepts_local_key(&[0x04; 97]));
+
+        assert!(VerifierRegistry::from_json(r#"{ "revoked_chip_ids": [ "c1c1" ] }"#).is_err());
+        assert!(VerifierRegistry::from_json(r#"{ "amd_crls": [ "bm90IGEgY3Js" ] }"#).is_err());
+        assert!(
+            VerifierRegistry::from_json(r#"{ "local_attestation_keys": [ "0402" ] }"#).is_err()
+        );
     }
 
     #[test]

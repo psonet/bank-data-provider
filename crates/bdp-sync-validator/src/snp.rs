@@ -25,8 +25,9 @@ use sev::firmware::guest::AttestationReport as SnpReport;
 use sev::parser::ByteParser;
 
 use crate::attestation::verify_identity_binding;
+use crate::crl::{check_revocation, CrlError, RevocationCheck};
 use crate::error::AttestationVerificationError;
-use crate::policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts};
+use crate::policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts, RevocationFacts};
 
 // ── SnpRoots ─────────────────────────────────────────────────────────────
 
@@ -85,6 +86,10 @@ pub enum SnpVerificationError {
     /// A certificate could not be decoded.
     #[error("invalid certificate: {0}")]
     InvalidCertificate(String),
+    /// The revocation check could not be made (RFC-0016): a CRL that names
+    /// this chain's root did not verify or did not parse.
+    #[error("revocation check: {0}")]
+    Revocation(CrlError),
     /// The chain's ARK is not a trusted root.
     #[error("chain roots to an ARK this verifier does not trust")]
     UntrustedRoot,
@@ -116,6 +121,13 @@ pub struct SnpReportSummary {
     pub version: u32,
     /// VMPL the report was requested at.
     pub vmpl: u32,
+    /// The 64-byte `CHIP_ID` of the hardware the report came from.
+    pub chip_id: [u8; 64],
+    /// What the revocation check found (RFC-0016); `NotChecked` unless
+    /// the verifier passed CRLs.
+    pub revocation: RevocationFacts,
+    /// The consulted CRL's `nextUpdate`, when one was.
+    pub crl_next_update: Option<std::time::SystemTime>,
 }
 
 impl SnpReportSummary {
@@ -125,6 +137,8 @@ impl SnpReportSummary {
             measurement: &self.measurement,
             platform_tcb: &self.platform_tcb,
             policy_bits: self.policy_bits,
+            chip_id: Some(&self.chip_id),
+            revocation: self.revocation.clone(),
         }
     }
 }
@@ -170,7 +184,8 @@ pub fn verify_snp_report(
     Ok(summarise(&report))
 }
 
-/// Checks 1–3 together: chain, identity binding, policy.
+/// Checks 1–3 together: chain, identity binding, policy. No revocation
+/// list is consulted; a policy that requires the check rejects.
 pub fn verify_snp_attestation(
     report_bytes: &[u8],
     cert_chain: &[Vec<u8>],
@@ -179,8 +194,38 @@ pub fn verify_snp_attestation(
     rm_digest: &[u8; 32],
     policy: &AttestationPolicy,
 ) -> Result<SnpReportSummary, SnpVerificationError> {
-    let summary = verify_snp_report(report_bytes, cert_chain, roots)?;
+    verify_snp_attestation_with_crls(
+        report_bytes,
+        cert_chain,
+        roots,
+        enclave_public_key,
+        rm_digest,
+        policy,
+        &[],
+    )
+}
+
+/// [`verify_snp_attestation`] with revocation (RFC-0016): `crls` are DER
+/// certificate revocation lists; the one issued by the chain's ARK is
+/// verified under the ARK and consulted for the ASK and ARK serials
+/// before the policy is evaluated.
+pub fn verify_snp_attestation_with_crls(
+    report_bytes: &[u8],
+    cert_chain: &[Vec<u8>],
+    roots: &SnpRoots,
+    enclave_public_key: &[u8; 32],
+    rm_digest: &[u8; 32],
+    policy: &AttestationPolicy,
+    crls: &[Vec<u8>],
+) -> Result<SnpReportSummary, SnpVerificationError> {
+    let mut summary = verify_snp_report(report_bytes, cert_chain, roots)?;
     verify_identity_binding(enclave_public_key, rm_digest, &summary.report_data)?;
+    if !crls.is_empty() {
+        let RevocationCheck { facts, next_update } =
+            check_revocation(cert_chain, crls).map_err(SnpVerificationError::Revocation)?;
+        summary.revocation = facts;
+        summary.crl_next_update = next_update;
+    }
     policy
         .evaluate(&summary.facts())
         .map_err(SnpVerificationError::Policy)?;
@@ -219,6 +264,9 @@ fn summarise(report: &SnpReport) -> SnpReportSummary {
         report_data: report.report_data,
         version: report.version,
         vmpl: report.vmpl,
+        chip_id: report.chip_id,
+        revocation: RevocationFacts::NotChecked,
+        crl_next_update: None,
     }
 }
 
@@ -264,6 +312,110 @@ mod tests {
         pki().other_ark.clone()
     }
 
+    /// The production policy requires a revocation check (RFC-0016): every
+    /// full verification here consults the test PKI's CRL, which revokes
+    /// nothing unless a test says so.
+    fn verify_with_crl(
+        report: &[u8],
+        chain: &[Vec<u8>],
+        roots: &SnpRoots,
+        pk: &[u8; 32],
+        rm: &[u8; 32],
+        policy: &AttestationPolicy,
+    ) -> Result<SnpReportSummary, SnpVerificationError> {
+        verify_snp_attestation_with_crls(report, chain, roots, pk, rm, policy, &[pki().crl(&[])])
+    }
+
+    #[test]
+    fn test_revocation_is_checked_before_the_policy() {
+        // The chain's ASK on the ARK's CRL: rejected, and the summary says
+        // which certificate.
+        let revoked_ask = pki().crl(&[2]);
+        match verify_snp_attestation_with_crls(
+            &good_report(),
+            &pki().chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &production_policy(),
+            &[revoked_ask],
+        ) {
+            Err(SnpVerificationError::Policy(v)) => assert!(matches!(
+                v[..],
+                [PolicyViolation::CertificateRevoked { .. }]
+            )),
+            other => panic!("expected CertificateRevoked, got {other:?}"),
+        }
+
+        // No CRL at all: the production policy refuses, the permissive one
+        // does not.
+        match verify_snp_attestation(
+            &good_report(),
+            &pki().chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &production_policy(),
+        ) {
+            Err(SnpVerificationError::Policy(v)) => {
+                assert_eq!(v, vec![PolicyViolation::NoRevocationList]);
+            }
+            other => panic!("expected NoRevocationList, got {other:?}"),
+        }
+        let summary = verify_snp_attestation(
+            &good_report(),
+            &pki().chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &AttestationPolicy::permissive(),
+        )
+        .expect("permissive");
+        assert_eq!(summary.revocation, RevocationFacts::NotChecked);
+
+        // A forged CRL naming the ARK is an error, not a pass.
+        assert!(matches!(
+            verify_snp_attestation_with_crls(
+                &good_report(),
+                &pki().chain,
+                &roots(),
+                &ENCLAVE_PK,
+                &RM,
+                &AttestationPolicy::permissive(),
+                &[pki().forged_crl(&[])],
+            ),
+            Err(SnpVerificationError::Revocation(CrlError::BadSignature))
+        ));
+
+        // The verifier's own chip revocation.
+        let summary = verify_with_crl(
+            &good_report(),
+            &pki().chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &production_policy(),
+        )
+        .expect("good report");
+        assert_eq!(summary.revocation, RevocationFacts::Checked);
+        assert!(summary.crl_next_update.is_some());
+        let mut policy = production_policy();
+        policy.revoked_chip_ids = vec![summary.chip_id.to_vec()];
+        match verify_with_crl(
+            &good_report(),
+            &pki().chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &policy,
+        ) {
+            Err(SnpVerificationError::Policy(v)) => {
+                assert!(matches!(v[..], [PolicyViolation::ChipRevoked { .. }]));
+            }
+            other => panic!("expected ChipRevoked, got {other:?}"),
+        }
+    }
+
     fn production_policy() -> AttestationPolicy {
         let mut floor = BTreeMap::new();
         floor.insert("snp".to_string(), 20);
@@ -281,7 +433,7 @@ mod tests {
 
     #[test]
     fn test_full_verification_passes_production_policy() {
-        verify_snp_attestation(
+        verify_with_crl(
             &good_report(),
             &pki().chain,
             &roots(),
@@ -351,7 +503,7 @@ mod tests {
     #[test]
     fn test_report_for_another_key_fails_identity_binding() {
         assert!(matches!(
-            verify_snp_attestation(
+            verify_with_crl(
                 &good_report(),
                 &pki().chain,
                 &roots(),
@@ -365,7 +517,7 @@ mod tests {
 
     #[test]
     fn test_debug_bit_fails_policy() {
-        match verify_snp_attestation(
+        match verify_with_crl(
             &signed(true, 21),
             &pki().chain,
             &roots(),
@@ -382,7 +534,7 @@ mod tests {
 
     #[test]
     fn test_tcb_below_floor_fails_policy() {
-        match verify_snp_attestation(
+        match verify_with_crl(
             &signed(false, 19),
             &pki().chain,
             &roots(),
@@ -406,7 +558,7 @@ mod tests {
     fn test_unknown_measurement_fails_policy() {
         let mut policy = production_policy();
         policy.accepted_measurements = vec![vec![0x00; 48]];
-        match verify_snp_attestation(
+        match verify_with_crl(
             &good_report(),
             &pki().chain,
             &roots(),
@@ -508,14 +660,19 @@ mod amd_fixture_tests {
 
         // A policy pinned to exactly this report's measurement and TCB passes.
         let floor: BTreeMap<String, u32> = summary.platform_tcb.iter().cloned().collect();
-        let exact = AttestationPolicy::production(vec![summary.measurement.clone()], floor.clone());
+        // No AMD CRL is available offline; the revocation rule is exercised
+        // against the test PKI instead.
+        let mut exact =
+            AttestationPolicy::production(vec![summary.measurement.clone()], floor.clone());
+        exact.require_revocation_check = false;
         assert_eq!(exact.evaluate(&summary.facts()), Ok(()));
 
         // Raising any floor by one fails on that component alone.
         let (component, version) = summary.platform_tcb[2].clone();
         let mut raised = floor;
         raised.insert(component.clone(), version + 1);
-        let strict = AttestationPolicy::production(vec![summary.measurement.clone()], raised);
+        let mut strict = AttestationPolicy::production(vec![summary.measurement.clone()], raised);
+        strict.require_revocation_check = false;
         assert_eq!(
             strict.evaluate(&summary.facts()),
             Err(vec![PolicyViolation::TcbBelowFloor {

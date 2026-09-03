@@ -12,7 +12,7 @@ default = []
 # A generated AMD-shaped PKI (RSA-PSS ARK/ASK, ECDSA-P384 VCEK) and report
 # signing helpers, for tests of this crate and of crates that verify SNP
 # evidence (RFC-0009 RA-TLS). Never enable in production builds.
-test-util = ["dep:x509-cert", "dep:rsa", "dep:rand_core"]
+test-util = ["dep:rand_core"]
 
 [dependencies]
 # Workspace crates — commitment tree traits and verkle implementation
@@ -30,9 +30,13 @@ ed25519-dalek.workspace = true
 # the test PKI's VCEK subject key)
 p384 = { workspace = true, features = ["pkcs8"] }
 
+# RFC-0016: AMD CRL parsing and signature verification (the same crates the
+# `sev` crate's `crypto_nossl` chain verification already pulls in); the
+# `builder` feature serves the test PKI only
+x509-cert = { version = "0.2", features = ["builder"] }
+rsa = { version = "0.9", features = ["sha2"] }
+base64 = "0.22"
 # Test PKI (feature `test-util` only)
-x509-cert = { version = "0.2", features = ["builder"], optional = true }
-rsa = { version = "0.9", features = ["sha2"], optional = true }
 rand_core = { workspace = true, optional = true }
 
 # Cryptography — hashing
@@ -55,8 +59,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 # The test PKI's dependencies, so `cargo test` gets them without the feature
-x509-cert = { version = "0.2", features = ["builder"] }
-rsa = { version = "0.9", features = ["sha2"] }
 rand_core.workspace = true
 bdp-sync-prover-local.workspace = true
 # RFC-0015: `test-util` brings the stand-in committee for the seal round trip

@@ -926,6 +926,7 @@ version = "0.1.0"
 dependencies = [
  "ark-bls12-381",
  "ark-ff",
+ "base64 0.22.1",
  "bdp-integration",
  "bdp-sync-commitment",
  "bdp-sync-commitment-verkle",

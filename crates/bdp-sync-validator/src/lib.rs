@@ -30,6 +30,7 @@
 #![allow(unsafe_code)] // C FFI boundary (cdylib) requires unsafe + #[no_mangle]
 
 pub mod attestation;
+pub mod crl;
 pub mod domain;
 pub mod error;
 pub mod manifest;
@@ -47,12 +48,13 @@ pub use attestation::{
     identity_report_data, verify_identity_binding, verify_local_attestation, verify_local_document,
     LocalAttestationSummary,
 };
+pub use crl::{check_revocation, crl_der, CrlError, RevocationCheck};
 pub use error::{AttestationVerificationError, SignatureVerificationError};
 pub use manifest::{
     manifest_digest, verify_manifest_digest, ManifestFields, ManifestVerificationError,
     SourcePolicy, SourceViolation, MANIFEST_SCHEMA_VERSION,
 };
-pub use policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts};
+pub use policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts, RevocationFacts};
 pub use proof::{
     check_srs_digest, is_dev_srs, verify_change_proof, PreviousProof, ProofFields,
     ProofVerificationError,
@@ -72,8 +74,8 @@ pub use signature::{
     ChangeFields, CommitmentFields, SettlementFields,
 };
 pub use snp::{
-    summarise_snp_report, verify_snp_attestation, verify_snp_report, SnpReportSummary, SnpRoots,
-    SnpVerificationError,
+    summarise_snp_report, verify_snp_attestation, verify_snp_attestation_with_crls,
+    verify_snp_report, SnpReportSummary, SnpRoots, SnpVerificationError,
 };
 // The SRS loader, so a verifier can install the prover's SRS by digest
 // (RFC-0010) without depending on the verkle crate directly.

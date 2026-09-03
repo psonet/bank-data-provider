@@ -27,6 +27,18 @@ pub struct PolicyBits {
     pub smt_enabled: bool,
 }
 
+/// What a revocation check of the certificate chain found (RFC-0016).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevocationFacts {
+    /// No revocation list for the chain's issuer was available.
+    NotChecked,
+    /// A list signed by the chain's root was consulted and names none of
+    /// the chain's certificates.
+    Checked,
+    /// A list signed by the chain's root names one of its certificates.
+    Revoked { which: String, serial: String },
+}
+
 /// The platform-neutral facts of a report the policy judges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportFacts<'a> {
@@ -36,6 +48,11 @@ pub struct ReportFacts<'a> {
     pub platform_tcb: &'a [(String, u32)],
     /// Guest policy flags.
     pub policy_bits: PolicyBits,
+    /// The hardware's `CHIP_ID` (SEV-SNP, 64 bytes); `None` for a
+    /// platform without one.
+    pub chip_id: Option<&'a [u8]>,
+    /// What a revocation check of the chain found.
+    pub revocation: RevocationFacts,
 }
 
 // ── PolicyViolation ──────────────────────────────────────────────────────
@@ -59,6 +76,13 @@ pub enum PolicyViolation {
     },
     /// The report does not carry a TCB component the policy has a floor for.
     TcbComponentMissing { component: String },
+    /// The chip is on the verifier's own revocation list (RFC-0016).
+    ChipRevoked { chip_id: Vec<u8> },
+    /// The chain's issuer revoked one of its certificates (RFC-0016).
+    CertificateRevoked { which: String, serial: String },
+    /// The policy requires a revocation check and none could be made
+    /// (RFC-0016).
+    NoRevocationList,
 }
 
 impl fmt::Display for PolicyViolation {
@@ -85,6 +109,22 @@ impl fmt::Display for PolicyViolation {
             Self::TcbComponentMissing { component } => {
                 write!(f, "report has no TCB component '{component}'")
             }
+            Self::ChipRevoked { chip_id } => {
+                write!(
+                    f,
+                    "chip {} is revoked by this verifier",
+                    hex::encode(chip_id)
+                )
+            }
+            Self::CertificateRevoked { which, serial } => {
+                write!(
+                    f,
+                    "the chain's {which} (serial {serial}) is revoked by its issuer"
+                )
+            }
+            Self::NoRevocationList => f.write_str(
+                "no revocation list for the chain's root was available (pass the AMD CRL)",
+            ),
         }
     }
 }
@@ -104,6 +144,16 @@ pub struct AttestationPolicy {
     pub require_migration_disabled: bool,
     /// Reject reports whose guest policy permits SMT.
     pub require_smt_disabled: bool,
+    /// Chip ids this verifier no longer trusts (RFC-0016).
+    pub revoked_chip_ids: Vec<Vec<u8>>,
+    /// Reject a chain whose revocation status could not be checked
+    /// (RFC-0016).
+    pub require_revocation_check: bool,
+    /// Local-profile signing keys (P-384, SEC1 bytes) this verifier
+    /// accepts (RFC-0016). Empty means any key, i.e. the development
+    /// setting; a listed set makes the software enclave's document a
+    /// statement by a known party.
+    pub local_attestation_keys: Vec<Vec<u8>>,
 }
 
 impl AttestationPolicy {
@@ -115,6 +165,9 @@ impl AttestationPolicy {
             require_debug_disabled: false,
             require_migration_disabled: false,
             require_smt_disabled: false,
+            revoked_chip_ids: Vec::new(),
+            require_revocation_check: false,
+            local_attestation_keys: Vec::new(),
         }
     }
 
@@ -130,7 +183,17 @@ impl AttestationPolicy {
             require_debug_disabled: true,
             require_migration_disabled: true,
             require_smt_disabled: false,
+            revoked_chip_ids: Vec::new(),
+            require_revocation_check: true,
+            local_attestation_keys: Vec::new(),
         }
+    }
+
+    /// Whether `key` (P-384 SEC1 bytes) may sign a local-profile document
+    /// under this policy.
+    pub fn accepts_local_key(&self, key: &[u8]) -> bool {
+        self.local_attestation_keys.is_empty()
+            || self.local_attestation_keys.iter().any(|k| k == key)
     }
 
     /// Evaluate the policy; `Ok` means every rule passed.
@@ -156,6 +219,26 @@ impl AttestationPolicy {
         }
         if self.require_smt_disabled && facts.policy_bits.smt_enabled {
             violations.push(PolicyViolation::SmtEnabled);
+        }
+
+        if let Some(chip_id) = facts.chip_id {
+            if self.revoked_chip_ids.iter().any(|c| c == chip_id) {
+                violations.push(PolicyViolation::ChipRevoked {
+                    chip_id: chip_id.to_vec(),
+                });
+            }
+        }
+        match &facts.revocation {
+            RevocationFacts::Revoked { which, serial } => {
+                violations.push(PolicyViolation::CertificateRevoked {
+                    which: which.clone(),
+                    serial: serial.clone(),
+                });
+            }
+            RevocationFacts::NotChecked if self.require_revocation_check => {
+                violations.push(PolicyViolation::NoRevocationList);
+            }
+            _ => {}
         }
 
         for (component, floor) in &self.tcb_floor {
@@ -206,7 +289,48 @@ mod tests {
                 migration_enabled: false,
                 smt_enabled: true,
             },
+            chip_id: Some(&[0xC1; 64]),
+            revocation: RevocationFacts::Checked,
         }
+    }
+
+    #[test]
+    fn test_revocation_rules() {
+        let tcb = tcb();
+        let mut policy = production();
+        policy.accepted_measurements.clear();
+        let mut f = facts(&tcb, &[0xAA; 48]);
+        assert_eq!(policy.evaluate(&f), Ok(()));
+
+        f.revocation = RevocationFacts::NotChecked;
+        assert_eq!(
+            policy.evaluate(&f),
+            Err(vec![PolicyViolation::NoRevocationList])
+        );
+        assert_eq!(AttestationPolicy::permissive().evaluate(&f), Ok(()));
+
+        f.revocation = RevocationFacts::Revoked {
+            which: "ASK".into(),
+            serial: "02".into(),
+        };
+        assert!(matches!(
+            AttestationPolicy::permissive().evaluate(&f).unwrap_err()[..],
+            [PolicyViolation::CertificateRevoked { .. }]
+        ));
+
+        f.revocation = RevocationFacts::Checked;
+        policy.revoked_chip_ids = vec![vec![0xC1; 64]];
+        assert!(matches!(
+            policy.evaluate(&f).unwrap_err()[..],
+            [PolicyViolation::ChipRevoked { .. }]
+        ));
+        f.chip_id = None;
+        assert_eq!(policy.evaluate(&f), Ok(()));
+
+        assert!(policy.accepts_local_key(b"anything"));
+        policy.local_attestation_keys = vec![b"k1".to_vec()];
+        assert!(policy.accepts_local_key(b"k1"));
+        assert!(!policy.accepts_local_key(b"k2"));
     }
 
     fn production() -> AttestationPolicy {

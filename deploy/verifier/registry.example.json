@@ -15,6 +15,9 @@
   "srs_digests": [],
   "binaries": [],
   "upstream_pins": {},
+  "revoked_chip_ids": [],
+  "amd_crls": [],
+  "local_attestation_keys": [],
   "release_signers": [
     { "public_key": "0000000000000000000000000000000000000000000000000000000000000000", "label": "replace with the devlab release signing key (cli release keygen); measurements then count only from fragments it signed" }
   ]

@@ -76,6 +76,9 @@ pub struct LocalAttestationSummary {
     pub measurement: Vec<u8>,
     /// The `user_data` of the document — the verified IDENTITY binding.
     pub report_data: [u8; 64],
+    /// The P-384 key (SEC1 bytes, as carried in the document) that signed
+    /// it: what a verifier pins under `local_attestation_keys` (RFC-0016).
+    pub signing_key: Vec<u8>,
 }
 
 /// Verify a Local TEE attestation report (full chain).
@@ -181,6 +184,7 @@ pub fn verify_local_document(
     Ok(LocalAttestationSummary {
         measurement,
         report_data,
+        signing_key: p384_pubkey_bytes,
     })
 }
 

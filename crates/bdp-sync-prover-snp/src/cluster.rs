@@ -188,7 +188,13 @@ fn peer_policy(
     }
     Ok(PeerPolicy {
         snp_roots: roots,
-        attestation: AttestationPolicy::production(allowed, Default::default()),
+        attestation: {
+            // Peers hold no AMD CRL; revocation is the consumer's check
+            // (RFC-0016), the peer policy is measurement and policy bits.
+            let mut policy = AttestationPolicy::production(allowed, Default::default());
+            policy.require_revocation_check = false;
+            policy
+        },
         required_rm_digest: Some(manifest.digest()),
         accept_local: false,
     })

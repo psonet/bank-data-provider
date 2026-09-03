@@ -47,13 +47,13 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    check_srs_digest, compute_content_hash, compute_id_hash, install_srs_from_spec, is_dev_srs,
-    manifest_digest, verify_change_proof, verify_change_signature, verify_commitment_signature,
-    verify_local_attestation, verify_registration, verify_registration_trusted,
-    verify_settlement_signature, verify_snp_attestation, AttestationPolicy, AttesterAddress,
-    ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
-    ProofVerificationError, RegistrationFields, SettlementFields, SnpRoots, SourcePolicy,
-    SrsFormat, SrsSpec, VerifierRegistry,
+    check_srs_digest, compute_content_hash, compute_id_hash, crl_der, install_srs_from_spec,
+    is_dev_srs, manifest_digest, verify_change_proof, verify_change_signature,
+    verify_commitment_signature, verify_local_attestation, verify_registration,
+    verify_registration_trusted, verify_settlement_signature, verify_snp_attestation_with_crls,
+    AttestationPolicy, AttesterAddress, ChangeFields, CommitmentFields, ManifestFields,
+    PreviousProof, ProofFields, ProofVerificationError, RegistrationFields, RevocationFacts,
+    SettlementFields, SnpRoots, SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -357,6 +357,12 @@ enum TransactionAction {
         /// digests, require_production. The flags above add to it.
         #[arg(long = "registry", value_name = "FILE")]
         registry: Vec<String>,
+        /// AMD certificate revocation list, PEM or DER (RFC-0016;
+        /// repeatable; the registry's `amd_crls` add to it). The one issued
+        /// by the chain's ARK is verified and consulted; the production
+        /// policy rejects a chain it cannot check.
+        #[arg(long = "amd-crl", value_name = "FILE")]
+        amd_crl: Vec<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -402,6 +408,9 @@ enum TransactionAction {
         /// Verifier registry file (RFC-0013; repeatable, merged).
         #[arg(long = "registry", value_name = "FILE")]
         registry: Vec<String>,
+        /// AMD certificate revocation list, PEM or DER (RFC-0016; repeatable).
+        #[arg(long = "amd-crl", value_name = "FILE")]
+        amd_crl: Vec<String>,
     },
 }
 
@@ -596,15 +605,23 @@ fn attestation_policy(
         let entry = floor.entry(name.to_string()).or_insert(0);
         *entry = (*entry).max(ver);
     }
-    if require_production {
-        Ok(AttestationPolicy::production(measurements, floor))
+    let mut policy = if require_production {
+        AttestationPolicy::production(measurements, floor)
     } else {
-        Ok(AttestationPolicy {
+        AttestationPolicy {
             accepted_measurements: measurements,
             tcb_floor: floor,
             ..AttestationPolicy::permissive()
-        })
-    }
+        }
+    };
+    // RFC-0016: the verifier's own revocations and trusted local keys.
+    policy.revoked_chip_ids = registry
+        .revoked_chip_id_bytes()
+        .map_err(|e| e.to_string())?;
+    policy.local_attestation_keys = registry
+        .local_attestation_key_bytes()
+        .map_err(|e| e.to_string())?;
+    Ok(policy)
 }
 
 #[derive(Clone, ValueEnum)]
@@ -1132,6 +1149,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         srs,
         after_head,
         registry,
+        amd_crl,
     ) = match action {
         TransactionAction::Load {
             consent,
@@ -1147,6 +1165,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_sha256,
             after,
             registry,
+            amd_crl,
         } => (
             consent,
             account,
@@ -1163,6 +1182,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after(after),
             load_registries(&registry),
+            amd_crl,
         ),
         TransactionAction::Continue {
             consent,
@@ -1178,6 +1198,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_sha256,
             after,
             registry,
+            amd_crl,
         } => (
             consent,
             account,
@@ -1190,8 +1211,23 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after(after),
             load_registries(&registry),
+            amd_crl,
         ),
     };
+    // RFC-0016: revocation lists from the registry and the flags.
+    let mut amd_crls = registry
+        .amd_crl_bytes()
+        .expect("registry validated on load");
+    for path in &amd_crl {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| {
+            eprintln!("--amd-crl {path}: {e}");
+            std::process::exit(2);
+        });
+        amd_crls.push(crl_der(&bytes).unwrap_or_else(|e| {
+            eprintln!("--amd-crl {path}: {e}");
+            std::process::exit(2);
+        }));
+    }
     // RFC-0013: the registry is the base; the flags add to it.
     let require_production = require_production || registry.require_production;
     if !registry.measurements.is_empty() || !registry.attesters.is_empty() {
@@ -2009,6 +2045,24 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             "  Measurement:    {enclave_label}@{version} {}",
                             hex::encode(&summary.measurement)
                         );
+                        // RFC-0016: whose statement this is. A listed set of
+                        // keys turns "some holder of a sealing key" into a
+                        // party the verifier chose to trust.
+                        eprintln!(
+                            "  Local key:      {}{}",
+                            hex::encode(&summary.signing_key),
+                            if policy.local_attestation_keys.is_empty() {
+                                " (any key accepted; list local_attestation_keys to pin)"
+                            } else if policy.accepts_local_key(&summary.signing_key) {
+                                " (listed in local_attestation_keys \u{2713})"
+                            } else {
+                                ""
+                            }
+                        );
+                        if !policy.accepts_local_key(&summary.signing_key) {
+                            eprintln!("  Policy:         REJECTED \u{2717} local signing key is not in local_attestation_keys");
+                            source_policy_failed = true;
+                        }
                         // The Local profile has no hardware policy bits; only
                         // the measurement rule applies.
                         if !policy.accepted_measurements.is_empty()
@@ -2032,13 +2086,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
             } else if platform == ProtoTeePlatform::TEE_PLATFORM_AMD_SEV_SNP {
                 let roots = SnpRoots::amd().expect("AMD root certificates ship with the verifier");
-                match verify_snp_attestation(
+                match verify_snp_attestation_with_crls(
                     report_bytes,
                     &attestation_cert_chain,
                     &roots,
                     &pk,
                     rm,
                     &policy,
+                    &amd_crls,
                 ) {
                     Ok(summary) => {
                         attestation_ok = true;
@@ -2059,6 +2114,24 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             .map(|(n, v)| format!("{n}={v}"))
                             .collect();
                         eprintln!("  Reported TCB:   {}", tcb.join(" "));
+                        eprintln!("  Chip id:        {}", hex::encode(summary.chip_id));
+                        match &summary.revocation {
+                            RevocationFacts::Checked => {
+                                let stale = summary
+                                    .crl_next_update
+                                    .is_some_and(|t| t < std::time::SystemTime::now());
+                                eprintln!(
+                                    "  Revocation:     CRL by the chain's ARK consulted \u{2713}{}",
+                                    if stale { " (past its next update: refresh it)" } else { "" }
+                                );
+                            }
+                            RevocationFacts::NotChecked => eprintln!(
+                                "  Revocation:     not checked (no CRL for the chain's ARK; pass --amd-crl)"
+                            ),
+                            RevocationFacts::Revoked { .. } => {
+                                unreachable!("a revoked chain fails the policy above")
+                            }
+                        }
                         verified_measurement = Some(summary.measurement);
                     }
                     Err(e) => {

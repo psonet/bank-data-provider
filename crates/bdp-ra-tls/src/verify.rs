@@ -8,7 +8,7 @@ use bdp_sync_prover::manifest::RuntimeManifest;
 use bdp_sync_prover::TeePlatform;
 use bdp_sync_validator::{
     manifest_digest, verify_local_document, verify_snp_report, AttestationPolicy, ManifestFields,
-    PolicyBits, ReportFacts, SnpRoots, MANIFEST_SCHEMA_VERSION,
+    PolicyBits, ReportFacts, RevocationFacts, SnpRoots, MANIFEST_SCHEMA_VERSION,
 };
 
 use crate::{ra_tls_report_data, Evidence, RaTlsError, EVIDENCE_EXTENSION_OID_STR};
@@ -102,7 +102,7 @@ pub fn verify_peer_certificate(
     let rm_digest = manifest_digest(&fields)?;
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);
 
-    let (report_data, measurement, facts_tcb, facts_bits) = match evidence.platform {
+    let (report_data, measurement, facts_tcb, facts_bits, chip_id) = match evidence.platform {
         TeePlatform::AmdSevSnp => {
             let summary =
                 verify_snp_report(&evidence.report, &evidence.cert_chain, &policy.snp_roots)?;
@@ -111,6 +111,7 @@ pub fn verify_peer_certificate(
                 summary.measurement,
                 summary.platform_tcb,
                 summary.policy_bits,
+                Some(summary.chip_id),
             )
         }
         TeePlatform::Local => {
@@ -128,6 +129,7 @@ pub fn verify_peer_certificate(
                     migration_enabled: true,
                     smt_enabled: true,
                 },
+                None,
             )
         }
         other => return Err(RaTlsError::PlatformRejected(other)),
@@ -142,6 +144,9 @@ pub fn verify_peer_certificate(
             measurement: &measurement,
             platform_tcb: &facts_tcb,
             policy_bits: facts_bits,
+            chip_id: chip_id.as_ref().map(|c| c.as_slice()),
+            // Peers hold no CRL; the peer policy does not require one.
+            revocation: RevocationFacts::NotChecked,
         })
         .map_err(RaTlsError::Policy)?;
     if let Some(required) = policy.required_rm_digest {

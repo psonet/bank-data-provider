@@ -15,16 +15,19 @@ use rand_core::OsRng;
 use rsa::pss::SigningKey as RsaPssSigningKey;
 use rsa::sha2::{Digest, Sha384};
 use rsa::signature::Keypair;
+use rsa::signature::RandomizedSigner;
 use rsa::RsaPrivateKey;
 use sev::certs::snp::ecdsa::Signature as SnpSignature;
 use sev::firmware::guest::{AttestationReport as SnpReport, GuestPolicy};
 use sev::parser::ByteParser;
 use x509_cert::builder::{Builder, CertificateBuilder, Profile};
-use x509_cert::der::Encode;
+use x509_cert::crl::{CertificateList, RevokedCert, TbsCertList};
+use x509_cert::der::{Decode, Encode};
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
-use x509_cert::spki::SubjectPublicKeyInfoOwned;
-use x509_cert::time::Validity;
+use x509_cert::spki::{DynSignatureAlgorithmIdentifier, SubjectPublicKeyInfoOwned};
+use x509_cert::time::{Time, Validity};
+use x509_cert::Version;
 
 use crate::snp::SnpRoots;
 
@@ -34,6 +37,8 @@ const SIGNED_LEN: usize = 0x2a0;
 /// The generated PKI, built once per process (RSA key generation is slow).
 pub struct TestPki {
     vcek_key: p384::ecdsa::SigningKey,
+    ark_key: RsaPssSigningKey<Sha384>,
+    other_key: RsaPssSigningKey<Sha384>,
     /// DER, leaf first: VCEK, ASK, ARK.
     pub chain: Vec<Vec<u8>>,
     /// A second, unrelated self-signed root.
@@ -55,6 +60,22 @@ impl TestPki {
     /// A root set trusting only the unrelated root.
     pub fn other_roots(&self) -> SnpRoots {
         SnpRoots::from_der(std::slice::from_ref(&self.other_ark)).expect("test roots")
+    }
+
+    /// A CRL issued by this PKI's ARK revoking `serials` (RFC-0016 tests).
+    pub fn crl(&self, serials: &[u32]) -> Vec<u8> {
+        crl_signed_by(&self.ark_key, &self.chain[2], serials)
+    }
+
+    /// A CRL by the unrelated root, revoking `serials`.
+    pub fn crl_by_other_root(&self, serials: &[u32]) -> Vec<u8> {
+        crl_signed_by(&self.other_key, &self.other_ark, serials)
+    }
+
+    /// A CRL that names this PKI's ARK as issuer but is signed by the
+    /// unrelated root's key: a forgery a verifier must refuse.
+    pub fn forged_crl(&self, serials: &[u32]) -> Vec<u8> {
+        crl_signed_by(&self.other_key, &self.chain[2], serials)
     }
 
     /// Sign `report` with the fake VCEK as the firmware would: ECDSA-P384
@@ -138,6 +159,8 @@ impl TestPki {
 
         Self {
             vcek_key,
+            ark_key,
+            other_key,
             chain: vec![
                 vcek.to_der().expect("der"),
                 ask.to_der().expect("der"),
@@ -186,4 +209,40 @@ fn validity() -> Validity {
 fn rsa_key() -> RsaPssSigningKey<Sha384> {
     // 2048 bits keeps tests fast; AMD uses 4096 but the verifier is agnostic.
     RsaPssSigningKey::<Sha384>::new(RsaPrivateKey::new(&mut OsRng, 2048).expect("rsa key"))
+}
+
+/// A CRL over `serials`, naming `issuer_der`'s subject as issuer and signed by `key`.
+fn crl_signed_by(key: &RsaPssSigningKey<Sha384>, issuer_der: &[u8], serials: &[u32]) -> Vec<u8> {
+    let issuer = x509_cert::Certificate::from_der(issuer_der).expect("issuer");
+    let alg = key.signature_algorithm_identifier().expect("alg");
+    let now = std::time::SystemTime::now();
+    let tbs = TbsCertList {
+        version: Version::V2,
+        signature: alg.clone(),
+        issuer: issuer.tbs_certificate.subject,
+        this_update: Time::try_from(now).expect("time"),
+        next_update: Some(
+            Time::try_from(now + std::time::Duration::from_secs(30 * 86_400)).expect("time"),
+        ),
+        revoked_certificates: Some(
+            serials
+                .iter()
+                .map(|s| RevokedCert {
+                    serial_number: SerialNumber::from(*s),
+                    revocation_date: Time::try_from(now).expect("time"),
+                    crl_entry_extensions: None,
+                })
+                .collect(),
+        ),
+        crl_extensions: None,
+    };
+    let tbs_der = tbs.to_der().expect("tbs der");
+    let signature: rsa::pss::Signature = key.sign_with_rng(&mut OsRng, &tbs_der);
+    let sig_bytes: Box<[u8]> = signature.into();
+    let list = CertificateList {
+        tbs_cert_list: tbs,
+        signature_algorithm: alg,
+        signature: x509_cert::der::asn1::BitString::from_bytes(&sig_bytes).expect("bits"),
+    };
+    list.to_der().expect("crl der")
 }

@@ -25,7 +25,7 @@ that applies now.
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
-| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the devlab key and a verifier that lists it counts measurements only from signed fragments (RFC-0016 stages 1–2) | Chip revocation and trusted development roots (RFC-0016 stage 3) |
+| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the devlab key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
 | Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave against a manifest-pinned committee; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
 
 ---
@@ -535,9 +535,15 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ],
   "upstream_pins": { "teller": [ "4f8b…" ] },
-  "release_signers": [ { "public_key": "5f9c…", "label": "devlab release key" } ]
+  "release_signers": [ { "public_key": "5f9c…", "label": "devlab release key" } ],
+  "amd_crls": [ "-----BEGIN X509 CRL-----…" ],
+  "revoked_chip_ids": [],
+  "local_attestation_keys": []
 }
 ```
+
+`amd_crls`, `revoked_chip_ids` and `local_attestation_keys` are the
+revocation and trust-root inputs of section 10 (RFC-0016).
 
 `release_signers` (RFC-0016) names the Ed25519 keys whose signature a
 release fragment must carry: with any listed, `measurements` and
@@ -1031,12 +1037,33 @@ and the `upstream pins:` line under it. Getting the digests for the
 registry: `openssl x509 -in ca.pem -outform DER | sha256sum` per
 certificate, or read them from a trusted deployment's manifest line.
 
+- **Chain revocation.** AMD publishes, per product, a CRL signed by the
+  ARK that lists revoked ASK and ARK certificates
+  (`https://kdsintf.amd.com/vcek/v1/<product>/crl`, DER). Keep it in the
+  registry (`amd_crls`, PEM or base64 DER) or pass `--amd-crl <file>`. The
+  CLI verifies the CRL that names the chain's ARK under the ARK's key,
+  consults it for the ASK and ARK serials, and prints `Revocation: CRL by
+  the chain's ARK consulted ✓`, adding `past its next update: refresh it`
+  when the list is stale. The production policy rejects a chain it could
+  not check (`no revocation list for the chain's root was available`),
+  any policy rejects a revoked certificate, and a CRL that names the ARK
+  but does not verify makes the stream fail rather than pass. Refresh the
+  list on the cadence AMD states in `nextUpdate`.
+- **Chip revocation.** The CLI prints the report's `Chip id:`; an
+  organisation that stops trusting a machine lists it under
+  `revoked_chip_ids` and its reports are rejected (`chip … is revoked by
+  this verifier`), whatever AMD says.
+- **Trusted development roots.** A local-profile stream prints
+  `Local key:`, the P-384 key that signed the document. With
+  `local_attestation_keys` empty any key is accepted (the development
+  setting, marked as such in the output); with keys listed, a document
+  under any other key is rejected. This makes a local deployment's
+  statement attributable to a party the verifier chose, but not a
+  hardware statement: `--require-production` still rejects the local
+  profile.
+
 ## Known gaps to plan around
 
-- **Trust conditions still open (RFC-0016 stage 3).** No revocation list
-  is consulted for the SNP chain or for chip ids, and a local-profile
-  document is accepted from any key. Until then run the local profile only
-  behind the permissive policy.
 
 - **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
   table in the extended report (AWS, some GCP images) are covered by the
@@ -1060,9 +1087,10 @@ certificate, or read them from a trusted deployment's manifest line.
   detectable only by consumers that kept the last `(sequence, root)`.
   Reconciliation against an external finalized state waits for the
   settlement path (design §7.6).
-- **No revocation and no L2** (sections 3 and 4); the runtime registration
-  endpoint is a convenience now that the SNP key is stable, not a
-  prerequisite.
+- **No L2** (sections 3 and 4); revocation of an enclave's registration
+  waits for it, while revocation of the hardware chain and of a chip id is
+  the verifier's (section 10). The runtime registration endpoint is a
+  convenience now that the SNP key is stable, not a prerequisite.
 - **Whole-cohort restart of an SNP deployment** whose members all lost
   their caches (for example a simultaneous host migration) is a re-genesis
   that must be re-registered; stagger such operations.

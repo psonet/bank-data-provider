@@ -1,6 +1,6 @@
 # RFC-0016: Verifier Trust Conditions
 
-- **Status**: In Progress (three stacked PRs; see "Stages")
+- **Status**: Implemented (three stacked PRs; see "Stages")
 - **Created**: 2026-09-03
 - **Depends on**: RFC-0008 (manifest, registration), RFC-0013 (verifier
   registry, published measurements), RFC-0015 (committee pin)
@@ -76,17 +76,26 @@ read from the environment (`--key-env`), never written to disk.
 
 ### Revocation and trusted roots (Stage 3)
 
-- **Chip revocation.** AMD publishes a CRL per product for the ASK and
-  ARK; the verifier registry carries it (`amd_crls`, PEM, per product) or
-  the CLI fetches it from the KDS, and the chain is refused if its ASK or
-  ARK is listed. Independently, `revoked_chip_ids` in the registry lets an
-  organisation stop trusting a chip: the report's `CHIP_ID` is checked
-  against it.
-- **Trusted development roots.** A local-profile document is accepted
-  outside permissive mode only if its signing key is listed in
-  `local_attestation_keys`. The chain of a SNP report still has to reach
-  AMD's roots; the registry may name additional roots for an Intel profile
-  when one exists.
+- **Chain revocation.** AMD publishes, per product, a CRL signed by the
+  ARK that lists revoked ASK and ARK certificates. The verifier holds it
+  (`amd_crls` in the registry, PEM or base64 DER, or `--amd-crl <file>`);
+  the CRL whose issuer is the chain's ARK is verified under the ARK's key
+  (RSASSA-PSS/SHA-384 as AMD signs; the PKCS#1 v1.5 forms for a mirror
+  that re-signs) and consulted for the ASK and ARK serials
+  (`check_revocation`). A CRL that names the ARK but does not verify is an
+  error, never a pass; one by another issuer is ignored. The production
+  policy requires the check (`NoRevocationList` otherwise) and any policy
+  rejects a revoked certificate (`CertificateRevoked`). The consulted
+  list's `nextUpdate` is reported so a stale list is visible.
+- **Chip revocation.** `revoked_chip_ids` in the registry lets an
+  organisation stop trusting a chip: the report's `CHIP_ID` (now in the
+  summary and the CLI output) is checked against it (`ChipRevoked`).
+- **Trusted development roots.** The local-profile document's P-384
+  signing key is now in the verification summary and printed; a verifier
+  that lists `local_attestation_keys` accepts a document only under one of
+  them. Empty means any key, the development setting. The chain of a SNP
+  report still has to reach AMD's roots; instances verifying each other
+  over RA-TLS hold no CRL, so the peer policy does not require the check.
 
 ### What "trust the enclave signature" then means
 
@@ -121,8 +130,9 @@ Three stacked pull requests on RFC-0015's stack (PR #100).
 
 ### Stage 3 — Revocation and trusted roots
 
-- `amd_crls`, `revoked_chip_ids`, `local_attestation_keys`; validator and
-  CLI; operations guide and design status.
+- `amd_crls`, `revoked_chip_ids`, `local_attestation_keys`; `--amd-crl`;
+  validator and CLI; operations guide and design status.
 - **Milestone**: a report from a revoked chip id is rejected; a chain whose
-  ASK is on the CRL is rejected; a local document under an unlisted key is
-  rejected outside permissive mode.
+  ASK is on the ARK's CRL is rejected and a forged CRL is refused; the
+  production policy rejects a chain with no CRL to consult; a local
+  document under an unlisted key is rejected once keys are listed.
