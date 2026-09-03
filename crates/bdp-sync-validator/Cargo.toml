@@ -9,6 +9,10 @@ crate-type = ["lib", "cdylib"]
 
 [features]
 default = []
+# The C ABI (`bdp_verify_*`, `#[no_mangle]`) for the cdylib. Off by default so
+# the crate can appear more than once in a Rust dependency graph (as it does
+# in its own tests) without duplicate symbols.
+ffi = []
 # A generated AMD-shaped PKI (RSA-PSS ARK/ASK, ECDSA-P384 VCEK) and report
 # signing helpers, for tests of this crate and of crates that verify SNP
 # evidence (RFC-0009 RA-TLS). Never enable in production builds.
