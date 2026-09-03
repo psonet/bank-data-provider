@@ -13,7 +13,10 @@ the sync pipeline:
   commitment root and Ed25519 public key to the enclave measurement.
 
 Designed for dual use: import as a Rust library, or build as a C
-dynamic library (`cdylib`) for use from other languages via FFI.
+dynamic library (`cdylib`) for use from other languages via FFI
+(`cargo build -p bdp-sync-validator --release --features ffi`; the C
+symbols are behind the `ffi` feature so the Rust crate can be linked more
+than once in a dependency graph).
 
 ## Architecture
 
@@ -83,7 +86,8 @@ verify_local_attestation(
 
 ## FFI API
 
-The crate builds as both a Rust library and a C dynamic library:
+The crate builds as both a Rust library and a C dynamic library (with
+`--features ffi`):
 
 ```c
 // Commitment proof verification.
