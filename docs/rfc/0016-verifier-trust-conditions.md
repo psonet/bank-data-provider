@@ -1,0 +1,117 @@
+# RFC-0016: Verifier Trust Conditions
+
+- **Status**: In Progress (three stacked PRs; see "Stages")
+- **Created**: 2026-09-03
+- **Depends on**: RFC-0008 (manifest, registration), RFC-0013 (verifier
+  registry, published measurements), RFC-0015 (committee pin)
+- **Implements**: the conditions under which a verifier trusts an enclave
+  signature, as the operator states them; design §4.5 (attested runtime
+  manifest), §9.1 (signed releases), §10.1 (verification handshake)
+
+## Problem Statement
+
+A verifier of a BDP stream trusts an enclave signature when it can
+establish, from the report, the disclosed manifest and its own policy,
+that the signer is the code and the configuration it expects. Five
+conditions were stated; the stack meets some and not others:
+
+| Condition | Today |
+|---|---|
+| The provider configuration is production, and the code hardened for production (pinned upstream certificates) | Production is a host name and an environment string; the clients trust the platform root store, and the manifest says nothing about pinning |
+| The bank-identifier scheme matches the jurisdiction | The scheme is disclosed; the jurisdiction is not, so nothing can check the pair |
+| The binary or image is signed by devlab | Measurements and binary digests are published per release (RFC-0013) but signed by nobody |
+| The chip is not revoked | The chain is verified and TCB floors enforced; no revocation is consulted |
+| The certificate chain leads to the vendor, or to a trusted development root | SNP: AMD's roots. Local: any self-signed document is accepted |
+
+## Design
+
+Nothing here changes the RFC-0008 rule: the enclave discloses, the
+verifier decides against its own policy, and a value the prover wrote
+counts only once the verifier has re-derived it.
+
+### Runtime manifest schema 5 (Stage 1)
+
+```text
+‖ lp(jurisdiction)                                        the deployment's jurisdiction ("US", "GB", "EU", an EU code)
+‖ u32le(n) ‖ upstream_pins[n]                             SHA-256 of each CA certificate the upstream client trusts exclusively
+```
+
+`jurisdiction` is the provider's configured jurisdiction (Plaid's
+`jurisdiction`; `teller.jurisdiction`, `yapily.jurisdiction`, new; `mock`
+for the mock). `upstream_pins` are the digests of the CA certificates in
+`<provider>.upstream_ca_file`: when the file is configured the HTTP client
+trusts **only** those certificates for the upstream (the platform root
+store is off), and the manifest says which. An empty list means the
+platform store. Because the measurement covers the client code, a binary
+that does not enforce pins cannot claim them.
+
+The production source policy gains two rules: the `(jurisdiction, scheme)`
+pair must be in the policy's table (US → `aba`; GB, EU and the EU codes →
+`dbc` or `bic`; …), and the upstream must be pinned to a CA the verifier
+accepts (`upstream_pins` per provider in the verifier registry; the
+digests of the providers' public CAs, which the operator maintains).
+
+### Devlab-signed releases (Stage 2)
+
+The release workflow signs `attestation-registry-<version>.json` with the
+devlab release key (Ed25519): `signature` over the canonical bytes of
+`measurements` and `binaries`, and `signer` (the public key). The verifier
+registry names the accepted release signers (`release_signers`); with any
+listed, a measurement counts only if it appears in a fragment whose
+signature verifies under one of them, and `cli tee measure --json` output
+that nobody signed is a candidate, not a policy. For SEV-SNP this ties the
+launch measurement to a devlab release; for the local profile it ties the
+enclave version string.
+
+### Revocation and trusted roots (Stage 3)
+
+- **Chip revocation.** AMD publishes a CRL per product for the ASK and
+  ARK; the verifier registry carries it (`amd_crls`, PEM, per product) or
+  the CLI fetches it from the KDS, and the chain is refused if its ASK or
+  ARK is listed. Independently, `revoked_chip_ids` in the registry lets an
+  organisation stop trusting a chip: the report's `CHIP_ID` is checked
+  against it.
+- **Trusted development roots.** A local-profile document is accepted
+  outside permissive mode only if its signing key is listed in
+  `local_attestation_keys`. The chain of a SNP report still has to reach
+  AMD's roots; the registry may name additional roots for an Intel profile
+  when one exists.
+
+### What "trust the enclave signature" then means
+
+Measured code from a devlab-signed release, on hardware whose chain
+reaches the vendor and whose chip is not revoked (or a development root
+the verifier chose), configured for production against a pinned upstream,
+with a scheme that fits its jurisdiction, against the committee it was
+registered with. Every input is in the report, in the manifest, or in the
+verifier's registry.
+
+## Stages
+
+Three stacked pull requests on RFC-0015's stack (PR #100).
+
+### Stage 1 — Jurisdiction and upstream pinning
+
+- Manifest schema 5; `jurisdiction` and `upstream_ca_file` in the provider
+  configurations; the HTTP clients trust only the pinned CAs when
+  configured; policy rules and registry `upstream_pins`; CLI.
+- **Milestone**: a manifest whose scheme does not fit its jurisdiction is
+  rejected; an unpinned upstream is rejected under the production policy
+  and a pin the verifier does not list is rejected; a client built with a
+  CA file refuses a server whose chain does not reach it and accepts one
+  that does; the mock discloses `jurisdiction = mock` and no pins.
+
+### Stage 2 — Devlab-signed releases
+
+- `cli release sign`, the release workflow, `release_signers` in the
+  verifier registry, the measurement rule.
+- **Milestone**: a signed fragment's measurements are accepted and an
+  unsigned or foreign-signed fragment's are not, once a signer is listed.
+
+### Stage 3 — Revocation and trusted roots
+
+- `amd_crls`, `revoked_chip_ids`, `local_attestation_keys`; validator and
+  CLI; operations guide and design status.
+- **Milestone**: a report from a revoked chip id is rejected; a chain whose
+  ASK is on the CRL is rejected; a local document under an unlisted key is
+  rejected outside permissive mode.

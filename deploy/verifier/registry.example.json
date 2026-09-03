@@ -13,5 +13,6 @@
   ],
   "tcb_floors": { "bootloader": 3, "tee": 0, "snp": 21, "microcode": 209 },
   "srs_digests": [],
-  "binaries": []
+  "binaries": [],
+  "upstream_pins": {}
 }

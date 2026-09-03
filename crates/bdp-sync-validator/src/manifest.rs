@@ -34,7 +34,7 @@ fn push_u32(out: &mut Vec<u8>, n: usize) {
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Version of the canonical form this verifier understands.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 4;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 5;
 
 /// Provider name of the mock data source.
 pub const MOCK_PROVIDER: &str = "mock";
@@ -67,6 +67,12 @@ pub struct ManifestFields<'a> {
     /// Pin of the deduplication committee the deployment seals against
     /// (RFC-0015); all zeros when none is configured.
     pub fs_committee: &'a [u8; 32],
+    /// The deployment's configured jurisdiction (RFC-0016): `US`, `GB`,
+    /// `EU`, an ISO 3166-1 alpha-2 code, or `mock`.
+    pub jurisdiction: &'a str,
+    /// SHA-256 of each CA certificate the upstream client trusts
+    /// exclusively (RFC-0016); empty means the platform root store.
+    pub upstream_pins: &'a [[u8; 32]],
 }
 
 impl ManifestFields<'_> {
@@ -91,6 +97,11 @@ impl ManifestFields<'_> {
         }
         out.extend_from_slice(self.srs_digest);
         out.extend_from_slice(self.fs_committee);
+        push_len_prefixed(&mut out, self.jurisdiction.as_bytes());
+        push_u32(&mut out, self.upstream_pins.len());
+        for pin in self.upstream_pins {
+            out.extend_from_slice(pin);
+        }
         out
     }
 
@@ -181,6 +192,22 @@ pub enum SourceViolation {
     /// No deduplication committee is pinned: the deployment cannot seal
     /// batches (RFC-0015).
     NoCommittee,
+    /// The jurisdiction is not one the policy has a scheme rule for
+    /// (RFC-0016).
+    UnknownJurisdiction(String),
+    /// The bank-identifier scheme is not one the policy allows for the
+    /// jurisdiction (RFC-0016).
+    SchemeJurisdiction {
+        jurisdiction: String,
+        scheme: String,
+        allowed: Vec<String>,
+    },
+    /// The upstream client trusts the platform root store instead of a
+    /// pinned CA (RFC-0016).
+    UpstreamNotPinned,
+    /// The upstream is pinned to a CA the policy does not list for the
+    /// provider (RFC-0016).
+    UnknownUpstreamPin { actual: [u8; 32] },
 }
 
 impl fmt::Display for SourceViolation {
@@ -209,6 +236,22 @@ impl fmt::Display for SourceViolation {
                 write!(f, "SRS digest {} is not accepted", hex::encode(actual))
             }
             Self::NoCommittee => f.write_str("no deduplication committee is pinned"),
+            Self::UnknownJurisdiction(j) => write!(f, "no scheme rule for jurisdiction '{j}'"),
+            Self::SchemeJurisdiction {
+                jurisdiction,
+                scheme,
+                allowed,
+            } => write!(
+                f,
+                "scheme '{scheme}' does not fit jurisdiction '{jurisdiction}' (allowed: {})",
+                allowed.join(", ")
+            ),
+            Self::UpstreamNotPinned => {
+                f.write_str("upstream client trusts the platform root store (no CA pinned)")
+            }
+            Self::UnknownUpstreamPin { actual } => {
+                write!(f, "upstream CA pin {} is not accepted", hex::encode(actual))
+            }
         }
     }
 }
@@ -240,6 +283,51 @@ pub struct SourcePolicy {
     pub accepted_srs_digests: Vec<[u8; 32]>,
     /// Require a deduplication committee to be pinned (RFC-0015).
     pub require_committee: bool,
+    /// Per jurisdiction, the bank-identifier schemes that fit it
+    /// (RFC-0016). Empty means no jurisdiction rule; otherwise a
+    /// jurisdiction absent from the map is rejected as unknown.
+    pub jurisdiction_schemes: BTreeMap<String, Vec<String>>,
+    /// Reject a manifest with no upstream pins, i.e. a client that trusts
+    /// the platform root store (RFC-0016).
+    pub require_upstream_pins: bool,
+    /// Per provider, the CA digests the upstream may be pinned to
+    /// (RFC-0016). A provider absent from the map accepts any pinned set;
+    /// one present accepts only pins in its list.
+    pub accepted_upstream_pins: BTreeMap<String, Vec<[u8; 32]>>,
+}
+
+/// The production jurisdiction → scheme table (RFC-0016): which
+/// canonical bank-identifier schemes fit which jurisdiction. The EU
+/// codes are the ones Plaid serves; a European deployment identifies
+/// banks by domestic branch code or BIC.
+pub fn production_jurisdiction_schemes() -> BTreeMap<String, Vec<String>> {
+    let mut t: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut put = |j: &str, schemes: &[&str]| {
+        t.insert(
+            j.to_string(),
+            schemes.iter().map(ToString::to_string).collect(),
+        );
+    };
+    put("US", &["aba"]);
+    put("CA", &["cacpa"]);
+    put("MX", &["clabe"]);
+    put("AU", &["aubsb"]);
+    put("NZ", &["nzncc"]);
+    put("CN", &["cnaps"]);
+    put("HK", &["hkncc"]);
+    put("IN", &["infsc"]);
+    put("JP", &["jpzgn"]);
+    put("RU", &["rucbc"]);
+    put("SG", &["sgibg"]);
+    put("TW", &["twncc"]);
+    put("ZA", &["zancc"]);
+    for j in [
+        "GB", "EU", "AT", "BE", "DE", "DK", "EE", "ES", "FI", "FR", "IE", "IT", "LT", "LV", "NL",
+        "NO", "PL", "PT", "SE",
+    ] {
+        put(j, &["dbc", "bic"]);
+    }
+    t
 }
 
 impl SourcePolicy {
@@ -255,6 +343,9 @@ impl SourcePolicy {
             forbid_dev_srs: false,
             accepted_srs_digests: Vec::new(),
             require_committee: false,
+            jurisdiction_schemes: BTreeMap::new(),
+            require_upstream_pins: false,
+            accepted_upstream_pins: BTreeMap::new(),
         }
     }
 
@@ -293,6 +384,9 @@ impl SourcePolicy {
             forbid_dev_srs: true,
             accepted_srs_digests: Vec::new(),
             require_committee: true,
+            jurisdiction_schemes: production_jurisdiction_schemes(),
+            require_upstream_pins: true,
+            accepted_upstream_pins: BTreeMap::new(),
         }
     }
 
@@ -357,6 +451,33 @@ impl SourcePolicy {
             violations.push(SourceViolation::NoCommittee);
         }
 
+        if !self.jurisdiction_schemes.is_empty() {
+            match self.jurisdiction_schemes.get(m.jurisdiction) {
+                None => violations.push(SourceViolation::UnknownJurisdiction(
+                    m.jurisdiction.to_string(),
+                )),
+                Some(allowed) if !allowed.iter().any(|s| s == m.bank_identifier_scheme) => {
+                    violations.push(SourceViolation::SchemeJurisdiction {
+                        jurisdiction: m.jurisdiction.to_string(),
+                        scheme: m.bank_identifier_scheme.to_string(),
+                        allowed: allowed.clone(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        if self.require_upstream_pins && m.upstream_pins.is_empty() {
+            violations.push(SourceViolation::UpstreamNotPinned);
+        }
+        if let Some(accepted) = self.accepted_upstream_pins.get(m.provider) {
+            for pin in m.upstream_pins {
+                if !accepted.contains(pin) {
+                    violations.push(SourceViolation::UnknownUpstreamPin { actual: *pin });
+                }
+            }
+        }
+
         if violations.is_empty() {
             Ok(())
         } else {
@@ -372,10 +493,12 @@ mod tests {
     const PEERS: &[Vec<u8>] = &[];
     const SRS: &[u8; 32] = &[0xD1; 32];
     const FS: &[u8; 32] = &[0xF1; 32];
+    const PINS: &[[u8; 32]] = &[[0xCA; 32]];
+    const NO_PINS: &[[u8; 32]] = &[];
 
     fn teller_prod() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 4,
+            schema_version: 5,
             provider: "teller",
             build_profile: "release",
             effective_base_url: "https://api.teller.io",
@@ -386,12 +509,14 @@ mod tests {
             peer_measurements: PEERS,
             srs_digest: SRS,
             fs_committee: FS,
+            jurisdiction: "US",
+            upstream_pins: PINS,
         }
     }
 
     fn mock() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 4,
+            schema_version: 5,
             provider: "mock",
             build_profile: "release",
             effective_base_url: "",
@@ -402,6 +527,8 @@ mod tests {
             peer_measurements: PEERS,
             srs_digest: SRS,
             fs_committee: FS,
+            jurisdiction: "mock",
+            upstream_pins: NO_PINS,
         }
     }
 
@@ -420,6 +547,8 @@ mod tests {
             peer_measurements: Vec::new(),
             srs_digest: [0xD1; 32],
             fs_committee: [0xF1; 32],
+            jurisdiction: "US".into(),
+            upstream_pins: vec![[0xCA; 32]],
         };
         assert_eq!(teller_prod().canonical_bytes(), theirs.canonical_bytes());
         assert_eq!(teller_prod().digest(), theirs.digest());
@@ -445,12 +574,12 @@ mod tests {
         ));
 
         let future = ManifestFields {
-            schema_version: 5,
+            schema_version: 6,
             ..m.clone()
         };
         assert!(matches!(
             verify_manifest_digest(&future, &future.digest()),
-            Err(ManifestVerificationError::UnsupportedSchema { version: 5 })
+            Err(ManifestVerificationError::UnsupportedSchema { version: 6 })
         ));
     }
 
@@ -530,6 +659,7 @@ mod tests {
             provider_environment: "fix_sandbox_iban_checksums=false",
             bank_identifier_scheme: "bic",
             credential_id: "deadbeef",
+            jurisdiction: "GB",
             ..teller_prod()
         };
         assert_eq!(policy.evaluate(&yapily), Ok(()));
@@ -592,6 +722,70 @@ mod tests {
             Err(vec![SourceViolation::NoCommittee])
         );
         assert_eq!(SourcePolicy::permissive().evaluate(&none), Ok(()));
+    }
+
+    #[test]
+    fn test_production_policy_pairs_scheme_with_jurisdiction() {
+        let policy = SourcePolicy::production();
+        let mismatch = ManifestFields {
+            bank_identifier_scheme: "dbc",
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&mismatch),
+            Err(vec![SourceViolation::SchemeJurisdiction {
+                jurisdiction: "US".into(),
+                scheme: "dbc".into(),
+                allowed: vec!["aba".into()],
+            }])
+        );
+        let unknown = ManifestFields {
+            jurisdiction: "XX",
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&unknown),
+            Err(vec![SourceViolation::UnknownJurisdiction("XX".into())])
+        );
+        let european = ManifestFields {
+            jurisdiction: "DE",
+            bank_identifier_scheme: "bic",
+            ..teller_prod()
+        };
+        assert_eq!(policy.evaluate(&european), Ok(()));
+        assert_eq!(SourcePolicy::permissive().evaluate(&mismatch), Ok(()));
+    }
+
+    #[test]
+    fn test_production_policy_requires_an_accepted_upstream_pin() {
+        let policy = SourcePolicy::production();
+        let unpinned = ManifestFields {
+            upstream_pins: NO_PINS,
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&unpinned),
+            Err(vec![SourceViolation::UpstreamNotPinned])
+        );
+        assert_eq!(SourcePolicy::permissive().evaluate(&unpinned), Ok(()));
+
+        let mut listed = SourcePolicy::production();
+        listed
+            .accepted_upstream_pins
+            .insert("teller".into(), vec![[0xCB; 32]]);
+        assert_eq!(
+            listed.evaluate(&teller_prod()),
+            Err(vec![SourceViolation::UnknownUpstreamPin {
+                actual: [0xCA; 32]
+            }])
+        );
+        listed
+            .accepted_upstream_pins
+            .insert("teller".into(), vec![[0xCB; 32], [0xCA; 32]]);
+        assert_eq!(listed.evaluate(&teller_prod()), Ok(()));
+        // A provider the verifier lists no pins for accepts any pinned set.
+        listed.accepted_upstream_pins.remove("teller");
+        assert_eq!(listed.evaluate(&teller_prod()), Ok(()));
     }
 
     #[test]

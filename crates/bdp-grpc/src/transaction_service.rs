@@ -419,6 +419,13 @@ where
                                 .collect(),
                             srs_digest: summary.runtime_manifest.srs_digest.to_vec().into(),
                             fs_committee: summary.runtime_manifest.fs_committee.to_vec().into(),
+                            jurisdiction: summary.runtime_manifest.jurisdiction.into(),
+                            upstream_pins: summary
+                                .runtime_manifest
+                                .upstream_pins
+                                .into_iter()
+                                .map(|p| Bytes::from(p.to_vec()))
+                                .collect(),
                             _unknown_fields: Default::default(),
                         }),
                         deployment_registration: summary.deployment_registration.map(|reg| {

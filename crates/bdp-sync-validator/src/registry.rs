@@ -9,7 +9,8 @@
 //!   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
 //!   "tcb_floors":   { "snp": 21, "microcode": 209 },
 //!   "srs_digests":  [ "61c0…" ],
-//!   "binaries":     [ { "name": "plaid-server", "sha256": "…" } ]
+//!   "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
+//!   "upstream_pins": { "teller": [ "sha256 of the DER of the CA the deployment may trust" ] }
 //! }
 //! ```
 //!
@@ -90,6 +91,11 @@ pub struct VerifierRegistry {
     /// epoch (hex), for verifying `BatchSeal.settle_sig` (RFC-0015).
     #[serde(default)]
     pub fs_group_keys: BTreeMap<u32, String>,
+    /// Per provider, the accepted upstream CA pins (hex SHA-256 of the DER
+    /// certificate; RFC-0016). A provider listed here may only be pinned
+    /// to these; one not listed may be pinned to anything.
+    #[serde(default)]
+    pub upstream_pins: BTreeMap<String, Vec<String>>,
 }
 
 fn default_schema_version() -> u32 {
@@ -107,6 +113,7 @@ impl Default for VerifierRegistry {
             srs_digests: Vec::new(),
             binaries: Vec::new(),
             fs_group_keys: BTreeMap::new(),
+            upstream_pins: BTreeMap::new(),
         }
     }
 }
@@ -224,7 +231,28 @@ impl VerifierRegistry {
         for k in self.fs_group_keys.values() {
             decode_hex("fs_group_keys", k, None)?;
         }
+        self.upstream_pin_bytes()?;
         Ok(())
+    }
+
+    /// The accepted upstream CA pins per provider.
+    pub fn upstream_pin_bytes(&self) -> Result<BTreeMap<String, Vec<[u8; 32]>>, RegistryError> {
+        self.upstream_pins
+            .iter()
+            .map(|(provider, pins)| {
+                let pins = pins
+                    .iter()
+                    .map(|p| {
+                        decode_hex("upstream_pins", p, Some(&[32])).map(|b| {
+                            let mut out = [0u8; 32];
+                            out.copy_from_slice(&b);
+                            out
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((provider.clone(), pins))
+            })
+            .collect()
     }
 
     /// The committee's public key for `epoch`, if this registry knows it.
@@ -276,6 +304,14 @@ impl VerifierRegistry {
         }
         for (epoch, key) in other.fs_group_keys {
             self.fs_group_keys.entry(epoch).or_insert(key);
+        }
+        for (provider, pins) in other.upstream_pins {
+            let mine = self.upstream_pins.entry(provider).or_default();
+            for p in pins {
+                if !mine.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                    mine.push(p);
+                }
+            }
         }
     }
 
@@ -339,6 +375,7 @@ impl VerifierRegistry {
             SourcePolicy::permissive()
         };
         policy.accepted_srs_digests = self.srs_digest_bytes()?;
+        policy.accepted_upstream_pins = self.upstream_pin_bytes()?;
         Ok(policy)
     }
 }
@@ -442,6 +479,34 @@ mod tests {
         );
         assert_eq!(reg.fs_group_key(8), Some(vec![0xCC]));
         assert!(VerifierRegistry::from_json(r#"{ "fs_group_keys": { "1": "zz" } }"#).is_err());
+    }
+
+    #[test]
+    fn test_upstream_pins_parse_merge_and_reach_the_policy() {
+        let mut reg = VerifierRegistry::from_json(
+            r#"{ "upstream_pins": { "teller": [ "caca…" ] } }"#
+                .replace("caca…", &"ca".repeat(32))
+                .as_str(),
+        )
+        .unwrap();
+        reg.merge(
+            VerifierRegistry::from_json(
+                r#"{ "upstream_pins": { "teller": [ "CACA…", "cbcb…" ], "plaid": [ "cccc…" ] } }"#
+                    .replace("CACA…", &"CA".repeat(32))
+                    .replace("cbcb…", &"cb".repeat(32))
+                    .replace("cccc…", &"cc".repeat(32))
+                    .as_str(),
+            )
+            .unwrap(),
+        );
+        let pins = reg.upstream_pin_bytes().unwrap();
+        assert_eq!(pins["teller"], vec![[0xCA; 32], [0xCB; 32]]);
+        assert_eq!(pins["plaid"], vec![[0xCC; 32]]);
+        assert_eq!(reg.source_policy().unwrap().accepted_upstream_pins, pins);
+        assert!(
+            VerifierRegistry::from_json(r#"{ "upstream_pins": { "teller": [ "abcd" ] } }"#)
+                .is_err()
+        );
     }
 
     #[test]

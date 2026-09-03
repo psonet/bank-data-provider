@@ -271,6 +271,18 @@ pub struct InstitutionCountry {
 
 /// A high-level client for the Yapily banking API.
 ///
+
+/// Trust only the CA certificates in `pem` for the upstream (RFC-0016):
+/// the platform root store is not consulted. The server discloses the
+/// digests of the same certificates in the runtime manifest.
+fn pin_upstream(
+    builder: reqwest::ClientBuilder,
+    pem: &[u8],
+) -> Result<reqwest::ClientBuilder, reqwest::Error> {
+    let certs = reqwest::Certificate::from_pem_bundle(pem)?;
+    Ok(builder.tls_certs_only(certs))
+}
+
 /// Wraps the auto-generated `api_client::Client` and handles:
 /// - HTTP Basic Auth credential encoding
 /// - Mapping generated types to simplified local types
@@ -291,6 +303,18 @@ impl YapilyClient {
     ///
     /// Useful for testing against a local mock server.
     pub fn new_with_base_url(base_url: &str, api_key: &str, api_secret: &str) -> Self {
+        Self::new_pinned(base_url, api_key, api_secret, None).expect("failed to build HTTP client")
+    }
+
+    /// [`Self::new_with_base_url`] with the upstream CA pinned: when
+    /// `upstream_ca_pem` is given the client trusts only the certificates
+    /// in it (RFC-0016).
+    pub fn new_pinned(
+        base_url: &str,
+        api_key: &str,
+        api_secret: &str,
+        upstream_ca_pem: Option<&[u8]>,
+    ) -> Result<Self, reqwest::Error> {
         let credentials =
             base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", api_key, api_secret));
 
@@ -301,13 +325,14 @@ impl YapilyClient {
                 .expect("invalid credentials for HTTP header"),
         );
 
-        let http_client = reqwest::Client::builder()
-            .default_headers(default_headers)
-            .build()
-            .expect("failed to build HTTP client");
+        let mut builder = reqwest::Client::builder().default_headers(default_headers);
+        if let Some(pem) = upstream_ca_pem {
+            builder = pin_upstream(builder, pem)?;
+        }
+        let http_client = builder.build()?;
 
         let inner = api_client::Client::new_with_client(base_url, http_client);
-        Self { inner }
+        Ok(Self { inner })
     }
 
     /// List transactions for a given account under a consent token.

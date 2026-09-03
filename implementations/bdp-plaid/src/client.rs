@@ -429,6 +429,18 @@ pub struct CreateLinkTokenRequest<'a> {
 
 /// A high-level client for the Plaid banking API.
 ///
+
+/// Trust only the CA certificates in `pem` for the upstream (RFC-0016):
+/// the platform root store is not consulted. The server discloses the
+/// digests of the same certificates in the runtime manifest.
+fn pin_upstream(
+    builder: reqwest::ClientBuilder,
+    pem: &[u8],
+) -> Result<reqwest::ClientBuilder, reqwest::Error> {
+    let certs = reqwest::Certificate::from_pem_bundle(pem)?;
+    Ok(builder.tls_certs_only(certs))
+}
+
 /// Delegates all HTTP calls to the auto-generated progenitor client
 /// (built from `spec/openapi.json`) and maps generated types to simpler
 /// public response types.
@@ -439,6 +451,17 @@ pub struct PlaidClient {
 impl PlaidClient {
     /// Create a new client for the given base URL with API credentials.
     pub fn new(base_url: &str, client_id: &str, secret: &str) -> Self {
+        Self::new_pinned(base_url, client_id, secret, None).expect("failed to build HTTP client")
+    }
+
+    /// [`Self::new`] with the upstream CA pinned: when `upstream_ca_pem`
+    /// is given the client trusts only the certificates in it (RFC-0016).
+    pub fn new_pinned(
+        base_url: &str,
+        client_id: &str,
+        secret: &str,
+        upstream_ca_pem: Option<&[u8]>,
+    ) -> Result<Self, reqwest::Error> {
         let mut default_headers = reqwest::header::HeaderMap::new();
         default_headers.insert(
             "PLAID-CLIENT-ID",
@@ -454,14 +477,15 @@ impl PlaidClient {
             reqwest::header::HeaderValue::from_static(PLAID_VERSION),
         );
 
-        let http = reqwest::Client::builder()
-            .default_headers(default_headers)
-            .build()
-            .expect("failed to build HTTP client");
+        let mut builder = reqwest::Client::builder().default_headers(default_headers);
+        if let Some(pem) = upstream_ca_pem {
+            builder = pin_upstream(builder, pem)?;
+        }
+        let http = builder.build()?;
 
         let inner = api_client::Client::new_with_client(base_url, http);
 
-        Self { inner }
+        Ok(Self { inner })
     }
 
     // ── Error conversion ──────────────────────────────────────────────

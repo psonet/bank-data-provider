@@ -51,6 +51,10 @@ impl Default for SqlStoreConfig {
     }
 }
 
+fn default_jurisdiction() -> String {
+    "GB".to_string()
+}
+
 fn default_pool_size() -> u32 {
     16
 }
@@ -220,6 +224,33 @@ pub struct YapilyConfig {
     /// ```
     #[serde(default)]
     pub fix_sandbox_iban_checksums: bool,
+
+    /// Deployment jurisdiction disclosed in the runtime manifest
+    /// (RFC-0016): `GB`, `EU` or an ISO 3166-1 alpha-2 code. A verifier's
+    /// production policy pairs it with `bank_identifier_scheme` (`GB` and
+    /// the EU codes fit `dbc` and `bic`).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// jurisdiction = "GB"
+    /// ```
+    #[serde(default = "default_jurisdiction")]
+    pub jurisdiction: String,
+
+    /// PEM bundle of the CA certificate(s) the Yapily API is reached
+    /// through (RFC-0016). When set, the HTTP client trusts **only** these
+    /// certificates for the upstream and the manifest discloses their
+    /// digests as `upstream_pins`; a verifier's production policy requires
+    /// it. Unset means the platform root store.
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// upstream_ca_file = "/etc/bdp/yapily-upstream-ca.pem"
+    /// ```
+    #[serde(default)]
+    pub upstream_ca_file: Option<String>,
 
     /// Management HTTP interface configuration (metrics + health).
     ///
@@ -541,6 +572,8 @@ mod tests {
             accounts: AccountsConfig::default(),
             bank_identifier_scheme: BankIdentifierScheme::Dbc,
             fix_sandbox_iban_checksums: false,
+            jurisdiction: "GB".to_string(),
+            upstream_ca_file: None,
         };
 
         let debug_output = format!("{config:?}");

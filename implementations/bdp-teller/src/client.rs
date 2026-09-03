@@ -170,6 +170,17 @@ struct ErrorBody {
 
 // ── Client ──────────────────────────────────────────────────────────────────
 
+/// Trust only the CA certificates in `pem` for the upstream (RFC-0016):
+/// the platform root store is not consulted. The server discloses the
+/// digests of the same certificates in the runtime manifest.
+fn pin_upstream(
+    builder: reqwest::ClientBuilder,
+    pem: &[u8],
+) -> Result<reqwest::ClientBuilder, reqwest::Error> {
+    let certs = reqwest::Certificate::from_pem_bundle(pem)?;
+    Ok(builder.tls_certs_only(certs))
+}
+
 /// HTTP client for the Teller API.
 pub struct TellerClient {
     http: reqwest::Client,
@@ -183,7 +194,21 @@ impl TellerClient {
     /// certificate and its private key in PEM form, used for mTLS. Pass `None`
     /// in the sandbox, where a client certificate is optional.
     pub fn new(base_url: &str, client_cert_pem: Option<&[u8]>) -> anyhow::Result<Self> {
+        Self::new_pinned(base_url, client_cert_pem, None)
+    }
+
+    /// [`Self::new`] with the upstream CA pinned: when `upstream_ca_pem`
+    /// is given the client trusts only the certificates in it (RFC-0016).
+    pub fn new_pinned(
+        base_url: &str,
+        client_cert_pem: Option<&[u8]>,
+        upstream_ca_pem: Option<&[u8]>,
+    ) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder().use_rustls_tls();
+        if let Some(pem) = upstream_ca_pem {
+            builder = pin_upstream(builder, pem)
+                .map_err(|e| anyhow::anyhow!("invalid Teller upstream CA bundle: {e}"))?;
+        }
         if let Some(pem) = client_cert_pem {
             let identity = reqwest::Identity::from_pem(pem)
                 .map_err(|e| anyhow::anyhow!("invalid Teller client certificate PEM: {e}"))?;

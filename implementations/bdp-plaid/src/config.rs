@@ -198,6 +198,14 @@ pub struct PlaidConfig {
     /// - anything else → rejected at startup by [`validate`](Self::validate).
     pub jurisdiction: String,
 
+    /// PEM bundle of the CA certificate(s) the Plaid API is reached
+    /// through (RFC-0016). When set, the HTTP client trusts **only** these
+    /// certificates for the upstream and the manifest discloses their
+    /// digests as `upstream_pins`; a verifier's production policy requires
+    /// it. Unset means the platform root store.
+    #[serde(default)]
+    pub upstream_ca_file: Option<String>,
+
     /// Language for the Plaid Link UI (ISO 639-1).
     #[serde(default = "default_language")]
     pub language: String,
@@ -562,6 +570,7 @@ mod tests {
             client_id: "test".to_string(),
             secret: "test".to_string(),
             jurisdiction: jurisdiction.to_string(),
+            upstream_ca_file: None,
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
@@ -635,6 +644,7 @@ mod tests {
             client_id: "test-client-id".to_string(),
             secret: "super-secret-value".to_string(),
             jurisdiction: "US".to_string(),
+            upstream_ca_file: None,
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),

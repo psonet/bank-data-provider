@@ -25,6 +25,7 @@ that applies now.
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
+| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists (RFC-0016 stage 1) | Devlab-signed release measurements, chip revocation and trusted development roots (RFC-0016 stages 2–3) |
 | Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave against a manifest-pinned committee; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
 
 ---
@@ -528,9 +529,15 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
   "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
-  "srs_digests":  [ "61c0…" ]
+  "srs_digests":  [ "61c0…" ],
+  "upstream_pins": { "teller": [ "4f8b…" ] }
 }
 ```
+
+`upstream_pins` (RFC-0016) lists, per provider, the SHA-256 of the DER CA
+certificates a deployment may pin its upstream to (section 10); a
+provider absent from it may be pinned to anything, one present only to
+what is listed.
 
 `cli transaction load … --registry policy.json --registry
 attestation-registry-v1.4.0.json` merges the files (lists union, floors
@@ -969,7 +976,47 @@ yet: syncs complete without a settlement certificate`, and `seals` is
 empty. A batch whose claimed records span currencies is not sealed either
 (`claimed records span currencies; no total`) until conversion exists.
 
+## 10. What a verifier trusts (RFC-0016)
+
+A verifier trusts an enclave signature when the code is measured and
+published, the hardware chain reaches the vendor, and the configuration
+is the production one. The manifest carries what the measurement does not
+fix; RFC-0016 adds two fields to it (schema 5) so a production policy can
+check the configuration a deployment runs against:
+
+- **`jurisdiction`** — `teller.jurisdiction` (default `US`),
+  `yapily.jurisdiction` (default `GB`), Plaid's existing `jurisdiction`;
+  `mock` for the mock. The production policy has a table of which
+  bank-identifier schemes fit which jurisdiction (`US` → `aba`; `GB`, `EU`
+  and the EU codes → `dbc` or `bic`; `AU` → `aubsb`; …) and rejects a
+  pair outside it (`scheme 'dbc' does not fit jurisdiction 'US'`) or a
+  jurisdiction it has no rule for.
+- **`upstream_pins`** — set `<provider>.upstream_ca_file` to a PEM bundle
+  of the CA certificate(s) the provider's API is served under. The HTTP
+  client then trusts **only** those certificates for the upstream (the
+  platform root store is off), and the manifest discloses their SHA-256
+  digests. The boot log prints `Upstream CA pinned (RFC-0016) pins=1
+  jurisdiction=US`, or a warning that the platform store is in use. The
+  production policy rejects an unpinned upstream (`upstream client trusts
+  the platform root store`) and, when the registry lists `upstream_pins`
+  for the provider, any pin outside that list. Because the measurement
+  covers the client, a binary that does not enforce the pins cannot claim
+  them.
+
+Both change `rm_digest`, so setting or rotating them means re-signing the
+registration (section 4.2). The CLI prints them on the `Manifest:` line
+and the `upstream pins:` line under it. Getting the digests for the
+registry: `openssl x509 -in ca.pem -outform DER | sha256sum` per
+certificate, or read them from a trusted deployment's manifest line.
+
 ## Known gaps to plan around
+
+- **Trust conditions still open (RFC-0016 stages 2–3).** Release
+  measurements are published but not signed by devlab; no revocation list
+  is consulted for the SNP chain or for chip ids; and a local-profile
+  document is accepted from any key. Until then a verifier decides these
+  by hand: take measurements only from the release artefacts, and run the
+  local profile only behind the permissive policy.
 
 - **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
   table in the extended report (AWS, some GCP images) are covered by the
@@ -1055,6 +1102,11 @@ consent {
   }
 }
 
+teller {                                       # likewise plaid { … } / yapily { … }
+  jurisdiction     = "US"                      # RFC-0016: disclosed in the manifest; must fit bank_identifier_scheme
+  upstream_ca_file = "/etc/bdp/teller-ca.pem"  # RFC-0016: the only CA(s) trusted for the upstream; digests disclosed
+}
+
 fingerprint {
   committee {                                  # RFC-0015: the committee to seal against; pinned in the manifest
     id         = "psonet-fs-mainnet"
@@ -1091,6 +1143,7 @@ commitment {
 | Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Committee pinned | `Deduplication committee pinned (RFC-0015) committee=… epochs=[…] fs_committee=…` |
+| Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
 | Quarantined | `… QUARANTINED …` (clone, lost record, or store unreachable 10 times) |

@@ -28,6 +28,8 @@
 //! ‖ u32le(n) ‖ [ u32le(len) ‖ peer_measurement ]*      (schema 2, RFC-0009)
 //! ‖ srs_digest (32 bytes)                                (schema 3, RFC-0010)
 //! ‖ fs_committee (32 bytes)                              (schema 4, RFC-0015)
+//! ‖ u32le(len) ‖ jurisdiction                            (schema 5, RFC-0016)
+//! ‖ u32le(n) ‖ [ upstream_pin (32 bytes) ]*             (schema 5, RFC-0016)
 //!
 //! rm_digest = SHA-256(canonical bytes)
 //! ```
@@ -47,7 +49,7 @@ use crate::identity::DOMAIN_SEPARATOR;
 
 /// Version of the canonical form. Bump on any change to the field set or
 /// encoding.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 4;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 5;
 
 /// Domain label for [`RuntimeManifest::credential_commitment`].
 const CREDENTIAL_COMMITMENT_LABEL: &[u8] = b"credential-id-v1";
@@ -144,6 +146,71 @@ pub struct RuntimeManifest {
     /// (RFC-0015): `CommitteeKeys::pin()`, all zeros when no committee is
     /// configured. Changing the committee changes the manifest digest.
     pub fs_committee: [u8; 32],
+    /// The deployment's jurisdiction as configured for the provider
+    /// (RFC-0016): `US`, `GB`, `EU` or an ISO 3166-1 alpha-2 code; `mock`
+    /// for the mock provider. A verifier's policy pairs it with
+    /// `bank_identifier_scheme`.
+    pub jurisdiction: String,
+    /// SHA-256 of each DER-encoded CA certificate the upstream HTTP client
+    /// trusts *exclusively* (RFC-0016; `<provider>.upstream_ca_file`).
+    /// Empty when the client trusts the platform root store. Sorted, so
+    /// the same set of certificates always yields the same digest.
+    pub upstream_pins: Vec<[u8; 32]>,
+}
+
+/// Why a CA bundle could not be turned into upstream pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinError {
+    /// The file carries no `CERTIFICATE` block.
+    NoCertificates,
+    /// A block's body is not valid base64.
+    Base64(String),
+}
+
+impl fmt::Display for PinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoCertificates => write!(f, "CA bundle contains no CERTIFICATE block"),
+            Self::Base64(e) => write!(f, "CA bundle block is not valid base64: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PinError {}
+
+/// The upstream pins of a PEM CA bundle: SHA-256 of the DER of every
+/// `-----BEGIN CERTIFICATE-----` block, deduplicated and sorted.
+///
+/// The server discloses these in the manifest while the HTTP client is
+/// built to trust exactly the same bundle, so a verifier that pins the
+/// provider's public CA in its registry can check the deployment reaches
+/// the provider through it and nothing else.
+pub fn upstream_pins_from_pem(pem: &[u8]) -> Result<Vec<[u8; 32]>, PinError> {
+    use base64::Engine as _;
+    let text = String::from_utf8_lossy(pem);
+    let mut pins = Vec::new();
+    let mut body: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "-----BEGIN CERTIFICATE-----" {
+            body = Some(String::new());
+        } else if line == "-----END CERTIFICATE-----" {
+            if let Some(b) = body.take() {
+                let der = base64::engine::general_purpose::STANDARD
+                    .decode(b.as_bytes())
+                    .map_err(|e| PinError::Base64(e.to_string()))?;
+                pins.push(Sha256::digest(&der).into());
+            }
+        } else if let Some(b) = body.as_mut() {
+            b.push_str(line);
+        }
+    }
+    if pins.is_empty() {
+        return Err(PinError::NoCertificates);
+    }
+    pins.sort_unstable();
+    pins.dedup();
+    Ok(pins)
 }
 
 impl RuntimeManifest {
@@ -173,6 +240,14 @@ impl RuntimeManifest {
         }
         out.extend_from_slice(&self.srs_digest);
         out.extend_from_slice(&self.fs_committee);
+        let len = u32::try_from(self.jurisdiction.len()).expect("jurisdiction exceeds u32");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(self.jurisdiction.as_bytes());
+        let n = u32::try_from(self.upstream_pins.len()).expect("pin count exceeds u32");
+        out.extend_from_slice(&n.to_le_bytes());
+        for pin in &self.upstream_pins {
+            out.extend_from_slice(pin);
+        }
         out
     }
 
@@ -213,6 +288,8 @@ mod tests {
             peer_measurements: vec![vec![0x8C; 48]],
             srs_digest: [0xD1; 32],
             fs_committee: [0xF1; 32],
+            jurisdiction: "US".into(),
+            upstream_pins: vec![[0xCA; 32]],
         }
     }
 
@@ -220,7 +297,7 @@ mod tests {
     fn test_canonical_layout_is_pinned() {
         let m = sample();
         let mut expected = Vec::new();
-        expected.extend_from_slice(&4u16.to_le_bytes());
+        expected.extend_from_slice(&5u16.to_le_bytes());
         for f in [
             "teller",
             "release",
@@ -238,6 +315,10 @@ mod tests {
         expected.extend_from_slice(&[0x8C; 48]);
         expected.extend_from_slice(&[0xD1; 32]);
         expected.extend_from_slice(&[0xF1; 32]);
+        expected.extend_from_slice(&2u32.to_le_bytes());
+        expected.extend_from_slice(b"US");
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&[0xCA; 32]);
         assert_eq!(m.canonical_bytes(), expected);
         let digest: [u8; 32] = Sha256::digest(&expected).into();
         assert_eq!(m.digest(), digest);
@@ -288,6 +369,18 @@ mod tests {
                 fs_committee: [0xF2; 32],
                 ..base.clone()
             },
+            RuntimeManifest {
+                jurisdiction: "GB".into(),
+                ..base.clone()
+            },
+            RuntimeManifest {
+                upstream_pins: vec![],
+                ..base.clone()
+            },
+            RuntimeManifest {
+                upstream_pins: vec![[0xCA; 32], [0xCB; 32]],
+                ..base.clone()
+            },
         ];
         for (i, v) in variants.iter().enumerate() {
             assert_ne!(v.digest(), base.digest(), "variant {i}");
@@ -328,5 +421,39 @@ mod tests {
         assert!(!c.contains("api-key"));
         assert_eq!(c, RuntimeManifest::credential_commitment("api-key-secret"));
         assert_ne!(c, RuntimeManifest::credential_commitment("api-key-secret2"));
+    }
+
+    #[test]
+    fn test_upstream_pins_from_pem_hash_der_sorted_and_deduplicated() {
+        use base64::Engine as _;
+        let der_a = b"certificate-a".to_vec();
+        let der_b = b"certificate-b".to_vec();
+        let block = |der: &[u8]| {
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                base64::engine::general_purpose::STANDARD.encode(der)
+            )
+        };
+        let bundle = format!(
+            "# comment\n{}{}{}",
+            block(&der_b),
+            block(&der_a),
+            block(&der_b)
+        );
+        let pins = upstream_pins_from_pem(bundle.as_bytes()).expect("pins");
+        let mut expected: Vec<[u8; 32]> =
+            vec![Sha256::digest(&der_a).into(), Sha256::digest(&der_b).into()];
+        expected.sort_unstable();
+        assert_eq!(pins, expected);
+        assert_eq!(
+            upstream_pins_from_pem(b"no blocks here"),
+            Err(PinError::NoCertificates)
+        );
+        assert!(matches!(
+            upstream_pins_from_pem(
+                b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"
+            ),
+            Err(PinError::Base64(_))
+        ));
     }
 }

@@ -1158,6 +1158,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         peer_measurements: Vec<Vec<u8>>,
         srs_digest: [u8; 32],
         fs_committee: [u8; 32],
+        jurisdiction: String,
+        upstream_pins: Vec<[u8; 32]>,
     }
     impl DisclosedManifest {
         fn fields(&self) -> ManifestFields<'_> {
@@ -1173,6 +1175,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 peer_measurements: &self.peer_measurements,
                 srs_digest: &self.srs_digest,
                 fs_committee: &self.fs_committee,
+                jurisdiction: &self.jurisdiction,
+                upstream_pins: &self.upstream_pins,
             }
         }
     }
@@ -1450,6 +1454,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                     .as_ref()
                                     .try_into()
                                     .unwrap_or([0u8; 32]),
+                                jurisdiction: m.jurisdiction.to_string(),
+                                upstream_pins: m
+                                    .upstream_pins
+                                    .iter()
+                                    .filter_map(|p| p.as_ref().try_into().ok())
+                                    .collect(),
                             });
 
                     // Extract attestation fields.
@@ -1715,7 +1725,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         let rm_digest: Option<[u8; 32]> = if let Some(m) = &runtime_manifest {
             let fields = m.fields();
             eprintln!(
-                "  Manifest:       provider={} build={} base_url={} env={} scheme={} credential={} zero_key={}",
+                "  Manifest:       provider={} build={} base_url={} env={} jurisdiction={} scheme={} credential={} zero_key={}",
                 m.provider,
                 m.build_profile,
                 if m.effective_base_url.is_empty() {
@@ -1724,6 +1734,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     &m.effective_base_url
                 },
                 m.provider_environment,
+                if m.jurisdiction.is_empty() {
+                    "-"
+                } else {
+                    &m.jurisdiction
+                },
                 m.bank_identifier_scheme,
                 if m.credential_id.is_empty() {
                     "-"
@@ -1742,6 +1757,18 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         .join(", ")
                 );
             }
+            eprintln!(
+                "    upstream pins:  {}",
+                if m.upstream_pins.is_empty() {
+                    "none (platform root store)".to_string()
+                } else {
+                    m.upstream_pins
+                        .iter()
+                        .map(hex::encode)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
             let mut source_policy = if require_production {
                 SourcePolicy::production()
             } else {
@@ -1749,6 +1776,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             };
             source_policy.accepted_srs_digests = registry
                 .srs_digest_bytes()
+                .expect("registry validated on load");
+            source_policy.accepted_upstream_pins = registry
+                .upstream_pin_bytes()
                 .expect("registry validated on load");
             match source_policy.evaluate(&fields) {
                 Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),

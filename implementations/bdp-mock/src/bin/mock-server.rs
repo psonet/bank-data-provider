@@ -238,6 +238,8 @@ async fn run_server<CS, SS, SSS, HS>(
         // The mock fabricates data; there is no upstream.
         effective_base_url: String::new(),
         provider_environment: "mock".to_string(),
+        jurisdiction: "mock".to_string(),
+        upstream_pins: Vec::new(),
         bank_identifier_scheme: BankIdentifierScheme::Dbc.to_string(),
         credential_id: String::new(),
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
