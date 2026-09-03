@@ -41,7 +41,9 @@ use bdp_sync_prover::{
     AttesterKey, BuildProfile, CommitteeKeys, CommitteeSealSource, EnclaveOperations, NotServedYet,
     RegistrationSlot, RuntimeManifest, TransactionSyncProver,
 };
-use bdp_sync_prover_local::{build_enclave, install_configured_registration};
+use bdp_sync_prover_local::{
+    build_enclave, install_configured_registration, write_identity_request,
+};
 use clap::Parser;
 use hocon::HoconLoader;
 use tracing::{info, warn};
@@ -200,22 +202,30 @@ async fn run_server<CS, SSS, HS>(
     // pinned into the manifest; and the organisation's attester credential,
     // which must be the configured attester.
     let committee_keys = config.fingerprint.committee.as_ref().map(|c| {
-        Arc::new(CommitteeKeys::new(
-            c.id.clone(),
-            c.group_key_bytes()
-                .expect("fingerprint.committee.group_keys must be hex"),
-            c.handle_dst.clone().map(String::into_bytes),
-        ))
+        Arc::new(
+            CommitteeKeys::new(
+                c.id.clone(),
+                c.group_key_bytes()
+                    .expect("fingerprint.committee.group_keys must be hex"),
+                c.handle_dst.clone().map(String::into_bytes),
+            )
+            .expect("fingerprint.committee.group_keys must be valid BLS12-381 G2 keys"),
+        )
     });
     let fs_committee = committee_keys.as_ref().map_or([0u8; 32], |k| k.pin());
     if let Some(path) = &config.fingerprint.attester_key_file {
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("cannot read fingerprint.attester_key_file {path}: {e}"));
-        let seed: [u8; 32] = hex::decode(text.trim())
+        let mut text = text;
+        let mut seed: [u8; 32] = hex::decode(text.trim())
             .ok()
             .and_then(|b| b.try_into().ok())
             .expect("fingerprint.attester_key_file must hold 32 hex bytes");
         let key = AttesterKey::from_seed(seed);
+        // The copies outside the key type are wiped once the key is built.
+        seed.fill(0);
+        text.replace_range(.., &"0".repeat(text.len()));
+        drop(text);
         assert_eq!(
             *key.address().as_bytes(),
             config.fingerprint.attester,
@@ -342,6 +352,17 @@ async fn run_server<CS, SSS, HS>(
         runtime_manifest = ?enclave.runtime_manifest(),
         "Enclave ready — identity request",
     );
+    match write_identity_request(&config.tee, enclave.as_ref())
+        .expect("Failed to write `tee.identity_request_file`")
+    {
+        Some(path) => info!(
+            path,
+            "identity request written; sign it with `cli attester sign --identity-request`"
+        ),
+        None => info!(
+            "set tee.identity_request_file to write the identity request for `cli attester sign`"
+        ),
+    }
 
     // The attester's certification of this enclave key, if the operator has
     // issued one. A registration that does not certify this exact enclave
@@ -359,17 +380,12 @@ async fn run_server<CS, SSS, HS>(
     let prover = Arc::new(
         TransactionSyncProver::new(fingerprinter, enclave, Arc::clone(&metrics))
             .with_registration(registration)
-            .with_seal_source(Arc::new(match committee_keys {
-                Some(keys) => CommitteeSealSource::new(
+            .with_optional_seal_source(committee_keys.map(|keys| {
+                Arc::new(CommitteeSealSource::new(
                     keys,
                     Arc::new(NotServedYet::new(config.fingerprint.attester)),
                     config.fingerprint.attester,
-                ),
-                None => CommitteeSealSource::new(
-                    Arc::new(CommitteeKeys::new("none", Default::default(), None)),
-                    Arc::new(NotServedYet::new(config.fingerprint.attester)),
-                    config.fingerprint.attester,
-                ),
+                )) as Arc<dyn bdp_sync_prover::prover::SealSource>
             })),
     );
     let orchestrator = Arc::new(bdp_core::TransactionSyncOrchestrator::new(

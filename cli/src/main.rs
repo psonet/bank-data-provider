@@ -201,25 +201,30 @@ enum AttesterAction {
         #[arg(long)]
         out: String,
     },
-    /// Sign a deployment registration for an enclave's identity request
-    /// (the `enclave_public_key`, `measurement` and `rm_digest` a server logs
-    /// at startup).
+    /// Sign a deployment registration from an enclave's identity request
+    /// (`tee.identity_request_file`): the attestation document in it is
+    /// verified first, and the enclave key, measurement, manifest digest and
+    /// TCB are taken from the verified document, never from the command line.
     Sign {
         /// Attester seed file from `keygen`.
         #[arg(long)]
         key: String,
-        /// The enclave's Ed25519 public key, hex.
-        #[arg(long = "enclave-pk", value_name = "HEX")]
-        enclave_pk: String,
-        /// Accepted launch measurement, hex (repeatable for rolling upgrades).
-        #[arg(long, value_name = "HEX", required = true)]
-        measurement: Vec<String>,
-        /// The runtime-manifest digest the enclave booted with, hex.
-        #[arg(long = "rm-digest", value_name = "HEX")]
-        rm_digest: String,
-        /// TCB component recorded at registration, `name=version` (repeatable).
-        #[arg(long = "tcb", value_name = "NAME=VER")]
-        tcb: Vec<String>,
+        /// The identity request the enclave wrote at boot (JSON).
+        #[arg(long = "identity-request", value_name = "FILE")]
+        identity_request: String,
+        /// Additional accepted launch measurement, hex (repeatable): the
+        /// next release during a rolling upgrade. The verified document's
+        /// own measurement is always included.
+        #[arg(long = "also-measurement", value_name = "HEX")]
+        also_measurement: Vec<String>,
+        /// AMD CRL(s), PEM or DER, consulted for the SEV-SNP chain (repeatable).
+        #[arg(long = "amd-crl", value_name = "FILE")]
+        amd_crl: Vec<String>,
+        /// Sign for a local-profile (software) enclave. Development only: the
+        /// document is self-signed, so this certifies configuration, not
+        /// hardware.
+        #[arg(long = "allow-local")]
+        allow_local: bool,
         /// Where to write the hex registration (`tee.deployment_registration_file`).
         #[arg(long)]
         out: String,
@@ -798,10 +803,10 @@ fn handle_attester(action: AttesterAction) {
         }
         AttesterAction::Sign {
             key,
-            enclave_pk,
-            measurement,
-            rm_digest,
-            tcb,
+            identity_request,
+            also_measurement,
+            amd_crl,
+            allow_local,
             out,
         } => {
             let seed_hex = std::fs::read_to_string(&key).unwrap_or_else(|e| {
@@ -809,36 +814,157 @@ fn handle_attester(action: AttesterAction) {
                 std::process::exit(1);
             });
             let attester = AttesterKey::from_seed(decode_hex32("attester seed", &seed_hex));
-            let measurements = measurement
-                .iter()
-                .map(|m| {
-                    hex::decode(m).unwrap_or_else(|e| {
-                        eprintln!("--measurement {m}: invalid hex: {e}");
-                        std::process::exit(2);
-                    })
-                })
-                .collect();
-            let platform_tcb = tcb
-                .iter()
-                .map(|t| {
-                    let Some((name, ver)) = t.split_once('=') else {
-                        eprintln!("--tcb {t}: expected name=version");
-                        std::process::exit(2);
-                    };
-                    TcbComponent {
-                        name: name.to_string(),
-                        version: ver.parse().unwrap_or_else(|e| {
-                            eprintln!("--tcb {t}: {e}");
-                            std::process::exit(2);
-                        }),
+            let text = std::fs::read_to_string(&identity_request).unwrap_or_else(|e| {
+                eprintln!("cannot read {identity_request}: {e}");
+                std::process::exit(1);
+            });
+            let request = bdp_sync_prover::IdentityRequest::from_json(&text).unwrap_or_else(|e| {
+                eprintln!("{identity_request}: not an identity request: {e}");
+                std::process::exit(2);
+            });
+            let enclave_pk = decode_hex32(
+                "identity request enclave_public_key",
+                &request.enclave_public_key,
+            );
+            let rm_digest = decode_hex32("identity request rm_digest", &request.rm_digest);
+            let report = hex::decode(&request.report).unwrap_or_else(|e| {
+                eprintln!("identity request report: invalid hex: {e}");
+                std::process::exit(2);
+            });
+
+            // The registration certifies what the verified document says, not
+            // what the file claims: a host cannot obtain a certification for
+            // an enclave key no measured enclave produced.
+            let (measurement, platform_tcb): (Vec<u8>, Vec<TcbComponent>) = match request
+                .platform
+                .as_str()
+            {
+                "local" => {
+                    if !allow_local {
+                        eprintln!(
+                            "{identity_request}: a local-profile (software) enclave; its document \
+                                 is self-signed and certifies configuration, not hardware. Pass \
+                                 --allow-local to sign it for development."
+                        );
+                        std::process::exit(1);
                     }
-                })
-                .collect();
+                    let summary = verify_local_attestation(
+                        &report,
+                        &request.enclave_type_version,
+                        &enclave_pk,
+                        &rm_digest,
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!("{identity_request}: the local document does not verify: {e}");
+                        std::process::exit(1);
+                    });
+                    eprintln!(
+                        "Local document verified (self-signed by {})",
+                        hex::encode(&summary.signing_key)
+                    );
+                    (summary.measurement, Vec::new())
+                }
+                "snp" => {
+                    let chain: Vec<Vec<u8>> = request
+                        .cert_chain
+                        .iter()
+                        .map(|c| {
+                            hex::decode(c).unwrap_or_else(|e| {
+                                eprintln!("identity request cert_chain: invalid hex: {e}");
+                                std::process::exit(2);
+                            })
+                        })
+                        .collect();
+                    let mut crls = Vec::new();
+                    for path in &amd_crl {
+                        let bytes = std::fs::read(path).unwrap_or_else(|e| {
+                            eprintln!("--amd-crl {path}: {e}");
+                            std::process::exit(2);
+                        });
+                        crls.extend(crl_ders(&bytes).unwrap_or_else(|e| {
+                            eprintln!("--amd-crl {path}: {e}");
+                            std::process::exit(2);
+                        }));
+                    }
+                    // The signer asks "is this a genuine report of this key
+                    // and manifest on a non-debug guest"; which measurements
+                    // and floors verifiers accept is their policy, applied
+                    // later against what is signed here.
+                    let mut policy = AttestationPolicy::permissive();
+                    policy.require_debug_disabled = true;
+                    policy.require_migration_disabled = true;
+                    policy.require_revocation_check = !crls.is_empty();
+                    let roots = SnpRoots::amd().expect("AMD root certificates ship with the CLI");
+                    let summary = verify_snp_attestation_with_crls(
+                        &report,
+                        &chain,
+                        &roots,
+                        &enclave_pk,
+                        &rm_digest,
+                        &policy,
+                        &crls,
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!("{identity_request}: the SEV-SNP report does not verify: {e}");
+                        std::process::exit(1);
+                    });
+                    eprintln!(
+                            "SEV-SNP report verified: chain to AMD's roots, identity binding, debug and \
+                             migration off{}",
+                            if crls.is_empty() {
+                                " (no CRL passed: revocation not checked)"
+                            } else {
+                                ", chain not revoked"
+                            }
+                        );
+                    let tcb = summary
+                        .platform_tcb
+                        .iter()
+                        .map(|(name, version)| TcbComponent {
+                            name: name.clone(),
+                            version: *version,
+                        })
+                        .collect();
+                    (summary.measurement, tcb)
+                }
+                other => {
+                    eprintln!(
+                        "{identity_request}: platform '{other}' cannot be verified by this CLI"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            if hex::encode(&measurement) != request.measurement.to_lowercase() {
+                eprintln!(
+                    "{identity_request}: the file's measurement differs from the verified document's \
+                     ({} vs {}); signing the verified one",
+                    request.measurement,
+                    hex::encode(&measurement)
+                );
+            }
+            let mut measurements = vec![measurement.clone()];
+            for m in &also_measurement {
+                let bytes = hex::decode(m).unwrap_or_else(|e| {
+                    eprintln!("--also-measurement {m}: invalid hex: {e}");
+                    std::process::exit(2);
+                });
+                if bytes.len() != measurement.len() {
+                    eprintln!(
+                        "--also-measurement {m}: {} bytes, the verified measurement has {}",
+                        bytes.len(),
+                        measurement.len()
+                    );
+                    std::process::exit(2);
+                }
+                if !measurements.contains(&bytes) {
+                    measurements.push(bytes);
+                }
+            }
             let registration = attester.sign(RegistrationPayload {
-                enclave_public_key: decode_hex32("--enclave-pk", &enclave_pk),
+                enclave_public_key: enclave_pk,
                 measurements,
                 platform_tcb,
-                rm_digest: decode_hex32("--rm-digest", &rm_digest),
+                rm_digest,
                 attester_public_key: [0; 32],
             });
             if let Err(e) = std::fs::write(&out, registration.to_hex()) {
@@ -847,7 +973,9 @@ fn handle_attester(action: AttesterAction) {
             }
             eprintln!("Registration written to {out}");
             eprintln!("  Attester address: {}", registration.attester_address());
-            eprintln!("  Enclave key:      {enclave_pk}");
+            eprintln!("  Enclave key:      {}", request.enclave_public_key);
+            eprintln!("  Measurement:      {}", hex::encode(&measurement));
+            eprintln!("  Manifest digest:  {}", request.rm_digest);
         }
         AttesterAction::Show { registration } => {
             let text = std::fs::read_to_string(&registration).unwrap_or_else(|e| {

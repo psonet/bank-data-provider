@@ -28,6 +28,9 @@ chrono.workspace = true
 # Serialization
 hex.workspace = true
 base64 = "0.22"
+# RFC-0016 review: the identity request file an operator signs from
+serde.workspace = true
+serde_json.workspace = true
 
 # Observability
 tracing.workspace = true

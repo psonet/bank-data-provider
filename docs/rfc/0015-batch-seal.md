@@ -42,7 +42,14 @@ Two keys, two roles:
   like any other system of the organisation, for authenticating to the
   fingerprint service; compromising it is compromising the organisation's
   identity and is handled like any organisational credential. It does not
-  make an enclave: the enclave key does.
+  make an enclave: the enclave key does. Because the same key signs
+  deployment registrations, a registration is only ever signed **from a
+  verified attestation**: `cli attester sign` takes the enclave's identity
+  request (`tee.identity_request_file`, the attestation document and its
+  chain), verifies the document binds the enclave key and manifest digest,
+  and signs the measurement and TCB read out of it. Whoever holds the key
+  can therefore certify enclaves that measured code produced, not keys of
+  their own making.
 - **The enclave key is the hardware-rooted statement.** `enclave_pk` is
   generated in the TEE, bound into the boot report with the runtime
   manifest, certified by the attester. A signature under it says: this
@@ -150,16 +157,36 @@ enclave refuse to work with one it was not registered against.
 - `ctx` is the deduplication context the fingerprint stage already derives
   (`SHA-256(CTX_DOMAIN ‖ attester ‖ prev_cursor)`, bound to consent and
   account).
-- `seal_id` is derived in the enclave from `ctx` and an attempt counter the
-  enclave keeps (`sync_heads` sequence), so retries are distinct and the
-  submitter cannot reconstruct one.
+- `seal_id` is derived in the enclave from `ctx` and the account's
+  commitment sequence (`sync_heads`), so retries are distinct. Both inputs
+  are known to the transaction processor, so the id is not a secret; what
+  binds it is the committee's signature over it and the enclave's over the
+  seal.
 - `certified_total` is the sum over exactly the records this sync claimed
   (delivered with a fingerprint), stated in one currency, computed in the
   enclave from the same records the commitment covers. A batch whose
   claimed records span currencies has no total until they are converted;
   until conversion exists such a batch is **not sealed**, and the
   commitment says so.
-- `worldwide_day` and `fs_epoch` come from the committee's seal response.
+- `worldwide_day` and `fs_epoch` come from the committee's seal response
+  **and are covered by the committee's signature** (`handle_message` =
+  `"bdp-fs-handle-v2" ‖ attester ‖ ctx ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖
+  u64le(worldwide_day)`): the enclave certifies a day the committee stated,
+  never one the host put in the response. A response whose day or epoch was
+  edited fails the pairing check.
+- A batch is sealed only if its total is exact: a record whose `atto` is
+  not below 10^18, or a total that does not fit a `u64`, marks the batch
+  unsealable (`invalid_amount`) rather than wrapping. Each claimed batch's
+  outcome is counted in `prover_seals_total{outcome}` (`sealed`,
+  `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`,
+  `unknown_epoch`, `committee_error`).
+- The tally is per `ctx`, and a `ctx` is a fingerprint batch: records
+  claimed under one context in one sync. The committee's pool is per
+  `(ctx, fs_epoch)`; a sync whose claimed records straddle an epoch
+  boundary proposes one count for two pools and the committee refuses
+  it. Such a batch is not sealed. Returning the epoch per record from the
+  claim response, and keying the tally by `(ctx, epoch)`, is the follow-up
+  once the committee serves seals.
 
 ### What the fingerprint service must provide
 

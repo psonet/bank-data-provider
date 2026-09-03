@@ -202,9 +202,15 @@ reviewer can run to see the stage working.
   included, for authenticating to the deduplication committee and L2. It
   makes no enclave; the enclave key does.)
 - CLI subcommands `attester keygen` and `attester sign` produce the
-  registration; `tee.deployment_registration` loads it at boot and the
-  enclave refuses to start if it does not certify its own `enclave_pk`
-  and `rm_digest`.
+  registration. `attester sign` takes the identity request the enclave
+  wrote at boot (`tee.identity_request_file`: platform, enclave key,
+  manifest digest, the attestation document and its chain), **verifies the
+  document** (SEV-SNP: chain to AMD's roots, identity binding, debug and
+  migration off, optionally the CRL; local: the self-signed document, and
+  only with `--allow-local`) and signs the measurement and TCB it read out
+  of it — never values typed on the command line. `tee.deployment_registration_file`
+  loads the result at boot and the enclave refuses to start if it does not
+  certify its own `enclave_pk` and `rm_digest`.
 - Wire: `SyncCommitment.deployment_registration`, carrying only what the
   commitment does not already state (measurement set, TCB, attester key,
   signature); the certified enclave key and manifest digest are the

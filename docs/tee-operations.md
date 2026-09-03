@@ -45,6 +45,7 @@ plaid {                      # or yapily / teller / mock
     platform = "local"       # "local" | "snp"
     sealing_key = "4f1c...e9"            # 32 random bytes as 64 hex chars; local only
     allow_insecure_sealing_key = false   # true only for development
+    # identity_request_file        = "/var/lib/bdp/identity-request.json"   # what `cli attester sign` verifies and signs
     # deployment_registration_file = "/etc/bdp/registration.hex"
   }
 }
@@ -55,6 +56,7 @@ plaid {                      # or yapily / teller / mock
 | `platform` | `local`: software enclave, keys HKDF-derived from `sealing_key`. `snp`: AMD SEV-SNP guest, key generated in the guest, `sealing_key` ignored. |
 | `sealing_key` | Root secret of the local profile. Generate with `openssl rand -hex 32`. The all-zero placeholder in every `default.conf` is **refused at startup** unless the next flag is set. |
 | `allow_insecure_sealing_key` | Accept the all-zero key. Only the mock provider ships with this on. A deployment with it set announces a world-known identity, and the runtime manifest tells every verifier so (`sealing_key_is_zero = true`). |
+| `identity_request_file` | Where the enclave writes its identity request at boot (JSON with the attestation document); `cli attester sign --identity-request` verifies and signs it (section 4.2). Absent: the request is only logged. |
 | `deployment_registration_file` | Hex file from `cli attester sign` (section 4). If present it must certify **this** enclave's key, measurement and manifest, or startup fails. |
 | `snp { … }` | SEV-SNP only (RFC-0009). `identity_cache_path` keeps the key across restarts; `peers`, `peer_listen_address`, `peer_measurements` share one key across instances; see section 1.3 and the appendix. |
 
@@ -395,28 +397,36 @@ cli attester keygen --out /secure/attester.seed
 #   Attester address: 0x5e4a…  (20 bytes)
 ```
 
-The attester address **is** the operator identity. The seed never goes on
-a server and never into an enclave; it signs registrations and nothing
-else. Losing it means a new operator identity; leaking it lets someone
-certify enclaves in your name.
+The attester address **is** the operator identity. The seed is the
+organisation's credential (RFC-0015): the BDP loads it to authenticate to
+the fingerprint committee, the submitter to L2, and this CLI to sign
+registrations. Losing it means a new operator identity; leaking it lets
+someone act in your name — but not certify an enclave of their own
+making, because a registration is only ever signed from a verified
+attestation document (4.2).
 
 ### 4.2 Sign a registration
 
-Take `enclave_public_key`, `measurement` and `rm_digest` from the identity
-request line of a running instance (section 1.2, step 4):
+Set `tee.identity_request_file` and the instance writes its identity
+request at boot: platform, enclave key, manifest digest, measurement, and
+the attestation document with its certificate chain. Sign from that file:
 
 ```sh
 cli attester sign \
   --key /secure/attester.seed \
-  --enclave-pk 3f9a… \
-  --measurement 8c1e… \
-  --rm-digest b02d… \
-  --tcb snp=21 --tcb microcode=209 \      # SNP only; record what the report says
+  --identity-request /var/lib/bdp/identity-request.json \
+  --amd-crl milan.crl \                    # SNP: also refuse a revoked chain
   --out registration.hex
 ```
 
-`--measurement` may be repeated to accept two measurements during a
-rolling upgrade (design §9.2). Inspect the result with
+The CLI **verifies the document before signing**: on SEV-SNP the chain to
+AMD's roots, the report signature, the identity binding of the enclave key
+and manifest digest, debug and migration off, and the CRL when passed; the
+measurement and TCB that go into the registration are read out of the
+verified report, never typed. A local-profile request is self-signed and
+certifies configuration, not hardware: signing it needs `--allow-local`
+and is for development. Pass `--also-measurement <hex>` to accept a second
+measurement during a rolling upgrade (design §9.2). Inspect the result with
 `cli attester show --registration registration.hex`; it decodes the
 payload and checks the signature.
 

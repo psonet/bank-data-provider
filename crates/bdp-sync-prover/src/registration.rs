@@ -314,8 +314,13 @@ impl DeploymentRegistration {
 
 // ── AttesterKey ──────────────────────────────────────────────────────────
 
-/// The operator's attester root key. Lives in operator custody, never in
-/// an enclave; used only to sign registrations.
+/// The organisation's attester key (RFC-0015): the credential every system
+/// that speaks for the SRA holds — the BDP included, for authenticating to
+/// the deduplication committee and L2 — and the key that signs deployment
+/// registrations. A registration is only as good as the attestation
+/// behind it: `cli attester sign` verifies the enclave's identity report
+/// before signing, so holding this key does not let a host certify an
+/// enclave key that no measured enclave produced.
 pub struct AttesterKey(SigningKey);
 
 impl fmt::Debug for AttesterKey {

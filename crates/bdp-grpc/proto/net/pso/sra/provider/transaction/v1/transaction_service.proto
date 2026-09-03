@@ -209,12 +209,11 @@ message BatchSeal {
   // L2 verifies this under an enclave key registered under the attester
   // that signed the transaction, spends `context` and `seal_id` once, and
   // checks the posting window. Nothing else.
-  bytes settle_sig = 7;
-
   // The submitter carries `commitment_root` and `sequence` to L2 with the
   // seal; L2 rebuilds the payload with them, its registered `rm_digest` and
   // its committee key.
-  //
+  bytes settle_sig = 7;
+
   // Which of the committee's signing epochs verified this batch; selects
   // the `fs_group_key` a verifier rebuilds the payload with. Signed through
   // the payload above.

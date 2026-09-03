@@ -26,7 +26,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use ark_bls12_381::{Bls12_381, Fq, G1Affine, G1Projective, G2Affine};
+use ark_bls12_381::{Bls12_381, G1Affine, G1Projective, G2Affine};
 use ark_ec::hashing::curve_maps::wb::WBMap;
 use ark_ec::hashing::map_to_curve_hasher::MapToCurveBasedHasher;
 use ark_ec::hashing::HashToCurve;
@@ -40,7 +40,7 @@ use tracing::{info, warn};
 use crate::prover::{SealInput, SealSource};
 
 /// Domain of the handle message.
-pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v1";
+pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v2";
 /// Default hash-to-curve domain separation tag for handle signatures; pinned
 /// with the committee's implementation.
 pub const DEFAULT_HANDLE_DST: &[u8] = b"BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_";
@@ -60,6 +60,10 @@ pub enum SealError {
     Committee(String),
     /// The batch spans currencies; no total until they are converted.
     MixedCurrencies,
+    /// A record's amount is malformed (`atto` not below 10^18) or the
+    /// batch total does not fit a u64; the enclave signs no total it did
+    /// not compute exactly.
+    InvalidAmount(String),
 }
 
 impl fmt::Display for SealError {
@@ -69,6 +73,7 @@ impl fmt::Display for SealError {
             Self::HandleInvalid(why) => write!(f, "committee handle does not verify: {why}"),
             Self::Committee(why) => write!(f, "committee: {why}"),
             Self::MixedCurrencies => f.write_str("claimed records span currencies; no total"),
+            Self::InvalidAmount(why) => write!(f, "amount: {why}"),
         }
     }
 }
@@ -86,8 +91,14 @@ pub fn seal_id(ctx: &[u8; 32], sequence: u64) -> [u8; 32] {
 }
 
 /// The bytes the committee signs for a handle.
-pub fn handle_message(attester: &[u8; 20], ctx: &[u8; 32], seal_id: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HANDLE_DOMAIN.len() + 20 + 32 + 4 + seal_id.len());
+pub fn handle_message(
+    attester: &[u8; 20],
+    ctx: &[u8; 32],
+    seal_id: &[u8],
+    fs_epoch: u32,
+    worldwide_day: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HANDLE_DOMAIN.len() + 20 + 32 + 4 + seal_id.len() + 12);
     out.extend_from_slice(HANDLE_DOMAIN);
     out.extend_from_slice(attester);
     out.extend_from_slice(ctx);
@@ -97,6 +108,11 @@ pub fn handle_message(attester: &[u8; 20], ctx: &[u8; 32], seal_id: &[u8]) -> Ve
             .to_le_bytes(),
     );
     out.extend_from_slice(seal_id);
+    // The committee signs the epoch it verified the batch in and the day it
+    // dated the batch to: the enclave then certifies a day the committee
+    // stated, not one an untrusted host put in the response (stack review).
+    out.extend_from_slice(&fs_epoch.to_le_bytes());
+    out.extend_from_slice(&worldwide_day.to_le_bytes());
     out
 }
 
@@ -133,14 +149,25 @@ pub fn verify_handle(
     group_key: &[u8],
     dst: &[u8],
 ) -> Result<(), SealError> {
-    let pk = G2Affine::deserialize_compressed(group_key)
-        .map_err(|e| SealError::HandleInvalid(format!("group key: {e}")))?;
+    let pk = decode_group_key(group_key).map_err(SealError::HandleInvalid)?;
+    if handle.signature.len() != 48 {
+        return Err(SealError::HandleInvalid(format!(
+            "signature is {} bytes, a compressed G1 point is 48",
+            handle.signature.len()
+        )));
+    }
     let sig = G1Affine::deserialize_compressed(handle.signature.as_slice())
         .map_err(|e| SealError::HandleInvalid(format!("signature: {e}")))?;
-    if sig.is_zero() || pk.is_zero() {
+    if sig.is_zero() {
         return Err(SealError::HandleInvalid("identity element".into()));
     }
-    let msg = handle_message(&handle.attester, &handle.ctx, &handle.seal_id);
+    let msg = handle_message(
+        &handle.attester,
+        &handle.ctx,
+        &handle.seal_id,
+        handle.fs_epoch,
+        handle.worldwide_day,
+    );
     let h = hash_to_g1(&msg, dst)?;
     // e(sig, G2) == e(H(msg), pk)
     let lhs = Bls12_381::pairing(sig, G2Affine::generator());
@@ -152,6 +179,22 @@ pub fn verify_handle(
             "pairing check failed: not this committee's signature over this handle".into(),
         ))
     }
+}
+
+/// A committee public key: exactly 96 bytes, a valid compressed G2 point in
+/// the prime-order subgroup, not the identity.
+fn decode_group_key(bytes: &[u8]) -> Result<G2Affine, String> {
+    if bytes.len() != 96 {
+        return Err(format!(
+            "group key is {} bytes, a compressed G2 point is 96",
+            bytes.len()
+        ));
+    }
+    let pk = G2Affine::deserialize_compressed(bytes).map_err(|e| format!("group key: {e}"))?;
+    if pk.is_zero() {
+        return Err("group key is the identity element".into());
+    }
+    Ok(pk)
 }
 
 /// The deduplication committee a deployment seals against: its identity,
@@ -175,16 +218,28 @@ impl fmt::Debug for CommitteeKeys {
 }
 
 impl CommitteeKeys {
+    /// Validates every key at construction (AR-2): a mistyped key would
+    /// otherwise be pinned into the manifest, disclosed and registered, and
+    /// found wanting only at the first seal.
     pub fn new(
         id: impl Into<String>,
         group_keys: BTreeMap<u32, Vec<u8>>,
         dst: Option<Vec<u8>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, SealError> {
+        if group_keys.is_empty() {
+            return Err(SealError::HandleInvalid(
+                "a committee needs at least one signing-epoch key".into(),
+            ));
+        }
+        for (epoch, key) in &group_keys {
+            decode_group_key(key)
+                .map_err(|e| SealError::HandleInvalid(format!("epoch {epoch}: {e}")))?;
+        }
+        Ok(Self {
             id: id.into(),
             group_keys,
             dst: dst.unwrap_or_else(|| DEFAULT_HANDLE_DST.to_vec()),
-        }
+        })
     }
 
     pub fn group_key(&self, epoch: u32) -> Option<&[u8]> {
@@ -280,6 +335,9 @@ pub struct ClaimedBatch {
     pub currency: Option<u16>,
     pub units: u64,
     pub atto: u64,
+    /// Why the batch cannot be totalled exactly (a malformed amount, an
+    /// overflow); such a batch is never sealed.
+    pub invalid: Option<String>,
 }
 
 /// [`SealSource`] over the committee: derives the seal id, proposes, verifies
@@ -309,6 +367,11 @@ impl CommitteeSealSource {
         batch: &ClaimedBatch,
         sequence: u64,
     ) -> Result<Option<SealInput>, SealError> {
+        // The enclave certifies a total only over records whose amounts it
+        // could add exactly.
+        if let Some(reason) = &batch.invalid {
+            return Err(SealError::InvalidAmount(reason.clone()));
+        }
         let Some(currency) = batch.currency else {
             return Err(SealError::MixedCurrencies);
         };
@@ -350,23 +413,48 @@ impl SealSource for CommitteeSealSource {
         &'a self,
         claimed: &'a [ClaimedBatch],
         sequence: u64,
-    ) -> Pin<Box<dyn Future<Output = Vec<SealInput>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Vec<SealAttempt>> + Send + 'a>> {
         Box::pin(async move {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(claimed.len());
             for batch in claimed {
-                match self.seal_one(batch, sequence).await {
-                    Ok(Some(input)) => out.push(input),
-                    Ok(None) => {}
-                    Err(e) => warn!(
+                let result = self.seal_one(batch, sequence).await;
+                if let Err(e) = &result {
+                    warn!(
                         ctx = %hex_short(&batch.ctx),
                         count = batch.count,
                         error = %e,
                         "batch not sealed"
-                    ),
+                    );
                 }
+                out.push(SealAttempt {
+                    ctx: batch.ctx,
+                    result,
+                });
             }
             out
         })
+    }
+}
+
+/// One claimed batch's seal outcome: the facts to sign, nothing (the
+/// committee does not seal it, or does not serve seals yet), or why not.
+pub struct SealAttempt {
+    pub ctx: [u8; 32],
+    pub result: Result<Option<SealInput>, SealError>,
+}
+
+impl SealAttempt {
+    /// A label for the `prover_seals` metric.
+    pub fn outcome(&self) -> &'static str {
+        match &self.result {
+            Ok(Some(_)) => "sealed",
+            Ok(None) => "not_served",
+            Err(SealError::MixedCurrencies) => "mixed_currencies",
+            Err(SealError::InvalidAmount(_)) => "invalid_amount",
+            Err(SealError::HandleInvalid(_)) => "handle_invalid",
+            Err(SealError::UnknownEpoch(_)) => "unknown_epoch",
+            Err(SealError::Committee(_)) => "committee_error",
+        }
     }
 }
 
@@ -387,14 +475,33 @@ pub fn tally_claimed(
             currency: Some(currency),
             units: 0,
             atto: 0,
+            invalid: None,
         });
         entry.count += 1;
         if entry.currency != Some(currency) {
             entry.currency = None;
         }
-        let atto_sum = entry.atto + atto;
-        entry.units = entry.units + units + atto_sum / ATTO;
-        entry.atto = atto_sum % ATTO;
+        if entry.invalid.is_some() {
+            continue;
+        }
+        // Exact or not at all: an amount field out of range, or a total that
+        // does not fit, marks the batch unsealable rather than wrapping.
+        if atto >= ATTO {
+            entry.invalid = Some(format!("record atto {atto} is not below 10^18"));
+            continue;
+        }
+        let atto_sum = entry.atto + atto; // both below 10^18: no overflow
+        let total = entry
+            .units
+            .checked_add(units)
+            .and_then(|u| u.checked_add(atto_sum / ATTO));
+        match total {
+            Some(units) => {
+                entry.units = units;
+                entry.atto = atto_sum % ATTO;
+            }
+            None => entry.invalid = Some("batch total exceeds u64 units".to_string()),
+        }
     }
     by_ctx.into_values().collect()
 }
@@ -449,6 +556,7 @@ pub mod stand_in {
                 [(self.epoch, self.group_key())].into_iter().collect(),
                 Some(self.dst.clone()),
             )
+            .expect("a stand-in key is a valid G2 point")
         }
 
         pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
@@ -469,6 +577,8 @@ pub mod stand_in {
                     &request.attester,
                     &request.ctx,
                     &request.seal_id,
+                    self.epoch,
+                    self.worldwide_day,
                 )),
                 worldwide_day: self.worldwide_day,
             }
@@ -485,10 +595,6 @@ pub mod stand_in {
         }
     }
 }
-
-// Keep Fq in scope for the field hasher's base field type.
-#[allow(dead_code)]
-type BaseField = Fq;
 
 #[cfg(test)]
 mod tests {
@@ -507,12 +613,14 @@ mod tests {
         h.update(5u64.to_le_bytes());
         assert_eq!(id, <[u8; 32]>::from(h.finalize()));
         assert_ne!(id, seal_id(&ctx, 6));
-        let msg = handle_message(&ATTESTER, &ctx, &id);
-        assert_eq!(&msg[..16], b"bdp-fs-handle-v1");
+        let msg = handle_message(&ATTESTER, &ctx, &id, 9, 20_331);
+        assert_eq!(&msg[..16], b"bdp-fs-handle-v2");
         assert_eq!(&msg[16..36], &ATTESTER);
         assert_eq!(&msg[36..68], &ctx);
         assert_eq!(&msg[68..72], &32u32.to_le_bytes());
-        assert_eq!(&msg[72..], &id);
+        assert_eq!(&msg[72..104], &id);
+        assert_eq!(&msg[104..108], &9u32.to_le_bytes());
+        assert_eq!(&msg[108..], &20_331u64.to_le_bytes());
     }
 
     #[test]
@@ -534,8 +642,36 @@ mod tests {
         let mut tampered = handle.clone();
         tampered.ctx[0] ^= 1;
         assert!(verify_handle(&tampered, &committee.group_key(), DEFAULT_HANDLE_DST).is_err());
+        // The day and the epoch are covered: a host that edits the response
+        // breaks the committee's signature.
+        let mut other_day = handle.clone();
+        other_day.worldwide_day += 1;
+        assert!(verify_handle(&other_day, &committee.group_key(), DEFAULT_HANDLE_DST).is_err());
+        let mut other_epoch = handle.clone();
+        other_epoch.fs_epoch += 1;
+        assert!(verify_handle(&other_epoch, &committee.group_key(), DEFAULT_HANDLE_DST).is_err());
+        let mut other_attester = handle.clone();
+        other_attester.attester[0] ^= 1;
+        assert!(
+            verify_handle(&other_attester, &committee.group_key(), DEFAULT_HANDLE_DST).is_err()
+        );
+        let mut other_id = handle.clone();
+        other_id.seal_id[0] ^= 1;
+        assert!(verify_handle(&other_id, &committee.group_key(), DEFAULT_HANDLE_DST).is_err());
+        let mut bad_sig = handle.clone();
+        bad_sig.signature[5] ^= 1;
+        assert!(verify_handle(&bad_sig, &committee.group_key(), DEFAULT_HANDLE_DST).is_err());
+        let mut short_sig = handle.clone();
+        short_sig.signature.pop();
+        assert!(verify_handle(&short_sig, &committee.group_key(), DEFAULT_HANDLE_DST).is_err());
         assert!(verify_handle(&handle, &committee.group_key(), b"other-dst").is_err());
         assert!(verify_handle(&handle, &[0u8; 10], DEFAULT_HANDLE_DST).is_err());
+        // Keys are validated when the committee is configured, not at the
+        // first seal.
+        assert!(
+            CommitteeKeys::new("x", [(1u32, vec![0u8; 10])].into_iter().collect(), None).is_err()
+        );
+        assert!(CommitteeKeys::new("x", BTreeMap::new(), None).is_err());
     }
 
     #[test]
@@ -569,6 +705,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_tally_refuses_to_wrap_or_accept_malformed_amounts() {
+        const ATTO: u64 = 1_000_000_000_000_000_000;
+        let over = tally_claimed([([3u8; 32], 826, u64::MAX, 0), ([3u8; 32], 826, 1, 0)]);
+        assert!(over[0].invalid.as_deref().unwrap().contains("exceeds"));
+        let bad_atto = tally_claimed([([4u8; 32], 826, 1, ATTO)]);
+        assert!(bad_atto[0].invalid.as_deref().unwrap().contains("10^18"));
+        // A bad batch is reported as such by the seal source, not sealed.
+        let committee = Arc::new(StandInCommittee::new(3, 9));
+        let source = CommitteeSealSource::new(Arc::new(committee.keys()), committee, ATTESTER);
+        let attempts = source.seals_for(&over, 1).await;
+        assert!(matches!(
+            attempts[0].result,
+            Err(SealError::InvalidAmount(_))
+        ));
+        assert_eq!(attempts[0].outcome(), "invalid_amount");
+    }
+
+    #[tokio::test]
     async fn test_seal_source_verifies_then_hands_over_the_facts() {
         let committee = Arc::new(StandInCommittee::new(3, 9));
         let keys = Arc::new(committee.keys());
@@ -578,10 +732,16 @@ mod tests {
             ([0xC8; 32], 826, 1, 0),
             ([0xC8; 32], 978, 1, 0),
         ]);
-        let seals = source.seals_for(&claimed, 4).await;
-        // The mixed-currency batch is not sealed; the other is.
+        let attempts = source.seals_for(&claimed, 4).await;
+        // The mixed-currency batch is not sealed, and says so; the other is.
+        assert_eq!(attempts.len(), 2);
+        let seals: Vec<&SealInput> = attempts
+            .iter()
+            .filter_map(|a| a.result.as_ref().ok().and_then(|o| o.as_ref()))
+            .collect();
         assert_eq!(seals.len(), 1);
-        let s = &seals[0];
+        assert!(attempts.iter().any(|a| a.outcome() == "mixed_currencies"));
+        let s = seals[0];
         assert_eq!(s.context, [0xC7; 32]);
         assert_eq!(s.seal_id, seal_id(&[0xC7; 32], 4).to_vec());
         assert_eq!(s.fs_epoch, 9);
@@ -591,20 +751,37 @@ mod tests {
             (826, 42, 0, 20_331)
         );
 
+        let sealed = |attempts: Vec<SealAttempt>| {
+            attempts
+                .iter()
+                .filter(|a| matches!(a.result, Ok(Some(_))))
+                .count()
+        };
         // A committee whose key is not the pinned one seals nothing.
         let wrong = Arc::new(StandInCommittee::new(4, 9));
         let source = CommitteeSealSource::new(keys, wrong, ATTESTER);
-        assert!(source.seals_for(&claimed, 4).await.is_empty());
+        let attempts = source.seals_for(&claimed, 4).await;
+        assert!(attempts.iter().any(|a| a.outcome() == "handle_invalid"));
+        assert_eq!(sealed(attempts), 0);
         // An epoch the deployment has no key for seals nothing.
         let unknown_epoch = Arc::new(StandInCommittee::new(3, 10));
         let source = CommitteeSealSource::new(Arc::new(committee.keys()), unknown_epoch, ATTESTER);
-        assert!(source.seals_for(&claimed, 4).await.is_empty());
+        let attempts = source.seals_for(&claimed, 4).await;
+        assert!(attempts.iter().any(|a| a.outcome() == "unknown_epoch"));
+        assert_eq!(sealed(attempts), 0);
         // Not served yet: nothing, no error.
         let source = CommitteeSealSource::new(
             Arc::new(committee.keys()),
             Arc::new(NotServedYet::new(ATTESTER)),
             ATTESTER,
         );
-        assert!(source.seals_for(&claimed, 4).await.is_empty());
+        let attempts = source.seals_for(&claimed, 4).await;
+        // The single-currency batch is not served; the mixed one is refused
+        // before the committee is asked.
+        assert!(attempts
+            .iter()
+            .all(|a| matches!(a.outcome(), "not_served" | "mixed_currencies")));
+        assert!(attempts.iter().any(|a| a.outcome() == "not_served"));
+        assert_eq!(sealed(attempts), 0);
     }
 }

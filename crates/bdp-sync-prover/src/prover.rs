@@ -80,7 +80,9 @@ pub trait SealSource: Send + Sync {
         &'a self,
         claimed: &'a [crate::seal::ClaimedBatch],
         sequence: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SealInput>> + Send + 'a>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Vec<crate::seal::SealAttempt>> + Send + 'a>,
+    >;
 }
 
 pub struct TransactionSyncProver<B, E> {
@@ -106,6 +108,15 @@ impl<B, E> TransactionSyncProver<B, E> {
     }
 
     /// Sign a `BatchSeal` for every batch `source` reports sealed (RFC-0015).
+    /// [`Self::with_seal_source`] when a committee is configured; a
+    /// deployment without one seals nothing and installs no source.
+    pub fn with_optional_seal_source(self, source: Option<Arc<dyn SealSource>>) -> Self {
+        match source {
+            Some(s) => self.with_seal_source(s),
+            None => self,
+        }
+    }
+
     pub fn with_seal_source(mut self, source: Arc<dyn SealSource>) -> Self {
         self.seal_source = Some(source);
         self
@@ -226,12 +237,27 @@ where
 
                 // RFC-0015: sign a seal for every batch the seal source
                 // hands back (none until the committee serves seals).
+                //
+                // `signed_changes` is every change of this sync, not of this
+                // page: the commitment stage below this one holds inner pages
+                // back and releases them all with `Finished` (RFC-0010's
+                // three-pass proving), so the tally covers the whole sync.
                 let mut seals = Vec::new();
                 if let Some(source) = &self.seal_source {
                     let claimed = crate::seal::tally_claimed(
                         signed_changes.iter().filter_map(|c| c.change.claimed()),
                     );
-                    for input in source.seals_for(&claimed, summary.sequence).await {
+                    let attempts = source.seals_for(&claimed, summary.sequence).await;
+                    for attempt in &attempts {
+                        self.metrics
+                            .prover_seals_total
+                            .get_or_create(&OutcomeLabel {
+                                outcome: attempt.outcome().to_string(),
+                            })
+                            .inc();
+                    }
+                    let inputs = attempts.into_iter().filter_map(|a| a.result.ok().flatten());
+                    for input in inputs {
                         let payload = SettlementPayload {
                             context: &input.context,
                             seal_id: &input.seal_id,
@@ -523,18 +549,22 @@ mod tests {
                 &'a self,
                 _claimed: &'a [crate::seal::ClaimedBatch],
                 _sequence: u64,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SealInput>> + Send + 'a>>
-            {
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Vec<crate::seal::SealAttempt>> + Send + 'a>,
+            > {
                 Box::pin(async {
-                    vec![SealInput {
-                        context: [0xC7; 32],
-                        seal_id: vec![1, 2, 3],
-                        fs_epoch: 7,
-                        fs_group_key: vec![0xAA; 96],
-                        currency: 826,
-                        units: 42,
-                        atto: 0,
-                        worldwide_day: 20_331,
+                    vec![crate::seal::SealAttempt {
+                        ctx: [0xC7; 32],
+                        result: Ok(Some(SealInput {
+                            context: [0xC7; 32],
+                            seal_id: vec![1, 2, 3],
+                            fs_epoch: 7,
+                            fs_group_key: vec![0xAA; 96],
+                            currency: 826,
+                            units: 42,
+                            atto: 0,
+                            worldwide_day: 20_331,
+                        })),
                     }]
                 })
             }

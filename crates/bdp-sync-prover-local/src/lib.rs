@@ -121,6 +121,24 @@ pub enum LocalEnclaveError {
 /// registration for another key, measurement or manifest is a startup
 /// failure: serving under a stale certificate would be the silent
 /// re-genesis of design threat A7.
+/// Write the enclave's identity request to `tee.identity_request_file`, if
+/// configured, for `cli attester sign --identity-request` (RFC-0008 stage 5
+/// as revised by the stack review: the signer verifies the document).
+pub fn write_identity_request(
+    config: &TeeConfig,
+    enclave: &dyn EnclaveOperations,
+) -> Result<Option<String>, LocalEnclaveError> {
+    let Some(path) = &config.identity_request_file else {
+        return Ok(None);
+    };
+    let request = bdp_sync_prover::IdentityRequest::from_enclave(enclave);
+    std::fs::write(path, request.to_json()).map_err(|e| LocalEnclaveError::RegistrationFile {
+        path: path.clone(),
+        reason: format!("writing the identity request: {e}"),
+    })?;
+    Ok(Some(path.clone()))
+}
+
 pub fn install_configured_registration(
     config: &TeeConfig,
     enclave: &dyn EnclaveOperations,

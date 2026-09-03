@@ -66,7 +66,7 @@ impl std::fmt::Display for EnclaveType {
 /// Profile-neutral: SEV-SNP reports `bootloader`, `tee`, `snp`, `microcode`;
 /// TDX would report its module and SEAM SVNs. Verifier policies set a
 /// floor per named component (design §4.3).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TcbComponent {
     /// Component name, e.g. `"microcode"`.
     pub name: String,
@@ -193,4 +193,64 @@ pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync>
     /// deployment is registered (design §2.2). `None` for an unregistered
     /// deployment; verifiers decide whether that is acceptable.
     pub deployment_registration: Option<DeploymentRegistration>,
+}
+
+// ── IdentityRequest ──────────────────────────────────────────────────────
+
+/// What an enclave writes at boot for the operator to sign a registration
+/// from (`tee.identity_request_file`; `cli attester sign --identity-request`).
+///
+/// It carries the whole attestation document, not just the values the
+/// registration covers: the signer verifies the report binds this
+/// `enclave_public_key` and `rm_digest` and reads the measurement out of
+/// the verified document before it signs anything (stack review, decision
+/// 3: a registration is backed by a verified attestation, not by the
+/// attester's word alone).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IdentityRequest {
+    /// `local` or `snp`.
+    pub platform: String,
+    pub enclave_type_id: String,
+    pub enclave_type_version: String,
+    /// Hex.
+    pub enclave_public_key: String,
+    /// Hex.
+    pub rm_digest: String,
+    /// Hex, as the enclave read it; the signer re-derives it.
+    pub measurement: String,
+    /// The attestation document, hex.
+    pub report: String,
+    /// DER certificates, hex, leaf first (SNP only).
+    pub cert_chain: Vec<String>,
+    /// TCB components as the report states them (SNP only).
+    pub platform_tcb: Vec<TcbComponent>,
+}
+
+impl IdentityRequest {
+    pub fn from_enclave(enclave: &dyn crate::enclave::EnclaveOperations) -> Self {
+        let report = enclave.identity_report();
+        Self {
+            platform: match report.platform {
+                TeePlatform::Local => "local".to_string(),
+                TeePlatform::AmdSevSnp => "snp".to_string(),
+                other => format!("{other:?}").to_lowercase(),
+            },
+            enclave_type_id: report.enclave_type.id.clone(),
+            enclave_type_version: report.enclave_type.version.clone(),
+            enclave_public_key: hex::encode(enclave.public_key()),
+            rm_digest: hex::encode(enclave.rm_digest()),
+            measurement: hex::encode(&report.measurement),
+            report: hex::encode(&report.report),
+            cert_chain: report.cert_chain.iter().map(hex::encode).collect(),
+            platform_tcb: report.platform_tcb.clone(),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("identity request serializes")
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
 }

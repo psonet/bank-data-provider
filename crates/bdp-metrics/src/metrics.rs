@@ -109,6 +109,10 @@ pub struct Metrics {
     pub prover_attestations_total: Family<OutcomeLabel, Counter>,
     /// Attestation report generation time (seconds)
     pub prover_attestation_duration_seconds: Histogram,
+    /// Batch seal outcomes per claimed batch (RFC-0015): `sealed`,
+    /// `not_served`, `mixed_currencies`, `overflow`, `handle_invalid`,
+    /// `unknown_epoch`, `committee_error`, `tally_error`.
+    pub prover_seals_total: Family<OutcomeLabel, Counter>,
 
     // ── Fingerprint Stage ───────────────────────────────────────────────
     /// Page-level fingerprinting outcomes: `ok`, or the failure's label.
@@ -268,6 +272,13 @@ impl Metrics {
             "prover_attestations",
             "Attestation report outcomes",
             prover_attestations_total.clone(),
+        );
+
+        let prover_seals_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "prover_seals",
+            "Batch seal outcomes per claimed batch (RFC-0015)",
+            prover_seals_total.clone(),
         );
 
         let prover_attestation_duration_seconds =
@@ -468,6 +479,7 @@ impl Metrics {
             prover_signatures_total,
             prover_signature_duration_seconds,
             prover_attestations_total,
+            prover_seals_total,
             prover_attestation_duration_seconds,
             fingerprint_pages_total,
             fingerprint_records_total,

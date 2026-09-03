@@ -47,8 +47,8 @@ pub mod verification;
 
 // Re-export the main types at crate root.
 pub use attestation::{
-    AttestationReport, AttestedBatchCommitment, BatchSeal, EnclaveType, PolicyFlags, TcbComponent,
-    TeePlatform,
+    AttestationReport, AttestedBatchCommitment, BatchSeal, EnclaveType, IdentityRequest,
+    PolicyFlags, TcbComponent, TeePlatform,
 };
 pub use enclave::{EnclaveError, EnclaveOperations};
 pub use identity::{

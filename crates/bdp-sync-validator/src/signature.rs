@@ -735,9 +735,14 @@ mod tests {
         let attester = [0xA7; 20];
         let source = CommitteeSealSource::new(keys.clone(), committee.clone(), attester);
         let claimed = tally_claimed([([0xC7; 32], 826, 42, 5), ([0xC7; 32], 826, 8, 7)]);
-        let seals = source.seals_for(&claimed, 2).await;
-        assert_eq!(seals.len(), 1);
-        let input = &seals[0];
+        let attempts = source.seals_for(&claimed, 2).await;
+        assert_eq!(attempts.len(), 1);
+        let input = attempts[0]
+            .result
+            .as_ref()
+            .expect("sealed")
+            .as_ref()
+            .expect("served");
 
         let manifest = bdp_sync_prover::RuntimeManifest {
             provider: "teller".into(),
