@@ -153,7 +153,10 @@ reviewer can run to see the stage working.
 
 - `RuntimeManifest` in `bdp-sync-prover` with the exact field set of
   design §4.5 and a canonical, versioned, length-prefixed byte encoding;
-  `rm_digest = SHA-256(canonical(RM))`.
+  `rm_digest = SHA-256(canonical(RM))`. Later RFCs appended fields under
+  new schema versions: `peer_measurements` (2, RFC-0009), `srs_digest`
+  (3, RFC-0010), `fs_committee` (4, RFC-0015), `jurisdiction` and
+  `upstream_pins` (5, RFC-0016).
 - Each provider binary assembles its manifest at boot from its resolved
   config (provider, build profile, effective base URL, provider
   environment, bank identifier scheme, credential id, zero-key flag) and

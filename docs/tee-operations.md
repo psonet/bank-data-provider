@@ -161,18 +161,22 @@ cli --addr host:8080 transaction load --consent C --account A --start -7d --end 
 
 The `--- Verification ---` block prints one line per check: per-change
 signatures, manifest and source policy (including the `peer admission`
-list when the instance distributes its key), commitment signature,
-attestation (with the measurement read out of the verified document),
-registration, enclave key. The `--- Sync Commitment ---` block above it
+list when the instance distributes its key and the `upstream pins` line,
+section 10), commitment signature, attestation (with the measurement read
+out of the verified document; on SNP also the `Chip id` and `Revocation`
+lines, on the local profile the `Local key` line), registration, enclave
+key. The `--- Sync Commitment ---` block above it
 shows the roots, the account's commitment `Sequence` (section 8), the SRS
 the prover disclosed and, when it is the one the CLI loaded (`--srs`,
 section 7), whether every change's proof opens the root (the `PRF`
 column) and how many `ADDED` changes proved their key absent before.
 Pass `--after <sequence>:<root>` from the previous run to check
-`Continuity`, and `--registry <file>` (section 5.1) instead of repeating
-the policy flags. Add `--require-production` to turn all of it into a gate
-(exit code 1 on any rejection); against the mock provider that gate fails
-by design (`provider is mock`, `all-zero sealing key`, development SRS).
+`Continuity`, `--registry <file>` (section 5.1) instead of repeating the
+policy flags, and `--amd-crl <file>` (section 10) for a SEV-SNP stream.
+Add `--require-production` to turn all of it into a gate (exit code 1 on
+any rejection); against the mock provider that gate fails by design
+(`provider is mock`, `all-zero sealing key`, development SRS, no
+jurisdiction rule for `mock`, no upstream pinned).
 
 ---
 
@@ -466,8 +470,14 @@ Verification order, as the CLI does it and as a consumer should:
    enclave_pk, rm_digest, policy)` pins the ARK to AMD's roots, verifies
    VCEK → ASK → ARK and the report signature, checks the binding, and
    applies the policy (accepted measurements, TCB floors, debug and
-   migration off). Both return the **measurement read from the verified
-   document**; never trust a measurement from anywhere else.
+   migration off). With `verify_snp_attestation_with_crls` the AMD CRL
+   whose issuer is the chain's ARK is verified under the ARK and consulted
+   for the ASK and ARK serials, and the report's `CHIP_ID` is checked
+   against the verifier's `revoked_chip_ids` (RFC-0016, section 10); the
+   production policy refuses a chain it could not check. Both return the
+   **measurement read from the verified document**; never trust a
+   measurement from anywhere else. A local document's summary also names
+   the P-384 key that signed it, which `local_attestation_keys` pins.
 3. **Per-change signatures.** For each `TransactionChange`,
    `verify_change_signature(consent_id, account_id, ChangeFields {
    change_type, id_hash, content_hash, prev_proof, curr_proof },
@@ -499,7 +509,10 @@ Verification order, as the CLI does it and as a consumer should:
 6. **Source policy.** `SourcePolicy::production().evaluate(manifest)`:
    provider is not `mock`, release build, production host and environment
    for the provider, non-zero sealing key, not the development SRS
-   (`forbid_dev_srs`; `accepted_srs_digests` pins the SRS further).
+   (`forbid_dev_srs`; `accepted_srs_digests` pins the SRS further), a
+   committee pinned, the bank-identifier scheme fits the disclosed
+   `jurisdiction`, and the upstream pinned to a CA
+   (`accepted_upstream_pins` lists which, per provider; RFC-0016).
 7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
    for the account and require the next commitment to carry
    `sequence + 1` with that root as its `prev_commitment_root`
@@ -509,8 +522,10 @@ Verification order, as the CLI does it and as a consumer should:
    accept.
 
 Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
-be cached per `(enclave_public_key, rm_digest)`; steps 3, 4, 4b and 7 run
-per payload. The library is `bdp-sync-validator`; the C FFI exposes
+be cached per `(enclave_public_key, rm_digest)`, for as long as the CRL
+consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload.
+The measurements step 2 accepts should come from a release fragment the
+devlab key signed (section 10), not from a file someone handed you. The library is `bdp-sync-validator`; the C FFI exposes
 `bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
 `bdp_verify_proof` for non-Rust consumers.
 

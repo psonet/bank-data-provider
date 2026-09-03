@@ -684,6 +684,13 @@ async fn run_server<CS, SS, SSS>(
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
         peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
         srs_digest, // from install_srs_from_spec(&config.commitment.srs).await
+        fs_committee, // CommitteeKeys::pin() of fingerprint.committee, or zeros (RFC-0015)
+        // RFC-0016: the jurisdiction the provider serves (the production
+        // policy requires bank_identifier_scheme to fit it) and the digests
+        // of the CA bundle in `upstream_ca_file`; build the HTTP client with
+        // the same bundle (`tls_certs_only`) so the pins mean something.
+        jurisdiction: config.jurisdiction.clone(),
+        upstream_pins, // upstream_pins_from_pem(&ca_pem), or empty for the platform store
     };
     // RFC-0012: the commitment stage takes `SyncHeadStoreKv` over the
     // `sync_heads` namespace and a lease duration, and serializes syncs
@@ -765,6 +772,10 @@ async fn run_server<CS, SSS>(
         credential_id: config.public_client_id.clone(), // never a secret
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
         peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
+        srs_digest,
+        fs_committee,
+        jurisdiction: config.jurisdiction.clone(), // RFC-0016
+        upstream_pins,                             // RFC-0016
     };
     let enclave = Arc::new(LocalEnclave::from_config(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
@@ -1052,6 +1063,8 @@ responsible for producing correct Added/Modified/Removed items.
 - [ ] Server binary wiring with `NamespaceConfig` + `ConsentStoreKv` / `CommitmentStoreKv`:
   - Path A: additionally requires `SnapshotStoreKv` + `TransactionSyncAdapter` wrapping the integration
   - Path B: integration passed directly to `TransactionSyncCommitment` (no `SnapshotStoreKv`, no `TransactionSyncAdapter`)
+- [ ] Runtime manifest assembled from the resolved config (RFC-0008 §4.5), including `jurisdiction` and `upstream_pins` (RFC-0016)
+- [ ] `upstream_ca_file` honoured by the HTTP client (`reqwest` `tls_certs_only` over the same bundle the manifest discloses) and a production `SourcePolicy` entry for the provider's host, environment and jurisdiction → scheme pair
 - [ ] Unit tests for domain mapping
 - [ ] Integration tests with mocked HTTP API
 - [ ] End-to-end consent flow test

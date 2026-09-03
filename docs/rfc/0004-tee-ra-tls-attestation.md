@@ -21,11 +21,11 @@ The following parts of this RFC are implemented:
 
 Not yet implemented:
 
-- ⬜ Sealed KV storage (`SealedKvStore` wrapper, `seal`/`unseal` on `EnclaveOperations`)
-- ⬜ Certificate pinning configuration (embedded CA certs in binary)
-- ⬜ Production TEE backends (Intel TDX, AWS Nitro, AMD SEV-SNP)
+- ✅ Sealed consent storage — as the store envelope with epoch keys (RFC-0010, RFC-0014), not a `SealedKvStore` wrapper
+- ✅ Certificate pinning — `<provider>.upstream_ca_file` makes the client trust only that CA bundle and the manifest discloses its digests (`upstream_pins`, RFC-0016); the CA is configured, not embedded
+- ✅ AMD SEV-SNP backend (RFC-0008, RFC-0009, RFC-0013); ⬜ Intel TDX, AWS Nitro
 - ✅ Client-side attestation verification library (`bdp-sync-validator`)
-- ⬜ Reproducible build pipeline
+- ⬜ Reproducible build pipeline — measurements are published and devlab-signed per release (RFC-0013, RFC-0016); the build is not yet reproducible by others
 
 > **Superseded in part by [RFC-0008](0008-tee-attestation-plane.md)**,
 > which hardens the enclave identity (zero-key refusal), replaces the
@@ -1308,7 +1308,7 @@ cadence.
 9. ~~**`EnclaveVerifierRegistry`**~~ — ✅ Multi-enclave verification dispatch keyed by `(TeePlatform, enclave_type_id)`.
 10. ~~**gRPC mapping**~~ — ✅ `TransactionChange` includes `signature`; `SyncCommitment` includes attestation, `enclave_public_key`, `sync_timestamp`.
 11. **`SealedKvStore`** — enclave-side seal/unseal wrapper over `KvStore`.
-12. **Certificate pinning** — embed provider CA cert, configure `reqwest` client.
+12. ~~**Certificate pinning**~~ — ✅ RFC-0016: `upstream_ca_file` per provider, `reqwest` trusts only that bundle, digests disclosed in the runtime manifest.
 13. **Verification library** — client-side attestation + per-change signature
     verification. Include `verify_signed_change()` for independent single-change
     verification by the transaction processor.

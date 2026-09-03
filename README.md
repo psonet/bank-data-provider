@@ -309,9 +309,17 @@ Each `TransactionChange` is independently verifiable. The client can:
    `--after <seq>:<root>`). Anything else is a fork or a rollback, now
    visible rather than silent.
 6. **Carry the policy as a document** -- trusted attesters, accepted
-   measurements, TCB floors and SRS digests live in a verifier registry
-   file (RFC-0013; `--registry`, `VerifierRegistry::load`), and each
-   release publishes its measurements as a fragment of that format.
+   measurements, TCB floors, SRS digests, accepted upstream CAs, release
+   signers, AMD CRLs and revoked chip ids live in a verifier registry
+   file (RFC-0013, RFC-0016; `--registry`, `VerifierRegistry::load`).
+   Each release publishes its measurements as a fragment of that format,
+   signed by the devlab release key; a verifier that lists the key counts
+   measurements only from signed fragments.
+7. **Know what the manifest says about the source** -- the runtime
+   manifest discloses the deployment's jurisdiction and the digests of
+   the CA bundle its upstream client trusts exclusively (RFC-0016); the
+   production policy requires the bank-identifier scheme to fit the
+   jurisdiction and the upstream to be pinned to a CA the verifier lists.
 5. **Replay and audit** -- recompute the tree by replaying all changes
    and confirm the final root matches `commitment_root`.
 
@@ -497,6 +505,14 @@ cargo run -p cli -- transaction load \
     --consent <CONSENT_ID> \
     --account <ACCOUNT_ID> \
     --start -90d --end now
+
+# Verify against a reviewed policy and the release's signed measurements
+# (RFC-0013, RFC-0016); add --amd-crl for a SEV-SNP deployment:
+cargo run -p cli -- transaction load \
+    --consent <CONSENT_ID> --account <ACCOUNT_ID> --start -90d --end now \
+    --registry deploy/verifier/registry.example.json \
+    --registry attestation-registry-<version>.json \
+    --amd-crl milan.crl --require-production
 
 # For Yapily UK consents, extend the reconfirmation deadline:
 cargo run -p cli -- consent extend --consent <CONSENT_ID>

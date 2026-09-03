@@ -215,15 +215,20 @@ All intra-deployment BDP channels (BDP↔BDP: roster ops, OPRF partial evals, go
 | `bank_identifier_scheme` (effective) | Yapily/Teller field; Plaid derived from `jurisdiction` | Changes the canonical fingerprint preimage; **must match the fingerprint committee's `financial_institution_id_schemes` (§2.1) or one institution splits across dedup buckets.** Doubly load-bearing. |
 | `credential_id` | non-secret part / commitment of the API credential: Plaid `client_id`, Teller `application_id`, Yapily `HMAC(k, api_key)` | The credential selects the aggregator account/environment. Bind the **non-secret identity or a commitment**, never the secret (`secret`/`api_secret`/`webhook_signing_secret` stay redacted and out of `RM`). |
 | `sealing_key_is_zero` (bool) | `tee.sealing_key` == all-zeros | An all-zeros key is the dev/mock tell and a world-known identity (P0-3). Its *derived pubkey* is already in `report_data`; surface the boolean too. |
-| `manifest_schema_version` | constant | Canonical-form evolution (never in-place, per §9.3). |
+| `peer_measurements` (schema 2, RFC-0009) | `tee.snp.peer_measurements` | The launch measurements this instance hands the enclave key to: the admission policy, disclosed. |
+| `srs_digest` (schema 3, RFC-0010) | `commitment.srs` | The KZG SRS the proofs are made under; a verifier loads the same one by digest. |
+| `fs_committee` (schema 4, RFC-0015) | `fingerprint.committee` | Pin of the deduplication committee the deployment seals against. |
+| `jurisdiction` (schema 5, RFC-0016) | Plaid / Teller / Yapily `jurisdiction` | The deployment's jurisdiction; the production policy requires `bank_identifier_scheme` to fit it (US → `aba`; GB, EU and the EU codes → `dbc`/`bic`; …). |
+| `upstream_pins` (schema 5, RFC-0016) | `<provider>.upstream_ca_file` | SHA-256 of each DER CA certificate the provider HTTP client trusts *exclusively*; empty means the platform root store. The measured client enforces exactly the bundle it discloses, so the production policy can require a pinned upstream and the verifier can list which CAs it accepts. |
+| `manifest_schema_version` | constant | Canonical-form evolution (never in-place, per §9.3). Today 5. |
 
 Everything else is **allowlisted-inert** and explicitly excluded from `RM`: bind addresses and ports (`grpc.host/port`, callback/consent listen addrs, public URLs), `store` backend + pool/TTL knobs, `management.*`, `commitment.retention_days`, consent-timing fields, log level. These must be provably unable to change data semantics (§9.3); if any ever does, it moves into `RM`.
 
 **Binding mechanism (no per-response hardware report).** This is precisely the **IDENTITY report** of §4.0 (`tag 0x01`): at boot compute `rm_digest = SHA-256(canonical(RM))` and take the one SNP report with `report_data = SHA-512(DST ‖ 0x01 ‖ enclave_pk ‖ rm_digest)`. Every artifact signed under `enclave_pk` (per-change signatures, the `SyncCommitment`) then inherits the manifest binding for free. Emit `RM` **in cleartext** (it holds no secrets) in the `SyncCommitment` so a verifier recomputes `rm_digest` and re-derives `report_data`. *(Today `report_data` is `SHA-256(root)‖pk` with no `RM`; this is the change.)*
 
-**Verifier / L2 policy (the payoff).** With `RM` bound and disclosed, a consumer or L2 enforces a per-data-class policy, e.g. for real-value flows: `provider ≠ mock` ∧ `build_profile = release` ∧ `effective_base_url = ` the registered production host ∧ `provider_environment = production` (Teller) / `fix_sandbox_iban_checksums = false` (Yapily) ∧ `bank_identifier_scheme ∈` committee-accepted schemes ∧ `credential_id ∈` a registered production-credential set ∧ `¬sealing_key_is_zero`. A sandbox/mock deployment yields an `RM` that **provably** says so — safe to route as test traffic, rejectable for real value, with no ambiguity.
+**Verifier / L2 policy (the payoff).** With `RM` bound and disclosed, a consumer or L2 enforces a per-data-class policy, e.g. for real-value flows: `provider ≠ mock` ∧ `build_profile = release` ∧ `effective_base_url = ` the registered production host ∧ `provider_environment = production` (Teller) / `fix_sandbox_iban_checksums = false` (Yapily) ∧ `bank_identifier_scheme ∈` committee-accepted schemes ∧ `credential_id ∈` a registered production-credential set ∧ `¬sealing_key_is_zero` ∧ `bank_identifier_scheme` fits `jurisdiction` ∧ `upstream_pins ≠ ∅` ∧ `upstream_pins ⊆` the CAs the verifier accepts for the provider (RFC-0016). A sandbox/mock deployment yields an `RM` that **provably** says so — safe to route as test traffic, rejectable for real value, with no ambiguity.
 
-**Provider-specific caveat — Yapily has no non-secret prod/sandbox indicator.** Yapily uses one URL for both; the environment is chosen by the *secret* API credentials, and the only plaintext tell is `fix_sandbox_iban_checksums`. So `provider_environment` for Yapily cannot be proven from non-secret config alone. Options: (i) bind a commitment to the credential identity (`credential_id = HMAC(k, api_key)`) and maintain a registry mapping production credential-commitments → allowed, so the *verifier* (not the operator) decides prod-vs-sandbox; or (ii) pin the aggregator's production TLS identity (provider-API cert pinning — an RFC-0004 not-yet-implemented item) and bind that pin into `RM`. Until one of these lands, **Yapily production cannot be distinguished from Yapily sandbox by attestation**; document that limit rather than imply the manifest closes it.
+**Provider-specific caveat — Yapily has no non-secret prod/sandbox indicator.** Yapily uses one URL for both; the environment is chosen by the *secret* API credentials, and the only plaintext tell is `fix_sandbox_iban_checksums`. So `provider_environment` for Yapily cannot be proven from non-secret config alone. Options: (i) bind a commitment to the credential identity (`credential_id = HMAC(k, api_key)`) and maintain a registry mapping production credential-commitments → allowed, so the *verifier* (not the operator) decides prod-vs-sandbox; or (ii) pin the aggregator's production TLS identity (provider-API cert pinning) and bind that pin into `RM`. RFC-0016 lands (ii) as `upstream_pins` — but Yapily serves sandbox and production from the same host and CA, so the pin proves the deployment talks to Yapily, not to which Yapily; option (i) is still what would close it. **Yapily production cannot be distinguished from Yapily sandbox by attestation**; document that limit rather than imply the manifest closes it.
 
 ---
 
@@ -401,6 +406,8 @@ Periodic Merkle checkpointing from earlier drafts is retired along with the seal
 ### 9.1 Reproducible builds
 Full image reproducible; CI publishes (source commit, build attestation, expected measurement) for the BDP image. (The fingerprint committee builds and attests separately, in its own repo.) Without this the measurement is an opaque number and G9 collapses.
 
+**Concretely (v0.8):** each release publishes `attestation-registry-<version>.json` (RFC-0013) — the launch measurements of the reference guest profile and the SHA-256 of every release binary — and the release workflow signs it with the devlab release key (RFC-0016; `cli release sign`, seed from a CI secret, never on disk). A verifier that lists the key under `release_signers` counts measurements only from a fragment it signed, so `SK_policy`'s "bless only release measurements" is, for now, "accept only what devlab signed". Reproducibility of the build itself is still open: the signed fragment states what devlab measured, not that anyone else can rebuild it.
+
 ### 9.2 Policy lifecycle
 ```mermaid
 flowchart TD
@@ -440,11 +447,11 @@ sequenceDiagram
     V->>B: open session (RA-TLS) + challenge nonce
     B-->>V: SNP report, pk, RM (cleartext), nonce echoed
     V->>P: fetch latest anchored policy + credential/source registry
-    V->>V: 1. AMD chain VCEK-ASK-ARK, product line
-    V->>V: 2. measurement in policy for role — release build, NOT mock, for this data class
+    V->>V: 1. AMD chain VCEK-ASK-ARK, product line; ARK's CRL consulted, chip id not revoked (RFC-0016)
+    V->>V: 2. measurement in policy for role — release build, NOT mock, for this data class; from a devlab-signed release fragment (RFC-0016)
     V->>V: 3. policy bits DEBUG=0 / MIGRATE_MA=0 / SMT, TCB floors, nonce fresh
     V->>V: 4. recompute rm_digest2 = SHA-256(canonical(RM)), check report_data equals SHA-512(ctx, rm_digest2, pk)
-    V->>V: 5. source policy on RM — provider not mock, base_url registered, env production, scheme in committee, credential_id in registry, sealing_key non-zero
+    V->>V: 5. source policy on RM — provider not mock, base_url registered, env production, scheme in committee and fits jurisdiction, upstream pinned to an accepted CA, credential_id in registry, sealing_key non-zero
     V->>V: 6. enclave_pk certified by a registered attester_address (registration sig), cache to measurement + RM (trusted session)
     Note over V,B: per payload (amortized)
     B-->>V: TransactionChange(es) + SyncCommitment (root, prev_root, cursor, RM, seal ref)

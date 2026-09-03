@@ -455,7 +455,11 @@ Three namespaces hold operational state with no PII or PFI:
 
 - All client-facing APIs use gRPC (HTTP/2). TLS configuration is handled
   at the infrastructure level.
-- Provider API calls use HTTPS via `reqwest`.
+- Provider API calls use HTTPS via `reqwest`. With
+  `<provider>.upstream_ca_file` set, the client trusts only that CA bundle
+  for the upstream and the runtime manifest discloses the bundle's
+  digests as `upstream_pins`, so a verifier can check which CAs the
+  deployment reaches the provider through (RFC-0016).
 - No PII or PFI is included in URL query parameters or path segments.
 
 ---
