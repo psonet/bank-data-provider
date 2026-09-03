@@ -108,6 +108,12 @@ pub fn verify(
 }
 
 // ── FFI bindings ────────────────────────────────────────────────────────
+//
+// Compiled only with the `ffi` feature, which the C library build enables
+// (`cargo build -p bdp-sync-validator --features ffi`). Without it the
+// crate exports no `#[no_mangle]` symbols, so a Rust dependency graph that
+// links this crate twice (its own tests do, through the local prover and
+// RA-TLS) does not end in duplicate symbols at link time.
 
 /// FFI-compatible proof verification.
 ///
@@ -121,6 +127,7 @@ pub fn verify(
 /// - `proof_ptr` + `proof_len`: contiguous byte slice
 ///
 /// Returns 1 for valid proof, 0 for invalid proof.
+#[cfg(feature = "ffi")]
 #[no_mangle]
 pub unsafe extern "C" fn bdp_verify_proof(
     root_ptr: *const u8,
