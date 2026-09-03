@@ -112,9 +112,40 @@ impl HealthRegistry {
         registry
     }
 
+    /// Report the transaction service as not serving while the instance is
+    /// quarantined (RFC-0012): a load balancer stops routing syncs to an
+    /// instance every one of whose syncs would fail with UNAVAILABLE. The
+    /// other services keep serving, as the RFC intends.
+    pub fn with_quarantine(
+        mut self,
+        quarantine: bdp_core::integration::instance::Quarantine,
+    ) -> Self {
+        self.register(Arc::new(QuarantineStatus {
+            name: PROVIDER_SERVICE_NAMES[0].to_string(),
+            quarantine,
+        }));
+        self
+    }
+
     /// Resolves `name` to its most recently registered status source.
     fn lookup(&self, name: &str) -> Option<&Arc<dyn HealthStatus + Send + Sync>> {
         self.services.iter().rev().find(|s| s.name() == name)
+    }
+}
+
+/// [`HealthStatus`] of the transaction service under the instance quarantine.
+struct QuarantineStatus {
+    name: String,
+    quarantine: bdp_core::integration::instance::Quarantine,
+}
+
+impl HealthStatus for QuarantineStatus {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn is_serving(&self) -> bool {
+        !self.quarantine.is_quarantined()
     }
 }
 

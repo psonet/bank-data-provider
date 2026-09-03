@@ -78,10 +78,15 @@ epoch.
 
 **Retiring** an epoch (listing it in `retired_epochs`) makes the enclave
 refuse to derive its KEK. Every record still wrapped under it becomes
-unreadable, with a distinct error naming the epoch. The ledger refuses a
+unreadable, with a distinct error naming the epoch; the re-wrap sweep
+deletes such records, and a full scan skips any it has not reached rather
+than failing. Retirement is one-way: the ledger refuses to reopen an epoch
+it records as retired, whatever the configuration says later, refuses a
 retirement of the current epoch, and warns when the retired epoch's sweep
 never completed (records will be lost, which is the point only if it was
-meant).
+meant). Sweeps on several instances cooperate: a record another instance
+already moved counts as re-wrapped, so the ledger still records the
+completed sweep.
 
 **What retiring an epoch does and does not prove.** The KEK is a function
 of the enclave seed and the epoch; the material to re-derive it exists as
@@ -102,7 +107,9 @@ the record itself. A `ConsentEraser` collects the stores that hold
 per-consent state; the consent service calls it and reports how many
 records went.
 
-A **retention janitor** runs in every binary: every
+A **retention janitor** is available in every binary, **off by default**
+(consent-service owns the consent lifecycle today; a deployment turns it
+on deliberately): every
 `consent.retention.sweep_interval_secs` it deletes, through the same
 `delete_consent` path (so the provider is told and everything cascades),
 consents that are `Revoked`, `Expired` or `Error` for longer than

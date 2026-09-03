@@ -140,6 +140,20 @@ pub trait SyncHeadStore: Send + Sync {
         head: SyncHead,
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
 
+    /// Extend the lease from `now` for another `lease_secs` while the sync
+    /// is still running (one call per page). Fails with
+    /// [`DomainError::TemporarilyUnavailable`] when the lease was taken
+    /// over, so a long sync learns it lost the account before it streams
+    /// more work that its final `advance` would discard.
+    fn renew(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &mut HeadHandle,
+        now: i64,
+        lease_secs: i64,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
     /// Clear the lease without advancing (the sync failed). Best effort:
     /// a lease that was already taken over is left alone.
     fn release(

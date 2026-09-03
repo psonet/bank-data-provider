@@ -93,6 +93,38 @@ pub trait KvStore: Send + Sync {
         expected: Option<u64>,
         value: &[u8],
     ) -> impl Future<Output = Result<CasOutcome, KvError>> + Send;
+
+    /// The live keys starting with `prefix`, without their values. The
+    /// default lists everything and filters; backends with a range scan
+    /// override it. Callers that only need to find or delete records use
+    /// this instead of `list_all` so a namespace is never loaded into
+    /// memory for a key match (RFC-0014 erasure).
+    fn list_keys_with_prefix(
+        &self,
+        prefix: &[u8],
+    ) -> impl Future<Output = Result<Vec<Vec<u8>>, KvError>> + Send {
+        async move {
+            Ok(self
+                .list_all()
+                .await?
+                .into_iter()
+                .filter_map(|(k, _)| k.starts_with(prefix).then_some(k))
+                .collect())
+        }
+    }
+}
+
+/// The smallest byte string greater than every string with `prefix`, or
+/// `None` when the prefix is all `0xFF` (then there is no upper bound).
+pub fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.pop() {
+        if last < 0xFF {
+            upper.push(last + 1);
+            return Some(upper);
+        }
+    }
+    None
 }
 
 /// Configuration for a namespace within a KV backend.

@@ -153,7 +153,7 @@ async fn run_server<CS, SS, SSS, HS>(
             tracked_integration,
             sync_state_store,
             head_store,
-            Duration::from_secs(u64::from(config.commitment.sync_lease_secs)),
+            bdp_sync_commitment::lease_from_secs(config.commitment.sync_lease_secs),
             Arc::clone(&metrics),
         ),
     );
@@ -359,7 +359,8 @@ async fn run_server<CS, SS, SSS, HS>(
     ));
 
     // GRPC API
-    let transaction_grpc = TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine);
+    let transaction_grpc =
+        TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine.clone());
     let account_grpc = AccountServiceGrpcApi::new(account_service);
     let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
 
@@ -386,7 +387,7 @@ async fn run_server<CS, SS, SSS, HS>(
     let consent_grpc =
         volo_grpc::server::ServiceBuilder::new(ConsentServiceServer::new(consent_grpc)).build();
     let health_grpc = volo_grpc::server::ServiceBuilder::new(HealthServer::new(
-        HealthRegistry::with_provider_services(),
+        HealthRegistry::with_provider_services().with_quarantine(quarantine.clone()),
     ))
     .build();
 

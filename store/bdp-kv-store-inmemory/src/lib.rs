@@ -123,6 +123,15 @@ impl KvStore for InMemoryNamespace {
         Ok(entries)
     }
 
+    async fn list_keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, KvError> {
+        let data = self.data.read().await;
+        Ok(data
+            .iter()
+            .filter(|(k, (_, stored_at, _))| k.starts_with(prefix) && !self.is_expired(*stored_at))
+            .map(|(k, _)| k.clone())
+            .collect())
+    }
+
     async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
         let data = self.data.read().await;
         Ok(match data.get(key) {

@@ -747,17 +747,34 @@ on every instance of the deployment, not by destroying key material; the
 setting is not in the runtime manifest, so a verifier cannot see it on the
 wire. The design's threshold variant would make it a destruction.
 
+Retirement is **one-way**: an epoch the ledger records as retired is never
+derived again, whatever a later configuration says (`epoch 1 is recorded
+as retired and cannot be reopened`); editing the file back does not
+un-erase. Records still sealed under a retired epoch are erased by
+definition; the re-wrap sweep **deletes** them so they stop occupying the
+namespace, and full scans (`find_by`, the retention janitor) skip any it
+has not reached yet instead of failing. When several instances sweep at
+once, a record another instance already moved to the current epoch counts
+as re-wrapped, so the sweep still completes and the ledger records it.
+
 ### 6.5 Retention
 
-Consents that can no longer produce data are deleted by a janitor
+Consents that can no longer produce data can be deleted by a janitor
 (`consent.retention`, RFC-0014): `Revoked`, `Expired` and `Error` consents
 `terminal_days` (default 30) after their last update, and consents never
 authorized `pending_hours` (default 24) after creation. Deletion goes
 through the same path as `DeleteConsent`: the provider is told, and the
-consent's snapshots, tree states and sync heads are erased with the record
-(`Consent sync state erased snapshots=… sync_states=… sync_heads=…`).
-Authorized consents are never touched. `enabled = false` turns the janitor
-off; `DeleteConsent` still cascades.
+consent's snapshots, tree states, sync heads and pending-index entry are
+erased with the record (`Consent sync state erased snapshots=…
+sync_states=… sync_heads=…`). Authorized consents are never touched.
+
+The janitor is **off by default** (`enabled = false`): consent-service
+owns the consent lifecycle today, and a BDP that deletes on its own clock
+changes what other services see. Turn it on deliberately, per deployment.
+Zero horizons are refused. The first sweep runs 30–90 s after boot (so the
+store keys are installed and instances do not sweep in lockstep); a consent
+another instance's sweep already deleted is not an error. `DeleteConsent`
+always cascades, janitor or not.
 
 ### 6.6 What losing the key means
 
@@ -902,9 +919,13 @@ the same account at once. A client that hits a live lease gets
 ABORTED: a sync of consent … account … is in progress; retry in 118s
 ```
 
-and retries. Only a crashed sync leaves a lease behind; it is taken over
-after `commitment.sync_lease_secs` (default 120). Distinct accounts never
-wait for each other, and nothing serializes across consents.
+and retries. The lease is **renewed on every page**, so a long initial
+sync holds its account for as long as it runs; only a crashed sync leaves
+a lease behind, and it is taken over `commitment.sync_lease_secs` (default
+120, at least 1) after its last page. A sync whose lease was nevertheless
+taken over learns it at its next page and stops there rather than after
+streaming everything. Distinct accounts never wait for each other, and
+nothing serializes across consents.
 
 ### 8.2 What consumers see
 
@@ -955,11 +976,23 @@ loses and quarantines itself:
 ERROR instance record written by another holder of this instance id: a clone or a restored snapshot is running; QUARANTINED (restart one of the two)
 ```
 
+A store restored from a backup taken *after* this instance booted shows a
+different message (`instance record is older than this instance last
+wrote it: the store was restored from a backup; QUARANTINED`); a store
+that no longer has the record at all, `instance record gone`.
+
 A quarantined instance refuses syncs with `UNAVAILABLE: instance
-quarantined …`, keeps its identity, and keeps serving its key to peers.
-Stop one of the two (the older one, if you can tell) and restart the
-other; a restart draws a new instance id. `tee.heartbeat_secs = 0`
-disables the check for a single-instance development setup.
+quarantined …`, reports the transaction service `NOT_SERVING` on the gRPC
+health service (so a load balancer stops routing syncs to it), keeps its
+identity, and keeps serving its key to peers. Stop one of the two (the
+older one, if you can tell) and restart the other; a restart draws a new
+instance id. `tee.heartbeat_secs = 0` disables the check for a
+single-instance development setup.
+
+A store that is merely **unreachable** does not quarantine anything: the
+heartbeat retries with backoff and the next successful compare-and-swap
+decides — it succeeds (nothing happened) or conflicts (a real clone or
+rollback). A fleet-wide database blip therefore costs nothing.
 
 ---
 
@@ -1193,7 +1226,7 @@ tee {
 
 consent {
   retention {                                  # RFC-0014: consents that can no longer produce data
-    enabled             = true
+    enabled             = false                # off by default: consent-service owns the lifecycle
     terminal_days       = 30                   # revoked / expired / errored, after their last update
     pending_hours       = 24                   # never authorized, after creation
     sweep_interval_secs = 3600

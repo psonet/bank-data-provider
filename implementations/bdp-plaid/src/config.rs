@@ -485,7 +485,10 @@ impl Default for RetentionConfig {
 }
 
 fn default_retention_enabled() -> bool {
-    true
+    // Off: consent-service owns the consent lifecycle today; a BDP that
+    // deletes on its own clock changes what other services see. Turn on
+    // deliberately (RFC-0014).
+    false
 }
 fn default_retention_terminal_days() -> u32 {
     30

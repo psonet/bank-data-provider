@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 // Re-export all consent types from bdp-integration so that
 // `use bdp_core::consent::*` keeps working.
@@ -139,6 +139,22 @@ pub struct RetentionPolicy {
     pub pending_hours: u32,
     /// How often the janitor sweeps.
     pub sweep_interval_secs: u64,
+}
+
+impl RetentionPolicy {
+    /// Refuse horizons that would delete on the first sweep (AR-2).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.terminal_days == 0 {
+            return Err("consent.retention.terminal_days must be at least 1".into());
+        }
+        if self.pending_hours == 0 {
+            return Err("consent.retention.pending_hours must be at least 1".into());
+        }
+        if self.sweep_interval_secs < 60 {
+            return Err("consent.retention.sweep_interval_secs must be at least 60".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for RetentionPolicy {
@@ -304,6 +320,10 @@ where
                     info!(consent_id = %record.consent_id, reason, "Consent deleted by retention");
                     sweep.deleted.push((record.consent_id, reason));
                 }
+                // Another instance's janitor got there first: already gone.
+                Err(DomainError::ConsentNotFound { .. }) => {
+                    debug!(consent_id = %record.consent_id, reason, "Consent already deleted by another sweep");
+                }
                 Err(e) => {
                     warn!(consent_id = %record.consent_id, reason, error = %e, "Retention could not delete consent");
                     sweep.failed.push((record.consent_id, e.to_string()));
@@ -316,12 +336,24 @@ where
     /// Sweep every `policy.sweep_interval_secs` until the process ends.
     /// Spawn with `tokio::spawn`.
     pub async fn run_retention_janitor(self: Arc<Self>, policy: RetentionPolicy) {
+        if let Err(e) = policy.validate() {
+            error!(error = %e, "consent retention janitor not started: invalid policy");
+            return;
+        }
         info!(
             terminal_days = policy.terminal_days,
             pending_hours = policy.pending_hours,
             sweep_interval_secs = policy.sweep_interval_secs,
             "consent retention janitor started (RFC-0014)"
         );
+        // Let the boot finish (the store envelope's keys are installed after
+        // the services are built) and spread the instances' sweeps out.
+        let jitter = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos() % 60))
+            .unwrap_or(0);
+        let first_delay = 30 + jitter;
+        tokio::time::sleep(std::time::Duration::from_secs(first_delay)).await;
         loop {
             match self.sweep_retention(&policy, Utc::now()).await {
                 Ok(sweep) if sweep.deleted.is_empty() && sweep.failed.is_empty() => {

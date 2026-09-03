@@ -85,8 +85,12 @@ the head's current version) and **advances the head** when it finishes
 (`sequence + 1`, the new cursor and root, lease cleared, again conditioned
 on the version it holds). A second sync of the same account that arrives
 while the lease is held fails immediately with `SyncInProgress` (gRPC
-`ABORTED`), which a client retries; a lease outlives a crashed holder by
-`tee.sync_lease_secs` (default 120) and is then taken over. No two
+`ABORTED`), which a client retries. The lease is **renewed on every page**
+(`SyncHeadStore::renew`), so a sync holds its account for as long as it
+runs and a takeover can only follow a crash: a lease outlives a crashed
+holder by `commitment.sync_lease_secs` (default 120; zero is refused) and
+is then taken over. A running sync whose lease was nevertheless taken over
+fails at its next page, not after streaming everything. No two
 ingestions of one account overlap across the instances of a deployment,
 and none across distinct accounts wait for each other.
 
@@ -119,10 +123,15 @@ it wrote last. A guest restored from a snapshot of a running instance
 carries the same `instance_id` and the same expected version; the first
 of the two to heartbeat wins the CAS and the other's write conflicts. An
 instance whose heartbeat conflicts **quarantines**: it stops accepting
-syncs (`Quarantined`, gRPC `UNAVAILABLE`), keeps its identity and its
-listener, and logs why. An operator resolves it by stopping one of the
-two. A store rollback that removes the instance record entirely is
-treated the same way (the expected version is gone).
+syncs (`Quarantined`, gRPC `UNAVAILABLE`), reports the transaction
+service `NOT_SERVING` on the health service, keeps its identity and its
+listener, and logs why (a clone, or — when the record is *older* than the
+instance last wrote it — a store restored from backup). An operator
+resolves it by stopping one of the two. A store rollback that removes the
+instance record entirely is treated the same way (the expected version is
+gone). A store that is merely unreachable is **not** a clone: the
+heartbeat retries with backoff and the next successful write decides;
+quarantine never fires on an I/O error.
 
 This is the deployment-local form of §7.6's "a restored-behind instance
 quarantines rather than re-emitting"; reconciliation against an external

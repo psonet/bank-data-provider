@@ -2,8 +2,9 @@
 //!
 //! Snapshots and tree states are keyed `{consent}:{account}:{cursor}`, sync
 //! heads `{consent}:{account}`; everything under `{consent}:` goes when the
-//! consent does. Backends have no prefix scan, so this lists each namespace
-//! and filters; deletion is rare and the namespaces are TTL-bounded.
+//! consent does. Keys are found with a prefix scan
+//! (`KvStore::list_keys_with_prefix`), so no namespace is ever loaded into
+//! memory for a deletion — the retention janitor makes deletion routine.
 
 use bdp_core::consent::{ConsentStateEraser, ErasureReport};
 use bdp_integration::error::DomainError;
@@ -29,11 +30,13 @@ impl<S: KvStore> KvConsentEraser<S> {
 
     async fn erase_prefix(store: &S, prefix: &[u8]) -> Result<usize, DomainError> {
         let mut removed = 0;
-        for (key, _) in store.list_all().await.map_err(kv_to_domain)? {
-            if key.starts_with(prefix) {
-                store.delete(&key).await.map_err(kv_to_domain)?;
-                removed += 1;
-            }
+        for key in store
+            .list_keys_with_prefix(prefix)
+            .await
+            .map_err(kv_to_domain)?
+        {
+            store.delete(&key).await.map_err(kv_to_domain)?;
+            removed += 1;
         }
         Ok(removed)
     }

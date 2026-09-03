@@ -633,11 +633,31 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
 
     async fn list_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
         let mut out = Vec::new();
+        let mut retired = 0usize;
         for (key, stored) in self.inner.list_all().await? {
-            let value = self.decode(&key, stored)?;
-            out.push((key, value));
+            match self.decode(&key, stored) {
+                Ok(value) => out.push((key, value)),
+                // A record left under a retired epoch is erased by
+                // definition; it must not wedge every scan of the namespace
+                // (the retention janitor, `find_by`). The re-wrap sweep
+                // deletes such records.
+                Err(EnvelopeError::KeyRetired { .. }) => retired += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if retired > 0 {
+            tracing::warn!(
+                namespace = %String::from_utf8_lossy(&self.namespace),
+                retired,
+                "skipped records sealed under a retired epoch (erased; the sweep deletes them)"
+            );
         }
         Ok(out)
+    }
+
+    /// Keys are stored in the clear (they are the AAD); no decryption.
+    async fn list_keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, KvError> {
+        self.inner.list_keys_with_prefix(prefix).await
     }
 
     async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
@@ -682,7 +702,8 @@ pub struct RewrapReport {
     pub rewrapped: usize,
     /// Records changed concurrently and left to their own write.
     pub conflicts: usize,
-    /// Records under a retired epoch: erased, left as they are.
+    /// Records under a retired epoch: erased by definition, and deleted by
+    /// the sweep so they no longer occupy the namespace.
     pub retired: usize,
     /// Records that could not be re-wrapped (tampered, foreign key).
     pub unreadable: usize,
@@ -720,6 +741,9 @@ impl<S: KvStore> EnvelopeKvStore<S> {
                         }
                     },
                     Err(EnvelopeError::KeyRetired { .. }) => {
+                        // Unreadable forever: remove the ciphertext so scans
+                        // and the janitor never trip over it again.
+                        self.inner.delete(&key).await?;
                         report.retired += 1;
                         continue;
                     }
@@ -738,6 +762,14 @@ impl<S: KvStore> EnvelopeKvStore<S> {
                 .await?
             {
                 CasOutcome::Stored { .. } => report.rewrapped += 1,
+                // Another writer (a concurrent sweep on another instance, or
+                // the record's own update) already put it under the current
+                // epoch: that is the outcome we wanted.
+                CasOutcome::Conflict { current: Some(v) }
+                    if record_kek_id(&v.value) == Some(keys.current.id) =>
+                {
+                    report.rewrapped += 1
+                }
                 CasOutcome::Conflict { .. } => report.conflicts += 1,
             }
         }
@@ -872,6 +904,16 @@ impl<S: KvStore + 'static> EpochLedger for KvEpochLedger<S> {
                     "configured epoch {current} is below the recorded epoch {}: a rollback; \
                      restore tee.store_envelope.epoch",
                     before.current_epoch
+                )));
+            }
+            // Retirement is one-way: an epoch the ledger records as retired
+            // is never derived again, whatever the configuration says now
+            // (otherwise "erased by retirement" would mean "erased until
+            // someone edits a file").
+            if let Some((e, _)) = open.iter().find(|(e, _)| before.retired_epochs.contains(e)) {
+                return Err(EnvelopeError::Epoch(format!(
+                    "epoch {e} is recorded as retired and cannot be reopened; remove it from the \
+                     open epochs (tee.store_envelope.retired_epochs must keep it)"
                 )));
             }
             if let Some(e) = retired.iter().find(|e| !before.retired_epochs.contains(e)) {
@@ -1014,11 +1056,18 @@ impl EnvelopeRuntime {
             self.keyring.install_epochs(keys)?;
             return Ok(activation);
         };
+        if plan.current == 0 {
+            return Err(EnvelopeError::Epoch(
+                "tee.store_envelope.epoch must be at least 1".into(),
+            ));
+        }
         let Reconciled { before, after } = ledger
             .reconcile(plan.current, plan.retired.clone(), open_ids)
             .await?;
-        let mut retired_ids = Vec::with_capacity(plan.retired.len());
-        for e in &plan.retired {
+        // Every epoch the ledger records as retired stays retired, not only
+        // the ones this boot's configuration names.
+        let mut retired_ids = Vec::with_capacity(after.retired_epochs.len());
+        for e in &after.retired_epochs {
             let id = after
                 .kek_ids
                 .iter()

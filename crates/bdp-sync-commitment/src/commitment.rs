@@ -41,6 +41,17 @@ use rand_core::{OsRng, RngCore};
 
 use crate::store::{HeadHandle, SyncHead, SyncHeadStore};
 
+/// `commitment.sync_lease_secs` as a duration, refusing zero: a zero lease
+/// is already expired when taken and disables the per-account
+/// serialization of syncs (RFC-0012) without anyone noticing (AR-2).
+pub fn lease_from_secs(secs: u32) -> Duration {
+    assert!(
+        secs > 0,
+        "commitment.sync_lease_secs must be at least 1 (RFC-0012: a zero lease serializes nothing)"
+    );
+    Duration::from_secs(u64::from(secs))
+}
+
 // ── CommitmentBatchInfo ─────────────────────────────────────────────────
 
 /// Augmented batch info that carries commitment tree state across
@@ -466,6 +477,16 @@ where
 
         match inner_batch.state {
             BatchLoadingState::HasMore(next_inner_bi) => {
+                // RFC-0012: keep the lease alive for the next page. A sync
+                // longer than the lease must not become eligible for
+                // takeover while it is still streaming; and if it already
+                // was taken over, stop here rather than after the last page.
+                if let Some(handle) = commitment_info.head.as_mut() {
+                    let lease_secs = i64::try_from(self.lease.as_secs()).unwrap_or(i64::MAX);
+                    self.head_store
+                        .renew(consent_id, account_id, handle, unix_now(), lease_secs)
+                        .await?;
+                }
                 // Update tree size gauge
                 #[allow(clippy::cast_possible_wrap)]
                 self.metrics.commitment_tree_size.set(tree.len() as i64);

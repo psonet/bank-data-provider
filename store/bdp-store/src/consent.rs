@@ -193,6 +193,29 @@ where
     }
 
     async fn delete(&self, consent_id: &str) -> Result<(), DomainError> {
+        // Drop the pending-index entry that points at this consent, so a
+        // deleted (or janitor-swept) pending consent leaves no orphan row.
+        if let Some(bytes) = self
+            .records
+            .get(consent_id.as_bytes())
+            .await
+            .map_err(kv_to_domain)?
+        {
+            let record = deserialize_consent::<D>(&bytes)?;
+            let idx_key = Self::pending_key(&record.installation_id, &record.institution_id);
+            let points_here = self
+                .pending_index
+                .get(&idx_key)
+                .await
+                .map_err(kv_to_domain)?
+                .is_some_and(|v| v == consent_id.as_bytes());
+            if points_here {
+                self.pending_index
+                    .delete(&idx_key)
+                    .await
+                    .map_err(kv_to_domain)?;
+            }
+        }
         self.records
             .delete(consent_id.as_bytes())
             .await

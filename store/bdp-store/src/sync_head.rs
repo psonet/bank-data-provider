@@ -119,6 +119,40 @@ impl<S: KvStore> SyncHeadStore for SyncHeadStoreKv<S> {
         }
     }
 
+    async fn renew(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &mut HeadHandle,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<(), DomainError> {
+        let key = Self::key(consent_id, account_id);
+        let mut leased = handle.head.clone();
+        leased.lease = Some(Lease {
+            holder: handle.holder,
+            expires_at: now.saturating_add(lease_secs),
+        });
+        let bytes = serialize(&leased)?;
+        match self
+            .store
+            .put_if_version(&key, Some(handle.version), &bytes)
+            .await
+            .map_err(kv_to_domain)?
+        {
+            CasOutcome::Stored { version } => {
+                handle.version = version;
+                Ok(())
+            }
+            CasOutcome::Conflict { .. } => Err(DomainError::TemporarilyUnavailable {
+                message: format!(
+                    "sync lease of consent {consent_id} account {account_id} was taken over \
+                     while the sync was running; retry the sync"
+                ),
+            }),
+        }
+    }
+
     async fn release(
         &self,
         consent_id: &str,

@@ -43,6 +43,9 @@ pub enum BeatOutcome {
     Alive,
     /// Another writer holds our instance id: a clone or restored snapshot.
     Cloned { their_version: u64 },
+    /// Our record is at an older version than we wrote: the store was
+    /// restored from a backup taken after this instance booted.
+    StoreRolledBack { their_version: u64 },
     /// Our record is gone: the store was rolled back or replaced.
     RecordLost,
 }
@@ -120,6 +123,21 @@ impl<S: KvStore> Heartbeat<S> {
                 self.count += 1;
                 Ok(BeatOutcome::Alive)
             }
+            CasOutcome::Conflict { current: Some(cur) }
+                if self.expected.is_some_and(|e| cur.version < e) =>
+            {
+                tracing::error!(
+                    instance_id = %hex_id(&self.instance_id),
+                    expected = ?self.expected,
+                    found = cur.version,
+                    "instance record is older than this instance last wrote it: the store was \
+                     restored from a backup; QUARANTINED (restart on the restored store)"
+                );
+                self.quarantine.quarantine();
+                Ok(BeatOutcome::StoreRolledBack {
+                    their_version: cur.version,
+                })
+            }
             CasOutcome::Conflict { current: Some(cur) } => {
                 tracing::error!(
                     instance_id = %hex_id(&self.instance_id),
@@ -145,8 +163,13 @@ impl<S: KvStore> Heartbeat<S> {
         }
     }
 
-    /// Beat every `interval` until quarantined or the store fails
-    /// repeatedly. Spawn with `tokio::spawn`.
+    /// Beat every `interval` until quarantined. Spawn with `tokio::spawn`.
+    ///
+    /// A store that cannot be reached is not a clone: the beat is retried
+    /// (with backoff, capped at the interval) and the next successful CAS
+    /// decides — it either succeeds, in which case nothing happened, or
+    /// conflicts, in which case the quarantine fires with the real reason.
+    /// A fleet-wide database blip must not quarantine the fleet.
     pub async fn run(mut self, interval: Duration) {
         tracing::info!(
             instance_id = %hex_id(&self.instance_id),
@@ -155,23 +178,19 @@ impl<S: KvStore> Heartbeat<S> {
         );
         let mut failures = 0u32;
         loop {
-            match self.beat(unix_now()).await {
-                Ok(BeatOutcome::Alive) => failures = 0,
+            let wait = match self.beat(unix_now()).await {
+                Ok(BeatOutcome::Alive) => {
+                    failures = 0;
+                    interval
+                }
                 Ok(_) => return,
                 Err(e) => {
                     failures += 1;
-                    tracing::warn!(error = %e, failures, "instance heartbeat write failed");
-                    if failures >= 10 {
-                        tracing::error!(
-                            "instance heartbeat failed 10 times in a row: the store is unreachable; \
-                             QUARANTINED"
-                        );
-                        self.quarantine.quarantine();
-                        return;
-                    }
+                    tracing::warn!(error = %e, failures, "instance heartbeat write failed; retrying");
+                    Duration::from_secs(1u64 << failures.min(6)).min(interval)
                 }
-            }
-            tokio::time::sleep(interval).await;
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 }
