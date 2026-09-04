@@ -46,11 +46,12 @@ fn make_ca(name: &str) -> TestCa {
     }
 }
 
-/// A TLS server on a loopback port, certified for `127.0.0.1` by `ca`,
-/// that answers every request with an empty Teller account list.
-async fn serve_under(ca: &TestCa) -> String {
+/// A TLS server on a loopback port, certified for `san` by `ca`, that
+/// answers every request with an empty Teller account list. The client
+/// reaches it at `127.0.0.1`, so any other `san` is a name mismatch.
+async fn serve_under(ca: &TestCa, san: &str) -> String {
     let leaf_key = KeyPair::generate().expect("leaf key");
-    let params = CertificateParams::new(vec!["127.0.0.1".to_string()]).expect("params");
+    let params = CertificateParams::new(vec![san.to_string()]).expect("params");
     let issuer = Issuer::from_params(&ca.params, &ca.key);
     let leaf = params.signed_by(&leaf_key, &issuer).expect("leaf");
 
@@ -97,7 +98,7 @@ async fn serve_under(ca: &TestCa) -> String {
 async fn pinned_client_accepts_only_the_pinned_ca() {
     let ca = make_ca("BDP test upstream CA");
     let other = make_ca("some other CA");
-    let url = serve_under(&ca).await;
+    let url = serve_under(&ca, "127.0.0.1").await;
 
     // Chain reaches the pinned CA: accepted.
     let pinned = TellerClient::new_pinned(&url, None, Some(ca.pem.as_bytes())).expect("client");
@@ -119,6 +120,24 @@ async fn pinned_client_accepts_only_the_pinned_ca() {
     // Platform root store only: the test CA is unknown to it, so refused.
     let unpinned = TellerClient::new(&url, None).expect("client");
     assert!(unpinned.list_accounts("token").await.is_err());
+}
+
+/// Pinning the upstream CA replaces the trust anchors, not the rest of
+/// the check: a leaf issued by the pinned CA for another name is still a
+/// name mismatch (RFC-0016 Stage 1).
+#[tokio::test]
+async fn pinned_client_still_verifies_the_hostname() {
+    let ca = make_ca("BDP test upstream CA");
+    // Issued by the pinned CA, but for `localhost`; the client connects to
+    // `127.0.0.1`.
+    let url = serve_under(&ca, "localhost").await;
+
+    let pinned = TellerClient::new_pinned(&url, None, Some(ca.pem.as_bytes())).expect("client");
+    let err = pinned
+        .list_accounts("token")
+        .await
+        .expect_err("name mismatch refused");
+    assert!(matches!(err, TellerError::Transport(_)), "{err}");
 }
 
 #[test]
