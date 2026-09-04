@@ -142,8 +142,11 @@ Consequences:
   old cache on that host; the peer path covers it. Set it to `false` to
   let the cache survive upgrades, bound to the guest policy alone.
 - The allow-list `peer_measurements` is part of the runtime manifest
-  (schema 2), so every verifier sees who this instance would hand the key
-  to. Changing it changes `rm_digest` and therefore the registration.
+  (since schema 2), so every verifier sees who this instance would hand
+  the key to — read it as the list plus the instance's own measurement,
+  which is always admitted and never listed; whether a listener runs is
+  not disclosed. Changing it changes `rm_digest` and therefore the
+  registration.
 - A snapshot-restored VM unseals the cache and duplicates the identity;
   the design (§7.6) requires such an instance to reconcile before
   serving. Nothing enforces that yet: do not snapshot live SNP guests.
@@ -338,7 +341,9 @@ What is missing and how to compensate meanwhile:
 The design registers a deployment on L2: the operator's attester key
 signs `(enclave_pk, measurement set, platform_tcb, rm_digest)` and L2
 records it with a lifecycle status (§10.3). **There is no L2 today.** What
-is built is the artefact L2 would store, produced and verified end to end:
+is built is the artefact L2 would store, produced and verified end to end
+(`platform_tcb` is recorded for L2's benefit; no verifier in this
+repository compares it with the report's TCB):
 the `DeploymentRegistration`. Until L2 exists, consumers are given the
 trusted attester addresses out of band.
 
@@ -699,6 +704,22 @@ setup's digest is
 which fails if the derivation changes). This is the value to put in
 `accepted_srs_digests` and to compare with `SRS disclosed`. (The Aztec Ignition transcript is over BN254, not the production
 curve; it is not usable here.)
+
+The other non-development format, `bdp-srs-bin`, is those canonical bytes
+themselves (`KzgSrs::canonical_bytes`). **No shipped tool writes them**:
+`generate-srs` only regenerates the development SRS, and neither the CLI
+nor the servers can export. Producing a `bdp-srs-bin` file today means a
+Rust one-liner against `bdp-sync-commitment-verkle`:
+
+```rust
+std::fs::write("srs.bin", parse_ethereum_kzg_json(&json)?.canonical_bytes())?;
+```
+
+Prefer `ethereum-kzg-json` and pin the ceremony file directly. The format
+matters for one consumer: the validator's C ABI `bdp_install_srs` accepts
+**only** `bdp-srs-bin` bytes, so a C caller that wants a production SRS
+must convert the ceremony file first (`bdp_install_dev_srs` is the only
+other install entry point, and it installs the development SRS).
 
 ### 7.2 Verifying proofs with the CLI
 

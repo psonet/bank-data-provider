@@ -282,7 +282,12 @@ enum TransactionAction {
         /// production prover does not run.
         #[arg(long = "srs", value_name = "PATH|URL")]
         srs: Option<String>,
-        /// Layout of `--srs`: `ethereum-kzg-json` (default) or `bdp-srs-bin`.
+        /// Layout of `--srs`: `ethereum-kzg-json` (default) or
+        /// `bdp-srs-bin` — the canonical bytes of
+        /// `bdp-sync-commitment-verkle` (`KzgSrs::canonical_bytes`, i.e.
+        /// `parse_ethereum_kzg_json(..)?.canonical_bytes()`), which no
+        /// shipped tool writes today; the validator's C ABI
+        /// `bdp_install_srs` accepts only that format.
         #[arg(
             long = "srs-format",
             value_name = "FORMAT",
@@ -325,7 +330,12 @@ enum TransactionAction {
         /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010).
         #[arg(long = "srs", value_name = "PATH|URL")]
         srs: Option<String>,
-        /// Layout of `--srs`: `ethereum-kzg-json` (default) or `bdp-srs-bin`.
+        /// Layout of `--srs`: `ethereum-kzg-json` (default) or
+        /// `bdp-srs-bin` — the canonical bytes of
+        /// `bdp-sync-commitment-verkle` (`KzgSrs::canonical_bytes`, i.e.
+        /// `parse_ethereum_kzg_json(..)?.canonical_bytes()`), which no
+        /// shipped tool writes today; the validator's C ABI
+        /// `bdp_install_srs` accepts only that format.
         #[arg(
             long = "srs-format",
             value_name = "FORMAT",
