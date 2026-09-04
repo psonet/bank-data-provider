@@ -35,6 +35,13 @@
 //! [`EnvelopeKvStore::rewrap_all`] does it for a namespace, and
 //! [`EnvelopeRuntime`] drives rotation against the `store_meta` ledger.
 //!
+//! Retirement is re-wrap-then-retire: the one boot that retires an epoch
+//! derives its key a last time, keeps it open for its own process, sweeps
+//! every namespace, and records the retirement only when that sweep left
+//! nothing behind — so a straggler's records are moved, never erased where
+//! they lie. Rows a straggler writes *after* that sweep are deleted by the
+//! next boot's sweep, which the ledger's `erased_through` schedules.
+//!
 //! # Migration
 //!
 //! A value without the magic prefix is a record written before the
@@ -431,6 +438,15 @@ impl EpochKeys {
         v
     }
 
+    /// The epoch `kek_id` belongs to, open or retired; `None` when this
+    /// deployment has never known that key.
+    pub fn epoch_for_id(&self, kek_id: &[u8; KEK_ID_LEN]) -> Option<u32> {
+        self.open
+            .get(kek_id)
+            .map(|(e, _)| *e)
+            .or_else(|| self.retired.get(kek_id).copied())
+    }
+
     /// The key a record with `kek_id` opens under.
     pub fn for_id(&self, kek_id: &[u8; KEK_ID_LEN]) -> Result<&StoreKek, EnvelopeError> {
         if let Some((_, kek)) = self.open.get(kek_id) {
@@ -731,8 +747,18 @@ pub struct RewrapReport {
     /// Records under a retired epoch: erased by definition, and deleted by
     /// the sweep so they no longer occupy the namespace.
     pub retired: usize,
-    /// Records that could not be re-wrapped (tampered, foreign key).
+    /// Records under a key this deployment knows that could not be
+    /// re-wrapped (tampered). They keep the sweep from completing.
     pub unreadable: usize,
+    /// Records under a key id this deployment has never known: another
+    /// deployment's row, or one from before the epoch ledger existed.
+    /// They cannot be attributed to an epoch, so they are reported and
+    /// left in place — they never defer a retirement (RFC-0014).
+    pub foreign: usize,
+    /// The epochs of the records counted in `unreadable` and `conflicts`,
+    /// sorted: a retirement is deferred only when one of the retiring
+    /// epochs is named here.
+    pub blocked_epochs: Vec<u32>,
 }
 
 impl<S: KvStore> EnvelopeKvStore<S> {
@@ -750,6 +776,14 @@ impl<S: KvStore> EnvelopeKvStore<S> {
             return Ok(report);
         }
         let keys = self.keyring.get()?;
+        /// Note that `epoch` still has a record the sweep could not move.
+        fn block(report: &mut RewrapReport, epoch: Option<u32>) {
+            if let Some(epoch) = epoch {
+                if !report.blocked_epochs.contains(&epoch) {
+                    report.blocked_epochs.push(epoch);
+                }
+            }
+        }
         for (key, _) in self.inner.list_all().await? {
             report.scanned += 1;
             let Some(Versioned { value, version }) = self.inner.get_versioned(&key).await? else {
@@ -761,8 +795,15 @@ impl<S: KvStore> EnvelopeKvStore<S> {
                     Ok(old) => match rewrap(old, &keys.current, &self.namespace, &key, &value) {
                         Ok(r) => r,
                         Err(e) => {
-                            tracing::warn!(namespace = %report.namespace, error = %e, "record cannot be re-wrapped");
+                            tracing::warn!(
+                                namespace = %report.namespace,
+                                key = %String::from_utf8_lossy(&key),
+                                epoch = keys.epoch_for_id(&id),
+                                error = %e,
+                                "record cannot be re-wrapped"
+                            );
                             report.unreadable += 1;
+                            block(&mut report, keys.epoch_for_id(&id));
                             continue;
                         }
                     },
@@ -780,15 +821,39 @@ impl<S: KvStore> EnvelopeKvStore<S> {
                             Some(v) if record_kek_id(&v.value) == Some(keys.current.id) => {
                                 report.rewrapped += 1;
                             }
-                            Some(_) => report.conflicts += 1,
+                            Some(_) => {
+                                report.conflicts += 1;
+                                block(&mut report, keys.epoch_for_id(&id));
+                            }
                             // Deleted concurrently: nothing left to erase.
                             None => {}
                         }
                         continue;
                     }
+                    // A key id this deployment has never known: it cannot
+                    // be attributed to an epoch of ours, so it is counted
+                    // apart and left alone rather than holding a retirement
+                    // open for ever.
+                    Err(EnvelopeError::WrongKek { record, .. }) => {
+                        tracing::warn!(
+                            namespace = %report.namespace,
+                            key = %String::from_utf8_lossy(&key),
+                            kek_id = %hex(&record),
+                            "record sealed under a key id this deployment has never derived; \
+                             leaving it in place"
+                        );
+                        report.foreign += 1;
+                        continue;
+                    }
                     Err(e) => {
-                        tracing::warn!(namespace = %report.namespace, error = %e, "record cannot be re-wrapped");
+                        tracing::warn!(
+                            namespace = %report.namespace,
+                            key = %String::from_utf8_lossy(&key),
+                            error = %e,
+                            "record cannot be re-wrapped"
+                        );
                         report.unreadable += 1;
+                        block(&mut report, keys.epoch_for_id(&id));
                         continue;
                     }
                 },
@@ -812,9 +877,16 @@ impl<S: KvStore> EnvelopeKvStore<S> {
                 // The record was deleted while the sweep held it: there is
                 // nothing left to re-wrap, so the sweep is still clean.
                 CasOutcome::Conflict { current: None } => {}
-                CasOutcome::Conflict { .. } => report.conflicts += 1,
+                CasOutcome::Conflict { .. } => {
+                    report.conflicts += 1;
+                    block(
+                        &mut report,
+                        record_kek_id(&value).and_then(|id| keys.epoch_for_id(&id)),
+                    );
+                }
             }
         }
+        report.blocked_epochs.sort_unstable();
         Ok(report)
     }
 }
@@ -845,7 +917,10 @@ impl<S: KvStore + 'static> Rewrapper for EnvelopeKvStore<S> {
 /// What the deployment has recorded about its envelope epochs.
 /// Format tag of the stored ledger (AR-5).
 const LEDGER_MAGIC: &[u8; 4] = b"BDPL";
-const LEDGER_VERSION: u8 = 1;
+/// Version 2 adds `erased_through`; version 1 (and the untagged layout
+/// before the tag existed) is still read, with `erased_through = 0`.
+const LEDGER_VERSION: u8 = 2;
+const LEDGER_VERSION_V1: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct EpochLedgerState {
@@ -858,6 +933,57 @@ pub struct EpochLedgerState {
     /// The `kek_id` of every epoch that was ever open here, so a retired
     /// epoch's records are recognised without deriving its key.
     pub kek_ids: Vec<(u32, [u8; KEK_ID_LEN])>,
+    /// The highest retired epoch whose leftover rows a sweep has deleted.
+    ///
+    /// A retirement is recorded at the end of the sweep that emptied the
+    /// epoch, so rows a straggler writes under it *after* that sweep are
+    /// still there. While this lags the highest retired epoch, every boot
+    /// sweeps once more; the sweep that comes back clean sets it and the
+    /// scans stop (RFC-0014).
+    pub erased_through: u32,
+}
+
+/// The pre-`erased_through` ledger layout, still on disk in deployments
+/// that rotated before this release.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct EpochLedgerStateV1 {
+    current_epoch: u32,
+    retired_epochs: Vec<u32>,
+    rewrapped_through: u32,
+    kek_ids: Vec<(u32, [u8; KEK_ID_LEN])>,
+}
+
+impl From<EpochLedgerStateV1> for EpochLedgerState {
+    fn from(v1: EpochLedgerStateV1) -> Self {
+        Self {
+            current_epoch: v1.current_epoch,
+            retired_epochs: v1.retired_epochs,
+            rewrapped_through: v1.rewrapped_through,
+            kek_ids: v1.kek_ids,
+            erased_through: 0,
+        }
+    }
+}
+
+/// Decode a stored ledger: the current layout, or the one before
+/// `erased_through` (tagged version 1, or untagged from before the tag).
+fn decode_ledger(bytes: &[u8]) -> Result<EpochLedgerState, EnvelopeError> {
+    let tagged = (bytes.len() >= 5 && &bytes[..4] == LEDGER_MAGIC).then(|| bytes[4]);
+    match tagged {
+        Some(LEDGER_VERSION) => crate::versioned::deserialize(LEDGER_MAGIC, LEDGER_VERSION, bytes)
+            .map_err(|e| EnvelopeError::Epoch(e.to_string())),
+        Some(LEDGER_VERSION_V1) | None => crate::versioned::deserialize::<EpochLedgerStateV1>(
+            LEDGER_MAGIC,
+            LEDGER_VERSION_V1,
+            bytes,
+        )
+        .map(EpochLedgerState::from)
+        .map_err(|e| EnvelopeError::Epoch(e.to_string())),
+        Some(other) => Err(EnvelopeError::Epoch(format!(
+            "the epoch ledger is format version {other}, this build reads version \
+             {LEDGER_VERSION}: a newer instance wrote it, run the newer build"
+        ))),
+    }
 }
 
 /// Before and after a [`EpochLedger::reconcile`].
@@ -871,6 +997,12 @@ pub struct Reconciled {
 pub trait EpochLedger: Send + Sync {
     /// Record `current`, `retired` and the ids of the `open` epochs' keys if
     /// they do not roll the ledger back; returns the state before and after.
+    ///
+    /// Recording a retirement is the last step of re-wrap-then-retire, not
+    /// the first: the caller must have moved every record still sealed
+    /// under `retired` to `current` before it calls this
+    /// ([`EnvelopeRuntime::activate`] does), because from the next boot on
+    /// nothing derives those keys.
     fn reconcile(
         &self,
         current: u32,
@@ -882,6 +1014,14 @@ pub trait EpochLedger: Send + Sync {
 
     /// Record that every target is re-wrapped through `epoch`.
     fn mark_rewrapped(
+        &self,
+        epoch: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EnvelopeError>> + Send + '_>>;
+
+    /// Record that a sweep deleted the rows left under every retired epoch
+    /// up to and including `epoch` (RFC-0014). Until this catches up with
+    /// the highest retired epoch, every boot sweeps once more.
+    fn mark_erased(
         &self,
         epoch: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EnvelopeError>> + Send + '_>>;
@@ -906,20 +1046,18 @@ impl<S: KvStore> KvEpochLedger<S> {
             .await
             .map_err(|e| EnvelopeError::Epoch(e.to_string()))?
         {
-            Some(Versioned { value, version }) => Ok((
-                crate::versioned::deserialize(LEDGER_MAGIC, LEDGER_VERSION, &value)
-                    .map_err(|e| EnvelopeError::Epoch(e.to_string()))?,
-                Some(version),
-            )),
+            Some(Versioned { value, version }) => Ok((decode_ledger(&value)?, Some(version))),
             None => Ok((EpochLedgerState::default(), None)),
         }
     }
 
-    async fn write(
+    /// Write `state` if the record is still at `version`; `false` when it
+    /// is not (another instance wrote in between).
+    async fn try_write(
         &self,
         version: Option<u64>,
         state: &EpochLedgerState,
-    ) -> Result<(), EnvelopeError> {
+    ) -> Result<bool, EnvelopeError> {
         let bytes = crate::versioned::serialize(LEDGER_MAGIC, LEDGER_VERSION, state)
             .map_err(|e| EnvelopeError::Epoch(e.to_string()))?;
         match self
@@ -928,13 +1066,34 @@ impl<S: KvStore> KvEpochLedger<S> {
             .await
             .map_err(|e| EnvelopeError::Epoch(e.to_string()))?
         {
-            CasOutcome::Stored { .. } => Ok(()),
-            CasOutcome::Conflict { .. } => Err(EnvelopeError::Epoch(
-                "the epoch ledger changed concurrently; another instance is rotating, retry".into(),
-            )),
+            CasOutcome::Stored { .. } => Ok(true),
+            CasOutcome::Conflict { .. } => Ok(false),
+        }
+    }
+
+    async fn write(
+        &self,
+        version: Option<u64>,
+        state: &EpochLedgerState,
+    ) -> Result<(), EnvelopeError> {
+        if self.try_write(version, state).await? {
+            Ok(())
+        } else {
+            Err(EnvelopeError::Epoch(CONCURRENT_LEDGER_WRITE.into()))
         }
     }
 }
+
+/// What a lost compare-and-swap on the ledger reads as.
+const CONCURRENT_LEDGER_WRITE: &str =
+    "the epoch ledger changed concurrently; another instance is rotating, retry";
+
+/// How many times [`KvEpochLedger::reconcile`] re-reads and re-writes the
+/// ledger after losing the compare-and-swap. Two instances booting against
+/// an empty ledger both write with `version: None` and one loses; a boot
+/// must not fail on that (the losing side simply re-reads the winner's
+/// record and finds its own plan already there, or adds to it).
+const RECONCILE_ATTEMPTS: usize = 3;
 
 impl<S: KvStore + 'static> EpochLedger for KvEpochLedger<S> {
     fn reconcile(
@@ -946,70 +1105,77 @@ impl<S: KvStore + 'static> EpochLedger for KvEpochLedger<S> {
         Box<dyn std::future::Future<Output = Result<Reconciled, EnvelopeError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let (before, version) = self.read().await?;
-            if current < before.current_epoch {
-                return Err(EnvelopeError::Epoch(format!(
-                    "configured epoch {current} is below the recorded epoch {}: a rollback; \
-                     restore tee.store_envelope.epoch",
-                    before.current_epoch
-                )));
-            }
-            // Retirement is one-way: an epoch the ledger records as retired
-            // is never derived again, whatever the configuration says now
-            // (otherwise "erased by retirement" would mean "erased until
-            // someone edits a file").
-            if let Some((e, _)) = open.iter().find(|(e, _)| before.retired_epochs.contains(e)) {
-                return Err(EnvelopeError::Epoch(format!(
-                    "epoch {e} is recorded as retired and cannot be reopened; remove it from the \
-                     open epochs (tee.store_envelope.retired_epochs must keep it)"
-                )));
-            }
-            if let Some(e) = retired.iter().find(|e| !before.retired_epochs.contains(e)) {
-                if *e >= current {
+            // Two instances booting together both read an empty ledger and
+            // both write with `version: None`; the loser re-reads and tries
+            // again instead of failing the boot.
+            for attempt in 1..=RECONCILE_ATTEMPTS {
+                let (before, version) = self.read().await?;
+                if current < before.current_epoch {
                     return Err(EnvelopeError::Epoch(format!(
-                        "cannot retire epoch {e}: not below the current epoch {current}"
+                        "configured epoch {current} is below the recorded epoch {}: a rollback; \
+                         restore tee.store_envelope.epoch",
+                        before.current_epoch
                     )));
                 }
-                if before.rewrapped_through < *e {
-                    tracing::warn!(
-                        epoch = e,
-                        rewrapped_through = before.rewrapped_through,
-                        "retiring an epoch whose re-wrap sweep never completed: records still \
-                         under it are now unreadable"
-                    );
+                // Retirement is one-way: an epoch the ledger records as
+                // retired is never derived again, whatever the configuration
+                // says now (otherwise "erased by retirement" would mean
+                // "erased until someone edits a file").
+                if let Some((e, _)) = open.iter().find(|(e, _)| before.retired_epochs.contains(e)) {
+                    return Err(EnvelopeError::Epoch(format!(
+                        "epoch {e} is recorded as retired and cannot be reopened; remove it from \
+                         the open epochs (tee.store_envelope.retired_epochs must keep it)"
+                    )));
                 }
-            }
-            let mut retired_all = before.retired_epochs.clone();
-            for e in retired {
-                if !retired_all.contains(&e) {
-                    retired_all.push(e);
-                }
-            }
-            retired_all.sort_unstable();
-            let mut kek_ids = before.kek_ids.clone();
-            for (e, id) in open {
-                match kek_ids.iter().find(|(k, _)| *k == e) {
-                    Some((_, known)) if *known != id => {
+                if let Some(e) = retired.iter().find(|e| !before.retired_epochs.contains(e)) {
+                    if *e >= current {
                         return Err(EnvelopeError::Epoch(format!(
-                            "epoch {e} derives a different key than recorded: the enclave \
-                             identity changed; this store belongs to another deployment"
+                            "cannot retire epoch {e}: not below the current epoch {current}"
                         )));
                     }
-                    Some(_) => {}
-                    None => kek_ids.push((e, id)),
                 }
+                let mut retired_all = before.retired_epochs.clone();
+                for e in retired.iter().copied() {
+                    if !retired_all.contains(&e) {
+                        retired_all.push(e);
+                    }
+                }
+                retired_all.sort_unstable();
+                let mut kek_ids = before.kek_ids.clone();
+                for (e, id) in open.iter().copied() {
+                    match kek_ids.iter().find(|(k, _)| *k == e) {
+                        Some((_, known)) if *known != id => {
+                            return Err(EnvelopeError::Epoch(format!(
+                                "epoch {e} derives a different key than recorded: the enclave \
+                                 identity changed; this store belongs to another deployment"
+                            )));
+                        }
+                        Some(_) => {}
+                        None => kek_ids.push((e, id)),
+                    }
+                }
+                kek_ids.sort_unstable_by_key(|(e, _)| *e);
+                let after = EpochLedgerState {
+                    current_epoch: current,
+                    retired_epochs: retired_all,
+                    rewrapped_through: before.rewrapped_through,
+                    kek_ids,
+                    erased_through: before.erased_through,
+                };
+                if after == before && version.is_some() {
+                    return Ok(Reconciled { before, after });
+                }
+                if self.try_write(version, &after).await? {
+                    return Ok(Reconciled { before, after });
+                }
+                tracing::info!(
+                    attempt,
+                    "the epoch ledger changed while this instance reconciled it; re-reading"
+                );
             }
-            kek_ids.sort_unstable_by_key(|(e, _)| *e);
-            let after = EpochLedgerState {
-                current_epoch: current,
-                retired_epochs: retired_all,
-                rewrapped_through: before.rewrapped_through,
-                kek_ids,
-            };
-            if after != before || version.is_none() {
-                self.write(version, &after).await?;
-            }
-            Ok(Reconciled { before, after })
+            Err(EnvelopeError::Epoch(format!(
+                "{CONCURRENT_LEDGER_WRITE} (gave up after {RECONCILE_ATTEMPTS} attempts)"
+            )))
         })
     }
 
@@ -1024,6 +1190,21 @@ impl<S: KvStore + 'static> EpochLedger for KvEpochLedger<S> {
                 return Ok(());
             }
             state.rewrapped_through = epoch;
+            self.write(version, &state).await
+        })
+    }
+
+    fn mark_erased(
+        &self,
+        epoch: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EnvelopeError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let (mut state, version) = self.read().await?;
+            if state.erased_through >= epoch {
+                return Ok(());
+            }
+            state.erased_through = epoch;
             self.write(version, &state).await
         })
     }
@@ -1054,16 +1235,21 @@ pub struct EpochPlan {
     pub current: u32,
     /// The key of every open epoch, `current` included.
     pub keks: Vec<(u32, StoreKek)>,
-    /// The epochs this configuration retires. One that was open here is
-    /// swept before the retirement is recorded; one that never was is a
-    /// recorded no-op.
+    /// The epochs this configuration retires. Each is swept before its
+    /// retirement is recorded; one that never held a record sweeps
+    /// nothing and is recorded the same way.
     pub retired: Vec<u32>,
     /// How to derive the key of an epoch this boot retires (RFC-0014).
     /// A retired epoch's key is never derived again, but the boot that
     /// retires one needs it once: records still sealed under it are
     /// re-wrapped to the current epoch before the retirement is recorded,
-    /// so a straggler's writes are not erased. Without a deriver such
-    /// records are erased where they lie.
+    /// so a straggler's writes are not erased.
+    ///
+    /// Required to retire anything: without it
+    /// [`EnvelopeRuntime::activate`] refuses the retirement rather than
+    /// recording it blind, and if the deriver cannot produce the key the
+    /// retirement is deferred to the next boot. Nothing is ever erased
+    /// where it lies.
     pub deriver: Option<Arc<dyn EpochKeyDeriver>>,
 }
 
@@ -1116,13 +1302,15 @@ impl EnvelopeRuntime {
     /// re-wrap sweep if the epoch advanced, an earlier sweep never
     /// finished, or a retirement is pending.
     ///
-    /// Retirement is re-wrap-then-retire (RFC-0014): an epoch this boot
-    /// retires that was ever open here stays open until the sweep has
-    /// moved the records still sealed under it to the current epoch, and
-    /// only then is recorded as retired. An epoch that was never open
-    /// (a fresh deployment configured at a later epoch) is recorded
-    /// straight away — nothing can be sealed under it. Retirement stays
-    /// one-way either way: a recorded epoch is never reopened.
+    /// Retirement is re-wrap-then-retire (RFC-0014), with no exception:
+    /// the boot that retires an epoch derives its key, keeps it open for
+    /// its own process, sweeps every target, and records the retirement
+    /// only when the sweep left nothing under that epoch. An epoch that
+    /// never held a record sweeps nothing and is recorded the same way.
+    /// If the key cannot be derived the retirement is deferred to the next
+    /// boot (nothing is erased where it lies), and a plan with no deriver
+    /// at all is refused. Retirement stays one-way: a recorded epoch is
+    /// never reopened.
     ///
     /// The sweep is spawned detached; `Activation::sweeping` says whether
     /// one started.
@@ -1161,10 +1349,17 @@ impl EnvelopeRuntime {
             .await?;
 
         let mut keks = plan.keks;
-        // Retirements this boot asks for that the ledger does not know yet,
-        // split by whether anything can still be sealed under them.
+        // Retirements this boot asks for that the ledger does not know yet.
+        // Every one of them is derived and swept; only a target-less
+        // runtime (nothing to sweep) records one straight away.
         let mut retire_now: Vec<u32> = Vec::new();
         let mut retire_after_sweep: Vec<u32> = Vec::new();
+        // Key ids of retiring epochs the ledger does not know yet — a store
+        // sealed before the ledger existed has none. Recorded with the
+        // retirement, so later boots recognise those records as retired
+        // (readable as absent, deleted by the sweep) instead of as another
+        // deployment's.
+        let mut learned_ids: Vec<(u32, [u8; KEK_ID_LEN])> = Vec::new();
         for epoch in plan.retired.iter().copied() {
             if after.retired_epochs.contains(&epoch) {
                 continue;
@@ -1175,46 +1370,58 @@ impl EnvelopeRuntime {
                     plan.current
                 )));
             }
-            let Some(recorded) = after
+            let recorded = after
                 .kek_ids
                 .iter()
                 .find(|(e, _)| *e == epoch)
-                .map(|(_, id)| *id)
-            else {
-                // Never open here: no record can be sealed under it, so the
-                // retirement is a recorded no-op rather than a refusal that
-                // wedges the ledger (a fresh deployment configured at a
-                // later epoch boots).
-                retire_now.push(epoch);
+                .map(|(_, id)| *id);
+            // Retiring without deriving would record an erasure this boot
+            // cannot carry out: records under the epoch would stay in the
+            // namespace, unreadable and unattributable. Refuse instead.
+            let Some(deriver) = plan.deriver.as_ref() else {
+                return Err(EnvelopeError::Epoch(format!(
+                    "cannot retire epoch {epoch} without a key deriver: the boot that retires an \
+                     epoch re-wraps the records still sealed under it first (RFC-0014). Retire \
+                     from an instance whose enclave derives the store keys, or remove {epoch} \
+                     from tee.store_envelope.retired_epochs"
+                )));
+            };
+            let Some(kek) = deriver.derive(epoch) else {
+                // Fail closed: the enclave could not give the key back (a
+                // transient failure on this boot), so the sweep cannot move
+                // what is still under the epoch. Keep it out of the
+                // ledger's retired set and try again next boot.
+                tracing::warn!(
+                    epoch,
+                    "cannot derive the key of the epoch this boot retires; the retirement is \
+                     deferred to the next boot and nothing is erased"
+                );
                 continue;
             };
-            match plan.deriver.as_ref().and_then(|d| d.derive(epoch)) {
-                Some(kek) if kek.id != recorded => {
+            if let Some(recorded) = recorded {
+                if kek.id != recorded {
                     return Err(EnvelopeError::Epoch(format!(
                         "epoch {epoch} derives a different key than recorded: the enclave \
                          identity changed; this store belongs to another deployment"
-                    )))
+                    )));
                 }
-                Some(kek) if !self.targets.is_empty() => {
-                    keks.push((epoch, kek));
-                    retire_after_sweep.push(epoch);
-                }
-                // No namespace to sweep: there is nothing to move, so the
+            } else {
+                learned_ids.push((epoch, kek.id));
+            }
+            if self.targets.is_empty() {
+                // No namespace to sweep: nothing can be left behind, so the
                 // retirement is recorded straight away.
-                Some(_) => retire_now.push(epoch),
-                None => {
-                    tracing::warn!(
-                        epoch,
-                        "retiring an epoch without its key: records still sealed under it are \
-                         erased where they lie"
-                    );
-                    retire_now.push(epoch);
-                }
+                retire_now.push(epoch);
+            } else {
+                keks.push((epoch, kek));
+                retire_after_sweep.push(epoch);
             }
         }
-        if !retire_now.is_empty() {
+        let mut record_ids = open_ids.clone();
+        record_ids.extend(learned_ids.iter().copied());
+        if !retire_now.is_empty() || !learned_ids.is_empty() {
             after = ledger
-                .reconcile(plan.current, retire_now, open_ids.clone())
+                .reconcile(plan.current, retire_now, record_ids.clone())
                 .await?
                 .after;
         }
@@ -1232,40 +1439,72 @@ impl EnvelopeRuntime {
         let open_epochs = keys.open_epochs();
         let retired_epochs = keys.retired_epochs();
         self.keyring.install_epochs(keys)?;
-        // A retirement is pending, the epoch advanced, or an earlier sweep
-        // never finished: in each case one scan moves everything to the
-        // current epoch and deletes what is under a retired one.
+        // The rows a sweep deletes are the ones under an epoch the ledger
+        // already records as retired; the epochs this boot is retiring are
+        // still open, so their leftovers belong to the *next* boot's sweep
+        // (RFC-0014 straggler residual).
+        let erasable_through = after.retired_epochs.iter().copied().max().unwrap_or(0);
+        // A retirement is pending, the epoch advanced, an earlier sweep
+        // never finished, or a recorded retirement has not been swept yet:
+        // in each case one scan moves everything to the current epoch and
+        // deletes what is under a retired one.
         let sweeping = !self.targets.is_empty()
             && (before.rewrapped_through < current_epoch
                 || !retire_after_sweep.is_empty()
-                || after.retired_epochs != before.retired_epochs);
+                || after.retired_epochs != before.retired_epochs
+                || after.erased_through < erasable_through);
         let retiring_epochs = retire_after_sweep.clone();
         if sweeping {
             let targets = self.targets.clone();
             let ledger = Arc::clone(ledger);
             tokio::spawn(async move {
+                // `clean`: nothing this deployment can act on was left
+                // behind. A row under a key id we have never derived is
+                // counted apart (`foreign`) and warned about: it cannot be
+                // attributed to any of our epochs, so it must not hold a
+                // retirement — or one stray row from another deployment
+                // would defer every retirement for ever.
                 let mut clean = true;
+                let mut blocked: Vec<u32> = Vec::new();
                 for target in &targets {
                     match target.rewrap_all_boxed().await {
                         Ok(report) => {
                             tracing::info!(?report, "store envelope re-wrap sweep");
+                            if report.foreign > 0 {
+                                tracing::warn!(
+                                    namespace = %report.namespace,
+                                    foreign = report.foreign,
+                                    "records sealed under a key id this deployment has never \
+                                     derived; they are left in place and hold nothing up"
+                                );
+                            }
                             if report.conflicts > 0 || report.unreadable > 0 {
                                 clean = false;
                             }
+                            blocked.extend(report.blocked_epochs.iter().copied());
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "store envelope re-wrap sweep failed");
                             clean = false;
+                            // Nothing is known about what is left: treat
+                            // every retiring epoch as blocked.
+                            blocked.extend(retire_after_sweep.iter().copied());
                         }
                     }
                 }
-                if clean {
-                    // Only now: every record that was still under a retiring
-                    // epoch is re-wrapped, so recording the retirement erases
-                    // nothing that was live at this boot.
-                    if !retire_after_sweep.is_empty() {
+                let deferred: Vec<u32> = retire_after_sweep
+                    .iter()
+                    .copied()
+                    .filter(|e| blocked.contains(e))
+                    .collect();
+                if !retire_after_sweep.is_empty() {
+                    if deferred.is_empty() {
+                        // Only now: every record that was still under a
+                        // retiring epoch is re-wrapped, so recording the
+                        // retirement erases nothing that was live at this
+                        // boot.
                         match ledger
-                            .reconcile(current_epoch, retire_after_sweep.clone(), open_ids)
+                            .reconcile(current_epoch, retire_after_sweep.clone(), record_ids)
                             .await
                         {
                             Ok(_) => tracing::info!(
@@ -1278,7 +1517,15 @@ impl EnvelopeRuntime {
                                 "could not record the retirement; it is retried at the next boot"
                             ),
                         }
+                    } else {
+                        tracing::warn!(
+                            epochs = ?deferred,
+                            "retirement deferred: the sweep left records sealed under these \
+                             epochs, so they stay open and the next boot tries again"
+                        );
                     }
+                }
+                if clean {
                     match ledger.mark_rewrapped(current_epoch).await {
                         Ok(()) => tracing::info!(
                             epoch = current_epoch,
@@ -1287,14 +1534,19 @@ impl EnvelopeRuntime {
                         ),
                         Err(e) => tracing::warn!(error = %e, "could not record the re-wrap"),
                     }
-                } else {
-                    if !retire_after_sweep.is_empty() {
-                        tracing::warn!(
-                            epochs = ?retire_after_sweep,
-                            "retirement deferred: the sweep left records behind, so the epochs \
-                             stay open and the next boot tries again"
-                        );
+                    if erasable_through > 0 {
+                        match ledger.mark_erased(erasable_through).await {
+                            Ok(()) => tracing::info!(
+                                epoch = erasable_through,
+                                "the rows left under the retired epochs are deleted; boots stop \
+                                 sweeping for them"
+                            ),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "could not record the erasure sweep")
+                            }
+                        }
                     }
+                } else {
                     tracing::warn!(
                         epoch = current_epoch,
                         "re-wrap sweep left records behind; it runs again at the next boot"
@@ -1553,6 +1805,43 @@ mod tests {
         }
     }
 
+    /// Like [`plan_with_keys`] but with the deriver the test wants: `None`
+    /// for no deriver at all, or one that refuses some epochs.
+    fn plan_with_deriver(
+        current: u32,
+        open: &[u8],
+        retired: &[u32],
+        deriver: Option<Arc<dyn EpochKeyDeriver>>,
+    ) -> EpochPlan {
+        EpochPlan {
+            current,
+            keks: open.iter().map(|&e| (u32::from(e), kek(e))).collect(),
+            retired: retired.to_vec(),
+            deriver,
+        }
+    }
+
+    /// A backend with the two namespaces a runtime needs.
+    fn store_and_meta() -> InMemoryBackend {
+        InMemoryBackend::open(&[
+            NamespaceConfig::new("records"),
+            NamespaceConfig::new("store_meta"),
+        ])
+    }
+
+    /// Wait until `check` holds, or give up (the sweep is detached).
+    async fn eventually(
+        mut check: impl FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
+    ) -> bool {
+        for _ in 0..50 {
+            if check().await {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    }
+
     #[test]
     fn test_labels_and_epoch_keys() {
         assert_eq!(store_kek_label(1), STORE_KEK_LABEL);
@@ -1644,7 +1933,9 @@ mod tests {
                 rewrapped: 3,
                 conflicts: 0,
                 retired: 0,
-                unreadable: 0
+                unreadable: 0,
+                foreign: 0,
+                blocked_epochs: Vec::new(),
             }
         );
         for k in [b"a".as_slice(), b"b", b"legacy", b"c"] {
@@ -1944,18 +2235,34 @@ mod tests {
             Some(b"v".to_vec()),
             "already re-wrapped to epoch 2"
         );
-        // An epoch that was never open here is a recorded no-op, not a
-        // refusal: nothing can be sealed under it, and refusing would wedge
-        // the ledger both ways.
+        // An epoch that never held a record here goes through the same
+        // path: its key is derived, its id recorded, and (no namespace to
+        // sweep) the retirement recorded straight away.
         let runtime4 = EnvelopeRuntime::new(EnvelopeKeyring::new()).with_ledger(ledger.clone());
         let act4 = runtime4.activate(plan(4, &[2, 4], &[1, 3])).await.unwrap();
-        assert_eq!(act4.retired_epochs, vec![1], "epoch 3 has no key to retire");
+        assert_eq!(
+            act4.retired_epochs,
+            vec![1, 3],
+            "both retired epochs are known by their key id"
+        );
         assert_eq!(ledger.read().await.unwrap().0.retired_epochs, vec![1, 3]);
+        assert!(
+            ledger
+                .read()
+                .await
+                .unwrap()
+                .0
+                .kek_ids
+                .contains(&(3, kek(3).id())),
+            "the retiring boot recorded the epoch's key id, so its records are recognised"
+        );
     }
 
     /// A fresh deployment configured at a later epoch with the earlier one
-    /// already retired boots: the retirement is recorded, nothing is
-    /// derived for it, and the one-way rule still holds afterwards.
+    /// already retired boots: the epoch is derived and swept like any
+    /// other (it holds nothing, so the sweep is trivial), the retirement is
+    /// recorded when the sweep comes back clean, and the one-way rule
+    /// still holds afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_fresh_deployment_with_a_never_open_retired_epoch_boots() {
         let b = InMemoryBackend::open(&[
@@ -1978,13 +2285,25 @@ mod tests {
             .await
             .expect("epoch 2 with epoch 1 retired boots on an empty store");
         assert_eq!(act.current_epoch, 2);
-        assert_eq!(act.open_epochs, vec![2]);
-        assert!(
-            act.retired_epochs.is_empty(),
-            "epoch 1 was never open, so there is no key to refuse"
+        assert_eq!(
+            act.open_epochs,
+            vec![1, 2],
+            "the retiring epoch stays open for the boot that sweeps it"
         );
-        assert!(act.retiring_epochs.is_empty());
-        assert_eq!(ledger.read().await.unwrap().0.retired_epochs, vec![1]);
+        assert!(act.retired_epochs.is_empty(), "not retired until swept");
+        assert_eq!(act.retiring_epochs, vec![1]);
+        assert!(act.sweeping);
+        for _ in 0..50 {
+            if ledger.read().await.unwrap().0.retired_epochs == vec![1] {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            ledger.read().await.unwrap().0.retired_epochs,
+            vec![1],
+            "a sweep over an epoch that holds nothing is clean, so the retirement is recorded"
+        );
 
         store.put(b"a", b"v").await.unwrap();
         assert_eq!(store.get(b"a").await.unwrap(), Some(b"v".to_vec()));
@@ -2082,6 +2401,400 @@ mod tests {
             store2.get(b"straggler").await.unwrap(),
             Some(b"live".to_vec())
         );
+    }
+
+    /// A store sealed under epoch 1 by a build that had no epoch ledger
+    /// (RFC-0010) is re-wrapped when its epoch is retired, not wedged: the
+    /// retiring boot derives epoch 1's key even though the ledger has no
+    /// `kek_id` for it, records the id, sweeps, and only then retires.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_pre_ledger_store_is_rewrapped_when_its_epoch_is_retired() {
+        let b = store_and_meta();
+        // Sealed before the ledger existed: nothing in `store_meta`.
+        sealed(
+            &b,
+            EnvelopeConfig::default(),
+            EnvelopeKeyring::with_key(kek(1)),
+        )
+        .put(b"c-1", b"token")
+        .await
+        .unwrap();
+        assert_eq!(b.namespace("store_meta").list_all().await.unwrap().len(), 0);
+
+        // The first boot on the new build, configured as the ops guide's
+        // shortcut does it: epoch 2 with epoch 1 already retired.
+        let ring = EnvelopeKeyring::new();
+        let store = sealed(&b, EnvelopeConfig::default(), ring.clone());
+        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
+        let runtime = EnvelopeRuntime::new(ring.clone())
+            .with_target(Arc::new(sealed(
+                &b,
+                EnvelopeConfig::default(),
+                ring.clone(),
+            )))
+            .with_ledger(ledger.clone());
+        let act = runtime
+            .activate(plan_with_keys(2, &[2], &[1]))
+            .await
+            .unwrap();
+        assert_eq!(act.retiring_epochs, vec![1]);
+        assert!(act.retired_epochs.is_empty(), "not before the sweep");
+
+        let l = Arc::clone(&ledger);
+        assert!(
+            eventually(move || {
+                let l = Arc::clone(&l);
+                Box::pin(async move { l.read().await.unwrap().0.retired_epochs == vec![1] })
+            })
+            .await,
+            "the retirement is recorded once the sweep is clean"
+        );
+        // The record is readable, under the current epoch, and the scans
+        // that a wedged store fails (janitor, `find_by`) work.
+        assert_eq!(store.get(b"c-1").await.unwrap(), Some(b"token".to_vec()));
+        assert_eq!(
+            record_kek_id(&b.namespace("records").get(b"c-1").await.unwrap().unwrap()),
+            Some(kek(2).id())
+        );
+        assert_eq!(store.list_all().await.unwrap().len(), 1);
+        assert!(
+            ledger
+                .read()
+                .await
+                .unwrap()
+                .0
+                .kek_ids
+                .contains(&(1, kek(1).id())),
+            "the ledger learned the retiring epoch's key id"
+        );
+    }
+
+    /// Fail closed: a deriver that cannot produce the retiring epoch's key
+    /// defers the retirement to the next boot instead of recording an
+    /// erasure this boot cannot carry out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_deriver_that_refuses_defers_the_retirement() {
+        let b = store_and_meta();
+        sealed(
+            &b,
+            EnvelopeConfig::default(),
+            EnvelopeKeyring::with_key(kek(1)),
+        )
+        .put(b"c-1", b"token")
+        .await
+        .unwrap();
+        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
+        let ring = EnvelopeKeyring::new();
+        let runtime = EnvelopeRuntime::new(ring.clone())
+            .with_target(Arc::new(sealed(
+                &b,
+                EnvelopeConfig::default(),
+                ring.clone(),
+            )))
+            .with_ledger(ledger.clone());
+        // The enclave answers for every epoch but the one being retired.
+        let deriver: Arc<dyn EpochKeyDeriver> = Arc::new(|epoch: u32| {
+            (epoch != 1)
+                .then(|| u8::try_from(epoch).ok().map(kek))
+                .flatten()
+        });
+        let act = runtime
+            .activate(plan_with_deriver(2, &[2], &[1], Some(deriver)))
+            .await
+            .expect("the boot goes on; only the retirement waits");
+        assert!(act.retiring_epochs.is_empty());
+        assert!(act.retired_epochs.is_empty());
+
+        // Give any sweep time to run, then check nothing was erased.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            ledger.read().await.unwrap().0.retired_epochs.is_empty(),
+            "the retirement is not recorded without the key"
+        );
+        assert_eq!(
+            record_kek_id(&b.namespace("records").get(b"c-1").await.unwrap().unwrap()),
+            Some(kek(1).id()),
+            "the record is still there, still under epoch 1"
+        );
+    }
+
+    /// A plan with no deriver at all cannot retire: refusing is the only
+    /// fail-closed answer, since the boot could neither re-wrap nor
+    /// recognise what is left under the epoch.
+    #[tokio::test]
+    async fn test_retiring_without_a_deriver_is_refused() {
+        let b = store_and_meta();
+        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
+        let runtime = EnvelopeRuntime::new(EnvelopeKeyring::new()).with_ledger(ledger);
+        let err = runtime
+            .activate(plan_with_deriver(2, &[2], &[1], None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot retire epoch 1"), "{err}");
+        assert!(err.contains("key deriver"), "{err}");
+    }
+
+    /// `tee.store_envelope.epoch = 0` is refused (epochs start at 1).
+    #[tokio::test]
+    async fn test_epoch_zero_is_refused() {
+        let b = store_and_meta();
+        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
+        let runtime = EnvelopeRuntime::new(EnvelopeKeyring::new()).with_ledger(ledger);
+        let err = runtime
+            .activate(plan_with_keys(0, &[1], &[]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be at least 1"), "{err}");
+    }
+
+    /// The straggler residual: a record written under an epoch *after* the
+    /// sweep that retired it stays until a sweep deletes it, and
+    /// `erased_through` is what makes the next boot run that sweep.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_the_next_boot_sweeps_a_straggler_written_after_the_retirement() {
+        let b = store_and_meta();
+        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
+        let cfg = EnvelopeConfig::default();
+
+        // The boot that retires epoch 1.
+        let ring = EnvelopeKeyring::new();
+        let runtime = EnvelopeRuntime::new(ring.clone())
+            .with_target(Arc::new(sealed(&b, cfg, ring.clone())))
+            .with_ledger(ledger.clone());
+        runtime
+            .activate(plan_with_keys(2, &[2], &[1]))
+            .await
+            .unwrap();
+        let l = Arc::clone(&ledger);
+        assert!(
+            eventually(move || {
+                let l = Arc::clone(&l);
+                Box::pin(async move { l.read().await.unwrap().0.retired_epochs == vec![1] })
+            })
+            .await
+        );
+        assert_eq!(
+            ledger.read().await.unwrap().0.erased_through,
+            0,
+            "a sweep cannot have deleted what is written after it"
+        );
+
+        // An instance still on epoch 1 writes after that sweep.
+        sealed(&b, cfg, EnvelopeKeyring::with_key(kek(1)))
+            .put(b"straggler", b"live")
+            .await
+            .unwrap();
+
+        // The next boot sweeps once more and deletes it.
+        let ring2 = EnvelopeKeyring::new();
+        let runtime2 = EnvelopeRuntime::new(ring2.clone())
+            .with_target(Arc::new(sealed(&b, cfg, ring2.clone())))
+            .with_ledger(ledger.clone());
+        let act2 = runtime2
+            .activate(plan_with_keys(2, &[2], &[1]))
+            .await
+            .unwrap();
+        assert!(
+            act2.sweeping,
+            "the rows left under a retired epoch have not been swept yet"
+        );
+        let l = Arc::clone(&ledger);
+        assert!(
+            eventually(move || {
+                let l = Arc::clone(&l);
+                Box::pin(async move { l.read().await.unwrap().0.erased_through == 1 })
+            })
+            .await,
+            "the sweep records that it emptied the retired epoch"
+        );
+        assert_eq!(
+            b.namespace("records").get(b"straggler").await.unwrap(),
+            None,
+            "the straggler's row is deleted, not merely unreadable"
+        );
+
+        // And the boot after that has nothing to sweep.
+        let ring3 = EnvelopeKeyring::new();
+        let runtime3 = EnvelopeRuntime::new(ring3.clone())
+            .with_target(Arc::new(sealed(&b, cfg, ring3.clone())))
+            .with_ledger(ledger.clone());
+        let act3 = runtime3
+            .activate(plan_with_keys(2, &[2], &[1]))
+            .await
+            .unwrap();
+        assert!(!act3.sweeping, "everything is swept; no scan at boot");
+    }
+
+    /// A record under a key id this deployment never derived (another
+    /// deployment's row) is reported and left alone: it must not defer the
+    /// retirement of an unrelated epoch for ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_foreign_record_does_not_defer_a_retirement() {
+        let b = store_and_meta();
+        let cfg = EnvelopeConfig::default();
+        sealed(&b, cfg, EnvelopeKeyring::with_key(kek(1)))
+            .put(b"ours", b"v")
+            .await
+            .unwrap();
+        // Another deployment's record, dropped into the namespace.
+        b.namespace("records")
+            .put(b"theirs", &seal(&kek(9), b"records", b"theirs", b"v"))
+            .await
+            .unwrap();
+
+        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
+        let ring = EnvelopeKeyring::new();
+        let runtime = EnvelopeRuntime::new(ring.clone())
+            .with_target(Arc::new(sealed(&b, cfg, ring.clone())))
+            .with_ledger(ledger.clone());
+        runtime
+            .activate(plan_with_keys(2, &[2], &[1]))
+            .await
+            .unwrap();
+        let l = Arc::clone(&ledger);
+        assert!(
+            eventually(move || {
+                let l = Arc::clone(&l);
+                Box::pin(async move { l.read().await.unwrap().0.retired_epochs == vec![1] })
+            })
+            .await,
+            "a foreign record does not hold the retirement"
+        );
+        assert!(
+            b.namespace("records")
+                .get(b"theirs")
+                .await
+                .unwrap()
+                .is_some(),
+            "and it is left where it is"
+        );
+    }
+
+    /// A ledger store that lets another instance write between the read and
+    /// the compare-and-swap, once — the simultaneous-first-boot race.
+    #[derive(Clone)]
+    struct RaceOnce {
+        inner: InMemoryNamespace,
+        raced: Arc<AtomicBool>,
+    }
+
+    impl KvStore for RaceOnce {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &[u8]) -> Result<(), KvError> {
+            self.inner.delete(key).await
+        }
+        async fn list_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
+            self.inner.list_all().await
+        }
+        async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
+            self.inner.get_versioned(key).await
+        }
+        async fn put_if_version(
+            &self,
+            key: &[u8],
+            expected: Option<u64>,
+            value: &[u8],
+        ) -> Result<CasOutcome, KvError> {
+            if !self.raced.swap(true, Ordering::SeqCst) {
+                // The other instance got there first with the same plan.
+                let theirs = crate::versioned::serialize(
+                    LEDGER_MAGIC,
+                    LEDGER_VERSION,
+                    &EpochLedgerState {
+                        current_epoch: 1,
+                        retired_epochs: Vec::new(),
+                        rewrapped_through: 0,
+                        kek_ids: vec![(1, kek(1).id())],
+                        erased_through: 0,
+                    },
+                )
+                .expect("serialize");
+                self.inner.put(key, &theirs).await?;
+            }
+            self.inner.put_if_version(key, expected, value).await
+        }
+    }
+
+    /// Two instances booting together against an empty ledger: the one that
+    /// loses the compare-and-swap re-reads and goes on, instead of panicking
+    /// the process.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_lost_ledger_race_on_first_boot_is_retried() {
+        let b = store_and_meta();
+        let ledger = KvEpochLedger::new(RaceOnce {
+            inner: b.namespace("store_meta"),
+            raced: Arc::new(AtomicBool::new(false)),
+        });
+        let ring = EnvelopeKeyring::new();
+        let runtime = EnvelopeRuntime::new(ring).with_ledger(Arc::new(ledger));
+        let act = runtime
+            .activate(plan_with_keys(1, &[1], &[]))
+            .await
+            .expect("a lost first-boot race is retried, not a boot failure");
+        assert_eq!(act.current_epoch, 1);
+        let (state, _) = KvEpochLedger::new(b.namespace("store_meta"))
+            .read()
+            .await
+            .unwrap();
+        assert_eq!(state.kek_ids, vec![(1, kek(1).id())]);
+    }
+
+    /// A ledger written before `erased_through` existed reads back with the
+    /// rest of its fields intact.
+    #[tokio::test]
+    async fn test_a_version_1_ledger_record_still_reads() {
+        #[derive(serde::Serialize)]
+        struct V1 {
+            current_epoch: u32,
+            retired_epochs: Vec<u32>,
+            rewrapped_through: u32,
+            kek_ids: Vec<(u32, [u8; KEK_ID_LEN])>,
+        }
+        let b = InMemoryBackend::open(&[NamespaceConfig::new("store_meta")]);
+        let v1 = V1 {
+            current_epoch: 2,
+            retired_epochs: vec![1],
+            rewrapped_through: 2,
+            kek_ids: vec![(1, kek(1).id()), (2, kek(2).id())],
+        };
+        b.namespace("store_meta")
+            .put(
+                LEDGER_KEY,
+                &crate::versioned::serialize(LEDGER_MAGIC, 1, &v1).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let ledger = KvEpochLedger::new(b.namespace("store_meta"));
+        let (state, _) = ledger.read().await.unwrap();
+        assert_eq!(state.current_epoch, 2);
+        assert_eq!(state.retired_epochs, vec![1]);
+        assert_eq!(state.rewrapped_through, 2);
+        assert_eq!(state.kek_ids.len(), 2);
+        assert_eq!(
+            state.erased_through, 0,
+            "unknown to the old format: assume the sweep still has to run"
+        );
+        // The next write upgrades it in place.
+        ledger.mark_erased(1).await.unwrap();
+        let (state, _) = ledger.read().await.unwrap();
+        assert_eq!(state.erased_through, 1);
+        assert_eq!(state.retired_epochs, vec![1]);
+        let raw = b
+            .namespace("store_meta")
+            .get(LEDGER_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&raw[..4], LEDGER_MAGIC);
+        assert_eq!(raw[4], LEDGER_VERSION);
     }
 
     #[tokio::test]
