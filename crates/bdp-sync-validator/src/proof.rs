@@ -22,7 +22,7 @@ use std::fmt;
 
 use ark_ff::PrimeField;
 use bdp_sync_commitment::CommitmentProof;
-use bdp_sync_commitment_verkle::{dev_srs_digest, installed_srs_digest};
+use bdp_sync_commitment_verkle::{dev_srs_digest, explicit_srs_digest};
 
 use crate::{verify, Commitment};
 
@@ -64,6 +64,10 @@ pub enum PreviousProof {
 /// Why a proof check failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProofVerificationError {
+    /// No SRS was explicitly installed in this process; nothing can be
+    /// verified (a silent default to the development SRS would let a dev
+    /// prover pass).
+    SrsNotInstalled,
     /// The prover's SRS is not the one loaded in this process.
     SrsMismatch {
         disclosed: [u8; 32],
@@ -85,6 +89,7 @@ pub enum ProofVerificationError {
 impl fmt::Display for ProofVerificationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SrsNotInstalled => f.write_str("no KZG SRS installed in this process"),
             Self::SrsMismatch { disclosed, loaded } => write!(
                 f,
                 "prover's SRS digest {} differs from the loaded SRS {}",
@@ -113,10 +118,20 @@ pub fn is_dev_srs(digest: &[u8; 32]) -> bool {
     *digest == dev_srs_digest()
 }
 
+/// The SRS this process explicitly installed, or `SrsNotInstalled`.
+fn loaded_srs_digest() -> Result<[u8; 32], ProofVerificationError> {
+    explicit_srs_digest().ok_or(ProofVerificationError::SrsNotInstalled)
+}
+
 /// Check that the SRS the prover disclosed is the SRS loaded in this
 /// process, so the openings below are checked under the right basis.
+///
+/// Fails with [`ProofVerificationError::SrsNotInstalled`] when the caller
+/// never installed an SRS (`install_srs_from_spec`, or
+/// `install_embedded_dev_srs` for development): this never installs the
+/// development SRS as a side effect.
 pub fn check_srs_digest(disclosed: &[u8; 32]) -> Result<(), ProofVerificationError> {
-    let loaded = installed_srs_digest();
+    let loaded = loaded_srs_digest()?;
     if *disclosed == loaded {
         Ok(())
     } else {
@@ -146,6 +161,7 @@ pub fn verify_change_proof(
     prev_commitment_root: &[u8],
     fields: &ProofFields<'_>,
 ) -> Result<PreviousProof, ProofVerificationError> {
+    loaded_srs_digest()?;
     let value = match fields.change_type {
         CHANGE_ADDED | CHANGE_MODIFIED => Some(BlsFr::from_le_bytes_mod_order(fields.content_hash)),
         CHANGE_REMOVED => None,
@@ -182,6 +198,12 @@ pub fn verify_change_proof(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests share the process-global SRS; every test records the dev SRS
+    /// as the explicit choice so verification is allowed.
+    fn ensure_dev_srs() -> [u8; 32] {
+        bdp_sync_commitment_verkle::install_embedded_dev_srs().expect("dev SRS")
+    }
     use bdp_sync_commitment::SyncCommitment;
     use bdp_sync_commitment_verkle::VerkleSyncCommitment;
 
@@ -194,6 +216,7 @@ mod tests {
 
     #[test]
     fn test_added_and_modified_proofs_verify_and_tampering_fails() {
+        ensure_dev_srs();
         let mut tree = VerkleSyncCommitment::new();
         tree.insert(KEY, value(&CONTENT));
         let root = tree.root();
@@ -260,6 +283,7 @@ mod tests {
 
     #[test]
     fn test_removed_change_proves_absence() {
+        ensure_dev_srs();
         let mut tree = VerkleSyncCommitment::new();
         tree.insert(KEY, value(&CONTENT));
         tree.remove(KEY);
@@ -290,6 +314,7 @@ mod tests {
 
     #[test]
     fn test_previous_proof_semantics() {
+        ensure_dev_srs();
         // Previous tree: key present then cleared, so an absence proof exists.
         let mut tree = VerkleSyncCommitment::new();
         tree.insert(KEY, value(&CONTENT));
@@ -334,9 +359,7 @@ mod tests {
 
     #[test]
     fn test_srs_digest_check() {
-        // The tests above touched the tree, so the embedded dev SRS is the
-        // installed one in this process.
-        let loaded = installed_srs_digest();
+        let loaded = ensure_dev_srs();
         assert!(is_dev_srs(&loaded));
         assert_eq!(check_srs_digest(&loaded), Ok(()));
         let other = [0xAB; 32];

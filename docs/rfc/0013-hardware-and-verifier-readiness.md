@@ -46,6 +46,13 @@ deployment on SEV-SNP hardware:
 - A verifier-side KDS fetch: the prover carries the chain on the wire
   (RFC-0008), and a verifier that gets a stream without one should
   reject it, not repair it.
+- VLEK-signed reports and masked chip ids. The KDS `/vcek/` endpoint
+  serves VCEKs only; a report signed by a VLEK (`KEY_INFO.SIGNING_KEY = 1`,
+  the AWS model) needs the host-provisioned VLEK table, and a report whose
+  `CHIP_ID` is all zeros (`MASK_CHIP_ID` set on the host) names no chip
+  the KDS could answer for. Both are refused before any fetch, with the
+  reason in the error; this stack does not add the `/vlek/` path or an
+  ASVK root.
 
 ## Design
 
@@ -73,15 +80,22 @@ ASK+ARK GET {base}/vcek/v1/{Product}/cert_chain                                 
 `chip_id` and the four SPL values come from the report's `CHIP_ID` and
 `REPORTED_TCB`, so the fetched VCEK is exactly the one that signed it.
 `Product` is inferred from the report's CPUID family and model (report
-version 3: family 0x19 model 0x00–0x0F Milan, 0x10–0x1F Genoa; family
-0x1A Turin) or, for older firmware that does not report them, taken from
-`product`. The fetched chain goes through the same verification as a
-provisioned one (RFC-0008: ARK pinned to AMD's roots, VCEK → ASK → ARK,
-report signature) before the enclave starts, so a wrong or hostile KDS
-answer is a startup failure, not a weaker identity. The fetch runs on a
-plain thread outside the async runtime, with a bounded timeout, and is
-logged with the product and TCB it asked for. A host that does provision
-the table never contacts the KDS.
+version 3: family 0x19 model 0x00–0x0F Milan, 0x10–0x1F and 0xA0–0xAF
+Genoa — Bergamo and Siena share Genoa's endpoint; family 0x1A Turin) or,
+for older firmware that does not report them, taken from `product`.
+Before anything is fetched the report must be VCEK-signed and carry a
+non-zero `CHIP_ID` (see Non-Goals). The fetched chain goes through the
+same verification as a provisioned one (RFC-0008: ARK pinned to AMD's
+roots, VCEK → ASK → ARK, report signature) before the enclave starts, so
+a wrong or hostile KDS answer is a startup failure, not a weaker identity.
+The fetch runs on a plain thread outside the async runtime, with a
+bounded timeout; the client is `https`-only unless
+`allow_insecure_base_url` is set, follows no redirect (AMD's KDS issues
+none, and one could move the chip id and TCB onto plaintext), reads at
+most 64 KiB per answer, and logs the product and TCB it asked for. TLS
+trust for the fetch comes from the guest's platform CA store, so the
+image needs a CA bundle (`ca-certificates`) on table-less hosts. A host
+that does provision the table never contacts the KDS.
 
 ### Verifier registry (Stage 2)
 
@@ -112,9 +126,14 @@ attestation-registry-v1.4.0.json`.
 
 `deploy/snp/reference-guest.json` declares the reference confidential VM
 profile: the OVMF build (Ubuntu's `ovmf` package, the AmdSev target
-`OVMF.amdsev.fd`, with the SHA-256 of the file), the VMM, the vCPU types
-and counts a deployment may use. `cli tee measure --json` emits a registry fragment for
-one profile entry. The release workflow runs it for every entry of the
+`OVMF.amdsev.fd`, with the SHA-256 of the file, the package build that
+has it and the archive it can be fetched from once Ubuntu drops the
+build), the VMM, the guest's `SEV_FEATURES` (`guest_features`, `0x1` =
+SNPActive only; part of the launch digest, so a guest launched with
+debug-swap, restricted injection or secure TSC never lands on these
+measurements) and the vCPU types and counts a deployment may use.
+`cli tee measure --json` emits a registry fragment for one profile entry
+(`--guest-features` for the VMSA features). The release workflow runs it for every entry of the
 reference profile and attaches `attestation-registry-<version>.json` to
 the GitHub release, labelled with the version, vCPU count, CPU type and
 VMM, together with the SHA-256 of every release binary. A verifier that

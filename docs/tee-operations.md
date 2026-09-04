@@ -268,8 +268,8 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    the VMM launches with, and it prints the digest the PSP will produce.
    This is the right way to update members' allow-lists ahead of a
    rollout and to publish an expected measurement alongside a release
-   (design §9.1 reproducible builds; the CI step that does so is not
-   written yet).
+   (design §9.1 reproducible builds; section 2.4 is the CI step that does
+   so).
 
    ```sh
    # Measured direct boot on QEMU, 4 vCPUs, Milan hosts:
@@ -293,9 +293,10 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    ```
 
    The result is only as good as the inputs: a different vCPU count, CPU
-   model, VMM, OVMF build or command line gives a different digest, and the
-   value must be compared with what a booted instance actually reports
-   (method 1) at least once per image.
+   model, VMM, OVMF build, command line or guest feature set
+   (`--guest-features`, the VMSA `SEV_FEATURES`; `0x1` = SNPActive only)
+   gives a different digest, and the value must be compared with what a
+   booted instance actually reports (method 1) at least once per image.
 3. **From the registration.** `cli attester show` lists the measurements
    the attester certified; if the deployment is registered, that set and
    the allow-list should agree.
@@ -313,9 +314,12 @@ only when the crate version does.
 
 Each release publishes `attestation-registry-<version>.json` (RFC-0013): the
 launch measurements of the **reference guest profile** in
-`deploy/snp/reference-guest.json` (Ubuntu's `OVMF.amdsev.fd`, `qemu`, the
-listed vCPU counts and CPU types; the label of every entry names the
-version, the profile entry and the SHA-256 of the OVMF that was measured)
+`deploy/snp/reference-guest.json` (Ubuntu's `OVMF.amdsev.fd`, `qemu`,
+`guest_features = 0x1`, the listed vCPU counts and CPU types; the label
+of every entry names the version, the profile entry, the guest features
+and the SHA-256 of the OVMF that was measured; the profile also records
+the `ovmf` package build and the archive URL so the OVMF can be fetched
+after Ubuntu drops the build)
 and the SHA-256 of every release binary. It is a verifier-registry
 fragment (section 5.1): a verifier passes it next to its own policy, an
 operator launching the reference profile lands on one of its
@@ -772,19 +776,38 @@ Then pin it:
 ```hocon
 commitment {
   srs {
-    source = "s3://…/trusted_setup_4096.json"   # or file:///etc/bdp/…, or the GitHub URL
+    source = "file:///etc/bdp/trusted_setup_4096.json"   # or a bare path, or an http(s) URL
     format = "ethereum-kzg-json"
     sha256 = "f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f"
   }
 }
 ```
 
-At startup the binary fetches the bytes, checks the pin (`SRS pin
-mismatch` is a startup failure), checks `e(τ·G₁, G₂) = e(G₁, τ·G₂)`,
-derives the tree's Lagrange basis and logs
-`KZG SRS installed from pinned source` with the `srs_digest`. Leaving the section out keeps the
-embedded development SRS and logs a warning; the mock provider runs that
-way. (The Aztec Ignition transcript is over BN254, not the production
+At startup the binary fetches the bytes (`file://`, a bare path or
+`http(s)://`; one attempt, no size cap — the pin is checked before
+anything is parsed), checks the pin (`SRS pin mismatch` is a startup
+failure), checks that the setup is built on the standard generators and
+that `e(τ·G₁, G₂) = e(G₁, τ·G₂)`, derives the tree's Lagrange basis and
+logs `KZG SRS installed from pinned source` with the `srs_digest`. The
+generator check matters: the RFC-0011 extension offset `H` is hashed to
+the curve independently of the setup, and its nothing-up-my-sleeve
+property assumes the basis is built on `G₁`; a setup on `s·G₁` for a
+known `s` would pass the pairing check and make `H` a known polynomial.
+Leaving the section out keeps the embedded development SRS and logs a
+warning; the mock provider runs that way.
+
+The `srs_digest` covers the canonical bytes **including the Lagrange
+basis this release derives** from the ceremony's monomial points, so it
+identifies the setup *as this code uses it*: the Ethereum ceremony
+setup's digest is
+
+```text
+21395a905fe4ee9f089b2330d5198e159e436164452f64be195d93f80468ff47
+```
+
+(pinned by `crates/bdp-sync-commitment-verkle/tests/ceremony_srs.rs`,
+which fails if the derivation changes). This is the value to put in
+`accepted_srs_digests` and to compare with `SRS disclosed`. (The Aztec Ignition transcript is over BN254, not the production
 curve; it is not usable here.)
 
 ### 7.2 Verifying proofs with the CLI
@@ -802,8 +825,8 @@ cli transaction load … \
   Root:           8f…
   Prev root:      a3…
   Transactions:   42
-  SRS loaded:     61c0…
-  SRS disclosed:  61c0… (matches) ✓
+  SRS loaded:     2139…
+  SRS disclosed:  2139… (matches) ✓
   Proofs:         42/42 verified against the root ✓
 ```
 
@@ -842,9 +865,20 @@ the same account at once. A client that hits a live lease gets
 ABORTED: a sync of consent … account … is in progress; retry in 118s
 ```
 
-and retries. Only a crashed sync leaves a lease behind; it is taken over
-after `commitment.sync_lease_secs` (default 120). Distinct accounts never
-wait for each other, and nothing serializes across consents.
+and retries. A sync that ends early — the instance crashed, or the client
+abandoned the stream — leaves its lease behind; it is taken over after
+`commitment.sync_lease_secs` (default 120). While a sync streams, it
+renews the lease page by page, so a slow reader holds its account for the
+whole stream. Distinct accounts never wait for each other, and nothing
+serializes across consents.
+
+A lease whose `expires_at` lies more than `sync_lease_secs` ahead of the
+reader's clock is treated as stale (no instance of the deployment grants
+a longer one), so a guest whose clock ran ahead cannot lock an account
+for everyone. If an account is nevertheless stuck behind a lease, delete
+its `sync_heads` row (`<consent_id>:<account_id>`; the next sync
+re-creates it at the same `sequence`, which the stream then reports as
+a fresh head — consumers holding a newer root see the fork).
 
 ### 8.2 What consumers see
 
@@ -877,9 +911,10 @@ FAILED_PRECONDITION: sync head of consent … regressed: this enclave advanced i
 and the instance's heartbeat (8.4) quarantines it as soon as it notices
 its own record is gone. The rule is the design's (§7.6): a restored-behind
 instance stops rather than re-emitting successors of roots that already
-have them. To recover, restart the instances after the restore; a fresh
-process has no memory of the higher sequence and continues from the
-restored heads. Consumers holding a newer `(sequence, root)` than the
+have them. To recover, restart **every** instance after the restore; a
+fresh process has no memory of the higher sequence and continues from
+the restored heads, while one that was not restarted keeps refusing every
+account it had advanced past the restored head, for as long as it runs. Consumers holding a newer `(sequence, root)` than the
 restored deployment will reject its next commitment as not following
 theirs; that is the intended signal that a rollback happened.
 
@@ -901,17 +936,41 @@ Stop one of the two (the older one, if you can tell) and restart the
 other; a restart draws a new instance id. `tee.heartbeat_secs = 0`
 disables the check for a single-instance development setup.
 
+### 8.5 What the mechanism relies on
+
+- **Guest and store restored separately.** The heartbeat and the
+  in-process sequence mark catch a store rolled back under a running
+  guest and a guest cloned against a live store. A *consistent* snapshot
+  of guest and store restored together is invisible to both: the guest's
+  record and its mark were restored with it. Consumers still see the
+  fork (8.2); the deployment does not. The design calls this the bounded
+  residual (§7.6).
+- **Clocks.** `expires_at` is compared across instances, so their clocks
+  must agree to within `sync_lease_secs`. Under SNP the host controls
+  guest time; the stale-lease rule above bounds what a skewed clock can
+  do, it does not remove the dependency.
+- **Restarts after a restore.** Every instance must restart (8.3); one
+  forgotten instance stays broken for the accounts it had advanced.
+
 ---
 
 ## Known gaps to plan around
 
 - **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
-  table in the extended report (AWS, some GCP images) are covered by the
-  KDS fallback (`tee.snp.kds`, RFC-0013): the guest fetches the chain for
-  its own chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's
-  roots before starting. The guest therefore needs egress to the KDS (or a
-  mirror named in `base_url`) on such hosts; firmware older than report
-  version 3 does not state the product, so set `tee.snp.kds.product` there.
+  table in the extended report are covered by the KDS fallback
+  (`tee.snp.kds`, RFC-0013) **only when the report is VCEK-signed and
+  the chip id is not masked**: the guest fetches the chain for its own
+  chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's roots
+  before starting. What the fallback cannot do, and refuses by name at
+  boot: a VLEK-signed report (`KEY_INFO.SIGNING_KEY = 1` — AWS's model;
+  the host must provision the VLEK table, which this stack does not
+  verify) and a report whose `CHIP_ID` is all zeros (`MASK_CHIP_ID` set
+  on the host). The guest needs egress to the KDS (or a mirror named in
+  `base_url`) on table-less hosts, **and a CA bundle** (`ca-certificates`
+  in the image): the fetch trusts the platform store, and a scratch image
+  without one fails with `GET …: error sending request`. Firmware older
+  than report version 3 does not state the product, so set
+  `tee.snp.kds.product` there.
 - **First SNP boot on hardware** has not been done; the report, derived-key
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
@@ -971,6 +1030,7 @@ tee {
       base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy
       product      = "auto"                                # auto | Milan | Genoa | Turin (set for report version < 3)
       timeout_secs = 10
+      # allow_insecure_base_url = false                    # permit http:// for a loopback stand-in or proxy; never in production
     }
   }
 }
