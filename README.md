@@ -308,8 +308,8 @@ Each `TransactionChange` is independently verifiable. The client can:
    `sequence + 1` with that root as its `prev_commitment_root` (the CLI's
    `--after <seq>:<root>`). Anything else is a fork or a rollback, now
    visible rather than silent.
-6. **Carry the policy as a document** -- trusted attesters, accepted
-   measurements, TCB floors and SRS digests live in a verifier registry
+6. **Carry the policy as a document** -- accepted measurements, TCB
+   floors and SRS digests live in a verifier registry
    file (RFC-0013; `--registry`, `VerifierRegistry::load`), and each
    release publishes its measurements as a fragment of that format.
 5. **Replay and audit** -- recompute the tree by replaying all changes

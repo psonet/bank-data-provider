@@ -206,12 +206,14 @@ reviewer can run to see the stage working.
   commitment does not already state (measurement set, TCB, attester key,
   signature); the certified enclave key and manifest digest are the
   commitment's own.
-- `bdp-sync-validator` checks the registration signature, that it covers
-  the presented `enclave_pk`, measurement and `rm_digest`, and that the
-  attester address is in the consumer's trusted set.
-- **Milestone**: CLI `--trusted-attester` accepts a correctly certified
-  mock deployment and rejects one whose enclave key was rotated without
-  re-signing.
+- `bdp-sync-validator` checks the registration signature and that it
+  covers the presented `enclave_pk`, measurement and `rm_digest`, and
+  returns the attester address. Whether that attester is registered is
+  not a verifier-side list: an infrastructure runs one attester and the
+  L2 `AttesterRegistry` is the only registry of them, consulted by the
+  transaction processor.
+- **Milestone**: the CLI accepts a correctly certified mock deployment and
+  rejects one whose enclave key was rotated without re-signing.
 
 ### Follow-ups the stack leaves open
 
@@ -224,9 +226,9 @@ reviewer can run to see the stage working.
   the operator tooling around it. Until then SNP deployments run
   unregistered and the Local profile is the one that can be registered
   from `tee.deployment_registration_file`.
-- **Trusted-attester registry.** The CLI takes trusted attester addresses
-  as flags; the design's home for them is the L2 registry (§10.3), which
-  is outside this RFC.
+- **Attester membership.** The design's home for the attester set is the
+  L2 registry (§10.3), which is outside this RFC; verifiers here do not
+  carry a list of their own.
 - **SNP on hardware.** The device path (`/dev/sev-guest`) is compiled on
   Linux but has not been exercised on an SEV-SNP guest; the first boot
   should be done against the CLI with `--accept-measurement` set to the
