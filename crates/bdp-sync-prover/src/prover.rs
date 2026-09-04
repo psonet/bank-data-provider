@@ -40,20 +40,6 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
 
-/// TEE prover pipeline stage.
-///
-/// Sits between `TransactionSyncCommitment`
-/// (which produces `CommitmentChange<TransactionChange>`) and the
-/// orchestration layer. Signs each proved change under the session
-/// context and signs the commitment at sync completion.
-///
-/// # Type Parameters
-///
-/// - `B`: The inner pipeline stage — must produce changes that expose a
-///   `CommitmentChange<TransactionChange>` via [`ProvedChange`] (the
-///   commitment stage itself, or any stage wrapping it) and
-///   `BatchCommitment<R>` as the summary.
-/// - `E`: The enclave implementation providing signing and identity.
 /// The facts of one batch the enclave is asked to seal (RFC-0015), as the
 /// seal source established them: the committee's handle has been verified
 /// against `fs_group_key` for `fs_epoch`, and the total is the sum of the
@@ -110,6 +96,20 @@ pub trait SealSource: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SealInput>> + Send + 'a>>;
 }
 
+/// TEE prover pipeline stage.
+///
+/// Sits between `TransactionSyncCommitment`
+/// (which produces `CommitmentChange<TransactionChange>`) and the
+/// orchestration layer. Signs each proved change under the session
+/// context and signs the commitment at sync completion.
+///
+/// # Type Parameters
+///
+/// - `B`: The inner pipeline stage — must produce changes that expose a
+///   `CommitmentChange<TransactionChange>` via [`ProvedChange`] (the
+///   commitment stage itself, or any stage wrapping it) and
+///   `BatchCommitment<R>` as the summary.
+/// - `E`: The enclave implementation providing signing and identity.
 pub struct TransactionSyncProver<B, E> {
     inner: Arc<B>,
     enclave: Arc<E>,
