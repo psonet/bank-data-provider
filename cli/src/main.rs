@@ -2060,17 +2060,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
             }
             let total = disclosed_seals.len();
-            let failed = total - verified - unverifiable;
-            // A seal nobody could check has not verified: the tick is for a
-            // stream whose every seal verified, `?` for one this verifier
-            // lacks the key or the manifest to judge.
-            let mark = if failed > 0 {
-                "\u{2717}"
-            } else if unverifiable > 0 {
-                "?"
-            } else {
-                "\u{2713}"
-            };
+            let (mark, reject_under_production) = seal_summary(verified, unverifiable, total);
             eprintln!(
                 "  Seals:          {verified}/{total} verified under the enclave key {mark}{}",
                 if unverifiable > 0 {
@@ -2079,7 +2069,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     String::new()
                 }
             );
-            if failed > 0 || (require_production && unverifiable > 0) {
+            if mark == SEAL_MARK_FAILED || (require_production && reject_under_production) {
                 source_policy_failed = true;
             }
         }
@@ -2120,6 +2110,32 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         eprintln!();
         eprintln!("Rejected: the stream does not satisfy the requested policy (see the verification summary).");
         std::process::exit(1);
+    }
+}
+
+/// Every seal verified.
+const SEAL_MARK_OK: &str = "\u{2713}";
+/// A seal this verifier could not check (no manifest, or no key for its
+/// epoch in the pinned committee).
+const SEAL_MARK_UNVERIFIABLE: &str = "?";
+/// A seal whose `settle_sig` did not verify.
+const SEAL_MARK_FAILED: &str = "\u{2717}";
+
+/// The mark for the seal summary line and whether the stream is rejected
+/// under `--require-production` (RFC-0015).
+///
+/// A seal nobody could check has not verified: the tick is only for a
+/// stream whose every seal verified, `?` is for one this verifier lacks
+/// the manifest or the committee key to judge, and `✗` for one that
+/// failed — which is a rejection for any verifier, production or not.
+fn seal_summary(verified: usize, unverifiable: usize, total: usize) -> (&'static str, bool) {
+    let failed = total.saturating_sub(verified + unverifiable);
+    if failed > 0 {
+        (SEAL_MARK_FAILED, true)
+    } else if unverifiable > 0 {
+        (SEAL_MARK_UNVERIFIABLE, true)
+    } else {
+        (SEAL_MARK_OK, false)
     }
 }
 
@@ -2353,5 +2369,34 @@ fn format_grpc_code(code: volo_grpc::Code) -> &'static str {
         volo_grpc::Code::Unavailable => "UNAVAILABLE",
         volo_grpc::Code::DataLoss => "DATA_LOSS",
         volo_grpc::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seal_summary_marks_and_the_production_gate() {
+        assert_eq!(
+            seal_summary(2, 0, 2),
+            (SEAL_MARK_OK, false),
+            "every seal verified"
+        );
+        assert_eq!(
+            seal_summary(1, 1, 2),
+            (SEAL_MARK_UNVERIFIABLE, true),
+            "one seal could not be checked: no tick, and production rejects"
+        );
+        assert_eq!(
+            seal_summary(1, 0, 2),
+            (SEAL_MARK_FAILED, true),
+            "one settle_sig did not verify"
+        );
+        assert_eq!(
+            seal_summary(0, 1, 2),
+            (SEAL_MARK_FAILED, true),
+            "a failure outranks an unverifiable seal"
+        );
     }
 }
