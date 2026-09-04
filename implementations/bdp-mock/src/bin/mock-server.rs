@@ -135,13 +135,17 @@ async fn run_server<CS, SS, SSS, HS>(
     // their retention, through the same path.
     if config.consent.retention.enabled {
         let r = &config.consent.retention;
-        tokio::spawn(
-            Arc::clone(&consent_service).run_retention_janitor(RetentionPolicy {
-                terminal_days: r.terminal_days,
-                pending_hours: r.pending_hours,
-                sweep_interval_secs: r.sweep_interval_secs,
-            }),
-        );
+        let retention = RetentionPolicy {
+            terminal_days: r.terminal_days,
+            pending_hours: r.pending_hours,
+            sweep_interval_secs: r.sweep_interval_secs,
+        };
+        // AR-2: a horizon that would delete on the first sweep stops the
+        // process here rather than disabling retention at runtime.
+        retention
+            .validate()
+            .expect("Invalid `consent.retention` config (RFC-0014)");
+        tokio::spawn(Arc::clone(&consent_service).run_retention_janitor(retention));
     }
 
     // Composable pipeline: raw → changes → proved changes → prover

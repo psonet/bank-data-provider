@@ -335,6 +335,10 @@ where
 
     /// Sweep every `policy.sweep_interval_secs` until the process ends.
     /// Spawn with `tokio::spawn`.
+    ///
+    /// The policy is validated again here as a backstop; every binary
+    /// validates it at startup (AR-2), so an invalid policy never reaches
+    /// this point.
     pub async fn run_retention_janitor(self: Arc<Self>, policy: RetentionPolicy) {
         if let Err(e) = policy.validate() {
             error!(error = %e, "consent retention janitor not started: invalid policy");
@@ -370,10 +374,7 @@ where
                 ),
                 Err(e) => warn!(error = %e, "retention sweep failed"),
             }
-            tokio::time::sleep(std::time::Duration::from_secs(
-                policy.sweep_interval_secs.max(1),
-            ))
-            .await;
+            tokio::time::sleep(std::time::Duration::from_secs(policy.sweep_interval_secs)).await;
         }
     }
 }
@@ -2971,6 +2972,51 @@ mod tests {
                 .unwrap();
             assert_eq!(eraser.0.lock().unwrap().as_slice(), ["c-revoked"]);
             assert!(store.get_by_id("c-revoked").await.unwrap().is_none());
+        }
+
+        /// AR-2: every binary validates the policy at startup, so the
+        /// horizons that would delete on the first sweep are refused there.
+        #[test]
+        fn test_retention_policy_validate_refuses_deleting_horizons() {
+            let default = RetentionPolicy::default();
+            assert_eq!(default.validate(), Ok(()));
+
+            let zero_horizon = RetentionPolicy {
+                terminal_days: 0,
+                ..default
+            };
+            assert!(zero_horizon
+                .validate()
+                .unwrap_err()
+                .contains("terminal_days"));
+
+            let zero_pending = RetentionPolicy {
+                pending_hours: 0,
+                ..default
+            };
+            assert!(zero_pending
+                .validate()
+                .unwrap_err()
+                .contains("pending_hours"));
+
+            for interval in [0, 1, 59] {
+                let too_often = RetentionPolicy {
+                    sweep_interval_secs: interval,
+                    ..default
+                };
+                assert!(
+                    too_often.validate().unwrap_err().contains("at least 60"),
+                    "sweep_interval_secs {interval} must be refused"
+                );
+            }
+            assert_eq!(
+                RetentionPolicy {
+                    sweep_interval_secs: 60,
+                    ..default
+                }
+                .validate(),
+                Ok(())
+            );
         }
 
         #[tokio::test]
