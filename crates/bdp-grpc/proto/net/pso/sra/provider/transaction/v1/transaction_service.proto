@@ -200,16 +200,13 @@ message BatchSeal {
   // the seal names the committed state its total was computed from, so a
   // settlement on L2 leads back to records anyone with the stream can
   // verify (RFC-0003 proofs), with no intermediary's word in between.
-  // Two more signed values are NOT on the wire, and every verifier supplies
-  // its own: `fs_group_key`, the deduplication committee's threshold public key
-  // for `fs_epoch`, which the enclave verified the committee's handle
-  // against before signing (L2 takes it from the committee's key registry,
-  // a consumer from its verifier registry); and `rm_digest`, the digest of
-  // the runtime manifest the enclave booted with (L2 takes it from the
-  // enclave's registration, a consumer recomputes it from the disclosed
-  // manifest). A seal made against another committee, or by the same
-  // enclave key booted under another manifest (a sandbox data source, say),
-  // fails the signature.
+  // `fs_group_key` is the committee key below, which the seal discloses.
+  // One signed value is NOT on the wire, and every verifier supplies its
+  // own: `rm_digest`, the digest of the runtime manifest the enclave booted
+  // with (L2 takes it from the enclave's registration, a consumer
+  // recomputes it from the disclosed manifest). A seal made under another
+  // committee key, or by the same enclave key booted under another manifest
+  // (a sandbox data source, say), fails the signature.
   //
   // L2 verifies this under an enclave key registered under the attester
   // that signed the transaction, spends `context` and `seal_id` once, and
@@ -228,6 +225,21 @@ message BatchSeal {
   // (`SHA-256(CTX_DOMAIN || attester || prev_cursor)`, bound to the consent
   // and account). Signed; L2's set-once nullifier key.
   bytes context = 9;
+
+  // The committee key and hash-to-curve tag the enclave verified the
+  // committee's handle under, as the fingerprint service delivered them
+  // with the seal (BLS12-381 G2 compressed, and an RFC 9380 domain
+  // separation tag). The provider configures no committee: it verifies
+  // under what it was handed and says so here.
+  //
+  // `fs_group_key` is bound into `settle_sig`, so this is the key a
+  // verifier must rebuild the payload with — a seal checked under any
+  // other key fails. Whether the key is the committee's real key for
+  // `fs_epoch` is not a question this stream answers: L2 checks it against
+  // the committee's epoch directory. `handle_dst` is not signed; it states
+  // how the handle signature was checked.
+  bytes fs_group_key = 10;
+  string handle_dst = 11;
 }
 
 message ListTransactionsResponseItem {

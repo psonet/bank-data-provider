@@ -26,7 +26,7 @@ that applies now.
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
 | What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the release signing key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
-| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave against a manifest-pinned committee; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
+| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
 
 ---
 
@@ -523,9 +523,10 @@ protection against serving under a stale certificate (threat A7).
 - provider, upstream URL, provider environment, bank identifier scheme or
   credential id;
 - the SRS the proofs are made under (section 7.3);
-- the peer allow-list of an SNP deployment (section 2.2);
-- the **deduplication committee key set** — its id, its `handle_dst`, or
-  any epoch key added or removed (section 9.1).
+- the peer allow-list of an SNP deployment (section 2.2).
+
+Nothing about the deduplication committee is in the manifest (RFC-0015),
+so a committee key rotation never requires a re-signed registration.
 
 Inert settings — bind addresses, store connection, timings, log level —
 are not in the manifest and change nothing here.
@@ -661,9 +662,8 @@ design §10.2.
 ### 5.1 The verifier registry
 
 The policy inputs of the steps above (accepted measurements, TCB floors,
-accepted SRS digests, the deduplication committees, the production
-switch) are one reviewed JSON document rather than a set of flags
-(RFC-0013):
+accepted SRS digests, the production switch) are one reviewed JSON
+document rather than a set of flags (RFC-0013):
 
 ```json
 {
@@ -678,12 +678,7 @@ switch) are one reviewed JSON document rather than a set of flags
   "release_signers": [ { "public_key": "5f9c…", "label": "release signing key" } ],
   "amd_crls": [ "-----BEGIN X509 CRL-----…" ],
   "revoked_chip_ids": [],
-  "local_attestation_keys": [],
-  "fs_committees": [
-    { "id": "psonet-fs-mainnet",
-      "handle_dst": "BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_",
-      "group_keys": { "1": "8f2c…" } }
-  ]
+  "local_attestation_keys": []
 }
 ```
 
@@ -695,7 +690,6 @@ switch) are one reviewed JSON document rather than a set of flags
 | `tcb_floors` | Minimum version per TCB component (`bootloader`, `tee`, `snp`, `microcode`). |
 | `srs_digests` | Which KZG SRS the proofs may be made under (section 7). |
 | `binaries` | Release binary digests; informational (section 2.4). |
-| `fs_committees` | Which deduplication committees are trusted (RFC-0015): the `id` and `handle_dst` are what the deployment configures, `group_keys` its threshold key (96 bytes, hex) per signing epoch. The verifier hashes the three exactly as the enclave does and compares the result with the manifest's `fs_committee`, so it learns **which** committee a deployment seals against; the keys then verify `settle_sig`. Under `require_production` a stream whose pin matches no entry here is rejected (`committee pin … is not a committee this verifier trusts`), so a production registry must name its committee. Each key is decoded as a compressed BLS12-381 G2 point when the file loads; a mistyped one is refused there, naming the epoch (`group_keys epoch 7 is not a compressed BLS12-381 G2 point`), rather than surfacing later as a failed `settle_sig`. |
 | `upstream_pins` | Per provider, the SHA-256 of the DER CA certificates a deployment may pin its upstream to (section 10). |
 | `release_signers` | Ed25519 keys whose signature a release fragment must carry for its measurements and binaries to count. psonet's key is `6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad` (`deploy/verifier/registry.example.json` ships it); pin it from a channel you trust, not from a fragment. |
 | `amd_crls` | AMD certificate revocation lists consulted under the chain's ARK (section 10). |
@@ -737,17 +731,20 @@ chain, not from the deployment's manifest (section 10). The all-zero
 values in `registry.example.json` are placeholders: they parse, and they
 reject every production stream until they are replaced.
 
+There is nothing here about the deduplication committee. Since RFC-0015 a
+deployment configures none and every seal carries the committee key it was
+made under, so a verifier checks `settle_sig` under the key the stream
+discloses (section 9.2).
+
 `cli transaction load … --registry policy.json --release-fragment
 attestation-registry-1.4.0.json` merges the policy files (lists union,
 floors take the maximum, `require_production` if any says so), adds the
 fragment's signed measurements, and the flags add to the result. Library consumers load the same file with
 `VerifierRegistry::load` and derive `attestation_policy()` and
 `source_policy()`. A malformed file is refused
-naming the field. `deploy/verifier/registry.example.json` is a template;
-its committee key is the BLS12-381 G2 generator, a placeholder no
-committee holds, present only so the template parses — replace it with
-the committee's published key. Each release publishes its measurements as
-a registry fragment (section 2.4).
+naming the field. `deploy/verifier/registry.example.json` is a template.
+Each release publishes its measurements as a registry fragment
+(section 2.4).
 
 The registry carries no attester list. Which attester signed a
 deployment's registration is established by `verify_registration` and
@@ -1403,118 +1400,81 @@ settle_sig = Ed25519( DST ‖ 0x12 ‖ ctx ‖ seal_id ‖ fs_epoch ‖ fs_group
                       ‖ commitment_root ‖ sequence ‖ currency ‖ units ‖ atto ‖ worldwide_day )
 ```
 
-`fs_group_key` (the committee's key for the epoch) and `rm_digest` (the
-manifest the enclave booted with) are not on the wire: every verifier
-supplies its own, so a seal against another committee, or by the same
-enclave key booted under another manifest, fails. `commitment_root` and
-`sequence` name the committed state the total came from.
+`fs_group_key` is the committee key the enclave verified the committee's
+handle under, as the fingerprint service delivered it with the seal; it is
+on the wire (`BatchSeal.fs_group_key`, with `handle_dst` beside it), so a
+verifier checks the signature under the key the seal names and under no
+other. `rm_digest` (the manifest the enclave booted with) is not on the
+wire: every verifier supplies its own, so a seal by the same enclave key
+booted under another manifest fails. `commitment_root` and `sequence` name
+the committed state the total came from.
 
 ### 9.1 What to configure
 
+Nothing about the deduplication committee. There is no committee key, id
+or hash-to-curve tag in the configuration and no pin in the runtime
+manifest (`fs_committee` is reserved zero since RFC-0015): the fingerprint
+service returns the group key and the tag with every seal it signs, the
+enclave verifies the handle under exactly those, and the seal discloses
+both. A committee key rotation therefore touches no BDP configuration, no
+manifest digest and no registration.
+
+What the deployment does hold is the organisation's attester credential:
+
 ```hocon
 fingerprint {
-  committee {
-    id         = "psonet-fs-mainnet"                    # the committee's identity
-    group_keys { "1" = "<BLS12-381 G2, hex>" }           # its key per signing epoch
-    # handle_dst = "BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_"
-  }
   attester_key_file = "/etc/bdp/attester.seed"          # the organisation's credential
 }
 ```
 
-`id`, `group_keys` and `handle_dst` must be the committee's published
-values **byte for byte**: `id` and the tag are hashed into the pin a
-verifier matches against its own registry (section 5.1), and a handle
-signed under a different tag does not verify at all. `handle_dst` is
-optional and defaults to the value shown; an empty or non-ASCII tag is a
-startup failure (RFC 9380 forbids an empty domain separation tag).
-
-The committee is **pinned in the runtime manifest** (`fs_committee`, since
-schema 4): the boot log prints `Deduplication committee pinned (RFC-0015)
-committee=… epochs=[…] fs_committee=…`, every stream discloses it, and
-changing it changes `rm_digest`, so the registration must be re-signed
-(section 4.2). The production source policy rejects a stream whose
-deployment pins no committee (`no deduplication committee is pinned`).
-The attester key file must hold the key of `fingerprint.attester`; a
-mismatch is a startup failure.
+The file must hold the key of `fingerprint.attester`; a mismatch is a
+startup failure. The boot log prints `batch sealing: waiting for the
+committee to serve seals (RFC-0015)`.
 
 ### 9.2 What a verifier does
 
-First it decides **which committee** the deployment sealed against. The
-manifest discloses `fs_committee`, and the verifier recomputes that hash
-from each `fs_committees` entry of its registry (section 5.1) — the id,
-the tag and the epoch keys, in the enclave's byte order. The manifest
-block names the match:
+Nothing to configure either. Every seal is verified under the stream's
+enclave key with the committee key **the seal itself discloses**, the
+manifest digest the verifier recomputes, and the commitment's root and
+sequence. Each seal prints the key it names and the tag it was used with:
 
 ```text
-    committee:      psonet-fs-mainnet (pin 3f9a1c…)
-```
-
-or says `pin 3f9a1c… is not in the registry (fs_committees)`, which under
-`--require-production` rejects the stream: an unrecognised pin is not
-evidence of anything.
-
-Every seal is then verified under the stream's enclave key with the key
-that committee holds for the seal's `fs_epoch`, the manifest digest the
-verifier recomputes, and the commitment's root and sequence:
-
-```text
+  Seal #1:        committee key 8f2c1a04… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_ (epoch 7)
   Seals:          2/2 verified under the enclave key ✓
 ```
 
-`no key for epoch N in the pinned committee (registry fs_committees)`
-means the trusted committee has no key for that epoch; the seal is
-counted as not verifiable and the summary line reads
-`1/2 verified under the enclave key ? (1 not verifiable)`. A stream that
-disclosed no runtime manifest has no pin to name a committee with and no
-manifest digest to check the signature against, so each of its seals
-reads `no manifest, seal not checked` and counts the same way. The tick is
-only for a stream whose every seal verified, `✗` means one failed, and
-with `--require-production` anything but the tick is a rejection. Keys from another committee are never tried: the enclave bound
-the key it verified the handle against into `settle_sig`, so a seal
-"verified" with a key the deployment never pinned would say nothing about
-deduplication. L2 verifies the same signature with the committee key from
-its own registry and the `rm_digest` of the registration the submitter
-names, spends `context` and `seal_id` once, and checks the posting window;
-the transaction itself is signed with the attester key.
+A seal whose key is not a compressed BLS12-381 G2 point verified no
+handle, so it certifies nothing: it prints
+`committee key is not a compressed BLS12-381 G2 point: …` and counts as a
+failure, `✗`, not as a seal this verifier cannot judge. A stream that
+disclosed no runtime manifest has no digest to check the signature
+against, so each of its seals reads `no manifest, seal not checked` and
+counts as not verifiable: `1/2 verified under the enclave key ?
+(1 not verifiable)`. The tick is only for a stream whose every seal
+verified, `✗` means one failed, and with `--require-production` anything
+but the tick is a rejection.
+
+What this establishes is exactly: *this measured enclave certified this
+total for this context against this committee key*. Whether that key is
+the deduplication committee's key for the seal's `fs_epoch` is not a
+question the stream answers, and not one a registry file at each consumer
+could keep current. L2 answers it, against the committee's on-chain epoch
+directory, and additionally spends `context` and `seal_id` once and checks
+the posting window; the transaction itself is signed with the attester
+key.
 
 ### 9.3 Rotating or retiring a committee key
 
-`group_keys` is a set, not a schedule: **any key in it is accepted for any
-`fs_epoch` a committee response names**, and there is no validity window
-or expiry. A key stays usable exactly as long as it is configured, so
-retiring one means removing it from `fingerprint.committee.group_keys`.
+A rotation is the committee's business and reaches the BDP only through
+the seals it signs: the next handle simply comes back under the new key
+and epoch, the enclave verifies it under what it was handed, and the seal
+discloses that key. No configuration changes, no manifest digest moves, no
+registration is re-signed, and verifiers have nothing to update.
 
-Because every key is hashed into `fs_committee`, adding or removing one
-**changes the pin, hence `rm_digest`**. The sequence for a compromised or
-superseded key:
-
-1. Remove the key from `group_keys` (adding the successor epoch's key in
-   the same change, if there is one) and restart the instances. The boot
-   log prints the new `fs_committee=…`.
-2. The installed registration no longer certifies this manifest, so
-   startup refuses it: re-sign with `cli attester sign` for the new digest
-   and install it (section 4.2).
-3. Tell verifiers. Their registries carry the same three inputs
-   (`fs_committees[].id`, `handle_dst`, `group_keys`, section 5.1), so a
-   registry that still lists the retired key computes the old pin and
-   rejects the stream under `--require-production` (`committee pin … is not
-   a committee this verifier trusts`). Publishing the new key set is part
-   of the rotation, not a follow-up.
-
-A committee entry is matched **by pin, not by id**: the verifier trusts
-the exact key set it lists, so editing `group_keys` on the verifier side
-without the deployment changing its key set locks every stream out — the
-pin no longer matches anything the deployment sends. The two sides move
-together, the deployment first.
-
-Seals already made under the retired key keep verifying for anyone whose
-registry still holds it, which is why a verifier of historical streams
-keeps the old committee entry alongside the new one — two entries, two
-pins, both trusted. The two may sit in one file or in two (a base policy
-plus an updated one, both naming the committee): `--registry` merges by
-pin, so both key sets survive the merge. There is no way to invalidate a
-signature the enclave already made.
+Seals already made under a retired key keep verifying: `settle_sig` names
+the key it was made under, and there is no way to invalidate a signature
+the enclave already made. Whether a settlement against a retired key is
+still *accepted* is L2's decision, taken against the epoch directory.
 
 ### 9.4 Until the committee serves seals
 
@@ -1748,8 +1708,8 @@ puts real digests there.
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
 - **Seals wait on the committee.** The BDP side of settlement is built
-  (RFC-0015): the enclave verifies the committee's handle and signs
-  `settle_sig`. The committee's two-step seal is not served yet, so no
+  (RFC-0015): the enclave verifies the committee's handle under the key
+  and tag delivered with it and signs `settle_sig`. The committee's two-step seal is not served yet, so no
   stream carries a seal; and a batch whose claimed records span currencies
   has no total until conversion exists.
 - **Continuity is deployment-local.** Syncs of one account are serialized
@@ -1840,11 +1800,8 @@ teller {                                       # likewise plaid { … } / yapily
   upstream_ca_file = "/etc/bdp/teller-ca.pem"  # RFC-0016: the only CA(s) trusted for the upstream; digests disclosed
 }
 
-fingerprint {
-  committee {                                  # RFC-0015: the committee to seal against; pinned in the manifest
-    id         = "psonet-fs-mainnet"
-    group_keys { "1" = "…" }                   # BLS12-381 G2 key per signing epoch, hex
-  }
+fingerprint {                                  # RFC-0015: no committee is configured — it is
+                                               # disclosed with each seal (section 9.1)
   attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential; address must be `attester`
 }
 
@@ -1887,10 +1844,10 @@ commitment {
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
-| Committee pinned | `Deduplication committee pinned (RFC-0015) committee=… epochs=[…] fs_committee=…` |
+| Batch sealing | `batch sealing: waiting for the committee to serve seals (RFC-0015) attester=…` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |
-| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `unknown_epoch`, `committee_error` (RFC-0015) |
+| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `committee_error` (RFC-0015) |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
 | Quarantined (clone) | `instance record written by another holder of this instance id: a clone or a restored snapshot is running; QUARANTINED (restart one of the two)` |

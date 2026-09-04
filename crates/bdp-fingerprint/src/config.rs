@@ -130,14 +130,6 @@ pub struct FingerprintConfig {
     #[serde(default)]
     pub tls: Option<TlsConfig>,
 
-    /// The deduplication committee this deployment seals batches against
-    /// (RFC-0015): its identity and its threshold public key per signing
-    /// epoch. Pinned into the runtime manifest, so changing it changes the
-    /// manifest digest and the registration. Absent: no batch is sealed and
-    /// the production source policy rejects the stream.
-    #[serde(default)]
-    pub committee: Option<CommitteeConfig>,
-
     /// Path to the organisation's attester key seed (32 bytes, hex; the
     /// file `cli attester keygen --out` writes). The BDP authenticates to
     /// the committee with it (RFC-0015); its address must be `attester`.
@@ -145,81 +137,6 @@ pub struct FingerprintConfig {
     /// them.
     #[serde(default)]
     pub attester_key_file: Option<String>,
-}
-
-/// The `fingerprint.committee { … }` section (RFC-0015).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommitteeConfig {
-    /// The committee's identity (its registry entry or a stable name).
-    pub id: String,
-    /// The committee's threshold public key (BLS12-381 G2, compressed, hex)
-    /// per signing epoch. Keys are epoch numbers written as strings, as
-    /// HOCON object keys are.
-    pub group_keys: std::collections::BTreeMap<String, String>,
-    /// Hash-to-curve domain separation tag for handle signatures; the
-    /// crate's default when absent. It must be the committee's published
-    /// tag **byte for byte**: a handle signed under another tag does not
-    /// verify, and the tag is part of the manifest's committee pin.
-    #[serde(default)]
-    pub handle_dst: Option<String>,
-}
-
-impl CommitteeConfig {
-    /// The group keys decoded from hex.
-    pub fn group_key_bytes(&self) -> Result<std::collections::BTreeMap<u32, Vec<u8>>, String> {
-        self.group_keys
-            .iter()
-            .map(|(epoch, hex)| {
-                let e: u32 = epoch.trim().parse().map_err(|_| {
-                    format!("fingerprint.committee.group_keys key '{epoch}' is not an epoch number")
-                })?;
-                decode_hex(hex)
-                    .ok_or_else(|| format!("fingerprint.committee.group_keys[{epoch}] is not hex"))
-                    .map(|k| (e, k))
-            })
-            .collect()
-    }
-
-    /// The hash-to-curve tag as bytes, `None` for the crate default.
-    ///
-    /// # Errors
-    ///
-    /// A message naming the field when the tag is empty (RFC 9380 forbids
-    /// an empty domain separation tag) or is not ASCII (no published tag
-    /// is). Checked at startup, because the tag is pinned into the runtime
-    /// manifest and a mistyped one would only surface at the first seal.
-    pub fn handle_dst_bytes(&self) -> Result<Option<Vec<u8>>, String> {
-        let Some(dst) = self.handle_dst.as_deref() else {
-            return Ok(None);
-        };
-        if dst.is_empty() {
-            return Err(
-                "fingerprint.committee.handle_dst is empty; RFC 9380 forbids an empty \
-                        domain separation tag"
-                    .to_string(),
-            );
-        }
-        if !dst.is_ascii() {
-            return Err(
-                "fingerprint.committee.handle_dst is not ASCII; it cannot be the \
-                        committee's published tag"
-                    .to_string(),
-            );
-        }
-        Ok(Some(dst.as_bytes().to_vec()))
-    }
-}
-
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    let t = text.trim().trim_start_matches("0x");
-    if t.len() % 2 != 0 {
-        return None;
-    }
-    (0..t.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok())
-        .collect()
 }
 
 /// Extra TLS settings for the connection to the fingerprint service.
@@ -360,7 +277,6 @@ impl FingerprintConfig {
             max_settlement_age_days: MAX_SETTLEMENT_AGE_DAYS,
             future_skew_secs: DEFAULT_FUTURE_SKEW_SECS,
             tls: None,
-            committee: None,
             attester_key_file: None,
         }
     }
@@ -570,39 +486,5 @@ mod tests {
                 "error should name the key: {err}"
             );
         }
-    }
-
-    #[test]
-    fn test_a_handle_dst_must_be_a_non_empty_ascii_tag() {
-        let with_dst = |dst: &str| CommitteeConfig {
-            id: "psonet-fs-mainnet".to_string(),
-            group_keys: std::collections::BTreeMap::new(),
-            handle_dst: Some(dst.to_string()),
-        };
-        // RFC 9380 forbids an empty tag, and a committee publishes an ASCII
-        // one; either mistake would otherwise be pinned into the manifest.
-        for bad in ["", "BDP-FS-HANDLE-Vé"] {
-            let err = with_dst(bad)
-                .handle_dst_bytes()
-                .expect_err("a malformed tag is refused");
-            assert!(
-                err.contains("handle_dst"),
-                "error should name the key: {err}"
-            );
-        }
-        assert_eq!(
-            with_dst("BDP-FS-HANDLE-V1").handle_dst_bytes(),
-            Ok(Some(b"BDP-FS-HANDLE-V1".to_vec()))
-        );
-        // Absent: the crate default applies.
-        assert_eq!(
-            CommitteeConfig {
-                id: "c".to_string(),
-                group_keys: std::collections::BTreeMap::new(),
-                handle_dst: None,
-            }
-            .handle_dst_bytes(),
-            Ok(None)
-        );
     }
 }

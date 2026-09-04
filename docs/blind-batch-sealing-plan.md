@@ -18,11 +18,12 @@
 
 > **Revision note (2026-09-03, RFC-0015).** Steps 3–6 below are revised by
 > [`rfc/0015-batch-seal.md`](rfc/0015-batch-seal.md): the committee's
-> handle is verified inside the enclave against a manifest-pinned committee
-> key, the handle carries no ephemeral submission key, the submission is
-> signed with the organisation's attester key, and L2 verifies one Ed25519
-> settlement signature plus its nullifiers. Sections 1–2 and the claim
-> step are unchanged.
+> handle is verified inside the enclave, under the group key and
+> hash-to-curve tag the FS delivers with it (the BDP configures no
+> committee), the handle carries no ephemeral submission key, the
+> submission is signed with the organisation's attester key, and L2
+> verifies one Ed25519 settlement signature plus its nullifiers. Sections
+> 1–2 and the claim step are unchanged.
 
 ## 1. Goals and non-goals
 
@@ -165,9 +166,10 @@ handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
                                     ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
 ```
 
-**The handle contains exactly these five fields** (the message RFC-0015
-specifies and `bdp-sync-prover`'s `seal.rs` implements; the v1 form above
-carried the first three only). The FS signs only facts it *establishes*,
+**The handle signs exactly these five fields** (the message RFC-0015
+specifies and `bdp-sync-prover`'s `seal.rs` implements), and carries
+beside them the group key and hash-to-curve tag the signature is to be
+verified under, since the BDP configures no committee. The FS signs only facts it *establishes*,
 and its signature is **authorization**, not certification: the party it
 authenticated (`attester`), the batch and the attempt (`ctx`, `seal_id`),
 and the two facts only the FS can state — the signing epoch it verified
@@ -178,6 +180,19 @@ the submission is authenticated
 by the organisation's attester key (step 5), which the FS authenticated
 in the first place, so a separate one-time key bound into the handle
 protects nothing the attester key does not.
+
+The response carries, besides the signature, **the key and the tag it is
+to be verified under** — `fs_epoch`, `worldwide_day`, `group_key`
+(BLS12-381 G2 compressed, 96 bytes), `dst` (a non-empty ASCII RFC 9380
+tag) and `handle_sig` (G1 compressed, 48 bytes), verified as
+`e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)`. The BDP
+configures no committee: it verifies under what it was handed and
+discloses both values with the seal, so the question of whether the key is
+the committee's is answered against the committee's on-chain epoch
+directory, at L2 (RFC-0015). These handle fields are the **BDP's
+proposal**: the FS's own sealing plan
+(`pso-transaction-fingerprinting-research/docs/sealing-implementation-plan.md`,
+Phase 3) has not fixed them yet.
 
 | Dropped field | Where its duty moves |
 |---|---|
@@ -191,13 +206,14 @@ protects nothing the attester key does not.
 
 The BDP enclave, **inside the TEE** (the host is untrusted):
 
-1. **Verifies the threshold signature** against the committee's key for
-   `fs_epoch`. The committee a deployment trusts is **pinned in the runtime
-   manifest** (`fs_committee`: identity, DST and key per epoch, RFC-0015),
-   so it is attested, disclosed on every stream and bound into the
-   registration through `rm_digest`; the key actually used is also bound
-   into `settle_sig` below, so a swapped committee is detectable by every
-   verifier even if it were not refused.
+1. **Verifies the threshold signature** under the `group_key` and `dst`
+   the response carries, refusing a key that is not a point of the
+   prime-order G2 subgroup, an empty or non-ASCII tag, and an identity
+   signature. Nothing about the committee is configured in the deployment
+   (RFC-0015); the key actually used is bound into `settle_sig` below and
+   disclosed with the seal, so every verifier checks the enclave signature
+   under the same key, and L2 additionally checks that key against the
+   committee's epoch directory.
 2. **Echo-checks every field** against its own proposal: `attester`, `ctx`,
    `seal_id`. A valid signature over a *different* tuple unlocks nothing.
 3. Sums the **certified total** over exactly the records this sync claimed
@@ -215,11 +231,11 @@ settle_sig = Sign_enclave_pk( "bdp-enclave-v1" ‖ 0x12
 
 The signed body holds three kinds of values. Facts L2 recomputes from the
 submission (`ctx`, `seal_id`, `fs_epoch`, amount, currency, day,
-`commitment_root`, `sequence`). Values L2 holds itself and **never takes
-from the submitter** (`fs_group_key` from the committee's key registry,
-`rm_digest` from the enclave's registration): a seal made against another
-committee, or by the same enclave key booted under another manifest, fails
-the signature. And the committed state the total was computed from
+`commitment_root`, `sequence`, and `fs_group_key`, which the seal
+discloses and L2 checks against the committee's epoch directory for
+`fs_epoch`). A value L2 holds itself and **never takes from the submitter**
+(`rm_digest`, from the enclave's registration): a seal by the same enclave
+key booted under another manifest fails the signature. And the committed state the total was computed from
 (`commitment_root`, `sequence`), so a settlement leads back to records
 anyone with the stream can verify through the RFC-0003 proofs, with no
 intermediary's word in between.
@@ -228,7 +244,8 @@ intermediary's word in between.
 `BatchSeal` per sealed context:
 
 ```
-BatchSeal { seal_id, context, fs_epoch, certified_total, worldwide_day, settle_sig }
+BatchSeal { seal_id, context, fs_epoch, certified_total, worldwide_day, settle_sig,
+            fs_group_key, handle_dst }
 ```
 
 No winner set travels separately: the records that carry a fingerprint on
@@ -334,7 +351,8 @@ that computed the amount.
 7. **Design-corpus updates** (read-only from here): strike the provider-side IMT,
    retire `cFold` + leaf layer + `total_c`, amend `ProposeSeal`/handle shapes, note the FX
    rule unchanged (`F` over raw currency, settled total over converted).
-8. **Cross-repo changes owed** — the handle shape (five fields → four), L2's check
+8. **Cross-repo changes owed** — the handle shape (five fields → three signed
+   fields plus the disclosed `group_key`/`dst`, RFC-0015), L2's check
    table (row 3: quote → `settle_sig` + registry), the BDP's `settle_sig` layout, and the L2
    deployment/attester **registry** (record fields incl. `platform_tcb`, lifecycle status,
    attester-removal cascade, per the attestation/identity design). Explicitly *not* done in

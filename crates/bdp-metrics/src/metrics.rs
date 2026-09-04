@@ -111,7 +111,7 @@ pub struct Metrics {
     pub prover_attestation_duration_seconds: Histogram,
     /// Batch seal outcomes per claimed batch (RFC-0015): `sealed`,
     /// `not_served`, `mixed_currencies`, `overflow`, `handle_invalid`,
-    /// `unknown_epoch`, `committee_error`, `tally_error`.
+    /// `committee_error`, `tally_error`.
     pub prover_seals_total: Family<OutcomeLabel, Counter>,
 
     // ── Fingerprint Stage ───────────────────────────────────────────────

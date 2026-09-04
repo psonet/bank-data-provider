@@ -47,13 +47,13 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    check_srs_digest, compute_content_hash, compute_id_hash, crl_ders, install_srs_from_spec,
-    is_dev_srs, manifest_digest, verify_change_proof, verify_change_signature,
-    verify_commitment_signature, verify_local_attestation, verify_registration,
-    verify_settlement_signature, verify_snp_attestation_with_crls, AttestationPolicy, ChangeFields,
-    CommitmentFields, ManifestFields, PreviousProof, ProofFields, ProofVerificationError,
-    RegistrationFields, RevocationFacts, SettlementFields, SnpRoots, SourcePolicy, SrsFormat,
-    SrsSpec, VerifierRegistry,
+    check_srs_digest, compute_content_hash, compute_id_hash, crl_ders, decode_committee_key,
+    install_srs_from_spec, is_dev_srs, manifest_digest, verify_change_proof,
+    verify_change_signature, verify_commitment_signature, verify_local_attestation,
+    verify_registration, verify_settlement_signature, verify_snp_attestation_with_crls,
+    AttestationPolicy, ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
+    ProofVerificationError, RegistrationFields, RevocationFacts, SettlementFields, SnpRoots,
+    SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -1647,6 +1647,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         context: [u8; 32],
         seal_id: Vec<u8>,
         fs_epoch: u32,
+        /// The committee key the enclave verified the handle under, as the
+        /// seal discloses it (RFC-0015).
+        fs_group_key: Vec<u8>,
+        /// The hash-to-curve tag that key was used with.
+        handle_dst: String,
         currency: u16,
         units: u64,
         atto: u64,
@@ -1911,6 +1916,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             context: seal.context.as_ref().try_into().unwrap_or([0u8; 32]),
                             seal_id: seal.seal_id.to_vec(),
                             fs_epoch: seal.fs_epoch,
+                            fs_group_key: seal.fs_group_key.to_vec(),
+                            handle_dst: seal.handle_dst.to_string(),
                             currency: seal
                                 .certified_total
                                 .as_ref()
@@ -2317,25 +2324,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             source_policy.accepted_upstream_pins = registry
                 .upstream_pin_bytes()
                 .expect("registry validated on load");
-            source_policy.accepted_committees = registry
-                .committee_pins()
-                .expect("registry validated on load");
-            // RFC-0015: the pin says which committee this deployment seals
-            // against; a verifier that knows the committee can say so by
-            // name, and one that does not says that instead.
-            if m.fs_committee != [0u8; 32] {
-                match registry.committee_by_pin(&m.fs_committee) {
-                    Some(c) => eprintln!(
-                        "    committee:      {} (pin {})",
-                        c.id,
-                        hex::encode(&m.fs_committee[..8])
-                    ),
-                    None => eprintln!(
-                        "    committee:      pin {} is not in the registry (fs_committees)",
-                        hex::encode(&m.fs_committee[..8])
-                    ),
-                }
-            }
             match source_policy.evaluate(&fields) {
                 Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),
                 Ok(()) => {
@@ -2587,38 +2575,46 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             }
         }
 
-        // RFC-0015: every seal's settle_sig, under the stream's enclave key,
-        // with the committee key the registry holds for the seal's epoch.
+        // RFC-0015: every seal's settle_sig, under the stream's enclave key
+        // and the committee key the seal itself discloses. Nothing is
+        // configured for this: the enclave verified the committee's handle
+        // under that key and bound it into the signature, so the seal is
+        // checkable on its own. Whether the key is the committee's key for
+        // the epoch is L2's question, against the committee's directory.
         if !disclosed_seals.is_empty() {
             let mut verified = 0usize;
             let mut unverifiable = 0usize;
             for (i, seal) in disclosed_seals.iter().enumerate() {
-                // A seal is signed over the manifest digest and verified
-                // with the key of the committee the manifest pins, so a
-                // stream that disclosed no manifest has neither: nothing
-                // to check it with, and no committee to check it against.
-                let Some((m, rm)) = runtime_manifest.as_ref().zip(rm_digest.as_ref()) else {
+                // A seal is signed over the manifest digest, so a stream
+                // that disclosed no manifest has nothing to check it with.
+                let Some(rm) = rm_digest.as_ref() else {
                     unverifiable += 1;
                     eprintln!("  Seal #{}:        no manifest, seal not checked", i + 1);
                     continue;
                 };
-                // The key comes from the committee the manifest pins, not
-                // from any committee that happens to have this epoch.
-                let Some(group_key) = registry.committee_group_key(&m.fs_committee, seal.fs_epoch)
-                else {
-                    unverifiable += 1;
-                    eprintln!(
-                        "  Seal #{}:        no key for epoch {} in the pinned committee (registry fs_committees): not verifiable",
-                        i + 1,
-                        seal.fs_epoch
-                    );
+                eprintln!(
+                    "  Seal #{}:        committee key {} dst {} (epoch {})",
+                    i + 1,
+                    hex::encode(&seal.fs_group_key[..seal.fs_group_key.len().min(8)]),
+                    if seal.handle_dst.is_empty() {
+                        "-"
+                    } else {
+                        &seal.handle_dst
+                    },
+                    seal.fs_epoch,
+                );
+                // A key that is not a point verified no handle, so the
+                // seal certifies nothing: a failure, not a seal this
+                // verifier merely cannot judge.
+                if let Err(why) = decode_committee_key(&seal.fs_group_key) {
+                    eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
                     continue;
-                };
+                }
                 let fields = SettlementFields {
                     context: &seal.context,
                     seal_id: &seal.seal_id,
                     fs_epoch: seal.fs_epoch,
-                    fs_group_key: &group_key,
+                    fs_group_key: &seal.fs_group_key,
                     rm_digest: rm,
                     commitment_root: &commitment_root,
                     sequence: commitment_sequence,
@@ -2705,8 +2701,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
 /// Every seal verified.
 const SEAL_MARK_OK: &str = "\u{2713}";
-/// A seal this verifier could not check (no manifest, or no key for its
-/// epoch in the pinned committee).
+/// A seal this verifier could not check: the stream disclosed no runtime
+/// manifest, whose digest the signature covers.
 const SEAL_MARK_UNVERIFIABLE: &str = "?";
 /// A seal whose `settle_sig` did not verify.
 const SEAL_MARK_FAILED: &str = "\u{2717}";
@@ -2716,8 +2712,9 @@ const SEAL_MARK_FAILED: &str = "\u{2717}";
 ///
 /// A seal nobody could check has not verified: the tick is only for a
 /// stream whose every seal verified, `?` is for one this verifier lacks
-/// the manifest or the committee key to judge, and `✗` for one that
-/// failed — which is a rejection for any verifier, production or not.
+/// the manifest to judge, and `✗` for one that failed — a signature that
+/// did not verify, or a committee key that is not a point — which is a
+/// rejection for any verifier, production or not.
 fn seal_summary(verified: usize, unverifiable: usize, total: usize) -> (&'static str, bool) {
     let failed = total.saturating_sub(verified + unverifiable);
     if failed > 0 {
