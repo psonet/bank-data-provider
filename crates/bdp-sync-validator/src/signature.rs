@@ -38,6 +38,8 @@
 //!   ‖ rm_digest (32 bytes)
 //! ```
 
+use ark_bls12_381::G2Affine;
+use ark_serialize::CanonicalDeserialize;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
@@ -147,16 +149,18 @@ pub struct CommitmentFields<'a> {
 }
 
 /// The facts of one `BatchSeal` (RFC-0015). `fs_group_key` is the
-/// verifier's own copy of the deduplication committee's public key for
-/// `fs_epoch`; it is not on the wire.
+/// committee key the seal itself discloses: the enclave verified the
+/// committee's handle under it and bound it into the signature, so it is
+/// the only key this signature can be checked with.
 ///
-/// Which committee's key: the one whose pin equals the `fs_committee` of
-/// the runtime manifest the stream disclosed
-/// (`VerifierRegistry::committee_group_key`). A key from any other
-/// committee verifies nothing useful — the enclave bound into the
-/// signature the key it actually verified the handle against, so a seal
-/// checked with a foreign key fails, and one that passed under a key the
-/// deployment never pinned would say nothing about deduplication.
+/// A verifier holds no committee configuration to compare it against, and
+/// the check here does not need one: what it establishes is that the
+/// enclave certified this batch *against this key*. Whether the key is the
+/// committee's key for `fs_epoch` is settled where the committee's epoch
+/// directory lives — on L2 — and a consumer that cares reads it there.
+/// The caller must first check the key is a valid point
+/// ([`decode_committee_key`]); a seal whose key is not one is a failed
+/// seal, not an unverifiable one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettlementFields<'a> {
     pub context: &'a [u8; 32],
@@ -195,12 +199,15 @@ pub fn build_settlement_signing_message(fields: &SettlementFields<'_>) -> Vec<u8
 }
 
 /// Verify a `BatchSeal.settle_sig` under the stream's enclave key, with the
-/// committee key the verifier trusts for the seal's epoch.
+/// committee key the seal discloses.
 ///
-/// The caller takes that key from the committee whose pin matches the
-/// stream's manifest (see [`SettlementFields`]); only a verifier that has
-/// no manifest to match — a permissive one — may fall back to searching
-/// every committee it knows.
+/// `fields.fs_group_key` comes from the wire (`BatchSeal.fs_group_key`),
+/// not from a verifier's configuration: the enclave bound the key it
+/// verified the committee's handle under into this signature, so the
+/// payload is only rebuildable with that key. The caller must first check
+/// the key decodes as a BLS12-381 G2 point with [`decode_committee_key`];
+/// a key that does not is a seal that certifies nothing, and reporting it
+/// as merely "not verifiable" would understate it.
 pub fn verify_settlement_signature(
     fields: &SettlementFields<'_>,
     signature: &[u8; 64],
@@ -211,6 +218,35 @@ pub fn verify_settlement_signature(
         signature,
         public_key,
     )
+}
+
+/// Check that a seal's disclosed committee key is a usable public key:
+/// a compressed BLS12-381 G2 point of the prime-order subgroup.
+///
+/// The enclave refused the handle unless its key decoded here too, so a
+/// seal whose key does not is not a seal any enclave of this code made.
+/// A verifier checks this before [`verify_settlement_signature`], because
+/// a signature over an unusable key would otherwise verify happily and say
+/// nothing: `settle_sig` covers the key's *bytes*, and only decoding tells
+/// whether those bytes could ever have verified a committee signature.
+///
+/// # Errors
+///
+/// A message naming what is wrong with the key — its length, its encoding,
+/// or its subgroup — suitable for display next to the seal.
+pub fn decode_committee_key(key: &[u8]) -> Result<(), String> {
+    /// A committee key is a compressed BLS12-381 G2 point.
+    const GROUP_KEY_LEN: usize = 96;
+
+    if key.len() != GROUP_KEY_LEN {
+        return Err(format!(
+            "committee key is {} bytes, not the {GROUP_KEY_LEN} of a compressed BLS12-381 G2 point",
+            key.len()
+        ));
+    }
+    G2Affine::deserialize_compressed(key)
+        .map(|_| ())
+        .map_err(|e| format!("committee key is not a compressed BLS12-381 G2 point: {e}"))
 }
 
 /// Build the exact bytes the enclave signed for a commitment (RFC-0008,
@@ -732,10 +768,36 @@ mod tests {
         );
     }
 
-    /// RFC-0015 end to end: a stand-in committee signs a handle, the seal
-    /// source verifies it and hands the facts over, the local enclave signs
-    /// `settle_sig`, and the verifier accepts it with its own copy of the
-    /// committee key and manifest digest.
+    #[test]
+    fn test_a_committee_key_that_is_not_a_g2_point_is_refused() {
+        use ark_ec::{AffineRepr, CurveGroup};
+        use ark_serialize::CanonicalSerialize;
+
+        // The key travels with the seal, so a verifier decodes it before it
+        // trusts a signature over it: 96 bytes that are not a point, or a
+        // point of the wrong length, verify nothing.
+        let mut key = Vec::new();
+        (G2Affine::generator() * ark_bls12_381::Fr::from(7u64))
+            .into_affine()
+            .serialize_compressed(&mut key)
+            .expect("a G2 point serializes");
+        assert_eq!(decode_committee_key(&key), Ok(()));
+        for bad in [
+            Vec::new(),
+            vec![0u8; 48],
+            vec![0xAA; 96],
+            key[..95].to_vec(),
+        ] {
+            let err = decode_committee_key(&bad).expect_err("not a usable committee key");
+            assert!(err.contains("committee key"), "{err}");
+        }
+    }
+
+    /// RFC-0015 end to end: a stand-in committee signs a handle and
+    /// delivers the key and tag it signed under, the seal source verifies
+    /// it under exactly those and hands the facts over, the local enclave
+    /// signs `settle_sig`, and the verifier accepts it under the key the
+    /// seal disclosed — and under no other.
     #[tokio::test]
     async fn test_seal_round_trip_with_the_local_enclave_and_a_stand_in_committee() {
         use bdp_sync_prover::seal::stand_in::StandInCommittee;
@@ -746,9 +808,8 @@ mod tests {
         use bdp_sync_prover_local::{LocalEnclave, SealingKey};
 
         let committee = std::sync::Arc::new(StandInCommittee::new(11, 3));
-        let keys = std::sync::Arc::new(committee.keys());
         let attester = [0xA7; 20];
-        let source = CommitteeSealSource::new(keys.clone(), committee.clone(), attester);
+        let source = CommitteeSealSource::new(committee.clone(), attester);
         let claimed = tally_claimed([([0xC7; 32], 826, 42, 5), ([0xC7; 32], 826, 8, 7)]);
         let seals = source.seals_for(&claimed, 2).await;
         assert_eq!(seals.len(), 1);
@@ -764,7 +825,7 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: Vec::new(),
             srs_digest: [0xD1; 32],
-            fs_committee: keys.pin(),
+            fs_committee: [0u8; 32],
             jurisdiction: String::new(),
             upstream_pins: Vec::new(),
         };
@@ -790,12 +851,14 @@ mod tests {
             .try_into()
             .unwrap();
 
-        // The verifier: its own committee key, its own manifest digest.
+        // The verifier: the committee key the seal disclosed, its own
+        // manifest digest.
+        assert_eq!(input.fs_group_key, committee.group_key());
         let fields = SettlementFields {
             context: &input.context,
             seal_id: &input.seal_id,
             fs_epoch: 3,
-            fs_group_key: &committee.group_key(),
+            fs_group_key: &input.fs_group_key,
             rm_digest: &rm,
             commitment_root: &root,
             sequence: 2,

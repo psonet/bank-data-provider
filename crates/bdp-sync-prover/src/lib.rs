@@ -62,8 +62,8 @@ pub use registration::{
     RegistrationSlot,
 };
 pub use seal::{
-    seal_id, tally_claimed, verify_handle, ClaimedBatch, CommitteeHandle, CommitteeKeys,
-    CommitteeSealSource, CommitteeSealer, NotServedYet, SealError, SealRequest, DEFAULT_HANDLE_DST,
+    seal_id, tally_claimed, verify_handle, ClaimedBatch, CommitteeHandle, CommitteeSealSource,
+    CommitteeSealer, NotServedYet, SealError, SealRequest,
 };
 pub use signing::{ProvedChange, SignedChange};
 pub use verification::{

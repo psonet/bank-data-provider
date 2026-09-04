@@ -8,11 +8,17 @@
 //! secret — it is derived from the context and the account's commitment
 //! sequence, both of which whoever holds the stream can compute — what
 //! binds it is the committee's signature over it and the enclave's over the
-//! seal. The committee key set is pinned in the runtime manifest
-//! ([`CommitteeKeys::pin`]); a verifier's registry names the committee and
-//! recomputes the same pin (RFC-0015), so a verifier of any stream sees
-//! which committee this deployment seals against, and the key used is bound
-//! into `settle_sig` as well.
+//! seal.
+//!
+//! **The BDP holds no committee configuration**: no group key, no committee
+//! id, no hash-to-curve tag, no pin. The fingerprint service returns, with
+//! every seal it signs, the group key it signed under and the tag the
+//! signature verifies under; the enclave verifies the handle under exactly
+//! those two values and discloses both on the wire, bound into
+//! `settle_sig`, so a verifier re-checks the enclave signature under the
+//! same key. Whether that key is the committee's real key is L2's question,
+//! answered against the committee's on-chain epoch directory — not the
+//! BDP's, and not a consumer's registry file.
 //!
 //! The committee's two-step seal is not served yet; [`NotServedYet`] is the
 //! production sealer until it is, and [`CommitteeSealSource`] is what will
@@ -21,8 +27,9 @@
 //! ```text
 //! handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
 //! handle.signature = BLS12-381 threshold signature over handle_message (G1, 48 bytes compressed)
-//! group_key        = the committee's public key for handle.fs_epoch (G2, 96 bytes compressed)
-//! verify:  e(signature, G2) == e(H2C(handle_message), group_key),  H2C per RFC 9380 with `dst`
+//! handle.group_key = the key the committee signed under (G2, 96 bytes compressed)
+//! handle.dst       = the RFC 9380 domain separation tag the signature verifies under
+//! verify:  e(signature, G2) == e(H2C(handle_message, dst), group_key)
 //! ```
 
 use std::collections::BTreeMap;
@@ -46,26 +53,17 @@ use crate::prover::{SealInput, SealSource};
 
 /// Domain of the handle message.
 pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v1";
-/// Default hash-to-curve domain separation tag for handle signatures; pinned
-/// with the committee's implementation.
-pub const DEFAULT_HANDLE_DST: &[u8] = b"BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_";
 /// Domain of the seal id derivation.
 const SEAL_ID_DOMAIN: &[u8] = b"bdp-seal-id-v1";
-/// Domain of the manifest pin over the committee key set.
-const COMMITTEE_PIN_DOMAIN: &[u8] = b"bdp-fs-committee-v1";
 
 /// Why a batch was not sealed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SealError {
-    /// The committee has no key for the handle's epoch in this deployment.
-    UnknownEpoch(u32),
-    /// The handle's signature does not verify under the committee key.
+    /// The handle is not usable: its key or tag is malformed, or its
+    /// signature does not verify under the key and tag it came with.
     HandleInvalid(String),
     /// The committee could not be reached or refused.
     Committee(String),
-    /// The committee this deployment is configured with is not usable: a
-    /// boot-time refusal (AR-2), never the outcome of a seal attempt.
-    Config(String),
     /// The batch spans currencies; no total until they are converted.
     MixedCurrencies,
 }
@@ -73,10 +71,8 @@ pub enum SealError {
 impl fmt::Display for SealError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownEpoch(e) => write!(f, "no committee key for epoch {e}"),
             Self::HandleInvalid(why) => write!(f, "committee handle does not verify: {why}"),
             Self::Committee(why) => write!(f, "committee: {why}"),
-            Self::Config(why) => write!(f, "committee configuration: {why}"),
             Self::MixedCurrencies => f.write_str("claimed records span currencies; no total"),
         }
     }
@@ -114,7 +110,15 @@ pub fn handle_message(attester: &[u8; 20], ctx: &[u8; 32], seal_id: &[u8]) -> Ve
     out
 }
 
-/// The committee's answer to a seal proposal.
+/// The committee's answer to a seal proposal, as the fingerprint service
+/// delivers it.
+///
+/// The handle carries the key and the tag its signature is to be verified
+/// under, because the BDP configures no committee: the enclave verifies
+/// under exactly what it was handed and discloses the same two values with
+/// the seal (RFC-0015). A service that names a key the committee does not
+/// hold produces a seal that verifies here and fails at L2, which is where
+/// the committee's epoch directory lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitteeHandle {
     pub attester: [u8; 20],
@@ -122,6 +126,12 @@ pub struct CommitteeHandle {
     pub seal_id: Vec<u8>,
     /// The committee signing epoch that produced `signature`.
     pub fs_epoch: u32,
+    /// The key `signature` was made under: BLS12-381 G2, compressed
+    /// (96 bytes).
+    pub group_key: Vec<u8>,
+    /// The RFC 9380 hash-to-curve domain separation tag `signature` is
+    /// verified under. Non-empty and ASCII, as every published tag is.
+    pub dst: Vec<u8>,
     /// BLS12-381 G1, compressed.
     pub signature: Vec<u8>,
     /// The settlement day the committee dated the batch to.
@@ -147,7 +157,15 @@ fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
         .map_err(|e| SealError::HandleInvalid(format!("hash-to-curve: {e}")))
 }
 
-/// Verify a committee handle against `group_key` (G2, compressed).
+/// Verify a committee handle under the key and tag it came with.
+///
+/// Both are the handle's own (see [`CommitteeHandle`]): this deployment
+/// pins no committee, so what is checked here is that the signature is the
+/// one the named key makes over this handle. The key and tag then travel on
+/// the wire with the seal and are bound into `settle_sig`, so the statement
+/// a verifier reads is "the enclave verified this handle under *this* key",
+/// and the key's legitimacy is settled against the committee's epoch
+/// directory at L2.
 ///
 /// `deserialize_compressed` is what makes the rest sound: it rejects bytes
 /// that are not on the curve and points outside the prime-order subgroup,
@@ -156,12 +174,25 @@ fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
 /// `deserialize_compressed_unchecked`: it drops both checks, and a
 /// small-subgroup key or an off-curve signature would then be handed
 /// straight to the pairing.
-pub fn verify_handle(
-    handle: &CommitteeHandle,
-    group_key: &[u8],
-    dst: &[u8],
-) -> Result<(), SealError> {
-    let pk = G2Affine::deserialize_compressed(group_key)
+///
+/// # Errors
+///
+/// [`SealError::HandleInvalid`] when the tag is empty (RFC 9380 forbids an
+/// empty domain separation tag) or not ASCII, when the key or the signature
+/// is not a point of the right group, when either is the identity, or when
+/// the pairing check fails.
+pub fn verify_handle(handle: &CommitteeHandle) -> Result<(), SealError> {
+    if handle.dst.is_empty() {
+        return Err(SealError::HandleInvalid(
+            "handle DST is empty; RFC 9380 forbids an empty domain separation tag".into(),
+        ));
+    }
+    if !handle.dst.is_ascii() {
+        return Err(SealError::HandleInvalid(
+            "handle DST is not ASCII; no committee publishes such a tag".into(),
+        ));
+    }
+    let pk = G2Affine::deserialize_compressed(handle.group_key.as_slice())
         .map_err(|e| SealError::HandleInvalid(format!("group key: {e}")))?;
     let sig = G1Affine::deserialize_compressed(handle.signature.as_slice())
         .map_err(|e| SealError::HandleInvalid(format!("signature: {e}")))?;
@@ -169,7 +200,7 @@ pub fn verify_handle(
         return Err(SealError::HandleInvalid("identity element".into()));
     }
     let msg = handle_message(&handle.attester, &handle.ctx, &handle.seal_id);
-    let h = hash_to_g1(&msg, dst)?;
+    let h = hash_to_g1(&msg, &handle.dst)?;
     // e(sig, G2) == e(H(msg), pk)
     let lhs = Bls12_381::pairing(sig, G2Affine::generator());
     let rhs = Bls12_381::pairing(h, pk);
@@ -177,92 +208,8 @@ pub fn verify_handle(
         Ok(())
     } else {
         Err(SealError::HandleInvalid(
-            "pairing check failed: not this committee's signature over this handle".into(),
+            "pairing check failed: not this key's signature over this handle".into(),
         ))
-    }
-}
-
-/// The deduplication committee a deployment seals against: its identity,
-/// its public key per signing epoch, and the hash-to-curve tag. Pinned in
-/// the runtime manifest through [`CommitteeKeys::pin`].
-#[derive(Clone, PartialEq, Eq)]
-pub struct CommitteeKeys {
-    pub id: String,
-    /// G2 compressed keys by epoch.
-    pub group_keys: BTreeMap<u32, Vec<u8>>,
-    pub dst: Vec<u8>,
-}
-
-impl fmt::Debug for CommitteeKeys {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CommitteeKeys")
-            .field("id", &self.id)
-            .field("epochs", &self.group_keys.keys().collect::<Vec<_>>())
-            .finish()
-    }
-}
-
-impl CommitteeKeys {
-    /// The committee a deployment seals against; `dst` defaults to
-    /// [`DEFAULT_HANDLE_DST`] and must otherwise be the committee's
-    /// published tag byte for byte, since it is what the handle signature
-    /// is verified under and what the manifest pins.
-    ///
-    /// # Errors
-    ///
-    /// [`SealError::Config`] when `dst` is empty (RFC 9380 forbids an
-    /// empty domain separation tag) or is not ASCII (no published tag is).
-    /// Validated here rather than at the first seal, so a mistyped tag
-    /// fails the boot that would otherwise pin it into the manifest (AR-2);
-    /// the variant says so, since no seal attempt can produce it.
-    pub fn new(
-        id: impl Into<String>,
-        group_keys: BTreeMap<u32, Vec<u8>>,
-        dst: Option<Vec<u8>>,
-    ) -> Result<Self, SealError> {
-        let dst = dst.unwrap_or_else(|| DEFAULT_HANDLE_DST.to_vec());
-        if dst.is_empty() {
-            return Err(SealError::Config(
-                "handle DST is empty; RFC 9380 forbids an empty domain separation tag".into(),
-            ));
-        }
-        if !dst.is_ascii() {
-            return Err(SealError::Config(
-                "handle DST is not ASCII; it cannot be the committee's published tag".into(),
-            ));
-        }
-        Ok(Self {
-            id: id.into(),
-            group_keys,
-            dst,
-        })
-    }
-
-    pub fn group_key(&self, epoch: u32) -> Option<&[u8]> {
-        self.group_keys.get(&epoch).map(Vec::as_slice)
-    }
-
-    /// `SHA-256("bdp-fs-committee-v1" ‖ lp(id) ‖ lp(dst) ‖ [u32le(epoch) ‖ lp(key)]*)`:
-    /// the runtime manifest's `fs_committee`. Any change to the committee a
-    /// deployment trusts changes `rm_digest`, hence the registration.
-    pub fn pin(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(COMMITTEE_PIN_DOMAIN);
-        let lp = |h: &mut Sha256, bytes: &[u8]| {
-            h.update(
-                u32::try_from(bytes.len())
-                    .expect("length fits")
-                    .to_le_bytes(),
-            );
-            h.update(bytes);
-        };
-        lp(&mut h, self.id.as_bytes());
-        lp(&mut h, &self.dst);
-        for (epoch, key) in &self.group_keys {
-            h.update(epoch.to_le_bytes());
-            lp(&mut h, key);
-        }
-        h.finalize().into()
     }
 }
 
@@ -354,26 +301,22 @@ pub struct ClaimedBatch {
     pub atto: u64,
 }
 
-/// [`SealSource`] over the committee: derives the seal id, proposes, verifies
-/// the handle against the pinned committee key for its epoch, and hands the
-/// prover the facts to sign.
+/// [`SealSource`] over the committee: derives the seal id, proposes,
+/// verifies the handle under the key and tag the committee delivered with
+/// it, and hands the prover the facts to sign — the key and tag included,
+/// since the seal discloses them.
 pub struct CommitteeSealSource {
-    keys: Arc<CommitteeKeys>,
     sealer: Arc<dyn CommitteeSealer>,
     attester: [u8; 20],
 }
 
 impl CommitteeSealSource {
-    pub fn new(
-        keys: Arc<CommitteeKeys>,
-        sealer: Arc<dyn CommitteeSealer>,
-        attester: [u8; 20],
-    ) -> Self {
-        Self {
-            keys,
-            sealer,
-            attester,
-        }
+    /// A seal source over `sealer`, proposing as `attester`.
+    ///
+    /// There is nothing else to supply: the committee is not configured
+    /// here, it is disclosed per seal (RFC-0015).
+    pub fn new(sealer: Arc<dyn CommitteeSealer>, attester: [u8; 20]) -> Self {
+        Self { sealer, attester }
     }
 
     async fn seal_one(
@@ -399,16 +342,13 @@ impl CommitteeSealSource {
                 "handle is for another attester, context or attempt".into(),
             ));
         }
-        let group_key = self
-            .keys
-            .group_key(handle.fs_epoch)
-            .ok_or(SealError::UnknownEpoch(handle.fs_epoch))?;
-        verify_handle(&handle, group_key, &self.keys.dst)?;
+        verify_handle(&handle)?;
         Ok(Some(SealInput {
             context: batch.ctx,
             seal_id: id.to_vec(),
             fs_epoch: handle.fs_epoch,
-            fs_group_key: group_key.to_vec(),
+            fs_group_key: handle.group_key,
+            handle_dst: handle.dst,
             currency,
             units: batch.units,
             atto: batch.atto,
@@ -479,6 +419,11 @@ pub mod stand_in {
     use ark_ff::{PrimeField, UniformRand};
     use ark_serialize::CanonicalSerialize;
 
+    /// The tag the stand-in committee signs and verifies under. A real
+    /// committee publishes its own; this one only has to be a well-formed
+    /// RFC 9380 tag, since nothing in the BDP compares it to anything.
+    pub const STAND_IN_HANDLE_DST: &[u8] = b"BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_";
+
     pub struct StandInCommittee {
         sk: ark_bls12_381::Fr,
         pub epoch: u32,
@@ -494,7 +439,7 @@ pub mod stand_in {
                 sk: ark_bls12_381::Fr::from_le_bytes_mod_order(&bytes),
                 epoch,
                 worldwide_day: 20_331,
-                dst: DEFAULT_HANDLE_DST.to_vec(),
+                dst: STAND_IN_HANDLE_DST.to_vec(),
             }
         }
 
@@ -503,7 +448,7 @@ pub mod stand_in {
                 sk: ark_bls12_381::Fr::rand(&mut ark_std::rand::rngs::OsRng),
                 epoch,
                 worldwide_day: 20_331,
-                dst: DEFAULT_HANDLE_DST.to_vec(),
+                dst: STAND_IN_HANDLE_DST.to_vec(),
             }
         }
 
@@ -515,15 +460,6 @@ pub mod stand_in {
             out
         }
 
-        pub fn keys(&self) -> CommitteeKeys {
-            CommitteeKeys::new(
-                "stand-in",
-                [(self.epoch, self.group_key())].into_iter().collect(),
-                Some(self.dst.clone()),
-            )
-            .expect("the stand-in committee's DST is the default one")
-        }
-
         pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
             let h = hash_to_g1(msg, &self.dst).unwrap();
             let sig = (h * self.sk).into_affine();
@@ -532,12 +468,16 @@ pub mod stand_in {
             out
         }
 
+        /// The handle this committee returns for `request`, carrying the
+        /// key and tag it signed under, as a real service will.
         pub fn handle(&self, request: &SealRequest) -> CommitteeHandle {
             CommitteeHandle {
                 attester: request.attester,
                 ctx: request.ctx,
                 seal_id: request.seal_id.to_vec(),
                 fs_epoch: self.epoch,
+                group_key: self.group_key(),
+                dst: self.dst.clone(),
                 signature: self.sign(&handle_message(
                     &request.attester,
                     &request.ctx,
@@ -565,7 +505,7 @@ type BaseField = Fq;
 
 #[cfg(test)]
 mod tests {
-    use super::stand_in::StandInCommittee;
+    use super::stand_in::{StandInCommittee, STAND_IN_HANDLE_DST};
     use super::*;
 
     const ATTESTER: [u8; 20] = [0xA7; 20];
@@ -597,6 +537,28 @@ mod tests {
                 Swap::SealId => other.seal_id = seal_id(&other.ctx, u64::MAX),
             }
             Box::pin(async move { Ok(Some(self.committee.handle(&other))) })
+        }
+    }
+
+    /// A committee that signs with one key and names another in the
+    /// handle: what a broken or dishonest service looks like now that the
+    /// key travels with the seal.
+    struct SignsUnderAnotherKey {
+        committee: StandInCommittee,
+        other: StandInCommittee,
+    }
+
+    impl CommitteeSealer for SignsUnderAnotherKey {
+        fn seal<'a>(
+            &'a self,
+            request: &'a SealRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
+        {
+            let handle = CommitteeHandle {
+                group_key: self.other.group_key(),
+                ..self.committee.handle(request)
+            };
+            Box::pin(async move { Ok(Some(handle)) })
         }
     }
 
@@ -642,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_verifies_under_its_committee_only() {
+    fn test_handle_verifies_under_the_key_and_tag_it_carries_only() {
         let committee = StandInCommittee::new(1, 7);
         let other = StandInCommittee::new(2, 7);
         let request = SealRequest {
@@ -652,27 +614,79 @@ mod tests {
             count: 3,
         };
         let handle = committee.handle(&request);
-        assert!(verify_handle(&handle, &committee.group_key(), DEFAULT_HANDLE_DST).is_ok());
+        assert_eq!(handle.group_key, committee.group_key());
+        assert_eq!(handle.dst, STAND_IN_HANDLE_DST.to_vec());
+        assert!(verify_handle(&handle).is_ok());
+
+        // A handle whose key is not the one that signed it: well formed,
+        // and not this signature's key.
         assert!(matches!(
-            verify_handle(&handle, &other.group_key(), DEFAULT_HANDLE_DST),
+            verify_handle(&CommitteeHandle {
+                group_key: other.group_key(),
+                ..handle.clone()
+            }),
             Err(SealError::HandleInvalid(_))
         ));
+
+        // Tampering with a signed field, and with the tag the signature was
+        // made under, both break the pairing.
         let mut tampered = handle.clone();
         tampered.ctx[0] ^= 1;
-        assert!(verify_handle(&tampered, &committee.group_key(), DEFAULT_HANDLE_DST).is_err());
-        assert!(verify_handle(&handle, &committee.group_key(), b"other-dst").is_err());
-        assert!(verify_handle(&handle, &[0u8; 10], DEFAULT_HANDLE_DST).is_err());
+        assert!(verify_handle(&tampered).is_err());
+        assert!(verify_handle(&CommitteeHandle {
+            dst: b"other-dst".to_vec(),
+            ..handle.clone()
+        })
+        .is_err());
     }
 
     #[test]
-    fn test_committee_pin_changes_with_any_key() {
-        let a = StandInCommittee::new(1, 7).keys();
-        let b = StandInCommittee::new(2, 7).keys();
-        assert_ne!(a.pin(), b.pin());
-        let mut c = a.clone();
-        c.id = "another".into();
-        assert_ne!(a.pin(), c.pin());
-        assert_eq!(a.pin(), a.clone().pin());
+    fn test_a_handle_whose_key_is_not_a_g2_point_is_refused() {
+        // The key travels with the handle, so a service that sends
+        // something that is not a point must not reach the pairing: it is
+        // rejected as an invalid handle, naming the key.
+        let committee = StandInCommittee::new(1, 7);
+        let handle = committee.handle(&SealRequest {
+            attester: ATTESTER,
+            ctx: [0xC7; 32],
+            seal_id: seal_id(&[0xC7; 32], 1),
+            count: 3,
+        });
+        for key in [
+            Vec::new(),
+            vec![0u8; 10],
+            vec![0xAAu8; 96],
+            vec![0u8; 96],
+            committee.group_key()[..95].to_vec(),
+        ] {
+            let err = verify_handle(&CommitteeHandle {
+                group_key: key,
+                ..handle.clone()
+            })
+            .expect_err("a key that is not a compressed G2 point verifies nothing");
+            assert!(matches!(err, SealError::HandleInvalid(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_a_handle_without_a_usable_tag_is_refused() {
+        // RFC 9380 forbids an empty tag and no committee publishes a
+        // non-ASCII one; either would otherwise be signed into the seal.
+        let committee = StandInCommittee::new(1, 7);
+        let handle = committee.handle(&SealRequest {
+            attester: ATTESTER,
+            ctx: [0xC7; 32],
+            seal_id: seal_id(&[0xC7; 32], 1),
+            count: 3,
+        });
+        for dst in [Vec::new(), "BDP-FS-HANDLE-Vé".as_bytes().to_vec()] {
+            let err = verify_handle(&CommitteeHandle {
+                dst,
+                ..handle.clone()
+            })
+            .expect_err("a malformed tag is refused");
+            assert!(matches!(err, SealError::HandleInvalid(_)), "{err}");
+        }
     }
 
     #[test]
@@ -697,8 +711,7 @@ mod tests {
     #[tokio::test]
     async fn test_seal_source_verifies_then_hands_over_the_facts() {
         let committee = Arc::new(StandInCommittee::new(3, 9));
-        let keys = Arc::new(committee.keys());
-        let source = CommitteeSealSource::new(keys.clone(), committee.clone(), ATTESTER);
+        let source = CommitteeSealSource::new(committee.clone(), ATTESTER);
         let claimed = tally_claimed([
             ([0xC7; 32], 826, 42, 0),
             ([0xC8; 32], 826, 1, 0),
@@ -711,48 +724,28 @@ mod tests {
         assert_eq!(s.context, [0xC7; 32]);
         assert_eq!(s.seal_id, seal_id(&[0xC7; 32], 4).to_vec());
         assert_eq!(s.fs_epoch, 9);
-        assert_eq!(s.fs_group_key, committee.group_key());
+        assert_eq!(
+            (s.fs_group_key.clone(), s.handle_dst.clone()),
+            (committee.group_key(), STAND_IN_HANDLE_DST.to_vec()),
+            "the seal discloses the key and tag the handle was verified under",
+        );
         assert_eq!(
             (s.currency, s.units, s.atto, s.worldwide_day),
             (826, 42, 0, 20_331)
         );
 
-        // A committee whose key is not the pinned one seals nothing.
-        let wrong = Arc::new(StandInCommittee::new(4, 9));
-        let source = CommitteeSealSource::new(keys, wrong, ATTESTER);
+        // A committee whose signature does not match the key it delivered
+        // seals nothing.
+        let liar = Arc::new(SignsUnderAnotherKey {
+            committee: StandInCommittee::new(3, 9),
+            other: StandInCommittee::new(4, 9),
+        });
+        let source = CommitteeSealSource::new(liar, ATTESTER);
         assert!(source.seals_for(&claimed, 4).await.is_empty());
-        // An epoch the deployment has no key for seals nothing.
-        let unknown_epoch = Arc::new(StandInCommittee::new(3, 10));
-        let source = CommitteeSealSource::new(Arc::new(committee.keys()), unknown_epoch, ATTESTER);
-        assert!(source.seals_for(&claimed, 4).await.is_empty());
-        // Not served yet: nothing, no error.
-        let source = CommitteeSealSource::new(
-            Arc::new(committee.keys()),
-            Arc::new(NotServedYet::new(ATTESTER)),
-            ATTESTER,
-        );
-        assert!(source.seals_for(&claimed, 4).await.is_empty());
-    }
 
-    #[test]
-    fn test_committee_keys_reject_an_empty_or_non_ascii_dst() {
-        let keys = || StandInCommittee::new(1, 7).keys().group_keys;
-        assert!(matches!(
-            CommitteeKeys::new("c", keys(), Some(Vec::new())),
-            Err(SealError::Config(_))
-        ));
-        assert!(matches!(
-            CommitteeKeys::new("c", keys(), Some("BDP-FS-HANDLE-Vé".as_bytes().to_vec())),
-            Err(SealError::Config(_))
-        ));
-        // The default tag and any ASCII tag are accepted.
-        assert_eq!(
-            CommitteeKeys::new("c", keys(), None)
-                .expect("the default tag is valid")
-                .dst,
-            DEFAULT_HANDLE_DST.to_vec()
-        );
-        assert!(CommitteeKeys::new("c", keys(), Some(b"OTHER-TAG".to_vec())).is_ok());
+        // Not served yet: nothing, no error.
+        let source = CommitteeSealSource::new(Arc::new(NotServedYet::new(ATTESTER)), ATTESTER);
+        assert!(source.seals_for(&claimed, 4).await.is_empty());
     }
 
     #[tokio::test]
@@ -780,9 +773,8 @@ mod tests {
         let batch = one_batch();
         for swap in [Swap::Attester, Swap::Ctx, Swap::SealId] {
             let committee = StandInCommittee::new(5, 9);
-            let keys = Arc::new(committee.keys());
             let sealer = Arc::new(SealsAnotherRequest { committee, swap });
-            let source = CommitteeSealSource::new(keys, sealer, ATTESTER);
+            let source = CommitteeSealSource::new(sealer, ATTESTER);
             // The handle is validly signed — for something else.
             assert!(
                 matches!(
@@ -800,12 +792,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_committee_that_refuses_is_a_committee_error() {
-        let committee = StandInCommittee::new(6, 9);
-        let source = CommitteeSealSource::new(
-            Arc::new(committee.keys()),
-            Arc::new(RefusingCommittee),
-            ATTESTER,
-        );
+        let source = CommitteeSealSource::new(Arc::new(RefusingCommittee), ATTESTER);
         let batch = one_batch();
         assert!(matches!(
             source.seal_one(&batch, 4).await,
@@ -829,7 +816,7 @@ mod tests {
             count: 1,
         };
         let handle = committee.handle(&request);
-        assert!(verify_handle(&handle, &committee.group_key(), DEFAULT_HANDLE_DST).is_ok());
+        assert!(verify_handle(&handle).is_ok());
 
         // The identity element: `e(1, G2) == e(H(m), pk)` never holds for a
         // real message, but a verifier that skipped the check would accept
@@ -843,7 +830,7 @@ mod tests {
             ..handle.clone()
         };
         assert!(matches!(
-            verify_handle(&zero_sig, &committee.group_key(), DEFAULT_HANDLE_DST),
+            verify_handle(&zero_sig),
             Err(SealError::HandleInvalid(_))
         ));
 
@@ -853,39 +840,27 @@ mod tests {
         let mut off_curve = vec![0u8; 48];
         off_curve[0] = 1;
         assert!(matches!(
-            verify_handle(
-                &CommitteeHandle {
-                    signature: off_curve,
-                    ..handle.clone()
-                },
-                &committee.group_key(),
-                DEFAULT_HANDLE_DST
-            ),
+            verify_handle(&CommitteeHandle {
+                signature: off_curve,
+                ..handle.clone()
+            }),
             Err(SealError::HandleInvalid(_))
         ));
 
         // A truncated encoding, and one byte flipped in a valid signature.
         let mut truncated = handle.signature.clone();
         truncated.pop();
-        assert!(verify_handle(
-            &CommitteeHandle {
-                signature: truncated,
-                ..handle.clone()
-            },
-            &committee.group_key(),
-            DEFAULT_HANDLE_DST
-        )
+        assert!(verify_handle(&CommitteeHandle {
+            signature: truncated,
+            ..handle.clone()
+        })
         .is_err());
         let mut flipped = handle.signature.clone();
         flipped[10] ^= 0x01;
-        assert!(verify_handle(
-            &CommitteeHandle {
-                signature: flipped,
-                ..handle
-            },
-            &committee.group_key(),
-            DEFAULT_HANDLE_DST
-        )
+        assert!(verify_handle(&CommitteeHandle {
+            signature: flipped,
+            ..handle
+        })
         .is_err());
     }
 }

@@ -42,16 +42,17 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 
 /// The facts of one batch the enclave is asked to seal (RFC-0015), as the
 /// seal source established them: the committee's handle has been verified
-/// against `fs_group_key` for `fs_epoch`, and the total is the sum of the
+/// under `fs_group_key` with `handle_dst`, and the total is the sum of the
 /// claimed records in one currency.
 ///
 /// Who supplies what: `context`, `seal_id`, `currency`, `units` and `atto`
 /// are the enclave's own, computed from the records the commitment covers.
-/// `fs_epoch` and `worldwide_day` come from the committee's response, and
-/// `fs_group_key` from the manifest-pinned committee key set; they are
-/// trusted only because the handle verified under that pinned committee.
-/// Nothing here is supplied by the host or the submitter, which is what
-/// makes the enclave signature over these fields worth verifying.
+/// `fs_epoch`, `worldwide_day`, `fs_group_key` and `handle_dst` come from
+/// the committee's response, and the last two are the very values the
+/// handle verified under — the deployment configures no committee, so a
+/// seal states which key it was made against instead of appealing to one
+/// (RFC-0015). Nothing here is supplied by the host or the submitter, which
+/// is what makes the enclave signature over these fields worth verifying.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealInput {
     /// The deduplication context this seal covers.
@@ -60,9 +61,14 @@ pub struct SealInput {
     pub seal_id: Vec<u8>,
     /// The committee signing epoch that produced the handle.
     pub fs_epoch: u32,
-    /// The committee key for `fs_epoch`, bound into the signature but not
-    /// put on the wire: every verifier supplies its own copy.
+    /// The committee key the handle verified under, as the committee
+    /// delivered it: bound into the signature and disclosed with the seal.
     pub fs_group_key: Vec<u8>,
+    /// The RFC 9380 hash-to-curve tag the handle verified under, as the
+    /// committee delivered it. Disclosed with the seal, so a verifier can
+    /// tell which tag the key was used with; not part of the settlement
+    /// signing message, whose layout RFC-0015 fixes.
+    pub handle_dst: Vec<u8>,
     /// ISO 4217 numeric currency code of the total.
     pub currency: u16,
     /// Whole units of the certified total.
@@ -81,9 +87,10 @@ pub struct SealInput {
 ///
 /// The source is what the enclave trusts for the committee's part of a
 /// seal: it is supplied by the binary at startup (in production,
-/// [`crate::seal::CommitteeSealSource`] over the manifest-pinned committee
-/// keys) and runs inside the measured code. It must return only batches
-/// whose handle it verified, because the prover signs what it hands over
+/// [`crate::seal::CommitteeSealSource`] over the committee's two-step
+/// seal) and runs inside the measured code. It must return only batches
+/// whose handle it verified, under the key and tag it reports in
+/// [`SealInput`], because the prover signs and discloses what it hands over
 /// without re-checking, and it must return promptly: the call happens
 /// inside the sync's RFC-0012 lease.
 pub trait SealSource: Send + Sync {
@@ -290,6 +297,13 @@ where
                             context: input.context,
                             seal_id: input.seal_id,
                             fs_epoch: input.fs_epoch,
+                            // The seal discloses the committee key and tag
+                            // the enclave verified the handle under
+                            // (RFC-0015). `verify_handle` refused a
+                            // non-ASCII tag, so the tag is exactly these
+                            // bytes as text.
+                            handle_dst: String::from_utf8_lossy(&input.handle_dst).into_owned(),
+                            fs_group_key: input.fs_group_key,
                             currency: input.currency,
                             units: input.units,
                             atto: input.atto,
@@ -558,6 +572,7 @@ mod tests {
                         seal_id: vec![1, 2, 3],
                         fs_epoch: 7,
                         fs_group_key: vec![0xAA; 96],
+                        handle_dst: b"BDP-FS-HANDLE-V1".to_vec(),
                         currency: 826,
                         units: 42,
                         atto: 0,
@@ -584,6 +599,9 @@ mod tests {
         let seal = &summary.seals[0];
         assert_eq!(seal.fs_epoch, 7);
         assert_eq!(seal.units, 42);
+        // The seal discloses the committee key and tag it was made under.
+        assert_eq!(seal.fs_group_key, vec![0xAA; 96]);
+        assert_eq!(seal.handle_dst, "BDP-FS-HANDLE-V1");
         let expected = settlement_signing_message(&SettlementPayload {
             context: &[0xC7; 32],
             seal_id: &[1, 2, 3],

@@ -64,8 +64,10 @@ pub struct ManifestFields<'a> {
     pub peer_measurements: &'a [Vec<u8>],
     /// Digest of the KZG SRS the proofs are made under (RFC-0010).
     pub srs_digest: &'a [u8; 32],
-    /// Pin of the deduplication committee the deployment seals against
-    /// (RFC-0015); all zeros when none is configured.
+    /// Reserved, always all zeros (RFC-0015): a deployment configures no
+    /// deduplication committee, it discloses the key and tag it verified
+    /// each seal's handle under with the seal itself. Part of the canonical
+    /// form, so it is still hashed; a non-zero value is a violation.
     pub fs_committee: &'a [u8; 32],
     /// The deployment's configured jurisdiction (RFC-0016): `US`, `GB`,
     /// `EU`, an ISO 3166-1 alpha-2 code, or `mock`.
@@ -189,9 +191,6 @@ pub enum SourceViolation {
     DevelopmentSrs,
     /// The SRS digest is not one the policy accepts.
     UnknownSrs { actual: [u8; 32] },
-    /// No deduplication committee is pinned: the deployment cannot seal
-    /// batches (RFC-0015).
-    NoCommittee,
     /// The jurisdiction is not one the policy has a scheme rule for
     /// (RFC-0016).
     UnknownJurisdiction(String),
@@ -208,9 +207,12 @@ pub enum SourceViolation {
     /// The upstream is pinned to a CA the policy does not list for the
     /// provider (RFC-0016).
     UnknownUpstreamPin { actual: [u8; 32] },
-    /// The pinned committee is not one this verifier trusts: the pin does
-    /// not equal any committee in its registry (RFC-0015).
-    UnknownCommittee { actual: [u8; 32] },
+    /// The manifest pins a deduplication committee. Since RFC-0015 the
+    /// field is reserved zero — the committee is disclosed with each seal,
+    /// not configured — so a non-zero value is a manifest written under
+    /// rules this verifier does not apply, and reading it as if it were
+    /// current would be the misreading. Refused under every policy.
+    UnexpectedCommitteePin { actual: [u8; 32] },
 }
 
 impl fmt::Display for SourceViolation {
@@ -238,7 +240,6 @@ impl fmt::Display for SourceViolation {
             Self::UnknownSrs { actual } => {
                 write!(f, "SRS digest {} is not accepted", hex::encode(actual))
             }
-            Self::NoCommittee => f.write_str("no deduplication committee is pinned"),
             Self::UnknownJurisdiction(j) => write!(f, "no scheme rule for jurisdiction '{j}'"),
             Self::SchemeJurisdiction {
                 jurisdiction,
@@ -255,9 +256,10 @@ impl fmt::Display for SourceViolation {
             Self::UnknownUpstreamPin { actual } => {
                 write!(f, "upstream CA pin {} is not accepted", hex::encode(actual))
             }
-            Self::UnknownCommittee { actual } => write!(
+            Self::UnexpectedCommitteePin { actual } => write!(
                 f,
-                "committee pin {} is not a committee this verifier trusts",
+                "runtime manifest pins committee {}; the field is reserved zero since the \
+                 committee is disclosed with each seal, not configured",
                 hex::encode(actual)
             ),
         }
@@ -269,11 +271,12 @@ impl fmt::Display for SourceViolation {
 /// [`SourcePolicy::production`] encodes the design's real-value rule:
 /// `provider ≠ mock ∧ build_profile = release ∧ effective_base_url =
 /// registered production host ∧ provider_environment = production ∧
-/// ¬sealing_key_is_zero`, plus a deduplication committee the verifier
-/// trusts (RFC-0015). It is returned with an empty
-/// [`accepted_committees`](Self::accepted_committees), which accepts no
-/// stream: fill it from a verifier registry, as
-/// `VerifierRegistry::source_policy` does. Consumers may build their own.
+/// ¬sealing_key_is_zero`. Consumers may build their own.
+///
+/// Nothing here concerns the deduplication committee: since RFC-0015 a
+/// deployment configures none, and a seal names the key it was made under
+/// on the wire. The one committee-related rule — a manifest that pins one
+/// is refused — holds under every policy and is not a setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourcePolicy {
     /// Reject `provider == "mock"`.
@@ -293,8 +296,6 @@ pub struct SourcePolicy {
     pub forbid_dev_srs: bool,
     /// SRS digests accepted. Empty means any (subject to `forbid_dev_srs`).
     pub accepted_srs_digests: Vec<[u8; 32]>,
-    /// Require a deduplication committee to be pinned (RFC-0015).
-    pub require_committee: bool,
     /// Per jurisdiction, the bank-identifier schemes that fit it
     /// (RFC-0016). Empty means no jurisdiction rule; otherwise a
     /// jurisdiction absent from the map is rejected as unknown.
@@ -306,12 +307,6 @@ pub struct SourcePolicy {
     /// (RFC-0016). A provider absent from the map accepts any pinned set;
     /// one present accepts only pins in its list.
     pub accepted_upstream_pins: BTreeMap<String, Vec<[u8; 32]>>,
-    /// The committee pins this verifier accepts: `SHA-256` over each
-    /// trusted committee's id, tag and epoch keys, recomputed from the
-    /// verifier registry (`VerifierRegistry::committee_pins`). Consulted
-    /// only when `require_committee`, and then an empty list accepts
-    /// nothing: a verifier that demands a committee must say which one.
-    pub accepted_committees: Vec<[u8; 32]>,
 }
 
 /// The production jurisdiction → scheme table (RFC-0016): which
@@ -360,11 +355,9 @@ impl SourcePolicy {
             production_environments: BTreeMap::new(),
             forbid_dev_srs: false,
             accepted_srs_digests: Vec::new(),
-            require_committee: false,
             jurisdiction_schemes: BTreeMap::new(),
             require_upstream_pins: false,
             accepted_upstream_pins: BTreeMap::new(),
-            accepted_committees: Vec::new(),
         }
     }
 
@@ -402,11 +395,9 @@ impl SourcePolicy {
             production_environments,
             forbid_dev_srs: true,
             accepted_srs_digests: Vec::new(),
-            require_committee: true,
             jurisdiction_schemes: production_jurisdiction_schemes(),
             require_upstream_pins: true,
             accepted_upstream_pins: BTreeMap::new(),
-            accepted_committees: Vec::new(),
         }
     }
 
@@ -467,17 +458,13 @@ impl SourcePolicy {
             });
         }
 
-        if self.require_committee {
-            if *m.fs_committee == [0u8; 32] {
-                violations.push(SourceViolation::NoCommittee);
-            } else if !self.accepted_committees.contains(m.fs_committee) {
-                // The pin is the deployment's statement of which committee
-                // it seals against; a verifier that cannot match it to a
-                // committee of its own has learnt nothing from it.
-                violations.push(SourceViolation::UnknownCommittee {
-                    actual: *m.fs_committee,
-                });
-            }
+        // Not a policy setting: a manifest that pins a committee was
+        // written under rules this verifier does not apply (RFC-0015), so
+        // it is refused rather than read as if it were current.
+        if *m.fs_committee != [0u8; 32] {
+            violations.push(SourceViolation::UnexpectedCommitteePin {
+                actual: *m.fs_committee,
+            });
         }
 
         if !self.jurisdiction_schemes.is_empty() {
@@ -521,18 +508,15 @@ mod tests {
 
     const PEERS: &[Vec<u8>] = &[];
     const SRS: &[u8; 32] = &[0xD1; 32];
-    const FS: &[u8; 32] = &[0xF1; 32];
+    /// `fs_committee` is reserved zero since RFC-0015.
+    const NO_COMMITTEE: &[u8; 32] = &[0u8; 32];
+    /// What a manifest written before RFC-0015 carries there.
+    const LEGACY_PIN: &[u8; 32] = &[0xF1; 32];
     const PINS: &[[u8; 32]] = &[[0xCA; 32]];
     const NO_PINS: &[[u8; 32]] = &[];
 
-    /// The production policy of a verifier whose registry names the
-    /// committee these manifests pin (RFC-0015); `SourcePolicy::production`
-    /// on its own trusts no committee.
     fn production() -> SourcePolicy {
-        SourcePolicy {
-            accepted_committees: vec![*FS],
-            ..SourcePolicy::production()
-        }
+        SourcePolicy::production()
     }
 
     fn teller_prod() -> ManifestFields<'static> {
@@ -547,7 +531,7 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: PEERS,
             srs_digest: SRS,
-            fs_committee: FS,
+            fs_committee: NO_COMMITTEE,
             jurisdiction: "US",
             upstream_pins: PINS,
         }
@@ -565,7 +549,7 @@ mod tests {
             sealing_key_is_zero: true,
             peer_measurements: PEERS,
             srs_digest: SRS,
-            fs_committee: FS,
+            fs_committee: NO_COMMITTEE,
             jurisdiction: "mock",
             upstream_pins: NO_PINS,
         }
@@ -589,8 +573,14 @@ mod tests {
             jurisdiction: "US".into(),
             upstream_pins: vec![[0xCA; 32]],
         };
-        assert_eq!(teller_prod().canonical_bytes(), theirs.canonical_bytes());
-        assert_eq!(teller_prod().digest(), theirs.digest());
+        // The reserved field is still part of the canonical form on both
+        // sides, whatever it holds.
+        let legacy = ManifestFields {
+            fs_committee: LEGACY_PIN,
+            ..teller_prod()
+        };
+        assert_eq!(legacy.canonical_bytes(), theirs.canonical_bytes());
+        assert_eq!(legacy.digest(), theirs.digest());
         assert_eq!(
             MANIFEST_SCHEMA_VERSION,
             bdp_sync_prover::MANIFEST_SCHEMA_VERSION
@@ -748,38 +738,23 @@ mod tests {
     }
 
     #[test]
-    fn test_production_policy_requires_a_committee_it_trusts() {
-        let policy = production();
-        let none = ManifestFields {
-            fs_committee: &[0u8; 32],
+    fn test_every_policy_refuses_a_manifest_that_pins_a_committee() {
+        // Since RFC-0015 the committee is disclosed with each seal and
+        // `fs_committee` is reserved zero. A manifest that carries a pin
+        // comes from a build whose seals mean something else, so it is
+        // refused under every policy rather than read as current.
+        let pinned = ManifestFields {
+            fs_committee: LEGACY_PIN,
             ..teller_prod()
         };
-        assert_eq!(
-            policy.evaluate(&none),
-            Err(vec![SourceViolation::NoCommittee])
-        );
-        assert_eq!(SourcePolicy::permissive().evaluate(&none), Ok(()));
-
-        // A pin the verifier cannot match to a committee of its own is not
-        // evidence of anything, whether or not it is well formed.
-        let other = [0xF2; 32];
-        let unknown = ManifestFields {
-            fs_committee: &other,
-            ..teller_prod()
-        };
-        assert_eq!(
-            policy.evaluate(&unknown),
-            Err(vec![SourceViolation::UnknownCommittee { actual: other }])
-        );
-        assert_eq!(SourcePolicy::permissive().evaluate(&unknown), Ok(()));
-
-        // The bare production policy names no committee, so it accepts
-        // none: the list comes from the verifier's registry.
-        assert_eq!(
-            SourcePolicy::production().evaluate(&teller_prod()),
-            Err(vec![SourceViolation::UnknownCommittee { actual: *FS }])
-        );
-        assert_eq!(policy.evaluate(&teller_prod()), Ok(()));
+        let expected = vec![SourceViolation::UnexpectedCommitteePin {
+            actual: *LEGACY_PIN,
+        }];
+        assert_eq!(production().evaluate(&pinned), Err(expected.clone()));
+        assert_eq!(SourcePolicy::permissive().evaluate(&pinned), Err(expected));
+        // The reserved zero is what a current deployment discloses.
+        assert_eq!(production().evaluate(&teller_prod()), Ok(()));
+        assert_eq!(SourcePolicy::permissive().evaluate(&teller_prod()), Ok(()));
     }
 
     #[test]

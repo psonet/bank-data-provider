@@ -71,6 +71,8 @@ message BatchSeal {
   bytes settle_sig = 7;                          // Ed25519 under SyncCommitment.enclave_public_key, tag 0x12
   uint32 fs_epoch = 8;                           // which committee signing epoch verified the batch (selector)
   bytes context = 9;                             // the deduplication context the seal covers
+  bytes fs_group_key = 10;                       // the committee key the enclave verified the handle under (G2, compressed)
+  string handle_dst = 11;                        // the RFC 9380 tag that key was used with
 }
 ```
 
@@ -90,14 +92,20 @@ anyone holding the stream can verify the RFC-0003 proofs against the root
 the seal names, and L2 records that root with the settlement. The
 submitter carries both values to L2 with the seal.
 
-Three more signed values are **not on the wire**, by the RFC-0008 rule
+`fs_group_key` **is** on the wire, in the seal (`BatchSeal.fs_group_key`,
+with `handle_dst` beside it): it is the key the enclave verified the
+committee's handle under, as the fingerprint service delivered it, and it
+is bound into `settle_sig` so a verifier rebuilds the payload with the key
+the seal names and with no other. It is not a copy of something a verifier
+holds — nobody in the BDP holds a committee key — it is the enclave saying
+which key it checked against. Whose key that is is answered where the
+committee's epoch directory lives; see "The committee is disclosed, not
+configured" below.
+
+Two more signed values are **not on the wire**, by the RFC-0008 rule
 that a copy the prover wrote is not evidence, and every verifier supplies
 its own:
 
-- `fs_group_key`, the committee's threshold public key for `fs_epoch`: L2
-  from the committee's key registry, a consumer from its verifier registry
-  file. A seal made after verifying the handle against a different
-  committee fails the signature.
 - `rm_digest`, the digest of the runtime manifest the enclave booted with:
   L2 from the enclave's registration (RFC-0008 binds it there), a consumer
   by recomputing it from the disclosed manifest. The stable identity of
@@ -109,9 +117,11 @@ its own:
 
 ### What L2 keeps
 
-The contract verifies `settle_sig` against values it holds itself: the
-registration of `enclave_pk` (owner attester, measurements, `rm_digest`)
-and the committee's key for the epoch. Two consequences for the registry:
+The contract verifies `settle_sig` against the registration of
+`enclave_pk` it holds itself (owner attester, measurements, `rm_digest`)
+and against the committee key the seal discloses, which it checks is the
+committee's key for `fs_epoch` in the committee's epoch directory. Two
+consequences for the registry:
 
 - **Registrations are history, not a single current value.** A deployment
   changes its manifest (a new peer allow-list, a new SRS, a new upstream)
@@ -129,34 +139,50 @@ and the committee's key for the epoch. Two consequences for the registry:
 ### The committee's handle is verified in the enclave
 
 The sealing plan had L2 verify the committee's threshold BLS signature
-over the handle. Here the **enclave** verifies it, against the committee
-key for the handle's epoch, before it signs anything; L2 trusts the enclave
-signature for the deduplication claim exactly as it trusts it for the
-amount, since the same measured code produced both, and the committee key
-the enclave used is bound into the signature as above. L2 keeps its
-set-once nullifiers on `ctx` and `seal_id` and its posting window; they
-never depended on the handle and remain the structural guard against
-double settlement and forks. The contract does no pairing.
+over the handle. Here the **enclave** verifies it, before it signs
+anything; L2 trusts the enclave signature for the deduplication claim
+exactly as it trusts it for the amount, since the same measured code
+produced both, and the key the enclave used is bound into the signature as
+above. L2 keeps its set-once nullifiers on `ctx` and `seal_id` and its
+posting window; they never depended on the handle and remain the
+structural guard against double settlement and forks. The contract does no
+pairing.
 
-The committee key the enclave verifies against is **pinned in the runtime
-manifest**: `fs_committee = SHA-256("bdp-fs-committee-v1" ‖ lp(id) ‖
-lp(dst) ‖ [u32le(epoch) ‖ lp(key)]*)` over the committee's identity, its
-hash-to-curve tag and its key per signing epoch. It is attested, disclosed
-on every stream and bound into the registration through `rm_digest`.
+### The committee is disclosed, not configured
 
-The pin is **recomputable, not opaque**. A verifier's registry names the
-committees it trusts (`fs_committees: [{ id, handle_dst, group_keys }]`,
-RFC-0013) and hashes each one the same way; a stream therefore tells it
-*which* committee this deployment seals against, by name, and not merely
-that some committee was pinned. Under the production source policy a pin
-that matches no committee in the registry is a violation
-(`UnknownCommittee`), alongside the absence of a pin (`NoCommittee`); the
-permissive policy checks neither. The same match then selects the
-`fs_group_key` for a seal's `fs_epoch`: keys from another committee are
-never tried, because the enclave bound the key it verified the handle
-against into `settle_sig`. The binding into `settle_sig` makes a swapped
-committee detectable; the pin makes the enclave refuse to work with one it
-was not registered against.
+**The BDP holds no committee configuration at all**: no group key, no
+committee id, no hash-to-curve tag, no pin. The fingerprint service
+returns, with every seal it signs, the group key it signed under and the
+DST the signature is to be verified under. The enclave verifies the handle
+under exactly what it received — refusing a key that is not a point of the
+prime-order G2 subgroup, an empty or non-ASCII tag (RFC 9380), an identity
+signature — and puts both on the wire with the seal, bound into
+`settle_sig` for the key.
+
+What each party then knows:
+
+- **A consumer of the stream** verifies `settle_sig` under the disclosed
+  key. What it learns is complete and modest: *this measured enclave
+  certified this total for this context against this committee key*. It
+  configures nothing, and a key that does not decode is a failed seal
+  rather than one it cannot judge.
+- **L2** does the same and additionally checks that the key is the
+  committee's key for `fs_epoch`, against the committee's on-chain epoch
+  directory. That is the only place the question "is this the real
+  committee?" can be answered, because that is where the answer is
+  maintained; a directory copied into a provider's manifest and into every
+  consumer's registry file is the same fact stored in the places least able
+  to keep it current.
+
+This replaces the manifest pin (`fs_committee = SHA-256(…)`) and the
+verifier registry's `fs_committees` list of the first draft of this RFC.
+Both said which committee a deployment *intended* to seal against; neither
+could say whether the key behind that intention was the committee's, and
+both had to be re-issued — a new manifest digest, a new registration, a new
+registry file at every consumer — whenever the committee rotated a key.
+The manifest field stays as reserved zero so the canonical form (schema 4)
+does not move; a non-zero value is refused, since it comes from a build
+whose seals mean something else.
 
 ### Where the numbers come from
 
@@ -187,10 +213,40 @@ was not registered against.
 ### What the fingerprint service must provide
 
 The service's two-step seal (`ProposeSeal` → handle) is not served yet.
-This RFC states what the BDP will consume: a handle over
-`{attester, ctx, seal_id}` with the committee's threshold signature and the
-epoch that produced it, requests authenticated with the attester key. The
-ephemeral key `N` the plan bound into the handle is no longer needed.
+This RFC states what the BDP will consume. The sealing response
+(`SealBatchResponse`) carries:
+
+| Field | What it is |
+|---|---|
+| `fs_epoch` | the committee signing epoch that produced the signature |
+| `worldwide_day` | the settlement day the committee dates the batch to |
+| `group_key` | the committee's threshold public key the signature was made under: BLS12-381 **G2, compressed, 96 bytes** |
+| `dst` | the RFC 9380 hash-to-curve domain separation tag the signature is verified under: non-empty ASCII |
+| `handle_sig` | the threshold signature over the handle message below: BLS12-381 **G1, compressed, 48 bytes** |
+
+```text
+handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+verify:  e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
+```
+
+`{attester, ctx, seal_id}` are the enclave's own proposal, echo-checked
+against the response before anything is signed: a valid signature over a
+different tuple unlocks nothing. The ephemeral key `N` the plan bound into
+the handle is no longer needed. Requests are authenticated with the
+attester key.
+
+`group_key` and `dst` travel **with every seal** rather than being
+configured once, for the reason above: the BDP is not a place where a
+committee's key set can be kept current, and the enclave's statement is
+about the key it actually verified against, which is what a verifier needs
+and what L2 can check.
+
+This is the **BDP's proposal**, not a settled interface: the real service
+(`pso-transaction-fingerprinting-research`, image
+`fingerprint-service-next`) does not sign seals yet, and its sealing plan
+(`docs/sealing-implementation-plan.md`, Phase 3) has not fixed the handle
+fields. The fields above are what this crate accepts today; a difference
+found when the service implements them is settled there and here together.
 
 What the BDP holds today is narrower than the plan's `ProposeSeal'`
 (`blind-batch-sealing-plan.md` §4 step 2). `SealRequest` is
@@ -210,29 +266,30 @@ Three stacked pull requests on RFC-0014's stack (PR #97).
 
 - `BatchSeal` aligned; `SettlementPayload` and tag `0x12` in
   `bdp-sync-prover`; `verify_settlement_signature` and `SettlementFields`
-  in `bdp-sync-validator`; `fs_committees` in the verifier registry; the
-  prover signs seals handed to it by a `SealSource` (none in production
-  yet); the CLI verifies every seal on a stream.
+  in `bdp-sync-validator`; the prover signs seals handed to it by a
+  `SealSource` (none in production yet); the CLI verifies every seal on a
+  stream.
 - **Milestone**: a seal signed by the local enclave verifies under the
-  stream's `enclave_public_key` with the verifier's committee key, and
-  fails under another committee key, another context, another amount or
+  stream's `enclave_public_key` with the committee key the seal discloses,
+  and fails under another committee key, another context, another amount or
   another epoch; the layout is pinned by a byte-exact test; the CLI shows
   `Seals: n/n verified` against a stand-in seal source.
 
 ### Stage 2 — The enclave side — *implemented*
 
-- BLS12-381 handle verification (RFC 9380 hash-to-curve, DST pinned with
-  the committee), the attester key as a BDP credential
-  (`fingerprint.attester_key_file`), `fs_committee` in the runtime manifest
-  (schema 4; the production source policy requires it), `seal_id`
-  derivation, the certified total over claimed records, and
-  `CommitteeSealSource` behind a `CommitteeSealer` interface whose
-  production implementation (`NotServedYet`) seals nothing until the
-  committee serves its two-step seal.
+- BLS12-381 handle verification (RFC 9380 hash-to-curve) under the key and
+  tag the handle carries, the attester key as a BDP credential
+  (`fingerprint.attester_key_file`), `seal_id` derivation, the certified
+  total over claimed records, and `CommitteeSealSource` behind a
+  `CommitteeSealer` interface whose production implementation
+  (`NotServedYet`) seals nothing until the committee serves its two-step
+  seal. The runtime manifest's `fs_committee` (schema 4) is reserved zero
+  and a non-zero value is refused by every source policy.
 - **Milestone**: against a stand-in committee with a generated BLS key, a
   sync produces a seal whose handle verified and whose `settle_sig` the CLI
-  accepts; a handle under another key, or a manifest pinned to another
-  committee, produces no seal and says why.
+  accepts under the key the seal discloses; a handle whose key did not sign
+  it, whose key is not a G2 point, or whose tag is empty, produces no seal
+  and says why.
 
 ### Stage 3 — Documents — *implemented*
 

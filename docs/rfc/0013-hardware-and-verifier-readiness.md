@@ -120,8 +120,9 @@ A JSON document a verifier reviews once and passes to every check:
 `bdp-sync-validator::registry::VerifierRegistry` loads it (`load`,
 `from_json`), merges several (`merge`: unions of lists, maxima of floors,
 `require_production` if any says so), and derives the existing policy
-objects: `attestation_policy()` and `source_policy()`. RFC-0015 added
-`fs_committees`; RFC-0016 added
+objects: `attestation_policy()` and `source_policy()`. RFC-0015 adds
+nothing here (the committee is disclosed per seal, not configured);
+RFC-0016 added
 `upstream_pins`, `release_signers` with per-document `signatures`
 (merging goes through `merge_all`, which counts measurements only from
 signed documents once a signer is listed), `amd_crls`, `revoked_chip_ids`
@@ -143,9 +144,11 @@ could never track it. The registry therefore carries no attester field:
 `verify_registration` establishes which attester signed a deployment's
 registration, the CLI prints that address, and membership is the
 transaction processor's check against L2. The other governance lists
-later RFCs add (`revoked_chip_ids`, `release_signers`, `fs_committees`,
-RFC-0015/0016) are the verifier's own policy inputs, published by AMD,
-the release process and the committee, and belong here.
+later RFCs add (`revoked_chip_ids`, `release_signers`, RFC-0016) are the
+verifier's own policy inputs, published by AMD and the release process,
+and belong here. The deduplication committee is not among them: RFC-0015
+settled that a seal discloses the committee key it was made under, so
+there is nothing about the committee for a verifier to configure.
 
 ### Published measurements (Stage 3)
 
