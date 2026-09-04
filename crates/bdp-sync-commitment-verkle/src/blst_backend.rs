@@ -56,11 +56,18 @@ fn g1_affine_to_bytes(p: &blst_p1_affine) -> [u8; 48] {
     out
 }
 
+/// Decode a compressed G1 point and check it lies in the prime-order
+/// subgroup. `blst_p1_uncompress` only checks the point is on the curve;
+/// arkworks' `deserialize_compressed` rejects non-subgroup points, and
+/// both backends must accept exactly the same encodings.
 fn g1_affine_from_bytes(bytes: &[u8; 48]) -> Result<blst_p1_affine, BLST_ERROR> {
     let mut out = blst_p1_affine::default();
     let err = unsafe { blst::blst_p1_uncompress(&mut out, bytes.as_ptr()) };
     if err != BLST_ERROR::BLST_SUCCESS {
         return Err(err);
+    }
+    if !unsafe { blst::blst_p1_affine_in_g1(&out) } {
+        return Err(BLST_ERROR::BLST_POINT_NOT_IN_GROUP);
     }
     Ok(out)
 }
@@ -155,11 +162,16 @@ fn g1_msm(bases: &[blst_p1_affine], scalars: &[blst_scalar]) -> blst_p1 {
 
 // ── G2 point helpers ──────────────────────────────────────────────────
 
+/// Decode a compressed G2 point with the subgroup check (see
+/// [`g1_affine_from_bytes`]).
 fn g2_affine_from_bytes(bytes: &[u8; 96]) -> Result<blst_p2_affine, BLST_ERROR> {
     let mut out = blst_p2_affine::default();
     let err = unsafe { blst::blst_p2_uncompress(&mut out, bytes.as_ptr()) };
     if err != BLST_ERROR::BLST_SUCCESS {
         return Err(err);
+    }
+    if !unsafe { blst::blst_p2_affine_in_g2(&out) } {
+        return Err(BLST_ERROR::BLST_POINT_NOT_IN_GROUP);
     }
     Ok(out)
 }
@@ -557,12 +569,6 @@ impl VectorCommitment<Fr> for BlstVectorCommitment {
     fn verify(queries: &[VerifyQuery<'_, Fr, Self>], proof: &BlstMultiProof) -> bool {
         verify_multi_proof(queries, proof)
     }
-}
-
-/// Eagerly initialize the BLST SRS and weights.
-pub fn warmup() {
-    let _ = &*BLST_SRS;
-    let _ = &*BLST_WEIGHTS;
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────

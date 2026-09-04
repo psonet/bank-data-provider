@@ -40,6 +40,64 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
 
+/// The facts of one batch the enclave is asked to seal (RFC-0015), as the
+/// seal source established them: the committee's handle has been verified
+/// against `fs_group_key` for `fs_epoch`, and the total is the sum of the
+/// claimed records in one currency.
+///
+/// Who supplies what: `context`, `seal_id`, `currency`, `units` and `atto`
+/// are the enclave's own, computed from the records the commitment covers.
+/// `fs_epoch` and `worldwide_day` come from the committee's response, and
+/// `fs_group_key` from the manifest-pinned committee key set; they are
+/// trusted only because the handle verified under that pinned committee.
+/// Nothing here is supplied by the host or the submitter, which is what
+/// makes the enclave signature over these fields worth verifying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealInput {
+    /// The deduplication context this seal covers.
+    pub context: [u8; 32],
+    /// This sealing attempt, derived in the enclave (not a secret).
+    pub seal_id: Vec<u8>,
+    /// The committee signing epoch that produced the handle.
+    pub fs_epoch: u32,
+    /// The committee key for `fs_epoch`, bound into the signature but not
+    /// put on the wire: every verifier supplies its own copy.
+    pub fs_group_key: Vec<u8>,
+    /// ISO 4217 numeric currency code of the total.
+    pub currency: u16,
+    /// Whole units of the certified total.
+    pub units: u64,
+    /// The total's fraction, in units of 10^-18.
+    pub atto: u64,
+    /// The settlement day the committee dated the batch to.
+    pub worldwide_day: u64,
+}
+
+/// Where sealable batches come from (RFC-0015): the deduplication
+/// committee's two-step seal, verified in the enclave. Object-safe so the
+/// binary can plug in the committee-backed source, or none.
+///
+/// # Implementation Contract
+///
+/// The source is what the enclave trusts for the committee's part of a
+/// seal: it is supplied by the binary at startup (in production,
+/// [`crate::seal::CommitteeSealSource`] over the manifest-pinned committee
+/// keys) and runs inside the measured code. It must return only batches
+/// whose handle it verified, because the prover signs what it hands over
+/// without re-checking, and it must return promptly: the call happens
+/// inside the sync's RFC-0012 lease.
+pub trait SealSource: Send + Sync {
+    /// The batches of this session that are sealed and ready to sign, given
+    /// what the session claimed per context and the commitment's sequence.
+    fn seals_for<'a>(
+        &'a self,
+        claimed: &'a [crate::seal::ClaimedBatch],
+        sequence: u64,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Vec<crate::seal::SealAttempt>> + Send + 'a>,
+    >;
+}
+
 /// TEE prover pipeline stage.
 ///
 /// Sits between `TransactionSyncCommitment`
@@ -54,37 +112,6 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 ///   commitment stage itself, or any stage wrapping it) and
 ///   `BatchCommitment<R>` as the summary.
 /// - `E`: The enclave implementation providing signing and identity.
-/// The facts of one batch the enclave is asked to seal (RFC-0015), as the
-/// seal source established them: the committee's handle has been verified
-/// against `fs_group_key` for `fs_epoch`, and the total is the sum of the
-/// claimed records in one currency.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SealInput {
-    pub context: [u8; 32],
-    pub seal_id: Vec<u8>,
-    pub fs_epoch: u32,
-    pub fs_group_key: Vec<u8>,
-    pub currency: u16,
-    pub units: u64,
-    pub atto: u64,
-    pub worldwide_day: u64,
-}
-
-/// Where sealable batches come from (RFC-0015): the deduplication
-/// committee's two-step seal, verified in the enclave. Object-safe so the
-/// binary can plug in the committee-backed source, or none.
-pub trait SealSource: Send + Sync {
-    /// The batches of this session that are sealed and ready to sign, given
-    /// what the session claimed per context and the commitment's sequence.
-    fn seals_for<'a>(
-        &'a self,
-        claimed: &'a [crate::seal::ClaimedBatch],
-        sequence: u64,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Vec<crate::seal::SealAttempt>> + Send + 'a>,
-    >;
-}
-
 pub struct TransactionSyncProver<B, E> {
     inner: Arc<B>,
     enclave: Arc<E>,

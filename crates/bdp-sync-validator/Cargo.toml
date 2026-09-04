@@ -62,6 +62,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# Test fixtures: genuine G2 points for committee keys
+ark-ec.workspace = true
+ark-serialize.workspace = true
 # The test PKI's dependencies, so `cargo test` gets them without the feature
 rand_core.workspace = true
 bdp-sync-prover-local.workspace = true

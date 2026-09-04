@@ -44,6 +44,7 @@ if [ -n "$pinned" ] && [ "$pinned" != "$ovmf_sha" ]; then
   [ "$allow_drift" = 1 ] || exit 3
 fi
 vmm=$(jq -r '.vmm // "qemu"' "$reference")
+guest_features=$(jq -r '.guest_features // "0x1"' "$reference")
 kernel=$(jq -r '.kernel // empty' "$reference")
 initrd=$(jq -r '.initrd // empty' "$reference")
 cmdline=$(jq -r '.cmdline // empty' "$reference")
@@ -55,8 +56,8 @@ trap 'rm -rf "$tmpdir"' EXIT
 i=0
 while IFS=$'\t' read -r vcpus cpu_type; do
   i=$((i+1))
-  label="bdp v${version} · ${vcpus} vCPU · ${cpu_type} · ${vmm} · OVMF ${ovmf_short}"
-  args=(tee measure --ovmf "$ovmf" --vcpus "$vcpus" --cpu-type "$cpu_type" --vmm "$vmm" --json --label "$label")
+  label="bdp v${version} · ${vcpus} vCPU · ${cpu_type} · ${vmm} · features ${guest_features} · OVMF ${ovmf_short}"
+  args=(tee measure --ovmf "$ovmf" --vcpus "$vcpus" --cpu-type "$cpu_type" --vmm "$vmm" --guest-features "$guest_features" --json --label "$label")
   [ -n "$kernel" ] && args+=(--kernel "$kernel")
   [ -n "$initrd" ] && args+=(--initrd "$initrd")
   [ -n "$cmdline" ] && args+=(--cmdline "$cmdline")

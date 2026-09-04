@@ -200,12 +200,13 @@ use crate::tree::{
 use ark_bls12_381::Bls12_381;
 #[cfg(feature = "bn254")]
 use ark_bn254::Bn254;
-use ark_ec::{pairing::Pairing, CurveGroup, PrimeGroup, VariableBaseMSM};
+use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, PrimeGroup, VariableBaseMSM};
 use ark_ff::{Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use sha2::{Digest, Sha256};
 use sprs::CsVec;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
 /// Width of each node (number of slots per commitment).
@@ -375,9 +376,29 @@ impl<P: Pairing> KzgSrs<P> {
         try_deserialize_srs(bytes)
     }
 
-    /// The pairing consistency check `e(τ·G₁, G₂) = e(G₁, τ·G₂)`: catches a
-    /// setup whose G₁ and G₂ halves do not share the same `τ`.
+    /// The setup is a genuine `(G₁, τ·G₁, …, G₂, τ·G₂)` over the standard
+    /// generators: `g1_monomial[0]` and `g2_gen` must be the curve's
+    /// generators, and the pairing check `e(τ·G₁, G₂) = e(G₁, τ·G₂)` must
+    /// hold so the G₁ and G₂ halves share the same `τ`.
+    ///
+    /// The generator check matters for the extension offset `H` of
+    /// RFC-0011: `H` is hashed to the curve independently of the setup, and
+    /// its nothing-up-my-sleeve property assumes the basis is built on the
+    /// standard `G₁`. A setup whose base point is `s·G₁` for a known `s`
+    /// would pass the pairing check alone while making `H` the commitment
+    /// to a known constant polynomial.
     pub fn is_consistent(&self) -> bool {
+        self.has_standard_generators() && self.halves_share_tau()
+    }
+
+    /// `g1_monomial[0] == G₁` and `g2_gen == G₂` (the standard generators).
+    pub fn has_standard_generators(&self) -> bool {
+        matches!(self.g1_monomial.first(), Some(g) if *g == P::G1Affine::generator())
+            && self.g2_gen == P::G2Affine::generator()
+    }
+
+    /// `e(τ·G₁, G₂) = e(G₁, τ·G₂)`.
+    pub fn halves_share_tau(&self) -> bool {
         if self.g1_monomial.len() < 2 {
             return false;
         }
@@ -434,9 +455,18 @@ pub enum SrsError {
     /// Bytes or text do not parse as an SRS.
     #[error("malformed SRS: {0}")]
     Malformed(String),
-    /// The G₁ and G₂ halves do not share the same τ.
-    #[error("SRS is inconsistent: e(τ·G₁, G₂) ≠ e(G₁, τ·G₂)")]
+    /// The G₁ and G₂ halves do not share the same τ, or the setup is not
+    /// built on the standard generators.
+    #[error(
+        "SRS is inconsistent: e(τ·G₁, G₂) ≠ e(G₁, τ·G₂), or its base points are not the \
+         standard generators"
+    )]
     Inconsistent,
+    /// No SRS was explicitly installed; the process must not verify.
+    #[error(
+        "no KZG SRS installed: call install_srs_from_spec (or install_embedded_dev_srs) first"
+    )]
+    NotInstalled,
     /// The fetched bytes do not match the pinned SHA-256.
     #[error("SRS digest mismatch: expected {expected}, fetched bytes hash to {actual}")]
     PinMismatch { expected: String, actual: String },
@@ -476,6 +506,14 @@ static BN254_WEIGHTS_BYTES: &[u8] = include_bytes!("../data/bn254_weights.bin");
 #[cfg(feature = "bls12_381")]
 static BLS12_381_SRS: OnceLock<KzgSrs<Bls12_381>> = OnceLock::new();
 
+/// Whether the installed SRS was chosen by a caller ([`install_bls12_381_srs`]
+/// or [`install_embedded_dev_srs`]) rather than defaulted to on first use.
+/// Verifiers refuse to check proofs until this is set, so a library
+/// consumer that skipped the install does not silently verify under the
+/// development SRS.
+#[cfg(feature = "bls12_381")]
+static BLS12_381_SRS_EXPLICIT: AtomicBool = AtomicBool::new(false);
+
 /// The BLS12-381 SRS in use, installing the embedded dev SRS on first use
 /// if none was installed.
 #[cfg(feature = "bls12_381")]
@@ -500,13 +538,51 @@ pub fn install_bls12_381_srs(srs: KzgSrs<Bls12_381>) -> Result<[u8; 32], SrsErro
     BLS12_381_SRS
         .set(srs)
         .map_err(|_| SrsError::AlreadyInstalled(hex_lower(&bls12_381_srs().digest())))?;
+    BLS12_381_SRS_EXPLICIT.store(true, Ordering::Release);
     Ok(digest)
 }
 
+/// Explicitly install the embedded development SRS for this process.
+///
+/// Unlike [`install_bls12_381_srs`] this succeeds when the dev SRS is
+/// already in use (it was defaulted to on first use, or installed by an
+/// earlier call): the point is to record that the caller chose it, so
+/// verification is allowed. Fails only if another SRS is installed.
+#[cfg(feature = "bls12_381")]
+pub fn install_embedded_dev_srs() -> Result<[u8; 32], SrsError> {
+    let dev = dev_srs_digest();
+    match BLS12_381_SRS.set(embedded_dev_srs()) {
+        Ok(()) => {}
+        Err(_) if bls12_381_srs().digest() == dev => {}
+        Err(_) => {
+            return Err(SrsError::AlreadyInstalled(hex_lower(
+                &bls12_381_srs().digest(),
+            )))
+        }
+    }
+    BLS12_381_SRS_EXPLICIT.store(true, Ordering::Release);
+    Ok(dev)
+}
+
 /// Digest of the SRS currently in use (installing the dev SRS if none is).
+///
+/// Provers use this; verifiers should call [`explicit_srs_digest`] so a
+/// missing install is an error rather than a silent dev SRS.
 #[cfg(feature = "bls12_381")]
 pub fn installed_srs_digest() -> [u8; 32] {
     bls12_381_srs().digest()
+}
+
+/// Digest of the explicitly installed SRS, or `None` when nothing was
+/// installed by a caller (see [`install_bls12_381_srs`],
+/// [`install_embedded_dev_srs`]). Never installs anything.
+#[cfg(feature = "bls12_381")]
+pub fn explicit_srs_digest() -> Option<[u8; 32]> {
+    if BLS12_381_SRS_EXPLICIT.load(Ordering::Acquire) {
+        Some(bls12_381_srs().digest())
+    } else {
+        None
+    }
 }
 
 /// The embedded development SRS, parsed fresh (not the installed one).
@@ -1705,5 +1781,51 @@ mod srs_provenance_tests {
             KzgSrs::<Bls12_381>::from_monomial(dev.g1_monomial.clone(), dev.g2_gen, dev.g2_gen)
                 .expect("builds");
         assert!(!broken.is_consistent());
+    }
+
+    #[test]
+    fn test_setup_on_a_scaled_base_point_is_rejected() {
+        // Scale the whole G₁ half by a known `s`: e(s·τ·G₁, G₂) = e(s·G₁, τ·G₂)
+        // still holds, so the pairing check alone would accept a setup whose
+        // base point is not the generator (and under which the RFC-0011
+        // offset `H` would be the commitment to a known polynomial).
+        let dev = embedded_dev_srs();
+        let s = ark_bls12_381::Fr::from(7u64);
+        let scaled: Vec<_> = dev
+            .g1_monomial
+            .iter()
+            .map(|p| (<Bls12_381 as Pairing>::G1::from(*p) * s).into_affine())
+            .collect();
+        let srs =
+            KzgSrs::<Bls12_381>::from_monomial(scaled, dev.tau_g2, dev.g2_gen).expect("builds");
+        assert!(srs.halves_share_tau());
+        assert!(!srs.has_standard_generators());
+        assert!(!srs.is_consistent());
+        assert!(matches!(
+            install_bls12_381_srs(srs),
+            Err(SrsError::Inconsistent)
+        ));
+        // The other generator, too.
+        let g2_scaled = (<Bls12_381 as Pairing>::G2::from(dev.g2_gen) * s).into_affine();
+        let tau_scaled = (<Bls12_381 as Pairing>::G2::from(dev.tau_g2) * s).into_affine();
+        let srs =
+            KzgSrs::<Bls12_381>::from_monomial(dev.g1_monomial.clone(), tau_scaled, g2_scaled)
+                .expect("builds");
+        assert!(srs.halves_share_tau());
+        assert!(!srs.is_consistent());
+    }
+
+    #[test]
+    fn test_explicit_install_of_the_dev_srs_is_recorded() {
+        // The process-global SRS may already be the dev SRS (other tests
+        // touch the tree); recording the choice must still succeed, and a
+        // second explicit install of a different SRS must fail.
+        let digest = install_embedded_dev_srs().expect("dev SRS");
+        assert_eq!(digest, dev_srs_digest());
+        assert_eq!(explicit_srs_digest(), Some(digest));
+        assert!(matches!(
+            install_bls12_381_srs(embedded_dev_srs()),
+            Err(SrsError::AlreadyInstalled(_))
+        ));
     }
 }

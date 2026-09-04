@@ -40,6 +40,29 @@ pub enum RevocationFacts {
     Revoked { which: String, serial: String },
 }
 
+/// Which platform key signed a report (SEV-SNP `KEY_INFO.SIGNING_KEY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportSigningKey {
+    /// The chip-unique VCEK (encoding 0). The only key RFC-0016 can bind
+    /// to a chip id: its certificate carries the `hwID` extension.
+    Vcek,
+    /// The per-provider VLEK (encoding 1). Its chain roots in AMD's ASVK,
+    /// which this verifier does not hold, and it carries no `hwID`.
+    Vlek,
+    /// Any other encoding (2–6 reserved, 7 "none").
+    Other(u8),
+}
+
+impl fmt::Display for ReportSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Vcek => f.write_str("VCEK"),
+            Self::Vlek => f.write_str("VLEK"),
+            Self::Other(code) => write!(f, "reserved encoding {code}"),
+        }
+    }
+}
+
 /// The platform-neutral facts of a report the policy judges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportFacts<'a> {
@@ -49,9 +72,18 @@ pub struct ReportFacts<'a> {
     pub platform_tcb: &'a [(String, u32)],
     /// Guest policy flags.
     pub policy_bits: PolicyBits,
-    /// The hardware's `CHIP_ID` (SEV-SNP, 64 bytes); `None` for a
-    /// platform without one.
+    /// The hardware's `CHIP_ID` as the *report* states it (SEV-SNP, 64
+    /// bytes); `None` for a platform without one. All zero means the host
+    /// set `MASK_CHIP_ID` and the firmware suppressed the real id.
     pub chip_id: Option<&'a [u8]>,
+    /// The chip id the *signing certificate* binds: the VCEK's `hwID`
+    /// extension (RFC-0016). The host cannot mask it, so it is what the
+    /// revocation list is matched against. `None` when the certificate
+    /// carries no `hwID` (a VLEK, or a platform without one).
+    pub cert_chip_id: Option<&'a [u8]>,
+    /// Which platform key signed the report; `None` for a profile that
+    /// has no such notion (Local).
+    pub signing_key: Option<ReportSigningKey>,
     /// What a revocation check of the chain found.
     pub revocation: RevocationFacts,
     /// The local profile's document signing key (P-384 SEC1 bytes);
@@ -82,6 +114,21 @@ pub enum PolicyViolation {
     TcbComponentMissing { component: String },
     /// The chip is on the verifier's own revocation list (RFC-0016).
     ChipRevoked { chip_id: Vec<u8> },
+    /// The report's `CHIP_ID` is all zero: the host set `MASK_CHIP_ID`,
+    /// so no chip revocation list can bind this report (RFC-0016).
+    ChipIdMasked,
+    /// Nothing binds this report to a chip: the signing certificate
+    /// carries no `hwID` extension (RFC-0016).
+    ChipIdUnknown,
+    /// The report's `CHIP_ID` and the signing certificate's `hwID` name
+    /// different chips (RFC-0016).
+    ChipIdMismatch {
+        report: Vec<u8>,
+        certificate: Vec<u8>,
+    },
+    /// The report was signed by a key this verifier does not support
+    /// (RFC-0016): only the VCEK is in scope.
+    SigningKeyNotSupported { signing_key: ReportSigningKey },
     /// The chain's issuer revoked one of its certificates (RFC-0016).
     CertificateRevoked { which: String, serial: String },
     /// The policy requires a revocation check and none could be made
@@ -137,6 +184,27 @@ impl fmt::Display for PolicyViolation {
                     "the chain's {which} (serial {serial}) is revoked by its issuer"
                 )
             }
+            Self::ChipIdMasked => f.write_str(
+                "the report's CHIP_ID is all zero (the host set MASK_CHIP_ID): \
+                 chip revocation cannot be enforced",
+            ),
+            Self::ChipIdUnknown => f.write_str(
+                "the report's signing certificate carries no hwID extension: \
+                 chip revocation cannot be enforced",
+            ),
+            Self::ChipIdMismatch {
+                report,
+                certificate,
+            } => write!(
+                f,
+                "the report's CHIP_ID {} is not the signing certificate's hwID {}",
+                hex::encode(report),
+                hex::encode(certificate)
+            ),
+            Self::SigningKeyNotSupported { signing_key } => write!(
+                f,
+                "the report was signed by the {signing_key}; this verifier supports the VCEK only"
+            ),
             Self::NoRevocationList => f.write_str(
                 "no revocation list for the chain's root was available (pass the AMD CRL)",
             ),
@@ -175,6 +243,16 @@ pub struct AttestationPolicy {
     pub require_smt_disabled: bool,
     /// Chip ids this verifier no longer trusts (RFC-0016).
     pub revoked_chip_ids: Vec<Vec<u8>>,
+    /// Reject a report whose chip is not identified: `CHIP_ID` masked to
+    /// zero by the host, or a signing certificate with no `hwID` to bind
+    /// it to (RFC-0016). A non-empty `revoked_chip_ids` implies this rule
+    /// whatever the flag says — a list that a host escapes by setting
+    /// `MASK_CHIP_ID` is not a revocation list.
+    pub require_identified_chip: bool,
+    /// Reject a report signed by anything but the VCEK (RFC-0016). The
+    /// VLEK's chain roots in AMD's ASVK, which this verifier does not
+    /// hold, and carries no chip id.
+    pub require_vcek_signed: bool,
     /// Reject a chain whose revocation status could not be checked
     /// (RFC-0016).
     pub require_revocation_check: bool,
@@ -203,6 +281,8 @@ impl AttestationPolicy {
             require_migration_disabled: false,
             require_smt_disabled: false,
             revoked_chip_ids: Vec::new(),
+            require_identified_chip: false,
+            require_vcek_signed: false,
             require_revocation_check: false,
             local_attestation_keys: Vec::new(),
             require_accepted_measurements: false,
@@ -224,6 +304,8 @@ impl AttestationPolicy {
             require_migration_disabled: true,
             require_smt_disabled: false,
             revoked_chip_ids: Vec::new(),
+            require_identified_chip: true,
+            require_vcek_signed: true,
             require_revocation_check: true,
             local_attestation_keys: Vec::new(),
             require_accepted_measurements: true,
@@ -237,6 +319,55 @@ impl AttestationPolicy {
     pub fn accepts_local_key(&self, key: &[u8]) -> bool {
         self.local_attestation_keys.is_empty()
             || self.local_attestation_keys.iter().any(|k| k == key)
+    }
+
+    /// The chip rules of RFC-0016.
+    ///
+    /// The report's `CHIP_ID` is what the firmware wrote, but the host can
+    /// suppress it (`MASK_CHIP_ID` zeroes it in *every* report of the
+    /// platform), and the host is the party a chip revocation names. The
+    /// certificate's `hwID` is issued by AMD and cannot be masked, so it
+    /// is the identity the revocation list is matched against; the report
+    /// id, when the host left it in place, must agree with it.
+    fn evaluate_chip_identity(
+        &self,
+        facts: &ReportFacts<'_>,
+        violations: &mut Vec<PolicyViolation>,
+    ) {
+        let Some(chip_id) = facts.chip_id else {
+            // A platform without a chip id (Local): nothing to bind.
+            return;
+        };
+        let masked = chip_id.iter().all(|b| *b == 0);
+        let identity_required = self.require_identified_chip || !self.revoked_chip_ids.is_empty();
+
+        if masked && identity_required {
+            violations.push(PolicyViolation::ChipIdMasked);
+        }
+        match facts.cert_chip_id {
+            Some(cert_chip_id) if !masked && cert_chip_id != chip_id => {
+                violations.push(PolicyViolation::ChipIdMismatch {
+                    report: chip_id.to_vec(),
+                    certificate: cert_chip_id.to_vec(),
+                });
+            }
+            Some(_) => {}
+            None if identity_required => violations.push(PolicyViolation::ChipIdUnknown),
+            None => {}
+        }
+
+        // Revoke on the certificate's id when there is one: a masked report
+        // does not escape the list.
+        let effective = facts
+            .cert_chip_id
+            .or(if masked { None } else { Some(chip_id) });
+        if let Some(id) = effective {
+            if self.revoked_chip_ids.iter().any(|c| c == id) {
+                violations.push(PolicyViolation::ChipRevoked {
+                    chip_id: id.to_vec(),
+                });
+            }
+        }
     }
 
     /// Evaluate the policy; `Ok` means every rule passed.
@@ -278,13 +409,19 @@ impl AttestationPolicy {
             violations.push(PolicyViolation::SmtEnabled);
         }
 
-        if let Some(chip_id) = facts.chip_id {
-            if self.revoked_chip_ids.iter().any(|c| c == chip_id) {
-                violations.push(PolicyViolation::ChipRevoked {
-                    chip_id: chip_id.to_vec(),
-                });
+        self.evaluate_chip_identity(facts, &mut violations);
+
+        if self.require_vcek_signed {
+            match facts.signing_key {
+                // A profile without platform keys (Local) is judged by its
+                // own rules; the SNP verifier always states one.
+                None | Some(ReportSigningKey::Vcek) => {}
+                Some(signing_key) => {
+                    violations.push(PolicyViolation::SigningKeyNotSupported { signing_key });
+                }
             }
         }
+
         match &facts.revocation {
             RevocationFacts::Revoked { which, serial } => {
                 violations.push(PolicyViolation::CertificateRevoked {
@@ -350,6 +487,8 @@ mod tests {
                 smt_enabled: true,
             },
             chip_id: Some(&[0xC1; 64]),
+            cert_chip_id: Some(&[0xC1; 64]),
+            signing_key: Some(ReportSigningKey::Vcek),
             revocation: RevocationFacts::Checked { current: true },
             local_signing_key: None,
         }
@@ -429,6 +568,7 @@ mod tests {
             [PolicyViolation::ChipRevoked { .. }]
         ));
         f.chip_id = None;
+        f.cert_chip_id = None;
         assert_eq!(policy.evaluate(&f), Ok(()));
 
         assert!(policy.accepts_local_key(b"anything"));
@@ -506,11 +646,109 @@ mod tests {
         );
     }
 
+    /// A host that sets `MASK_CHIP_ID` gets an all-zero `CHIP_ID` in every
+    /// report; it must not thereby escape `revoked_chip_ids`.
+    #[test]
+    fn test_masked_chip_id_is_refused_when_a_revocation_list_exists() {
+        let tcb = tcb();
+        let mut masked = facts(&tcb, &[0x4D; 48]);
+        masked.chip_id = Some(&[0x00; 64]);
+        masked.cert_chip_id = None;
+
+        // Permissive with a list: the list alone forces the rule.
+        let mut permissive = AttestationPolicy::permissive();
+        permissive.revoked_chip_ids = vec![vec![0xC1; 64]];
+        assert_eq!(
+            permissive.evaluate(&masked),
+            Err(vec![
+                PolicyViolation::ChipIdMasked,
+                PolicyViolation::ChipIdUnknown
+            ])
+        );
+
+        // Production refuses it with no list at all.
+        assert_eq!(
+            production().evaluate(&masked),
+            Err(vec![
+                PolicyViolation::ChipIdMasked,
+                PolicyViolation::ChipIdUnknown
+            ])
+        );
+
+        // Permissive without a list keeps today's behaviour.
+        assert_eq!(AttestationPolicy::permissive().evaluate(&masked), Ok(()));
+
+        // Masked in the report but bound by the certificate: still masked,
+        // and the revocation list bites on the certificate's id.
+        masked.cert_chip_id = Some(&[0xC1; 64]);
+        assert_eq!(
+            permissive.evaluate(&masked),
+            Err(vec![
+                PolicyViolation::ChipIdMasked,
+                PolicyViolation::ChipRevoked {
+                    chip_id: vec![0xC1; 64]
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn test_chip_id_must_agree_with_the_certificate() {
+        let tcb = tcb();
+        let mut f = facts(&tcb, &[0x4D; 48]);
+        f.cert_chip_id = Some(&[0xC2; 64]);
+        // A mismatch is a violation under any policy.
+        assert_eq!(
+            AttestationPolicy::permissive().evaluate(&f),
+            Err(vec![PolicyViolation::ChipIdMismatch {
+                report: vec![0xC1; 64],
+                certificate: vec![0xC2; 64],
+            }])
+        );
+
+        // An unbound chip id is accepted while nothing depends on it.
+        let mut unbound = facts(&tcb, &[0x4D; 48]);
+        unbound.cert_chip_id = None;
+        assert_eq!(AttestationPolicy::permissive().evaluate(&unbound), Ok(()));
+        assert_eq!(
+            production().evaluate(&unbound),
+            Err(vec![PolicyViolation::ChipIdUnknown])
+        );
+    }
+
+    #[test]
+    fn test_production_refuses_a_vlek_signed_report() {
+        let tcb = tcb();
+        let mut f = facts(&tcb, &[0x4D; 48]);
+        f.signing_key = Some(ReportSigningKey::Vlek);
+        assert_eq!(
+            production().evaluate(&f),
+            Err(vec![PolicyViolation::SigningKeyNotSupported {
+                signing_key: ReportSigningKey::Vlek
+            }])
+        );
+        assert_eq!(AttestationPolicy::permissive().evaluate(&f), Ok(()));
+
+        f.signing_key = Some(ReportSigningKey::Other(7));
+        assert_eq!(
+            production().evaluate(&f),
+            Err(vec![PolicyViolation::SigningKeyNotSupported {
+                signing_key: ReportSigningKey::Other(7)
+            }])
+        );
+
+        // A profile with no platform key (Local) is not judged by this rule.
+        f.signing_key = None;
+        assert_eq!(production().evaluate(&f), Ok(()));
+    }
+
     #[test]
     fn test_permissive_accepts_debug_report_with_unknown_measurement() {
         let tcb = tcb();
         let mut f = facts(&tcb, &[0x00; 32]);
         f.policy_bits.debug_enabled = true;
+        f.chip_id = None;
+        f.cert_chip_id = None;
         assert_eq!(AttestationPolicy::permissive().evaluate(&f), Ok(()));
     }
 }

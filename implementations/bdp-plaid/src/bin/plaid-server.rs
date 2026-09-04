@@ -211,9 +211,11 @@ async fn run_server<CS, SSS, HS>(
                 c.id.clone(),
                 c.group_key_bytes()
                     .expect("fingerprint.committee.group_keys must be hex"),
-                c.handle_dst.clone().map(String::into_bytes),
+                c.handle_dst_bytes().unwrap_or_else(|e| panic!("{e}")),
             )
-            .expect("fingerprint.committee.group_keys must be valid BLS12-381 G2 keys"),
+            .expect(
+                "fingerprint.committee: group_keys must be valid BLS12-381 G2 keys and handle_dst a non-empty ASCII tag",
+            ),
         )
     });
     let fs_committee = committee_keys.as_ref().map_or([0u8; 32], |k| k.pin());

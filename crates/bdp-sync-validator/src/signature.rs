@@ -149,6 +149,14 @@ pub struct CommitmentFields<'a> {
 /// The facts of one `BatchSeal` (RFC-0015). `fs_group_key` is the
 /// verifier's own copy of the deduplication committee's public key for
 /// `fs_epoch`; it is not on the wire.
+///
+/// Which committee's key: the one whose pin equals the `fs_committee` of
+/// the runtime manifest the stream disclosed
+/// (`VerifierRegistry::committee_group_key`). A key from any other
+/// committee verifies nothing useful — the enclave bound into the
+/// signature the key it actually verified the handle against, so a seal
+/// checked with a foreign key fails, and one that passed under a key the
+/// deployment never pinned would say nothing about deduplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettlementFields<'a> {
     pub context: &'a [u8; 32],
@@ -188,6 +196,11 @@ pub fn build_settlement_signing_message(fields: &SettlementFields<'_>) -> Vec<u8
 
 /// Verify a `BatchSeal.settle_sig` under the stream's enclave key, with the
 /// committee key the verifier trusts for the seal's epoch.
+///
+/// The caller takes that key from the committee whose pin matches the
+/// stream's manifest (see [`SettlementFields`]); only a verifier that has
+/// no manifest to match — a permissive one — may fall back to searching
+/// every committee it knows.
 pub fn verify_settlement_signature(
     fields: &SettlementFields<'_>,
     signature: &[u8; 64],

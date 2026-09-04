@@ -104,8 +104,25 @@ never accepts one.
   `nextUpdate` (`RevocationListStale`), and any policy rejects a revoked
   certificate (`CertificateRevoked`). A PEM file may hold several lists.
 - **Chip revocation.** `revoked_chip_ids` in the registry lets an
-  organisation stop trusting a chip: the report's `CHIP_ID` (now in the
-  summary and the CLI output) is checked against it (`ChipRevoked`).
+  organisation stop trusting a chip. The identity checked against it is
+  the **VCEK's `hwID` extension** (OID `1.3.6.1.4.1.3704.1.4`, the 64
+  bytes either raw or wrapped in an `OCTET STRING`), not the report's
+  `CHIP_ID`: the host can set `MASK_CHIP_ID`, and the firmware then
+  writes zeros into `CHIP_ID` in every report of that platform, so a list
+  matched against the report field is escaped by the very party it names.
+  Both are in the summary and the CLI output. Where the two disagree the
+  report is rejected (`ChipIdMismatch`), and where the chip is not
+  identified — `CHIP_ID` masked (`ChipIdMasked`) or a certificate with no
+  `hwID` (`ChipIdUnknown`) — the report is rejected under
+  `require_identified_chip` (the production policy) or whenever
+  `revoked_chip_ids` is non-empty. A permissive policy with no list keeps
+  accepting a masked platform, which is the development setting.
+- **VCEK only.** `KEY_INFO.SIGNING_KEY` says which platform key signed a
+  report. The VLEK (1) chains to AMD's ASVK, which this verifier does not
+  hold, and carries no `hwID`; the production policy therefore refuses a
+  VLEK-signed report (`SigningKeyNotSupported`) rather than treat it as a
+  chain it can reason about. Permissive keeps today's behaviour. ASVK
+  support is out of scope for RFC-0016.
 - **Trusted development roots.** The local-profile document's P-384
   signing key is in the verification summary and in `ReportFacts`
   (`local_signing_key`); `AttestationPolicy::evaluate` rejects a key
@@ -158,7 +175,12 @@ Three stacked pull requests on RFC-0015's stack (PR #100).
 
 - `amd_crls`, `revoked_chip_ids`, `local_attestation_keys`; `--amd-crl`;
   validator and CLI; operations guide and design status.
-- **Milestone**: a report from a revoked chip id is rejected; a chain whose
-  ASK is on the ARK's CRL is rejected and a forged CRL is refused; the
-  production policy rejects a chain with no CRL to consult; a local
-  document under an unlisted key is rejected once keys are listed.
+- **Milestone**: a report from a revoked chip id is rejected — including
+  one whose `CHIP_ID` the host masked, since the id comes from the VCEK —
+  and so is a VLEK-signed report under production; a chain whose ASK is on
+  the ARK's CRL is rejected, a forged CRL is refused, and a CRL carrying a
+  critical extension this verifier does not implement (delta CRL,
+  issuing distribution point; RFC 5280 §5.2) is refused rather than read
+  as a pass; the production policy rejects a chain with no CRL to consult;
+  a local document under an unlisted key is rejected once keys are
+  listed.

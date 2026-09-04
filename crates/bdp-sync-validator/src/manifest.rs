@@ -216,6 +216,9 @@ pub enum SourceViolation {
     /// and has none: without one any pinned CA, including the operator's
     /// own, would pass (RFC-0016).
     NoAcceptedUpstreamPins { provider: String },
+    /// The pinned committee is not one this verifier trusts: the pin does
+    /// not equal any committee in its registry (RFC-0015).
+    UnknownCommittee { actual: [u8; 32] },
 }
 
 impl fmt::Display for SourceViolation {
@@ -267,6 +270,11 @@ impl fmt::Display for SourceViolation {
                 f,
                 "the policy lists no accepted upstream CA for provider '{provider}' (upstream_pins)"
             ),
+            Self::UnknownCommittee { actual } => write!(
+                f,
+                "committee pin {} is not a committee this verifier trusts",
+                hex::encode(actual)
+            ),
         }
     }
 }
@@ -276,7 +284,11 @@ impl fmt::Display for SourceViolation {
 /// [`SourcePolicy::production`] encodes the design's real-value rule:
 /// `provider ≠ mock ∧ build_profile = release ∧ effective_base_url =
 /// registered production host ∧ provider_environment = production ∧
-/// ¬sealing_key_is_zero`. Consumers may build their own.
+/// ¬sealing_key_is_zero`, plus a deduplication committee the verifier
+/// trusts (RFC-0015). It is returned with an empty
+/// [`accepted_committees`](Self::accepted_committees), which accepts no
+/// stream: fill it from a verifier registry, as
+/// `VerifierRegistry::source_policy` does. Consumers may build their own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourcePolicy {
     /// Reject `provider == "mock"`.
@@ -315,6 +327,12 @@ pub struct SourcePolicy {
     /// Refuse a provider with no `accepted_upstream_pins` entry: a
     /// production verifier must say which CAs it accepts for the upstream.
     pub require_accepted_upstream_pins: bool,
+    /// The committee pins this verifier accepts: `SHA-256` over each
+    /// trusted committee's id, tag and epoch keys, recomputed from the
+    /// verifier registry (`VerifierRegistry::committee_pins`). Consulted
+    /// only when `require_committee`, and then an empty list accepts
+    /// nothing: a verifier that demands a committee must say which one.
+    pub accepted_committees: Vec<[u8; 32]>,
 }
 
 /// The production jurisdiction → scheme table (RFC-0016): which
@@ -369,6 +387,7 @@ impl SourcePolicy {
             accepted_upstream_pins: BTreeMap::new(),
             require_accepted_srs: false,
             require_accepted_upstream_pins: false,
+            accepted_committees: Vec::new(),
         }
     }
 
@@ -414,6 +433,7 @@ impl SourcePolicy {
             // policy without them refuses rather than accepts anything.
             require_accepted_srs: true,
             require_accepted_upstream_pins: true,
+            accepted_committees: Vec::new(),
         }
     }
 
@@ -477,8 +497,17 @@ impl SourcePolicy {
             });
         }
 
-        if self.require_committee && *m.fs_committee == [0u8; 32] {
-            violations.push(SourceViolation::NoCommittee);
+        if self.require_committee {
+            if *m.fs_committee == [0u8; 32] {
+                violations.push(SourceViolation::NoCommittee);
+            } else if !self.accepted_committees.contains(m.fs_committee) {
+                // The pin is the deployment's statement of which committee
+                // it seals against; a verifier that cannot match it to a
+                // committee of its own has learnt nothing from it.
+                violations.push(SourceViolation::UnknownCommittee {
+                    actual: *m.fs_committee,
+                });
+            }
         }
 
         if !self.jurisdiction_schemes.is_empty() {
@@ -535,10 +564,13 @@ mod tests {
     const NO_PINS: &[[u8; 32]] = &[];
 
     /// The production policy as a verifier's registry would fill it: the
-    /// ceremony digest and the providers' CA pins listed.
+    /// ceremony digest, the providers' CA pins and the committee these
+    /// manifests pin (RFC-0015); `SourcePolicy::production` on its own
+    /// trusts none of them.
     fn production() -> SourcePolicy {
         let mut p = SourcePolicy::production();
         p.accepted_srs_digests = vec![*SRS];
+        p.accepted_committees = vec![*FS];
         for provider in ["teller", "plaid", "yapily"] {
             p.accepted_upstream_pins
                 .insert(provider.into(), vec![[0xCA; 32]]);
@@ -773,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn test_production_policy_requires_a_committee() {
+    fn test_production_policy_requires_a_committee_it_trusts() {
         let policy = production();
         let none = ManifestFields {
             fs_committee: &[0u8; 32],
@@ -784,6 +816,27 @@ mod tests {
             Err(vec![SourceViolation::NoCommittee])
         );
         assert_eq!(SourcePolicy::permissive().evaluate(&none), Ok(()));
+
+        // A pin the verifier cannot match to a committee of its own is not
+        // evidence of anything, whether or not it is well formed.
+        let other = [0xF2; 32];
+        let unknown = ManifestFields {
+            fs_committee: &other,
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&unknown),
+            Err(vec![SourceViolation::UnknownCommittee { actual: other }])
+        );
+        assert_eq!(SourcePolicy::permissive().evaluate(&unknown), Ok(()));
+
+        // The bare production policy names no committee, so it accepts
+        // none: the list comes from the verifier's registry.
+        assert!(SourcePolicy::production()
+            .evaluate(&teller_prod())
+            .unwrap_err()
+            .contains(&SourceViolation::UnknownCommittee { actual: *FS }));
+        assert_eq!(policy.evaluate(&teller_prod()), Ok(()));
     }
 
     #[test]

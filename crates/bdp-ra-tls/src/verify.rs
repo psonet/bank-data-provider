@@ -8,7 +8,7 @@ use bdp_sync_prover::manifest::RuntimeManifest;
 use bdp_sync_prover::TeePlatform;
 use bdp_sync_validator::{
     manifest_digest, verify_local_document, verify_snp_report, AttestationPolicy, ManifestFields,
-    PolicyBits, ReportFacts, RevocationFacts, SnpRoots, MANIFEST_SCHEMA_VERSION,
+    PolicyBits, ReportFacts, ReportSigningKey, RevocationFacts, SnpRoots, MANIFEST_SCHEMA_VERSION,
 };
 
 use crate::{ra_tls_report_data, Evidence, RaTlsError, EVIDENCE_EXTENSION_OID_STR};
@@ -108,8 +108,7 @@ pub fn verify_peer_certificate(
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);
 
     let mut revocation = RevocationFacts::NotChecked;
-    let (report_data, measurement, facts_tcb, facts_bits, chip_id, local_key) = match evidence
-        .platform
+    let (report_data, measurement, facts_tcb, facts_bits, chip, local_key) = match evidence.platform
     {
         TeePlatform::AmdSevSnp => {
             let summary =
@@ -128,7 +127,11 @@ pub fn verify_peer_certificate(
                 summary.measurement,
                 summary.platform_tcb,
                 summary.policy_bits,
-                Some(summary.chip_id),
+                ChipEvidence {
+                    chip_id: Some(summary.chip_id),
+                    cert_chip_id: summary.cert_chip_id,
+                    signing_key: Some(summary.signing_key),
+                },
                 None,
             )
         }
@@ -147,7 +150,8 @@ pub fn verify_peer_certificate(
                     migration_enabled: true,
                     smt_enabled: true,
                 },
-                None,
+                // A software enclave has no chip and no platform key.
+                ChipEvidence::default(),
                 Some(summary.signing_key),
             )
         }
@@ -163,7 +167,9 @@ pub fn verify_peer_certificate(
             measurement: &measurement,
             platform_tcb: &facts_tcb,
             policy_bits: facts_bits,
-            chip_id: chip_id.as_ref().map(|c| c.as_slice()),
+            chip_id: chip.chip_id.as_ref().map(|c| &c[..]),
+            cert_chip_id: chip.cert_chip_id.as_ref().map(|c| &c[..]),
+            signing_key: chip.signing_key,
             revocation,
             local_signing_key: local_key.as_deref(),
         })
@@ -184,6 +190,14 @@ pub fn verify_peer_certificate(
         rm_digest,
         manifest: evidence.manifest,
     })
+}
+
+/// The chip facts of an SEV-SNP report; all `None` for the Local profile.
+#[derive(Default)]
+struct ChipEvidence {
+    chip_id: Option<[u8; 64]>,
+    cert_chip_id: Option<[u8; 64]>,
+    signing_key: Option<ReportSigningKey>,
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

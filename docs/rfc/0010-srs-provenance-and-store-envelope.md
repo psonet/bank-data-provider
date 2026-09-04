@@ -73,7 +73,13 @@ commitment {
 
 At startup the binary fetches the source, checks the SHA-256 of the raw
 bytes against the pin (a mismatch is a startup failure), parses it,
-derives the Lagrange basis, and **installs** the SRS process-wide. The
+checks that it is a genuine setup on the standard generators
+(`g1_monomial[0] = G₁`, `g2 = G₂`, `e(τ·G₁, G₂) = e(G₁, τ·G₂)`), derives
+the Lagrange basis, and **installs** the SRS process-wide. The generator
+check is what keeps RFC-0011's extension offset `H` a nothing-up-my-sleeve
+point: under a setup on `s·G₁` for a known `s`, `H` would be the
+commitment to a known polynomial. The verifier's digest pin is the only
+other control against an operator-chosen base; verifiers must keep it. The
 installed SRS is canonically serialized (`[256 G₁ Lagrange] [256 G₁
 monomial] [τ·G₂] [G₂]`, arkworks compressed) and
 
@@ -96,7 +102,10 @@ time: the CLI loads the SRS (`--srs <file|url>`, `--srs-sha256`), checks
 its digest equals the manifest's `srs_digest`, and verifies every change's
 `curr_proof` against the stream's `commitment_root` (`prev_proof` against
 `prev_commitment_root` where present). A proof under a different SRS, or a
-tampered proof, fails.
+tampered proof, fails. A verifier that never installed an SRS cannot
+verify at all (`SrsNotInstalled`): the validator does not default to the
+development SRS, so a library consumer that skips `install_srs_from_spec`
+fails closed instead of passing a development prover.
 
 ## Design — token store envelope (Stage 2)
 
@@ -149,7 +158,11 @@ once, and re-sealed the next time the record is written. After a
 migration window operators set `accept_plaintext = false` and unsealed
 records become read errors. With `enabled = false` records are written in
 plaintext and a sealed record is a read error, so the flag cannot be used
-to silently downgrade a sealed store.
+to silently downgrade a sealed store. Whether the envelope is on is not
+disclosed in the runtime manifest: it protects the operator's own store
+against the database and its backups, not the consumer, so a verifier has
+no claim on it (unlike `sealing_key_is_zero`, which is disclosed because
+it changes what the enclave key proves).
 
 ```hocon
 tee {

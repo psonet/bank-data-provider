@@ -158,7 +158,9 @@ pub struct CommitteeConfig {
     /// HOCON object keys are.
     pub group_keys: std::collections::BTreeMap<String, String>,
     /// Hash-to-curve domain separation tag for handle signatures; the
-    /// crate's default when absent.
+    /// crate's default when absent. It must be the committee's published
+    /// tag **byte for byte**: a handle signed under another tag does not
+    /// verify, and the tag is part of the manifest's committee pin.
     #[serde(default)]
     pub handle_dst: Option<String>,
 }
@@ -177,6 +179,35 @@ impl CommitteeConfig {
                     .map(|k| (e, k))
             })
             .collect()
+    }
+
+    /// The hash-to-curve tag as bytes, `None` for the crate default.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the field when the tag is empty (RFC 9380 forbids
+    /// an empty domain separation tag) or is not ASCII (no published tag
+    /// is). Checked at startup, because the tag is pinned into the runtime
+    /// manifest and a mistyped one would only surface at the first seal.
+    pub fn handle_dst_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(dst) = self.handle_dst.as_deref() else {
+            return Ok(None);
+        };
+        if dst.is_empty() {
+            return Err(
+                "fingerprint.committee.handle_dst is empty; RFC 9380 forbids an empty \
+                        domain separation tag"
+                    .to_string(),
+            );
+        }
+        if !dst.is_ascii() {
+            return Err(
+                "fingerprint.committee.handle_dst is not ASCII; it cannot be the \
+                        committee's published tag"
+                    .to_string(),
+            );
+        }
+        Ok(Some(dst.as_bytes().to_vec()))
     }
 }
 
@@ -539,5 +570,39 @@ mod tests {
                 "error should name the key: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_a_handle_dst_must_be_a_non_empty_ascii_tag() {
+        let with_dst = |dst: &str| CommitteeConfig {
+            id: "psonet-fs-mainnet".to_string(),
+            group_keys: std::collections::BTreeMap::new(),
+            handle_dst: Some(dst.to_string()),
+        };
+        // RFC 9380 forbids an empty tag, and a committee publishes an ASCII
+        // one; either mistake would otherwise be pinned into the manifest.
+        for bad in ["", "BDP-FS-HANDLE-Vé"] {
+            let err = with_dst(bad)
+                .handle_dst_bytes()
+                .expect_err("a malformed tag is refused");
+            assert!(
+                err.contains("handle_dst"),
+                "error should name the key: {err}"
+            );
+        }
+        assert_eq!(
+            with_dst("BDP-FS-HANDLE-V1").handle_dst_bytes(),
+            Ok(Some(b"BDP-FS-HANDLE-V1".to_vec()))
+        );
+        // Absent: the crate default applies.
+        assert_eq!(
+            CommitteeConfig {
+                id: "c".to_string(),
+                group_keys: std::collections::BTreeMap::new(),
+                handle_dst: None,
+            }
+            .handle_dst_bytes(),
+            Ok(None)
+        );
     }
 }

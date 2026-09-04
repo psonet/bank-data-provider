@@ -77,6 +77,12 @@ pub trait KvStore: Send + Sync {
     /// Store `value` only if the key is at `expected` (RFC-0012):
     /// `None` requires the key to be absent (or expired); `Some(v)` requires
     /// the record to still be at version `v`. Never overwrites otherwise.
+    ///
+    /// Versions are per key and restart when the key is deleted or
+    /// expires: `None` → `Some(1)` can happen twice in a key's life, so a
+    /// handle held across a delete is not protected (ABA). On `Conflict`,
+    /// `current` may be read by a second query after the failed write and
+    /// can already be newer than the value that caused the conflict.
     fn put_if_version(
         &self,
         key: &[u8],

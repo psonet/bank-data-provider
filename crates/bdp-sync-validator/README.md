@@ -90,8 +90,16 @@ The crate builds as both a Rust library and a C dynamic library (with
 `--features ffi`):
 
 ```c
+// Install the SRS before any verification: nothing verifies until one is
+// installed, so a consumer that forgets the install fails closed instead
+// of silently checking proofs under the development setup.
+// Returns 1 on success, 0 if an SRS is already installed (or, for
+// bdp_install_srs, if the bytes do not parse or the setup is inconsistent).
+int32_t bdp_install_dev_srs(void);                       // development only
+int32_t bdp_install_srs(const uint8_t *srs_ptr, size_t srs_len); // bdp-srs-bin bytes
+
 // Commitment proof verification.
-// Returns 1 for valid proof, 0 for invalid.
+// Returns 1 for valid proof, 0 for invalid (including "no SRS installed").
 int32_t bdp_verify_proof(
     const uint8_t *root_ptr,    // 48 bytes (serialized commitment root)
     const uint8_t *key_ptr,     // 32 bytes

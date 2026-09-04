@@ -15,11 +15,24 @@
   "tcb_floors": { "bootloader": 3, "tee": 0, "snp": 21, "microcode": 209 },
   "srs_digests": [],
   "binaries": [],
-  "upstream_pins": {},
+  "upstream_pins": {
+    "teller": [ "0000000000000000000000000000000000000000000000000000000000000000" ],
+    "plaid": [ "0000000000000000000000000000000000000000000000000000000000000000" ],
+    "yapily": [ "0000000000000000000000000000000000000000000000000000000000000000" ]
+  },
   "revoked_chip_ids": [],
   "amd_crls": [],
   "local_attestation_keys": [],
   "release_signers": [
     { "public_key": "0000000000000000000000000000000000000000000000000000000000000000", "label": "replace with the release signing key (cli release keygen); measurements then count only from fragments it signed" }
+  ],
+  "fs_committees": [
+    {
+      "id": "replace with the deduplication committee's id, byte for byte as the deployment configures it",
+      "handle_dst": "BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_",
+      "group_keys": {
+        "1": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
   ]
 }

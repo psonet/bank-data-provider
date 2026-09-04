@@ -90,10 +90,13 @@ on the version it holds). A second sync of the same account that arrives
 while the lease is held fails immediately with `SyncInProgress` (gRPC
 `ABORTED`), which a client retries. The lease is **renewed on every page**
 (`SyncHeadStore::renew`), so a sync holds its account for as long as it
-runs and a takeover can only follow a crash: a lease outlives a crashed
-holder by `commitment.sync_lease_secs` (default 120; zero is refused) and
-is then taken over. A running sync whose lease was nevertheless taken over
-fails at its next page, not after streaming everything. No two
+runs and a takeover can only follow a crash or an abandoned stream: a
+lease outlives its holder by `commitment.sync_lease_secs` (default 120;
+zero is refused) and is then taken over. A running sync whose lease was
+nevertheless taken over fails at its next page, not after streaming
+everything. A lease that expires more than `sync_lease_secs` ahead of the
+reader's clock is treated as stale, since no instance grants a longer
+one. No two
 ingestions of one account overlap across the instances of a deployment,
 and none across distinct accounts wait for each other.
 

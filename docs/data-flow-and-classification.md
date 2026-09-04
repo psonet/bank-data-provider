@@ -447,7 +447,9 @@ Three namespaces hold operational state with no PII or PFI:
 
 - `sync_heads`: per `(consent_id, account_id)`, the number of commitments
   emitted, the last cursor and commitment root, and the lease of a
-  running sync. Metadata plus opaque cryptographic material.
+  running sync. Metadata plus opaque cryptographic material. The key is
+  plaintext, so anyone with SQL access can link accounts to consents
+  through it (the consent records themselves are sealed).
 - `instances`: one record per running instance, a random instance id and
   a beat counter, used to detect clones and rolled-back stores.
 

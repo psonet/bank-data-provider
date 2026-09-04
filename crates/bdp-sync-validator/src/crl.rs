@@ -35,6 +35,10 @@ pub enum CrlError {
     BadSignature,
     /// The CRL's signature algorithm is not one this verifier implements.
     UnsupportedAlgorithm(String),
+    /// The CRL carries a critical extension this verifier does not
+    /// implement (RFC 5280 §5.2). A partitioned or delta list covers less
+    /// than the whole issuer, so "not on it" would not mean "not revoked".
+    UnsupportedCriticalExtension(String),
 }
 
 impl fmt::Display for CrlError {
@@ -47,6 +51,12 @@ impl fmt::Display for CrlError {
             }
             Self::UnsupportedAlgorithm(oid) => {
                 write!(f, "CRL signature algorithm {oid} not supported")
+            }
+            Self::UnsupportedCriticalExtension(ext) => {
+                write!(
+                    f,
+                    "CRL has a critical extension this verifier does not implement: {ext}"
+                )
             }
         }
     }
@@ -138,6 +148,14 @@ pub fn crl_der(bytes: &[u8]) -> Result<Vec<u8>, CrlError> {
 /// true only if at least one consulted list is not past its `nextUpdate`
 /// at `now`. Returns `RevocationFacts::NotChecked` when no CRL names this
 /// ARK, so the policy decides whether that is acceptable.
+///
+/// The chain must already be verified to a trusted root — this function
+/// only asks whether its issuer revoked it, and it authenticates the CRL
+/// under the ARK **the chain itself carries**. On an unverified chain
+/// that is an attacker's ARK saying nothing is revoked.
+///
+/// Returns `RevocationFacts::NotChecked` when no CRL names this ARK, so
+/// the policy decides whether that is acceptable.
 pub fn check_revocation(
     chain_der: &[Vec<u8>],
     crls: &[Vec<u8>],
@@ -183,6 +201,7 @@ pub fn check_revocation(
         }
         verify_crl_signature(&crl, &ark_key)?;
         consulted += 1;
+        check_crl_extensions(&crl)?;
 
         let next_update = crl
             .tbs_cert_list
@@ -236,6 +255,36 @@ pub fn check_revocation(
 const OID_RSASSA_PSS: &str = "1.2.840.113549.1.1.10";
 const OID_SHA256_WITH_RSA: &str = "1.2.840.113549.1.1.11";
 const OID_SHA384_WITH_RSA: &str = "1.2.840.113549.1.1.12";
+
+/// RFC 5280 §5.2: a CRL with a critical extension the verifier does not
+/// implement must be rejected. This verifier implements none, so any
+/// critical extension is refused — a delta CRL (`2.5.29.27`) or one
+/// scoped by an issuing distribution point (`2.5.29.28`) does not cover
+/// the whole issuer, and "not on this list" would not mean "not revoked".
+/// The extensions AMD's own lists carry (authority key identifier, CRL
+/// number) are non-critical and pass.
+fn check_crl_extensions(crl: &CertificateList) -> Result<(), CrlError> {
+    let Some(extensions) = crl.tbs_cert_list.crl_extensions.as_ref() else {
+        return Ok(());
+    };
+    for extension in extensions {
+        if extension.critical {
+            let oid = extension.extn_id.to_string();
+            let name = match oid.as_str() {
+                OID_DELTA_CRL_INDICATOR => "delta CRL indicator",
+                OID_ISSUING_DISTRIBUTION_POINT => "issuing distribution point",
+                _ => "unrecognised",
+            };
+            return Err(CrlError::UnsupportedCriticalExtension(format!(
+                "{oid} ({name})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+const OID_DELTA_CRL_INDICATOR: &str = "2.5.29.27";
+const OID_ISSUING_DISTRIBUTION_POINT: &str = "2.5.29.28";
 
 fn verify_crl_signature(
     crl: &CertificateList,
@@ -341,6 +390,28 @@ mod tests {
             check_revocation(&pki().chain, &[b"garbage".to_vec()], SystemTime::now()),
             Err(CrlError::InvalidCrl(_))
         ));
+    }
+
+    /// RFC 5280 §5.2: a list this verifier cannot interpret in full is not
+    /// evidence that a serial is unrevoked.
+    #[test]
+    fn test_a_crl_with_a_critical_extension_is_refused() {
+        let partitioned = pki().crl_with_critical_extension(&[]);
+        assert_eq!(
+            check_revocation(&pki().chain, &[partitioned], SystemTime::now()),
+            Err(CrlError::UnsupportedCriticalExtension(
+                "2.5.29.28 (issuing distribution point)".into()
+            ))
+        );
+
+        // The non-critical extensions a real list carries are fine.
+        let numbered = pki().crl_with_crl_number(&[]);
+        assert_eq!(
+            check_revocation(&pki().chain, &[numbered], SystemTime::now())
+                .expect("a non-critical extension is accepted")
+                .facts,
+            RevocationFacts::Checked { current: true }
+        );
     }
 
     #[test]
