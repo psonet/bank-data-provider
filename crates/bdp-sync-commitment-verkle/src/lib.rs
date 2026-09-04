@@ -21,26 +21,10 @@ pub use bdp_sync_commitment::*;
 pub mod srs_source;
 
 pub use kzg::{
-    dev_srs_digest, embedded_dev_srs, install_bls12_381_srs, installed_srs_digest, KzgSrs, SrsError,
+    dev_srs_digest, embedded_dev_srs, explicit_srs_digest, install_bls12_381_srs,
+    install_embedded_dev_srs, installed_srs_digest, KzgSrs, SrsError,
 };
 pub use srs_source::{install_srs_from_spec, load_srs, SrsFormat, SrsSpec};
-
-/// Eagerly initialize the KZG SRS and Lagrange weights.
-///
-/// Touches the installed BLS12-381 SRS (installing the embedded development
-/// SRS if none was installed, see [`install_bls12_381_srs`]) and the
-/// Lagrange weights so the first request pays no deserialization latency.
-pub fn warmup_srs() {
-    #[cfg(not(feature = "blst"))]
-    {
-        let _ = kzg::bls12_381_srs();
-        let _ = &*kzg::BLS12_381_WEIGHTS;
-    }
-    #[cfg(feature = "blst")]
-    {
-        blst_backend::warmup();
-    }
-}
 
 use ark_bls12_381::Bls12_381;
 use ark_ec::CurveGroup;

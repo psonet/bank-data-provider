@@ -101,6 +101,15 @@ against `MODIFIED` / `REMOVED` of keys the tree never held uses a new
 carries a `prev_proof` (absence under the previous root); the validator
 and the CLI already verify those.
 
+The three-pass proving (pre-mutation proofs, all mutations, post-mutation
+proofs) assumes **one change per key per sync**. The adapter diffs each
+page against the previous snapshot only, so a transaction reported on two
+pages (overlapping provider pagination, or a record edited mid-sync)
+would yield two changes of which the first carries a `content_hash` its
+`curr_proof` cannot open. The stage therefore coalesces the sync's changes
+by key before pass 1, last report wins: `ADDED` then `MODIFIED` stays an
+`ADDED` with the later record, `ADDED` then `REMOVED` cancels out.
+
 ## Stages
 
 Two stacked pull requests on RFC-0010's stack (PR #84).
