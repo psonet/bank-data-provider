@@ -50,10 +50,10 @@ use bdp_sync_validator::{
     check_srs_digest, compute_content_hash, compute_id_hash, crl_der, install_srs_from_spec,
     is_dev_srs, manifest_digest, verify_change_proof, verify_change_signature,
     verify_commitment_signature, verify_local_attestation, verify_registration,
-    verify_registration_trusted, verify_settlement_signature, verify_snp_attestation_with_crls,
-    AttestationPolicy, AttesterAddress, ChangeFields, CommitmentFields, ManifestFields,
-    PreviousProof, ProofFields, ProofVerificationError, RegistrationFields, RevocationFacts,
-    SettlementFields, SnpRoots, SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
+    verify_settlement_signature, verify_snp_attestation_with_crls, AttestationPolicy, ChangeFields,
+    CommitmentFields, ManifestFields, PreviousProof, ProofFields, ProofVerificationError,
+    RegistrationFields, RevocationFacts, SettlementFields, SnpRoots, SourcePolicy, SrsFormat,
+    SrsSpec, VerifierRegistry,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -333,12 +333,6 @@ enum TransactionAction {
         /// `snp=21`, `microcode=209`. SEV-SNP only.
         #[arg(long = "tcb-floor", value_name = "NAME=VER")]
         tcb_floor: Vec<String>,
-        /// Trusted operator (attester address, hex; repeatable). With any
-        /// given, the stream must carry a registration by one of them. Adds
-        /// to the registry's `attesters_offline` (the offline mirror of the
-        /// L2 AttesterRegistry).
-        #[arg(long = "trusted-attester", value_name = "ADDRESS")]
-        trusted_attester: Vec<String>,
         /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010): a file
         /// path, `file://` or `http(s)://` URL of the Ethereum KZG ceremony
         /// file. Without it the embedded development SRS is used, which a
@@ -365,9 +359,9 @@ enum TransactionAction {
         /// carry sequence + 1 with that root as its previous root.
         #[arg(long = "after", value_name = "SEQ:ROOT")]
         after: Option<String>,
-        /// Verifier registry file (RFC-0013; repeatable, merged): trusted
-        /// attesters, accepted measurements, TCB floors, accepted SRS
-        /// digests, require_production. The flags above add to it.
+        /// Verifier registry file (RFC-0013; repeatable, merged): accepted
+        /// measurements, TCB floors, accepted SRS digests,
+        /// require_production. The flags above add to it.
         #[arg(long = "registry", value_name = "FILE")]
         registry: Vec<String>,
         /// AMD certificate revocation list, PEM or DER (RFC-0016;
@@ -398,9 +392,6 @@ enum TransactionAction {
         /// Minimum TCB component version, `name=version` (repeatable).
         #[arg(long = "tcb-floor", value_name = "NAME=VER")]
         tcb_floor: Vec<String>,
-        /// Trusted operator (attester address, hex; repeatable).
-        #[arg(long = "trusted-attester", value_name = "ADDRESS")]
-        trusted_attester: Vec<String>,
         /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010).
         #[arg(long = "srs", value_name = "PATH|URL")]
         srs: Option<String>,
@@ -1275,7 +1266,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         require_production,
         accept_measurement,
         tcb_floor,
-        trusted_attester,
         srs,
         after_head,
         registry,
@@ -1289,7 +1279,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             require_production,
             accept_measurement,
             tcb_floor,
-            trusted_attester,
             srs,
             srs_format,
             srs_sha256,
@@ -1308,7 +1297,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             require_production,
             accept_measurement,
             tcb_floor,
-            trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after_or_exit(after),
             load_registries(&registry),
@@ -1322,7 +1310,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             require_production,
             accept_measurement,
             tcb_floor,
-            trusted_attester,
             srs,
             srs_format,
             srs_sha256,
@@ -1337,7 +1324,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             require_production,
             accept_measurement,
             tcb_floor,
-            trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after_or_exit(after),
             load_registries(&registry),
@@ -1360,26 +1346,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     }
     // RFC-0013: the registry is the base; the flags add to it.
     let require_production = require_production || registry.require_production;
-    // A production policy that names attesters must say which L2
-    // AttesterRegistry state it mirrors; per-file validation cannot see a
-    // require_production that another file contributed.
-    if require_production {
-        let mut merged = registry.clone();
-        merged.require_production = true;
-        if let Err(e) = merged.check_offline_mirrors() {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
-    }
-    if !registry.measurements.is_empty() || !registry.attesters_offline.is_empty() {
+    if !registry.measurements.is_empty()
+        || !registry.tcb_floors.is_empty()
+        || !registry.srs_digests.is_empty()
+    {
         eprintln!(
-            "Verifier registry: {} attester(s){}, {} measurement(s), {} TCB floor(s), {} SRS digest(s){}",
-            registry.attesters_offline.len(),
-            registry
-                .attesters_source
-                .as_deref()
-                .map(|src| format!(" mirroring {src}"))
-                .unwrap_or_default(),
+            "Verifier registry: {} measurement(s), {} TCB floor(s), {} SRS digest(s){}",
             registry.measurements.len(),
             registry.tcb_floors.len(),
             registry.srs_digests.len(),
@@ -1403,15 +1375,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         }
     };
     let srs_load_elapsed = srs_load_start.elapsed();
-    let mut trusted_attesters: Vec<AttesterAddress> = registry
-        .trusted_attesters()
-        .expect("registry validated on load");
-    trusted_attesters.extend(trusted_attester.iter().map(|a| {
-        AttesterAddress::parse(a).unwrap_or_else(|e| {
-            eprintln!("--trusted-attester {a}: {e}");
-            std::process::exit(2);
-        })
-    }));
     let policy = match attestation_policy(
         require_production,
         &accept_measurement,
@@ -2354,17 +2317,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             (&deployment_registration, &verified_measurement, &rm_digest)
         {
             let fields = reg.fields(&pk, rm);
-            let result = if trusted_attesters.is_empty() {
-                verify_registration(&fields, &pk, meas, rm)
-            } else {
-                verify_registration_trusted(&fields, &pk, meas, rm, &trusted_attesters)
-            };
-            match result {
-                Ok(address) if trusted_attesters.is_empty() => eprintln!(
-                    "  Registration:   certified by attester {address} \u{2713} (pass --trusted-attester to require one)"
-                ),
+            // Which attester signed is established here; whether it is a
+            // registered one is L2's AttesterRegistry's question, asked by
+            // the transaction processor, not by this verifier.
+            match verify_registration(&fields, &pk, meas, rm) {
                 Ok(address) => {
-                    eprintln!("  Registration:   certified by trusted attester {address} \u{2713}")
+                    eprintln!("  Registration:   certified by attester {address} \u{2713}")
                 }
                 Err(e) => {
                     eprintln!("  Registration:   REJECTED \u{2717} ({e})");
@@ -2376,7 +2334,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             source_policy_failed = true;
         } else {
             eprintln!("  Registration:   none (unregistered deployment)");
-            if !trusted_attesters.is_empty() || require_production {
+            if require_production {
                 source_policy_failed = true;
             }
         }

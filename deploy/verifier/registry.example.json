@@ -1,10 +1,6 @@
 {
   "schema_version": 1,
   "require_production": true,
-  "attesters_offline": [
-    { "address": "0x0000000000000000000000000000000000000000", "label": "replace with the operator's attester address (cli attester keygen)" }
-  ],
-  "attesters_source": "replace with the L2 AttesterRegistry state this list was copied from, e.g. l2:<chain>/AttesterRegistry@block <n>",
   "measurements": [
     {
       "measurement": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",

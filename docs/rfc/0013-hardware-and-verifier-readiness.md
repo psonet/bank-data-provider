@@ -6,7 +6,7 @@
   (`srs_digest`), RFC-0012 (`sequence`)
 - **Implements**: `docs/tee-state-integrity-design.md` §12.10 "SNP
   certificate table fallback", P1-7 reproducible measurement (§9.1,
-  OQ-A4), and "Verifier-side registries (trusted attesters,
+  OQ-A4), and "Verifier-side registries (measurements,
   measurements)"
 
 ## Problem Statement
@@ -111,8 +111,6 @@ A JSON document a verifier reviews once and passes to every check:
 {
   "schema_version": 1,
   "require_production": true,
-  "attesters_offline": [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
-  "attesters_source":  "l2:psonet-mainnet/AttesterRegistry@block 1234567",
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ]
@@ -122,8 +120,8 @@ A JSON document a verifier reviews once and passes to every check:
 `bdp-sync-validator::registry::VerifierRegistry` loads it (`load`,
 `from_json`), merges several (`merge`: unions of lists, maxima of floors,
 `require_production` if any says so), and derives the existing policy
-objects: `attestation_policy()`, `source_policy()` and
-`trusted_attesters()`. RFC-0015 added `fs_group_keys`; RFC-0016 added
+objects: `attestation_policy()` and `source_policy()`. RFC-0015 added
+`fs_committees`; RFC-0016 added
 `upstream_pins`, `release_signers` with per-document `signatures`
 (merging goes through `merge_all`, which counts measurements only from
 signed documents once a signer is listed), `amd_crls`, `revoked_chip_ids`
@@ -133,24 +131,21 @@ measurement file (Stage 3) is a registry fragment, so a verifier's policy
 for a new release is `--registry my-policy.json --registry
 attestation-registry-v1.4.0.json`.
 
-#### Offline mirrors of governance state
+#### What the registry does not carry: the attester set
 
 The design keeps one deployment/attester registry, and it is L2's: an
 enclave key is accepted because it is registered under an attester
-address that the `AttesterRegistry` contract lists, not because a
-verifier's file names it (design §10.1, "membership is not a roster
-lookup"). No verifier in this repository can query L2 yet, so the
-registry carries `attesters_offline`: a copy of that contract's state,
-with `attesters_source` recording the chain, contract and block it was
-read at. Under `require_production` a non-empty list without a source is
-refused. The list is a stand-in to be regenerated from the contract, not a
-second registry; the follow-up that resolves attesters from L2 directly
-(an `AttesterSource` behind `--l2-rpc`, with the file kept only for
-air-gapped verification) replaces it. The same reading applies to the
-other governance lists later RFCs add to this document
-(`revoked_chip_ids`, `release_signers`, `fs_committees`, RFC-0015/0016):
-each mirrors state that governance, the release process or the committee
-publishes, and each is copied here only because the verifier runs offline.
+address that the `AttesterRegistry` contract lists (design §10.1,
+"membership is not a roster lookup"). An infrastructure runs one
+attester, every attester runs an L2 node, and the contract's ABI is
+public, so any online verifier can ask the chain; a list in this file
+could never track it. The registry therefore carries no attester field:
+`verify_registration` establishes which attester signed a deployment's
+registration, the CLI prints that address, and membership is the
+transaction processor's check against L2. The other governance lists
+later RFCs add (`revoked_chip_ids`, `release_signers`, `fs_committees`,
+RFC-0015/0016) are the verifier's own policy inputs, published by AMD,
+the release process and the committee, and belong here.
 
 ### Published measurements (Stage 3)
 
