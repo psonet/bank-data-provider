@@ -1238,6 +1238,56 @@ check the configuration a deployment runs against:
   Generate a key with `cli release keygen --out release.seed` (it refuses
   to overwrite an existing file); the public key it prints is what
   verifiers pin, from a channel they trust.
+- **Custody of the release signing key.** The seed exists in exactly one
+  place in CI: the `RELEASE_SIGNING_SEED` secret of the GitHub
+  **`release` environment**. The release workflow is split so that only
+  one job can read it (`sign-fragment`): that job runs in the environment,
+  holds `contents: read` and nothing else, builds nothing, and passes the
+  signed fragment on as an artifact. A separate job with `contents: write`
+  downloads it, re-verifies it with `cli release verify --signer
+  <RELEASE_SIGNING_PUBLIC_KEY>` and publishes it; it never sees the seed.
+  The workflow's default permission is `contents: read`, and
+  `packages: write` is granted only to the image job.
+
+  The rest is repository settings the workflow cannot enforce; configure
+  them once, and treat them as part of the release:
+
+  - [ ] Environment `release` exists and holds `RELEASE_SIGNING_SEED`.
+  - [ ] It has **required reviewers** (someone other than the person
+        pushing the tag must approve the deployment).
+  - [ ] Its **deployment branches and tags** rule allows `v*` tags only,
+        so no branch build can reach the seed.
+  - [ ] A repository **tag protection / ruleset for `v*`**, so pushing a
+        release tag is not the same right as pushing a commit.
+  - [ ] The repository variable `RELEASE_SIGNING_PUBLIC_KEY` holds the
+        public key, so a wrong seed fails the run instead of shipping a
+        fragment nobody's policy accepts.
+  - [ ] The seed's copy of record is in the organisation's secret store,
+        not on a laptop; `cli release keygen` refuses to overwrite one.
+
+  Without the environment gate, condition 3 is only as strong as anyone's
+  push rights: a `workflow_dispatch` or a throwaway workflow could sign
+  measurements of its choosing.
+- **Rotating the release key.** Planned rotation, no compromise:
+  1. `cli release keygen --out release-2.seed`; publish the new public
+     key on the same channel as the old one.
+  2. Add it to `release_signers` in the verifier registries **next to**
+     the old key (both count during the overlap).
+  3. Replace `RELEASE_SIGNING_SEED` in the `release` environment and
+     re-sign the releases still in use (`cli release sign --registry
+     attestation-registry-<version>.json --key release-2.seed --label
+     "release <version> (key 2)"`); a fragment may carry several
+     signatures, so re-signing does not invalidate the old one.
+  4. Once every verifier has the new key, remove the old one from
+     `release_signers`.
+
+  On **compromise** the order is the opposite: remove the compromised key
+  from `release_signers` first and tell verifiers to do the same, then
+  list every measurement that key signed and that you did not intend to
+  publish under `revoked_measurements` (section 5.1), then rotate as
+  above. A fragment signed by a key nobody lists counts for nothing, and a
+  revoked measurement is refused even in a fragment signed by a key that
+  is still listed.
 - **Withdrawing a release.** A signed fragment cannot be unsigned: it is
   published, and anyone holding a copy can still hand it to a verifier.
   Withdrawal is therefore the verifier's, not the release's — list the

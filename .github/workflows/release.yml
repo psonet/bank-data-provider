@@ -21,9 +21,11 @@ concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+# Minimal by default; every job that needs more asks for it. The job that
+# reads the release signing seed keeps `contents: read` and lives in the
+# `release` environment (docs/tee-operations.md section 10, custody model).
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   REGISTRY: ghcr.io
@@ -37,6 +39,8 @@ jobs:
   build:
     name: Build server binaries (non-dev + devmode)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -58,6 +62,9 @@ jobs:
     name: Build & push images
     runs-on: ubuntu-latest
     needs: build
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -112,12 +119,14 @@ jobs:
   # binaries, as a verifier-registry fragment consumers pass to
   # `cli … --registry`.
   measurements:
-    name: Publish attestation registry fragment
+    name: Measure the reference guest profile
     # Pinned: the reference profile (deploy/snp/reference-guest.json) names
     # this distribution's OVMF; a floating runner would silently move the
     # published measurements.
     runs-on: ubuntu-24.04
     needs: build
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -162,54 +171,125 @@ jobs:
             --out "attestation-registry-${version}.json"
           cat "attestation-registry-${version}.json"
 
-      # RFC-0016 stage 2: the release signing key signs the fragment's
-      # measurements and binaries. Verifiers that list the key under
-      # `release_signers` count measurements only from signed fragments.
-      # The seed never touches the disk: the CLI reads it from the
-      # environment. A release without the key is refused: an unsigned
-      # fragment on a release page would be indistinguishable from a
-      # tampered one. The public key is pinned in the repository variable
+      - name: Upload the unsigned registry fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: attestation-registry-unsigned
+          path: attestation-registry-*.json
+          retention-days: 7
+
+      # The signing and publishing jobs run the same CLI this commit builds,
+      # so neither of them needs a toolchain or the repository.
+      - name: Upload the CLI
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cli
+          path: target/release/cli
+          retention-days: 7
+
+  # RFC-0016 stage 2: the release signing key signs the fragment's
+  # measurements and binaries. Verifiers that list the key under
+  # `release_signers` count measurements only from signed fragments.
+  #
+  # This is the only job that can read the seed: it runs in the `release`
+  # environment (which holds the secret, the required reviewers and the tag
+  # rule), it cannot write to the repository (`contents: read`), it builds
+  # nothing, and it hands the signed fragment on as an artifact. The seed
+  # never touches the disk: the CLI reads it from the environment. See the
+  # custody model in docs/tee-operations.md section 10.
+  sign-fragment:
+    name: Sign the attestation registry fragment
+    runs-on: ubuntu-latest
+    needs: measurements
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Download the CLI
+        uses: actions/download-artifact@v4
+        with:
+          name: release-cli
+          path: bin
+
+      - name: Download the unsigned registry fragment
+        uses: actions/download-artifact@v4
+        with:
+          name: attestation-registry-unsigned
+          path: .
+
+      # A release without the key is refused: an unsigned fragment on a
+      # release page would be indistinguishable from a tampered one. The
+      # public key is pinned in the repository variable
       # RELEASE_SIGNING_PUBLIC_KEY so a wrong seed is caught here.
-      - name: Sign the registry fragment with the release signing key
+      - name: Sign with the release signing key
         env:
           TAG: ${{ env.RELEASE_TAG }}
           RELEASE_SIGNING_SEED: ${{ secrets.RELEASE_SIGNING_SEED }}
           RELEASE_SIGNING_PUBLIC_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
         run: |
           set -euo pipefail
+          chmod +x bin/cli
           version="${TAG#v}"
           if [ -z "${RELEASE_SIGNING_SEED:-}" ]; then
             echo "::error::RELEASE_SIGNING_SEED is not set; refusing to publish an unsigned attestation-registry-${version}.json"
             exit 1
           fi
-          target/release/cli release sign \
+          bin/cli release sign \
             --registry "attestation-registry-${version}.json" \
             --key-env RELEASE_SIGNING_SEED \
             --label "release ${version}"
           if [ -n "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
-            target/release/cli release verify --registry "attestation-registry-${version}.json" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
+            bin/cli release verify --registry "attestation-registry-${version}.json" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
           else
             echo "::warning::RELEASE_SIGNING_PUBLIC_KEY is not set; the signature was checked for self-consistency only"
-            target/release/cli release verify --registry "attestation-registry-${version}.json"
+            bin/cli release verify --registry "attestation-registry-${version}.json"
           fi
 
-      - name: Upload registry fragment
+      - name: Upload the signed registry fragment
         uses: actions/upload-artifact@v4
         with:
           name: attestation-registry
           path: attestation-registry-*.json
           retention-days: 7
 
+  # The only job that can write to the repository, and it holds no secret
+  # of its own: it re-verifies the fragment it publishes under the pinned
+  # public key, so a fragment that was not signed by the release key never
+  # reaches a release page.
   github-release:
     name: Create GitHub release
     runs-on: ubuntu-latest
-    needs: [images, measurements]
+    needs: [images, sign-fragment]
+    permissions:
+      contents: write
     steps:
       - name: Download registry fragment
         uses: actions/download-artifact@v4
         with:
           name: attestation-registry
           path: registry
+
+      - name: Download the CLI
+        uses: actions/download-artifact@v4
+        with:
+          name: release-cli
+          path: bin
+
+      - name: Verify the fragment's signature before publishing
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+          RELEASE_SIGNING_PUBLIC_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          chmod +x bin/cli
+          version="${TAG#v}"
+          fragment="registry/attestation-registry-${version}.json"
+          if [ -n "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
+            bin/cli release verify --registry "$fragment" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
+          else
+            echo "::warning::RELEASE_SIGNING_PUBLIC_KEY is not set; the signature was checked for self-consistency only"
+            bin/cli release verify --registry "$fragment"
+          fi
 
       - name: Compose release body
         id: body
