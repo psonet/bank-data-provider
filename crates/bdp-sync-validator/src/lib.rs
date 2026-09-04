@@ -97,6 +97,12 @@ pub type Commitment = <VerkleSyncCommitment as SyncCommitment>::Commitment;
 /// Returns `true` if the proof proves that `key` maps to `value` (or
 /// is absent if `value` is `None`) under the given root commitment.
 ///
+/// Returns `false` when no SRS was installed in this process, which is
+/// indistinguishable here from a forged proof: a consumer that forgot
+/// [`install_srs_from_spec`] (or [`install_embedded_dev_srs`] for
+/// development) sees every proof fail. Call [`explicit_srs_digest`] first
+/// to tell the two apart.
+///
 /// # Arguments
 ///
 /// * `root` — serialized root commitment (48-byte compressed BLS12-381 G1).

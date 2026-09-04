@@ -132,8 +132,11 @@ pub struct RuntimeManifest {
     /// development tell (design P0-3).
     pub sealing_key_is_zero: bool,
     /// Launch measurements this instance will hand the deployment's enclave
-    /// key to over RA-TLS (RFC-0009). Disclosed so a verifier sees the
-    /// admission policy; empty when the instance distributes no key.
+    /// key to over RA-TLS (RFC-0009), as configured. A verifier reads it as
+    /// "this list plus the instance's own measurement": the own measurement
+    /// is always admitted and never listed, an empty list does not say that
+    /// no key is distributed (whether a listener runs is not disclosed), and
+    /// under the local profile the list is stamped but never enforced.
     pub peer_measurements: Vec<Vec<u8>>,
     /// SHA-256 of the canonical KZG SRS the commitment proofs are made
     /// under (RFC-0010). A verifier loads the same SRS by digest; the
