@@ -286,7 +286,9 @@ enum TransactionAction {
         #[arg(long = "tcb-floor", value_name = "NAME=VER")]
         tcb_floor: Vec<String>,
         /// Trusted operator (attester address, hex; repeatable). With any
-        /// given, the stream must carry a registration by one of them.
+        /// given, the stream must carry a registration by one of them. Adds
+        /// to the registry's `attesters_offline` (the offline mirror of the
+        /// L2 AttesterRegistry).
         #[arg(long = "trusted-attester", value_name = "ADDRESS")]
         trusted_attester: Vec<String>,
         /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010): a file
@@ -537,6 +539,13 @@ fn handle_tee(action: TeeAction) {
                 eprintln!("--guest-features {guest_features}: not a hex value: {e}");
                 std::process::exit(2);
             });
+            if features & 1 == 0 {
+                eprintln!(
+                    "--guest-features {features:#x}: bit 0 (SNPActive) is clear; no SEV-SNP guest \
+                     launches with these features, so the digest could never be reported"
+                );
+                std::process::exit(2);
+            }
             let guest_features_value = {
                 use sev::parser::Decoder;
                 GuestFeatures::decode(&mut std::io::Cursor::new(features.to_le_bytes()), ())
@@ -1076,10 +1085,26 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     };
     // RFC-0013: the registry is the base; the flags add to it.
     let require_production = require_production || registry.require_production;
-    if !registry.measurements.is_empty() || !registry.attesters.is_empty() {
+    // A production policy that names attesters must say which L2
+    // AttesterRegistry state it mirrors; per-file validation cannot see a
+    // require_production that another file contributed.
+    if require_production {
+        let mut merged = registry.clone();
+        merged.require_production = true;
+        if let Err(e) = merged.check_offline_mirrors() {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+    if !registry.measurements.is_empty() || !registry.attesters_offline.is_empty() {
         eprintln!(
-            "Verifier registry: {} attester(s), {} measurement(s), {} TCB floor(s), {} SRS digest(s){}",
-            registry.attesters.len(),
+            "Verifier registry: {} attester(s){}, {} measurement(s), {} TCB floor(s), {} SRS digest(s){}",
+            registry.attesters_offline.len(),
+            registry
+                .attesters_source
+                .as_deref()
+                .map(|src| format!(" mirroring {src}"))
+                .unwrap_or_default(),
             registry.measurements.len(),
             registry.tcb_floors.len(),
             registry.srs_digests.len(),

@@ -288,8 +288,10 @@ impl ReportSource for DeviceReportSource {
 
 /// Order a firmware certificate table into `[VEK, ASK, ARK]` DER.
 ///
-/// The table may carry PEM or DER; both are normalised to DER. A VLEK is
-/// accepted in place of a VCEK.
+/// The table may carry PEM or DER; both are normalised to DER. A VLEK in
+/// place of a VCEK boots (its chain verifies under AMD's ARK like a
+/// VCEK's), but production verifiers refuse VLEK-signed reports
+/// (RFC-0016), so it only serves development.
 pub fn cert_chain_from_table(
     table: Vec<sev::firmware::host::CertTableEntry>,
 ) -> Result<Vec<Vec<u8>>, SnpError> {

@@ -528,7 +528,8 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
 {
   "schema_version": 1,
   "require_production": true,
-  "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+  "attesters_offline": [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+  "attesters_source":  "l2:psonet-mainnet/AttesterRegistry@block 1234567",
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ]
@@ -543,7 +544,15 @@ to the result. Library consumers load the same file with
 `source_policy()` and `trusted_attesters()`. A malformed file is refused
 naming the field. `deploy/verifier/registry.example.json` is a template;
 each release publishes its measurements as a registry fragment (section
-2.3).
+2.4).
+
+`attesters_offline` is a copy of the L2 `AttesterRegistry` contract's
+state, not a registry of its own: the design admits an enclave key
+because its attester is registered on L2, and this list exists only
+because verifiers cannot query L2 yet. Regenerate it from the contract
+and record where it came from in `attesters_source` (chain, contract,
+block); under `require_production` the list is refused without one.
+`--trusted-attester` adds to it for a one-off check.
 
 ### 5.2 Between instances: what a peer checks (RA-TLS)
 
@@ -904,8 +913,9 @@ disables the check for a single-instance development setup.
   chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's roots
   before starting. What the fallback cannot do, and refuses by name at
   boot: a VLEK-signed report (`KEY_INFO.SIGNING_KEY = 1` — AWS's model;
-  the host must provision the VLEK table, which this stack does not
-  verify) and a report whose `CHIP_ID` is all zeros (`MASK_CHIP_ID` set
+  a provisioned VLEK table boots, its chain verifies under AMD's ARK like a
+  VCEK's, but production verifiers refuse VLEK-signed reports — RFC-0016:
+  no per-chip identity — so a VLEK host cannot run a production deployment) and a report whose `CHIP_ID` is all zeros (`MASK_CHIP_ID` set
   on the host). The guest needs egress to the KDS (or a mirror named in
   `base_url`) on table-less hosts, **and a CA bundle** (`ca-certificates`
   in the image): the fetch trusts the platform store, and a scratch image
