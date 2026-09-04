@@ -2,16 +2,26 @@
 //!
 //! The mandatory checks of design §4.3 for the SNP profile:
 //!
-//! 1. **AMD chain.** The presented VCEK (or VLEK) → ASK → ARK chain is
-//!    internally valid (RSA-PSS signatures) and its ARK is one of the
-//!    verifier's trusted roots — AMD's Milan/Genoa/Turin roots in
-//!    production, an injected root in tests. The report's ECDSA-P384
-//!    signature verifies under the VCEK.
+//! 1. **AMD chain.** The presented VCEK → ASK → ARK chain is internally
+//!    valid (RSA-PSS signatures) and its ARK is one of the verifier's
+//!    trusted roots — AMD's Milan/Genoa/Turin roots in production, an
+//!    injected root in tests. The report's ECDSA-P384 signature verifies
+//!    under the VCEK. Only the VCEK is in scope (RFC-0016): a VLEK-signed
+//!    report roots in AMD's ASVK, which this verifier does not hold, and
+//!    the production policy refuses it
+//!    ([`crate::policy::PolicyViolation::SigningKeyNotSupported`]).
 //! 2. **Identity binding.** `REPORT_DATA` is the RFC-0008 binding of the
 //!    presented `enclave_public_key` and `rm_digest`.
 //! 3. **Policy.** Measurement in the accepted set, `DEBUG`/`MIGRATE_MA`
 //!    off, TCB components at or above their floors —
 //!    [`crate::policy::AttestationPolicy`].
+//!
+//! The chip a report came from is taken from the leaf certificate's
+//! `hwID` extension, not from the report alone: the host can set
+//! `MASK_CHIP_ID`, and the firmware then writes zeros into `CHIP_ID` in
+//! every report of that platform. The certificate is AMD's statement and
+//! cannot be masked, so it is what `revoked_chip_ids` is matched against
+//! (RFC-0016).
 //!
 //! Report replay across enclaves is closed by check 2: a replayed report
 //! binds a key the replayer does not hold. Freshness against a challenge
@@ -23,11 +33,14 @@ use std::fmt;
 use sev::certs::snp::{ca, Certificate, Chain, Verifiable};
 use sev::firmware::guest::AttestationReport as SnpReport;
 use sev::parser::ByteParser;
+use x509_cert::der::{asn1::OctetString, Decode as _};
 
 use crate::attestation::verify_identity_binding;
 use crate::crl::{check_revocation, CrlError, RevocationCheck};
 use crate::error::AttestationVerificationError;
-use crate::policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts, RevocationFacts};
+use crate::policy::{
+    AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts, ReportSigningKey, RevocationFacts,
+};
 
 // ── SnpRoots ─────────────────────────────────────────────────────────────
 
@@ -121,8 +134,15 @@ pub struct SnpReportSummary {
     pub version: u32,
     /// VMPL the report was requested at.
     pub vmpl: u32,
-    /// The 64-byte `CHIP_ID` of the hardware the report came from.
+    /// The 64-byte `CHIP_ID` the report states. All zero when the host set
+    /// `MASK_CHIP_ID`; see [`Self::cert_chip_id`] for the id AMD certified.
     pub chip_id: [u8; 64],
+    /// The 64-byte `hwID` the signing VCEK binds, when it carries AMD's
+    /// extension (RFC-0016). `None` for a certificate without one (a
+    /// VLEK) or when no chain was parsed.
+    pub cert_chip_id: Option<[u8; 64]>,
+    /// Which platform key signed the report (`KEY_INFO.SIGNING_KEY`).
+    pub signing_key: ReportSigningKey,
     /// What the revocation check found (RFC-0016); `NotChecked` unless
     /// the verifier passed CRLs.
     pub revocation: RevocationFacts,
@@ -138,6 +158,8 @@ impl SnpReportSummary {
             platform_tcb: &self.platform_tcb,
             policy_bits: self.policy_bits,
             chip_id: Some(&self.chip_id),
+            cert_chip_id: self.cert_chip_id.as_ref().map(|id| &id[..]),
+            signing_key: Some(self.signing_key),
             revocation: self.revocation.clone(),
         }
     }
@@ -181,7 +203,55 @@ pub fn verify_snp_report(
         .verify()
         .map_err(|e| SnpVerificationError::ChainVerification(e.to_string()))?;
 
-    Ok(summarise(&report))
+    // The chip id AMD certified for the leaf, which the host cannot mask.
+    Ok(summarise(&report, certificate_hw_id(vek)?))
+}
+
+/// AMD's `hwID` extension of a VCEK certificate (SEV-SNP KDS): the chip
+/// the key was issued for.
+const OID_HW_ID: &str = "1.3.6.1.4.1.3704.1.4";
+
+/// Length of a `CHIP_ID` / `hwID`.
+const HW_ID_LEN: usize = 64;
+
+/// The `hwID` a VCEK binds, or `None` when the certificate carries none.
+///
+/// AMD puts the 64 bytes directly in the extension value; a re-issuing
+/// mirror may wrap them in a DER `OCTET STRING`, so both are accepted.
+/// A VLEK certificate has no `hwID` — the policy decides whether an
+/// unbound chip is acceptable
+/// ([`crate::policy::PolicyViolation::ChipIdUnknown`]).
+fn certificate_hw_id(vek_der: &[u8]) -> Result<Option<[u8; HW_ID_LEN]>, SnpVerificationError> {
+    let cert = x509_cert::Certificate::from_der(vek_der)
+        .map_err(|e| SnpVerificationError::InvalidCertificate(e.to_string()))?;
+    let Some(extension) = cert
+        .tbs_certificate
+        .extensions
+        .as_ref()
+        .and_then(|exts| exts.iter().find(|e| e.extn_id.to_string() == OID_HW_ID))
+    else {
+        return Ok(None);
+    };
+
+    let value = extension.extn_value.as_bytes();
+    let unwrapped;
+    let raw = if value.len() == HW_ID_LEN {
+        value
+    } else {
+        unwrapped = OctetString::from_der(value).map_err(|e| {
+            SnpVerificationError::InvalidCertificate(format!(
+                "hwID extension is neither {HW_ID_LEN} raw bytes nor an OCTET STRING: {e}"
+            ))
+        })?;
+        unwrapped.as_bytes()
+    };
+    let hw_id: [u8; HW_ID_LEN] = raw.try_into().map_err(|_| {
+        SnpVerificationError::InvalidCertificate(format!(
+            "hwID extension is {} bytes, expected {HW_ID_LEN}",
+            raw.len()
+        ))
+    })?;
+    Ok(Some(hw_id))
 }
 
 /// Checks 1–3 together: chain, identity binding, policy. No revocation
@@ -205,10 +275,14 @@ pub fn verify_snp_attestation(
     )
 }
 
-/// [`verify_snp_attestation`] with revocation (RFC-0016): `crls` are DER
-/// certificate revocation lists; the one issued by the chain's ARK is
-/// verified under the ARK and consulted for the ASK and ARK serials
-/// before the policy is evaluated.
+/// Checks 1–3 together: chain, identity binding, policy, with revocation
+/// (RFC-0016).
+///
+/// `crls` are DER certificate revocation lists; the one issued by the
+/// chain's ARK is verified under the ARK and consulted for the ASK and
+/// ARK serials before the policy is evaluated. Pass `&[]` when the caller
+/// holds none — a policy that requires the check then rejects
+/// ([`crate::policy::PolicyViolation::NoRevocationList`]).
 pub fn verify_snp_attestation_with_crls(
     report_bytes: &[u8],
     cert_chain: &[Vec<u8>],
@@ -234,15 +308,17 @@ pub fn verify_snp_attestation_with_crls(
 
 /// Extract the platform-neutral facts without verifying anything.
 ///
-/// For display and for policy evaluation on the Local profile's behalf;
-/// production consumers go through [`verify_snp_attestation`].
+/// For display only; production consumers go through
+/// [`verify_snp_attestation_with_crls`]. Without a chain there is no
+/// certificate to take the chip id from, so `cert_chip_id` is `None` and
+/// a policy that requires an identified chip rejects the summary.
 pub fn summarise_snp_report(report_bytes: &[u8]) -> Result<SnpReportSummary, SnpVerificationError> {
     let report = SnpReport::from_bytes(report_bytes)
         .map_err(|e| SnpVerificationError::MalformedReport(e.to_string()))?;
-    Ok(summarise(&report))
+    Ok(summarise(&report, None))
 }
 
-fn summarise(report: &SnpReport) -> SnpReportSummary {
+fn summarise(report: &SnpReport, cert_chip_id: Option<[u8; HW_ID_LEN]>) -> SnpReportSummary {
     let tcb = report.reported_tcb;
     let mut platform_tcb = Vec::with_capacity(5);
     if let Some(fmc) = tcb.fmc {
@@ -265,6 +341,12 @@ fn summarise(report: &SnpReport) -> SnpReportSummary {
         version: report.version,
         vmpl: report.vmpl,
         chip_id: report.chip_id,
+        cert_chip_id,
+        signing_key: match report.key_info.signing_key() {
+            0 => ReportSigningKey::Vcek,
+            1 => ReportSigningKey::Vlek,
+            other => ReportSigningKey::Other(u8::try_from(other).unwrap_or(u8::MAX)),
+        },
         revocation: RevocationFacts::NotChecked,
         crl_next_update: None,
     }
@@ -280,7 +362,7 @@ mod tests {
 
     use super::*;
     use crate::attestation::identity_report_data;
-    use crate::test_pki::{unsigned_report, TestPki};
+    use crate::test_pki::{masked_chip_id_report, unsigned_report, TestPki, TEST_HW_ID};
 
     const MEASUREMENT: [u8; 48] = [0x4D; 48];
     const ENCLAVE_PK: [u8; 32] = [0x42; 32];
@@ -349,26 +431,28 @@ mod tests {
 
         // No CRL at all: the production policy refuses, the permissive one
         // does not.
-        match verify_snp_attestation(
+        match verify_snp_attestation_with_crls(
             &good_report(),
             &pki().chain,
             &roots(),
             &ENCLAVE_PK,
             &RM,
             &production_policy(),
+            &[],
         ) {
             Err(SnpVerificationError::Policy(v)) => {
                 assert_eq!(v, vec![PolicyViolation::NoRevocationList]);
             }
             other => panic!("expected NoRevocationList, got {other:?}"),
         }
-        let summary = verify_snp_attestation(
+        let summary = verify_snp_attestation_with_crls(
             &good_report(),
             &pki().chain,
             &roots(),
             &ENCLAVE_PK,
             &RM,
             &AttestationPolicy::permissive(),
+            &[],
         )
         .expect("permissive");
         assert_eq!(summary.revocation, RevocationFacts::NotChecked);
@@ -414,6 +498,168 @@ mod tests {
             }
             other => panic!("expected ChipRevoked, got {other:?}"),
         }
+    }
+
+    /// A host that masks the chip id must not thereby escape the
+    /// verifier's chip revocation list (RFC-0016).
+    #[test]
+    fn test_masked_chip_id_does_not_escape_the_revocation_list() {
+        let masked = pki().sign_report(masked_chip_id_report(
+            identity_report_data(&ENCLAVE_PK, &RM),
+            MEASUREMENT,
+        ));
+        let summary = verify_snp_report(&masked, &pki().chain, &roots()).expect("verify");
+        assert_eq!(summary.chip_id, [0u8; 64]);
+        // The certificate still says which chip it is.
+        assert_eq!(summary.cert_chip_id, Some(TEST_HW_ID));
+
+        let mut policy = AttestationPolicy::permissive();
+        policy.revoked_chip_ids = vec![TEST_HW_ID.to_vec()];
+        match verify_with_crl(&masked, &pki().chain, &roots(), &ENCLAVE_PK, &RM, &policy) {
+            Err(SnpVerificationError::Policy(v)) => assert_eq!(
+                v,
+                vec![
+                    PolicyViolation::ChipIdMasked,
+                    PolicyViolation::ChipRevoked {
+                        chip_id: TEST_HW_ID.to_vec()
+                    }
+                ]
+            ),
+            other => panic!("expected ChipIdMasked + ChipRevoked, got {other:?}"),
+        }
+
+        // The production policy refuses a masked id with no list at all.
+        match verify_with_crl(
+            &masked,
+            &pki().chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &production_policy(),
+        ) {
+            Err(SnpVerificationError::Policy(v)) => {
+                assert_eq!(v, vec![PolicyViolation::ChipIdMasked]);
+            }
+            other => panic!("expected ChipIdMasked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_hw_id_is_read_in_both_encodings() {
+        // AMD's own encoding is the bare 64 bytes; a mirror may wrap them
+        // in an OCTET STRING. Both name the same chip.
+        for raw in [true, false] {
+            let chain = pki().chain_with_hw_id(Some(TEST_HW_ID), raw);
+            let summary = verify_snp_report(&good_report(), &chain, &roots()).expect("verify");
+            assert_eq!(summary.cert_chip_id, Some(TEST_HW_ID), "raw={raw}");
+            assert_eq!(summary.signing_key, ReportSigningKey::Vcek);
+        }
+    }
+
+    #[test]
+    fn test_report_chip_id_must_match_the_certificate() {
+        let chain = pki().chain_with_hw_id(Some([0x22; 64]), true);
+        match verify_snp_attestation_with_crls(
+            &good_report(),
+            &chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &AttestationPolicy::permissive(),
+            &[],
+        ) {
+            Err(SnpVerificationError::Policy(v)) => assert_eq!(
+                v,
+                vec![PolicyViolation::ChipIdMismatch {
+                    report: TEST_HW_ID.to_vec(),
+                    certificate: vec![0x22; 64],
+                }]
+            ),
+            other => panic!("expected ChipIdMismatch, got {other:?}"),
+        }
+    }
+
+    /// A certificate without the extension (as a VLEK is) leaves the chip
+    /// unidentified: acceptable while nothing depends on it, not under
+    /// production or with a revocation list.
+    #[test]
+    fn test_a_certificate_without_hw_id_leaves_the_chip_unknown() {
+        let chain = pki().chain_with_hw_id(None, true);
+        let summary = verify_snp_report(&good_report(), &chain, &roots()).expect("verify");
+        assert_eq!(summary.cert_chip_id, None);
+
+        assert!(verify_snp_attestation_with_crls(
+            &good_report(),
+            &chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &AttestationPolicy::permissive(),
+            &[],
+        )
+        .is_ok());
+
+        match verify_with_crl(
+            &good_report(),
+            &chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &production_policy(),
+        ) {
+            Err(SnpVerificationError::Policy(v)) => {
+                assert_eq!(v, vec![PolicyViolation::ChipIdUnknown]);
+            }
+            other => panic!("expected ChipIdUnknown, got {other:?}"),
+        }
+    }
+
+    /// VLEK-signed reports are out of scope for this verifier: no ASVK
+    /// chain, no chip id (RFC-0016).
+    #[test]
+    fn test_production_refuses_a_vlek_signed_report() {
+        use sev::firmware::guest::KeyInfo;
+
+        let mut report = unsigned_report(
+            identity_report_data(&ENCLAVE_PK, &RM),
+            MEASUREMENT,
+            false,
+            21,
+        );
+        // SIGNING_KEY is bits 4:2 of KEY_INFO; 1 is the VLEK.
+        report.key_info = KeyInfo::from(1u32 << 2);
+        let vlek_signed = pki().sign_report(report);
+
+        let summary = verify_snp_report(&vlek_signed, &pki().chain, &roots()).expect("verify");
+        assert_eq!(summary.signing_key, ReportSigningKey::Vlek);
+
+        match verify_with_crl(
+            &vlek_signed,
+            &pki().chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &production_policy(),
+        ) {
+            Err(SnpVerificationError::Policy(v)) => assert_eq!(
+                v,
+                vec![PolicyViolation::SigningKeyNotSupported {
+                    signing_key: ReportSigningKey::Vlek
+                }]
+            ),
+            other => panic!("expected SigningKeyNotSupported, got {other:?}"),
+        }
+        // Permissive keeps today's behaviour.
+        assert!(verify_snp_attestation_with_crls(
+            &vlek_signed,
+            &pki().chain,
+            &roots(),
+            &ENCLAVE_PK,
+            &RM,
+            &AttestationPolicy::permissive(),
+            &[],
+        )
+        .is_ok());
     }
 
     fn production_policy() -> AttestationPolicy {
@@ -621,6 +867,10 @@ mod amd_fixture_tests {
         assert_eq!(names, ["bootloader", "tee", "snp", "microcode"]);
         // A production guest: the report itself says debugging was off.
         assert!(!summary.policy_bits.debug_enabled);
+        // AMD's VCEK binds the chip the report came from (RFC-0016), in
+        // AMD's own encoding: the 64 bytes as the extension value.
+        assert_eq!(summary.signing_key, ReportSigningKey::Vcek);
+        assert_eq!(summary.cert_chip_id, Some(summary.chip_id));
     }
 
     #[test]
@@ -688,13 +938,14 @@ mod amd_fixture_tests {
     #[test]
     fn test_genuine_report_cannot_be_borrowed_as_an_identity() {
         let amd = SnpRoots::amd().expect("AMD roots");
-        let result = verify_snp_attestation(
+        let result = verify_snp_attestation_with_crls(
             &report(),
             &chain(),
             &amd,
             &[0x42; 32],
             &[0x5A; 32],
             &AttestationPolicy::permissive(),
+            &[],
         );
         assert!(matches!(
             result,

@@ -54,7 +54,9 @@ pub use manifest::{
     manifest_digest, verify_manifest_digest, ManifestFields, ManifestVerificationError,
     SourcePolicy, SourceViolation, MANIFEST_SCHEMA_VERSION,
 };
-pub use policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts, RevocationFacts};
+pub use policy::{
+    AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts, ReportSigningKey, RevocationFacts,
+};
 pub use proof::{
     check_srs_digest, is_dev_srs, verify_change_proof, PreviousProof, ProofFields,
     ProofVerificationError,

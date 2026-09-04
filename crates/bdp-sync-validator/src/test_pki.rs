@@ -22,7 +22,10 @@ use sev::firmware::guest::{AttestationReport as SnpReport, GuestPolicy};
 use sev::parser::ByteParser;
 use x509_cert::builder::{Builder, CertificateBuilder, Profile};
 use x509_cert::crl::{CertificateList, RevokedCert, TbsCertList};
-use x509_cert::der::{Decode, Encode};
+use x509_cert::der::asn1::OctetString;
+use x509_cert::der::oid::{AssociatedOid, ObjectIdentifier};
+use x509_cert::der::{Decode, Encode, EncodeValue, Length, Tag, Tagged, Writer};
+use x509_cert::ext::{AsExtension, Extension};
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
 use x509_cert::spki::{DynSignatureAlgorithmIdentifier, SubjectPublicKeyInfoOwned};
@@ -34,10 +37,15 @@ use crate::snp::SnpRoots;
 /// Number of bytes of the report covered by its signature.
 const SIGNED_LEN: usize = 0x2a0;
 
+/// The `hwID` this PKI's VCEK is issued for; the same chip id
+/// [`unsigned_report`] puts in the report (RFC-0016).
+pub const TEST_HW_ID: [u8; 64] = [0x11; 64];
+
 /// The generated PKI, built once per process (RSA key generation is slow).
 pub struct TestPki {
     vcek_key: p384::ecdsa::SigningKey,
     ark_key: RsaPssSigningKey<Sha384>,
+    ask_key: RsaPssSigningKey<Sha384>,
     other_key: RsaPssSigningKey<Sha384>,
     /// DER, leaf first: VCEK, ASK, ARK.
     pub chain: Vec<Vec<u8>>,
@@ -60,6 +68,20 @@ impl TestPki {
     /// A root set trusting only the unrelated root.
     pub fn other_roots(&self) -> SnpRoots {
         SnpRoots::from_der(std::slice::from_ref(&self.other_ark)).expect("test roots")
+    }
+
+    /// This PKI's chain with a VCEK re-issued for `hw_id`, or without the
+    /// `hwID` extension at all when it is `None` (as a VLEK certificate
+    /// is). `raw` chooses AMD's own encoding — the 64 bytes as the
+    /// extension value — over the DER `OCTET STRING` wrapping a mirror
+    /// might use; a verifier accepts both (RFC-0016).
+    pub fn chain_with_hw_id(&self, hw_id: Option<[u8; 64]>, raw: bool) -> Vec<Vec<u8>> {
+        let vcek = vcek_cert(
+            &self.ask_key,
+            self.vcek_key.verifying_key(),
+            hw_id.map(|hw_id| HwIdExtension { hw_id, raw }),
+        );
+        vec![vcek, self.chain[1].clone(), self.chain[2].clone()]
     }
 
     /// A CRL issued by this PKI's ARK revoking `serials` (RFC-0016 tests).
@@ -128,21 +150,15 @@ impl TestPki {
         .build_with_rng::<rsa::pss::Signature>(&mut OsRng)
         .expect("ask");
 
-        let vcek = CertificateBuilder::new(
-            Profile::Leaf {
-                issuer: name("CN=TEST-ASK,O=BDP Test PKI"),
-                enable_key_agreement: false,
-                enable_key_encipherment: false,
-            },
-            SerialNumber::from(3u32),
-            validity(),
-            name("CN=TEST-VCEK,O=BDP Test PKI"),
-            SubjectPublicKeyInfoOwned::from_key(*vcek_key.verifying_key()).expect("spki"),
+        // As AMD issues it: the chip id in the `hwID` extension.
+        let vcek = vcek_cert(
             &ask_key,
-        )
-        .expect("vcek builder")
-        .build_with_rng::<rsa::pss::Signature>(&mut OsRng)
-        .expect("vcek");
+            vcek_key.verifying_key(),
+            Some(HwIdExtension {
+                hw_id: TEST_HW_ID,
+                raw: true,
+            }),
+        );
 
         let other_key = rsa_key();
         let other_ark = CertificateBuilder::new(
@@ -160,12 +176,9 @@ impl TestPki {
         Self {
             vcek_key,
             ark_key,
+            ask_key,
             other_key,
-            chain: vec![
-                vcek.to_der().expect("der"),
-                ask.to_der().expect("der"),
-                ark.to_der().expect("der"),
-            ],
+            chain: vec![vcek, ask.to_der().expect("der"), ark.to_der().expect("der")],
             other_ark: other_ark.to_der().expect("der"),
         }
     }
@@ -186,7 +199,7 @@ pub fn unsigned_report(
     report.sig_algo = 1;
     report.report_data = report_data;
     report.measurement = measurement;
-    report.chip_id = [0x11; 64];
+    report.chip_id = TEST_HW_ID;
     report.reported_tcb.bootloader = 3;
     report.reported_tcb.snp = snp_svn;
     report.reported_tcb.microcode = 209;
@@ -195,6 +208,105 @@ pub fn unsigned_report(
     policy.set_debug_allowed(debug);
     policy.set_smt_allowed(true);
     report.policy = policy;
+    report
+}
+
+/// AMD's `hwID` extension of a VCEK certificate: the chip the key was
+/// issued for.
+struct HwIdExtension {
+    hw_id: [u8; 64],
+    /// Put the 64 bytes directly in the extension value, as AMD does.
+    /// Otherwise they are wrapped in a DER `OCTET STRING`.
+    raw: bool,
+}
+
+impl AssociatedOid for HwIdExtension {
+    const OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.3704.1.4");
+}
+
+impl Tagged for HwIdExtension {
+    fn tag(&self) -> Tag {
+        Tag::OctetString
+    }
+}
+
+impl EncodeValue for HwIdExtension {
+    fn value_len(&self) -> x509_cert::der::Result<Length> {
+        Length::try_from(self.hw_id.len())
+    }
+
+    fn encode_value(&self, writer: &mut impl Writer) -> x509_cert::der::Result<()> {
+        writer.write(&self.hw_id)
+    }
+}
+
+impl AsExtension for HwIdExtension {
+    fn critical(&self, _subject: &Name, _extensions: &[Extension]) -> bool {
+        false
+    }
+
+    fn to_extension(
+        &self,
+        _subject: &Name,
+        _extensions: &[Extension],
+    ) -> Result<Extension, x509_cert::der::Error> {
+        // `Encode` gives the OCTET STRING form; `raw` is the bare 64 bytes.
+        let value = if self.raw {
+            self.hw_id.to_vec()
+        } else {
+            self.to_der()?
+        };
+        Ok(Extension {
+            extn_id: Self::OID,
+            critical: false,
+            extn_value: OctetString::new(value)?,
+        })
+    }
+}
+
+/// A VCEK certificate for `vcek_public` signed by the ASK, carrying `hw_id`
+/// when one is given. DER.
+fn vcek_cert(
+    ask_key: &RsaPssSigningKey<Sha384>,
+    vcek_public: &p384::ecdsa::VerifyingKey,
+    hw_id: Option<HwIdExtension>,
+) -> Vec<u8> {
+    let mut builder = CertificateBuilder::new(
+        Profile::Leaf {
+            issuer: name("CN=TEST-ASK,O=BDP Test PKI"),
+            enable_key_agreement: false,
+            enable_key_encipherment: false,
+        },
+        SerialNumber::from(3u32),
+        validity(),
+        name("CN=TEST-VCEK,O=BDP Test PKI"),
+        SubjectPublicKeyInfoOwned::from_key(*vcek_public).expect("spki"),
+        ask_key,
+    )
+    .expect("vcek builder");
+    if let Some(hw_id) = hw_id {
+        builder.add_extension(&hw_id).expect("hwID extension");
+    }
+    builder
+        .build_with_rng::<rsa::pss::Signature>(&mut OsRng)
+        .expect("vcek")
+        .to_der()
+        .expect("der")
+}
+
+/// A version-3 report (CPUID fields present, Milan) whose `CHIP_ID` is all
+/// zero: what the firmware writes when the host set `MASK_CHIP_ID`.
+///
+/// A version-2 report cannot express this — the firmware identifies the
+/// CPU generation from the chip id there, so the `sev` codec refuses an
+/// all-zero one and such a report never parses.
+pub fn masked_chip_id_report(report_data: [u8; 64], measurement: [u8; 48]) -> SnpReport {
+    let mut report = unsigned_report(report_data, measurement, false, 21);
+    report.version = 3;
+    report.cpuid_fam_id = Some(0x19);
+    report.cpuid_mod_id = Some(0x01);
+    report.cpuid_step = Some(0x00);
+    report.chip_id = [0u8; 64];
     report
 }
 

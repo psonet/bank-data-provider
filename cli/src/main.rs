@@ -2114,7 +2114,24 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             .map(|(n, v)| format!("{n}={v}"))
                             .collect();
                         eprintln!("  Reported TCB:   {}", tcb.join(" "));
-                        eprintln!("  Chip id:        {}", hex::encode(summary.chip_id));
+                        // The chip id AMD certified (the VCEK's hwID) is the
+                        // one revocation is judged on; the report's own field
+                        // is zero when the host set MASK_CHIP_ID (RFC-0016).
+                        match summary.cert_chip_id {
+                            Some(hw_id) if hw_id == summary.chip_id => eprintln!(
+                                "  Chip id:        {} (VCEK hwID \u{2713})",
+                                hex::encode(hw_id)
+                            ),
+                            Some(hw_id) => eprintln!(
+                                "  Chip id:        {} (VCEK hwID; the report says {})",
+                                hex::encode(hw_id),
+                                hex::encode(summary.chip_id)
+                            ),
+                            None => eprintln!(
+                                "  Chip id:        {} (report only: the certificate carries no hwID)",
+                                hex::encode(summary.chip_id)
+                            ),
+                        }
                         match &summary.revocation {
                             RevocationFacts::Checked => {
                                 let stale = summary
