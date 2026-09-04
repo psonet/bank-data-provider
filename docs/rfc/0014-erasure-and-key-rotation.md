@@ -80,13 +80,30 @@ epoch.
 refuse to derive its KEK. Every record still wrapped under it becomes
 unreadable, with a distinct error naming the epoch; the re-wrap sweep
 deletes such records, and a full scan skips any it has not reached rather
-than failing. Retirement is one-way: the ledger refuses to reopen an epoch
-it records as retired, whatever the configuration says later, refuses a
-retirement of the current epoch, and warns when the retired epoch's sweep
-never completed (records will be lost, which is the point only if it was
+than failing.
+
+Retirement is **re-wrap-then-retire**: the one boot that retires an epoch
+that was ever open here keeps it open for its own process, derives its key
+once more, sweeps the records still sealed under it to the current epoch,
+and records the retirement only when that sweep is clean — otherwise the
+retirement waits for the next boot. A rolling restart can leave an
+instance sealing under the old epoch after another instance's sweep
+completed, and those records are live; erasing them because the ledger
+said "swept" would lose data nobody asked to erase. What an old-epoch
+instance writes *after* the retiring boot's sweep is the residual: it is
+under a retired epoch and the next sweep deletes it. Retiring an epoch
+that was never open here (a fresh deployment configured at a later epoch)
+is a recorded no-op, so such a deployment boots.
+
+Retirement is one-way: the ledger refuses to reopen an epoch it records as
+retired, whatever the configuration says later, refuses a retirement of
+the current epoch, and warns when the retired epoch's sweep never
+completed (records will be lost, which is the point only if it was
 meant). Sweeps on several instances cooperate: a record another instance
-already moved counts as re-wrapped, so the ledger still records the
-completed sweep.
+already moved counts as re-wrapped and one deleted under the sweep counts
+as done, so the ledger still records the completed sweep. The sweep runs
+only while the ledger's `rewrapped_through` is below the current epoch or
+a retirement is pending; otherwise a boot scans nothing.
 
 **What retiring an epoch does and does not prove.** The KEK is a function
 of the enclave seed and the epoch; the material to re-derive it exists as

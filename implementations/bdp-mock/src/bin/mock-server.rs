@@ -296,11 +296,25 @@ async fn run_server<CS, SS, SSS, HS>(
             .filter(|e| !se.retired_epochs.contains(e))
             .map(|e| (e, derive(e)))
             .collect();
+        // RFC-0014 re-wrap-then-retire: the boot that retires an epoch
+        // derives its key once more, so records a straggler left under it
+        // are moved to the current epoch before the retirement is
+        // recorded. Every later boot leaves it alone.
+        let deriver = {
+            let enclave = Arc::clone(&enclave);
+            Arc::new(move |epoch: u32| {
+                enclave
+                    .derive_key(&store_kek_label(epoch))
+                    .ok()
+                    .map(StoreKek::new)
+            })
+        };
         let activation = envelope
             .activate(EpochPlan {
                 current: se.epoch,
                 keks,
                 retired: se.retired_epochs.clone(),
+                deriver: Some(deriver),
             })
             .await
             .expect("Failed to activate the store envelope epoch (tee.store_envelope)");
@@ -309,6 +323,7 @@ async fn run_server<CS, SS, SSS, HS>(
             epoch = activation.current_epoch,
             open_epochs = ?activation.open_epochs,
             retired_epochs = ?activation.retired_epochs,
+            retiring_epochs = ?activation.retiring_epochs,
             previous_epoch = activation.previous_epoch,
             sweeping = activation.sweeping,
             accept_plaintext = se.accept_plaintext,

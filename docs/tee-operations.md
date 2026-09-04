@@ -751,19 +751,50 @@ every consent record is sealed under the current epoch; earlier epochs may be re
 ```
 
 A sweep that reports `conflicts` or `unreadable` runs again at the next
-boot. Once the ledger has recorded the sweep, **retire** the old epoch:
+boot.
+
+**Restart order.** The rotation is safe only when every instance runs the
+new epoch:
+
+1. Raise `epoch` and restart **every** instance, one at a time.
+2. Confirm each one reports the new epoch on the
+   `Consent store envelope enabled` line (`epoch=2 open_epochs=[1, 2]`).
+   An instance still on epoch 1 keeps sealing new writes under epoch 1,
+   whatever the others have recorded.
+3. Only then add the epoch to `retired_epochs` and restart every instance
+   again.
 
 ```hocon
 tee.store_envelope { epoch = 2, retired_epochs = [1] }
 ```
 
-From then on no instance derives epoch 1's key; a record still sealed under
-it fails with `record sealed under retired epoch 1: erased by key
-retirement`. Retiring an epoch whose sweep never completed is allowed and
-logged as a warning, because that is how a whole epoch's records are
-erased on purpose (design G8). The ledger recognises retired epochs by the
-key ids it recorded while they were open, so retirement never derives the
-key it retires.
+The boot that retires an epoch does **not** erase it on the spot. It keeps
+epoch 1 open for its own process, sweeps once more — moving every record
+still sealed under it to epoch 2, whoever wrote it and whenever — and
+records the retirement in the ledger only when that sweep comes back clean
+(`epochs retired after re-wrapping the records still sealed under them
+epochs=[1]`). If the sweep leaves records behind, the retirement is
+deferred to the next boot rather than erasing them. From the next boot on
+no instance derives epoch 1's key; a record still sealed under it fails
+with `record sealed under retired epoch 1: erased by key retirement` and
+the sweep deletes it.
+
+**The straggler residual.** An instance still running the old epoch after
+the sweep keeps sealing under it. Records it wrote before the retiring
+boot's sweep are re-wrapped by that sweep; anything it writes *after* that
+sweep is under a retired epoch, and the next boot's sweep deletes it. That
+window is why step 2 exists: retire only once every instance reports the
+new epoch.
+
+Retiring an epoch that was **never open** on this deployment (a fresh
+store configured as `epoch = 2, retired_epochs = [1]`) is a recorded
+no-op: nothing can be sealed under it, so the deployment boots and the
+ledger remembers the retirement. Retiring an epoch whose sweep never
+completed is allowed and logged as a warning, because that is how a whole
+epoch's records are erased on purpose (design G8). Apart from the one boot
+that performs the retirement, the ledger recognises retired epochs by the
+key ids it recorded while they were open, so no later boot derives the key
+it retired.
 
 What this does and does not prove: the KEK is derived from the enclave
 seed and the epoch, so the material to re-derive it exists as long as the
@@ -780,7 +811,41 @@ definition; the re-wrap sweep **deletes** them so they stop occupying the
 namespace, and full scans (`find_by`, the retention janitor) skip any it
 has not reached yet instead of failing. When several instances sweep at
 once, a record another instance already moved to the current epoch counts
-as re-wrapped, so the sweep still completes and the ledger records it.
+as re-wrapped and one deleted under the sweep counts as done, so the sweep
+still completes and the ledger records it. The sweep only runs while the
+ledger's `rewrapped_through` is below the current epoch or a retirement is
+pending; a deployment that has finished both does not scan its namespaces
+at boot.
+
+**Recovering a wedged `store_meta` ledger.** The ledger is one record,
+key `envelope` in the `store_meta` namespace, holding `current_epoch`,
+`retired_epochs`, `rewrapped_through` and one `kek_id` per epoch that was
+ever open. It is the only state that outranks the configuration, so a
+boot refused with `store envelope epoch: …` is answered here:
+
+| Boot refusal | What it means | What to do |
+|---|---|---|
+| `configured epoch N is below the recorded epoch M: a rollback` | the config was rolled back, or the store is from a later deployment | set `epoch = M`; only edit the ledger if the store really is the older one |
+| `epoch N is recorded as retired and cannot be reopened` | `epoch`/`retired_epochs` name a retired epoch as open | keep N in `retired_epochs`; its records are erased and will not come back |
+| `epoch N derives a different key than recorded` | this enclave identity is not the one that wrote the store | restore the enclave identity (section 3); do **not** edit the ledger, the records would still be unreadable |
+| `the epoch ledger changed concurrently; another instance is rotating, retry` | two instances reconciled at once | restart the instance |
+
+Editing the ledger is a last resort and only with every instance stopped:
+read the record, change the one field, write it back, restart one instance
+and check the `Consent store envelope enabled` line before starting the
+rest. Removing an epoch from `retired_epochs` does not un-erase anything
+unless that epoch's key is still derivable and its records were never
+deleted by a sweep.
+
+**A consent that is still in use reads `record sealed under retired epoch
+N`.** The record was written under an epoch that has since been retired —
+a straggler write, or a retirement forced before the sweep finished. The
+ciphertext cannot be opened: no instance derives that key, and the next
+sweep deletes the row. The consent is gone as far as the store is
+concerned; delete it (`DeleteConsent`, which cascades to its snapshots,
+tree states and sync heads) and have the user re-consent. Do not put the
+epoch back in the open set to "rescue" it: that would reopen an erased
+epoch for the whole deployment, and RFC-0014's erasure guarantee with it.
 
 ### 6.5 Retention
 
@@ -1301,11 +1366,15 @@ commitment {
 | Store envelope on | `Consent store envelope enabled (RFC-0010)` with `kek_id` |
 | Store envelope off | `tee.store_envelope.enabled = false: consent records (provider tokens) are written in PLAINTEXT` |
 | Legacy record read | `read a pre-envelope plaintext record; it is re-sealed on its next write` |
-| Envelope epochs | `Consent store envelope enabled (RFC-0010, RFC-0014) … epoch=2 open_epochs=[1, 2] retired_epochs=[] previous_epoch=1 sweeping=true` |
+| Envelope epochs | `Consent store envelope enabled (RFC-0010, RFC-0014) … epoch=2 open_epochs=[1, 2] retired_epochs=[] retiring_epochs=[] previous_epoch=1 sweeping=true` |
 | Re-wrap sweep | `store envelope re-wrap sweep report=RewrapReport { … }`, then `every consent record is sealed under the current epoch; earlier epochs may be retired` |
+| Epoch retired | `epochs retired after re-wrapping the records still sealed under them epochs=[1]`; deferred instead: `retirement deferred: the sweep left records behind…` |
+| Retired records skipped | `skipped records sealed under a retired epoch (erased; the sweep deletes them) retired=…` (a scan; the sweep deletes them) |
 | Epoch rollback (startup failure) | `configured epoch 1 is below the recorded epoch 2: a rollback; restore tee.store_envelope.epoch` |
 | Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
+| Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
+| Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
 | Committee pinned | `Deduplication committee pinned (RFC-0015) committee=… epochs=[…] fs_committee=…` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |
