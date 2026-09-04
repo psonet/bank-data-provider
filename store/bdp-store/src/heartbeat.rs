@@ -377,10 +377,16 @@ mod tests {
         }
     }
 
+    /// The loop must never quarantine on a store error, however many come
+    /// in a row: quarantine is for a conflicting write (a clone, a rolled
+    /// back store), not for an unreachable store. The count is deliberately
+    /// far above any threshold a "give up eventually" loop would use — an
+    /// implementation that quarantines after N consecutive errors fails
+    /// here for every N below the injected count.
     #[tokio::test(start_paused = true)]
     async fn test_run_retries_transient_errors_without_quarantining() {
         let backend = InMemoryBackend::open(&[NamespaceConfig::new("instances")]);
-        let failures = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(4));
+        let failures = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(12));
         let store = FlakyStore {
             inner: backend.namespace("instances"),
             remaining_failures: std::sync::Arc::clone(&failures),
@@ -393,8 +399,9 @@ mod tests {
 
         // With time paused, tokio auto-advances the clock to the next
         // timer deadline once every task is parked on one — this walks
-        // through the exponential backoff (1s, 2s, 4s, 8s, capped at
-        // `interval`) across the four injected failures almost instantly.
+        // through the exponential backoff (2s, 4s, 8s, 16s, then the
+        // 30 s interval) across the twelve injected failures almost
+        // instantly.
         tokio::time::sleep(Duration::from_secs(600)).await;
 
         assert_eq!(
@@ -404,7 +411,19 @@ mod tests {
         );
         assert!(
             !q.is_quarantined(),
-            "retried transient I/O failures must not quarantine the instance"
+            "retried transient I/O failures must not quarantine the instance, however many \
+             come in a row"
+        );
+        // And the loop is beating again on the other side of them.
+        let beats = backend
+            .namespace("instances")
+            .list_all()
+            .await
+            .expect("list")
+            .len();
+        assert_eq!(
+            beats, 1,
+            "the heartbeat wrote its record once the store came back"
         );
         handle.abort();
     }

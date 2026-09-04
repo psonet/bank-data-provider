@@ -30,3 +30,10 @@ runs:
     - name: cargo test (SQL integration, testcontainers)
       shell: bash
       run: cargo test -p bdp-kv-store-sql --features test-integration --no-fail-fast
+
+    # Optional features are not part of `--workspace`: without this the
+    # blst backend of the Verkle commitment (subgroup checks included) is
+    # never compiled, let alone tested.
+    - name: cargo test (blst backend)
+      shell: bash
+      run: cargo test -p bdp-sync-commitment-verkle --features blst

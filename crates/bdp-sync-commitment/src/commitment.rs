@@ -638,6 +638,20 @@ mod tests {
     use bdp_core::integration::transaction::{Transaction, TransactionStatus};
     use bdp_core::integration::types::{Currency, Money};
 
+    /// AR-2: an invalid `commitment.sync_lease_secs` stops the boot rather
+    /// than silently disabling the per-account serialization of syncs.
+    #[test]
+    #[should_panic(expected = "sync_lease_secs must be at least 1")]
+    fn test_a_zero_sync_lease_is_refused_at_startup() {
+        let _ = lease_from_secs(0);
+    }
+
+    #[test]
+    fn test_a_nonzero_sync_lease_is_the_configured_duration() {
+        assert_eq!(lease_from_secs(1), Duration::from_secs(1));
+        assert_eq!(lease_from_secs(300), Duration::from_secs(300));
+    }
+
     fn tx(id: &str, content: u8) -> Transaction {
         let mut t = Transaction::new(
             id.to_string(),

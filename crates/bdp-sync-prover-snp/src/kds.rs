@@ -527,6 +527,8 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     const REPORT_HEX: &str =
         include_str!("../../bdp-sync-validator/tests/fixtures/amd/report_milan.hex");
@@ -690,6 +692,60 @@ mod tests {
             }
         });
         base
+    }
+
+    /// A stand-in that answers every request with `bytes` of body, with or
+    /// without a `Content-Length`, and counts the requests it served.
+    fn serve_oversized(bytes: usize, content_length: bool) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&served);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = vec![b'A'; bytes];
+                if content_length {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                } else {
+                    // No length: the body ends when the connection does.
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                }
+                let _ = stream.write_all(&body);
+            }
+        });
+        (base, served)
+    }
+
+    /// A KDS (or anything on the path) that answers with a body past the
+    /// cap is refused, whether or not it declares a `Content-Length`, and
+    /// the refusal is permanent: the client does not retry it.
+    #[test]
+    fn test_an_oversized_body_is_refused_and_not_retried() {
+        for content_length in [true, false] {
+            let (base, served) = serve_oversized(MAX_KDS_BODY + 1024, content_length);
+            let client = KdsClient::new(config(&base, "Milan"));
+            let err = client
+                .get(&format!("{base}/vcek/v1/Milan/cert_chain"))
+                .unwrap_err();
+            assert!(
+                matches!(&err, SnpError::Kds(m) if m.contains("limit")),
+                "content_length={content_length}: {err}"
+            );
+            assert_eq!(
+                served.load(Ordering::SeqCst),
+                1,
+                "an oversized body is permanent, not a transient failure to retry \
+                 (content_length={content_length})"
+            );
+        }
     }
 
     #[test]
