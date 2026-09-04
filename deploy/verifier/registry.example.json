@@ -24,5 +24,14 @@
   "local_attestation_keys": [],
   "release_signers": [
     { "public_key": "0000000000000000000000000000000000000000000000000000000000000000", "label": "replace with the devlab release signing key (cli release keygen); measurements then count only from fragments it signed" }
+  ],
+  "fs_committees": [
+    {
+      "id": "replace with the deduplication committee's id, byte for byte as the deployment configures it",
+      "handle_dst": "BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_",
+      "group_keys": {
+        "1": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
   ]
 }

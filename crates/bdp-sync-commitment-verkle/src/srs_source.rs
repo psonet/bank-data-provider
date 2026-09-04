@@ -28,7 +28,9 @@ use ark_serialize::CanonicalDeserialize;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::kzg::{embedded_dev_srs, install_bls12_381_srs, KzgSrs, SrsError, NODE_WIDTH};
+use crate::kzg::{
+    embedded_dev_srs, install_bls12_381_srs, install_embedded_dev_srs, KzgSrs, SrsError, NODE_WIDTH,
+};
 
 // ── SrsFormat / SrsSpec ──────────────────────────────────────────────────
 
@@ -130,6 +132,11 @@ pub fn parse_srs(bytes: &[u8], format: SrsFormat) -> Result<KzgSrs<Bls12_381>, S
 
 /// Fetch the bytes at `source` (`file://`, a bare path, or with the
 /// `fetch` feature `http(s)://`).
+///
+/// There is no retry, no size cap and — for `http(s)://` — only reqwest's
+/// default timeout: this runs once at startup, the bytes are pinned by
+/// SHA-256 before they are parsed, and a source that does not answer is a
+/// startup failure the operator sees.
 pub async fn fetch_source_bytes(source: &str) -> Result<Vec<u8>, SrsError> {
     let err = |reason: String| SrsError::Source {
         location: source.to_string(),
@@ -162,6 +169,12 @@ pub async fn fetch_source_bytes(source: &str) -> Result<Vec<u8>, SrsError> {
 }
 
 /// Fetch, pin-check and parse the SRS a spec names. Does not install it.
+///
+/// For `embedded-dev` the compiled-in SRS is returned without touching
+/// `source` or `sha256`. For the other formats `sha256` is mandatory and
+/// checked over the raw fetched bytes before parsing; the parsed setup
+/// must then pass [`KzgSrs::is_consistent`] (standard generators, shared
+/// `τ`).
 pub async fn load_srs(spec: &SrsSpec) -> Result<KzgSrs<Bls12_381>, SrsError> {
     if spec.format == SrsFormat::EmbeddedDev {
         return Ok(embedded_dev_srs());
@@ -192,9 +205,17 @@ pub async fn load_srs(spec: &SrsSpec) -> Result<KzgSrs<Bls12_381>, SrsError> {
 
 /// Load and install the SRS for this process; returns its digest for the
 /// runtime manifest.
+///
+/// The SRS is process-global and can be installed once (`AlreadyInstalled`
+/// otherwise), so call this before anything touches the tree. Choosing
+/// `embedded-dev` records the choice explicitly (see
+/// [`install_embedded_dev_srs`]) so verifiers in this process may run.
 pub async fn install_srs_from_spec(spec: &SrsSpec) -> Result<[u8; 32], SrsError> {
-    let srs = load_srs(spec).await?;
-    let digest = install_bls12_381_srs(srs)?;
+    let digest = if spec.format == SrsFormat::EmbeddedDev {
+        install_embedded_dev_srs()?
+    } else {
+        install_bls12_381_srs(load_srs(spec).await?)?
+    };
     if spec.format == SrsFormat::EmbeddedDev {
         tracing::warn!(
             srs_digest = %hex_lower(&digest),

@@ -274,8 +274,8 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    the VMM launches with, and it prints the digest the PSP will produce.
    This is the right way to update members' allow-lists ahead of a
    rollout and to publish an expected measurement alongside a release
-   (design §9.1 reproducible builds; the CI step that does so is not
-   written yet).
+   (design §9.1 reproducible builds; section 2.4 is the CI step that does
+   so).
 
    ```sh
    # Measured direct boot on QEMU, 4 vCPUs, Milan hosts:
@@ -299,9 +299,10 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    ```
 
    The result is only as good as the inputs: a different vCPU count, CPU
-   model, VMM, OVMF build or command line gives a different digest, and the
-   value must be compared with what a booted instance actually reports
-   (method 1) at least once per image.
+   model, VMM, OVMF build, command line or guest feature set
+   (`--guest-features`, the VMSA `SEV_FEATURES`; `0x1` = SNPActive only)
+   gives a different digest, and the value must be compared with what a
+   booted instance actually reports (method 1) at least once per image.
 3. **From the registration.** `cli attester show` lists the measurements
    the attester certified; if the deployment is registered, that set and
    the allow-list should agree.
@@ -319,9 +320,12 @@ only when the crate version does.
 
 Each release publishes `attestation-registry-<version>.json` (RFC-0013): the
 launch measurements of the **reference guest profile** in
-`deploy/snp/reference-guest.json` (Ubuntu's `OVMF.amdsev.fd`, `qemu`, the
-listed vCPU counts and CPU types; the label of every entry names the
-version, the profile entry and the SHA-256 of the OVMF that was measured)
+`deploy/snp/reference-guest.json` (Ubuntu's `OVMF.amdsev.fd`, `qemu`,
+`guest_features = 0x1`, the listed vCPU counts and CPU types; the label
+of every entry names the version, the profile entry, the guest features
+and the SHA-256 of the OVMF that was measured; the profile also records
+the `ovmf` package build and the archive URL so the OVMF can be fetched
+after Ubuntu drops the build)
 and the SHA-256 of every release binary. It is a verifier-registry
 fragment (section 5.1): a verifier passes it next to its own policy, an
 operator launching the reference profile lands on one of its
@@ -412,6 +416,20 @@ Install it: copy `registration.hex` to the hosts, set
 certify the running enclave, startup fails with the exact mismatch
 (`enclave key`, `measurement`, or `rm_digest`), which is the intended
 protection against serving under a stale certificate (threat A7).
+
+**When to re-sign.** Anything the runtime manifest carries changes
+`rm_digest` and needs a new registration:
+
+- a new binary (a new measurement);
+- provider, upstream URL, provider environment, bank identifier scheme or
+  credential id;
+- the SRS the proofs are made under (section 7.3);
+- the peer allow-list of an SNP deployment (section 2.2);
+- the **deduplication committee key set** — its id, its `handle_dst`, or
+  any epoch key added or removed (section 9.1).
+
+Inert settings — bind addresses, store connection, timings, log level —
+are not in the manifest and change nothing here.
 
 ### 4.3 SNP deployments
 
@@ -540,8 +558,9 @@ design §10.2.
 ### 5.1 The verifier registry
 
 The policy inputs of the steps above (trusted attesters, accepted
-measurements, TCB floors, accepted SRS digests, the production switch)
-are one reviewed JSON document rather than a set of flags (RFC-0013):
+measurements, TCB floors, accepted SRS digests, the deduplication
+committees, the production switch) are one reviewed JSON document rather
+than a set of flags (RFC-0013):
 
 ```json
 {
@@ -551,13 +570,35 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ],
+  "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
   "upstream_pins": { "teller": [ "4f8b…" ] },
   "release_signers": [ { "public_key": "5f9c…", "label": "devlab release key" } ],
   "amd_crls": [ "-----BEGIN X509 CRL-----…" ],
   "revoked_chip_ids": [],
-  "local_attestation_keys": []
+  "local_attestation_keys": [],
+  "fs_committees": [
+    { "id": "psonet-fs-mainnet",
+      "handle_dst": "BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_",
+      "group_keys": { "1": "8f2c…" } }
+  ]
 }
 ```
+
+| Field | What it decides |
+|-------|-----------------|
+| `require_production` | Apply the production attestation and source policies (same as `--require-production`). |
+| `attesters` | Whose registration of an enclave key is accepted (section 4.4). |
+| `measurements` | Which launch measurements are accepted; 48 bytes for SNP, 32 for the local profile. |
+| `tcb_floors` | Minimum version per TCB component (`bootloader`, `tee`, `snp`, `microcode`). |
+| `srs_digests` | Which KZG SRS the proofs may be made under (section 7). |
+| `binaries` | Release binary digests; informational (section 2.4). |
+| `fs_committees` | Which deduplication committees are trusted (RFC-0015): the `id` and `handle_dst` are what the deployment configures, `group_keys` its threshold key (96 bytes, hex) per signing epoch. The verifier hashes the three exactly as the enclave does and compares the result with the manifest's `fs_committee`, so it learns **which** committee a deployment seals against; the keys then verify `settle_sig`. Under `require_production` a stream whose pin matches no entry here is rejected (`committee pin … is not a committee this verifier trusts`), so a production registry must name its committee. |
+| `upstream_pins` | Per provider, the SHA-256 of the DER CA certificates a deployment may pin its upstream to (section 10). |
+| `release_signers` | Ed25519 keys whose signature a release fragment must carry for its measurements and binaries to count. |
+| `amd_crls` | AMD certificate revocation lists consulted under the chain's ARK (section 10). |
+| `revoked_chip_ids` | Chip ids this verifier no longer trusts (section 10). |
+| `local_attestation_keys` | Local-profile signing keys accepted (section 10). |
+
 
 `amd_crls`, `revoked_chip_ids` and `local_attestation_keys` are the
 revocation and trust-root inputs of section 10 (RFC-0016).
@@ -732,17 +773,32 @@ on every instance of the deployment, not by destroying key material; the
 setting is not in the runtime manifest, so a verifier cannot see it on the
 wire. The design's threshold variant would make it a destruction.
 
+A record sealed under a retired epoch **reads as absent**: `GetConsent`
+answers `NOT_FOUND` and the store logs
+`record sealed under a retired epoch: reading it as absent` with the
+epoch. That is what retirement means (the data is erased by derivation
+refusal); a consent that was still in use when its epoch was retired must
+be re-initialized.
+
 ### 6.5 Retention
 
 Consents that can no longer produce data are deleted by a janitor
 (`consent.retention`, RFC-0014): `Revoked`, `Expired` and `Error` consents
-`terminal_days` (default 30) after their last update, and consents never
-authorized `pending_hours` (default 24) after creation. Deletion goes
-through the same path as `DeleteConsent`: the provider is told, and the
-consent's snapshots, tree states and sync heads are erased with the record
+`terminal_days` (default 30) after their last update, and consents still
+awaiting authorization `pending_hours` (default 24) after their last
+update. The pending window restarts when `RecoverConsent` moves a consent
+back into the pending state, so a user re-authorizing an old consent is
+not swept mid-flow. Deletion goes through the same path as
+`DeleteConsent`: the provider is told, and the consent's snapshots, tree
+states and sync heads are erased with the record
 (`Consent sync state erased snapshots=… sync_states=… sync_heads=…`).
 Authorized consents are never touched. `enabled = false` turns the janitor
 off; `DeleteConsent` still cascades.
+
+Erasure refuses while a sync holds one of the consent's account leases
+(section 8.1): `DeleteConsent` answers `ABORTED … retry in Ns`, and the
+janitor logs `Retention could not delete consent` and retries on its next
+sweep.
 
 ### 6.6 What losing the key means
 
@@ -817,19 +873,38 @@ Then pin it:
 ```hocon
 commitment {
   srs {
-    source = "s3://…/trusted_setup_4096.json"   # or file:///etc/bdp/…, or the GitHub URL
+    source = "file:///etc/bdp/trusted_setup_4096.json"   # or a bare path, or an http(s) URL
     format = "ethereum-kzg-json"
     sha256 = "f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f"
   }
 }
 ```
 
-At startup the binary fetches the bytes, checks the pin (`SRS pin
-mismatch` is a startup failure), checks `e(τ·G₁, G₂) = e(G₁, τ·G₂)`,
-derives the tree's Lagrange basis and logs
-`KZG SRS installed from pinned source` with the `srs_digest`. Leaving the section out keeps the
-embedded development SRS and logs a warning; the mock provider runs that
-way. (The Aztec Ignition transcript is over BN254, not the production
+At startup the binary fetches the bytes (`file://`, a bare path or
+`http(s)://`; one attempt, no size cap — the pin is checked before
+anything is parsed), checks the pin (`SRS pin mismatch` is a startup
+failure), checks that the setup is built on the standard generators and
+that `e(τ·G₁, G₂) = e(G₁, τ·G₂)`, derives the tree's Lagrange basis and
+logs `KZG SRS installed from pinned source` with the `srs_digest`. The
+generator check matters: the RFC-0011 extension offset `H` is hashed to
+the curve independently of the setup, and its nothing-up-my-sleeve
+property assumes the basis is built on `G₁`; a setup on `s·G₁` for a
+known `s` would pass the pairing check and make `H` a known polynomial.
+Leaving the section out keeps the embedded development SRS and logs a
+warning; the mock provider runs that way.
+
+The `srs_digest` covers the canonical bytes **including the Lagrange
+basis this release derives** from the ceremony's monomial points, so it
+identifies the setup *as this code uses it*: the Ethereum ceremony
+setup's digest is
+
+```text
+21395a905fe4ee9f089b2330d5198e159e436164452f64be195d93f80468ff47
+```
+
+(pinned by `crates/bdp-sync-commitment-verkle/tests/ceremony_srs.rs`,
+which fails if the derivation changes). This is the value to put in
+`accepted_srs_digests` and to compare with `SRS disclosed`. (The Aztec Ignition transcript is over BN254, not the production
 curve; it is not usable here.)
 
 ### 7.2 Verifying proofs with the CLI
@@ -847,8 +922,8 @@ cli transaction load … \
   Root:           8f…
   Prev root:      a3…
   Transactions:   42
-  SRS loaded:     61c0…
-  SRS disclosed:  61c0… (matches) ✓
+  SRS loaded:     2139…
+  SRS disclosed:  2139… (matches) ✓
   Proofs:         42/42 verified against the root ✓
 ```
 
@@ -887,9 +962,20 @@ the same account at once. A client that hits a live lease gets
 ABORTED: a sync of consent … account … is in progress; retry in 118s
 ```
 
-and retries. Only a crashed sync leaves a lease behind; it is taken over
-after `commitment.sync_lease_secs` (default 120). Distinct accounts never
-wait for each other, and nothing serializes across consents.
+and retries. A sync that ends early — the instance crashed, or the client
+abandoned the stream — leaves its lease behind; it is taken over after
+`commitment.sync_lease_secs` (default 120). While a sync streams, it
+renews the lease page by page, so a slow reader holds its account for the
+whole stream. Distinct accounts never wait for each other, and nothing
+serializes across consents.
+
+A lease whose `expires_at` lies more than `sync_lease_secs` ahead of the
+reader's clock is treated as stale (no instance of the deployment grants
+a longer one), so a guest whose clock ran ahead cannot lock an account
+for everyone. If an account is nevertheless stuck behind a lease, delete
+its `sync_heads` row (`<consent_id>:<account_id>`; the next sync
+re-creates it at the same `sequence`, which the stream then reports as
+a fresh head — consumers holding a newer root see the fork).
 
 ### 8.2 What consumers see
 
@@ -922,9 +1008,10 @@ FAILED_PRECONDITION: sync head of consent … regressed: this enclave advanced i
 and the instance's heartbeat (8.4) quarantines it as soon as it notices
 its own record is gone. The rule is the design's (§7.6): a restored-behind
 instance stops rather than re-emitting successors of roots that already
-have them. To recover, restart the instances after the restore; a fresh
-process has no memory of the higher sequence and continues from the
-restored heads. Consumers holding a newer `(sequence, root)` than the
+have them. To recover, restart **every** instance after the restore; a
+fresh process has no memory of the higher sequence and continues from
+the restored heads, while one that was not restarted keeps refusing every
+account it had advanced past the restored head, for as long as it runs. Consumers holding a newer `(sequence, root)` than the
 restored deployment will reject its next commitment as not following
 theirs; that is the intended signal that a rollback happened.
 
@@ -945,6 +1032,22 @@ quarantined …`, keeps its identity, and keeps serving its key to peers.
 Stop one of the two (the older one, if you can tell) and restart the
 other; a restart draws a new instance id. `tee.heartbeat_secs = 0`
 disables the check for a single-instance development setup.
+
+### 8.5 What the mechanism relies on
+
+- **Guest and store restored separately.** The heartbeat and the
+  in-process sequence mark catch a store rolled back under a running
+  guest and a guest cloned against a live store. A *consistent* snapshot
+  of guest and store restored together is invisible to both: the guest's
+  record and its mark were restored with it. Consumers still see the
+  fork (8.2); the deployment does not. The design calls this the bounded
+  residual (§7.6).
+- **Clocks.** `expires_at` is compared across instances, so their clocks
+  must agree to within `sync_lease_secs`. Under SNP the host controls
+  guest time; the stale-lease rule above bounds what a skewed clock can
+  do, it does not remove the dependency.
+- **Restarts after a restore.** Every instance must restart (8.3); one
+  forgotten instance stays broken for the accounts it had advanced.
 
 ---
 
@@ -979,6 +1082,13 @@ fingerprint {
 }
 ```
 
+`id`, `group_keys` and `handle_dst` must be the committee's published
+values **byte for byte**: `id` and the tag are hashed into the pin a
+verifier matches against its own registry (section 5.1), and a handle
+signed under a different tag does not verify at all. `handle_dst` is
+optional and defaults to the value shown; an empty or non-ASCII tag is a
+startup failure (RFC 9380 forbids an empty domain separation tag).
+
 The committee is **pinned in the runtime manifest** (`fs_committee`,
 schema 4): the boot log prints `Deduplication committee pinned (RFC-0015)
 committee=… epochs=[…] fs_committee=…`, every stream discloses it, and
@@ -990,23 +1100,72 @@ mismatch is a startup failure.
 
 ### 9.2 What a verifier does
 
-Consumers and the CLI verify every seal under the stream's enclave key
-with the committee key from the verifier registry (`fs_group_keys` by
-epoch, RFC-0013), the manifest digest they recompute, and the commitment's
-root and sequence:
+First it decides **which committee** the deployment sealed against. The
+manifest discloses `fs_committee`, and the verifier recomputes that hash
+from each `fs_committees` entry of its registry (section 5.1) — the id,
+the tag and the epoch keys, in the enclave's byte order. The manifest
+block names the match:
+
+```text
+    committee:      psonet-fs-mainnet (pin 3f9a1c…)
+```
+
+or says `pin 3f9a1c… is not in the registry (fs_committees)`, which under
+`--require-production` rejects the stream: an unrecognised pin is not
+evidence of anything.
+
+Every seal is then verified under the stream's enclave key with the key
+that committee holds for the seal's `fs_epoch`, the manifest digest the
+verifier recomputes, and the commitment's root and sequence:
 
 ```text
   Seals:          2/2 verified under the enclave key ✓
 ```
 
-`epoch N not in the registry (fs_group_keys): not verifiable` means the
-registry lacks that epoch's key; with `--require-production` that is a
-rejection. L2 verifies the same signature with the committee key from its
-own registry and the `rm_digest` of the registration the submitter names,
-spends `context` and `seal_id` once, and checks the posting window; the
-transaction itself is signed with the attester key.
+`no key for epoch N in the pinned committee (registry fs_committees)`
+means the trusted committee has no key for that epoch; the seal is
+counted as not verifiable and the summary line reads
+`1/2 verified under the enclave key ? (1 not verifiable)`. The tick is
+only for a stream whose every seal verified, `✗` means one failed, and
+with `--require-production` anything but the tick is a rejection. Keys from another committee are never tried: the enclave bound
+the key it verified the handle against into `settle_sig`, so a seal
+"verified" with a key the deployment never pinned would say nothing about
+deduplication. L2 verifies the same signature with the committee key from
+its own registry and the `rm_digest` of the registration the submitter
+names, spends `context` and `seal_id` once, and checks the posting window;
+the transaction itself is signed with the attester key.
 
-### 9.3 Until the committee serves seals
+### 9.3 Rotating or retiring a committee key
+
+`group_keys` is a set, not a schedule: **any key in it is accepted for any
+`fs_epoch` a committee response names**, and there is no validity window
+or expiry. A key stays usable exactly as long as it is configured, so
+retiring one means removing it from `fingerprint.committee.group_keys`.
+
+Because every key is hashed into `fs_committee`, adding or removing one
+**changes the pin, hence `rm_digest`**. The sequence for a compromised or
+superseded key:
+
+1. Remove the key from `group_keys` (adding the successor epoch's key in
+   the same change, if there is one) and restart the instances. The boot
+   log prints the new `fs_committee=…`.
+2. The installed registration no longer certifies this manifest, so
+   startup refuses it: re-sign with `cli attester sign` for the new digest
+   and install it (section 4.2).
+3. Tell verifiers. Their registries carry the same three inputs
+   (`fs_committees[].id`, `handle_dst`, `group_keys`, section 5.1), so a
+   registry that still lists the retired key computes the old pin and
+   rejects the stream under `--require-production` (`committee pin … is not
+   a committee this verifier trusts`). Publishing the new key set is part
+   of the rotation, not a follow-up.
+
+Seals already made under the retired key keep verifying for anyone whose
+registry still holds it, which is why a verifier of historical streams
+keeps the old committee entry alongside the new one — two entries, two
+pins, both trusted. There is no way to invalidate a signature the enclave
+already made.
+
+### 9.4 Until the committee serves seals
 
 Every sync logs once `the deduplication committee does not serve seals
 yet: syncs complete without a settlement certificate`, and `seals` is
@@ -1140,12 +1299,20 @@ puts real digests there.
 
 
 - **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
-  table in the extended report (AWS, some GCP images) are covered by the
-  KDS fallback (`tee.snp.kds`, RFC-0013): the guest fetches the chain for
-  its own chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's
-  roots before starting. The guest therefore needs egress to the KDS (or a
-  mirror named in `base_url`) on such hosts; firmware older than report
-  version 3 does not state the product, so set `tee.snp.kds.product` there.
+  table in the extended report are covered by the KDS fallback
+  (`tee.snp.kds`, RFC-0013) **only when the report is VCEK-signed and
+  the chip id is not masked**: the guest fetches the chain for its own
+  chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's roots
+  before starting. What the fallback cannot do, and refuses by name at
+  boot: a VLEK-signed report (`KEY_INFO.SIGNING_KEY = 1` — AWS's model;
+  the host must provision the VLEK table, which this stack does not
+  verify) and a report whose `CHIP_ID` is all zeros (`MASK_CHIP_ID` set
+  on the host). The guest needs egress to the KDS (or a mirror named in
+  `base_url`) on table-less hosts, **and a CA bundle** (`ca-certificates`
+  in the image): the fetch trusts the platform store, and a scratch image
+  without one fails with `GET …: error sending request`. Firmware older
+  than report version 3 does not state the product, so set
+  `tee.snp.kds.product` there.
 - **First SNP boot on hardware** has not been done; the report, derived-key
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
@@ -1211,6 +1378,7 @@ tee {
       base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy
       product      = "auto"                                # auto | Milan | Genoa | Turin (set for report version < 3)
       timeout_secs = 10
+      # allow_insecure_base_url = false                    # permit http:// for a loopback stand-in or proxy; never in production
     }
   }
 }
@@ -1219,7 +1387,7 @@ consent {
   retention {                                  # RFC-0014: consents that can no longer produce data
     enabled             = true
     terminal_days       = 30                   # revoked / expired / errored, after their last update
-    pending_hours       = 24                   # never authorized, after creation
+    pending_hours       = 24                   # still awaiting authorization, after the last update
     sweep_interval_secs = 3600
   }
 }

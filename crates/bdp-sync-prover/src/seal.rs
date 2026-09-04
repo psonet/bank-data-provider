@@ -4,10 +4,15 @@
 //! signs `settle_sig`: the deduplication committee's **handle** over the
 //! batch, verified here against the committee key for the handle's epoch;
 //! the **certified total**, the sum of the records this sync claimed, in one
-//! currency; and a **seal id** the submitter cannot reconstruct. The
-//! committee key set is pinned in the runtime manifest ([`CommitteeKeys::pin`]),
-//! so a verifier of any stream sees which committee this deployment seals
-//! against, and the key used is bound into `settle_sig` as well.
+//! currency; and a **seal id** distinct per attempt. The id is not a
+//! secret — it is derived from the context and the account's commitment
+//! sequence, both of which whoever holds the stream can compute — what
+//! binds it is the committee's signature over it and the enclave's over the
+//! seal. The committee key set is pinned in the runtime manifest
+//! ([`CommitteeKeys::pin`]); a verifier's registry names the committee and
+//! recomputes the same pin (RFC-0015), so a verifier of any stream sees
+//! which committee this deployment seals against, and the key used is bound
+//! into `settle_sig` as well.
 //!
 //! The committee's two-step seal is not served yet; [`NotServedYet`] is the
 //! production sealer until it is, and [`CommitteeSealSource`] is what will
@@ -76,7 +81,12 @@ impl fmt::Display for SealError {
 impl std::error::Error for SealError {}
 
 /// `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`: distinct per attempt
-/// of a batch, derived from state the submitter does not see.
+/// of a batch.
+///
+/// Both inputs are known outside the enclave — the context is rederivable
+/// and `sequence` is on the wire in the commitment — so the id is not a
+/// secret. What binds it is the committee's signature over it and the
+/// enclave's over the seal.
 pub fn seal_id(ctx: &[u8; 32], sequence: u64) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(SEAL_ID_DOMAIN);
@@ -175,16 +185,38 @@ impl fmt::Debug for CommitteeKeys {
 }
 
 impl CommitteeKeys {
+    /// The committee a deployment seals against; `dst` defaults to
+    /// [`DEFAULT_HANDLE_DST`] and must otherwise be the committee's
+    /// published tag byte for byte, since it is what the handle signature
+    /// is verified under and what the manifest pins.
+    ///
+    /// # Errors
+    ///
+    /// [`SealError::Committee`] when `dst` is empty (RFC 9380 forbids an
+    /// empty domain separation tag) or is not ASCII (no published tag is).
+    /// Validated here rather than at the first seal, so a mistyped tag
+    /// fails the boot that would otherwise pin it into the manifest (AR-2).
     pub fn new(
         id: impl Into<String>,
         group_keys: BTreeMap<u32, Vec<u8>>,
         dst: Option<Vec<u8>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, SealError> {
+        let dst = dst.unwrap_or_else(|| DEFAULT_HANDLE_DST.to_vec());
+        if dst.is_empty() {
+            return Err(SealError::Committee(
+                "handle DST is empty; RFC 9380 forbids an empty domain separation tag".into(),
+            ));
+        }
+        if !dst.is_ascii() {
+            return Err(SealError::Committee(
+                "handle DST is not ASCII; it cannot be the committee's published tag".into(),
+            ));
+        }
+        Ok(Self {
             id: id.into(),
             group_keys,
-            dst: dst.unwrap_or_else(|| DEFAULT_HANDLE_DST.to_vec()),
-        }
+            dst,
+        })
     }
 
     pub fn group_key(&self, epoch: u32) -> Option<&[u8]> {
@@ -225,10 +257,18 @@ pub struct SealRequest {
     pub count: u64,
 }
 
-/// The committee's two-step seal, as the enclave consumes it. `Ok(None)`
-/// means the committee does not seal this batch (or does not serve seals
-/// yet); the sync completes without a certificate.
+/// The committee's two-step seal, as the enclave consumes it.
+///
+/// # Implementation Contract
+///
+/// `Ok(None)` means the committee does not seal this batch (or does not
+/// serve seals yet); the sync completes without a certificate. The
+/// implementation **bounds the call itself** — a deadline and a retry
+/// budget — because it runs inside the sync's RFC-0012 lease: a call that
+/// does not return holds the account's lease until it expires, and no other
+/// instance can sync that account meanwhile.
 pub trait CommitteeSealer: Send + Sync {
+    /// Ask the committee to seal `request`; see the contract above.
     fn seal<'a>(
         &'a self,
         request: &'a SealRequest,
@@ -236,8 +276,8 @@ pub trait CommitteeSealer: Send + Sync {
 }
 
 /// The production sealer until the committee serves its two-step seal:
-/// holds the organisation's attester credential (it will sign proposals),
-/// seals nothing, and says so once.
+/// holds the organisation's attester address (the identity whose key will
+/// sign proposals), seals nothing, and says so once.
 pub struct NotServedYet {
     attester: [u8; 20],
     logged: std::sync::atomic::AtomicBool,
@@ -258,7 +298,11 @@ impl CommitteeSealer for NotServedYet {
         request: &'a SealRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>> {
         Box::pin(async move {
-            debug_assert_eq!(request.attester, self.attester);
+            if request.attester != self.attester {
+                return Err(SealError::Committee(
+                    "request is for another attester".into(),
+                ));
+            }
             if !self.logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 info!(
                     "the deduplication committee does not serve seals yet: syncs complete \
@@ -272,13 +316,22 @@ impl CommitteeSealer for NotServedYet {
 
 /// A batch this sync claimed, as the prover tallies it from the records that
 /// carry a fingerprint.
+///
+/// Every field is the enclave's own: tallied by the measured code from the
+/// records the commitment covers. Nothing here is supplied by the host, the
+/// submitter or the committee, which is why a verifier trusts the enclave
+/// signature over the seal these numbers become.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedBatch {
+    /// The deduplication context the records were claimed under.
     pub ctx: [u8; 32],
+    /// How many records this sync claimed under `ctx`.
     pub count: u64,
     /// ISO 4217 numeric code, or `None` when the records span currencies.
     pub currency: Option<u16>,
+    /// Whole units of the batch total.
     pub units: u64,
+    /// The total's fraction, in units of 10^-18.
     pub atto: u64,
 }
 
@@ -449,6 +502,7 @@ pub mod stand_in {
                 [(self.epoch, self.group_key())].into_iter().collect(),
                 Some(self.dst.clone()),
             )
+            .expect("the stand-in committee's DST is the default one")
         }
 
         pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
@@ -496,6 +550,59 @@ mod tests {
     use super::*;
 
     const ATTESTER: [u8; 20] = [0xA7; 20];
+
+    /// What a sealer misreports about the request it was given.
+    enum Swap {
+        Attester,
+        Ctx,
+        SealId,
+    }
+
+    /// A committee that signs a valid handle — for another request than the
+    /// one it was asked to seal.
+    struct SealsAnotherRequest {
+        committee: StandInCommittee,
+        swap: Swap,
+    }
+
+    impl CommitteeSealer for SealsAnotherRequest {
+        fn seal<'a>(
+            &'a self,
+            request: &'a SealRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
+        {
+            let mut other = request.clone();
+            match self.swap {
+                Swap::Attester => other.attester = [0xB0; 20],
+                Swap::Ctx => other.ctx[0] ^= 0xFF,
+                Swap::SealId => other.seal_id = seal_id(&other.ctx, u64::MAX),
+            }
+            Box::pin(async move { Ok(Some(self.committee.handle(&other))) })
+        }
+    }
+
+    /// A committee that cannot be reached.
+    struct RefusingCommittee;
+
+    impl CommitteeSealer for RefusingCommittee {
+        fn seal<'a>(
+            &'a self,
+            _request: &'a SealRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
+        {
+            Box::pin(async { Err(SealError::Committee("connection refused".into())) })
+        }
+    }
+
+    fn one_batch() -> ClaimedBatch {
+        ClaimedBatch {
+            ctx: [0xC7; 32],
+            count: 1,
+            currency: Some(826),
+            units: 42,
+            atto: 0,
+        }
+    }
 
     #[test]
     fn test_seal_id_and_handle_message_are_pinned() {
@@ -606,5 +713,160 @@ mod tests {
             ATTESTER,
         );
         assert!(source.seals_for(&claimed, 4).await.is_empty());
+    }
+
+    #[test]
+    fn test_committee_keys_reject_an_empty_or_non_ascii_dst() {
+        let keys = || StandInCommittee::new(1, 7).keys().group_keys;
+        assert!(matches!(
+            CommitteeKeys::new("c", keys(), Some(Vec::new())),
+            Err(SealError::Committee(_))
+        ));
+        assert!(matches!(
+            CommitteeKeys::new("c", keys(), Some("BDP-FS-HANDLE-Vé".as_bytes().to_vec())),
+            Err(SealError::Committee(_))
+        ));
+        // The default tag and any ASCII tag are accepted.
+        assert_eq!(
+            CommitteeKeys::new("c", keys(), None)
+                .expect("the default tag is valid")
+                .dst,
+            DEFAULT_HANDLE_DST.to_vec()
+        );
+        assert!(CommitteeKeys::new("c", keys(), Some(b"OTHER-TAG".to_vec())).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_not_served_yet_refuses_a_request_for_another_attester() {
+        let sealer = NotServedYet::new(ATTESTER);
+        let request = SealRequest {
+            attester: ATTESTER,
+            ctx: [0xC7; 32],
+            seal_id: seal_id(&[0xC7; 32], 1),
+            count: 1,
+        };
+        assert_eq!(sealer.seal(&request).await, Ok(None));
+        let other = SealRequest {
+            attester: [0xB0; 20],
+            ..request
+        };
+        assert!(matches!(
+            sealer.seal(&other).await,
+            Err(SealError::Committee(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_handle_for_another_request_is_rejected() {
+        let batch = one_batch();
+        for swap in [Swap::Attester, Swap::Ctx, Swap::SealId] {
+            let committee = StandInCommittee::new(5, 9);
+            let keys = Arc::new(committee.keys());
+            let sealer = Arc::new(SealsAnotherRequest { committee, swap });
+            let source = CommitteeSealSource::new(keys, sealer, ATTESTER);
+            // The handle is validly signed — for something else.
+            assert!(
+                matches!(
+                    source.seal_one(&batch, 4).await,
+                    Err(SealError::HandleInvalid(_))
+                ),
+                "a handle over another request must not seal this one"
+            );
+            assert!(source
+                .seals_for(std::slice::from_ref(&batch), 4)
+                .await
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_committee_that_refuses_is_a_committee_error() {
+        let committee = StandInCommittee::new(6, 9);
+        let source = CommitteeSealSource::new(
+            Arc::new(committee.keys()),
+            Arc::new(RefusingCommittee),
+            ATTESTER,
+        );
+        let batch = one_batch();
+        assert!(matches!(
+            source.seal_one(&batch, 4).await,
+            Err(SealError::Committee(_))
+        ));
+        assert!(source
+            .seals_for(std::slice::from_ref(&batch), 4)
+            .await
+            .is_empty());
+    }
+
+    #[test]
+    fn test_handle_signature_negatives() {
+        use ark_serialize::CanonicalSerialize;
+
+        let committee = StandInCommittee::new(7, 9);
+        let request = SealRequest {
+            attester: ATTESTER,
+            ctx: [0xC7; 32],
+            seal_id: seal_id(&[0xC7; 32], 1),
+            count: 1,
+        };
+        let handle = committee.handle(&request);
+        assert!(verify_handle(&handle, &committee.group_key(), DEFAULT_HANDLE_DST).is_ok());
+
+        // The identity element: `e(1, G2) == e(H(m), pk)` never holds for a
+        // real message, but a verifier that skipped the check would accept
+        // it under a group key that is also the identity.
+        let mut identity = Vec::new();
+        G1Affine::zero()
+            .serialize_compressed(&mut identity)
+            .expect("the identity serializes");
+        let zero_sig = CommitteeHandle {
+            signature: identity,
+            ..handle.clone()
+        };
+        assert!(matches!(
+            verify_handle(&zero_sig, &committee.group_key(), DEFAULT_HANDLE_DST),
+            Err(SealError::HandleInvalid(_))
+        ));
+
+        // x = 1 is not the x coordinate of any G1 point (5 is a quadratic
+        // non-residue mod q), so this is a well-formed field element that
+        // decodes to nothing.
+        let mut off_curve = vec![0u8; 48];
+        off_curve[0] = 1;
+        assert!(matches!(
+            verify_handle(
+                &CommitteeHandle {
+                    signature: off_curve,
+                    ..handle.clone()
+                },
+                &committee.group_key(),
+                DEFAULT_HANDLE_DST
+            ),
+            Err(SealError::HandleInvalid(_))
+        ));
+
+        // A truncated encoding, and one byte flipped in a valid signature.
+        let mut truncated = handle.signature.clone();
+        truncated.pop();
+        assert!(verify_handle(
+            &CommitteeHandle {
+                signature: truncated,
+                ..handle.clone()
+            },
+            &committee.group_key(),
+            DEFAULT_HANDLE_DST
+        )
+        .is_err());
+        let mut flipped = handle.signature.clone();
+        flipped[10] ^= 0x01;
+        assert!(verify_handle(
+            &CommitteeHandle {
+                signature: flipped,
+                ..handle
+            },
+            &committee.group_key(),
+            DEFAULT_HANDLE_DST
+        )
+        .is_err());
     }
 }

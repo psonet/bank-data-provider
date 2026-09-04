@@ -186,6 +186,12 @@ enum TeeAction {
         /// Precomputed OVMF hash (hex) to use instead of hashing --ovmf's pages.
         #[arg(long = "ovmf-hash", value_name = "HEX")]
         ovmf_hash: Option<String>,
+        /// The guest's SEV_FEATURES (VMSA guest features) as a hex value,
+        /// e.g. 0x1 (SNPActive only, the default) or 0x21 (with debug-swap).
+        /// They are part of the launch digest: a guest launched with other
+        /// features never lands on a measurement computed without them.
+        #[arg(long = "guest-features", value_name = "HEX", default_value = "0x1")]
+        guest_features: String,
     },
 }
 
@@ -562,12 +568,27 @@ fn parse_after(after: Option<String>) -> Option<(u64, Vec<u8>)> {
         eprintln!("--after: the root must be hex");
         std::process::exit(2);
     });
+    if root.len() != 48 {
+        eprintln!(
+            "--after: the root must be a 48-byte compressed commitment (got {} bytes)",
+            root.len()
+        );
+        std::process::exit(2);
+    }
     Some((seq, root))
 }
 
 /// Build the SRS spec from the CLI flags.
 fn srs_spec(srs: Option<String>, srs_format: &str, srs_sha256: Option<String>) -> SrsSpec {
     let Some(source) = srs else {
+        if srs_sha256.is_some() {
+            eprintln!("--srs-sha256 given without --srs: nothing to pin");
+            std::process::exit(2);
+        }
+        if srs_format != "ethereum-kzg-json" {
+            eprintln!("--srs-format given without --srs: nothing to parse");
+            std::process::exit(2);
+        }
         return SrsSpec::default();
     };
     let format = match srs_format {
@@ -687,7 +708,27 @@ fn handle_tee(action: TeeAction) {
             json,
             label,
             ovmf_hash,
+            guest_features,
         } => {
+            let features = u64::from_str_radix(
+                guest_features
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X"),
+                16,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("--guest-features {guest_features}: not a hex value: {e}");
+                std::process::exit(2);
+            });
+            let guest_features_value = {
+                use sev::parser::Decoder;
+                GuestFeatures::decode(&mut std::io::Cursor::new(features.to_le_bytes()), ())
+                    .unwrap_or_else(|e| {
+                        eprintln!("--guest-features: {e}");
+                        std::process::exit(2);
+                    })
+            };
             let vcpu_type = CpuType::try_from(cpu_type.as_str()).unwrap_or_else(|e| {
                 eprintln!("--cpu-type {cpu_type}: {e}");
                 std::process::exit(2);
@@ -700,7 +741,7 @@ fn handle_tee(action: TeeAction) {
                 vcpus,
                 vcpu_type,
                 ovmf_file: PathBuf::from(&ovmf),
-                guest_features: GuestFeatures::default(),
+                guest_features: guest_features_value,
                 kernel_file: kernel.as_ref().map(PathBuf::from),
                 initrd_file: initrd.as_ref().map(PathBuf::from),
                 append: cmdline.as_deref(),
@@ -723,6 +764,7 @@ fn handle_tee(action: TeeAction) {
                 eprintln!("  Cmdline:    {c}");
             }
             eprintln!("  vCPUs:      {vcpus} × {cpu_type} on {vmm}");
+            eprintln!("  Features:   {features:#x} (SEV_FEATURES)");
             if json {
                 // A registry fragment: what a release publishes and a
                 // verifier passes to --registry (RFC-0013).
@@ -732,7 +774,7 @@ fn handle_tee(action: TeeAction) {
                     } else {
                         "OVMF"
                     };
-                    format!("{vcpus} vCPU · {cpu_type} · {vmm} · {boot}")
+                    format!("{vcpus} vCPU · {cpu_type} · {vmm} · {boot} · features {features:#x}")
                 });
                 let fragment = VerifierRegistry {
                     measurements: vec![bdp_sync_validator::MeasurementEntry {
@@ -1915,6 +1957,19 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 eprintln!("  Proofs:         not checked");
             }
         }
+    } else {
+        // RFC-0012: a stream that ends without a SyncCommitment carries
+        // nothing a consumer can check continuity or policy against. Under
+        // --after (the caller expects a successor) or --require-production
+        // that is a rejection, not a pass.
+        if after_head.is_some() || require_production {
+            eprintln!();
+            eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
+            eprintln!(
+                "  Root:           none (the stream ended without a SyncCommitment) \u{2717}"
+            );
+            source_policy_failed = true;
+        }
     }
 
     // -- Verify attestation and print verification summary --
@@ -1997,6 +2052,25 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             source_policy.accepted_upstream_pins = registry
                 .upstream_pin_bytes()
                 .expect("registry validated on load");
+            source_policy.accepted_committees = registry
+                .committee_pins()
+                .expect("registry validated on load");
+            // RFC-0015: the pin says which committee this deployment seals
+            // against; a verifier that knows the committee can say so by
+            // name, and one that does not says that instead.
+            if m.fs_committee != [0u8; 32] {
+                match registry.committee_by_pin(&m.fs_committee) {
+                    Some(c) => eprintln!(
+                        "    committee:      {} (pin {})",
+                        c.id,
+                        hex::encode(&m.fs_committee[..8])
+                    ),
+                    None => eprintln!(
+                        "    committee:      pin {} is not in the registry (fs_committees)",
+                        hex::encode(&m.fs_committee[..8])
+                    ),
+                }
+            }
             match source_policy.evaluate(&fields) {
                 Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),
                 Ok(()) => {
@@ -2243,10 +2317,13 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     );
                     continue;
                 };
-                let Some(group_key) = registry.fs_group_key(seal.fs_epoch) else {
+                // The key comes from the committee the manifest pins, not
+                // from any committee that happens to have this epoch.
+                let pinned = runtime_manifest.as_ref().map(|m| &m.fs_committee);
+                let Some(group_key) = registry.committee_group_key(pinned, seal.fs_epoch) else {
                     unverifiable += 1;
                     eprintln!(
-                        "  Seal #{}:        epoch {} not in the registry (fs_group_keys): not verifiable",
+                        "  Seal #{}:        no key for epoch {} in the pinned committee (registry fs_committees): not verifiable",
                         i + 1,
                         seal.fs_epoch
                     );
@@ -2283,20 +2360,26 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
             }
             let total = disclosed_seals.len();
-            let mark = if verified + unverifiable == total {
-                "\u{2713}"
-            } else {
+            let failed = total - verified - unverifiable;
+            // A seal nobody could check has not verified: the tick is for a
+            // stream whose every seal verified, `?` for one this verifier
+            // lacks the key or the manifest to judge.
+            let mark = if failed > 0 {
                 "\u{2717}"
+            } else if unverifiable > 0 {
+                "?"
+            } else {
+                "\u{2713}"
             };
             eprintln!(
                 "  Seals:          {verified}/{total} verified under the enclave key {mark}{}",
                 if unverifiable > 0 {
-                    format!(" ({unverifiable} without a committee key)")
+                    format!(" ({unverifiable} not verifiable)")
                 } else {
                     String::new()
                 }
             );
-            if verified + unverifiable != total || (require_production && unverifiable > 0) {
+            if failed > 0 || (require_production && unverifiable > 0) {
                 source_policy_failed = true;
             }
         }

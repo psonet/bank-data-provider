@@ -139,26 +139,49 @@ never depended on the handle and remain the structural guard against
 double settlement and forks. The contract does no pairing.
 
 The committee key the enclave verifies against is **pinned in the runtime
-manifest** (`fs_committee`: the committee's registry identity, from which
-epoch keys are resolved), so it is attested, disclosed on every stream and
-bound into the registration through `rm_digest`. The binding into
-`settle_sig` makes a swapped committee detectable; the pin makes the
-enclave refuse to work with one it was not registered against.
+manifest**: `fs_committee = SHA-256("bdp-fs-committee-v1" ‖ lp(id) ‖
+lp(dst) ‖ [u32le(epoch) ‖ lp(key)]*)` over the committee's identity, its
+hash-to-curve tag and its key per signing epoch. It is attested, disclosed
+on every stream and bound into the registration through `rm_digest`.
+
+The pin is **recomputable, not opaque**. A verifier's registry names the
+committees it trusts (`fs_committees: [{ id, handle_dst, group_keys }]`,
+RFC-0013) and hashes each one the same way; a stream therefore tells it
+*which* committee this deployment seals against, by name, and not merely
+that some committee was pinned. Under the production source policy a pin
+that matches no committee in the registry is a violation
+(`UnknownCommittee`), alongside the absence of a pin (`NoCommittee`); the
+permissive policy checks neither. The same match then selects the
+`fs_group_key` for a seal's `fs_epoch`: keys from another committee are
+never tried, because the enclave bound the key it verified the handle
+against into `settle_sig`. The binding into `settle_sig` makes a swapped
+committee detectable; the pin makes the enclave refuse to work with one it
+was not registered against.
 
 ### Where the numbers come from
 
 - `ctx` is the deduplication context the fingerprint stage already derives
   (`SHA-256(CTX_DOMAIN ‖ attester ‖ prev_cursor)`, bound to consent and
   account).
-- `seal_id` is derived in the enclave from `ctx` and an attempt counter the
-  enclave keeps (`sync_heads` sequence), so retries are distinct and the
-  submitter cannot reconstruct one.
+- `seal_id` is derived in the enclave from `ctx` and the account's
+  commitment sequence (`sync_heads`), so retries are distinct. Both inputs
+  are known to the transaction processor, so the id is not a secret; what
+  binds it is the committee's signature over it and the enclave's over the
+  seal.
 - `certified_total` is the sum over exactly the records this sync claimed
   (delivered with a fingerprint), stated in one currency, computed in the
   enclave from the same records the commitment covers. A batch whose
   claimed records span currencies has no total until they are converted;
   until conversion exists such a batch is **not sealed**, and the
   commitment says so.
+- A `Modified` record contributes its **full amount**, exactly as an added
+  one does: the enclave sums amounts, it never computes deltas. A
+  modification that changes the amount is a different record to the
+  deduplication service — a new fingerprint — so the batch settles the
+  whole new amount rather than the difference, and the service's verdict on
+  the old fingerprint, not arithmetic here, is what stands between the two
+  amounts. A `Removed` record carries no fingerprint and contributes
+  nothing.
 - `worldwide_day` and `fs_epoch` come from the committee's seal response.
 
 ### What the fingerprint service must provide
@@ -169,6 +192,16 @@ This RFC states what the BDP will consume: a handle over
 epoch that produced it, requests authenticated with the attester key. The
 ephemeral key `N` the plan bound into the handle is no longer needed.
 
+What the BDP holds today is narrower than the plan's `ProposeSeal'`
+(`blind-batch-sealing-plan.md` §4 step 2). `SealRequest` is
+`{attester, ctx, seal_id, count}`: the plan's `f_fold`, its
+`worldwide_day` (the per-`(ctx, fs_epoch)` pool selector) and the
+attester signature over the proposal are **not carried**, because nothing
+sends a proposal yet — `NotServedYet` is the production sealer and seals
+nothing. The plan's step 2 is superseded by this RFC until the committee
+serves seals; the missing fields return with the code that sends the
+request, signed with the attester credential the BDP already loads.
+
 ## Stages
 
 Three stacked pull requests on RFC-0014's stack (PR #97).
@@ -177,7 +210,7 @@ Three stacked pull requests on RFC-0014's stack (PR #97).
 
 - `BatchSeal` aligned; `SettlementPayload` and tag `0x12` in
   `bdp-sync-prover`; `verify_settlement_signature` and `SettlementFields`
-  in `bdp-sync-validator`; `fs_group_keys` in the verifier registry; the
+  in `bdp-sync-validator`; `fs_committees` in the verifier registry; the
   prover signs seals handed to it by a `SealSource` (none in production
   yet); the CLI verifies every seal on a stream.
 - **Milestone**: a seal signed by the local enclave verifies under the
