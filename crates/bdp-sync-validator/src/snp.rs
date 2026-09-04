@@ -254,27 +254,6 @@ fn certificate_hw_id(vek_der: &[u8]) -> Result<Option<[u8; HW_ID_LEN]>, SnpVerif
     Ok(Some(hw_id))
 }
 
-/// Checks 1–3 together: chain, identity binding, policy. No revocation
-/// list is consulted; a policy that requires the check rejects.
-pub fn verify_snp_attestation(
-    report_bytes: &[u8],
-    cert_chain: &[Vec<u8>],
-    roots: &SnpRoots,
-    enclave_public_key: &[u8; 32],
-    rm_digest: &[u8; 32],
-    policy: &AttestationPolicy,
-) -> Result<SnpReportSummary, SnpVerificationError> {
-    verify_snp_attestation_with_crls(
-        report_bytes,
-        cert_chain,
-        roots,
-        enclave_public_key,
-        rm_digest,
-        policy,
-        &[],
-    )
-}
-
 /// Checks 1–3 together: chain, identity binding, policy, with revocation
 /// (RFC-0016).
 ///
