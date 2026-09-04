@@ -45,8 +45,10 @@ pub enum ReportSigningKey {
     /// The chip-unique VCEK (encoding 0). The only key RFC-0016 can bind
     /// to a chip id: its certificate carries the `hwID` extension.
     Vcek,
-    /// The per-provider VLEK (encoding 1). Its chain roots in AMD's ASVK,
-    /// which this verifier does not hold, and it carries no `hwID`.
+    /// The per-provider VLEK (encoding 1). Its ASVK is signed by the same
+    /// ARK, so the chain verifies, but the key is issued per provider
+    /// rather than per chip and its certificate carries no `hwID`:
+    /// nothing in it names the machine the report came from.
     Vlek,
     /// Any other encoding (2–6 reserved, 7 "none").
     Other(u8),
@@ -110,8 +112,12 @@ pub enum PolicyViolation {
     TcbComponentMissing { component: String },
     /// The chip is on the verifier's own revocation list (RFC-0016).
     ChipRevoked { chip_id: Vec<u8> },
-    /// The report's `CHIP_ID` is all zero: the host set `MASK_CHIP_ID`,
-    /// so no chip revocation list can bind this report (RFC-0016).
+    /// The report's `CHIP_ID` is all zero: the host hid its chip id
+    /// (`MASK_CHIP_ID`), refused under
+    /// [`AttestationPolicy::require_identified_chip`] (RFC-0016). The
+    /// certificate's `hwID` still binds the report to a chip, so the
+    /// revocation list is enforced regardless; this rule is the separate
+    /// requirement that a host not hide the machine it runs on.
     ChipIdMasked,
     /// Nothing binds this report to a chip: the signing certificate
     /// carries no `hwID` extension (RFC-0016).
@@ -123,7 +129,8 @@ pub enum PolicyViolation {
         certificate: Vec<u8>,
     },
     /// The report was signed by a key this verifier does not support
-    /// (RFC-0016): only the VCEK is in scope.
+    /// (RFC-0016): only the VCEK carries a per-chip identity, so only the
+    /// VCEK is in scope.
     SigningKeyNotSupported { signing_key: ReportSigningKey },
     /// The chain's issuer revoked one of its certificates (RFC-0016).
     CertificateRevoked { which: String, serial: String },
@@ -170,8 +177,8 @@ impl fmt::Display for PolicyViolation {
                 )
             }
             Self::ChipIdMasked => f.write_str(
-                "the report's CHIP_ID is all zero (the host set MASK_CHIP_ID): \
-                 chip revocation cannot be enforced",
+                "the host hid its chip id in the report (MASK_CHIP_ID); \
+                 refused under require_identified_chip",
             ),
             Self::ChipIdUnknown => f.write_str(
                 "the report's signing certificate carries no hwID extension: \
@@ -217,12 +224,17 @@ pub struct AttestationPolicy {
     /// Reject a report whose chip is not identified: `CHIP_ID` masked to
     /// zero by the host, or a signing certificate with no `hwID` to bind
     /// it to (RFC-0016). A non-empty `revoked_chip_ids` implies this rule
-    /// whatever the flag says — a list that a host escapes by setting
-    /// `MASK_CHIP_ID` is not a revocation list.
+    /// whatever the flag says — the list is matched against the
+    /// certificate's `hwID`, so masking does not escape it, but an
+    /// operator who revokes chips has said the machine must be named, and
+    /// a host that hides its id (or a certificate that binds none) does
+    /// not name it.
     pub require_identified_chip: bool,
-    /// Reject a report signed by anything but the VCEK (RFC-0016). The
-    /// VLEK's chain roots in AMD's ASVK, which this verifier does not
-    /// hold, and carries no chip id.
+    /// Reject a report signed by anything but the VCEK (RFC-0016). A VLEK
+    /// chain verifies to the same ARK, but the key is issued per provider
+    /// rather than per chip and its certificate carries no `hwID`: the
+    /// report is then a statement about a provider, not about a machine
+    /// `revoked_chip_ids` can name.
     pub require_vcek_signed: bool,
     /// Reject a chain whose revocation status could not be checked
     /// (RFC-0016).

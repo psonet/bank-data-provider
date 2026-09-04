@@ -1257,8 +1257,13 @@ puts real digests there.
   when the list is stale. The production policy rejects a chain it could
   not check (`no revocation list for the chain's root was available`),
   any policy rejects a revoked certificate, and a CRL that names the ARK
-  but does not verify makes the stream fail rather than pass. Refresh the
-  list on the cadence AMD states in `nextUpdate`.
+  but does not verify makes the stream fail rather than pass. The list is
+  matched by issuer, so a CRL for another product line — a Milan list
+  handed to a verifier of Genoa reports — names no ARK in the chain, is
+  silently not consulted, and leaves the chain unchecked: under the
+  production policy that is a refusal (`no revocation list for the
+  chain's root was available`), so keep one CRL per product you verify.
+  Refresh the list on the cadence AMD states in `nextUpdate`.
 - **Chip revocation.** The CLI prints the `Chip id:` line; an
   organisation that stops trusting a machine lists it under
   `revoked_chip_ids` and its reports are rejected (`chip … is revoked by
@@ -1268,8 +1273,9 @@ puts real digests there.
   report of that platform, and the host is the party a revocation names.
   So the verifier also refuses, whenever `revoked_chip_ids` is non-empty
   or the policy is the production one:
-  - an all-zero report id (`the report's CHIP_ID is all zero (the host set
-    MASK_CHIP_ID)`);
+  - an all-zero report id (`the host hid its chip id in the report
+    (MASK_CHIP_ID)`), even when the certificate's `hwID` names the chip
+    and the revocation list was matched against it;
   - a certificate with no `hwID` to bind the report to (`carries no hwID
     extension`);
   - and, under any policy, a report whose `CHIP_ID` and whose
@@ -1281,11 +1287,13 @@ puts real digests there.
   a development setting.
 - **VLEK-signed reports are refused under production.** `KEY_INFO` says
   which key signed a report: the chip-unique VCEK (0) or the per-provider
-  VLEK (1). Only the VCEK is in scope for this stack — the VLEK chains to
-  AMD's ASVK, which the verifier does not hold, and carries no chip id —
-  so the production policy rejects a VLEK-signed report (`this verifier
-  supports the VCEK only`). A cloud image that attests with a VLEK cannot
-  be verified here; use a host that serves the VCEK chain.
+  VLEK (1). Only the VCEK is in scope for this stack. A VLEK chain does
+  verify — its ASVK is signed by the same AMD ARK — but the key is issued
+  per provider, not per chip, and its certificate carries no `hwID`, so
+  the report names no machine and `revoked_chip_ids` has nothing to match;
+  the production policy therefore rejects it (`this verifier supports the
+  VCEK only`). A cloud image that attests with a VLEK cannot be verified
+  here; use a host that serves the VCEK chain.
 - **Trusted development roots.** A local-profile stream prints
   `Local key:`, the P-384 key that signed the document. With
   `local_attestation_keys` empty any key is accepted (the development

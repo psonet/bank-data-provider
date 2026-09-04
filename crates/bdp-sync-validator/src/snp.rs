@@ -6,9 +6,11 @@
 //!    valid (RSA-PSS signatures) and its ARK is one of the verifier's
 //!    trusted roots — AMD's Milan/Genoa/Turin roots in production, an
 //!    injected root in tests. The report's ECDSA-P384 signature verifies
-//!    under the VCEK. Only the VCEK is in scope (RFC-0016): a VLEK-signed
-//!    report roots in AMD's ASVK, which this verifier does not hold, and
-//!    the production policy refuses it
+//!    under the VCEK. Only the VCEK is in scope (RFC-0016): a VLEK chain
+//!    verifies here — its ASVK is signed by the same ARK — but the key is
+//!    issued per provider, not per chip, and its certificate carries no
+//!    `hwID`, so nothing in it names the machine. The production policy
+//!    therefore refuses a VLEK-signed report
 //!    ([`crate::policy::PolicyViolation::SigningKeyNotSupported`]).
 //! 2. **Identity binding.** `REPORT_DATA` is the RFC-0008 binding of the
 //!    presented `enclave_public_key` and `rm_digest`.
@@ -671,8 +673,9 @@ mod tests {
         );
     }
 
-    /// VLEK-signed reports are out of scope for this verifier: no ASVK
-    /// chain, no chip id (RFC-0016).
+    /// VLEK-signed reports are out of scope for this verifier: the chain
+    /// verifies, but a VLEK is issued per provider and names no chip
+    /// (RFC-0016).
     #[test]
     fn test_production_refuses_a_vlek_signed_report() {
         use sev::firmware::guest::KeyInfo;
