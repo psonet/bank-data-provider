@@ -140,8 +140,11 @@ Consequences:
   old cache on that host; the peer path covers it. Set it to `false` to
   let the cache survive upgrades, bound to the guest policy alone.
 - The allow-list `peer_measurements` is part of the runtime manifest
-  (schema 2), so every verifier sees who this instance would hand the key
-  to. Changing it changes `rm_digest` and therefore the registration.
+  (since schema 2), so every verifier sees who this instance would hand
+  the key to — read it as the list plus the instance's own measurement,
+  which is always admitted and never listed; whether a listener runs is
+  not disclosed. Changing it changes `rm_digest` and therefore the
+  registration.
 - A snapshot-restored VM unseals the cache and duplicates the identity;
   the design (§7.6) requires such an instance to reconcile before
   serving. Nothing enforces that yet: do not snapshot live SNP guests.
@@ -330,7 +333,9 @@ What is missing and how to compensate meanwhile:
 The design registers a deployment on L2: the operator's attester key
 signs `(enclave_pk, measurement set, platform_tcb, rm_digest)` and L2
 records it with a lifecycle status (§10.3). **There is no L2 today.** What
-is built is the artefact L2 would store, produced and verified end to end:
+is built is the artefact L2 would store, produced and verified end to end
+(`platform_tcb` is recorded for L2's benefit; no verifier in this
+repository compares it with the report's TCB):
 the `DeploymentRegistration`. Until L2 exists, consumers are given the
 trusted attester addresses out of band.
 
