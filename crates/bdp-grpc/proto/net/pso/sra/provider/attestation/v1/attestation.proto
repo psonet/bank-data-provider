@@ -72,8 +72,10 @@ message RuntimeManifest {
   // Whether the enclave runs on the all-zero development sealing key.
   bool sealing_key_is_zero = 8;
   // Launch measurements this instance hands the deployment's enclave key to
-  // over RA-TLS (RFC-0009) — its peer admission policy. Empty when the
-  // instance distributes no key. Part of the canonical form (schema 2):
+  // over RA-TLS (RFC-0009), as configured. The instance's own measurement is
+  // always admitted and never listed; an empty list does not mean no key is
+  // distributed (whether a listener runs is not disclosed), and the local
+  // profile stamps but never enforces it. Part of the canonical form (schema 2):
   //   ... || sealing_key_is_zero || u32le(n) || [u32le(len) || measurement]*
   repeated bytes peer_measurements = 9;
   // SHA-256 of the canonical KZG SRS the commitment proofs are made under

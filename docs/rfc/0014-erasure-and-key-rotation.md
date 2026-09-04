@@ -98,9 +98,23 @@ waits for the DKG stack.
 
 `delete_consent` erases everything the consent left behind: snapshots,
 tree states and the sync head, for every account of the consent, before
-the record itself. A `ConsentEraser` collects the stores that hold
-per-consent state; the consent service calls it and reports how many
-records went.
+the provider is told and before the record itself. A `ConsentEraser`
+collects the stores that hold per-consent state; the consent service
+calls it and reports how many records went. Erasure comes first because
+it carries the lease check below: a refusal must not leave the
+provider-side item already deleted, and erasure is idempotent, so the
+retry repeats the whole operation safely.
+
+**A record that does not read is still erased.** A consent whose record
+is missing — deleted already, or sealed under a retired epoch, which
+reads as absent — would otherwise keep its sync head for good: that
+namespace has no TTL, and the janitor cannot see the record either. So
+`delete_consent` runs the eraser on a missing record too and only then
+returns `ConsentNotFound`: the caller is told the truth and nothing is
+left behind. Erasing a consent that never synced is a no-op, so the rule
+costs a scan on an ordinary "unknown id" call. The retention janitor
+treats a `ConsentNotFound` from its own delete as success — another
+instance's sweep got there first.
 
 A **retention janitor** runs in every binary: every
 `consent.retention.sweep_interval_secs` it deletes, through the same
@@ -114,6 +128,16 @@ instead of being swept mid-authorization. Authorized consents are never
 touched. Deletion is logged per consent with the reason and the counts.
 Erasure refuses (`SyncInProgress`) while a sync holds one of the
 consent's account leases (RFC-0012); the caller retries after the lease.
+The refusal is **best-effort**: the check is a read taken before the
+deletions, not one transaction with them, so a sync that acquires a lease
+in between is not seen. Its head is deleted under it and the `advance` at
+the end of its page then fails the compare-and-swap, so that sync ends in
+error rather than writing onto an erased consent; what can survive is
+what it wrote after the corresponding namespace was scanned — snapshots
+and tree states, both TTL-bounded. Closing the window entirely means
+stopping the syncs first (revoke the consent, wait out
+`commitment.sync_lease_secs`); a versioned delete of each key would be
+the alternative if the window ever matters.
 
 Together with Stage 1 this gives the two erasure levels the design names:
 a consent's data is gone when deleted (record level, by deletion rather
@@ -146,4 +170,7 @@ Two stacked pull requests on RFC-0013's stack (PR #94).
 - **Milestone**: deleting a consent with two synced accounts leaves no
   key with its prefix in `snapshots`, `sync_state` or `sync_heads`; the
   janitor deletes a revoked consent older than the horizon and a stale
-  pending one, and leaves an authorized one and a recent revoked one.
+  pending one, and leaves an authorized one and a recent revoked one; a
+  consent whose record reads as absent still has its leftovers erased and
+  answers `ConsentNotFound`; an erasure refused by a live lease leaves the
+  provider-side item in place.

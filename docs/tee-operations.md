@@ -143,8 +143,11 @@ Consequences:
   old cache on that host; the peer path covers it. Set it to `false` to
   let the cache survive upgrades, bound to the guest policy alone.
 - The allow-list `peer_measurements` is part of the runtime manifest
-  (schema 2), so every verifier sees who this instance would hand the key
-  to. Changing it changes `rm_digest` and therefore the registration.
+  (since schema 2), so every verifier sees who this instance would hand
+  the key to — read it as the list plus the instance's own measurement,
+  which is always admitted and never listed; whether a listener runs is
+  not disclosed. Changing it changes `rm_digest` and therefore the
+  registration.
 - A snapshot-restored VM unseals the cache and duplicates the identity;
   the design (§7.6) requires such an instance to reconcile before
   serving. Nothing enforces that yet: do not snapshot live SNP guests.
@@ -363,7 +366,9 @@ What is missing and how to compensate meanwhile:
 The design registers a deployment on L2: the operator's attester key
 signs `(enclave_pk, measurement set, platform_tcb, rm_digest)` and L2
 records it with a lifecycle status (§10.3). **There is no L2 today.** What
-is built is the artefact L2 would store, produced and verified end to end:
+is built is the artefact L2 would store, produced and verified end to end
+(`platform_tcb` is recorded for L2's benefit; no verifier in this
+repository compares it with the report's TCB):
 the `DeploymentRegistration`. Until L2 exists, consumers are given the
 trusted attester addresses out of band.
 
@@ -544,7 +549,8 @@ than a set of flags (RFC-0013):
 {
   "schema_version": 1,
   "require_production": true,
-  "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+  "attesters_offline": [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+  "attesters_source":  "l2:psonet-mainnet/AttesterRegistry@block 1234567",
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ],
@@ -577,7 +583,15 @@ naming the field. `deploy/verifier/registry.example.json` is a template;
 its committee key is the BLS12-381 G2 generator, a placeholder no
 committee holds, present only so the template parses — replace it with
 the committee's published key. Each release publishes its measurements as
-a registry fragment (section 2.3).
+a registry fragment (section 2.4).
+
+`attesters_offline` is a copy of the L2 `AttesterRegistry` contract's
+state, not a registry of its own: the design admits an enclave key
+because its attester is registered on L2, and this list exists only
+because verifiers cannot query L2 yet. Regenerate it from the contract
+and record where it came from in `attesters_source` (chain, contract,
+block); under `require_production` the list is refused without one.
+`--trusted-attester` adds to it for a one-off check.
 
 ### 5.2 Between instances: what a peer checks (RA-TLS)
 
@@ -732,6 +746,15 @@ epoch. That is what retirement means (the data is erased by derivation
 refusal); a consent that was still in use when its epoch was retired must
 be re-initialized.
 
+`DeleteConsent` is the remedy for such a consent, and it is worth running
+before the re-initialization: it answers `NOT_FOUND` too, but only
+**after** erasing what the consent left in the sync stores — its
+snapshots, tree states and sync heads (`sync_heads` carries no TTL, so
+those rows would otherwise stay for good). The provider is not called and
+no record is removed, since there is none to read; the call is a no-op for
+a consent id that never synced, so it is safe to run for any id. It still
+refuses with `ABORTED` while a sync holds one of the accounts (6.5).
+
 ### 6.5 Retention
 
 Consents that can no longer produce data are deleted by a janitor
@@ -750,7 +773,19 @@ off; `DeleteConsent` still cascades.
 Erasure refuses while a sync holds one of the consent's account leases
 (section 8.1): `DeleteConsent` answers `ABORTED … retry in Ns`, and the
 janitor logs `Retention could not delete consent` and retries on its next
-sweep.
+sweep. Nothing is deleted on that path — the erasure runs before the
+provider is told, so a refusal leaves the consent whole and the retry
+repeats the whole operation.
+
+The refusal lasts as long as the sync does. The lease is renewed page by
+page (section 8.1), so a long stream keeps `DeleteConsent` failing for
+its whole duration, and for up to `commitment.sync_lease_secs`
+(default 120) after it stops, which is when an abandoned lease expires.
+Only a consent revoked or expired mid-sync can be in that state: a sync
+starts on an authorized consent, and `DeleteConsent` refuses an
+authorized consent with `FAILED_PRECONDITION` long before it reaches the
+lease. To delete such a consent, wait out the stream (or let the janitor
+pick it up on its next sweep).
 
 ### 6.6 What losing the key means
 
@@ -859,6 +894,22 @@ which fails if the derivation changes). This is the value to put in
 `accepted_srs_digests` and to compare with `SRS disclosed`. (The Aztec Ignition transcript is over BN254, not the production
 curve; it is not usable here.)
 
+The other non-development format, `bdp-srs-bin`, is those canonical bytes
+themselves (`KzgSrs::canonical_bytes`). **No shipped tool writes them**:
+`generate-srs` only regenerates the development SRS, and neither the CLI
+nor the servers can export. Producing a `bdp-srs-bin` file today means a
+Rust one-liner against `bdp-sync-commitment-verkle`:
+
+```rust
+std::fs::write("srs.bin", parse_ethereum_kzg_json(&json)?.canonical_bytes())?;
+```
+
+Prefer `ethereum-kzg-json` and pin the ceremony file directly. The format
+matters for one consumer: the validator's C ABI `bdp_install_srs` accepts
+**only** `bdp-srs-bin` bytes, so a C caller that wants a production SRS
+must convert the ceremony file first (`bdp_install_dev_srs` is the only
+other install entry point, and it installs the development SRS).
+
 ### 7.2 Verifying proofs with the CLI
 
 Give the CLI the same file and pin:
@@ -921,13 +972,30 @@ renews the lease page by page, so a slow reader holds its account for the
 whole stream. Distinct accounts never wait for each other, and nothing
 serializes across consents.
 
-A lease whose `expires_at` lies more than `sync_lease_secs` ahead of the
-reader's clock is treated as stale (no instance of the deployment grants
-a longer one), so a guest whose clock ran ahead cannot lock an account
-for everyone. If an account is nevertheless stuck behind a lease, delete
-its `sync_heads` row (`<consent_id>:<account_id>`; the next sync
-re-creates it at the same `sequence`, which the stream then reports as
-a fresh head — consumers holding a newer root see the fork).
+A lease whose `expires_at` lies more than **twice** `sync_lease_secs`
+ahead of the reader's clock is treated as stale: no instance grants a
+lease longer than `sync_lease_secs`, and the second one is the allowance
+for the two clocks disagreeing (8.5). Inside that window the lease is
+honoured, so an instance whose clock lags cannot pre-empt a peer's fresh
+lease; beyond it, a guest whose clock ran far ahead cannot lock an
+account for everyone.
+
+If an account is nevertheless stuck behind a lease, there are two
+recoveries — there is no CLI command that clears a lease in place (the
+`sync_heads` value is bincode, so editing it in the store by hand is not
+practical):
+
+1. **Let the lease expire.** Stop every instance, wait
+   `sync_lease_secs` (up to twice that if the holder's clock ran ahead),
+   and start them again. The next sync finds the lease expired and takes
+   it over; the account keeps its `sequence` and root, and consumers see
+   no fork.
+2. **Delete the `sync_heads` row** (`<consent_id>:<account_id>`) **and
+   restart every instance** (8.3). Deleting the row does *not* preserve
+   the sequence: the account restarts at `sequence` 1, every instance
+   that had already advanced it past 1 refuses it with `StateRegressed`
+   until it is restarted, and consumers holding a newer root see a fork.
+   Use this only when the head itself is unusable.
 
 ### 8.2 What consumers see
 
@@ -943,6 +1011,17 @@ cli transaction continue … --after 7:8730856c…
   Sequence:       8
   Continuity:     follows #7 ✓
 ```
+
+The check uses the **last** `SyncCommitment` of a stream — a multi-page
+stream's earlier commitments are not chained by the CLI — and a stream
+that ends without one carries nothing to check: under `--after` or
+`--require-production` the CLI prints
+
+```text
+  Root:           none (the stream ended without a SyncCommitment) ✗
+```
+
+and exits non-zero.
 
 Continuing from an older cursor is still allowed (a client may have lost
 a response); the result is a fork the consumer can see (`Sequence: 9`
@@ -963,9 +1042,10 @@ instance stops rather than re-emitting successors of roots that already
 have them. To recover, restart **every** instance after the restore; a
 fresh process has no memory of the higher sequence and continues from
 the restored heads, while one that was not restarted keeps refusing every
-account it had advanced past the restored head, for as long as it runs. Consumers holding a newer `(sequence, root)` than the
-restored deployment will reject its next commitment as not following
-theirs; that is the intended signal that a rollback happened.
+account it had advanced past the restored head, for as long as it runs.
+Consumers holding a newer `(sequence, root)` than the restored
+deployment will reject its next commitment as not following theirs; that
+is the intended signal that a rollback happened.
 
 ### 8.4 Clones and restored snapshots
 
@@ -981,6 +1061,9 @@ ERROR instance record written by another holder of this instance id: a clone or 
 
 A quarantined instance refuses syncs with `UNAVAILABLE: instance
 quarantined …`, keeps its identity, and keeps serving its key to peers.
+Only syncs are refused: the consent RPCs (initialize, revoke, extend,
+delete) still run and still mutate consent state, so a quarantined
+instance left in a load balancer keeps changing the deployment's data.
 Stop one of the two (the older one, if you can tell) and restart the
 other; a restart draws a new instance id. `tee.heartbeat_secs = 0`
 disables the check for a single-instance development setup.
@@ -995,9 +1078,24 @@ disables the check for a single-instance development setup.
   fork (8.2); the deployment does not. The design calls this the bounded
   residual (§7.6).
 - **Clocks.** `expires_at` is compared across instances, so their clocks
-  must agree to within `sync_lease_secs`. Under SNP the host controls
-  guest time; the stale-lease rule above bounds what a skewed clock can
-  do, it does not remove the dependency.
+  must agree to within one `sync_lease_secs`: inside that bound a live
+  lease is always honoured and an expired one is always taken over.
+  Beyond it a lease is either stolen while its holder still syncs (a
+  clock behind the holder's by more than a lease) or held past its
+  intended end (a clock ahead), never both, and the far-future rule
+  (8.1) caps the second case at twice `sync_lease_secs`. Under SNP the
+  host controls guest time; these rules bound what a skewed clock can
+  do, they do not remove the dependency.
+- **One `sync_lease_secs` fleet-wide.** The rule assumes every instance
+  is configured with the same `commitment.sync_lease_secs`, and nothing
+  enforces it: each instance judges a lease against *its own* value.
+  **Lowering** it needs a stop-all/start-all — during a rolling restart
+  an instance with the smaller value reads its peers' fresh leases as
+  far-future and steals them, and the account is then synced twice. The
+  tolerance absorbs a decrease down to half the old value and no
+  further, and clock skew eats into that margin, so do not rely on it.
+  **Raising** it is safe with a rolling restart: the larger value only
+  widens the window the restarted instance honours.
 - **Restarts after a restore.** Every instance must restart (8.3); one
   forgotten instance stays broken for the accounts it had advanced.
 
@@ -1144,8 +1242,9 @@ empty. A batch whose claimed records span currencies is not sealed either
   chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's roots
   before starting. What the fallback cannot do, and refuses by name at
   boot: a VLEK-signed report (`KEY_INFO.SIGNING_KEY = 1` — AWS's model;
-  the host must provision the VLEK table, which this stack does not
-  verify) and a report whose `CHIP_ID` is all zeros (`MASK_CHIP_ID` set
+  a provisioned VLEK table boots, its chain verifies under AMD's ARK like a
+  VCEK's, but production verifiers refuse VLEK-signed reports — RFC-0016:
+  no per-chip identity — so a VLEK host cannot run a production deployment) and a report whose `CHIP_ID` is all zeros (`MASK_CHIP_ID` set
   on the host). The guest needs egress to the KDS (or a mirror named in
   `base_url`) on table-less hosts, **and a CA bundle** (`ca-certificates`
   in the image): the fetch trusts the platform store, and a scratch image
@@ -1264,6 +1363,8 @@ commitment {
 | Re-wrap sweep | `store envelope re-wrap sweep report=RewrapReport { … }`, then `every consent record is sealed under the current epoch; earlier epochs may be retired` |
 | Epoch rollback (startup failure) | `configured epoch 1 is below the recorded epoch 2: a rollback; restore tee.store_envelope.epoch` |
 | Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
+| Retired record read | `record sealed under a retired epoch: reading it as absent` with the namespace, key and epoch |
+| Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Committee pinned | `Deduplication committee pinned (RFC-0015) committee=… epochs=[…] fs_committee=…` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |

@@ -11,6 +11,15 @@ use bdp_sync_commitment::{HeadHandle, Lease, SyncHead, SyncHeadStore};
 
 use crate::{deserialize, kv_to_domain, serialize};
 
+/// Clock skew tolerated on another holder's lease, in multiples of
+/// `lease_secs`.
+///
+/// A lease read as expiring beyond `now + (1 + this) * lease_secs` is stale
+/// (see [`SyncHeadStoreKv::acquire`]). One lease of allowance covers ordinary
+/// clock disagreement between instances without letting a slow clock steal a
+/// peer's fresh lease.
+const LEASE_SKEW_TOLERANCE_LEASES: i64 = 1;
+
 /// [`SyncHeadStore`] over one KV namespace (`sync_heads`, no TTL).
 pub struct SyncHeadStoreKv<S> {
     store: S,
@@ -50,33 +59,43 @@ impl<S: KvStore> SyncHeadStore for SyncHeadStoreKv<S> {
             let (head, version) = self.current(&key).await?;
             if let Some(lease) = head.lease.as_ref().filter(|l| l.holder != holder) {
                 // A lease is never granted for longer than `lease_secs` (every
-                // instance of a deployment shares the setting), so one that
-                // expires further ahead came from a clock that ran ahead or
-                // from a bad write. Treating it as live would lock the
-                // account fleet-wide for as long as the skew says.
-                let far_future = lease.expires_at > now.saturating_add(lease_secs);
-                if far_future {
-                    tracing::warn!(
+                // instance of a deployment shares the setting), so the furthest
+                // ahead a peer whose clock agrees with ours can place
+                // `expires_at` is `now + lease_secs`. Clocks do not agree
+                // exactly, and a lease is rewritten at every acquisition, so a
+                // holder whose clock runs ahead of ours by up to one lease is
+                // tolerated: anything up to `now + 2 * lease_secs` is honoured.
+                // Beyond that the value did not come from a peer we can agree
+                // with -- a clock far ahead, or a bad write -- and honouring it
+                // would lock the account fleet-wide for as long as the skew
+                // says, so it is treated as stale. Nothing narrower would do:
+                // with no tolerance the test reduces to `holder_now >
+                // reader_now`, and every reader whose clock is a second behind
+                // steals every fresh lease.
+                let horizon = now
+                    .saturating_add(lease_secs)
+                    .saturating_add(LEASE_SKEW_TOLERANCE_LEASES.saturating_mul(lease_secs));
+                match (lease.expires_at > horizon, lease.expires_at > now) {
+                    (true, _) => tracing::warn!(
                         consent_id,
                         account_id,
-                        expires_in_secs = lease.expires_at - now,
+                        expires_in_secs = lease.expires_at.saturating_sub(now),
                         lease_secs,
                         "sync lease expires further ahead than this deployment grants: treating it as stale"
-                    );
-                } else if lease.expires_at > now {
-                    return Err(DomainError::SyncInProgress {
-                        consent_id: consent_id.to_string(),
-                        account_id: account_id.to_string(),
-                        retry_after_secs: (lease.expires_at - now).max(1),
-                    });
-                }
-                if !far_future {
-                    tracing::warn!(
+                    ),
+                    (false, true) => {
+                        return Err(DomainError::SyncInProgress {
+                            consent_id: consent_id.to_string(),
+                            account_id: account_id.to_string(),
+                            retry_after_secs: lease.expires_at.saturating_sub(now).max(1),
+                        })
+                    }
+                    (false, false) => tracing::warn!(
                         consent_id,
                         account_id,
-                        expired_secs_ago = now - lease.expires_at,
+                        expired_secs_ago = now.saturating_sub(lease.expires_at),
                         "taking over an expired sync lease"
-                    );
+                    ),
                 }
             }
             let mut leased = head.clone();
@@ -241,6 +260,47 @@ mod tests {
         let _live = store.acquire("c", "b", [1; 16], 100, 60).await.unwrap();
         let err = store.acquire("c", "b", [2; 16], 120, 60).await.unwrap_err();
         assert!(matches!(err, DomainError::SyncInProgress { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_a_lease_within_the_skew_tolerance_is_honoured() {
+        let store = make_store();
+        // Same clock: the lease expires exactly at the reader's horizon.
+        let _live = store.acquire("c", "exact", [1; 16], 100, 60).await.unwrap();
+        let err = store
+            .acquire("c", "exact", [2; 16], 100, 60)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::SyncInProgress { .. }), "{err:?}");
+
+        // A holder one full lease ahead (expires at 100 + 2 * 60): the last
+        // value inside the tolerance.
+        let _live = store.acquire("c", "edge", [1; 16], 160, 60).await.unwrap();
+        let err = store
+            .acquire("c", "edge", [2; 16], 100, 60)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::SyncInProgress { .. }), "{err:?}");
+
+        // One second past the tolerance is stale and taken over.
+        let skewed = store.acquire("c", "past", [1; 16], 161, 60).await.unwrap();
+        let taken = store.acquire("c", "past", [2; 16], 100, 60).await.unwrap();
+        let err = store
+            .advance("c", "past", &skewed, head(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::TemporarilyUnavailable { .. }));
+        store.advance("c", "past", &taken, head(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_a_reader_whose_clock_is_behind_does_not_steal_a_fresh_lease() {
+        let store = make_store();
+        // The holder's clock reads 101, the reader's 100: ordinary skew, and
+        // the reader must still see the lease as live.
+        let _live = store.acquire("c", "a", [1; 16], 101, 60).await.unwrap();
+        let err = store.acquire("c", "a", [2; 16], 100, 60).await.unwrap_err();
+        assert!(matches!(err, DomainError::SyncInProgress { .. }), "{err:?}");
     }
 
     #[tokio::test]
