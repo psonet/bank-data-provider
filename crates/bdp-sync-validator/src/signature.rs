@@ -732,10 +732,11 @@ mod tests {
         );
     }
 
-    /// RFC-0015 end to end: a stand-in committee signs a handle, the seal
-    /// source verifies it and hands the facts over, the local enclave signs
-    /// `settle_sig`, and the verifier accepts it with its own copy of the
-    /// committee key and manifest digest.
+    /// RFC-0015 end to end: a stand-in committee signs a handle and
+    /// delivers the key and tag it signed under, the seal source verifies
+    /// it under exactly those and hands the facts over, the local enclave
+    /// signs `settle_sig`, and the verifier accepts it under the key the
+    /// seal disclosed — and under no other.
     #[tokio::test]
     async fn test_seal_round_trip_with_the_local_enclave_and_a_stand_in_committee() {
         use bdp_sync_prover::seal::stand_in::StandInCommittee;
@@ -746,9 +747,8 @@ mod tests {
         use bdp_sync_prover_local::{LocalEnclave, SealingKey};
 
         let committee = std::sync::Arc::new(StandInCommittee::new(11, 3));
-        let keys = std::sync::Arc::new(committee.keys());
         let attester = [0xA7; 20];
-        let source = CommitteeSealSource::new(keys.clone(), committee.clone(), attester);
+        let source = CommitteeSealSource::new(committee.clone(), attester);
         let claimed = tally_claimed([([0xC7; 32], 826, 42, 5), ([0xC7; 32], 826, 8, 7)]);
         let seals = source.seals_for(&claimed, 2).await;
         assert_eq!(seals.len(), 1);
@@ -764,7 +764,7 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: Vec::new(),
             srs_digest: [0xD1; 32],
-            fs_committee: keys.pin(),
+            fs_committee: [0u8; 32],
         };
         let enclave = LocalEnclave::new(SealingKey::new([0x42; 32]), manifest).unwrap();
         let rm = *enclave.rm_digest();
@@ -788,12 +788,14 @@ mod tests {
             .try_into()
             .unwrap();
 
-        // The verifier: its own committee key, its own manifest digest.
+        // The verifier: the committee key the seal disclosed, its own
+        // manifest digest.
+        assert_eq!(input.fs_group_key, committee.group_key());
         let fields = SettlementFields {
             context: &input.context,
             seal_id: &input.seal_id,
             fs_epoch: 3,
-            fs_group_key: &committee.group_key(),
+            fs_group_key: &input.fs_group_key,
             rm_digest: &rm,
             commitment_root: &root,
             sequence: 2,

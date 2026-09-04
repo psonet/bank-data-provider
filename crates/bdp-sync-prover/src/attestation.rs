@@ -152,6 +152,15 @@ pub struct BatchSeal {
     pub seal_id: Vec<u8>,
     /// The committee signing epoch that verified the batch.
     pub fs_epoch: u32,
+    /// The committee key the enclave verified the handle under, as the
+    /// fingerprint service delivered it with the seal (BLS12-381 G2,
+    /// compressed). Bound into `settle_sig`; whether it is the committee's
+    /// real key is L2's check against the committee's epoch directory.
+    pub fs_group_key: Vec<u8>,
+    /// The RFC 9380 hash-to-curve tag that key was used with, likewise as
+    /// delivered. Not signed: it says how the handle signature was checked,
+    /// which the enclave states and a reader takes as such.
+    pub handle_dst: String,
     /// ISO 4217 numeric currency code of the certified total.
     pub currency: u16,
     /// Whole units of the certified total.
@@ -161,8 +170,8 @@ pub struct BatchSeal {
     /// The settlement day the batch is dated to.
     pub worldwide_day: u64,
     /// Ed25519 under the enclave key, tag 0x12, over
-    /// [`crate::identity::SettlementPayload`] (the committee key included,
-    /// though not carried here).
+    /// [`crate::identity::SettlementPayload`] — `fs_group_key` included, so
+    /// a verifier checks this signature under the key the seal discloses.
     pub settle_sig: Vec<u8>,
 }
 

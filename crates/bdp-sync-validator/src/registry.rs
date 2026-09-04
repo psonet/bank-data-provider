@@ -740,52 +740,6 @@ mod tests {
     }
 
     #[test]
-    fn test_committee_pin_matches_the_prover() {
-        use bdp_sync_prover::seal::CommitteeKeys;
-
-        // The pin a prover writes into its runtime manifest and the pin a
-        // verifier recomputes from its registry are the same bytes, or the
-        // registry entry names a committee no stream can match.
-        let entry = CommitteeEntry {
-            id: "psonet-fs-mainnet".to_string(),
-            handle_dst: None,
-            group_keys: [(1, group_key(1)), (2, group_key(2))].into_iter().collect(),
-        };
-        let theirs = CommitteeKeys::new(
-            entry.id.clone(),
-            [(1, group_key_bytes(1)), (2, group_key_bytes(2))]
-                .into_iter()
-                .collect(),
-            None,
-        )
-        .expect("the default tag is valid");
-        assert_eq!(entry.pin().expect("a well-formed committee"), theirs.pin());
-
-        // And with a tag of the committee's own.
-        let tagged = CommitteeEntry {
-            handle_dst: Some("BDP-FS-HANDLE-V9".to_string()),
-            ..entry.clone()
-        };
-        let theirs_tagged = CommitteeKeys::new(
-            tagged.id.clone(),
-            [(1, group_key_bytes(1)), (2, group_key_bytes(2))]
-                .into_iter()
-                .collect(),
-            Some(b"BDP-FS-HANDLE-V9".to_vec()),
-        )
-        .expect("an ASCII tag is valid");
-        assert_eq!(
-            tagged.pin().expect("a well-formed committee"),
-            theirs_tagged.pin()
-        );
-        assert_ne!(tagged.pin().ok(), entry.pin().ok());
-        assert_eq!(
-            DEFAULT_HANDLE_DST,
-            bdp_sync_prover::seal::DEFAULT_HANDLE_DST
-        );
-    }
-
-    #[test]
     fn test_the_source_policy_carries_the_committee_pins() {
         let reg = committees(&format!(
             r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "1": "{}" }} }} ]"#,

@@ -34,7 +34,7 @@ use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::{
-    AttesterKey, BuildProfile, CommitteeKeys, CommitteeSealSource, EnclaveOperations, NotServedYet,
+    AttesterKey, BuildProfile, CommitteeSealSource, EnclaveOperations, NotServedYet,
     RegistrationSlot, RuntimeManifest, TransactionSyncProver,
 };
 use bdp_sync_prover_local::{build_enclave, install_configured_registration};
@@ -205,21 +205,13 @@ async fn run_server<CS, SS, SSS, HS>(
     // measured binary is configured against; its digest is bound into the
     // enclave's boot IDENTITY report so a verifier can tell production from
     // sandbox or mock. Secrets never enter it.
-    // RFC-0015: the deduplication committee this deployment seals against,
-    // pinned into the manifest; and the organisation's attester credential,
-    // which must be the configured attester.
-    let committee_keys = config.fingerprint.committee.as_ref().map(|c| {
-        Arc::new(
-            CommitteeKeys::new(
-                c.id.clone(),
-                c.group_key_bytes()
-                    .expect("fingerprint.committee.group_keys must be hex"),
-                c.handle_dst_bytes().unwrap_or_else(|e| panic!("{e}")),
-            )
-            .expect("fingerprint.committee.handle_dst must be a non-empty ASCII tag"),
-        )
-    });
-    let fs_committee = committee_keys.as_ref().map_or([0u8; 32], |k| k.pin());
+    // RFC-0015: no committee is configured here. The fingerprint service
+    // discloses the group key and the hash-to-curve tag with every seal it
+    // signs, the enclave verifies the handle under exactly those, and the
+    // seal carries both. The manifest's `fs_committee` is reserved zero.
+    // What the deployment does hold is the organisation's attester
+    // credential, which must be the configured attester.
+    let fs_committee = [0u8; 32];
     if let Some(path) = &config.fingerprint.attester_key_file {
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("cannot read fingerprint.attester_key_file {path}: {e}"));
@@ -235,18 +227,10 @@ async fn run_server<CS, SS, SSS, HS>(
         );
         info!(attester = %key.address(), "Attester credential loaded (RFC-0015)");
     }
-    match &committee_keys {
-        Some(keys) => info!(
-            committee = %keys.id,
-            epochs = ?keys.group_keys.keys().collect::<Vec<_>>(),
-            fs_committee = %hex::encode(fs_committee),
-            "Deduplication committee pinned (RFC-0015)"
-        ),
-        None => warn!(
-            "no fingerprint.committee configured: batches are not sealed and the production \
-             source policy rejects this stream"
-        ),
-    }
+    info!(
+        attester = %hex::encode(config.fingerprint.attester),
+        "batch sealing: waiting for the committee to serve seals (RFC-0015)"
+    );
 
     let runtime_manifest = RuntimeManifest {
         provider: "teller".to_string(),
@@ -348,21 +332,10 @@ async fn run_server<CS, SS, SSS, HS>(
     let prover = Arc::new(
         TransactionSyncProver::new(fingerprinter, enclave, Arc::clone(&metrics))
             .with_registration(registration)
-            .with_seal_source(Arc::new(match committee_keys {
-                Some(keys) => CommitteeSealSource::new(
-                    keys,
-                    Arc::new(NotServedYet::new(config.fingerprint.attester)),
-                    config.fingerprint.attester,
-                ),
-                None => CommitteeSealSource::new(
-                    Arc::new(
-                        CommitteeKeys::new("none", Default::default(), None)
-                            .expect("the default handle DST is valid"),
-                    ),
-                    Arc::new(NotServedYet::new(config.fingerprint.attester)),
-                    config.fingerprint.attester,
-                ),
-            })),
+            .with_seal_source(Arc::new(CommitteeSealSource::new(
+                Arc::new(NotServedYet::new(config.fingerprint.attester)),
+                config.fingerprint.attester,
+            ))),
     );
     let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
         Arc::clone(&consent_service),

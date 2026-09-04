@@ -392,6 +392,11 @@ where
                                 settle_sig: seal.settle_sig.clone().into(),
                                 fs_epoch: seal.fs_epoch,
                                 context: seal.context.to_vec().into(),
+                                // RFC-0015: the committee key and tag the
+                                // enclave verified the handle under, as the
+                                // fingerprint service delivered them.
+                                fs_group_key: seal.fs_group_key.clone().into(),
+                                handle_dst: seal.handle_dst.clone().into(),
                                 _unknown_fields: Default::default(),
                             })
                             .collect(),
