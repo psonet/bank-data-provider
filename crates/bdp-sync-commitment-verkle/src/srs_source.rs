@@ -41,6 +41,12 @@ pub enum SrsFormat {
     /// The Ethereum KZG ceremony JSON (`g1_monomial`, `g2_monomial`, …).
     EthereumKzgJson,
     /// This crate's canonical bytes (`[256 G1 lagrange][256 G1 monomial][τG2][G2]`).
+    ///
+    /// Produced by [`KzgSrs::canonical_bytes`] only — no shipped tool
+    /// writes such a file today, so a deployment that wants one converts
+    /// the ceremony JSON itself
+    /// (`parse_ethereum_kzg_json(..)?.canonical_bytes()`). The validator's
+    /// C ABI `bdp_install_srs` accepts this format and no other.
     BdpSrsBin,
     /// The compiled-in development SRS. Public trapdoor; never for production.
     #[default]
@@ -139,7 +145,7 @@ pub fn parse_srs(bytes: &[u8], format: SrsFormat) -> Result<KzgSrs<Bls12_381>, S
 /// startup failure the operator sees.
 pub async fn fetch_source_bytes(source: &str) -> Result<Vec<u8>, SrsError> {
     let err = |reason: String| SrsError::Source {
-        location: source.to_string(),
+        location: redacted_source(source),
         reason,
     };
     if let Some(path) = source.strip_prefix("file://") {
@@ -180,7 +186,7 @@ pub async fn load_srs(spec: &SrsSpec) -> Result<KzgSrs<Bls12_381>, SrsError> {
         return Ok(embedded_dev_srs());
     }
     let expected = spec.sha256.as_deref().ok_or_else(|| SrsError::Source {
-        location: spec.source.clone(),
+        location: redacted_source(&spec.source),
         reason: "commitment.srs.sha256 is required for a non-embedded SRS".into(),
     })?;
     let bytes = fetch_source_bytes(&spec.source).await?;
@@ -224,13 +230,42 @@ pub async fn install_srs_from_spec(spec: &SrsSpec) -> Result<[u8; 32], SrsError>
         );
     } else {
         tracing::info!(
-            source = %spec.source,
+            source = %redacted_source(&spec.source),
             format = ?spec.format,
             srs_digest = %hex_lower(&digest),
             "KZG SRS installed from pinned source"
         );
     }
     Ok(digest)
+}
+
+/// The part of an SRS source that may be logged or put in an error: its
+/// scheme, host and path.
+///
+/// An `http(s)` source can carry credentials the deployment must not leak
+/// into logs or error strings (DH-2, DH-3): a presigned S3 URL puts its
+/// signature in the query string, and an authority may carry
+/// `user:password@`. Both are dropped. Bare paths and `file://` sources
+/// have neither component and are returned unchanged.
+fn redacted_source(source: &str) -> String {
+    let Some((scheme, rest)) = source
+        .split_once("://")
+        .filter(|(scheme, _)| *scheme == "http" || *scheme == "https")
+    else {
+        return source.to_string();
+    };
+    // Everything from the first `?` or `#` is query and fragment.
+    let authority_and_path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, path) = match authority_and_path.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (authority_and_path, None),
+    };
+    // `userinfo@host` — keep the host only.
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    match path {
+        Some(path) => format!("{scheme}://{host}/{path}"),
+        None => format!("{scheme}://{host}"),
+    }
 }
 
 fn decode_hex(t: &str) -> Option<Vec<u8>> {
@@ -289,6 +324,60 @@ mod tests {
                 || !parse_ethereum_kzg_json(text.as_bytes())
                     .expect("parsed")
                     .is_consistent()
+        );
+    }
+
+    #[test]
+    fn test_redacted_source_drops_query_fragment_and_credentials() {
+        // A presigned S3 URL carries its signature in the query string.
+        assert_eq!(
+            redacted_source(
+                "https://bucket.s3.eu-west-1.amazonaws.com/srs/trusted_setup.json\
+                 ?X-Amz-Credential=AKIAEXAMPLE&X-Amz-Signature=deadbeef"
+            ),
+            "https://bucket.s3.eu-west-1.amazonaws.com/srs/trusted_setup.json"
+        );
+        assert_eq!(
+            redacted_source("http://example.test/srs.bin#frag"),
+            "http://example.test/srs.bin"
+        );
+        assert_eq!(
+            redacted_source("https://token:s3cret@example.test/srs.bin?sig=x"),
+            "https://example.test/srs.bin"
+        );
+        // No path, no query: unchanged but for the parse round trip.
+        assert_eq!(
+            redacted_source("https://example.test"),
+            "https://example.test"
+        );
+        // Bare paths and `file://` are left alone, `?` and `#` included:
+        // they are filename characters there, not URL delimiters.
+        assert_eq!(
+            redacted_source("file:///etc/bdp/trusted_setup_4096.json"),
+            "file:///etc/bdp/trusted_setup_4096.json"
+        );
+        assert_eq!(
+            redacted_source("/etc/bdp/odd?name#1.json"),
+            "/etc/bdp/odd?name#1.json"
+        );
+        assert_eq!(redacted_source(""), "");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_error_does_not_carry_the_query_string() {
+        let spec = SrsSpec {
+            source: "https://example.invalid/srs.json?X-Amz-Signature=deadbeef".into(),
+            format: SrsFormat::EthereumKzgJson,
+            sha256: None,
+        };
+        let error = load_srs(&spec)
+            .await
+            .err()
+            .expect("an unpinned source must fail");
+        assert!(
+            matches!(&error, SrsError::Source { location, .. }
+                if location == "https://example.invalid/srs.json"),
+            "the error must not carry the query string: {error:?}"
         );
     }
 

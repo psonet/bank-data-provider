@@ -44,7 +44,9 @@ if [ -n "$pinned" ] && [ "$pinned" != "$ovmf_sha" ]; then
   [ "$allow_drift" = 1 ] || exit 3
 fi
 vmm=$(jq -r '.vmm // "qemu"' "$reference")
-guest_features=$(jq -r '.guest_features // "0x1"' "$reference")
+# Normalised to 0x<hex> so the label matches the CLI's default label form
+# whatever spelling the profile uses ("1", "0x01", "0x1").
+guest_features=$(printf '0x%x' "$(( $(jq -r '.guest_features // "0x1"' "$reference") ))")
 kernel=$(jq -r '.kernel // empty' "$reference")
 initrd=$(jq -r '.initrd // empty' "$reference")
 cmdline=$(jq -r '.cmdline // empty' "$reference")
@@ -84,7 +86,6 @@ fi
 jq -s --argjson binaries "$binaries" '{
   schema_version: 1,
   require_production: false,
-  attesters: [],
   measurements: (map(.measurements[]) | unique_by(.measurement)),
   tcb_floors: {},
   srs_digests: [],

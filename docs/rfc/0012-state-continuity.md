@@ -94,9 +94,11 @@ runs and a takeover can only follow a crash or an abandoned stream: a
 lease outlives its holder by `commitment.sync_lease_secs` (default 120;
 zero is refused) and is then taken over. A running sync whose lease was
 nevertheless taken over fails at its next page, not after streaming
-everything. A lease that expires more than `sync_lease_secs` ahead of the
-reader's clock is treated as stale, since no instance grants a longer
-one. No two
+everything. A lease that expires more than *twice* `sync_lease_secs`
+ahead of the reader's clock is treated as stale: no instance grants a
+lease longer than `sync_lease_secs`, and the second one is the skew
+tolerance, so a reader whose clock lags a holder's by up to one lease
+still honours the holder's fresh lease instead of stealing it. No two
 ingestions of one account overlap across the instances of a deployment,
 and none across distinct accounts wait for each other.
 
@@ -113,7 +115,11 @@ commitments for one account with the same `prev_commitment_root` and the
 same `sequence` but different roots are an equivocation a consumer can
 now name; a consumer that pins the last `(sequence, commitment_root)` it
 accepted checks the next one is `(sequence + 1, prev = root)`. The CLI
-prints the sequence and, given `--after <sequence>:<root>`, enforces it.
+prints the sequence and, given `--after <sequence>:<root>`, enforces it
+against the **last** `SyncCommitment` of the stream (earlier
+commitments of a multi-page stream are not chained). A stream that ends
+without a commitment carries nothing to check and is refused under
+`--after` or `--require-production`.
 
 Continuing from a cursor other than the head's is still allowed (a
 consumer may have lost the last response): the resulting commitment gets

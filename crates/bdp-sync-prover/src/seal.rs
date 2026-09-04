@@ -70,6 +70,9 @@ pub enum SealError {
     HandleInvalid(String),
     /// The committee could not be reached or refused.
     Committee(String),
+    /// The committee this deployment is configured with is not usable: a
+    /// boot-time refusal (AR-2), never the outcome of a seal attempt.
+    Config(String),
     /// The batch spans currencies; no total until they are converted.
     MixedCurrencies,
     /// A record's amount is malformed (`atto` not below 10^18) or the
@@ -84,6 +87,7 @@ impl fmt::Display for SealError {
             Self::UnknownEpoch(e) => write!(f, "no committee key for epoch {e}"),
             Self::HandleInvalid(why) => write!(f, "committee handle does not verify: {why}"),
             Self::Committee(why) => write!(f, "committee: {why}"),
+            Self::Config(why) => write!(f, "committee configuration: {why}"),
             Self::MixedCurrencies => f.write_str("claimed records span currencies; no total"),
             Self::InvalidAmount(why) => write!(f, "amount: {why}"),
         }
@@ -148,6 +152,12 @@ pub struct CommitteeHandle {
 }
 
 /// Hash `msg` to G1 per RFC 9380 (SSWU, random oracle) under `dst`.
+///
+/// The output is a point of the prime-order subgroup by construction (the
+/// map clears the cofactor), which is the other half of what makes the
+/// pairing check in [`verify_handle`] meaningful: both of its arguments
+/// are in the subgroup, one from here and one from
+/// `deserialize_compressed`.
 fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
     let hasher = MapToCurveBasedHasher::<
         G1Projective,
@@ -161,6 +171,14 @@ fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
 }
 
 /// Verify a committee handle against `group_key` (G2, compressed).
+///
+/// `deserialize_compressed` is what makes the rest sound: it rejects bytes
+/// that are not on the curve and points outside the prime-order subgroup,
+/// so the only degenerate point that can reach the pairing is the identity
+/// — which is why refusing it here is enough. Do not reach for
+/// `deserialize_compressed_unchecked`: it drops both checks, and a
+/// small-subgroup key or an off-curve signature would then be handed
+/// straight to the pairing.
 pub fn verify_handle(
     handle: &CommitteeHandle,
     group_key: &[u8],
@@ -246,10 +264,11 @@ impl CommitteeKeys {
     ///
     /// # Errors
     ///
-    /// [`SealError::Committee`] when `dst` is empty (RFC 9380 forbids an
+    /// [`SealError::Config`] when `dst` is empty (RFC 9380 forbids an
     /// empty domain separation tag) or is not ASCII (no published tag is).
     /// Validated here rather than at the first seal, so a mistyped tag
-    /// fails the boot that would otherwise pin it into the manifest (AR-2).
+    /// fails the boot that would otherwise pin it into the manifest (AR-2);
+    /// the variant says so, since no seal attempt can produce it.
     pub fn new(
         id: impl Into<String>,
         group_keys: BTreeMap<u32, Vec<u8>>,
@@ -266,12 +285,12 @@ impl CommitteeKeys {
         }
         let dst = dst.unwrap_or_else(|| DEFAULT_HANDLE_DST.to_vec());
         if dst.is_empty() {
-            return Err(SealError::Committee(
+            return Err(SealError::Config(
                 "handle DST is empty; RFC 9380 forbids an empty domain separation tag".into(),
             ));
         }
         if !dst.is_ascii() {
-            return Err(SealError::Committee(
+            return Err(SealError::Config(
                 "handle DST is not ASCII; it cannot be the committee's published tag".into(),
             ));
         }
@@ -515,6 +534,7 @@ impl SealAttempt {
             Err(SealError::HandleInvalid(_)) => "handle_invalid",
             Err(SealError::UnknownEpoch(_)) => "unknown_epoch",
             Err(SealError::Committee(_)) => "committee_error",
+            Err(SealError::Config(_)) => "config_error",
         }
     }
 }
@@ -905,11 +925,11 @@ mod tests {
         let keys = || StandInCommittee::new(1, 7).keys().group_keys;
         assert!(matches!(
             CommitteeKeys::new("c", keys(), Some(Vec::new())),
-            Err(SealError::Committee(_))
+            Err(SealError::Config(_))
         ));
         assert!(matches!(
             CommitteeKeys::new("c", keys(), Some("BDP-FS-HANDLE-Vé".as_bytes().to_vec())),
-            Err(SealError::Committee(_))
+            Err(SealError::Config(_))
         ));
         // The default tag and any ASCII tag are accepted.
         assert_eq!(

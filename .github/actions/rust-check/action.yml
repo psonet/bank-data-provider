@@ -33,8 +33,8 @@ runs:
       # `-D warnings` enforcement. Tighten once the debt is paid down.
       run: cargo clippy --workspace --all-targets
 
-    # The C FFI surface (`cdylib`, the install entry points) is behind a
-    # feature flag, so `--workspace` never builds it.
-    - name: cargo check (validator FFI)
+    # Everything C-facing in the validator is behind the `ffi` feature, which
+    # no other job enables; without this the C ABI would rot unnoticed.
+    - name: cargo check (validator C ABI)
       shell: bash
       run: cargo check -p bdp-sync-validator --features ffi

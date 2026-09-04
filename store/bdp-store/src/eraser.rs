@@ -5,6 +5,11 @@
 //! consent does. Keys are found with a prefix scan
 //! (`KvStore::list_keys_with_prefix`), so no namespace is ever loaded into
 //! memory for a deletion — the retention janitor makes deletion routine.
+//!
+//! Erasure is **best-effort against a concurrent sync**: the lease check and
+//! the deletions are separate reads and writes, not one transaction. See
+//! [`KvConsentEraser::erase_consent`] for what a sync that starts in between
+//! sees.
 
 use bdp_core::consent::{ConsentStateEraser, ErasureReport};
 use bdp_integration::error::DomainError;
@@ -98,6 +103,26 @@ impl<S: KvStore> KvConsentEraser<S> {
 }
 
 impl<S: KvStore + 'static> ConsentStateEraser for KvConsentEraser<S> {
+    /// Erase every snapshot, tree state and sync head under `{consent_id}:`.
+    ///
+    /// Idempotent: a consent with nothing left (already erased, or one that
+    /// never synced) reports zeroes. Refuses with
+    /// [`DomainError::SyncInProgress`] while a sync holds one of the
+    /// consent's account leases (RFC-0012).
+    ///
+    /// # Best-effort against a concurrent sync
+    ///
+    /// The lease check and the deletions are not one transaction, so a sync
+    /// that acquires a lease between them is not refused: its head is
+    /// deleted under it, and the `advance` at the end of its page fails the
+    /// compare-and-swap (the head it read is gone), so that sync ends in
+    /// error rather than writing onto an erased consent. The window is the
+    /// duration of the three scans. What can then remain is what that sync
+    /// wrote after the corresponding namespace was scanned — snapshots and
+    /// tree states, both TTL-bounded; the deletion of the consent record
+    /// itself is not undone. A caller that must close the window entirely
+    /// has to stop the syncs first (revoke the consent and wait out
+    /// `sync_lease_secs`).
     fn erase_consent<'a>(
         &'a self,
         consent_id: &'a str,

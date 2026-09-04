@@ -5,7 +5,8 @@
 //! {
 //!   "schema_version": 1,
 //!   "require_production": true,
-//!   "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+//!   "attesters_offline": [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+//!   "attesters_source":  "l2:psonet-mainnet/AttesterRegistry@block 1234567",
 //!   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
 //!   "revoked_measurements": [ "3f77… (a withdrawn release, never accepted)" ],
 //!   "tcb_floors":   { "snp": 21, "microcode": 209 },
@@ -32,7 +33,11 @@
 //! prover hashes into the runtime manifest's `fs_committee` pin, so a
 //! verifier recomputes that pin ([`CommitteeEntry::pin`]) and can tell
 //! *which* committee a deployment seals against instead of only that it
-//! pinned something.
+//! pinned something. Each `group_keys` value must be a compressed
+//! BLS12-381 G2 point, checked when the document loads; the shipped
+//! template `deploy/verifier/registry.example.json` therefore carries the
+//! G2 generator as its placeholder key — a valid point that no committee
+//! uses, and which an operator replaces along with the id.
 //!
 //! Several registries merge (a verifier's own policy plus a release's
 //! published measurements): lists union, floors take the maximum, and
@@ -43,6 +48,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+use ark_bls12_381::G2Affine;
+use ark_serialize::CanonicalDeserialize;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -190,25 +197,55 @@ impl CommitteeEntry {
     ///
     /// # Errors
     ///
-    /// [`RegistryError::InvalidHex`] when a key is not 96 hex-encoded bytes.
+    /// [`RegistryError::InvalidHex`] when a key is not 96 hex-encoded bytes,
+    /// [`RegistryError::InvalidCommittee`] when it is not a compressed
+    /// BLS12-381 G2 point.
     pub fn pin(&self) -> Result<[u8; 32], RegistryError> {
         let mut h = Sha256::new();
         h.update(COMMITTEE_PIN_DOMAIN);
         push_len_prefixed(&mut h, self.id.as_bytes());
         push_len_prefixed(&mut h, self.dst());
         for (epoch, key) in &self.group_keys {
-            let key = decode_hex("fs_committees.group_keys", key, Some(&[GROUP_KEY_LEN]))?;
+            let key = self.decode_group_key(*epoch, key)?;
             h.update(epoch.to_le_bytes());
             push_len_prefixed(&mut h, &key);
         }
         Ok(h.finalize().into())
     }
 
-    /// This committee's key for `epoch`, if it has one.
+    /// This committee's key for `epoch`, if it has a usable one.
     pub fn group_key(&self, epoch: u32) -> Option<Vec<u8>> {
         self.group_keys
             .get(&epoch)
-            .and_then(|k| decode_hex("fs_committees.group_keys", k, Some(&[GROUP_KEY_LEN])).ok())
+            .and_then(|k| self.decode_group_key(epoch, k).ok())
+    }
+
+    /// The bytes of one `group_keys` entry: 96 hex-encoded bytes that
+    /// deserialize as a compressed BLS12-381 G2 point.
+    ///
+    /// The curve check is why a mistyped key is an `InvalidCommittee` at
+    /// load and not a `settle_sig FAILED` in the middle of a stream, where
+    /// it would be indistinguishable from a forged seal: a key that is not
+    /// a point verifies nothing, and the deployment's prover refuses the
+    /// same bytes at boot (AR-2). `deserialize_compressed` is what performs
+    /// the on-curve and prime-order subgroup checks.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::InvalidHex`] when the value is not 96 hex-encoded
+    /// bytes, [`RegistryError::InvalidCommittee`] naming `epoch` when those
+    /// bytes are not a compressed G2 point.
+    fn decode_group_key(&self, epoch: u32, key: &str) -> Result<Vec<u8>, RegistryError> {
+        let bytes = decode_hex("fs_committees.group_keys", key, Some(&[GROUP_KEY_LEN]))?;
+        if let Err(e) = G2Affine::deserialize_compressed(bytes.as_slice()) {
+            return Err(RegistryError::InvalidCommittee {
+                id: self.id.clone(),
+                reason: format!(
+                    "group_keys epoch {epoch} is not a compressed BLS12-381 G2 point: {e}"
+                ),
+            });
+        }
+        Ok(bytes)
     }
 }
 
@@ -229,8 +266,18 @@ pub struct VerifierRegistry {
     /// Apply the production source policy and attestation baseline.
     #[serde(default)]
     pub require_production: bool,
+    /// Offline mirror of the L2 `AttesterRegistry`: the attester addresses
+    /// whose registrations this verifier accepts. The design's membership
+    /// rule is a lookup in that contract, not a roster; this list exists
+    /// only because verifiers cannot query L2 yet, so it must be copied from
+    /// the contract and `attesters_source` must say from where. Under
+    /// `require_production` a non-empty list without a source is refused.
     #[serde(default)]
-    pub attesters: Vec<AttesterEntry>,
+    pub attesters_offline: Vec<AttesterEntry>,
+    /// Where `attesters_offline` was copied from: chain, contract and block
+    /// (free text, e.g. `l2:psonet-mainnet/AttesterRegistry@block 1234567`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attesters_source: Option<String>,
     #[serde(default)]
     pub measurements: Vec<MeasurementEntry>,
     /// Launch measurements this verifier has withdrawn (hex, same shape as
@@ -294,7 +341,8 @@ impl Default for VerifierRegistry {
         Self {
             schema_version: REGISTRY_SCHEMA_VERSION,
             require_production: false,
-            attesters: Vec::new(),
+            attesters_offline: Vec::new(),
+            attesters_source: None,
             measurements: Vec::new(),
             revoked_measurements: Vec::new(),
             tcb_floors: BTreeMap::new(),
@@ -314,6 +362,9 @@ impl Default for VerifierRegistry {
 /// Why a registry could not be used.
 #[derive(Debug)]
 pub enum RegistryError {
+    /// A production policy carries an offline mirror of governance state
+    /// without saying where it was copied from.
+    MissingMirrorSource(&'static str),
     Io {
         path: String,
         error: std::io::Error,
@@ -350,6 +401,11 @@ pub enum RegistryError {
 impl fmt::Display for RegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingMirrorSource(field) => write!(
+                f,
+                "registry {field} is set under require_production but attesters_source does not \
+                 say which L2 AttesterRegistry state it mirrors"
+            ),
             Self::Io { path, error } => write!(f, "registry {path}: {error}"),
             Self::Json(e) => write!(f, "registry is not valid JSON: {e}"),
             Self::UnsupportedSchema(v) => write!(
@@ -444,6 +500,7 @@ impl VerifierRegistry {
             return Err(RegistryError::UnsupportedSchema(self.schema_version));
         }
         self.trusted_attesters()?;
+        self.check_offline_mirrors()?;
         self.measurement_bytes()?;
         self.revoked_measurement_bytes()?;
         self.srs_digest_bytes()?;
@@ -608,7 +665,8 @@ impl VerifierRegistry {
     /// Whether this document carries anything a fragment has no say over.
     fn carries_policy_fields(&self) -> bool {
         self.require_production
-            || !self.attesters.is_empty()
+            || !self.attesters_offline.is_empty()
+            || self.attesters_source.is_some()
             || !self.revoked_measurements.is_empty()
             || !self.tcb_floors.is_empty()
             || !self.srs_digests.is_empty()
@@ -684,6 +742,9 @@ impl VerifierRegistry {
             });
         }
         merged.drop_revoked_measurements()?;
+        // The production rule on offline mirrors sees the merged policy,
+        // since `require_production` may come from another document.
+        merged.check_offline_mirrors()?;
         Ok(MergedRegistries {
             registry: merged,
             ignored,
@@ -744,8 +805,10 @@ impl VerifierRegistry {
     ///
     /// [`RegistryError::InvalidHex`] when a committee key is not 96
     /// hex-encoded bytes, and [`RegistryError::InvalidCommittee`] when a
-    /// committee names no id, no key, or a tag that is not a non-empty
-    /// ASCII string (RFC 9380 forbids an empty one).
+    /// committee names no id, no key, a tag that is not a non-empty ASCII
+    /// string (RFC 9380 forbids an empty one), or a key that is not a
+    /// compressed BLS12-381 G2 point — a key no seal could ever be
+    /// verified with.
     pub fn committee_pins(&self) -> Result<Vec<[u8; 32]>, RegistryError> {
         self.fs_committees
             .iter()
@@ -773,20 +836,19 @@ impl VerifierRegistry {
             .collect()
     }
 
-    /// The committee key to verify a seal's `settle_sig` with.
+    /// The committee key to verify a seal's `settle_sig` with: the key for
+    /// `epoch` of the committee whose recomputed pin equals `pinned`.
     ///
-    /// The rule: when the stream disclosed a runtime manifest, `pinned` is
-    /// its `fs_committee` and **only the committee whose recomputed pin
-    /// equals it** is consulted — a deployment seals against the committee
-    /// it pinned, and a key from any other one would verify a seal the
-    /// enclave never made under it. `None` (no manifest disclosed, which
-    /// only a permissive verifier tolerates) falls back to the first
-    /// committee in the document that has a key for `epoch`.
-    pub fn committee_group_key(&self, pinned: Option<&[u8; 32]>, epoch: u32) -> Option<Vec<u8>> {
-        self.fs_committees
-            .iter()
-            .filter(|c| pinned.is_none_or(|p| c.pin().is_ok_and(|own| own == *p)))
-            .find_map(|c| c.group_key(epoch))
+    /// `pinned` is the stream's `fs_committee` from its runtime manifest,
+    /// and **only** the committee it names is consulted — a deployment
+    /// seals against the committee it pinned, and a key from any other one
+    /// would verify a seal the enclave never made under it. A stream that
+    /// disclosed no manifest has no pin, hence no key here: its seals
+    /// cannot be checked at all, since the manifest digest is one of the
+    /// signed fields.
+    pub fn committee_group_key(&self, pinned: &[u8; 32], epoch: u32) -> Option<Vec<u8>> {
+        self.committee_by_pin(pinned)
+            .and_then(|c| c.group_key(epoch))
     }
 
     /// The committee this registry knows by its manifest pin, if any.
@@ -800,14 +862,22 @@ impl VerifierRegistry {
     /// floors take the maximum, `require_production` if either says so.
     pub fn merge(&mut self, other: Self) {
         self.require_production |= other.require_production;
-        for a in other.attesters {
+        for a in other.attesters_offline {
             if !self
-                .attesters
+                .attesters_offline
                 .iter()
                 .any(|x| x.address.eq_ignore_ascii_case(&a.address))
             {
-                self.attesters.push(a);
+                self.attesters_offline.push(a);
             }
+        }
+        match (&mut self.attesters_source, other.attesters_source) {
+            (Some(mine), Some(theirs)) if !theirs.is_empty() && *mine != theirs => {
+                mine.push_str(" | ");
+                mine.push_str(&theirs);
+            }
+            (mine @ None, Some(theirs)) if !theirs.is_empty() => *mine = Some(theirs),
+            _ => {}
         }
         for m in other.measurements {
             if !self
@@ -845,10 +915,25 @@ impl VerifierRegistry {
                 self.binaries.push(b);
             }
         }
-        // By id, whole: merging two key sets for one committee would
-        // produce an entry whose pin matches neither file's committee.
+        // By pin, like every other list here, and whole: merging two key
+        // sets for one committee would produce an entry whose pin matches
+        // neither file's committee. Two entries with the same id and
+        // different key sets are two committees to a verifier — a base
+        // policy plus an updated one during a rotation — and both are
+        // kept, which is the "two entries, two pins" recipe the operations
+        // guide prescribes for verifying historical streams. The id
+        // fallback covers an entry that cannot be pinned at all; loading
+        // refuses those, so it is a safety net, not a path.
         for c in other.fs_committees {
-            if !self.fs_committees.iter().any(|x| x.id == c.id) {
+            let pin = c.pin().ok();
+            let known = self
+                .fs_committees
+                .iter()
+                .any(|x| match (pin, x.pin().ok()) {
+                    (Some(theirs), Some(ours)) => theirs == ours,
+                    _ => x.id == c.id,
+                });
+            if !known {
                 self.fs_committees.push(c);
             }
         }
@@ -897,9 +982,25 @@ impl VerifierRegistry {
         self.signatures.clear();
     }
 
-    /// The trusted attester addresses.
+    /// A production policy that names attesters must say where the offline
+    /// mirror came from (the L2 `AttesterRegistry` is the source of truth).
+    /// Called per file by [`Self::validate`] and again by the CLI on the
+    /// merged policy, since `require_production` may come from another file.
+    pub fn check_offline_mirrors(&self) -> Result<(), RegistryError> {
+        let has_source = self
+            .attesters_source
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if self.require_production && !self.attesters_offline.is_empty() && !has_source {
+            return Err(RegistryError::MissingMirrorSource("attesters_offline"));
+        }
+        Ok(())
+    }
+
+    /// The trusted attester addresses (the offline mirror of the L2
+    /// `AttesterRegistry`; see [`Self::attesters_offline`]).
     pub fn trusted_attesters(&self) -> Result<Vec<AttesterAddress>, RegistryError> {
-        self.attesters
+        self.attesters_offline
             .iter()
             .map(|a| {
                 AttesterAddress::parse(&a.address).map_err(|e| RegistryError::InvalidAttester {
@@ -989,7 +1090,8 @@ mod tests {
     const SAMPLE: &str = r#"{
       "schema_version": 1,
       "require_production": true,
-      "attesters": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a", "label": "Acme" } ],
+      "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a", "label": "Acme" } ],
+      "attesters_source": "l2:test/AttesterRegistry@block 1",
       "measurements": [ { "measurement": "8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c", "label": "bdp v1 · 2 vCPU", "platform": "snp" } ],
       "tcb_floors": { "snp": 21, "microcode": 209 },
       "srs_digests": [ "61c061c061c061c061c061c061c061c061c061c061c061c061c061c061c061c0" ]
@@ -1034,13 +1136,13 @@ mod tests {
     #[test]
     fn test_merge_unions_lists_and_maxes_floors() {
         let mut mine = VerifierRegistry::from_json(
-            r#"{ "attesters": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a" } ], "tcb_floors": { "snp": 21, "tee": 1 } }"#,
+            r#"{ "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a" } ], "tcb_floors": { "snp": 21, "tee": 1 } }"#,
         )
         .unwrap();
         let release = VerifierRegistry::from_json(SAMPLE).unwrap();
         mine.merge(release);
         assert!(mine.require_production);
-        assert_eq!(mine.attesters.len(), 1, "same attester once");
+        assert_eq!(mine.attesters_offline.len(), 1, "same attester once");
         assert_eq!(mine.measurements.len(), 1);
         assert_eq!(mine.tcb_floors.get("snp"), Some(&21));
         assert_eq!(mine.tcb_floors.get("tee"), Some(&1));
@@ -1053,7 +1155,8 @@ mod tests {
         let err = VerifierRegistry::from_json(r#"{ "schema_version": 2 }"#).unwrap_err();
         assert!(matches!(err, RegistryError::UnsupportedSchema(2)));
         let err =
-            VerifierRegistry::from_json(r#"{ "attesters": [ { "address": "zz" } ] }"#).unwrap_err();
+            VerifierRegistry::from_json(r#"{ "attesters_offline": [ { "address": "zz" } ] }"#)
+                .unwrap_err();
         assert!(
             matches!(err, RegistryError::InvalidAttester { .. }),
             "{err}"
@@ -1064,9 +1167,24 @@ mod tests {
         assert!(matches!(err, RegistryError::Json(_)));
     }
 
-    /// 96 hex-encoded bytes: what a compressed BLS12-381 G2 point is.
-    fn group_key(byte: u8) -> String {
-        hex::encode([byte; GROUP_KEY_LEN])
+    /// A committee key as one must be: `n · G2`, compressed, hex — 96
+    /// bytes that decode as a point. `n` picks a distinct key.
+    fn group_key(n: u64) -> String {
+        use ark_ec::{AffineRepr, CurveGroup};
+        use ark_serialize::CanonicalSerialize;
+
+        let point =
+            (ark_bls12_381::G2Affine::generator() * ark_bls12_381::Fr::from(n)).into_affine();
+        let mut bytes = Vec::with_capacity(GROUP_KEY_LEN);
+        point
+            .serialize_compressed(&mut bytes)
+            .expect("a G2 point serializes");
+        hex::encode(bytes)
+    }
+
+    /// The same key as bytes, for the prover side of the pin cross-check.
+    fn group_key_bytes(n: u64) -> Vec<u8> {
+        hex::decode(group_key(n)).expect("the fixture is hex")
     }
 
     fn committees(json: &str) -> VerifierRegistry {
@@ -1078,20 +1196,19 @@ mod tests {
     fn test_fs_committees_parse_and_merge() {
         let mut reg = committees(&format!(
             r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "7": "{}" }} }} ]"#,
-            group_key(0xAA)
+            group_key(7)
         ));
         let pin = reg.fs_committees[0].pin().expect("a well-formed committee");
-        assert_eq!(reg.committee_group_key(Some(&pin), 7), Some(vec![0xAA; 96]));
-        assert_eq!(reg.committee_group_key(Some(&pin), 8), None);
         assert_eq!(
-            reg.committee_group_key(Some(&[0x11; 32]), 7),
+            reg.committee_group_key(&pin, 7),
+            Some(group_key_bytes(7)),
+            "the pinned committee's key for the seal's epoch"
+        );
+        assert_eq!(reg.committee_group_key(&pin, 8), None);
+        assert_eq!(
+            reg.committee_group_key(&[0x11; 32], 7),
             None,
             "another deployment's committee is not consulted"
-        );
-        assert_eq!(
-            reg.committee_group_key(None, 7),
-            Some(vec![0xAA; 96]),
-            "with no pin to match, any trusted committee's key is offered"
         );
         assert_eq!(
             reg.committee_by_pin(&pin).map(|c| c.id.as_str()),
@@ -1099,21 +1216,76 @@ mod tests {
         );
         assert!(reg.committee_by_pin(&[0x11; 32]).is_none());
 
-        // A committee already known by id is not merged into: two key sets
-        // under one id would pin to neither.
+        // The same committee twice is one entry; a second committee is a
+        // second entry.
         reg.merge(committees(&format!(
             r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "7": "{}" }} }},
                   {{ "id": "psonet-fs-testnet", "group_keys": {{ "8": "{}" }} }} ]"#,
-            group_key(0xFF),
-            group_key(0xCC)
+            group_key(7),
+            group_key(8)
         )));
         assert_eq!(reg.fs_committees.len(), 2);
-        assert_eq!(
-            reg.committee_group_key(Some(&pin), 7),
-            Some(vec![0xAA; 96]),
-            "the first file wins"
-        );
+        assert_eq!(reg.committee_group_key(&pin, 7), Some(group_key_bytes(7)));
         assert_eq!(reg.committee_pins().expect("both pin").len(), 2);
+    }
+
+    #[test]
+    fn test_merge_keeps_both_key_sets_of_one_committee() {
+        // Ops section 9.3: during a rotation a verifier of historical
+        // streams trusts the retired key set and the new one — two
+        // entries, two pins — and the two may arrive in two files (a base
+        // policy plus an updated one). Dedup is by pin, so the id they
+        // share does not swallow the second.
+        let mut reg = committees(&format!(
+            r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "7": "{}" }} }} ]"#,
+            group_key(7)
+        ));
+        let retired = reg.fs_committees[0].pin().expect("a well-formed committee");
+        reg.merge(committees(&format!(
+            r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "8": "{}" }} }} ]"#,
+            group_key(8)
+        )));
+        assert_eq!(reg.fs_committees.len(), 2, "both key sets are trusted");
+        let current = reg.fs_committees[1].pin().expect("a well-formed committee");
+        assert_ne!(retired, current, "a different key set is a different pin");
+        assert_eq!(
+            reg.committee_group_key(&retired, 7),
+            Some(group_key_bytes(7))
+        );
+        assert_eq!(
+            reg.committee_group_key(&current, 8),
+            Some(group_key_bytes(8))
+        );
+        assert_eq!(
+            reg.committee_group_key(&retired, 8),
+            None,
+            "each pin answers only for its own key set"
+        );
+    }
+
+    #[test]
+    fn test_a_committee_key_that_is_not_a_g2_point_is_refused() {
+        // 96 bytes of hex is not enough: a key that is not a point on the
+        // curve (or not in the prime-order subgroup) verifies no seal, so
+        // it is refused at load, naming the epoch — not at the first seal,
+        // where it would read as a forged `settle_sig`.
+        for key in [
+            hex::encode([0u8; GROUP_KEY_LEN]),
+            hex::encode([0xAAu8; GROUP_KEY_LEN]),
+        ] {
+            let err = VerifierRegistry::from_json(&format!(
+                r#"{{ "fs_committees": [ {{ "id": "c", "group_keys": {{ "7": "{key}" }} }} ] }}"#
+            ))
+            .expect_err("96 bytes that are not a compressed G2 point");
+            assert!(
+                matches!(
+                    &err,
+                    RegistryError::InvalidCommittee { id, reason }
+                        if id == "c" && reason.contains("epoch 7") && reason.contains("G2 point")
+                ),
+                "{err}"
+            );
+        }
     }
 
     #[test]
@@ -1151,21 +1323,7 @@ mod tests {
 
     #[test]
     fn test_committee_pin_matches_the_prover() {
-        use ark_ec::{AffineRepr, CurveGroup};
-        use ark_serialize::CanonicalSerialize;
         use bdp_sync_prover::seal::CommitteeKeys;
-
-        // Keys must be genuine G2 points: the prover validates them.
-        fn g2_key(scalar: u64) -> Vec<u8> {
-            let pk = (ark_bls12_381::G2Affine::generator() * ark_bls12_381::Fr::from(scalar))
-                .into_affine();
-            let mut out = Vec::new();
-            pk.serialize_compressed(&mut out).expect("serialize");
-            out
-        }
-        fn g2_key_hex(scalar: u64) -> String {
-            g2_key(scalar).iter().map(|b| format!("{b:02x}")).collect()
-        }
 
         // The pin a prover writes into its runtime manifest and the pin a
         // verifier recomputes from its registry are the same bytes, or the
@@ -1173,13 +1331,13 @@ mod tests {
         let entry = CommitteeEntry {
             id: "psonet-fs-mainnet".to_string(),
             handle_dst: None,
-            group_keys: [(1, g2_key_hex(1)), (2, g2_key_hex(2))]
-                .into_iter()
-                .collect(),
+            group_keys: [(1, group_key(1)), (2, group_key(2))].into_iter().collect(),
         };
         let theirs = CommitteeKeys::new(
             entry.id.clone(),
-            [(1, g2_key(1)), (2, g2_key(2))].into_iter().collect(),
+            [(1, group_key_bytes(1)), (2, group_key_bytes(2))]
+                .into_iter()
+                .collect(),
             None,
         )
         .expect("the default tag is valid");
@@ -1192,7 +1350,9 @@ mod tests {
         };
         let theirs_tagged = CommitteeKeys::new(
             tagged.id.clone(),
-            [(1, g2_key(1)), (2, g2_key(2))].into_iter().collect(),
+            [(1, group_key_bytes(1)), (2, group_key_bytes(2))]
+                .into_iter()
+                .collect(),
             Some(b"BDP-FS-HANDLE-V9".to_vec()),
         )
         .expect("an ASCII tag is valid");
@@ -1211,7 +1371,7 @@ mod tests {
     fn test_the_source_policy_carries_the_committee_pins() {
         let reg = committees(&format!(
             r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "1": "{}" }} }} ]"#,
-            group_key(0xAA)
+            group_key(1)
         ));
         assert_eq!(
             reg.source_policy()
@@ -1224,7 +1384,9 @@ mod tests {
     #[test]
     fn test_the_shipped_template_parses() {
         // `deploy/verifier/registry.example.json` is what an operator copies;
-        // a template that does not parse is worse than none.
+        // a template that does not parse is worse than none. Its committee
+        // key is the G2 generator, the placeholder that lets the template
+        // parse now that keys are decoded as points; no committee holds it.
         let reg = VerifierRegistry::load(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../deploy/verifier/registry.example.json"
@@ -1232,6 +1394,11 @@ mod tests {
         .expect("the shipped template is a valid registry");
         assert!(reg.require_production);
         assert_eq!(reg.committee_pins().expect("its committee pins").len(), 1);
+        assert_eq!(
+            reg.fs_committees[0].group_key(1),
+            Some(group_key_bytes(1)),
+            "the template's placeholder key is the G2 generator"
+        );
     }
 
     #[test]
@@ -1376,7 +1543,7 @@ mod tests {
             r#"{{
                 "release_signers": [ {{ "public_key": "{}" }} ],
                 "measurements": [ {{ "measurement": "{}", "platform": "snp" }} ],
-                "attesters": [ {{ "address": "0x{}" }} ],
+                "attesters_offline": [ {{ "address": "0x{}" }} ],
                 "upstream_pins": {{ "teller": [ "{}" ] }},
                 "local_attestation_keys": [ "04{}" ]
             }}"#,
@@ -1400,7 +1567,7 @@ mod tests {
             1,
             "attacker key not adopted"
         );
-        assert!(merged.registry.attesters.is_empty());
+        assert!(merged.registry.attesters_offline.is_empty());
         assert!(merged.registry.upstream_pins.is_empty());
         assert!(merged.registry.local_attestation_keys.is_empty());
         assert_eq!(merged.ignored.len(), 1);
@@ -1414,7 +1581,7 @@ mod tests {
         signed.sign_release(&release_signer, "release").unwrap();
         let merged = VerifierRegistry::merge_all(vec![policy], vec![signed]).unwrap();
         assert_eq!(merged.registry.measurements.len(), 1);
-        assert!(merged.registry.attesters.is_empty());
+        assert!(merged.registry.attesters_offline.is_empty());
         assert!(merged.registry.upstream_pins.is_empty());
         assert!(merged.ignored.is_empty());
         assert_eq!(merged.stripped, vec![0]);
@@ -1605,5 +1772,29 @@ mod tests {
             Err(RegistryError::Io { .. })
         ));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_production_mirror_needs_a_source() {
+        let bare = r#"{ "require_production": true, "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a" } ] }"#;
+        assert!(matches!(
+            VerifierRegistry::from_json(bare).unwrap_err(),
+            RegistryError::MissingMirrorSource("attesters_offline")
+        ));
+        let sourced = r#"{ "require_production": true, "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a" } ], "attesters_source": "l2:test/AttesterRegistry@block 1" }"#;
+        let reg = VerifierRegistry::from_json(sourced).unwrap();
+        assert_eq!(reg.trusted_attesters().unwrap().len(), 1);
+        // Not production: a source is optional.
+        let dev = r#"{ "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a" } ] }"#;
+        assert!(VerifierRegistry::from_json(dev).is_ok());
+        // Merging keeps both sources.
+        let mut a = reg.clone();
+        let mut b = reg;
+        b.attesters_source = Some("l2:test/AttesterRegistry@block 2".into());
+        a.merge(b);
+        assert_eq!(
+            a.attesters_source.as_deref(),
+            Some("l2:test/AttesterRegistry@block 1 | l2:test/AttesterRegistry@block 2")
+        );
     }
 }

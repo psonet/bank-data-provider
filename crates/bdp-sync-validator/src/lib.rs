@@ -76,8 +76,8 @@ pub use signature::{
     ChangeFields, CommitmentFields, SettlementFields,
 };
 pub use snp::{
-    summarise_snp_report, verify_snp_attestation_with_crls, verify_snp_report, SnpReportSummary,
-    SnpRoots, SnpVerificationError,
+    verify_snp_attestation_with_crls, verify_snp_report, SnpReportSummary, SnpRoots,
+    SnpVerificationError,
 };
 // The SRS loader, so a verifier can install the prover's SRS by digest
 // (RFC-0010) without depending on the verkle crate directly.
@@ -101,6 +101,12 @@ pub type Commitment = <VerkleSyncCommitment as SyncCommitment>::Commitment;
 ///
 /// Returns `true` if the proof proves that `key` maps to `value` (or
 /// is absent if `value` is `None`) under the given root commitment.
+///
+/// Returns `false` when no SRS was installed in this process, which is
+/// indistinguishable here from a forged proof: a consumer that forgot
+/// [`install_srs_from_spec`] (or [`install_embedded_dev_srs`] for
+/// development) sees every proof fail. Call [`explicit_srs_digest`] first
+/// to tell the two apart.
 ///
 /// # Arguments
 ///

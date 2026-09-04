@@ -112,17 +112,25 @@ never accepts one.
   matched against the report field is escaped by the very party it names.
   Both are in the summary and the CLI output. Where the two disagree the
   report is rejected (`ChipIdMismatch`), and where the chip is not
-  identified — `CHIP_ID` masked (`ChipIdMasked`) or a certificate with no
-  `hwID` (`ChipIdUnknown`) — the report is rejected under
+  identified — the host hid its id in the report (`ChipIdMasked`) or the
+  certificate binds none (`ChipIdUnknown`) — the report is rejected under
   `require_identified_chip` (the production policy) or whenever
-  `revoked_chip_ids` is non-empty. A permissive policy with no list keeps
+  `revoked_chip_ids` is non-empty. A masked report whose certificate
+  carries an `hwID` is still matched against the list; the refusal is the
+  separate rule that a verifier which cares about machines does not
+  accept one that hides which it is. A permissive policy with no list keeps
   accepting a masked platform, which is the development setting.
 - **VCEK only.** `KEY_INFO.SIGNING_KEY` says which platform key signed a
-  report. The VLEK (1) chains to AMD's ASVK, which this verifier does not
-  hold, and carries no `hwID`; the production policy therefore refuses a
-  VLEK-signed report (`SigningKeyNotSupported`) rather than treat it as a
-  chain it can reason about. Permissive keeps today's behaviour. ASVK
-  support is out of scope for RFC-0016.
+  report. A VLEK (1) chain verifies here — its ASVK is signed by the same
+  AMD ARK the ASK is, and the chain check makes no distinction — but the
+  key is issued per provider rather than per chip and its certificate
+  carries no `hwID`, so nothing in it says which machine the report came
+  from and `revoked_chip_ids` has nothing to match. The production policy
+  therefore refuses a VLEK-signed report (`SigningKeyNotSupported`)
+  rather than accept a report about a provider as a report about a
+  machine. Permissive keeps today's behaviour. Trusting VLEK deployments
+  (which needs a provider-level revocation rule) is out of scope for
+  RFC-0016.
 - **Trusted development roots.** The local-profile document's P-384
   signing key is in the verification summary and in `ReportFacts`
   (`local_signing_key`); `AttestationPolicy::evaluate` rejects a key

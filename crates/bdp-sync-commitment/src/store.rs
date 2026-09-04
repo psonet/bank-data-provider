@@ -115,9 +115,13 @@ pub trait SyncHeadStore: Send + Sync {
     /// Fails with [`DomainError::SyncInProgress`] when another holder's
     /// lease is live. `now` is the caller's clock, and `expires_at` is
     /// compared across instances: the instances of a deployment must agree
-    /// to within `lease_secs` for the lease to mean anything. A lease that
-    /// expires more than `lease_secs` ahead of `now` cannot have been
-    /// granted by this deployment and is treated as stale.
+    /// to within `lease_secs` for the lease to mean anything, and they must
+    /// all be configured with the same `lease_secs`. One lease of skew is
+    /// tolerated -- a lease expiring at or before `now + 2 * lease_secs` is
+    /// honoured, so a holder whose clock runs up to `lease_secs` ahead is
+    /// not pre-empted by a reader whose clock lags. Beyond that the value
+    /// cannot have been granted by a peer this instance agrees with (a far
+    /// skew, or a bad write) and is treated as stale.
     fn acquire(
         &self,
         consent_id: &str,

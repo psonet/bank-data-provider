@@ -548,20 +548,19 @@ pub fn install_bls12_381_srs(srs: KzgSrs<Bls12_381>) -> Result<[u8; 32], SrsErro
 /// already in use (it was defaulted to on first use, or installed by an
 /// earlier call): the point is to record that the caller chose it, so
 /// verification is allowed. Fails only if another SRS is installed.
+///
+/// [`bls12_381_srs`] installs the dev SRS if nothing is installed yet, so
+/// asking it for the SRS in use is both the install and the check — and it
+/// emits the "no KZG SRS installed" warning on that path, which a
+/// deployment running under the dev SRS wants in its log anyway.
 #[cfg(feature = "bls12_381")]
 pub fn install_embedded_dev_srs() -> Result<[u8; 32], SrsError> {
-    let dev = dev_srs_digest();
-    match BLS12_381_SRS.set(embedded_dev_srs()) {
-        Ok(()) => {}
-        Err(_) if bls12_381_srs().digest() == dev => {}
-        Err(_) => {
-            return Err(SrsError::AlreadyInstalled(hex_lower(
-                &bls12_381_srs().digest(),
-            )))
-        }
+    let installed = bls12_381_srs().digest();
+    if installed != dev_srs_digest() {
+        return Err(SrsError::AlreadyInstalled(hex_lower(&installed)));
     }
     BLS12_381_SRS_EXPLICIT.store(true, Ordering::Release);
-    Ok(dev)
+    Ok(installed)
 }
 
 /// Digest of the SRS currently in use (installing the dev SRS if none is).
@@ -1827,5 +1826,94 @@ mod srs_provenance_tests {
             install_bls12_381_srs(embedded_dev_srs()),
             Err(SrsError::AlreadyInstalled(_))
         ));
+    }
+}
+
+/// Both G₁ decode paths must accept exactly the same encodings.
+///
+/// A point that satisfies the curve equation but sits outside the
+/// prime-order subgroup is the classic small-subgroup input: arkworks'
+/// `deserialize_compressed` rejects it, and `blst_p1_uncompress` alone does
+/// not, so the blst backend adds an explicit `blst_p1_affine_in_g1` check.
+/// Without this test the two backends could drift apart and disagree on
+/// whether a commitment or a proof is well formed.
+#[cfg(all(test, feature = "bls12_381"))]
+mod point_decoding_tests {
+    use super::*;
+    use ark_bls12_381::{Fq, G1Affine};
+
+    /// Curve constant `b` of BLS12-381 G₁: `y² = x³ + 4`.
+    const CURVE_B: u64 = 4;
+
+    /// How many `x` values to try before giving up.
+    const CANDIDATE_X_LIMIT: u64 = 1_000;
+
+    /// An on-curve G₁ point outside the prime-order subgroup.
+    ///
+    /// The G₁ cofactor is roughly `2^126`, so only a vanishing fraction of
+    /// on-curve points lie in the subgroup: trying successive small `x`
+    /// until `x³ + 4` is a square finds one within a few attempts.
+    fn on_curve_off_subgroup_g1() -> Option<G1Affine> {
+        (1..CANDIDATE_X_LIMIT).find_map(|i| {
+            let x = Fq::from(i);
+            let y = (x * x * x + Fq::from(CURVE_B)).sqrt()?;
+            // `new_unchecked` skips both the curve and the subgroup check;
+            // the curve equation holds by construction of `y`.
+            let p = G1Affine::new_unchecked(x, y);
+            (p.is_on_curve() && !p.is_in_correct_subgroup_assuming_on_curve()).then_some(p)
+        })
+    }
+
+    /// Compressed encoding of a point, as arkworks writes it (no validation).
+    fn compress(point: &G1Affine) -> [u8; 48] {
+        let mut bytes = [0u8; 48];
+        point
+            .serialize_compressed(&mut bytes[..])
+            .expect("compressed serialization");
+        bytes
+    }
+
+    /// Both backends read the same 48-byte Zcash-standard encoding, so a
+    /// rejection below is about the subgroup and not about the layout.
+    #[test]
+    fn test_a_generator_encoding_is_accepted_by_every_backend() {
+        let bytes = compress(&G1Affine::generator());
+        assert!(G1Affine::deserialize_compressed(&bytes[..]).is_ok());
+        assert!(KZGCommitment::<Bls12_381>::deserialize_from(&bytes[..]).is_ok());
+        #[cfg(feature = "blst")]
+        {
+            use crate::blst_backend::BlstCommitment;
+            use crate::tree::Serializable;
+            assert!(BlstCommitment::deserialize_from(&bytes[..]).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_on_curve_off_subgroup_g1_is_rejected_by_every_backend() {
+        let point = on_curve_off_subgroup_g1().expect("an off-subgroup G₁ point exists");
+        // arkworks serializes without validating, which is what lets us
+        // produce the hostile encoding in the first place.
+        let bytes = compress(&point);
+
+        // arkworks decode path.
+        assert!(
+            G1Affine::deserialize_compressed(&bytes[..]).is_err(),
+            "arkworks must reject an off-subgroup point"
+        );
+        assert!(
+            KZGCommitment::<Bls12_381>::deserialize_from(&bytes[..]).is_err(),
+            "the arkworks commitment decoder must reject an off-subgroup point"
+        );
+
+        // blst decode path — `g1_affine_from_bytes` through its public wrapper.
+        #[cfg(feature = "blst")]
+        {
+            use crate::blst_backend::BlstCommitment;
+            use crate::tree::Serializable;
+            assert!(
+                BlstCommitment::deserialize_from(&bytes[..]).is_err(),
+                "the blst commitment decoder must reject the same bytes"
+            );
+        }
     }
 }
