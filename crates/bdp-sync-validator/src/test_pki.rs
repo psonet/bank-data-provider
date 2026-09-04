@@ -76,11 +76,29 @@ impl TestPki {
     /// extension value — over the DER `OCTET STRING` wrapping a mirror
     /// might use; a verifier accepts both (RFC-0016).
     pub fn chain_with_hw_id(&self, hw_id: Option<[u8; 64]>, raw: bool) -> Vec<Vec<u8>> {
-        let vcek = vcek_cert(
-            &self.ask_key,
-            self.vcek_key.verifying_key(),
-            hw_id.map(|hw_id| HwIdExtension { hw_id, raw }),
-        );
+        let extension = hw_id.map(|hw_id| {
+            if raw {
+                HwIdExtension::raw(hw_id)
+            } else {
+                HwIdExtension::wrapped(hw_id)
+            }
+        });
+        self.chain_with_hw_id_extensions(&extension.into_iter().collect::<Vec<_>>())
+    }
+
+    /// This PKI's chain with a VCEK carrying one `hwID` extension per entry
+    /// in `values`, each holding exactly those bytes as its extension
+    /// value: the malformed encodings and the duplicated extension a
+    /// verifier must refuse (RFC-0016). Well-formed ids go through
+    /// [`TestPki::chain_with_hw_id`].
+    pub fn chain_with_hw_id_bytes(&self, values: &[&[u8]]) -> Vec<Vec<u8>> {
+        let extensions: Vec<HwIdExtension> =
+            values.iter().map(|v| HwIdExtension::bytes(v)).collect();
+        self.chain_with_hw_id_extensions(&extensions)
+    }
+
+    fn chain_with_hw_id_extensions(&self, extensions: &[HwIdExtension]) -> Vec<Vec<u8>> {
+        let vcek = vcek_cert(&self.ask_key, self.vcek_key.verifying_key(), extensions);
         vec![vcek, self.chain[1].clone(), self.chain[2].clone()]
     }
 
@@ -187,10 +205,7 @@ impl TestPki {
         let vcek = vcek_cert(
             &ask_key,
             vcek_key.verifying_key(),
-            Some(HwIdExtension {
-                hw_id: TEST_HW_ID,
-                raw: true,
-            }),
+            &[HwIdExtension::raw(TEST_HW_ID)],
         );
 
         let other_key = rsa_key();
@@ -245,12 +260,36 @@ pub fn unsigned_report(
 }
 
 /// AMD's `hwID` extension of a VCEK certificate: the chip the key was
-/// issued for.
+/// issued for. The bytes go into the extension value verbatim, so a test
+/// can hand over any encoding it likes.
 struct HwIdExtension {
-    hw_id: [u8; 64],
-    /// Put the 64 bytes directly in the extension value, as AMD does.
-    /// Otherwise they are wrapped in a DER `OCTET STRING`.
-    raw: bool,
+    value: Vec<u8>,
+}
+
+impl HwIdExtension {
+    /// AMD's own encoding: the 64 bytes as the extension value.
+    fn raw(hw_id: [u8; 64]) -> Self {
+        Self {
+            value: hw_id.to_vec(),
+        }
+    }
+
+    /// The DER `OCTET STRING` wrapping a re-issuing mirror may use.
+    fn wrapped(hw_id: [u8; 64]) -> Self {
+        Self {
+            value: OctetString::new(hw_id.to_vec())
+                .expect("octets")
+                .to_der()
+                .expect("der"),
+        }
+    }
+
+    /// An arbitrary extension value, for the encodings a verifier refuses.
+    fn bytes(value: &[u8]) -> Self {
+        Self {
+            value: value.to_vec(),
+        }
+    }
 }
 
 impl AssociatedOid for HwIdExtension {
@@ -265,11 +304,11 @@ impl Tagged for HwIdExtension {
 
 impl EncodeValue for HwIdExtension {
     fn value_len(&self) -> x509_cert::der::Result<Length> {
-        Length::try_from(self.hw_id.len())
+        Length::try_from(self.value.len())
     }
 
     fn encode_value(&self, writer: &mut impl Writer) -> x509_cert::der::Result<()> {
-        writer.write(&self.hw_id)
+        writer.write(&self.value)
     }
 }
 
@@ -283,26 +322,22 @@ impl AsExtension for HwIdExtension {
         _subject: &Name,
         _extensions: &[Extension],
     ) -> Result<Extension, x509_cert::der::Error> {
-        // `Encode` gives the OCTET STRING form; `raw` is the bare 64 bytes.
-        let value = if self.raw {
-            self.hw_id.to_vec()
-        } else {
-            self.to_der()?
-        };
+        // The value as the caller gave it: the default `to_extension` would
+        // wrap it in a second OCTET STRING.
         Ok(Extension {
             extn_id: Self::OID,
             critical: false,
-            extn_value: OctetString::new(value)?,
+            extn_value: OctetString::new(self.value.clone())?,
         })
     }
 }
 
-/// A VCEK certificate for `vcek_public` signed by the ASK, carrying `hw_id`
-/// when one is given. DER.
+/// A VCEK certificate for `vcek_public` signed by the ASK, carrying one
+/// `hwID` extension per entry of `hw_ids`. DER.
 fn vcek_cert(
     ask_key: &RsaPssSigningKey<Sha384>,
     vcek_public: &p384::ecdsa::VerifyingKey,
-    hw_id: Option<HwIdExtension>,
+    hw_ids: &[HwIdExtension],
 ) -> Vec<u8> {
     let mut builder = CertificateBuilder::new(
         Profile::Leaf {
@@ -317,8 +352,8 @@ fn vcek_cert(
         ask_key,
     )
     .expect("vcek builder");
-    if let Some(hw_id) = hw_id {
-        builder.add_extension(&hw_id).expect("hwID extension");
+    for hw_id in hw_ids {
+        builder.add_extension(hw_id).expect("hwID extension");
     }
     builder
         .build_with_rng::<rsa::pss::Signature>(&mut OsRng)

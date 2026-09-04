@@ -220,27 +220,43 @@ const HW_ID_LEN: usize = 64;
 /// mirror may wrap them in a DER `OCTET STRING`, so both are accepted.
 /// A VLEK certificate has no `hwID` — the policy decides whether an
 /// unbound chip is acceptable
-/// ([`crate::policy::PolicyViolation::ChipIdUnknown`]).
+/// ([`crate::policy::PolicyViolation::ChipIdUnknown`]). A certificate
+/// carrying the extension twice names two chips and is refused rather
+/// than resolved by taking the first.
 fn certificate_hw_id(vek_der: &[u8]) -> Result<Option<[u8; HW_ID_LEN]>, SnpVerificationError> {
     let cert = x509_cert::Certificate::from_der(vek_der)
         .map_err(|e| SnpVerificationError::InvalidCertificate(e.to_string()))?;
-    let Some(extension) = cert
+    let mut found = cert
         .tbs_certificate
         .extensions
-        .as_ref()
-        .and_then(|exts| exts.iter().find(|e| e.extn_id.to_string() == OID_HW_ID))
-    else {
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|e| e.extn_id.to_string() == OID_HW_ID);
+    let Some(extension) = found.next() else {
         return Ok(None);
     };
+    if found.next().is_some() {
+        return Err(SnpVerificationError::InvalidCertificate(
+            "certificate carries more than one hwID extension".to_string(),
+        ));
+    }
 
     let value = extension.extn_value.as_bytes();
     let unwrapped;
+    // AMD's encoding has no DER header, so the length alone separates the
+    // two forms — and a 62-byte OCTET STRING is itself 64 bytes long, so it
+    // would be read as a raw id beginning `04 3e`. AMD issues no such
+    // certificate, and the id it yields disagrees with the report's
+    // `CHIP_ID` (`ChipIdMismatch`) unless the host masked that too.
     let raw = if value.len() == HW_ID_LEN {
         value
     } else {
         unwrapped = OctetString::from_der(value).map_err(|e| {
             SnpVerificationError::InvalidCertificate(format!(
-                "hwID extension is neither {HW_ID_LEN} raw bytes nor an OCTET STRING: {e}"
+                "hwID extension is {} bytes and is neither {HW_ID_LEN} raw bytes \
+                 nor an OCTET STRING: {e}",
+                value.len()
             ))
         })?;
         unwrapped.as_bytes()
@@ -548,6 +564,58 @@ mod tests {
             assert_eq!(summary.cert_chip_id, Some(TEST_HW_ID), "raw={raw}");
             assert_eq!(summary.signing_key, ReportSigningKey::Vcek);
         }
+    }
+
+    /// The message a chain whose leaf carries `values` as its `hwID`
+    /// extensions is refused with, or a description of whatever happened
+    /// instead, so that a failed assertion still says what it got.
+    fn hw_id_error(values: &[&[u8]]) -> String {
+        let chain = pki().chain_with_hw_id_bytes(values);
+        match verify_snp_report(&good_report(), &chain, &roots()) {
+            Err(SnpVerificationError::InvalidCertificate(message)) => message,
+            other => format!("expected InvalidCertificate, got {other:?}"),
+        }
+    }
+
+    /// Neither encoding of the `hwID` extension may name anything but 64
+    /// bytes, and a value that is no encoding at all is refused rather
+    /// than truncated (RFC-0016).
+    #[test]
+    fn test_malformed_hw_id_extension_is_refused() {
+        use x509_cert::der::Encode as _;
+
+        // AMD's raw encoding one byte short: not 64 bytes, and not a DER
+        // OCTET STRING either.
+        let short: [u8; HW_ID_LEN - 1] = [0x11; HW_ID_LEN - 1];
+        let message = hw_id_error(&[&short]);
+        assert!(message.contains("is 63 bytes and is neither"), "{message}");
+
+        // A mirror's OCTET STRING wrapping the wrong number of bytes.
+        let wrapped = OctetString::new(short.to_vec())
+            .expect("octets")
+            .to_der()
+            .expect("der");
+        let message = hw_id_error(&[&wrapped]);
+        assert!(message.contains("is 63 bytes, expected 64"), "{message}");
+
+        // Neither form: a DER INTEGER.
+        let message = hw_id_error(&[&[0x02, 0x01, 0x01]]);
+        assert!(
+            message.contains("neither 64 raw bytes nor an OCTET STRING"),
+            "{message}"
+        );
+    }
+
+    /// Two `hwID` extensions name two chips; taking the first would let
+    /// whoever issued the certificate choose which one binds the report.
+    #[test]
+    fn test_duplicate_hw_id_extension_is_refused() {
+        let other: [u8; HW_ID_LEN] = [0x22; HW_ID_LEN];
+        let message = hw_id_error(&[&TEST_HW_ID, &other]);
+        assert!(
+            message.contains("more than one hwID extension"),
+            "{message}"
+        );
     }
 
     #[test]
