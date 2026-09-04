@@ -387,6 +387,19 @@ mod tests {
         verify_snp_attestation_with_crls(report, chain, roots, pk, rm, policy, &[pki().crl(&[])])
     }
 
+    /// The policy violations a rejected verification reports, or a
+    /// description of whatever happened instead, so that a failed
+    /// assertion still says what it got.
+    fn violations_of(
+        result: Result<SnpReportSummary, SnpVerificationError>,
+    ) -> Result<Vec<PolicyViolation>, String> {
+        match result {
+            Err(SnpVerificationError::Policy(violations)) => Ok(violations),
+            Err(other) => Err(other.to_string()),
+            Ok(_) => Err("the report was accepted".to_string()),
+        }
+    }
+
     #[test]
     fn test_revocation_is_checked_before_the_policy() {
         // The chain's ASK on the ARK's CRL: rejected, and the summary says
@@ -494,33 +507,35 @@ mod tests {
 
         let mut policy = AttestationPolicy::permissive();
         policy.revoked_chip_ids = vec![TEST_HW_ID.to_vec()];
-        match verify_with_crl(&masked, &pki().chain, &roots(), &ENCLAVE_PK, &RM, &policy) {
-            Err(SnpVerificationError::Policy(v)) => assert_eq!(
-                v,
-                vec![
-                    PolicyViolation::ChipIdMasked,
-                    PolicyViolation::ChipRevoked {
-                        chip_id: TEST_HW_ID.to_vec()
-                    }
-                ]
-            ),
-            other => panic!("expected ChipIdMasked + ChipRevoked, got {other:?}"),
-        }
+        assert_eq!(
+            violations_of(verify_with_crl(
+                &masked,
+                &pki().chain,
+                &roots(),
+                &ENCLAVE_PK,
+                &RM,
+                &policy
+            )),
+            Ok(vec![
+                PolicyViolation::ChipIdMasked,
+                PolicyViolation::ChipRevoked {
+                    chip_id: TEST_HW_ID.to_vec()
+                }
+            ])
+        );
 
         // The production policy refuses a masked id with no list at all.
-        match verify_with_crl(
-            &masked,
-            &pki().chain,
-            &roots(),
-            &ENCLAVE_PK,
-            &RM,
-            &production_policy(),
-        ) {
-            Err(SnpVerificationError::Policy(v)) => {
-                assert_eq!(v, vec![PolicyViolation::ChipIdMasked]);
-            }
-            other => panic!("expected ChipIdMasked, got {other:?}"),
-        }
+        assert_eq!(
+            violations_of(verify_with_crl(
+                &masked,
+                &pki().chain,
+                &roots(),
+                &ENCLAVE_PK,
+                &RM,
+                &production_policy(),
+            )),
+            Ok(vec![PolicyViolation::ChipIdMasked])
+        );
     }
 
     #[test]
@@ -538,24 +553,21 @@ mod tests {
     #[test]
     fn test_report_chip_id_must_match_the_certificate() {
         let chain = pki().chain_with_hw_id(Some([0x22; 64]), true);
-        match verify_snp_attestation_with_crls(
-            &good_report(),
-            &chain,
-            &roots(),
-            &ENCLAVE_PK,
-            &RM,
-            &AttestationPolicy::permissive(),
-            &[],
-        ) {
-            Err(SnpVerificationError::Policy(v)) => assert_eq!(
-                v,
-                vec![PolicyViolation::ChipIdMismatch {
-                    report: TEST_HW_ID.to_vec(),
-                    certificate: vec![0x22; 64],
-                }]
-            ),
-            other => panic!("expected ChipIdMismatch, got {other:?}"),
-        }
+        assert_eq!(
+            violations_of(verify_snp_attestation_with_crls(
+                &good_report(),
+                &chain,
+                &roots(),
+                &ENCLAVE_PK,
+                &RM,
+                &AttestationPolicy::permissive(),
+                &[],
+            )),
+            Ok(vec![PolicyViolation::ChipIdMismatch {
+                report: TEST_HW_ID.to_vec(),
+                certificate: vec![0x22; 64],
+            }])
+        );
     }
 
     /// A certificate without the extension (as a VLEK is) leaves the chip
@@ -578,19 +590,17 @@ mod tests {
         )
         .is_ok());
 
-        match verify_with_crl(
-            &good_report(),
-            &chain,
-            &roots(),
-            &ENCLAVE_PK,
-            &RM,
-            &production_policy(),
-        ) {
-            Err(SnpVerificationError::Policy(v)) => {
-                assert_eq!(v, vec![PolicyViolation::ChipIdUnknown]);
-            }
-            other => panic!("expected ChipIdUnknown, got {other:?}"),
-        }
+        assert_eq!(
+            violations_of(verify_with_crl(
+                &good_report(),
+                &chain,
+                &roots(),
+                &ENCLAVE_PK,
+                &RM,
+                &production_policy(),
+            )),
+            Ok(vec![PolicyViolation::ChipIdUnknown])
+        );
     }
 
     /// VLEK-signed reports are out of scope for this verifier: no ASVK
@@ -612,22 +622,19 @@ mod tests {
         let summary = verify_snp_report(&vlek_signed, &pki().chain, &roots()).expect("verify");
         assert_eq!(summary.signing_key, ReportSigningKey::Vlek);
 
-        match verify_with_crl(
-            &vlek_signed,
-            &pki().chain,
-            &roots(),
-            &ENCLAVE_PK,
-            &RM,
-            &production_policy(),
-        ) {
-            Err(SnpVerificationError::Policy(v)) => assert_eq!(
-                v,
-                vec![PolicyViolation::SigningKeyNotSupported {
-                    signing_key: ReportSigningKey::Vlek
-                }]
-            ),
-            other => panic!("expected SigningKeyNotSupported, got {other:?}"),
-        }
+        assert_eq!(
+            violations_of(verify_with_crl(
+                &vlek_signed,
+                &pki().chain,
+                &roots(),
+                &ENCLAVE_PK,
+                &RM,
+                &production_policy(),
+            )),
+            Ok(vec![PolicyViolation::SigningKeyNotSupported {
+                signing_key: ReportSigningKey::Vlek
+            }])
+        );
         // Permissive keeps today's behaviour.
         assert!(verify_snp_attestation_with_crls(
             &vlek_signed,
