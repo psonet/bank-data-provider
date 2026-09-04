@@ -390,7 +390,8 @@ enum GetError {
 use GetError::{Permanent, Transient};
 
 /// A report source that completes an incomplete chain from the KDS and
-/// verifies what it fetched before the enclave starts.
+/// verifies the chain — provisioned or fetched — before the enclave
+/// starts (RFC-0013).
 #[derive(Clone)]
 pub struct KdsReportSource<S> {
     inner: S,
@@ -431,27 +432,30 @@ impl<S> KdsReportSource<S> {
 impl<S: ReportSource> ReportSource for KdsReportSource<S> {
     fn identity_report(&self, report_data: [u8; 64]) -> Result<RawSnpReport, SnpError> {
         let mut raw = self.inner.identity_report(report_data)?;
-        if raw.cert_chain.len() == CERT_CHAIN_LEN {
-            return Ok(raw);
-        }
-        if !self.client.config.enabled {
-            return Err(SnpError::IncompleteChain(format!(
-                "the host provided {} of {CERT_CHAIN_LEN} certificates and tee.snp.kds.enabled is false",
-                raw.cert_chain.len()
-            )));
-        }
-        warn!(
-            provided = raw.cert_chain.len(),
-            "the host did not provision a complete certificate table"
-        );
-        let chain = self.client.fetch_chain(&raw.report)?;
-        // The RFC's promise: a wrong or hostile KDS answer is a startup
-        // failure, not a stream every verifier rejects later. Run the same
-        // check a consumer runs — chain to the trusted roots, report signed
-        // by the VCEK — before this chain is ever presented.
+        let (chain, origin) = if raw.cert_chain.len() == CERT_CHAIN_LEN {
+            (std::mem::take(&mut raw.cert_chain), "host-provisioned")
+        } else {
+            if !self.client.config.enabled {
+                return Err(SnpError::IncompleteChain(format!(
+                    "the host provided {} of {CERT_CHAIN_LEN} certificates and tee.snp.kds.enabled is false",
+                    raw.cert_chain.len()
+                )));
+            }
+            warn!(
+                provided = raw.cert_chain.len(),
+                "the host did not provision a complete certificate table"
+            );
+            (self.client.fetch_chain(&raw.report)?, "fetched")
+        };
+        // The RFC's promise: a wrong or hostile chain is a startup failure,
+        // not a stream every verifier rejects later. Whichever way the
+        // chain arrived — provisioned by the host or fetched from the KDS,
+        // both host-controlled — run the same check a consumer runs: chain
+        // to the trusted roots, report signed by the VCEK, before it is
+        // ever presented.
         bdp_sync_validator::verify_snp_report(&raw.report, &chain, &self.roots).map_err(|e| {
-            SnpError::Kds(format!(
-                "the fetched chain does not verify for this report: {e}"
+            SnpError::UnverifiedChain(format!(
+                "the {origin} chain does not verify for this report: {e}"
             ))
         })?;
         raw.cert_chain = chain;
@@ -708,18 +712,69 @@ mod tests {
             .expect("fetched chain verifies to AMD's roots");
     }
 
+    /// The chain a host provisions for the fixture report: the same three
+    /// certificates the KDS would serve.
+    fn milan_chain() -> Vec<Vec<u8>> {
+        use sev::certs::snp::builtin::milan;
+        vec![
+            VCEK_DER.to_vec(),
+            milan::ask().unwrap().to_der().unwrap(),
+            milan::ark().unwrap().to_der().unwrap(),
+        ]
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_complete_table_never_contacts_the_kds() {
         let source = KdsReportSource::new(
             TableLess {
                 report: milan_report(),
-                chain: vec![vec![1], vec![2], vec![3]],
+                chain: milan_chain(),
                 calls: Default::default(),
             },
+            // Unreachable: any fetch would fail the boot.
             config("http://127.0.0.1:1", "Milan"),
         );
         let raw = source.identity_report([0u8; 64]).unwrap();
-        assert_eq!(raw.cert_chain, vec![vec![1], vec![2], vec![3]]);
+        assert_eq!(raw.cert_chain, milan_chain());
+    }
+
+    /// A host that provisions a complete but wrong table — another chip's
+    /// VCEK, a stale TCB, a chain to a non-AMD root — is refused at boot,
+    /// exactly like a bad KDS answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_provisioned_chain_that_does_not_verify_is_refused_at_boot() {
+        let mut chain = milan_chain();
+        // Another chip's VCEK: the report is no longer signed by it.
+        let last = chain[0].len() - 1;
+        chain[0][last] ^= 0x01;
+        let err = KdsReportSource::new(
+            TableLess {
+                report: milan_report(),
+                chain,
+                calls: Default::default(),
+            },
+            config("http://127.0.0.1:1", "Milan"),
+        )
+        .identity_report([0u8; 64])
+        .unwrap_err();
+        assert!(
+            matches!(err, SnpError::UnverifiedChain(ref m) if m.contains("host-provisioned")),
+            "{err}"
+        );
+
+        // An internally consistent chain to another root is refused too.
+        let pki = bdp_sync_validator::test_pki::TestPki::get();
+        let err = KdsReportSource::new(
+            TableLess {
+                report: milan_report(),
+                chain: pki.chain.clone(),
+                calls: Default::default(),
+            },
+            config("http://127.0.0.1:1", "Milan"),
+        )
+        .identity_report([0u8; 64])
+        .unwrap_err();
+        assert!(matches!(err, SnpError::UnverifiedChain(_)), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -775,7 +830,10 @@ mod tests {
         // every verifier would reject.
         let err = source.identity_report([0u8; 64]).unwrap_err();
         assert!(
-            matches!(err, SnpError::MalformedCertificate(_) | SnpError::Kds(_)),
+            matches!(
+                err,
+                SnpError::MalformedCertificate(_) | SnpError::UnverifiedChain(_)
+            ),
             "{err}"
         );
     }
@@ -801,7 +859,7 @@ mod tests {
         );
         let err = source.identity_report([0u8; 64]).unwrap_err();
         assert!(
-            matches!(err, SnpError::Kds(ref m) if m.contains("does not verify")),
+            matches!(err, SnpError::UnverifiedChain(ref m) if m.contains("fetched")),
             "{err}"
         );
     }

@@ -107,6 +107,12 @@ pub enum SnpError {
     /// The KDS fallback (RFC-0013) could not obtain the chain.
     #[error("KDS: {0}")]
     Kds(String),
+    /// The certificate chain this instance would present does not verify
+    /// for its own report (RFC-0013): it reaches no trusted root, or it
+    /// belongs to another chip or TCB. Host-provisioned and KDS-fetched
+    /// chains are checked alike at boot.
+    #[error("certificate chain does not verify: {0}")]
+    UnverifiedChain(String),
 }
 
 // ── SnpConfig ────────────────────────────────────────────────────────────
