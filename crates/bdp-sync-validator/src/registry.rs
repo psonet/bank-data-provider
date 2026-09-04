@@ -5,8 +5,6 @@
 //! {
 //!   "schema_version": 1,
 //!   "require_production": true,
-//!   "attesters_offline": [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
-//!   "attesters_source":  "l2:psonet-mainnet/AttesterRegistry@block 1234567",
 //!   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
 //!   "revoked_measurements": [ "3f77… (a withdrawn release, never accepted)" ],
 //!   "tcb_floors":   { "snp": 21, "microcode": 209 },
@@ -56,7 +54,6 @@ use sha2::{Digest, Sha256};
 
 use crate::manifest::SourcePolicy;
 use crate::policy::AttestationPolicy;
-use crate::registration::AttesterAddress;
 
 /// The registry schema this version reads and writes.
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
@@ -72,16 +69,6 @@ pub const DEFAULT_HANDLE_DST: &[u8] = b"BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_
 
 /// A committee key is a compressed BLS12-381 G2 point.
 const GROUP_KEY_LEN: usize = 96;
-
-/// A trusted operator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AttesterEntry {
-    /// The attester address, hex with or without `0x`.
-    pub address: String,
-    #[serde(default)]
-    pub label: String,
-}
 
 /// An accepted launch measurement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,18 +253,6 @@ pub struct VerifierRegistry {
     /// Apply the production source policy and attestation baseline.
     #[serde(default)]
     pub require_production: bool,
-    /// Offline mirror of the L2 `AttesterRegistry`: the attester addresses
-    /// whose registrations this verifier accepts. The design's membership
-    /// rule is a lookup in that contract, not a roster; this list exists
-    /// only because verifiers cannot query L2 yet, so it must be copied from
-    /// the contract and `attesters_source` must say from where. Under
-    /// `require_production` a non-empty list without a source is refused.
-    #[serde(default)]
-    pub attesters_offline: Vec<AttesterEntry>,
-    /// Where `attesters_offline` was copied from: chain, contract and block
-    /// (free text, e.g. `l2:psonet-mainnet/AttesterRegistry@block 1234567`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attesters_source: Option<String>,
     #[serde(default)]
     pub measurements: Vec<MeasurementEntry>,
     /// Launch measurements this verifier has withdrawn (hex, same shape as
@@ -341,8 +316,6 @@ impl Default for VerifierRegistry {
         Self {
             schema_version: REGISTRY_SCHEMA_VERSION,
             require_production: false,
-            attesters_offline: Vec::new(),
-            attesters_source: None,
             measurements: Vec::new(),
             revoked_measurements: Vec::new(),
             tcb_floors: BTreeMap::new(),
@@ -362,9 +335,6 @@ impl Default for VerifierRegistry {
 /// Why a registry could not be used.
 #[derive(Debug)]
 pub enum RegistryError {
-    /// A production policy carries an offline mirror of governance state
-    /// without saying where it was copied from.
-    MissingMirrorSource(&'static str),
     Io {
         path: String,
         error: std::io::Error,
@@ -401,11 +371,6 @@ pub enum RegistryError {
 impl fmt::Display for RegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingMirrorSource(field) => write!(
-                f,
-                "registry {field} is set under require_production but attesters_source does not \
-                 say which L2 AttesterRegistry state it mirrors"
-            ),
             Self::Io { path, error } => write!(f, "registry {path}: {error}"),
             Self::Json(e) => write!(f, "registry is not valid JSON: {e}"),
             Self::UnsupportedSchema(v) => write!(
@@ -499,8 +464,6 @@ impl VerifierRegistry {
         if self.schema_version != REGISTRY_SCHEMA_VERSION {
             return Err(RegistryError::UnsupportedSchema(self.schema_version));
         }
-        self.trusted_attesters()?;
-        self.check_offline_mirrors()?;
         self.measurement_bytes()?;
         self.revoked_measurement_bytes()?;
         self.srs_digest_bytes()?;
@@ -665,8 +628,6 @@ impl VerifierRegistry {
     /// Whether this document carries anything a fragment has no say over.
     fn carries_policy_fields(&self) -> bool {
         self.require_production
-            || !self.attesters_offline.is_empty()
-            || self.attesters_source.is_some()
             || !self.revoked_measurements.is_empty()
             || !self.tcb_floors.is_empty()
             || !self.srs_digests.is_empty()
@@ -742,9 +703,6 @@ impl VerifierRegistry {
             });
         }
         merged.drop_revoked_measurements()?;
-        // The production rule on offline mirrors sees the merged policy,
-        // since `require_production` may come from another document.
-        merged.check_offline_mirrors()?;
         Ok(MergedRegistries {
             registry: merged,
             ignored,
@@ -862,23 +820,6 @@ impl VerifierRegistry {
     /// floors take the maximum, `require_production` if either says so.
     pub fn merge(&mut self, other: Self) {
         self.require_production |= other.require_production;
-        for a in other.attesters_offline {
-            if !self
-                .attesters_offline
-                .iter()
-                .any(|x| x.address.eq_ignore_ascii_case(&a.address))
-            {
-                self.attesters_offline.push(a);
-            }
-        }
-        match (&mut self.attesters_source, other.attesters_source) {
-            (Some(mine), Some(theirs)) if !theirs.is_empty() && *mine != theirs => {
-                mine.push_str(" | ");
-                mine.push_str(&theirs);
-            }
-            (mine @ None, Some(theirs)) if !theirs.is_empty() => *mine = Some(theirs),
-            _ => {}
-        }
         for m in other.measurements {
             if !self
                 .measurements
@@ -982,35 +923,6 @@ impl VerifierRegistry {
         self.signatures.clear();
     }
 
-    /// A production policy that names attesters must say where the offline
-    /// mirror came from (the L2 `AttesterRegistry` is the source of truth).
-    /// Called per file by [`Self::validate`] and again by the CLI on the
-    /// merged policy, since `require_production` may come from another file.
-    pub fn check_offline_mirrors(&self) -> Result<(), RegistryError> {
-        let has_source = self
-            .attesters_source
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        if self.require_production && !self.attesters_offline.is_empty() && !has_source {
-            return Err(RegistryError::MissingMirrorSource("attesters_offline"));
-        }
-        Ok(())
-    }
-
-    /// The trusted attester addresses (the offline mirror of the L2
-    /// `AttesterRegistry`; see [`Self::attesters_offline`]).
-    pub fn trusted_attesters(&self) -> Result<Vec<AttesterAddress>, RegistryError> {
-        self.attesters_offline
-            .iter()
-            .map(|a| {
-                AttesterAddress::parse(&a.address).map_err(|e| RegistryError::InvalidAttester {
-                    address: a.address.clone(),
-                    reason: e.to_string(),
-                })
-            })
-            .collect()
-    }
-
     /// The accepted measurements as bytes.
     pub fn measurement_bytes(&self) -> Result<Vec<Vec<u8>>, RegistryError> {
         self.measurements
@@ -1090,8 +1002,6 @@ mod tests {
     const SAMPLE: &str = r#"{
       "schema_version": 1,
       "require_production": true,
-      "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a", "label": "Acme" } ],
-      "attesters_source": "l2:test/AttesterRegistry@block 1",
       "measurements": [ { "measurement": "8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c", "label": "bdp v1 · 2 vCPU", "platform": "snp" } ],
       "tcb_floors": { "snp": 21, "microcode": 209 },
       "srs_digests": [ "61c061c061c061c061c061c061c061c061c061c061c061c061c061c061c061c0" ]
@@ -1108,11 +1018,6 @@ mod tests {
         assert!(source.forbid_dev_srs);
         let expected: [u8; 32] = [0x61u8, 0xc0].repeat(16).try_into().unwrap();
         assert_eq!(source.accepted_srs_digests, vec![expected]);
-        assert_eq!(reg.trusted_attesters().unwrap().len(), 1);
-        assert_eq!(
-            reg.trusted_attesters().unwrap()[0],
-            AttesterAddress::parse("5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a").unwrap()
-        );
     }
 
     #[test]
@@ -1135,14 +1040,11 @@ mod tests {
 
     #[test]
     fn test_merge_unions_lists_and_maxes_floors() {
-        let mut mine = VerifierRegistry::from_json(
-            r#"{ "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a" } ], "tcb_floors": { "snp": 21, "tee": 1 } }"#,
-        )
-        .unwrap();
+        let mut mine =
+            VerifierRegistry::from_json(r#"{ "tcb_floors": { "snp": 21, "tee": 1 } }"#).unwrap();
         let release = VerifierRegistry::from_json(SAMPLE).unwrap();
         mine.merge(release);
         assert!(mine.require_production);
-        assert_eq!(mine.attesters_offline.len(), 1, "same attester once");
         assert_eq!(mine.measurements.len(), 1);
         assert_eq!(mine.tcb_floors.get("snp"), Some(&21));
         assert_eq!(mine.tcb_floors.get("tee"), Some(&1));
@@ -1154,13 +1056,8 @@ mod tests {
     fn test_malformed_documents_name_the_field() {
         let err = VerifierRegistry::from_json(r#"{ "schema_version": 2 }"#).unwrap_err();
         assert!(matches!(err, RegistryError::UnsupportedSchema(2)));
-        let err =
-            VerifierRegistry::from_json(r#"{ "attesters_offline": [ { "address": "zz" } ] }"#)
-                .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::InvalidAttester { .. }),
-            "{err}"
-        );
+        let err = VerifierRegistry::from_json(r#"{ "srs_digests": [ "zz" ] }"#).unwrap_err();
+        assert!(matches!(err, RegistryError::InvalidHex { .. }), "{err}");
         let err = VerifierRegistry::from_json(r#"{ "srs_digests": [ "abcd" ] }"#).unwrap_err();
         assert!(err.to_string().contains("srs_digests"), "{err}");
         let err = VerifierRegistry::from_json(r#"{ "unknown": 1 }"#).unwrap_err();
@@ -1538,18 +1435,16 @@ mod tests {
         .unwrap();
 
         // The substituted release download: lists the attacker's key as a
-        // release signer, is signed by it, and adds an attester and a pin.
+        // release signer, is signed by it, and adds a pin and a local key.
         let mut hostile = VerifierRegistry::from_json(&format!(
             r#"{{
                 "release_signers": [ {{ "public_key": "{}" }} ],
                 "measurements": [ {{ "measurement": "{}", "platform": "snp" }} ],
-                "attesters_offline": [ {{ "address": "0x{}" }} ],
                 "upstream_pins": {{ "teller": [ "{}" ] }},
                 "local_attestation_keys": [ "04{}" ]
             }}"#,
             hex::encode(attacker.verifying_key().as_bytes()),
             "bd".repeat(48),
-            "bd".repeat(20),
             "bd".repeat(32),
             "bd".repeat(96),
         ))
@@ -1567,7 +1462,6 @@ mod tests {
             1,
             "attacker key not adopted"
         );
-        assert!(merged.registry.attesters_offline.is_empty());
         assert!(merged.registry.upstream_pins.is_empty());
         assert!(merged.registry.local_attestation_keys.is_empty());
         assert_eq!(merged.ignored.len(), 1);
@@ -1581,7 +1475,6 @@ mod tests {
         signed.sign_release(&release_signer, "release").unwrap();
         let merged = VerifierRegistry::merge_all(vec![policy], vec![signed]).unwrap();
         assert_eq!(merged.registry.measurements.len(), 1);
-        assert!(merged.registry.attesters_offline.is_empty());
         assert!(merged.registry.upstream_pins.is_empty());
         assert!(merged.ignored.is_empty());
         assert_eq!(merged.stripped, vec![0]);
@@ -1772,29 +1665,5 @@ mod tests {
             Err(RegistryError::Io { .. })
         ));
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn test_production_mirror_needs_a_source() {
-        let bare = r#"{ "require_production": true, "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a" } ] }"#;
-        assert!(matches!(
-            VerifierRegistry::from_json(bare).unwrap_err(),
-            RegistryError::MissingMirrorSource("attesters_offline")
-        ));
-        let sourced = r#"{ "require_production": true, "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a" } ], "attesters_source": "l2:test/AttesterRegistry@block 1" }"#;
-        let reg = VerifierRegistry::from_json(sourced).unwrap();
-        assert_eq!(reg.trusted_attesters().unwrap().len(), 1);
-        // Not production: a source is optional.
-        let dev = r#"{ "attesters_offline": [ { "address": "0x5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a5e4a" } ] }"#;
-        assert!(VerifierRegistry::from_json(dev).is_ok());
-        // Merging keeps both sources.
-        let mut a = reg.clone();
-        let mut b = reg;
-        b.attesters_source = Some("l2:test/AttesterRegistry@block 2".into());
-        a.merge(b);
-        assert_eq!(
-            a.attesters_source.as_deref(),
-            Some("l2:test/AttesterRegistry@block 1 | l2:test/AttesterRegistry@block 2")
-        );
     }
 }

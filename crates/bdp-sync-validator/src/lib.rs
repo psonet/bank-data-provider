@@ -62,11 +62,10 @@ pub use proof::{
     ProofVerificationError,
 };
 pub use registration::{
-    verify_registration, verify_registration_trusted, AttesterAddress, RegistrationFields,
-    RegistrationVerificationError,
+    verify_registration, AttesterAddress, RegistrationFields, RegistrationVerificationError,
 };
 pub use registry::{
-    AttesterEntry, BinaryEntry, CommitteeEntry, MeasurementEntry, RegistryError, VerifierRegistry,
+    BinaryEntry, CommitteeEntry, MeasurementEntry, RegistryError, VerifierRegistry,
     REGISTRY_SCHEMA_VERSION,
 };
 pub use signature::{
