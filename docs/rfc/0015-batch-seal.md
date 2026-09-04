@@ -174,6 +174,14 @@ was not registered against.
   claimed records span currencies has no total until they are converted;
   until conversion exists such a batch is **not sealed**, and the
   commitment says so.
+- A `Modified` record contributes its **full amount**, exactly as an added
+  one does: the enclave sums amounts, it never computes deltas. A
+  modification that changes the amount is a different record to the
+  deduplication service — a new fingerprint — so the batch settles the
+  whole new amount rather than the difference, and the service's verdict on
+  the old fingerprint, not arithmetic here, is what stands between the two
+  amounts. A `Removed` record carries no fingerprint and contributes
+  nothing.
 - `worldwide_day` and `fs_epoch` come from the committee's seal response.
 
 ### What the fingerprint service must provide
@@ -183,6 +191,16 @@ This RFC states what the BDP will consume: a handle over
 `{attester, ctx, seal_id}` with the committee's threshold signature and the
 epoch that produced it, requests authenticated with the attester key. The
 ephemeral key `N` the plan bound into the handle is no longer needed.
+
+What the BDP holds today is narrower than the plan's `ProposeSeal'`
+(`blind-batch-sealing-plan.md` §4 step 2). `SealRequest` is
+`{attester, ctx, seal_id, count}`: the plan's `f_fold`, its
+`worldwide_day` (the per-`(ctx, fs_epoch)` pool selector) and the
+attester signature over the proposal are **not carried**, because nothing
+sends a proposal yet — `NotServedYet` is the production sealer and seals
+nothing. The plan's step 2 is superseded by this RFC until the committee
+serves seals; the missing fields return with the code that sends the
+request, signed with the attester credential the BDP already loads.
 
 ## Stages
 

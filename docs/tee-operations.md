@@ -404,6 +404,20 @@ certify the running enclave, startup fails with the exact mismatch
 (`enclave key`, `measurement`, or `rm_digest`), which is the intended
 protection against serving under a stale certificate (threat A7).
 
+**When to re-sign.** Anything the runtime manifest carries changes
+`rm_digest` and needs a new registration:
+
+- a new binary (a new measurement);
+- provider, upstream URL, provider environment, bank identifier scheme or
+  credential id;
+- the SRS the proofs are made under (section 7.3);
+- the peer allow-list of an SNP deployment (section 2.2);
+- the **deduplication committee key set** — its id, its `handle_dst`, or
+  any epoch key added or removed (section 9.1).
+
+Inert settings — bind addresses, store connection, timings, log level —
+are not in the manifest and change nothing here.
+
 ### 4.3 SNP deployments
 
 With RFC-0009 the SNP enclave key is stable (sealed cache, peers), so the
@@ -952,6 +966,13 @@ fingerprint {
 }
 ```
 
+`id`, `group_keys` and `handle_dst` must be the committee's published
+values **byte for byte**: `id` and the tag are hashed into the pin a
+verifier matches against its own registry (section 5.1), and a handle
+signed under a different tag does not verify at all. `handle_dst` is
+optional and defaults to the value shown; an empty or non-ASCII tag is a
+startup failure (RFC 9380 forbids an empty domain separation tag).
+
 The committee is **pinned in the runtime manifest** (`fs_committee`,
 schema 4): the boot log prints `Deduplication committee pinned (RFC-0015)
 committee=… epochs=[…] fs_committee=…`, every stream discloses it, and
@@ -998,7 +1019,37 @@ its own registry and the `rm_digest` of the registration the submitter
 names, spends `context` and `seal_id` once, and checks the posting window;
 the transaction itself is signed with the attester key.
 
-### 9.3 Until the committee serves seals
+### 9.3 Rotating or retiring a committee key
+
+`group_keys` is a set, not a schedule: **any key in it is accepted for any
+`fs_epoch` a committee response names**, and there is no validity window
+or expiry. A key stays usable exactly as long as it is configured, so
+retiring one means removing it from `fingerprint.committee.group_keys`.
+
+Because every key is hashed into `fs_committee`, adding or removing one
+**changes the pin, hence `rm_digest`**. The sequence for a compromised or
+superseded key:
+
+1. Remove the key from `group_keys` (adding the successor epoch's key in
+   the same change, if there is one) and restart the instances. The boot
+   log prints the new `fs_committee=…`.
+2. The installed registration no longer certifies this manifest, so
+   startup refuses it: re-sign with `cli attester sign` for the new digest
+   and install it (section 4.2).
+3. Tell verifiers. Their registries carry the same three inputs
+   (`fs_committees[].id`, `handle_dst`, `group_keys`, section 5.1), so a
+   registry that still lists the retired key computes the old pin and
+   rejects the stream under `--require-production` (`committee pin … is not
+   a committee this verifier trusts`). Publishing the new key set is part
+   of the rotation, not a follow-up.
+
+Seals already made under the retired key keep verifying for anyone whose
+registry still holds it, which is why a verifier of historical streams
+keeps the old committee entry alongside the new one — two entries, two
+pins, both trusted. There is no way to invalidate a signature the enclave
+already made.
+
+### 9.4 Until the committee serves seals
 
 Every sync logs once `the deduplication committee does not serve seals
 yet: syncs complete without a settlement certificate`, and `seals` is
