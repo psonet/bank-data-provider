@@ -739,6 +739,62 @@ mod tests {
         }
     }
 
+    /// Variant of `v2_state_is_rebuilt_under_the_offset`: the v2 body's
+    /// stored root and every leaf's extension commitment are corrupted
+    /// (as if the store held stale or bit-flipped bytes) before migration.
+    /// The migration reads only the leaves' stem/value pairs, so the
+    /// rebuilt root must be unaffected — stale v2 commitments are ignored,
+    /// not trusted.
+    #[test]
+    fn v2_migration_ignores_a_corrupted_stored_root_and_extension_commitments() {
+        let mut tree = VerkleSyncCommitment::new();
+        let keys: Vec<[u8; 32]> = (0..5u8).map(|i| hash_key(&format!("tx-{i}"))).collect();
+        for (i, k) in keys.iter().enumerate() {
+            tree.insert(*k, make_value(i as u8 + 1));
+        }
+        let root = tree.root();
+        let VerkleTreeState::Stem(mut body) = tree.to_state() else {
+            panic!("stem state");
+        };
+
+        // Corrupt the root commitment: not even a valid curve point, which
+        // is fine because the v2 migration never deserializes it.
+        body.root.commitment = vec![0xAB; body.root.commitment.len()];
+        // Corrupt every internal node's commitment too (usually empty for
+        // five well-spread keys, but covered either way).
+        for (_, node) in &mut body.internals {
+            node.commitment = vec![0xCD; node.commitment.len()];
+        }
+        // Corrupt every leaf's extension commitment. Unlike the leaf's own
+        // value-vector commitment (parsed, though unused, while rebuilding
+        // the node), the extension bytes are never deserialized by the v2
+        // migration, so garbage that isn't a valid curve point is fine.
+        for leaf in &mut body.leaves {
+            leaf.3 = vec![0xEF; leaf.3.len().max(1)];
+        }
+
+        let v2 = bincode::serialize(&VerkleTreeState::StemV2(body)).unwrap();
+        let migrated =
+            VerkleSyncCommitment::from_state(bincode::deserialize(&v2).unwrap()).unwrap();
+
+        assert_eq!(migrated.len(), 5);
+        assert_eq!(
+            migrated.root(),
+            root,
+            "the migration must rebuild from the leaves' own stem/value pairs, ignoring \
+             whatever commitment bytes the v2 body happened to carry for its root or extensions"
+        );
+        for (i, k) in keys.iter().enumerate() {
+            let p = migrated.prove(*k).unwrap();
+            assert!(VerkleSyncCommitment::verify(
+                &migrated.root(),
+                k,
+                Some(&make_value(i as u8 + 1)),
+                &p
+            ));
+        }
+    }
+
     #[cfg(feature = "blst")]
     #[test]
     fn both_backends_use_the_same_extension_offset() {
