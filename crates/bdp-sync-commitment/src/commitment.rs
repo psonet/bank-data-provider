@@ -16,10 +16,12 @@
 //! cursor and a [`BatchCommitment`] summary is returned directly as the
 //! `Summary` type.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ark_ff::PrimeField;
 use tracing::{info, warn};
 
 use bdp_metrics::Metrics;
@@ -144,6 +146,52 @@ impl<B, SS, T: SyncCommitment + SyncCommitmentState> TransactionSyncCommitment<B
     }
 }
 
+/// Collapse a sync's changes to one per key, last write wins.
+///
+/// A provider that paginates with overlap (or edits a record mid-sync)
+/// reports the same transaction on two pages; the adapter diffs each page
+/// against the *previous* snapshot only, so both pages yield a change for
+/// that key. Proving both would give the first change a `content_hash` its
+/// `curr_proof` cannot open (the proof is taken after the last write). So:
+/// keep the last change per key; an `Added` followed by a `Modified` stays
+/// an `Added` carrying the later record (the committed tree still lacks
+/// the key); an `Added` followed by a `Removed` cancels out.
+pub fn coalesce_changes<F: PrimeField>(changes: Vec<TransactionChange>) -> Vec<TransactionChange>
+where
+    TransactionChange: CommitmentSupport<F>,
+{
+    let mut slots: HashMap<[u8; 32], usize> = HashMap::with_capacity(changes.len());
+    let mut kept: Vec<Option<TransactionChange>> = Vec::with_capacity(changes.len());
+    let mut merged = 0usize;
+    for change in changes {
+        let key = <TransactionChange as CommitmentSupport<F>>::key(&change);
+        match slots.get(&key) {
+            None => {
+                slots.insert(key, kept.len());
+                kept.push(Some(change));
+            }
+            Some(&slot) => {
+                merged += 1;
+                let earlier = kept[slot].take();
+                kept[slot] = match (earlier, change) {
+                    (Some(TransactionChange::Added(_)), TransactionChange::Modified(tx)) => {
+                        Some(TransactionChange::Added(tx))
+                    }
+                    (Some(TransactionChange::Added(_)), TransactionChange::Removed { .. }) => None,
+                    (_, later) => Some(later),
+                };
+            }
+        }
+    }
+    if merged > 0 {
+        warn!(
+            merged,
+            "Transactions reported more than once in one sync; keeping the last report of each"
+        );
+    }
+    kept.into_iter().flatten().collect()
+}
+
 /// Prove a whole sync's changes against the tree before and after them.
 ///
 /// Pass 1 drops `Modified` / `Removed` changes for keys the committed tree
@@ -159,6 +207,7 @@ where
     T: SyncCommitment,
     TransactionChange: CommitmentSupport<T::F>,
 {
+    let changes = coalesce_changes::<T::F>(changes);
     let mut staged = Vec::with_capacity(changes.len());
     for change in changes {
         let tree_key = change.key();
@@ -387,5 +436,83 @@ where
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_bls12_381::Fr;
+    use bdp_core::integration::transaction::{Transaction, TransactionStatus};
+    use bdp_core::integration::types::{Currency, Money};
+
+    fn tx(id: &str, content: u8) -> Transaction {
+        let mut t = Transaction::new(
+            id.to_string(),
+            "TESTBIC1".into(),
+            Money {
+                currency: Currency::Euro,
+                base: 0,
+                atto: 0,
+            },
+            None,
+            None,
+            "test".into(),
+            TransactionStatus::TransactionStatusPosted,
+            false,
+            false,
+        );
+        t.content_hash = [content; 32];
+        t
+    }
+
+    fn key_of(change: &TransactionChange) -> [u8; 32] {
+        <TransactionChange as CommitmentSupport<Fr>>::key(change)
+    }
+
+    fn removed(id: &str) -> TransactionChange {
+        TransactionChange::Removed {
+            id: id.to_string(),
+            id_hash: key_of(&TransactionChange::Added(tx(id, 0))),
+        }
+    }
+
+    #[test]
+    fn coalesce_keeps_the_last_report_of_a_key() {
+        let out = coalesce_changes::<Fr>(vec![
+            TransactionChange::Added(tx("a", 1)),
+            TransactionChange::Added(tx("b", 3)),
+            TransactionChange::Added(tx("a", 2)),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert!(
+            matches!(&out[0], TransactionChange::Added(t) if t.id == "a" && t.content_hash == [2; 32])
+        );
+        assert!(matches!(&out[1], TransactionChange::Added(t) if t.id == "b"));
+    }
+
+    #[test]
+    fn coalesce_added_then_modified_stays_added_and_added_then_removed_cancels() {
+        let out = coalesce_changes::<Fr>(vec![
+            TransactionChange::Added(tx("a", 1)),
+            TransactionChange::Modified(tx("a", 2)),
+            TransactionChange::Added(tx("b", 1)),
+            removed("b"),
+            TransactionChange::Modified(tx("c", 1)),
+            removed("c"),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[0], TransactionChange::Added(t) if t.content_hash == [2; 32]));
+        assert!(matches!(&out[1], TransactionChange::Removed { id, .. } if id == "c"));
+    }
+
+    #[test]
+    fn coalesce_is_the_identity_without_repeats() {
+        let out = coalesce_changes::<Fr>(vec![
+            TransactionChange::Added(tx("a", 1)),
+            TransactionChange::Modified(tx("b", 1)),
+            removed("c"),
+        ]);
+        assert_eq!(out.len(), 3);
     }
 }

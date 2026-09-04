@@ -639,3 +639,77 @@ async fn test_proofs_open_the_batch_roots_across_pages() {
         "prev_proof opens prev_commitment_root to the old value"
     );
 }
+
+/// A transaction reported on two pages (overlapping pagination, or an edit
+/// mid-sync) yields one change carrying the last report, and its
+/// `curr_proof` opens the final root to that content — not two changes of
+/// which the first can never verify.
+#[tokio::test]
+async fn test_a_key_reported_on_two_pages_is_proved_once_with_the_last_content() {
+    let store = make_store();
+
+    let mut first = make_tx("dup");
+    first.content_hash = [0x11; 32];
+    let mut second = make_tx("dup");
+    second.content_hash = [0x22; 32];
+    let inner = Arc::new(PagedIntegration {
+        pages: std::sync::Mutex::new(
+            vec![
+                vec![
+                    TransactionChange::Added(first),
+                    TransactionChange::Added(make_tx("other")),
+                ],
+                vec![TransactionChange::Added(second.clone())],
+            ]
+            .into(),
+        ),
+    });
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+        inner,
+        Arc::clone(&store),
+        Arc::new(Metrics::new()),
+    );
+    let options = |bi| LoadingOptions {
+        batch_info: bi,
+        end_timestamp: Utc::now(),
+        processing_version: ProcessingVersion::default(),
+        bank_identifier: None,
+    };
+    let batch_info = CommitmentBatchInfo::<MockBatchInfo, VerkleSyncCommitment>::try_from_after(
+        After::StartDate(Utc::now()),
+    )
+    .unwrap();
+    let page1 = stage
+        .load_changes("consent-1", "account-1", "t", options(batch_info))
+        .await
+        .unwrap();
+    let batch_info = match page1.state {
+        BatchLoadingState::HasMore(bi) => bi,
+        BatchLoadingState::Finished(_) => panic!("expected another page"),
+    };
+    let page2 = stage
+        .load_changes("consent-1", "account-1", "t", options(batch_info))
+        .await
+        .unwrap();
+    let summary = match page2.state {
+        BatchLoadingState::Finished(s) => s,
+        BatchLoadingState::HasMore(_) => panic!("expected the last page"),
+    };
+
+    assert_eq!(page2.changes.len(), 2, "dup and other, once each");
+    let dup = page2
+        .changes
+        .iter()
+        .find(|c| matches!(&c.change, TransactionChange::Added(t) if t.id == "dup"))
+        .expect("the duplicated key");
+    assert!(
+        matches!(&dup.change, TransactionChange::Added(t) if t.content_hash == second.content_hash),
+        "the last report wins"
+    );
+    for change in &page2.changes {
+        assert!(
+            verify_against(&summary.commitment_root, change, &change.curr_proof),
+            "curr_proof must open commitment_root"
+        );
+    }
+}
