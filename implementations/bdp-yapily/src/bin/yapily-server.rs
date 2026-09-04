@@ -207,12 +207,15 @@ async fn run_server<CS, SS, SSS, HS>(
     // pinned into the manifest; and the organisation's attester credential,
     // which must be the configured attester.
     let committee_keys = config.fingerprint.committee.as_ref().map(|c| {
-        Arc::new(CommitteeKeys::new(
-            c.id.clone(),
-            c.group_key_bytes()
-                .expect("fingerprint.committee.group_keys must be hex"),
-            c.handle_dst.clone().map(String::into_bytes),
-        ))
+        Arc::new(
+            CommitteeKeys::new(
+                c.id.clone(),
+                c.group_key_bytes()
+                    .expect("fingerprint.committee.group_keys must be hex"),
+                c.handle_dst_bytes().unwrap_or_else(|e| panic!("{e}")),
+            )
+            .expect("fingerprint.committee.handle_dst must be a non-empty ASCII tag"),
+        )
     });
     let fs_committee = committee_keys.as_ref().map_or([0u8; 32], |k| k.pin());
     if let Some(path) = &config.fingerprint.attester_key_file {
@@ -356,7 +359,10 @@ async fn run_server<CS, SS, SSS, HS>(
                     config.fingerprint.attester,
                 ),
                 None => CommitteeSealSource::new(
-                    Arc::new(CommitteeKeys::new("none", Default::default(), None)),
+                    Arc::new(
+                        CommitteeKeys::new("none", Default::default(), None)
+                            .expect("the default handle DST is valid"),
+                    ),
                     Arc::new(NotServedYet::new(config.fingerprint.attester)),
                     config.fingerprint.attester,
                 ),
