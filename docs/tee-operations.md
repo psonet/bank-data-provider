@@ -275,7 +275,7 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    ```sh
    # Measured direct boot on QEMU, 4 vCPUs, Milan hosts:
    cli tee measure \
-     --ovmf /usr/share/OVMF/OVMF.amdsev.fd \
+     --ovmf /usr/share/ovmf/OVMF.amdsev.fd \
      --kernel /boot/vmlinuz-6.8.0 --initrd /boot/initrd.img-6.8.0 \
      --cmdline "console=ttyS0 root=/dev/vda1 ro" \
      --vcpus 4 --cpu-type EPYC-Milan --vmm qemu
@@ -315,7 +315,7 @@ only when the crate version does.
 
 Each release publishes `attestation-registry-<version>.json` (RFC-0013): the
 launch measurements of the **reference guest profile** in
-`deploy/snp/reference-guest.json` (Ubuntu's `OVMF.amdsev.fd`, `qemu`,
+`deploy/snp/reference-guest.json` (Ubuntu's `/usr/share/ovmf/OVMF.amdsev.fd`, `qemu`,
 `guest_features = 0x1`, the listed vCPU counts and CPU types; the label
 of every entry names the version, the profile entry, the guest features
 and the SHA-256 of the OVMF that was measured; the profile also records
