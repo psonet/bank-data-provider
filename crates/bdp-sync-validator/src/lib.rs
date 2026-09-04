@@ -58,12 +58,10 @@ pub use proof::{
     ProofVerificationError,
 };
 pub use registration::{
-    verify_registration, verify_registration_trusted, AttesterAddress, RegistrationFields,
-    RegistrationVerificationError,
+    verify_registration, AttesterAddress, RegistrationFields, RegistrationVerificationError,
 };
 pub use registry::{
-    AttesterEntry, BinaryEntry, MeasurementEntry, RegistryError, VerifierRegistry,
-    REGISTRY_SCHEMA_VERSION,
+    BinaryEntry, MeasurementEntry, RegistryError, VerifierRegistry, REGISTRY_SCHEMA_VERSION,
 };
 pub use signature::{
     build_change_signing_message, build_commitment_signing_message, build_signing_payload,

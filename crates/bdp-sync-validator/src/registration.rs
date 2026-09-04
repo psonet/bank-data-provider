@@ -157,17 +157,18 @@ pub enum RegistrationVerificationError {
     /// The registration binds a different runtime manifest.
     #[error("registration binds a different runtime manifest digest")]
     ManifestMismatch,
-    /// The attester is not in the consumer's trusted set.
-    #[error("attester {0} is not a trusted operator")]
-    UntrustedAttester(AttesterAddress),
 }
 
 // ── Verification ─────────────────────────────────────────────────────────
 
-/// Checks 1 and 2: the signature, and that the registration certifies the
-/// presented enclave key, measurement and manifest digest.
+/// The signature, and that the registration certifies the presented
+/// enclave key, measurement and manifest digest.
 ///
-/// Returns the attester address for the caller's registry lookup.
+/// Returns the attester address. Whether that attester is *registered* is
+/// not decided here: an infrastructure runs one attester, its registry is
+/// L2's `AttesterRegistry`, and a verifier that wants membership asks the
+/// chain (the transaction processor does); this crate only establishes
+/// which attester signed.
 pub fn verify_registration(
     reg: &RegistrationFields<'_>,
     enclave_public_key: &[u8; 32],
@@ -193,22 +194,6 @@ pub fn verify_registration(
         return Err(RegistrationVerificationError::ManifestMismatch);
     }
     Ok(reg.attester_address())
-}
-
-/// Checks 1–3: [`verify_registration`] plus membership of the attester in
-/// `trusted_attesters`.
-pub fn verify_registration_trusted(
-    reg: &RegistrationFields<'_>,
-    enclave_public_key: &[u8; 32],
-    measurement: &[u8],
-    rm_digest: &[u8; 32],
-    trusted_attesters: &[AttesterAddress],
-) -> Result<AttesterAddress, RegistrationVerificationError> {
-    let address = verify_registration(reg, enclave_public_key, measurement, rm_digest)?;
-    if !trusted_attesters.contains(&address) {
-        return Err(RegistrationVerificationError::UntrustedAttester(address));
-    }
-    Ok(address)
 }
 
 fn push_u32(out: &mut Vec<u8>, n: usize) {
@@ -321,17 +306,6 @@ mod tests {
         assert_eq!(
             verify_registration(&fields(&rotated, &tcb), &[0x99; 32], &[0x4D; 48], &RM),
             Err(RegistrationVerificationError::BadSignature)
-        );
-
-        let other = AttesterKey::from_seed([1; 32]).address();
-        let other = AttesterAddress::parse(&other.to_string()).expect("addr");
-        assert!(matches!(
-            verify_registration_trusted(&f, &ENCLAVE_PK, &[0x4D; 48], &RM, &[other]),
-            Err(RegistrationVerificationError::UntrustedAttester(_))
-        ));
-        let mine = AttesterAddress::parse(&key.address().to_string()).expect("addr");
-        assert!(
-            verify_registration_trusted(&f, &ENCLAVE_PK, &[0x4D; 48], &RM, &[other, mine]).is_ok()
         );
     }
 }

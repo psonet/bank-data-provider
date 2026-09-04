@@ -682,7 +682,7 @@ SEV-SNP device paths is still outstanding.
 | §5 DKG, threshold OPRF, epoch KEKs, roster, `SK_policy` governance (OQ-K*, OQ-M*, OQ-G*) | **Open** | Reuse of the fingerprint service's BLS stack still the plan. |
 | §5.5 / G8 Crypto-shredding; `delete_consent` leaving snapshots (OQ-K5) | **Open** | |
 | A10 Measured runtime surface (§9.3) | Partial | Data-source config is bound via the manifest; the rest is classified inert but the config file itself is not measured. Measured direct boot is a deployment property. |
-| Verifier-side registries (trusted attesters, measurements) | **Open** | CLI flags only. |
+| Verifier-side registries (measurements, floors, pins, committees) | Implemented (RFC-0013) | `--registry` document; attester membership is L2's and is not checked by verifiers here. |
 | SNP certificate table fallback (KDS) | Built (RFC-0013) | `tee.snp.kds`: the guest fetches the VCEK for its chip id and TCB and the product's ASK/ARK from AMD's KDS, verified to AMD's roots before the enclave starts. |
 
 **Framing note:** the biggest single risk is a **credibility gap** — the README and RFC-0003/0004 present forgeable proofs and a self-signed stand-in as delivered "cryptographic integrity" and "trusted execution." Until P0/P1 land, the docs (and any consumer-facing claims) should state that RFC-0003 proofs use a dev SRS and RFC-0004 attestation is a non-TEE development stand-in.
