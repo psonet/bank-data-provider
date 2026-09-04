@@ -466,15 +466,17 @@ Verification order, as the CLI does it and as a consumer should:
 2. **Attestation.** Local: `verify_local_attestation(report, version,
    enclave_pk, rm_digest)` checks the COSE signature, `pcrs[0]` against
    the claimed version, and that `user_data` is the identity binding.
-   SNP: `verify_snp_attestation(report, cert_chain, SnpRoots::amd(),
-   enclave_pk, rm_digest, policy)` pins the ARK to AMD's roots, verifies
-   VCEK → ASK → ARK and the report signature, checks the binding, and
-   applies the policy (accepted measurements, TCB floors, debug and
-   migration off). With `verify_snp_attestation_with_crls` the AMD CRL
-   whose issuer is the chain's ARK is verified under the ARK and consulted
-   for the ASK and ARK serials, and the report's `CHIP_ID` is checked
-   against the verifier's `revoked_chip_ids` (RFC-0016, section 10); the
-   production policy refuses a chain it could not check. Both return the
+   SNP: `verify_snp_attestation_with_crls(report, cert_chain,
+   SnpRoots::amd(), enclave_pk, rm_digest, policy, crls)` pins the ARK to
+   AMD's roots, verifies VCEK → ASK → ARK and the report signature, checks
+   the binding, and applies the policy (accepted measurements, TCB floors,
+   debug and migration off). The AMD CRL whose issuer is the chain's ARK
+   is verified under the ARK and consulted for the ASK and ARK serials,
+   and the chip id — taken from the VCEK's `hwID`, not from the report
+   (RFC-0016, section 10) — is checked against the verifier's
+   `revoked_chip_ids`; the production policy refuses a chain it could not
+   check, a masked or unbound chip id, and a VLEK-signed report. Pass
+   `&[]` for `crls` when the caller holds none. Both return the
    **measurement read from the verified document**; never trust a
    measurement from anywhere else. A local document's summary also names
    the P-384 key that signed it, which `local_attestation_keys` pins.
@@ -567,9 +569,12 @@ release fragment must carry: with any listed, `measurements` and
 Anything else in an unsigned file (floors, attesters, pins) still merges.
 
 `upstream_pins` (RFC-0016) lists, per provider, the SHA-256 of the DER CA
-certificates a deployment may pin its upstream to (section 10); a
-provider absent from it may be pinned to anything, one present only to
-what is listed.
+certificates a deployment may pin its upstream to; a provider absent from
+it may be pinned to anything, one present only to what is listed. The
+digests are the verifier's own — obtained from the provider's public
+chain, not from the deployment's manifest (section 10). The all-zero
+values in `registry.example.json` are placeholders: they parse, and they
+reject every production stream until they are replaced.
 
 `cli transaction load … --registry policy.json --registry
 attestation-registry-v1.4.0.json` merges the files (lists union, floors
@@ -1014,7 +1019,13 @@ A verifier trusts an enclave signature when the code is measured and
 published, the hardware chain reaches the vendor, and the configuration
 is the production one. The manifest carries what the measurement does not
 fix; RFC-0016 adds two fields to it (schema 5) so a production policy can
-check the configuration a deployment runs against:
+check the configuration a deployment runs against.
+
+Schema 5 is a hard break, not an extension: the schema version is part of
+the canonical form, so a verifier from this stack rejects every
+deployment that still discloses schema 4 (`Unsupported manifest schema
+version 4 (verifier knows 5)`) and every stream from it fails. Upgrade
+the deployments first and the verifiers last.
 
 - **`jurisdiction`** — `teller.jurisdiction` (default `US`),
   `yapily.jurisdiction` (default `GB`), Plaid's existing `jurisdiction`;
@@ -1048,9 +1059,34 @@ check the configuration a deployment runs against:
 
 Both change `rm_digest`, so setting or rotating them means re-signing the
 registration (section 4.2). The CLI prints them on the `Manifest:` line
-and the `upstream pins:` line under it. Getting the digests for the
-registry: `openssl x509 -in ca.pem -outform DER | sha256sum` per
-certificate, or read them from a trusted deployment's manifest line.
+and the `upstream pins:` line under it.
+
+**Where a verifier gets the pins.** Not from the deployment it is
+verifying: a pin read off that deployment's own manifest says only that
+it pinned whatever it pinned, which is the thing in question. The pin is
+the verifier's statement about the public CA that fronts the provider's
+API — `api.teller.io`, `production.plaid.com`, `api.yapily.com`. Check
+the provider's current certificate chain from an independent client
+(`openssl s_client -showcerts -connect api.teller.io:443 </dev/null`,
+likewise for the others), pin the root of that chain, and add its
+announced successor while a CA rotation is in flight. The digest is over
+the DER: `openssl x509 -in ca.pem -outform DER | sha256sum`. Pin the CA
+the provider publishes, not an intermediate that rotates on its own
+schedule.
+
+**A CA rotation is a fleet-wide event.** The day a provider begins
+serving under a new root, every pinned deployment fails closed at once —
+its HTTP client refuses the upstream, because that is what pinning is
+for — and the fix changes the manifest, `rm_digest` and the registration
+together with `upstream_ca_file`. Treat it as a release: put the
+successor CA in the bundle *before* the provider switches, re-sign the
+registration, let verifiers list both digests, then drop the retired one.
+
+`deploy/verifier/registry.example.json` ships one all-zero placeholder
+pin per provider to show the shape; a registry that keeps the
+placeholders rejects every production stream (`upstream pin … is not in
+the verifier registry`), which is the intended failure until an operator
+puts real digests there.
 
 - **Chain revocation.** AMD publishes, per product, a CRL signed by the
   ARK that lists revoked ASK and ARK certificates
@@ -1064,10 +1100,33 @@ certificate, or read them from a trusted deployment's manifest line.
   any policy rejects a revoked certificate, and a CRL that names the ARK
   but does not verify makes the stream fail rather than pass. Refresh the
   list on the cadence AMD states in `nextUpdate`.
-- **Chip revocation.** The CLI prints the report's `Chip id:`; an
+- **Chip revocation.** The CLI prints the `Chip id:` line; an
   organisation that stops trusting a machine lists it under
   `revoked_chip_ids` and its reports are rejected (`chip … is revoked by
-  this verifier`), whatever AMD says.
+  this verifier`), whatever AMD says. The id is taken from the **VCEK's
+  `hwID` extension**, not from the report: a host that sets
+  `MASK_CHIP_ID` makes the firmware write zeros into `CHIP_ID` in every
+  report of that platform, and the host is the party a revocation names.
+  So the verifier also refuses, whenever `revoked_chip_ids` is non-empty
+  or the policy is the production one:
+  - an all-zero report id (`the report's CHIP_ID is all zero (the host set
+    MASK_CHIP_ID)`);
+  - a certificate with no `hwID` to bind the report to (`carries no hwID
+    extension`);
+  - and, under any policy, a report whose `CHIP_ID` and whose
+    certificate's `hwID` name different chips.
+
+  The `Chip id:` line says which of the two it printed. On a host you
+  control, leave `MASK_CHIP_ID` clear; a masked platform can only be
+  verified by a permissive policy with no chip revocation list, which is
+  a development setting.
+- **VLEK-signed reports are refused under production.** `KEY_INFO` says
+  which key signed a report: the chip-unique VCEK (0) or the per-provider
+  VLEK (1). Only the VCEK is in scope for this stack — the VLEK chains to
+  AMD's ASVK, which the verifier does not hold, and carries no chip id —
+  so the production policy rejects a VLEK-signed report (`this verifier
+  supports the VCEK only`). A cloud image that attests with a VLEK cannot
+  be verified here; use a host that serves the VCEK chain.
 - **Trusted development roots.** A local-profile stream prints
   `Local key:`, the P-384 key that signed the document. With
   `local_attestation_keys` empty any key is accepted (the development
