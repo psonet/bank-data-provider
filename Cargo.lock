@@ -1353,6 +1353,7 @@ dependencies = [
  "sev",
  "sha2",
  "tabular",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "volo",
