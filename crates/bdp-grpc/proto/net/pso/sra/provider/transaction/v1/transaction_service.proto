@@ -168,9 +168,14 @@ message BatchSeal {
   reserved 1, 3, 4;
   reserved "deployment_id", "handle_signature", "submission_private_key";
 
-  // Identifies this sealing attempt. Derived in the enclave from the context
-  // and an attempt counter the submitter cannot see, so it cannot be
-  // reconstructed; L2 spends it once.
+  // Identifies this sealing attempt. Derived in the enclave as
+  // SHA-256("bdp-seal-id-v1" || context || u64le(sequence)) from the
+  // deduplication context and the account's commitment sequence, so retries
+  // of one batch are distinct. Both inputs are known outside the enclave
+  // (the context is rederivable, the sequence is on the wire), so the id is
+  // NOT a secret and nothing may be built on its unpredictability: what
+  // binds it is the committee's signature over it and the enclave's over
+  // the seal. L2 spends it once.
   bytes seal_id = 2;
 
   // The batch total: the sum over exactly the records this sync claimed —

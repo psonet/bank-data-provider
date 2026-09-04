@@ -4,10 +4,15 @@
 //! signs `settle_sig`: the deduplication committee's **handle** over the
 //! batch, verified here against the committee key for the handle's epoch;
 //! the **certified total**, the sum of the records this sync claimed, in one
-//! currency; and a **seal id** the submitter cannot reconstruct. The
-//! committee key set is pinned in the runtime manifest ([`CommitteeKeys::pin`]),
-//! so a verifier of any stream sees which committee this deployment seals
-//! against, and the key used is bound into `settle_sig` as well.
+//! currency; and a **seal id** distinct per attempt. The id is not a
+//! secret — it is derived from the context and the account's commitment
+//! sequence, both of which whoever holds the stream can compute — what
+//! binds it is the committee's signature over it and the enclave's over the
+//! seal. The committee key set is pinned in the runtime manifest
+//! ([`CommitteeKeys::pin`]); a verifier's registry names the committee and
+//! recomputes the same pin (RFC-0015), so a verifier of any stream sees
+//! which committee this deployment seals against, and the key used is bound
+//! into `settle_sig` as well.
 //!
 //! The committee's two-step seal is not served yet; [`NotServedYet`] is the
 //! production sealer until it is, and [`CommitteeSealSource`] is what will
@@ -76,7 +81,12 @@ impl fmt::Display for SealError {
 impl std::error::Error for SealError {}
 
 /// `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`: distinct per attempt
-/// of a batch, derived from state the submitter does not see.
+/// of a batch.
+///
+/// Both inputs are known outside the enclave — the context is rederivable
+/// and `sequence` is on the wire in the commitment — so the id is not a
+/// secret. What binds it is the committee's signature over it and the
+/// enclave's over the seal.
 pub fn seal_id(ctx: &[u8; 32], sequence: u64) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(SEAL_ID_DOMAIN);

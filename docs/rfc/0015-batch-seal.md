@@ -150,9 +150,11 @@ enclave refuse to work with one it was not registered against.
 - `ctx` is the deduplication context the fingerprint stage already derives
   (`SHA-256(CTX_DOMAIN ‖ attester ‖ prev_cursor)`, bound to consent and
   account).
-- `seal_id` is derived in the enclave from `ctx` and an attempt counter the
-  enclave keeps (`sync_heads` sequence), so retries are distinct and the
-  submitter cannot reconstruct one.
+- `seal_id` is derived in the enclave from `ctx` and the account's
+  commitment sequence (`sync_heads`), so retries are distinct. Both inputs
+  are known to the transaction processor, so the id is not a secret; what
+  binds it is the committee's signature over it and the enclave's over the
+  seal.
 - `certified_total` is the sum over exactly the records this sync claimed
   (delivered with a fingerprint), stated in one currency, computed in the
   enclave from the same records the commitment covers. A batch whose
