@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn test_verify_registration_accepts_and_returns_address() {
-        let (_key, reg) = signed();
+        let (key, reg) = signed();
         let tcb = tcb();
         let address =
             verify_registration(&fields(&reg, &tcb), &ENCLAVE_PK, &[0x4D; 48], &RM).expect("valid");
