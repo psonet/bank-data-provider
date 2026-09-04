@@ -498,20 +498,19 @@ pub fn install_bls12_381_srs(srs: KzgSrs<Bls12_381>) -> Result<[u8; 32], SrsErro
 /// already in use (it was defaulted to on first use, or installed by an
 /// earlier call): the point is to record that the caller chose it, so
 /// verification is allowed. Fails only if another SRS is installed.
+///
+/// [`bls12_381_srs`] installs the dev SRS if nothing is installed yet, so
+/// asking it for the SRS in use is both the install and the check — and it
+/// emits the "no KZG SRS installed" warning on that path, which a
+/// deployment running under the dev SRS wants in its log anyway.
 #[cfg(feature = "bls12_381")]
 pub fn install_embedded_dev_srs() -> Result<[u8; 32], SrsError> {
-    let dev = dev_srs_digest();
-    match BLS12_381_SRS.set(embedded_dev_srs()) {
-        Ok(()) => {}
-        Err(_) if bls12_381_srs().digest() == dev => {}
-        Err(_) => {
-            return Err(SrsError::AlreadyInstalled(hex_lower(
-                &bls12_381_srs().digest(),
-            )))
-        }
+    let installed = bls12_381_srs().digest();
+    if installed != dev_srs_digest() {
+        return Err(SrsError::AlreadyInstalled(hex_lower(&installed)));
     }
     BLS12_381_SRS_EXPLICIT.store(true, Ordering::Release);
-    Ok(dev)
+    Ok(installed)
 }
 
 /// Digest of the SRS currently in use (installing the dev SRS if none is).
