@@ -34,6 +34,7 @@ use std::sync::{Arc, RwLock};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::OsRng;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize as _;
 
 use crate::attestation::TcbComponent;
 use crate::enclave::EnclaveOperations;
@@ -340,6 +341,41 @@ impl AttesterKey {
         Self(SigningKey::from_bytes(&seed))
     }
 
+    /// Load from a file holding the 32-byte seed as hex.
+    ///
+    /// The file contents, the decoded bytes and the seed are zeroized as
+    /// soon as the key is built, so the secret is left in one place — the
+    /// returned key — instead of in whatever the reader allocated. The
+    /// error never carries the material it failed to parse.
+    pub fn from_seed_file(path: impl AsRef<std::path::Path>) -> Result<Self, RegistrationError> {
+        let path = path.as_ref();
+        let mut text = std::fs::read_to_string(path).map_err(|e| {
+            RegistrationError::Malformed(format!("attester key file {}: {e}", path.display()))
+        })?;
+        let decoded = hex::decode(text.trim());
+        text.zeroize();
+        let mut decoded = decoded.map_err(|_| {
+            RegistrationError::Malformed(format!(
+                "attester key file {} must hold 32 hex bytes",
+                path.display()
+            ))
+        })?;
+        let mut seed = [0u8; 32];
+        if decoded.len() != seed.len() {
+            let found = decoded.len();
+            decoded.zeroize();
+            return Err(RegistrationError::Malformed(format!(
+                "attester key file {} holds {found} bytes, a seed is 32",
+                path.display()
+            )));
+        }
+        seed.copy_from_slice(&decoded);
+        decoded.zeroize();
+        let key = Self::from_seed(seed);
+        seed.zeroize();
+        Ok(key)
+    }
+
     /// The 32-byte seed — secret material for the operator's custody.
     pub fn seed(&self) -> [u8; 32] {
         self.0.to_bytes()
@@ -537,6 +573,44 @@ mod tests {
             .verify_signature()
             .expect("other attester's own signature");
         assert_ne!(forged.attester_address(), key.address());
+    }
+
+    /// The seed file is the operator's credential: it loads to the same key
+    /// as the seed, and a file that is not one is refused without echoing
+    /// what it held.
+    #[test]
+    fn test_attester_key_from_seed_file() {
+        let dir = std::env::temp_dir().join(format!("bdp-attester-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let seed = [7u8; 32];
+        let good = dir.join("attester.seed");
+        std::fs::write(&good, format!("{}\n", hex::encode(seed))).expect("write");
+        assert_eq!(
+            AttesterKey::from_seed_file(&good).expect("loads").address(),
+            AttesterKey::from_seed(seed).address()
+        );
+
+        let short = dir.join("short.seed");
+        std::fs::write(&short, hex::encode([7u8; 16])).expect("write");
+        let err = AttesterKey::from_seed_file(&short).unwrap_err().to_string();
+        assert!(err.contains("16 bytes"), "{err}");
+
+        let not_hex = dir.join("not-hex.seed");
+        std::fs::write(&not_hex, "not a seed at all").expect("write");
+        let err = AttesterKey::from_seed_file(&not_hex)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("32 hex bytes"), "{err}");
+        assert!(
+            !err.contains("not a seed"),
+            "the error echoes the file: {err}"
+        );
+
+        let err = AttesterKey::from_seed_file(dir.join("missing.seed"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing.seed"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

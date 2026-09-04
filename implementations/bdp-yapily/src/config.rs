@@ -529,6 +529,29 @@ fn default_commitment_retention_days() -> u32 {
     21
 }
 
+// ── Validation ─────────────────────────────────────────────────────────
+
+/// `GB`, `EU`, … : what the verifier's jurisdiction table is keyed by
+/// (RFC-0016).
+fn is_jurisdiction(j: &str) -> bool {
+    j == "EU" || (j.len() == 2 && j.bytes().all(|b| b.is_ascii_uppercase()))
+}
+
+impl YapilyConfig {
+    /// Validate configuration invariants at startup (AR-2).
+    pub fn validate(&self) -> anyhow::Result<()> {
+        // A jurisdiction the verifier's table cannot know is found now, not
+        // when a verifier rejects the stream.
+        if !is_jurisdiction(&self.jurisdiction) {
+            anyhow::bail!(
+                "yapily.jurisdiction '{}' must be an ISO 3166-1 alpha-2 code or \"EU\"",
+                self.jurisdiction
+            );
+        }
+        Ok(())
+    }
+}
+
 // ── Debug impls with secret redaction (REQ-DP5) ──────────────────────
 
 impl std::fmt::Debug for YapilyConfig {
@@ -592,6 +615,40 @@ mod tests {
             !debug_output.contains("super-secret-value"),
             "Debug output must NOT contain the actual api_secret"
         );
+    }
+
+    /// AR-2: a jurisdiction no verifier's table is keyed by is refused at
+    /// startup, before the manifest that discloses it is built.
+    #[test]
+    fn test_validate_refuses_a_jurisdiction_no_verifier_can_key() {
+        let hocon = |jurisdiction: &str| {
+            let text = format!(
+                r#"yapily {{
+                    api_key = "k"
+                    api_secret = "s"
+                    callback_url = "https://example.com/callback"
+                    jurisdiction = "{jurisdiction}"
+                    bank_identifier_scheme = "bic"
+                    fingerprint {{
+                        endpoint = "127.0.0.1:9090"
+                        attester = "0x0000000000000000000000000000000000000000"
+                    }}
+                }}"#
+            );
+            HoconLoader::new()
+                .load_str(&text)
+                .unwrap()
+                .resolve::<ConfigRoot>()
+                .unwrap()
+                .yapily
+        };
+        assert!(hocon("GB").validate().is_ok());
+        assert!(hocon("EU").validate().is_ok());
+        assert!(hocon("DE").validate().is_ok());
+        for bad in ["gb", "GBR", "G1", "", "eu"] {
+            let err = hocon(bad).validate().unwrap_err().to_string();
+            assert!(err.contains("yapily.jurisdiction"), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -228,18 +228,10 @@ async fn run_server<CS, SS, SSS, HS>(
     });
     let fs_committee = committee_keys.as_ref().map_or([0u8; 32], |k| k.pin());
     if let Some(path) = &config.fingerprint.attester_key_file {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("cannot read fingerprint.attester_key_file {path}: {e}"));
-        let mut text = text;
-        let mut seed: [u8; 32] = hex::decode(text.trim())
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .expect("fingerprint.attester_key_file must hold 32 hex bytes");
-        let key = AttesterKey::from_seed(seed);
-        // The copies outside the key type are wiped once the key is built.
-        seed.fill(0);
-        text.replace_range(.., &"0".repeat(text.len()));
-        drop(text);
+        // Reads, decodes and zeroizes what it read: the seed ends up in the
+        // key and nowhere else.
+        let key = AttesterKey::from_seed_file(path)
+            .unwrap_or_else(|e| panic!("fingerprint.attester_key_file: {e}"));
         assert_eq!(
             *key.address().as_bytes(),
             config.fingerprint.attester,

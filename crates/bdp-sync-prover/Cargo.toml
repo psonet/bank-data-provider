@@ -21,6 +21,7 @@ ark-serialize.workspace = true
 ark-std = "0.5"
 ed25519-dalek.workspace = true
 rand_core.workspace = true
+zeroize.workspace = true
 
 # Date/time
 chrono.workspace = true
