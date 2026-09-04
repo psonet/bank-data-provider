@@ -303,18 +303,6 @@ pub fn verify_snp_attestation_with_crls(
     Ok(summary)
 }
 
-/// Extract the platform-neutral facts without verifying anything.
-///
-/// For display only; production consumers go through
-/// [`verify_snp_attestation_with_crls`]. Without a chain there is no
-/// certificate to take the chip id from, so `cert_chip_id` is `None` and
-/// a policy that requires an identified chip rejects the summary.
-pub fn summarise_snp_report(report_bytes: &[u8]) -> Result<SnpReportSummary, SnpVerificationError> {
-    let report = SnpReport::from_bytes(report_bytes)
-        .map_err(|e| SnpVerificationError::MalformedReport(e.to_string()))?;
-    Ok(summarise(&report, None))
-}
-
 fn summarise(report: &SnpReport, cert_chip_id: Option<[u8; HW_ID_LEN]>) -> SnpReportSummary {
     let tcb = report.reported_tcb;
     let mut platform_tcb = Vec::with_capacity(5);

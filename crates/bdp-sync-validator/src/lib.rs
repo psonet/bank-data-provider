@@ -76,8 +76,8 @@ pub use signature::{
     ChangeFields, CommitmentFields, SettlementFields,
 };
 pub use snp::{
-    summarise_snp_report, verify_snp_attestation_with_crls, verify_snp_report, SnpReportSummary,
-    SnpRoots, SnpVerificationError,
+    verify_snp_attestation_with_crls, verify_snp_report, SnpReportSummary, SnpRoots,
+    SnpVerificationError,
 };
 // The SRS loader, so a verifier can install the prover's SRS by digest
 // (RFC-0010) without depending on the verkle crate directly.
