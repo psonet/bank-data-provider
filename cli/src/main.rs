@@ -677,15 +677,36 @@ fn srs_spec(srs: Option<String>, srs_format: &str, srs_sha256: Option<String>) -
 ///
 /// With `--require-production` debugging and migration must be disabled;
 /// without it only the explicitly given measurements and floors apply.
+///
+/// A `--accept-measurement` naming a measurement the registry revokes is
+/// refused: RFC-0016 says a revoked measurement is never accepted, and the
+/// registry's own policy filters them, so a flag that re-admitted one
+/// would be the single way around a withdrawal.
 fn attestation_policy(
     require_production: bool,
     accept_measurement: &[String],
     tcb_floor: &[String],
     registry: &VerifierRegistry,
 ) -> Result<AttestationPolicy, String> {
-    let mut measurements = registry.measurement_bytes().map_err(|e| e.to_string())?;
+    let revoked = registry
+        .revoked_measurement_bytes()
+        .map_err(|e| e.to_string())?;
+    let mut measurements: Vec<Vec<u8>> = registry
+        .measurement_bytes()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|m| !revoked.contains(m))
+        .collect();
     for m in accept_measurement {
-        measurements.push(hex::decode(m).map_err(|e| format!("--accept-measurement {m}: {e}"))?);
+        let bytes = hex::decode(m.trim().trim_start_matches("0x"))
+            .map_err(|e| format!("--accept-measurement {m}: {e}"))?;
+        if revoked.contains(&bytes) {
+            return Err(format!(
+                "--accept-measurement {m}: the registry revokes this measurement \
+                 (revoked_measurements); a withdrawn release is never accepted"
+            ));
+        }
+        measurements.push(bytes);
     }
     let mut floor = registry.tcb_floors.clone();
     for f in tcb_floor {
@@ -2885,6 +2906,59 @@ fn format_grpc_code(code: volo_grpc::Code) -> &'static str {
         volo_grpc::Code::Unavailable => "UNAVAILABLE",
         volo_grpc::Code::DataLoss => "DATA_LOSS",
         volo_grpc::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+#[cfg(test)]
+mod attestation_policy_tests {
+    use super::attestation_policy;
+    use bdp_sync_validator::VerifierRegistry;
+
+    /// A withdrawn 48-byte launch measurement, and one still in service.
+    fn withdrawn() -> String {
+        "8c".repeat(48)
+    }
+    fn current() -> String {
+        "7b".repeat(48)
+    }
+
+    fn registry() -> VerifierRegistry {
+        VerifierRegistry::from_json(&format!(
+            r#"{{ "measurements": [ {{ "measurement": "{}" }} ],
+                  "revoked_measurements": [ "{}" ] }}"#,
+            current(),
+            withdrawn()
+        ))
+        .expect("fixture registry")
+    }
+
+    /// The registry's own measurements still reach the policy.
+    #[test]
+    fn test_a_measurement_flag_extends_the_registry() {
+        let extra = "1a".repeat(48);
+        let policy = attestation_policy(false, &[extra.clone()], &[], &registry())
+            .expect("an unrelated measurement is accepted");
+        assert!(policy
+            .accepted_measurements
+            .contains(&hex::decode(current()).unwrap()));
+        assert!(policy
+            .accepted_measurements
+            .contains(&hex::decode(&extra).unwrap()));
+    }
+
+    /// RFC-0016: `--accept-measurement` must not be the way around a
+    /// withdrawal — with or without `0x`, in either case.
+    #[test]
+    fn test_a_revoked_measurement_cannot_be_re_admitted_by_flag() {
+        for written in [
+            withdrawn(),
+            format!("0x{}", withdrawn()),
+            withdrawn().to_uppercase(),
+        ] {
+            let err = attestation_policy(true, &[written.clone()], &[], &registry())
+                .expect_err("a revoked measurement must be refused");
+            assert!(err.contains("revokes this measurement"), "{written}: {err}");
+        }
     }
 }
 

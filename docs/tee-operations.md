@@ -679,7 +679,7 @@ than a set of flags (RFC-0013):
 | `binaries` | Release binary digests; informational (section 2.4). |
 | `fs_committees` | Which deduplication committees are trusted (RFC-0015): the `id` and `handle_dst` are what the deployment configures, `group_keys` its threshold key (96 bytes, hex) per signing epoch. The verifier hashes the three exactly as the enclave does and compares the result with the manifest's `fs_committee`, so it learns **which** committee a deployment seals against; the keys then verify `settle_sig`. Under `require_production` a stream whose pin matches no entry here is rejected (`committee pin … is not a committee this verifier trusts`), so a production registry must name its committee. |
 | `upstream_pins` | Per provider, the SHA-256 of the DER CA certificates a deployment may pin its upstream to (section 10). |
-| `release_signers` | Ed25519 keys whose signature a release fragment must carry for its measurements and binaries to count. |
+| `release_signers` | Ed25519 keys whose signature a release fragment must carry for its measurements and binaries to count. psonet's key is `6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad` (`deploy/verifier/registry.example.json` ships it); pin it from a channel you trust, not from a fragment. |
 | `amd_crls` | AMD certificate revocation lists consulted under the chain's ARK (section 10). |
 | `revoked_chip_ids` | Chip ids this verifier no longer trusts (section 10). |
 | `revoked_measurements` | Launch measurements withdrawn by this verifier; removed from the merge whoever signed them (section 10). |
@@ -1461,8 +1461,10 @@ the deployments first and the verifiers last.
   - [ ] A repository **tag protection / ruleset for `v*`**, so pushing a
         release tag is not the same right as pushing a commit.
   - [ ] The repository variable `RELEASE_SIGNING_PUBLIC_KEY` holds the
-        public key, so a wrong seed fails the run instead of shipping a
-        fragment nobody's policy accepts.
+        public key (`6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad` for psonet's releases). Both jobs **fail** when it
+        is unset — there is no fallback to verifying a signature against
+        the key that made it — so a wrong seed fails the run instead of
+        shipping a fragment nobody's policy accepts.
   - [ ] The seed's copy of record is in the organisation's secret store,
         not on a laptop; `cli release keygen` refuses to overwrite one.
 

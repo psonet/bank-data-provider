@@ -217,10 +217,12 @@ jobs:
           name: attestation-registry-unsigned
           path: .
 
-      # A release without the key is refused: an unsigned fragment on a
+      # A release without the seed is refused: an unsigned fragment on a
       # release page would be indistinguishable from a tampered one. The
       # public key is pinned in the repository variable
-      # RELEASE_SIGNING_PUBLIC_KEY so a wrong seed is caught here.
+      # RELEASE_SIGNING_PUBLIC_KEY so a wrong seed is caught here; it is
+      # not a secret, and an unset one is an error rather than a fallback
+      # to verifying the signature against the key it was made with.
       - name: Sign with the release signing key
         env:
           TAG: ${{ env.RELEASE_TAG }}
@@ -234,16 +236,15 @@ jobs:
             echo "::error::RELEASE_SIGNING_SEED is not set; refusing to publish an unsigned attestation-registry-${version}.json"
             exit 1
           fi
+          if [ -z "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
+            echo "::error::RELEASE_SIGNING_PUBLIC_KEY is not set; without the pinned key a wrong seed would sign a fragment that still verifies against itself"
+            exit 1
+          fi
           bin/cli release sign \
             --registry "attestation-registry-${version}.json" \
             --key-env RELEASE_SIGNING_SEED \
             --label "release ${version}"
-          if [ -n "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
-            bin/cli release verify --registry "attestation-registry-${version}.json" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
-          else
-            echo "::warning::RELEASE_SIGNING_PUBLIC_KEY is not set; the signature was checked for self-consistency only"
-            bin/cli release verify --registry "attestation-registry-${version}.json"
-          fi
+          bin/cli release verify --registry "attestation-registry-${version}.json" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
 
       - name: Upload the signed registry fragment
         uses: actions/upload-artifact@v4
@@ -284,12 +285,11 @@ jobs:
           chmod +x bin/cli
           version="${TAG#v}"
           fragment="registry/attestation-registry-${version}.json"
-          if [ -n "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
-            bin/cli release verify --registry "$fragment" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
-          else
-            echo "::warning::RELEASE_SIGNING_PUBLIC_KEY is not set; the signature was checked for self-consistency only"
-            bin/cli release verify --registry "$fragment"
+          if [ -z "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
+            echo "::error::RELEASE_SIGNING_PUBLIC_KEY is not set; refusing to publish a fragment that was only checked against itself"
+            exit 1
           fi
+          bin/cli release verify --registry "$fragment" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
 
       - name: Compose release body
         id: body

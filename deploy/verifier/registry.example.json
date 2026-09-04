@@ -24,7 +24,7 @@
   "amd_crls": [],
   "local_attestation_keys": [],
   "release_signers": [
-    { "public_key": "0000000000000000000000000000000000000000000000000000000000000000", "label": "replace with the release signing key (cli release keygen); measurements then count only from fragments it signed" }
+    { "public_key": "6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad", "label": "psonet release signing key (2026-09-04); measurements count only from fragments it signed" }
   ],
   "fs_committees": [
     {
