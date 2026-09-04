@@ -987,8 +987,10 @@ verifier recomputes, and the commitment's root and sequence:
 
 `no key for epoch N in the pinned committee (registry fs_committees)`
 means the trusted committee has no key for that epoch; the seal is
-counted as not verifiable, and with `--require-production` that is a
-rejection. Keys from another committee are never tried: the enclave bound
+counted as not verifiable and the summary line reads
+`1/2 verified under the enclave key ? (1 not verifiable)`. The tick is
+only for a stream whose every seal verified, `✗` means one failed, and
+with `--require-production` anything but the tick is a rejection. Keys from another committee are never tried: the enclave bound
 the key it verified the handle against into `settle_sig`, so a seal
 "verified" with a key the deployment never pinned would say nothing about
 deduplication. L2 verifies the same signature with the committee key from

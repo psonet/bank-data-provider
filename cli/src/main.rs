@@ -2004,20 +2004,26 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
             }
             let total = disclosed_seals.len();
-            let mark = if verified + unverifiable == total {
-                "\u{2713}"
-            } else {
+            let failed = total - verified - unverifiable;
+            // A seal nobody could check has not verified: the tick is for a
+            // stream whose every seal verified, `?` for one this verifier
+            // lacks the key or the manifest to judge.
+            let mark = if failed > 0 {
                 "\u{2717}"
+            } else if unverifiable > 0 {
+                "?"
+            } else {
+                "\u{2713}"
             };
             eprintln!(
                 "  Seals:          {verified}/{total} verified under the enclave key {mark}{}",
                 if unverifiable > 0 {
-                    format!(" ({unverifiable} without a committee key)")
+                    format!(" ({unverifiable} not verifiable)")
                 } else {
                     String::new()
                 }
             );
-            if verified + unverifiable != total || (require_production && unverifiable > 0) {
+            if failed > 0 || (require_production && unverifiable > 0) {
                 source_policy_failed = true;
             }
         }
