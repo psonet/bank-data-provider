@@ -209,8 +209,9 @@ Two stacked pull requests on RFC-0009's stack (PR #82).
   that are not on the wire), which the first end-to-end verification
   exposed.
 - **Milestone**: the crate's dev SRS rebuilt from its own monomial powers is
-  bit-identical; a 256-point head of the real ceremony file parses,
-  satisfies `e(τ·G₁, G₂) = e(G₁, τ·G₂)`, and commits/proves/verifies; a
+  bit-identical; a 256-point head of the real ceremony file parses, is
+  built on the standard generators (`g1_monomial[0] = G₁`, `g2 = G₂`),
+  satisfies `e(τ·G₁, G₂) = e(G₁, τ·G₂)` and commits/proves/verifies; a
   wrong pin fails startup; the CLI verifies a mock stream's proofs with the
   dev SRS and rejects them under `--require-production`.
 

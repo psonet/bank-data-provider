@@ -334,7 +334,9 @@ enum TransactionAction {
         #[arg(long = "tcb-floor", value_name = "NAME=VER")]
         tcb_floor: Vec<String>,
         /// Trusted operator (attester address, hex; repeatable). With any
-        /// given, the stream must carry a registration by one of them.
+        /// given, the stream must carry a registration by one of them. Adds
+        /// to the registry's `attesters_offline` (the offline mirror of the
+        /// L2 AttesterRegistry).
         #[arg(long = "trusted-attester", value_name = "ADDRESS")]
         trusted_attester: Vec<String>,
         /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010): a file
@@ -343,7 +345,12 @@ enum TransactionAction {
         /// production prover does not run.
         #[arg(long = "srs", value_name = "PATH|URL")]
         srs: Option<String>,
-        /// Layout of `--srs`: `ethereum-kzg-json` (default) or `bdp-srs-bin`.
+        /// Layout of `--srs`: `ethereum-kzg-json` (default) or
+        /// `bdp-srs-bin` — the canonical bytes of
+        /// `bdp-sync-commitment-verkle` (`KzgSrs::canonical_bytes`, i.e.
+        /// `parse_ethereum_kzg_json(..)?.canonical_bytes()`), which no
+        /// shipped tool writes today; the validator's C ABI
+        /// `bdp_install_srs` accepts only that format.
         #[arg(
             long = "srs-format",
             value_name = "FORMAT",
@@ -397,7 +404,12 @@ enum TransactionAction {
         /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010).
         #[arg(long = "srs", value_name = "PATH|URL")]
         srs: Option<String>,
-        /// Layout of `--srs`: `ethereum-kzg-json` (default) or `bdp-srs-bin`.
+        /// Layout of `--srs`: `ethereum-kzg-json` (default) or
+        /// `bdp-srs-bin` — the canonical bytes of
+        /// `bdp-sync-commitment-verkle` (`KzgSrs::canonical_bytes`, i.e.
+        /// `parse_ethereum_kzg_json(..)?.canonical_bytes()`), which no
+        /// shipped tool writes today; the validator's C ABI
+        /// `bdp_install_srs` accepts only that format.
         #[arg(
             long = "srs-format",
             value_name = "FORMAT",
@@ -553,29 +565,70 @@ fn handle_release(action: ReleaseAction) {
     }
 }
 
-/// Parse `--after <sequence>:<root hex>`.
-fn parse_after(after: Option<String>) -> Option<(u64, Vec<u8>)> {
-    let after = after?;
-    let (seq, root) = after.split_once(':').unwrap_or_else(|| {
-        eprintln!("--after must be <sequence>:<commitment_root hex>");
-        std::process::exit(2);
-    });
-    let seq: u64 = seq.parse().unwrap_or_else(|_| {
-        eprintln!("--after: '{seq}' is not a sequence number");
-        std::process::exit(2);
-    });
-    let root = hex::decode(root.trim_start_matches("0x")).unwrap_or_else(|_| {
-        eprintln!("--after: the root must be hex");
-        std::process::exit(2);
-    });
-    if root.len() != 48 {
-        eprintln!(
+/// Parse `--after <sequence>:<root hex>` into the last accepted head.
+///
+/// The error is the message to print; the caller decides what to do with it
+/// (the CLI prints it and exits 2).
+fn parse_after(after: &str) -> Result<(u64, [u8; 48]), String> {
+    let (seq, root) = after
+        .split_once(':')
+        .ok_or_else(|| "--after must be <sequence>:<commitment_root hex>".to_string())?;
+    let seq: u64 = seq
+        .parse()
+        .map_err(|_| format!("--after: '{seq}' is not a sequence number"))?;
+    let root = hex::decode(root.trim_start_matches("0x"))
+        .map_err(|_| "--after: the root must be hex".to_string())?;
+    let root: [u8; 48] = root.as_slice().try_into().map_err(|_| {
+        format!(
             "--after: the root must be a 48-byte compressed commitment (got {} bytes)",
             root.len()
-        );
-        std::process::exit(2);
+        )
+    })?;
+    Ok((seq, root))
+}
+
+/// [`parse_after`] on the optional flag; a malformed value exits 2.
+fn parse_after_or_exit(after: Option<String>) -> Option<(u64, [u8; 48])> {
+    after
+        .map(|a| parse_after(&a))
+        .transpose()
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        })
+}
+
+/// The RFC-0012 continuity verdict for a finished stream.
+///
+/// `commitment` is the `(sequence, prev_commitment_root)` of the stream's
+/// last `SyncCommitment`, or `None` when the stream ended without one, in
+/// which case there is nothing a consumer can check continuity or policy
+/// against: under `--after` (the caller expects a successor) or
+/// `--require-production` that is a refusal, not a pass. `after` is what
+/// `--after` last accepted; the next commitment must be its successor.
+fn continuity_verdict(
+    after: Option<&(u64, [u8; 48])>,
+    commitment: Option<(u64, &[u8])>,
+    require_production: bool,
+) -> Result<(), String> {
+    let Some((sequence, prev_root)) = commitment else {
+        return if after.is_some() || require_production {
+            Err("the stream ended without a SyncCommitment".to_string())
+        } else {
+            Ok(())
+        };
+    };
+    let Some((after_seq, after_root)) = after else {
+        return Ok(());
+    };
+    if sequence == after_seq.saturating_add(1) && prev_root == after_root.as_slice() {
+        Ok(())
+    } else {
+        Err(format!(
+            "commitment #{sequence} does not follow #{after_seq} (prev root {})",
+            hex::encode(prev_root)
+        ))
     }
-    Some((seq, root))
 }
 
 /// Build the SRS spec from the CLI flags.
@@ -721,6 +774,13 @@ fn handle_tee(action: TeeAction) {
                 eprintln!("--guest-features {guest_features}: not a hex value: {e}");
                 std::process::exit(2);
             });
+            if features & 1 == 0 {
+                eprintln!(
+                    "--guest-features {features:#x}: bit 0 (SNPActive) is clear; no SEV-SNP guest \
+                     launches with these features, so the digest could never be reported"
+                );
+                std::process::exit(2);
+            }
             let guest_features_value = {
                 use sev::parser::Decoder;
                 GuestFeatures::decode(&mut std::io::Cursor::new(features.to_le_bytes()), ())
@@ -1250,7 +1310,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             tcb_floor,
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
-            parse_after(after),
+            parse_after_or_exit(after),
             load_registries(&registry),
             amd_crl,
         ),
@@ -1279,7 +1339,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             tcb_floor,
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
-            parse_after(after),
+            parse_after_or_exit(after),
             load_registries(&registry),
             amd_crl,
         ),
@@ -1300,10 +1360,26 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     }
     // RFC-0013: the registry is the base; the flags add to it.
     let require_production = require_production || registry.require_production;
-    if !registry.measurements.is_empty() || !registry.attesters.is_empty() {
+    // A production policy that names attesters must say which L2
+    // AttesterRegistry state it mirrors; per-file validation cannot see a
+    // require_production that another file contributed.
+    if require_production {
+        let mut merged = registry.clone();
+        merged.require_production = true;
+        if let Err(e) = merged.check_offline_mirrors() {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+    if !registry.measurements.is_empty() || !registry.attesters_offline.is_empty() {
         eprintln!(
-            "Verifier registry: {} attester(s), {} measurement(s), {} TCB floor(s), {} SRS digest(s){}",
-            registry.attesters.len(),
+            "Verifier registry: {} attester(s){}, {} measurement(s), {} TCB floor(s), {} SRS digest(s){}",
+            registry.attesters_offline.len(),
+            registry
+                .attesters_source
+                .as_deref()
+                .map(|src| format!(" mirroring {src}"))
+                .unwrap_or_default(),
             registry.measurements.len(),
             registry.tcb_floors.len(),
             registry.srs_digests.len(),
@@ -1868,6 +1944,18 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     let mut source_policy_failed = false;
 
+    // RFC-0012: continuity against what the caller last accepted, decided
+    // once for both shapes of the stream (with and without a commitment).
+    let continuity = continuity_verdict(
+        after_head.as_ref(),
+        (!commitment_root.is_empty())
+            .then_some((commitment_sequence, prev_commitment_root.as_slice())),
+        require_production,
+    );
+    if continuity.is_err() {
+        source_policy_failed = true;
+    }
+
     if !commitment_root.is_empty() {
         eprintln!();
         eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
@@ -1875,18 +1963,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         eprintln!("  Prev root:      {}", hex::encode(&prev_commitment_root));
         eprintln!("  Transactions:   {commitment_tx_count}");
         eprintln!("  Sequence:       {commitment_sequence}");
-        // RFC-0012: continuity against what the caller last accepted.
-        if let Some((after_seq, after_root)) = &after_head {
-            let follows =
-                commitment_sequence == after_seq + 1 && prev_commitment_root == *after_root;
-            if follows {
+        if let Some((after_seq, _)) = &after_head {
+            if continuity.is_ok() {
                 eprintln!("  Continuity:     follows #{after_seq} \u{2713}");
             } else {
                 eprintln!(
                     "  Continuity:     does NOT follow #{after_seq} \u{2717} (sequence {commitment_sequence}, prev root {})",
                     hex::encode(&prev_commitment_root)
                 );
-                source_policy_failed = true;
             }
         }
 
@@ -1957,19 +2041,13 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 eprintln!("  Proofs:         not checked");
             }
         }
-    } else {
-        // RFC-0012: a stream that ends without a SyncCommitment carries
-        // nothing a consumer can check continuity or policy against. Under
-        // --after (the caller expects a successor) or --require-production
-        // that is a rejection, not a pass.
-        if after_head.is_some() || require_production {
-            eprintln!();
-            eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
-            eprintln!(
-                "  Root:           none (the stream ended without a SyncCommitment) \u{2717}"
-            );
-            source_policy_failed = true;
-        }
+    } else if continuity.is_err() {
+        // A stream that ends without a SyncCommitment was refused above
+        // (--after or --require-production); say so where the commitment
+        // would have been printed.
+        eprintln!();
+        eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
+        eprintln!("  Root:           none (the stream ended without a SyncCommitment) \u{2717}");
     }
 
     // -- Verify attestation and print verification summary --
@@ -2309,18 +2387,19 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             let mut verified = 0usize;
             let mut unverifiable = 0usize;
             for (i, seal) in disclosed_seals.iter().enumerate() {
-                let Some(rm) = rm_digest.as_ref() else {
+                // A seal is signed over the manifest digest and verified
+                // with the key of the committee the manifest pins, so a
+                // stream that disclosed no manifest has neither: nothing
+                // to check it with, and no committee to check it against.
+                let Some((m, rm)) = runtime_manifest.as_ref().zip(rm_digest.as_ref()) else {
                     unverifiable += 1;
-                    eprintln!(
-                        "  Seal #{}:        manifest not disclosed: not verifiable",
-                        i + 1
-                    );
+                    eprintln!("  Seal #{}:        no manifest, seal not checked", i + 1);
                     continue;
                 };
                 // The key comes from the committee the manifest pins, not
                 // from any committee that happens to have this epoch.
-                let pinned = runtime_manifest.as_ref().map(|m| &m.fs_committee);
-                let Some(group_key) = registry.committee_group_key(pinned, seal.fs_epoch) else {
+                let Some(group_key) = registry.committee_group_key(&m.fs_committee, seal.fs_epoch)
+                else {
                     unverifiable += 1;
                     eprintln!(
                         "  Seal #{}:        no key for epoch {} in the pinned committee (registry fs_committees): not verifiable",
@@ -2360,17 +2439,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
             }
             let total = disclosed_seals.len();
-            let failed = total - verified - unverifiable;
-            // A seal nobody could check has not verified: the tick is for a
-            // stream whose every seal verified, `?` for one this verifier
-            // lacks the key or the manifest to judge.
-            let mark = if failed > 0 {
-                "\u{2717}"
-            } else if unverifiable > 0 {
-                "?"
-            } else {
-                "\u{2713}"
-            };
+            let (mark, reject_under_production) = seal_summary(verified, unverifiable, total);
             eprintln!(
                 "  Seals:          {verified}/{total} verified under the enclave key {mark}{}",
                 if unverifiable > 0 {
@@ -2379,7 +2448,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     String::new()
                 }
             );
-            if failed > 0 || (require_production && unverifiable > 0) {
+            if mark == SEAL_MARK_FAILED || (require_production && reject_under_production) {
                 source_policy_failed = true;
             }
         }
@@ -2420,6 +2489,32 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         eprintln!();
         eprintln!("Rejected: the stream does not satisfy the requested policy (see the verification summary).");
         std::process::exit(1);
+    }
+}
+
+/// Every seal verified.
+const SEAL_MARK_OK: &str = "\u{2713}";
+/// A seal this verifier could not check (no manifest, or no key for its
+/// epoch in the pinned committee).
+const SEAL_MARK_UNVERIFIABLE: &str = "?";
+/// A seal whose `settle_sig` did not verify.
+const SEAL_MARK_FAILED: &str = "\u{2717}";
+
+/// The mark for the seal summary line and whether the stream is rejected
+/// under `--require-production` (RFC-0015).
+///
+/// A seal nobody could check has not verified: the tick is only for a
+/// stream whose every seal verified, `?` is for one this verifier lacks
+/// the manifest or the committee key to judge, and `✗` for one that
+/// failed — which is a rejection for any verifier, production or not.
+fn seal_summary(verified: usize, unverifiable: usize, total: usize) -> (&'static str, bool) {
+    let failed = total.saturating_sub(verified + unverifiable);
+    if failed > 0 {
+        (SEAL_MARK_FAILED, true)
+    } else if unverifiable > 0 {
+        (SEAL_MARK_UNVERIFIABLE, true)
+    } else {
+        (SEAL_MARK_OK, false)
     }
 }
 
@@ -2653,5 +2748,104 @@ fn format_grpc_code(code: volo_grpc::Code) -> &'static str {
         volo_grpc::Code::Unavailable => "UNAVAILABLE",
         volo_grpc::Code::DataLoss => "DATA_LOSS",
         volo_grpc::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seal_summary_marks_and_the_production_gate() {
+        assert_eq!(
+            seal_summary(2, 0, 2),
+            (SEAL_MARK_OK, false),
+            "every seal verified"
+        );
+        assert_eq!(
+            seal_summary(1, 1, 2),
+            (SEAL_MARK_UNVERIFIABLE, true),
+            "one seal could not be checked: no tick, and production rejects"
+        );
+        assert_eq!(
+            seal_summary(1, 0, 2),
+            (SEAL_MARK_FAILED, true),
+            "one settle_sig did not verify"
+        );
+        assert_eq!(
+            seal_summary(0, 1, 2),
+            (SEAL_MARK_FAILED, true),
+            "a failure outranks an unverifiable seal"
+        );
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::{continuity_verdict, parse_after};
+
+    fn root(byte: u8) -> [u8; 48] {
+        [byte; 48]
+    }
+
+    #[test]
+    fn test_a_stream_without_a_commitment_is_refused_under_after() {
+        let after = (7, root(1));
+        let err = continuity_verdict(Some(&after), None, false).unwrap_err();
+        assert!(err.contains("without a SyncCommitment"), "{err}");
+    }
+
+    #[test]
+    fn test_a_stream_without_a_commitment_is_refused_under_require_production() {
+        let err = continuity_verdict(None, None, true).unwrap_err();
+        assert!(err.contains("without a SyncCommitment"), "{err}");
+    }
+
+    #[test]
+    fn test_a_stream_without_a_commitment_passes_when_nothing_was_asked() {
+        assert!(continuity_verdict(None, None, false).is_ok());
+    }
+
+    #[test]
+    fn test_a_commitment_that_follows_is_accepted() {
+        let after = (7, root(1));
+        assert!(continuity_verdict(Some(&after), Some((8, &root(1))), true).is_ok());
+        // Without --after any commitment passes the continuity check.
+        assert!(continuity_verdict(None, Some((8, &root(2))), true).is_ok());
+    }
+
+    #[test]
+    fn test_a_sequence_gap_or_a_wrong_prev_root_is_refused() {
+        let after = (7, root(1));
+        let gap = continuity_verdict(Some(&after), Some((9, &root(1))), false).unwrap_err();
+        assert!(gap.contains("does not follow #7"), "{gap}");
+        let forked = continuity_verdict(Some(&after), Some((8, &root(2))), false).unwrap_err();
+        assert!(forked.contains("does not follow #7"), "{forked}");
+    }
+
+    #[test]
+    fn test_parse_after_accepts_a_sequence_and_a_48_byte_root() {
+        let (seq, r) = parse_after(&format!("7:{}", hex::encode(root(0xab)))).unwrap();
+        assert_eq!(seq, 7);
+        assert_eq!(r, root(0xab));
+        // The 0x prefix is optional.
+        assert_eq!(
+            parse_after(&format!("0:0x{}", hex::encode(root(0)))).unwrap(),
+            (0, root(0))
+        );
+    }
+
+    #[test]
+    fn test_parse_after_rejects_a_wrong_length_root() {
+        let err = parse_after("7:0102030405").unwrap_err();
+        assert!(err.contains("48-byte"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_after_rejects_a_non_numeric_sequence() {
+        let err = parse_after(&format!("seven:{}", hex::encode(root(1)))).unwrap_err();
+        assert!(err.contains("not a sequence number"), "{err}");
+        let err = parse_after("7").unwrap_err();
+        assert!(err.contains("<sequence>:<commitment_root hex>"), "{err}");
     }
 }

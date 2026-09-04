@@ -925,7 +925,9 @@ name = "bdp-sync-validator"
 version = "0.1.0"
 dependencies = [
  "ark-bls12-381",
+ "ark-ec",
  "ark-ff",
+ "ark-serialize",
  "base64 0.22.1",
  "bdp-integration",
  "bdp-sync-commitment",

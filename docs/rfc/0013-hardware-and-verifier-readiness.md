@@ -50,11 +50,15 @@ deployment on SEV-SNP hardware:
   reject it, not repair it.
 - VLEK-signed reports and masked chip ids. The KDS `/vcek/` endpoint
   serves VCEKs only; a report signed by a VLEK (`KEY_INFO.SIGNING_KEY = 1`,
-  the AWS model) needs the host-provisioned VLEK table, and a report whose
-  `CHIP_ID` is all zeros (`MASK_CHIP_ID` set on the host) names no chip
-  the KDS could answer for. Both are refused before any fetch, with the
-  reason in the error; this stack does not add the `/vlek/` path or an
-  ASVK root.
+  the AWS model) can only run from a host-provisioned VLEK table, and a
+  report whose `CHIP_ID` is all zeros (`MASK_CHIP_ID` set on the host)
+  names no chip the KDS could answer for. Both are refused before any
+  fetch, with the reason in the error; this stack does not add the
+  `/vlek/` path. A provisioned VLEK table does boot — its chain
+  `[VLEK, ASVK, ARK]` verifies under AMD's ARK exactly like a VCEK's —
+  but production verifiers refuse VLEK-signed reports (RFC-0016: the key
+  is not per-chip and the certificate carries no `hwID`), so a VLEK host
+  cannot run a production deployment of this stack.
 
 ## Design
 
@@ -107,7 +111,8 @@ A JSON document a verifier reviews once and passes to every check:
 {
   "schema_version": 1,
   "require_production": true,
-  "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+  "attesters_offline": [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
+  "attesters_source":  "l2:psonet-mainnet/AttesterRegistry@block 1234567",
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ]
@@ -127,6 +132,25 @@ flags still work and add to what the registry says. A release's published
 measurement file (Stage 3) is a registry fragment, so a verifier's policy
 for a new release is `--registry my-policy.json --registry
 attestation-registry-v1.4.0.json`.
+
+#### Offline mirrors of governance state
+
+The design keeps one deployment/attester registry, and it is L2's: an
+enclave key is accepted because it is registered under an attester
+address that the `AttesterRegistry` contract lists, not because a
+verifier's file names it (design §10.1, "membership is not a roster
+lookup"). No verifier in this repository can query L2 yet, so the
+registry carries `attesters_offline`: a copy of that contract's state,
+with `attesters_source` recording the chain, contract and block it was
+read at. Under `require_production` a non-empty list without a source is
+refused. The list is a stand-in to be regenerated from the contract, not a
+second registry; the follow-up that resolves attesters from L2 directly
+(an `AttesterSource` behind `--l2-rpc`, with the file kept only for
+air-gapped verification) replaces it. The same reading applies to the
+other governance lists later RFCs add to this document
+(`revoked_chip_ids`, `release_signers`, `fs_committees`, RFC-0015/0016):
+each mirrors state that governance, the release process or the committee
+publishes, and each is copied here only because the verifier runs offline.
 
 ### Published measurements (Stage 3)
 
