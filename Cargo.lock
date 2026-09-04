@@ -1353,6 +1353,7 @@ dependencies = [
  "tokio-stream",
  "volo",
  "volo-grpc",
+ "zeroize",
 ]
 
 [[package]]

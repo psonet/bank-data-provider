@@ -78,6 +78,8 @@ p384 = { version = "0.13", features = ["ecdsa"] }
 ciborium = "0.2"
 rand_core = { version = "0.6", features = ["getrandom"] }
 chacha20poly1305 = "0.10"
+# Wiping key material after use (already in the tree via ed25519-dalek)
+zeroize = "1"
 
 # RA-TLS between enclave instances (RFC-0009): rustls with the ring provider,
 # self-issued certificates carrying attestation evidence, X.509 parsing.

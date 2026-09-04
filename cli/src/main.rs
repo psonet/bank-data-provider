@@ -446,9 +446,10 @@ fn load_registries(paths: &[String]) -> VerifierRegistry {
 
 fn handle_release(action: ReleaseAction) {
     use ed25519_dalek::SigningKey;
+    use zeroize::Zeroize as _;
 
     fn load_signing_key(key: Option<String>, key_env: Option<String>) -> SigningKey {
-        let seed_hex = match (key, key_env) {
+        let mut seed_hex = match (key, key_env) {
             (Some(path), _) => std::fs::read_to_string(&path).unwrap_or_else(|e| {
                 eprintln!("cannot read {path}: {e}");
                 std::process::exit(1);
@@ -462,7 +463,13 @@ fn handle_release(action: ReleaseAction) {
                 std::process::exit(2);
             }
         };
-        SigningKey::from_bytes(&decode_hex32("release signing seed", &seed_hex))
+        let mut seed = decode_hex32("release signing seed", &seed_hex);
+        let signing_key = SigningKey::from_bytes(&seed);
+        // The release identity lives no longer in this process than
+        // building the key takes.
+        seed.zeroize();
+        seed_hex.zeroize();
+        signing_key
     }
 
     match action {
@@ -743,6 +750,27 @@ fn handle_tee(action: TeeAction) {
             }
         }
     }
+}
+
+/// The disclosed manifest's `upstream_pins` as SHA-256 digests.
+///
+/// A pin of any other length is not a digest this verifier can compare,
+/// and silently dropping it would surface later as an unexplained
+/// manifest digest mismatch: name the entry and stop.
+fn disclosed_upstream_pins<B: AsRef<[u8]>>(pins: &[B]) -> Vec<[u8; 32]> {
+    pins.iter()
+        .enumerate()
+        .map(|(index, pin)| {
+            let pin = pin.as_ref();
+            pin.try_into().unwrap_or_else(|_| {
+                eprintln!(
+                    "runtime manifest: upstream_pins[{index}] is {} bytes, expected a 32-byte SHA-256 digest",
+                    pin.len()
+                );
+                std::process::exit(2);
+            })
+        })
+        .collect()
 }
 
 fn decode_hex32(what: &str, text: &str) -> [u8; 32] {
@@ -1648,11 +1676,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                     .try_into()
                                     .unwrap_or([0u8; 32]),
                                 jurisdiction: m.jurisdiction.to_string(),
-                                upstream_pins: m
-                                    .upstream_pins
-                                    .iter()
-                                    .filter_map(|p| p.as_ref().try_into().ok())
-                                    .collect(),
+                                upstream_pins: disclosed_upstream_pins(&m.upstream_pins),
                             });
 
                     // Extract attestation fields.
