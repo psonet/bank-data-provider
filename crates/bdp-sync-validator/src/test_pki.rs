@@ -86,18 +86,51 @@ impl TestPki {
 
     /// A CRL issued by this PKI's ARK revoking `serials` (RFC-0016 tests).
     pub fn crl(&self, serials: &[u32]) -> Vec<u8> {
-        crl_signed_by(&self.ark_key, &self.chain[2], serials)
+        crl_signed_by(&self.ark_key, &self.chain[2], serials, Vec::new())
+    }
+
+    /// A CRL by this PKI's ARK carrying a **critical** issuing
+    /// distribution point: a partitioned list, which RFC 5280 §5.2 says a
+    /// verifier that does not implement the extension must reject.
+    pub fn crl_with_critical_extension(&self, serials: &[u32]) -> Vec<u8> {
+        crl_signed_by(
+            &self.ark_key,
+            &self.chain[2],
+            serials,
+            vec![Extension {
+                extn_id: ObjectIdentifier::new_unwrap("2.5.29.28"),
+                critical: true,
+                // An empty DistributionPoint: the content is never read.
+                extn_value: OctetString::new(vec![0x30, 0x00]).expect("octets"),
+            }],
+        )
+    }
+
+    /// A CRL by this PKI's ARK carrying the non-critical extensions a real
+    /// list has (here: a CRL number), which must not be refused.
+    pub fn crl_with_crl_number(&self, serials: &[u32]) -> Vec<u8> {
+        crl_signed_by(
+            &self.ark_key,
+            &self.chain[2],
+            serials,
+            vec![Extension {
+                extn_id: ObjectIdentifier::new_unwrap("2.5.29.20"),
+                critical: false,
+                // INTEGER 1.
+                extn_value: OctetString::new(vec![0x02, 0x01, 0x01]).expect("octets"),
+            }],
+        )
     }
 
     /// A CRL by the unrelated root, revoking `serials`.
     pub fn crl_by_other_root(&self, serials: &[u32]) -> Vec<u8> {
-        crl_signed_by(&self.other_key, &self.other_ark, serials)
+        crl_signed_by(&self.other_key, &self.other_ark, serials, Vec::new())
     }
 
     /// A CRL that names this PKI's ARK as issuer but is signed by the
     /// unrelated root's key: a forgery a verifier must refuse.
     pub fn forged_crl(&self, serials: &[u32]) -> Vec<u8> {
-        crl_signed_by(&self.other_key, &self.chain[2], serials)
+        crl_signed_by(&self.other_key, &self.chain[2], serials, Vec::new())
     }
 
     /// Sign `report` with the fake VCEK as the firmware would: ECDSA-P384
@@ -324,7 +357,12 @@ fn rsa_key() -> RsaPssSigningKey<Sha384> {
 }
 
 /// A CRL over `serials`, naming `issuer_der`'s subject as issuer and signed by `key`.
-fn crl_signed_by(key: &RsaPssSigningKey<Sha384>, issuer_der: &[u8], serials: &[u32]) -> Vec<u8> {
+fn crl_signed_by(
+    key: &RsaPssSigningKey<Sha384>,
+    issuer_der: &[u8],
+    serials: &[u32],
+    extensions: Vec<Extension>,
+) -> Vec<u8> {
     let issuer = x509_cert::Certificate::from_der(issuer_der).expect("issuer");
     let alg = key.signature_algorithm_identifier().expect("alg");
     let now = std::time::SystemTime::now();
@@ -346,7 +384,11 @@ fn crl_signed_by(key: &RsaPssSigningKey<Sha384>, issuer_der: &[u8], serials: &[u
                 })
                 .collect(),
         ),
-        crl_extensions: None,
+        crl_extensions: if extensions.is_empty() {
+            None
+        } else {
+            Some(extensions)
+        },
     };
     let tbs_der = tbs.to_der().expect("tbs der");
     let signature: rsa::pss::Signature = key.sign_with_rng(&mut OsRng, &tbs_der);
