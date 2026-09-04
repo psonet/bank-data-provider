@@ -121,5 +121,47 @@ pub mod versioned {
             let err = deserialize::<Rec>(b"TEST", 2, &tagged).unwrap_err();
             assert!(err.to_string().contains("format version 1"));
         }
+
+        /// `deserialize` distinguishes tagged from legacy purely by whether
+        /// the first four bytes equal `magic` — it never confirms the rest
+        /// actually decodes as the current version's tagged body first. A
+        /// legacy (untagged) blob whose first five bytes happen to equal
+        /// `magic ++ version` is therefore read on the TAGGED path, not the
+        /// legacy fallback: deterministic (always tagged-first), but such a
+        /// coincidental collision fails to parse cleanly rather than
+        /// silently returning some other record's data.
+        #[test]
+        fn legacy_blob_colliding_with_the_magic_bytes_is_read_as_tagged_and_rejected() {
+            let mut collision = b"TEST".to_vec();
+            collision.push(1); // matches the `version` argument below
+            collision.extend_from_slice(b"not a valid bincode-encoded Rec");
+            let err = deserialize::<Rec>(b"TEST", 1, &collision).unwrap_err();
+            assert!(
+                err.to_string().contains("deserialize"),
+                "a magic/version collision on non-tagged data must fail cleanly, not decode \
+                 garbage as a Rec: {err}"
+            );
+        }
+
+        /// A blob tagged for a different record kind (a different 4-byte
+        /// magic) must not be accepted by a deserializer expecting this
+        /// type: the magic mismatch sends it down the legacy fallback,
+        /// where it fails to parse as `Rec` rather than being silently
+        /// misread as one.
+        #[test]
+        fn tagged_blob_with_the_wrong_magic_for_the_type_fails() {
+            let r = Rec {
+                a: 7,
+                b: "x".into(),
+            };
+            // "BDPH" is the real magic of a different record kind
+            // (`sync_head::HEAD_MAGIC`) — a realistic cross-type mix-up.
+            let tagged_for_another_type = serialize(b"BDPH", 1, &r).unwrap();
+            let err = deserialize::<Rec>(b"TEST", 1, &tagged_for_another_type).unwrap_err();
+            assert!(
+                err.to_string().contains("deserialize"),
+                "a blob tagged for another record kind must not parse as Rec: {err}"
+            );
+        }
     }
 }

@@ -78,6 +78,35 @@ async fn test_pg_contract_tests() {
         .await;
 }
 
+/// The `list_keys_with_prefix` / `prefix_upper_bound` contract: exact vs.
+/// sibling prefixes, the all-`0xFF` prefix (open-ended range scan), and
+/// TTL-expired rows excluded. This is the erasure primitive (RFC-0014), so
+/// it must hold against the real range-scan SQL, not just the in-memory
+/// backend's `HashMap` filter.
+#[tokio::test]
+async fn test_pg_list_keys_with_prefix() {
+    let docker = Cli::default();
+    let container = docker.run(Postgres::default());
+    let port = container.get_host_port_ipv4(5432);
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
+
+    let pool = Arc::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&url)
+            .await
+            .expect("Failed to connect to PostgreSQL"),
+    );
+
+    let configs = vec![NamespaceConfig::new("t_prefix").with_ttl(Duration::from_secs(1))];
+    let store = SqlKvStore::open(pool, &configs)
+        .await
+        .expect("Failed to open SQL store");
+
+    bdp_kv_store::test_utils::test_list_keys_with_prefix(&store.namespace("t_prefix").unwrap())
+        .await;
+}
+
 /// Verify that separate namespaces are isolated from each other.
 #[tokio::test]
 async fn test_pg_namespace_isolation() {

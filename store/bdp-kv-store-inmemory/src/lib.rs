@@ -255,6 +255,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_list_keys_with_prefix() {
+        // A one-second TTL: the shared contract test sleeps past it to
+        // assert expired rows are excluded.
+        let b = InMemoryBackend::open(&[
+            NamespaceConfig::new("prefix").with_ttl(Duration::from_secs(1))
+        ]);
+        test_utils::test_list_keys_with_prefix(&b.namespace("prefix")).await;
+    }
+
+    #[tokio::test]
     async fn test_no_ttl_keeps_entries() {
         let b = make_backend(None);
         let ns = b.namespace("test");

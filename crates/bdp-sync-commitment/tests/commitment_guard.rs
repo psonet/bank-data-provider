@@ -794,6 +794,130 @@ async fn test_concurrent_sync_of_one_account_is_refused() {
     assert_eq!(s2.sequence, 2);
 }
 
+// ── Lease renewal across pages (RFC-0012, #118 F4) ────────────────────────
+
+/// An inner integration whose first page takes real wall-clock time before
+/// returning `HasMore`, so a test can sleep an additional "gap" afterwards
+/// and still land inside the renewed lease window rather than the
+/// original, now-expired one.
+struct SlowFirstPageIntegration {
+    first_page_delay: std::time::Duration,
+    called: std::sync::atomic::AtomicBool,
+}
+
+impl SlowFirstPageIntegration {
+    fn new(first_page_delay: std::time::Duration) -> Self {
+        Self {
+            first_page_delay,
+            called: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl TransactionSyncIntegration for SlowFirstPageIntegration {
+    type BatchInfo = MockBatchInfo;
+    type Change = TransactionChange;
+    type Summary = Cursor;
+
+    async fn load_changes(
+        &self,
+        _consent_id: &str,
+        _account_id: &str,
+        _consent_token: &str,
+        _options: LoadingOptions<MockBatchInfo>,
+    ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        let is_first_page = !self.called.swap(true, std::sync::atomic::Ordering::SeqCst);
+        if is_first_page {
+            tokio::time::sleep(self.first_page_delay).await;
+            Ok(ChangeBatch {
+                changes: vec![TransactionChange::Added(make_tx("page1-tx"))],
+                state: BatchLoadingState::HasMore(MockBatchInfo),
+            })
+        } else {
+            Ok(ChangeBatch {
+                changes: vec![TransactionChange::Added(make_tx("page2-tx"))],
+                state: BatchLoadingState::Finished("final-cursor".to_string()),
+            })
+        }
+    }
+}
+
+/// A two-page batch whose first page takes longer than the lease, and whose
+/// gap before the second page also outlasts the *original* lease window,
+/// must still let the second page's `advance` succeed: the `HasMore` branch
+/// renews the lease right before handing the page back, so the elapsed
+/// budget resets from the end of page one rather than the original
+/// `acquire`. Without that renewal call, the lease taken at `acquire` would
+/// already be expired by the time page two runs, and a concurrent sync of
+/// the same account attempted during the gap would be free to take over.
+#[tokio::test]
+async fn test_lease_is_renewed_between_pages_and_the_second_page_still_advances() {
+    let heads = make_heads();
+    // Bigger than `first_page_delay` and the inter-page `gap` alone, but
+    // smaller than either combined with the other — so a lease anchored at
+    // `acquire` is provably expired by the time the gap ends, while a
+    // lease renewed at the end of page one is not.
+    let lease = std::time::Duration::from_secs(3);
+    let first_page_delay = std::time::Duration::from_secs(4);
+    let gap = std::time::Duration::from_secs(1);
+
+    let inner = Arc::new(SlowFirstPageIntegration::new(first_page_delay));
+    let stage = Arc::new(
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+            inner,
+            make_store(),
+            Arc::clone(&heads),
+            lease,
+            Arc::new(Metrics::new()),
+        ),
+    );
+
+    // Page one: acquires the lease, sleeps past its own lease window, then
+    // (if the fix is present) renews the lease right before returning.
+    let page1 = stage
+        .load_changes("c", "a", "t", options())
+        .await
+        .expect("page one must succeed");
+    let batch_info = match page1.state {
+        BatchLoadingState::HasMore(bi) => bi,
+        BatchLoadingState::Finished(_) => panic!("expected a second page"),
+    };
+
+    // The gap before page two: added to `first_page_delay`, this already
+    // exceeds `lease` on its own, so an un-renewed lease is unambiguously
+    // expired here.
+    tokio::time::sleep(gap).await;
+
+    // A concurrent sync of the same account, attempted inside the gap, must
+    // still be refused: the renewed lease is still held.
+    let (other, _release_other) = parked_stage(Arc::clone(&heads), lease, false);
+    let err = other
+        .load_changes("c", "a", "t", options())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::SyncInProgress { .. }),
+        "a concurrent sync must be refused while the renewed lease is held, got {err:?}"
+    );
+
+    // Page two's `advance` still succeeds under the renewed lease.
+    let options_for_page2 = LoadingOptions {
+        batch_info,
+        end_timestamp: Utc::now(),
+        processing_version: ProcessingVersion::default(),
+        bank_identifier: None,
+    };
+    let page2 = stage
+        .load_changes("c", "a", "t", options_for_page2)
+        .await
+        .expect("page two must advance under the renewed lease");
+    assert!(
+        matches!(page2.state, BatchLoadingState::Finished(ref s) if s.sequence == 1),
+        "{:?}",
+        page2.state
+    );
+}
+
 /// Wait until the inner integration has been entered (the lease is held).
 async fn entered(stage: &TestStage<ParkedIntegration>) {
     stage.inner_ref().entered.notified().await;

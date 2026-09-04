@@ -123,6 +123,31 @@ pub fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+#[cfg(test)]
+mod prefix_upper_bound_tests {
+    use super::prefix_upper_bound;
+
+    #[test]
+    fn test_prefix_upper_bound_increments_the_last_byte() {
+        assert_eq!(prefix_upper_bound(b"ab"), Some(b"ac".to_vec()));
+    }
+
+    #[test]
+    fn test_prefix_upper_bound_carries_the_increment_over_trailing_0xff_bytes() {
+        assert_eq!(prefix_upper_bound(&[b'a', 0xFF, 0xFF]), Some(vec![b'b']));
+    }
+
+    #[test]
+    fn test_prefix_upper_bound_all_0xff_bytes_has_no_upper_bound() {
+        assert_eq!(prefix_upper_bound(&[0xFF, 0xFF, 0xFF]), None);
+    }
+
+    #[test]
+    fn test_prefix_upper_bound_empty_prefix_has_no_upper_bound() {
+        assert_eq!(prefix_upper_bound(&[]), None);
+    }
+}
+
 /// Configuration for a namespace within a KV backend.
 #[derive(Debug, Clone)]
 pub struct NamespaceConfig {
@@ -201,6 +226,79 @@ pub mod test_utils {
     pub async fn test_list_all_empty(store: &impl KvStore) {
         let entries = store.list_all().await.unwrap();
         assert!(entries.is_empty());
+    }
+
+    /// Contract for `list_keys_with_prefix`: exact-match and sibling
+    /// prefixes, the all-`0xFF` prefix (no upper bound in
+    /// `prefix_upper_bound`), and TTL-expired rows.
+    ///
+    /// The store passed in must have a TTL configured of at least one
+    /// second (SQL backends only track TTL at whole-second granularity),
+    /// since the last case sleeps past it and expects the row gone.
+    pub async fn test_list_keys_with_prefix(store: &impl KvStore) {
+        // Sibling prefixes: "ab" is a strict prefix of "abc" — "ab" must
+        // return both keys, "abc" only the longer one.
+        store.put(b"ab", b"1").await.unwrap();
+        store.put(b"abc", b"2").await.unwrap();
+        store.put(b"unrelated", b"3").await.unwrap();
+
+        let mut ab = store.list_keys_with_prefix(b"ab").await.unwrap();
+        ab.sort();
+        assert_eq!(
+            ab,
+            vec![b"ab".to_vec(), b"abc".to_vec()],
+            "the shorter prefix must return every key that extends it"
+        );
+
+        let abc = store.list_keys_with_prefix(b"abc").await.unwrap();
+        assert_eq!(
+            abc,
+            vec![b"abc".to_vec()],
+            "the longer prefix must exclude the shorter sibling key"
+        );
+
+        // A prefix of all 0xFF bytes has no upper bound: a range-scan
+        // backend must fall back to an open-ended `key >= prefix` scan
+        // rather than miss every match.
+        let ff_prefix = vec![0xFF, 0xFF];
+        let mut ff_extended = ff_prefix.clone();
+        ff_extended.push(0x00);
+        let non_matching = vec![0xFE, 0xFF];
+        store.put(&ff_prefix, b"ff-exact").await.unwrap();
+        store.put(&ff_extended, b"ff-extended").await.unwrap();
+        store.put(&non_matching, b"not-ff-prefixed").await.unwrap();
+
+        let mut ff_matches = store.list_keys_with_prefix(&ff_prefix).await.unwrap();
+        ff_matches.sort();
+        assert_eq!(
+            ff_matches,
+            vec![ff_prefix.clone(), ff_extended.clone()],
+            "an all-0xFF prefix must still match every key it prefixes"
+        );
+        assert!(
+            !ff_matches.contains(&non_matching),
+            "a key sharing only a shorter prefix must not match"
+        );
+
+        // Expired rows are excluded, the same as `list_all`.
+        store.put(b"expiring-key", b"soon-gone").await.unwrap();
+        assert!(
+            !store
+                .list_keys_with_prefix(b"expiring-key")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the row must be visible before it expires"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(
+            store
+                .list_keys_with_prefix(b"expiring-key")
+                .await
+                .unwrap()
+                .is_empty(),
+            "an expired row must not be returned by list_keys_with_prefix"
+        );
     }
 
     // ── CAS (RFC-0012) ─────────────────────────────────────────────────

@@ -157,6 +157,77 @@ fn rcgen_plain_cert() -> Vec<u8> {
     params.self_signed(&key).expect("cert").der().to_vec()
 }
 
+/// RFC-0016: a Local peer's signing key must be in `local_attestation_keys`
+/// when the policy lists any — `verify_peer_certificate` wires
+/// `local_signing_key` through to the policy engine, not just the engine's
+/// own unit tests.
+#[test]
+fn test_local_signing_key_is_honoured_by_verify_peer_certificate() {
+    let enclave = local(1, "production");
+    let identity = issue_identity(&enclave).expect("issue");
+
+    let local_key = bdp_sync_validator::verify_local_document(
+        &identity.evidence.report,
+        &identity.evidence.enclave_type.version,
+    )
+    .expect("the enclave's own report verifies")
+    .signing_key;
+
+    // A policy that trusts some other key, not this enclave's: refused.
+    let mut untrusted = permissive();
+    untrusted.attestation.local_attestation_keys = vec![vec![0xAA; local_key.len()]];
+    match verify_peer_certificate(&identity.certificate, &untrusted) {
+        Err(RaTlsError::Policy(v)) => assert!(
+            v.iter()
+                .any(|v| matches!(v, PolicyViolation::LocalKeyNotTrusted { .. })),
+            "{v:?}"
+        ),
+        other => panic!("an untrusted local signing key must be rejected: {other:?}"),
+    }
+
+    // The peer's own key is listed: accepted.
+    let mut trusted = permissive();
+    trusted.attestation.local_attestation_keys = vec![local_key];
+    let peer =
+        verify_peer_certificate(&identity.certificate, &trusted).expect("trusted key verifies");
+    assert_eq!(peer.platform, TeePlatform::Local);
+}
+
+/// RFC-0016: an SNP peer's chain named on a CRL the policy carries is
+/// rejected; a CRL that does not name the chain leaves it accepted. Exercises
+/// `PeerPolicy::crls` through `verify_peer_certificate`, not just
+/// `bdp_sync_validator::check_revocation` in isolation.
+#[test]
+fn test_snp_peer_with_a_revoked_chain_is_rejected_by_crls() {
+    let attester = SnpAttester::new(
+        PkiSource {
+            measurement: [0x4D; 48],
+            debug: false,
+        },
+        manifest("production"),
+    );
+    let identity = issue_identity(&attester).expect("issue");
+    let pki = TestPki::get();
+
+    // The CRL names the chain's ASK (serial 2, see `crl.rs`'s tests):
+    // rejected, with the specific violation.
+    let mut revoked = snp_policy(Some(&manifest("production")));
+    revoked.crls = vec![pki.crl(&[2])];
+    match verify_peer_certificate(&identity.certificate, &revoked) {
+        Err(RaTlsError::Policy(v)) => assert!(
+            v.iter()
+                .any(|v| matches!(v, PolicyViolation::CertificateRevoked { .. })),
+            "{v:?}"
+        ),
+        other => panic!("a chain named on the CRL must be rejected: {other:?}"),
+    }
+
+    // A CRL naming unrelated serials leaves the peer accepted.
+    let mut clean = snp_policy(Some(&manifest("production")));
+    clean.crls = vec![pki.crl(&[77, 78])];
+    assert!(verify_peer_certificate(&identity.certificate, &clean).is_ok());
+}
+
 #[tokio::test]
 async fn test_mutual_handshake_between_two_local_enclaves() {
     let a = local(1, "production");

@@ -1117,6 +1117,67 @@ mod tests {
                     assert_eq!(tree.entry_count(), 0);
                 }
 
+                /// F3: a proof carrying `MAX_DEPTH` (or more) internal-node
+                /// commitments claims a path deeper than any real 31-byte
+                /// stem can produce (the deepest internal node sits at path
+                /// length `MAX_DEPTH - 1`; see `MAX_DEPTH`'s doc comment).
+                /// Both `Proof::read` and `verify_key` must refuse it, not
+                /// just one of the two.
+                #[test]
+                fn proof_with_max_depth_internals_is_rejected() {
+                    let mut tree = <$tree_ty>::new();
+                    let elem = make_element::<$field>(1, 0, 0, 0, 42);
+                    let (root, honest) = tree.insert_with_proof(&elem);
+                    let filler = root.clone();
+
+                    let over_deep = Proof {
+                        internals: vec![filler; MAX_DEPTH],
+                        terminal: honest.terminal.clone(),
+                        proof: honest.proof.clone(),
+                    };
+                    assert!(
+                        !<$tree_ty>::verify_key(&elem.key(), Some(elem.value()), &over_deep, &root),
+                        "verify_key must reject a proof with MAX_DEPTH internal nodes"
+                    );
+
+                    let mut bytes = Vec::new();
+                    over_deep.write(&mut bytes).unwrap();
+                    let read_result = Proof::<$field, <$tree_ty as TreeVc>::Vc>::read(
+                        std::io::Cursor::new(&bytes),
+                    );
+                    match read_result {
+                        Ok(_) => panic!(
+                            "Proof::read must reject MAX_DEPTH internal nodes, not just verify_key"
+                        ),
+                        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+                    }
+                }
+
+                /// The one-shallower proof, `MAX_DEPTH - 1` internal nodes,
+                /// is the deepest a real path can produce and must still
+                /// parse (whether it verifies depends on the terminal and
+                /// multiproof matching that depth, not exercised here).
+                #[test]
+                fn proof_at_max_depth_minus_one_still_parses() {
+                    let mut tree = <$tree_ty>::new();
+                    let elem = make_element::<$field>(1, 0, 0, 0, 42);
+                    let (root, honest) = tree.insert_with_proof(&elem);
+                    let filler = root.clone();
+
+                    let deep = Proof {
+                        internals: vec![filler; MAX_DEPTH - 1],
+                        terminal: honest.terminal.clone(),
+                        proof: honest.proof.clone(),
+                    };
+                    let mut bytes = Vec::new();
+                    deep.write(&mut bytes).unwrap();
+                    let parsed = Proof::<$field, <$tree_ty as TreeVc>::Vc>::read(
+                        std::io::Cursor::new(&bytes),
+                    )
+                    .expect("a MAX_DEPTH - 1 internals proof must still parse");
+                    assert_eq!(parsed.internals.len(), MAX_DEPTH - 1);
+                }
+
                 #[test]
                 fn many_random_keys() {
                     use sha2::{Digest, Sha256};

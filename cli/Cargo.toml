@@ -43,5 +43,9 @@ chrono.workspace = true
 clap.workspace = true
 tabular = "0.2"
 
+[dev-dependencies]
+# Testing — isolated filesystem for write_secret_file
+tempfile = "3"
+
 [lints]
 workspace = true

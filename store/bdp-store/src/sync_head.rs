@@ -290,6 +290,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_renew_moves_expiry_forward_and_bumps_version() {
+        let store = make_store();
+        let mut h = store.acquire("c", "a", [1; 16], 100, 60).await.unwrap();
+        let version_after_acquire = h.version;
+        store.renew("c", "a", &mut h, 130, 60).await.unwrap();
+        assert_ne!(
+            h.version, version_after_acquire,
+            "renew must bump the stored version"
+        );
+        let (current, _) = store.current(b"c:a").await.unwrap();
+        let lease = current.lease.expect("lease still held after renew");
+        assert_eq!(lease.holder, [1; 16]);
+        assert_eq!(
+            lease.expires_at, 190,
+            "renew must move expires_at forward from the renew time, not the acquire time"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_renew_after_takeover_fails_and_does_not_touch_head() {
+        let store = make_store();
+        let mut stale = store.acquire("c", "a", [1; 16], 100, 60).await.unwrap();
+        // The lease expires at 160; a new holder takes it over at 200.
+        let fresh = store.acquire("c", "a", [2; 16], 200, 60).await.unwrap();
+        let (before, _) = store.current(b"c:a").await.unwrap();
+
+        let err = store
+            .renew("c", "a", &mut stale, 210, 60)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::TemporarilyUnavailable { .. }),
+            "{err:?}"
+        );
+
+        let (after, _) = store.current(b"c:a").await.unwrap();
+        assert_eq!(
+            after, before,
+            "a failed renew from the superseded holder must not touch the head"
+        );
+        assert_eq!(after.lease.map(|l| l.holder), Some(fresh.holder));
+    }
+
+    #[tokio::test]
     async fn test_release_clears_only_own_lease() {
         let store = make_store();
         let h = store.acquire("c", "a", [1; 16], 100, 60).await.unwrap();

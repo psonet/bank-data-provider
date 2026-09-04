@@ -8,6 +8,12 @@ license.workspace = true
 # Error handling
 thiserror.workspace = true
 
+# `test_utils::test_list_keys_with_prefix` sleeps past a TTL to assert
+# expired rows are excluded; kept as a plain (non-optional) dependency
+# since `test_utils` is reused by downstream crates via the `test-utils`
+# feature, where only [dependencies] (not [dev-dependencies]) apply.
+tokio = { workspace = true, features = ["time"] }
+
 [features]
 test-utils = []
 

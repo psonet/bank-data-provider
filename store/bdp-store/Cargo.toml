@@ -33,7 +33,7 @@ url.workspace = true
 
 [dev-dependencies]
 # Testing — async runtime, date/time, and in-memory store
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 chrono.workspace = true
 bdp-kv-store-inmemory = { version = "0.1", path = "../bdp-kv-store-inmemory" }
 bdp-kv-store = { version = "0.1", path = "../bdp-kv-store", features = ["test-utils"] }

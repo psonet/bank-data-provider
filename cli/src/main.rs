@@ -2887,3 +2887,50 @@ fn format_grpc_code(code: volo_grpc::Code) -> &'static str {
         volo_grpc::Code::Unauthenticated => "UNAUTHENTICATED",
     }
 }
+
+#[cfg(test)]
+mod write_secret_file_tests {
+    use super::write_secret_file;
+
+    /// A fresh path is created with owner-only permissions (0600 on unix).
+    #[test]
+    fn test_write_secret_file_creates_with_owner_only_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("seed.hex");
+        write_secret_file(path.to_str().expect("utf8 path"), "deadbeef").expect("write");
+
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        assert_eq!(contents, "deadbeef");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "secret file must be owner-read/write only, got {mode:o}"
+            );
+        }
+    }
+
+    /// A second write to the same path must not silently overwrite the
+    /// first secret.
+    #[test]
+    fn test_write_secret_file_refuses_to_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("seed.hex");
+        write_secret_file(path.to_str().expect("utf8 path"), "first").expect("first write");
+
+        let err = write_secret_file(path.to_str().expect("utf8 path"), "second")
+            .expect_err("a second write to the same path must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // The original contents are untouched.
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        assert_eq!(contents, "first");
+    }
+}

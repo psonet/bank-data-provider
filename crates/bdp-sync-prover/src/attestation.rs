@@ -254,3 +254,66 @@ impl IdentityRequest {
         serde_json::from_str(text)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> IdentityRequest {
+        IdentityRequest {
+            platform: "snp".to_string(),
+            enclave_type_id: "bdp-sync-prover-snp".to_string(),
+            enclave_type_version: "0.1.0".to_string(),
+            enclave_public_key: hex::encode([1u8; 32]),
+            rm_digest: hex::encode([2u8; 32]),
+            measurement: hex::encode([3u8; 48]),
+            report: hex::encode([4u8; 16]),
+            cert_chain: vec![hex::encode([5u8; 8]), hex::encode([6u8; 8])],
+            platform_tcb: vec![
+                TcbComponent {
+                    name: "microcode".to_string(),
+                    version: 213,
+                },
+                TcbComponent {
+                    name: "snp".to_string(),
+                    version: 8,
+                },
+            ],
+        }
+    }
+
+    /// `to_json`/`from_json` round trip every field, including the
+    /// repeated `cert_chain` and `platform_tcb` lists.
+    #[test]
+    fn test_identity_request_json_round_trip() {
+        let original = sample();
+        let json = original.to_json();
+        let parsed = IdentityRequest::from_json(&json).expect("round trip parses");
+        assert_eq!(parsed, original);
+    }
+
+    /// `from_enclave` fills the same shape `from_json` expects: a Local
+    /// enclave's request has an empty `cert_chain`/`platform_tcb` and a
+    /// `"local"` platform tag, and still round-trips.
+    #[test]
+    fn test_identity_request_local_platform_round_trips_with_empty_lists() {
+        let mut local = sample();
+        local.platform = "local".to_string();
+        local.cert_chain = Vec::new();
+        local.platform_tcb = Vec::new();
+        let json = local.to_json();
+        let parsed = IdentityRequest::from_json(&json).expect("round trip parses");
+        assert_eq!(parsed, local);
+        assert!(parsed.cert_chain.is_empty());
+        assert!(parsed.platform_tcb.is_empty());
+    }
+
+    /// A malformed document (missing a required field) is a parse error,
+    /// not a panic or a silently defaulted request.
+    #[test]
+    fn test_identity_request_from_json_rejects_malformed_input() {
+        let err = IdentityRequest::from_json("{\"platform\": \"snp\"}")
+            .expect_err("missing fields must fail to parse");
+        assert!(err.is_data());
+    }
+}
