@@ -41,6 +41,12 @@ pub enum SrsFormat {
     /// The Ethereum KZG ceremony JSON (`g1_monomial`, `g2_monomial`, …).
     EthereumKzgJson,
     /// This crate's canonical bytes (`[256 G1 lagrange][256 G1 monomial][τG2][G2]`).
+    ///
+    /// Produced by [`KzgSrs::canonical_bytes`] only — no shipped tool
+    /// writes such a file today, so a deployment that wants one converts
+    /// the ceremony JSON itself
+    /// (`parse_ethereum_kzg_json(..)?.canonical_bytes()`). The validator's
+    /// C ABI `bdp_install_srs` accepts this format and no other.
     BdpSrsBin,
     /// The compiled-in development SRS. Public trapdoor; never for production.
     #[default]

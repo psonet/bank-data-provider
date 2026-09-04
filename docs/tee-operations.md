@@ -678,6 +678,22 @@ which fails if the derivation changes). This is the value to put in
 `accepted_srs_digests` and to compare with `SRS disclosed`. (The Aztec Ignition transcript is over BN254, not the production
 curve; it is not usable here.)
 
+The other non-development format, `bdp-srs-bin`, is those canonical bytes
+themselves (`KzgSrs::canonical_bytes`). **No shipped tool writes them**:
+`generate-srs` only regenerates the development SRS, and neither the CLI
+nor the servers can export. Producing a `bdp-srs-bin` file today means a
+Rust one-liner against `bdp-sync-commitment-verkle`:
+
+```rust
+std::fs::write("srs.bin", parse_ethereum_kzg_json(&json)?.canonical_bytes())?;
+```
+
+Prefer `ethereum-kzg-json` and pin the ceremony file directly. The format
+matters for one consumer: the validator's C ABI `bdp_install_srs` accepts
+**only** `bdp-srs-bin` bytes, so a C caller that wants a production SRS
+must convert the ceremony file first (`bdp_install_dev_srs` is the only
+other install entry point, and it installs the development SRS).
+
 ### 7.2 Verifying proofs with the CLI
 
 Give the CLI the same file and pin:
