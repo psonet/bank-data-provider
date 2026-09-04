@@ -390,19 +390,13 @@ impl VerifierRegistry {
                             reason: format!("neither PEM nor base64: {e}"),
                         })?
                 };
+                // `crl_ders` parses every result as a `CertificateList`, so
+                // a file that is not a revocation list is refused here.
                 let ders = crate::crl::crl_ders(&bytes).map_err(|e| RegistryError::InvalidHex {
                     field: "amd_crls",
                     value: text.chars().take(24).collect(),
                     reason: e.to_string(),
                 })?;
-                for der in &ders {
-                    <x509_cert::crl::CertificateList as x509_cert::der::Decode>::from_der(der)
-                        .map_err(|e| RegistryError::InvalidHex {
-                            field: "amd_crls",
-                            value: text.chars().take(24).collect(),
-                            reason: format!("not a CRL: {e}"),
-                        })?;
-                }
                 Ok(ders)
             })
             .collect::<Result<_, _>>()?;

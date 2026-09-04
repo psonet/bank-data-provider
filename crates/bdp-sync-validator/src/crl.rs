@@ -63,18 +63,47 @@ pub struct RevocationCheck {
     pub next_update: Option<SystemTime>,
 }
 
+/// The only PEM block type a revocation list is carried in (RFC 5280).
+const CRL_PEM_LABEL: &str = "X509 CRL";
+
 /// Normalize a file holding one DER CRL, or one or more PEM CRL blocks
 /// (`-----BEGIN X509 CRL-----`), to a list of DER CRLs.
+///
+/// Every result parses as a `CertificateList`, so a file that is not a
+/// revocation list — a certificate, an empty body, anything else — is an
+/// error here rather than a check that quietly finds nothing later. A PEM
+/// input must carry `X509 CRL` blocks; another block type is refused
+/// naming what was found.
 pub fn crl_ders(bytes: &[u8]) -> Result<Vec<Vec<u8>>, CrlError> {
-    let text = String::from_utf8_lossy(bytes);
-    if !text.contains("-----BEGIN") {
-        return Ok(vec![bytes.to_vec()]);
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(CrlError::InvalidCrl("input is empty".into()));
     }
+    let text = String::from_utf8_lossy(bytes);
+    let out = if text.contains("-----BEGIN") {
+        pem_crl_ders(&text)?
+    } else {
+        vec![bytes.to_vec()]
+    };
+    for der in &out {
+        CertificateList::from_der(der)
+            .map_err(|e| CrlError::InvalidCrl(format!("not a certificate revocation list: {e}")))?;
+    }
+    Ok(out)
+}
+
+/// The `X509 CRL` blocks of a PEM input, as DER.
+fn pem_crl_ders(text: &str) -> Result<Vec<Vec<u8>>, CrlError> {
     use base64::Engine as _;
     let mut out = Vec::new();
     let mut body: Option<String> = None;
     for line in text.lines().map(str::trim) {
-        if line.starts_with("-----BEGIN") {
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            let label = rest.trim_end_matches('-').trim();
+            if label != CRL_PEM_LABEL {
+                return Err(CrlError::InvalidCrl(format!(
+                    "expected -----BEGIN {CRL_PEM_LABEL}----- blocks, found '{label}'"
+                )));
+            }
             body = Some(String::new());
         } else if line.starts_with("-----END") {
             if let Some(b) = body.take() {
@@ -349,7 +378,40 @@ mod tests {
         // Several blocks in one file all come through.
         let two = format!("{pem}{pem}");
         assert_eq!(crl_ders(two.as_bytes()).unwrap(), vec![der.clone(), der]);
-        assert!(crl_ders(b"-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n").is_ok());
+    }
+
+    /// Only revocation lists get through: not a certificate, not an empty
+    /// body, not another PEM block type, not an empty file (AR-2 — the
+    /// prover reads its `amd_crl_file` through this).
+    #[test]
+    fn test_only_crls_are_accepted() {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let certificate = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            engine.encode(&pki().chain[2])
+        );
+        let err = crl_ders(certificate.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, CrlError::InvalidCrl(ref m) if m.contains("X509 CRL")),
+            "{err}"
+        );
+        // The same certificate as bare DER is not a CRL either.
+        assert!(matches!(
+            crl_ders(&pki().chain[2]),
+            Err(CrlError::InvalidCrl(_))
+        ));
+        for empty in [
+            b"-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n".as_slice(),
+            b"".as_slice(),
+            b"  \n".as_slice(),
+        ] {
+            assert!(
+                matches!(crl_ders(empty), Err(CrlError::InvalidCrl(_))),
+                "{}",
+                String::from_utf8_lossy(empty)
+            );
+        }
         assert!(matches!(
             crl_ders(b"-----BEGIN NOTHING\n"),
             Err(CrlError::InvalidCrl(_))

@@ -219,9 +219,30 @@ fn default_join_rounds() -> u32 {
 impl SnpConfig {
     /// Fail fast on a configuration that would only be found wanting later
     /// (AR-2): measurements of the wrong length, a zero timeout, a bad KDS
-    /// section, an unreadable CRL file.
+    /// section, a CRL file that is unreadable or is not a revocation list.
+    ///
+    /// This is [`Self::cluster`] with its result dropped; the boot path
+    /// calls `cluster()` directly so the CRL file is read once.
     pub fn validate(&self) -> Result<(), SnpError> {
-        self.peer_measurement_bytes()?;
+        self.cluster().map(|_| ())
+    }
+
+    /// The CRLs named by `amd_crl_file`, as DER. Every entry parses as a
+    /// revocation list, so a file that is not one fails at startup rather
+    /// than at the first join.
+    pub fn peer_crls(&self) -> Result<Vec<Vec<u8>>, SnpError> {
+        let Some(path) = &self.amd_crl_file else {
+            return Ok(Vec::new());
+        };
+        let bytes = std::fs::read(path)
+            .map_err(|e| SnpError::Config(format!("amd_crl_file '{path}': {e}")))?;
+        bdp_sync_validator::crl_ders(&bytes)
+            .map_err(|e| SnpError::Config(format!("amd_crl_file '{path}': {e}")))
+    }
+
+    /// The peer settings as the boot sequence consumes them, validating
+    /// the section on the way (AR-2).
+    pub fn cluster(&self) -> Result<ClusterConfig, SnpError> {
         if self.join_timeout_secs == 0 {
             return Err(SnpError::Config(
                 "join_timeout_secs must be at least 1".into(),
@@ -237,23 +258,7 @@ impl SnpConfig {
                 )));
             }
         }
-        self.peer_crls()?;
-        self.kds.validate()
-    }
-
-    /// The CRLs named by `amd_crl_file`, as DER.
-    pub fn peer_crls(&self) -> Result<Vec<Vec<u8>>, SnpError> {
-        let Some(path) = &self.amd_crl_file else {
-            return Ok(Vec::new());
-        };
-        let bytes = std::fs::read(path)
-            .map_err(|e| SnpError::Config(format!("amd_crl_file '{path}': {e}")))?;
-        bdp_sync_validator::crl_ders(&bytes)
-            .map_err(|e| SnpError::Config(format!("amd_crl_file '{path}': {e}")))
-    }
-
-    /// The peer settings as the boot sequence consumes them.
-    pub fn cluster(&self) -> Result<ClusterConfig, SnpError> {
+        self.kds.validate()?;
         Ok(ClusterConfig {
             peers: self.peers.clone(),
             peer_measurements: self.peer_measurement_bytes()?,
@@ -637,14 +642,16 @@ impl SnpEnclave {
         manifest: RuntimeManifest,
         config: &SnpConfig,
     ) -> Result<SnpCluster, SnpError> {
-        config.validate()?;
+        // Validates the section on the way (AR-2) and reads the CRL file
+        // once.
+        let cluster = config.cluster()?;
         let roots = bdp_ra_tls::SnpRoots::amd().map_err(|e| SnpError::Peer(e.to_string()))?;
         boot_cluster(
             kds::KdsReportSource::new(DeviceReportSource, config.kds.clone()),
             &seal::DeviceSealer,
             config.identity_cache().as_ref(),
             manifest,
-            &config.cluster()?,
+            &cluster,
             roots,
         )
         .await
