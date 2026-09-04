@@ -774,7 +774,7 @@ per-record envelope with one deployment key.
 | `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | One-way hashes; 21-day TTL; erased with the consent on delete (RFC-0014) |
 | `sync_state` | Verkle tree state: KZG commitments and leaf hashes | No PFI; 21-day TTL; erased with the consent on delete (RFC-0014) |
 | `sync_heads`, `instances` | Per-account commitment sequence, cursor, root and lease; instance heartbeats (RFC-0012) | Metadata; the sync head is erased with the consent |
-| `store_meta` | The envelope epoch ledger: current and retired epochs, the re-wrap progress, the key id of every epoch ever open (RFC-0014) | Metadata; written with compare-and-swap |
+| `store_meta` | The envelope epoch ledger: current and retired epochs, the re-wrap and erasure progress, the key id of every epoch ever open (RFC-0014) | Metadata; written with compare-and-swap |
 | `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | Ciphertext under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it |
 
 Transactions, accounts, balances and names are **never persisted**; they
@@ -849,12 +849,16 @@ wrapped under the new one, in place, conditioned on the record's version;
 the payload bytes never change. Look for
 
 ```text
-store envelope re-wrap sweep report=RewrapReport { namespace: "consent_records", scanned: 1204, rewrapped: 1204, conflicts: 0, retired: 0, unreadable: 0 }
+store envelope re-wrap sweep report=RewrapReport { namespace: "consent_records", scanned: 1204, rewrapped: 1204, conflicts: 0, retired: 0, unreadable: 0, foreign: 0, blocked_epochs: [] }
 every consent record is sealed under the current epoch; earlier epochs may be retired epoch=2
 ```
 
 A sweep that reports `conflicts` or `unreadable` runs again at the next
-boot.
+boot. `foreign` counts records under a key id this deployment has never
+derived (another deployment's rows in a shared namespace): they are logged
+and left alone, and they hold nothing up. `blocked_epochs` names the
+epochs whose records the sweep could not move — the only thing that defers
+a retirement.
 
 **Restart order.** The rotation is safe only when every instance runs the
 new epoch:
@@ -871,33 +875,60 @@ new epoch:
 tee.store_envelope { epoch = 2, retired_epochs = [1] }
 ```
 
-The boot that retires an epoch does **not** erase it on the spot. It keeps
-epoch 1 open for its own process, sweeps once more — moving every record
-still sealed under it to epoch 2, whoever wrote it and whenever — and
-records the retirement in the ledger only when that sweep comes back clean
+The boot that retires an epoch does **not** erase it on the spot. It
+derives epoch 1's key one last time, keeps the epoch open for its own
+process, sweeps once more — moving every record still sealed under it to
+epoch 2, whoever wrote it and whenever — and records the retirement in the
+ledger only when that sweep left nothing under it
 (`epochs retired after re-wrapping the records still sealed under them
-epochs=[1]`). If the sweep leaves records behind, the retirement is
-deferred to the next boot rather than erasing them. From the next boot on
-no instance derives epoch 1's key; a record still sealed under it fails
-with `record sealed under retired epoch 1: erased by key retirement` and
-the sweep deletes it.
+epochs=[1]`). From the next boot on no instance derives epoch 1's key; a
+record still sealed under it fails with `record sealed under retired epoch
+1: erased by key retirement` and a sweep deletes it.
+
+This is the only path. An epoch that never held a record — a fresh store
+configured as `epoch = 2, retired_epochs = [1]`, or a store sealed by a
+build from before the ledger existed — goes through it too: the key is
+derived, its id recorded, the sweep finds nothing (or re-wraps what it
+finds), and the retirement is recorded. There is no "erase where it lies"
+shortcut, and the boot never records a retirement it did not carry out:
+
+- **Deferred retirement.** If the sweep leaves records under the retiring
+  epoch, or the enclave cannot derive that epoch's key on this boot, the
+  retirement is not recorded (`retirement deferred: the sweep left records
+  sealed under these epochs …`, `cannot derive the key of the epoch this
+  boot retires …`). The epoch stays open, nothing is erased, and the next
+  boot tries again. Leave `retired_epochs` as it is and restart; if it
+  repeats, see the recovery below.
+- **Refused retirement.** A build with no way to derive the store keys
+  refuses the retirement outright (`cannot retire epoch 1 without a key
+  deriver`) instead of recording an erasure it cannot perform.
 
 **The straggler residual.** An instance still running the old epoch after
 the sweep keeps sealing under it. Records it wrote before the retiring
 boot's sweep are re-wrapped by that sweep; anything it writes *after* that
-sweep is under a retired epoch, and the next boot's sweep deletes it. That
-window is why step 2 exists: retire only once every instance reports the
-new epoch.
+sweep is under a retired epoch. The ledger's `erased_through` records the
+highest retired epoch whose leftovers a sweep has deleted, so every boot
+keeps sweeping until one comes back clean (`the rows left under the
+retired epochs are deleted; boots stop sweeping for them`) — that is what
+deletes those rows. The window is why step 2 exists: retire only once
+every instance reports the new epoch.
 
-Retiring an epoch that was **never open** on this deployment (a fresh
-store configured as `epoch = 2, retired_epochs = [1]`) is a recorded
-no-op: nothing can be sealed under it, so the deployment boots and the
-ledger remembers the retirement. Retiring an epoch whose sweep never
-completed is allowed and logged as a warning, because that is how a whole
-epoch's records are erased on purpose (design G8). Apart from the one boot
-that performs the retirement, the ledger recognises retired epochs by the
-key ids it recorded while they were open, so no later boot derives the key
-it retired.
+Apart from the one boot that performs the retirement, the ledger
+recognises retired epochs by the key ids it recorded while they were open
+(the retiring boot records one for an epoch the ledger did not know), so
+no later boot derives the key it retired.
+
+**When a sweep never comes back clean.** A record the sweep cannot move —
+a tampered ciphertext, a row whose CAS keeps losing — is counted
+`unreadable` or `conflicts` and its epoch appears in `blocked_epochs`,
+which defers that epoch's retirement on every boot. Find the row by the
+key in the warning that precedes the report (`record cannot be re-wrapped
+namespace=consent_records key=… epoch=1 error=…`) and remove it: delete
+the consent (`DeleteConsent`, which cascades), or delete the row in the
+backend with every instance stopped. Restart; the next sweep is clean and
+the retirement is recorded. A record under a key id this deployment has
+never derived is *not* a reason to defer — it is counted `foreign`,
+logged, and left where it is.
 
 What this does and does not prove: the KEK is derived from the enclave
 seed and the epoch, so the material to re-derive it exists as long as the
@@ -916,22 +947,26 @@ has not reached yet instead of failing. When several instances sweep at
 once, a record another instance already moved to the current epoch counts
 as re-wrapped and one deleted under the sweep counts as done, so the sweep
 still completes and the ledger records it. The sweep only runs while the
-ledger's `rewrapped_through` is below the current epoch or a retirement is
-pending; a deployment that has finished both does not scan its namespaces
-at boot.
+ledger's `rewrapped_through` is below the current epoch, a retirement is
+pending, or `erased_through` lags the highest retired epoch; a deployment
+that has finished all three does not scan its namespaces at boot.
 
 **Recovering a wedged `store_meta` ledger.** The ledger is one record,
 key `envelope` in the `store_meta` namespace, holding `current_epoch`,
-`retired_epochs`, `rewrapped_through` and one `kek_id` per epoch that was
-ever open. It is the only state that outranks the configuration, so a
-boot refused with `store envelope epoch: …` is answered here:
+`retired_epochs`, `rewrapped_through`, `erased_through` and one `kek_id`
+per epoch that was ever open. It is the only state that outranks the
+configuration, so a boot refused with `store envelope epoch: …` is
+answered here:
 
 | Boot refusal | What it means | What to do |
 |---|---|---|
 | `configured epoch N is below the recorded epoch M: a rollback` | the config was rolled back, or the store is from a later deployment | set `epoch = M`; only edit the ledger if the store really is the older one |
 | `epoch N is recorded as retired and cannot be reopened` | `epoch`/`retired_epochs` name a retired epoch as open | keep N in `retired_epochs`; its records are erased and will not come back |
 | `epoch N derives a different key than recorded` | this enclave identity is not the one that wrote the store | restore the enclave identity (section 3); do **not** edit the ledger, the records would still be unreadable |
-| `the epoch ledger changed concurrently; another instance is rotating, retry` | two instances reconciled at once | restart the instance |
+| `cannot retire epoch N: not below the current epoch M` | `retired_epochs` names the current epoch or a later one | raise `epoch` first, confirm every instance runs it, then retire N |
+| `cannot retire epoch N without a key deriver` | the retirement was asked of a build or profile that does not derive store keys | retire from an instance whose enclave derives them (`tee.store_envelope.enabled`), or drop N from `retired_epochs` |
+| `retiring an epoch needs the epoch ledger (store_meta)` | `retired_epochs` is set but the binary has no `store_meta` namespace | add the namespace (all four servers ship it) and restart |
+| `the epoch ledger changed concurrently; another instance is rotating, retry (gave up after 3 attempts)` | three instances reconciled at once, or one is stuck rotating | restart the instance; if it repeats, restart them one at a time |
 
 Editing the ledger is a last resort and only with every instance stopped:
 read the record, change the one field, write it back, restart one instance
@@ -943,14 +978,16 @@ deleted by a sweep.
 **A consent that is still in use reads as absent** (`GetConsent` answers
 `NOT_FOUND`; the store logs `record sealed under a retired epoch: reading
 it as absent` with the epoch). The record was written under an epoch that
-has since been retired —
-a straggler write, or a retirement forced before the sweep finished. The
-ciphertext cannot be opened: no instance derives that key, and the next
-sweep deletes the row. The consent is gone as far as the store is
+has since been retired: a straggler write, made under the old epoch after
+the retiring boot's sweep had passed (the residual above). The
+ciphertext cannot be opened: no instance derives that key, and a sweep
+deletes the row (every boot sweeps until one comes back clean, see
+`erased_through` above). The consent is gone as far as the store is
 concerned; delete it (`DeleteConsent`, which cascades to its snapshots,
-tree states and sync heads) and have the user re-consent. Do not put the
-epoch back in the open set to "rescue" it: that would reopen an erased
-epoch for the whole deployment, and RFC-0014's erasure guarantee with it.
+tree states and sync heads even though the record itself reads as absent)
+and have the user re-consent. Do not put the epoch back in the open set to
+"rescue" it: that would reopen an erased epoch for the whole deployment,
+and RFC-0014's erasure guarantee with it.
 
 ### 6.5 Retention
 
@@ -999,8 +1036,9 @@ host migrations, exactly as for the signing identity.
   compromised. Revoking at the provider invalidates the token wherever a
   copy of it went; deleting removes the record from the store.
 - Keep the TTLs on `snapshots` and `sync_state` (`commitment.retention_days`,
-  default 21). Note the known leak: deleting a consent does not delete its
-  snapshots and tree state; they age out by TTL (design OQ-K5).
+  default 21). They are the backstop, not the deletion path: since
+  RFC-0014 `DeleteConsent` and the retention janitor erase a consent's
+  snapshots, tree states and sync heads with the record (section 6.5).
 - On SNP, guest memory is encrypted by the platform, so the in-memory
   transaction stream and the store key are protected from the host; on the
   local profile they are not.
@@ -1700,8 +1738,14 @@ commitment {
 | Legacy record read | `read a pre-envelope plaintext record; it is re-sealed on its next write` |
 | Envelope epochs | `Consent store envelope enabled (RFC-0010, RFC-0014) … epoch=2 open_epochs=[1, 2] retired_epochs=[] retiring_epochs=[] previous_epoch=1 sweeping=true` |
 | Re-wrap sweep | `store envelope re-wrap sweep report=RewrapReport { … }`, then `every consent record is sealed under the current epoch; earlier epochs may be retired` |
-| Epoch retired | `epochs retired after re-wrapping the records still sealed under them epochs=[1]`; deferred instead: `retirement deferred: the sweep left records behind…` |
+| Epoch retired | `epochs retired after re-wrapping the records still sealed under them epochs=[1]` |
+| Retirement deferred (sweep) | `retirement deferred: the sweep left records sealed under these epochs, so they stay open and the next boot tries again epochs=[1]` |
+| Retirement deferred (no key) | `cannot derive the key of the epoch this boot retires; the retirement is deferred to the next boot and nothing is erased epoch=1` |
+| Record the sweep cannot move | `record cannot be re-wrapped namespace=… key=… epoch=… error=…` (defers that epoch's retirement; section 6.4) |
+| Foreign record | `record sealed under a key id this deployment has never derived; leaving it in place`, then `records sealed under a key id this deployment has never derived; they are left in place and hold nothing up foreign=…` |
+| Retired rows swept | `the rows left under the retired epochs are deleted; boots stop sweeping for them epoch=1` |
 | Retired records skipped | `skipped records sealed under a retired epoch (erased; the sweep deletes them) retired=…` (a scan; the sweep deletes them) |
+| Retired record read | `record sealed under a retired epoch: reading it as absent namespace=… key=… epoch=…` (the consent answers `NOT_FOUND`; section 6.4) |
 | Epoch rollback (startup failure) | `configured epoch 1 is below the recorded epoch 2: a rollback; restore tee.store_envelope.epoch` |
 | Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
