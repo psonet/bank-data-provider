@@ -1041,7 +1041,7 @@ signed under a different tag does not verify at all. `handle_dst` is
 optional and defaults to the value shown; an empty or non-ASCII tag is a
 startup failure (RFC 9380 forbids an empty domain separation tag).
 
-The committee is **pinned in the runtime manifest** (`fs_committee`,
+The committee is **pinned in the runtime manifest** (`fs_committee`, since
 schema 4): the boot log prints `Deduplication committee pinned (RFC-0015)
 committee=… epochs=[…] fs_committee=…`, every stream discloses it, and
 changing it changes `rm_digest`, so the registration must be re-signed
@@ -1114,11 +1114,19 @@ superseded key:
    a committee this verifier trusts`). Publishing the new key set is part
    of the rotation, not a follow-up.
 
+A committee entry is matched **by pin, not by id**: the verifier trusts
+the exact key set it lists, so editing `group_keys` on the verifier side
+without the deployment changing its key set locks every stream out — the
+pin no longer matches anything the deployment sends. The two sides move
+together, the deployment first.
+
 Seals already made under the retired key keep verifying for anyone whose
 registry still holds it, which is why a verifier of historical streams
 keeps the old committee entry alongside the new one — two entries, two
-pins, both trusted. There is no way to invalidate a signature the enclave
-already made.
+pins, both trusted. The two may sit in one file or in two (a base policy
+plus an updated one, both naming the committee): `--registry` merges by
+pin, so both key sets survive the merge. There is no way to invalidate a
+signature the enclave already made.
 
 ### 9.4 Until the committee serves seals
 

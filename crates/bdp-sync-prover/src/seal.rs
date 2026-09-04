@@ -129,6 +129,12 @@ pub struct CommitteeHandle {
 }
 
 /// Hash `msg` to G1 per RFC 9380 (SSWU, random oracle) under `dst`.
+///
+/// The output is a point of the prime-order subgroup by construction (the
+/// map clears the cofactor), which is the other half of what makes the
+/// pairing check in [`verify_handle`] meaningful: both of its arguments
+/// are in the subgroup, one from here and one from
+/// `deserialize_compressed`.
 fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
     let hasher = MapToCurveBasedHasher::<
         G1Projective,
@@ -142,6 +148,14 @@ fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
 }
 
 /// Verify a committee handle against `group_key` (G2, compressed).
+///
+/// `deserialize_compressed` is what makes the rest sound: it rejects bytes
+/// that are not on the curve and points outside the prime-order subgroup,
+/// so the only degenerate point that can reach the pairing is the identity
+/// — which is why refusing it here is enough. Do not reach for
+/// `deserialize_compressed_unchecked`: it drops both checks, and a
+/// small-subgroup key or an off-curve signature would then be handed
+/// straight to the pairing.
 pub fn verify_handle(
     handle: &CommitteeHandle,
     group_key: &[u8],
