@@ -593,6 +593,15 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_decode_rejects_non_ascii_and_odd_input_without_panicking() {
+        assert_eq!(hex_decode("0xAbCd"), Some(vec![0xAB, 0xCD]));
+        assert_eq!(hex_decode(" abcd "), Some(vec![0xAB, 0xCD]));
+        assert_eq!(hex_decode("abc"), None);
+        assert_eq!(hex_decode("\u{20ac}a"), None, "multi-byte input must not panic");
+        assert_eq!(hex_decode("zz"), None);
+    }
     use bdp_sync_prover::manifest::BuildProfile;
     use sev::firmware::guest::GuestPolicy;
 
