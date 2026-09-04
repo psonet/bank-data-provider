@@ -63,6 +63,9 @@ pub enum SealError {
     HandleInvalid(String),
     /// The committee could not be reached or refused.
     Committee(String),
+    /// The committee this deployment is configured with is not usable: a
+    /// boot-time refusal (AR-2), never the outcome of a seal attempt.
+    Config(String),
     /// The batch spans currencies; no total until they are converted.
     MixedCurrencies,
 }
@@ -73,6 +76,7 @@ impl fmt::Display for SealError {
             Self::UnknownEpoch(e) => write!(f, "no committee key for epoch {e}"),
             Self::HandleInvalid(why) => write!(f, "committee handle does not verify: {why}"),
             Self::Committee(why) => write!(f, "committee: {why}"),
+            Self::Config(why) => write!(f, "committee configuration: {why}"),
             Self::MixedCurrencies => f.write_str("claimed records span currencies; no total"),
         }
     }
@@ -192,10 +196,11 @@ impl CommitteeKeys {
     ///
     /// # Errors
     ///
-    /// [`SealError::Committee`] when `dst` is empty (RFC 9380 forbids an
+    /// [`SealError::Config`] when `dst` is empty (RFC 9380 forbids an
     /// empty domain separation tag) or is not ASCII (no published tag is).
     /// Validated here rather than at the first seal, so a mistyped tag
-    /// fails the boot that would otherwise pin it into the manifest (AR-2).
+    /// fails the boot that would otherwise pin it into the manifest (AR-2);
+    /// the variant says so, since no seal attempt can produce it.
     pub fn new(
         id: impl Into<String>,
         group_keys: BTreeMap<u32, Vec<u8>>,
@@ -203,12 +208,12 @@ impl CommitteeKeys {
     ) -> Result<Self, SealError> {
         let dst = dst.unwrap_or_else(|| DEFAULT_HANDLE_DST.to_vec());
         if dst.is_empty() {
-            return Err(SealError::Committee(
+            return Err(SealError::Config(
                 "handle DST is empty; RFC 9380 forbids an empty domain separation tag".into(),
             ));
         }
         if !dst.is_ascii() {
-            return Err(SealError::Committee(
+            return Err(SealError::Config(
                 "handle DST is not ASCII; it cannot be the committee's published tag".into(),
             ));
         }
@@ -720,11 +725,11 @@ mod tests {
         let keys = || StandInCommittee::new(1, 7).keys().group_keys;
         assert!(matches!(
             CommitteeKeys::new("c", keys(), Some(Vec::new())),
-            Err(SealError::Committee(_))
+            Err(SealError::Config(_))
         ));
         assert!(matches!(
             CommitteeKeys::new("c", keys(), Some("BDP-FS-HANDLE-Vé".as_bytes().to_vec())),
-            Err(SealError::Committee(_))
+            Err(SealError::Config(_))
         ));
         // The default tag and any ASCII tag are accepted.
         assert_eq!(
