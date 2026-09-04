@@ -698,6 +698,15 @@ epoch. That is what retirement means (the data is erased by derivation
 refusal); a consent that was still in use when its epoch was retired must
 be re-initialized.
 
+`DeleteConsent` is the remedy for such a consent, and it is worth running
+before the re-initialization: it answers `NOT_FOUND` too, but only
+**after** erasing what the consent left in the sync stores — its
+snapshots, tree states and sync heads (`sync_heads` carries no TTL, so
+those rows would otherwise stay for good). The provider is not called and
+no record is removed, since there is none to read; the call is a no-op for
+a consent id that never synced, so it is safe to run for any id. It still
+refuses with `ABORTED` while a sync holds one of the accounts (6.5).
+
 ### 6.5 Retention
 
 Consents that can no longer produce data are deleted by a janitor
@@ -716,7 +725,19 @@ off; `DeleteConsent` still cascades.
 Erasure refuses while a sync holds one of the consent's account leases
 (section 8.1): `DeleteConsent` answers `ABORTED … retry in Ns`, and the
 janitor logs `Retention could not delete consent` and retries on its next
-sweep.
+sweep. Nothing is deleted on that path — the erasure runs before the
+provider is told, so a refusal leaves the consent whole and the retry
+repeats the whole operation.
+
+The refusal lasts as long as the sync does. The lease is renewed page by
+page (section 8.1), so a long stream keeps `DeleteConsent` failing for
+its whole duration, and for up to `commitment.sync_lease_secs`
+(default 120) after it stops, which is when an abandoned lease expires.
+Only a consent revoked or expired mid-sync can be in that state: a sync
+starts on an authorized consent, and `DeleteConsent` refuses an
+authorized consent with `FAILED_PRECONDITION` long before it reaches the
+lease. To delete such a consent, wait out the stream (or let the janitor
+pick it up on its next sweep).
 
 ### 6.6 What losing the key means
 
@@ -1085,6 +1106,8 @@ commitment {
 | Re-wrap sweep | `store envelope re-wrap sweep report=RewrapReport { … }`, then `every consent record is sealed under the current epoch; earlier epochs may be retired` |
 | Epoch rollback (startup failure) | `configured epoch 1 is below the recorded epoch 2: a rollback; restore tee.store_envelope.epoch` |
 | Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
+| Retired record read | `record sealed under a retired epoch: reading it as absent` with the namespace, key and epoch |
+| Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
 | Quarantined | `… QUARANTINED …` (clone, lost record, or store unreachable 10 times) |
