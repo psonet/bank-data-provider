@@ -146,7 +146,10 @@ pub struct SnpConfig {
 
     /// Launch measurements (hex) allowed to receive the key from this
     /// instance, and accepted as servers by this instance. The instance's
-    /// own measurement is always allowed. Disclosed in the runtime manifest.
+    /// own measurement is always allowed and is not listed here, so the
+    /// enforced allow-list is this list plus the instance's own measurement.
+    /// Disclosed in the runtime manifest as `peer_measurements`; whether a
+    /// listener runs at all (`peer_listen_address`) is not disclosed.
     #[serde(default)]
     pub peer_measurements: Vec<String>,
 
@@ -599,19 +602,33 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    let t = text.trim().trim_start_matches("0x");
-    if t.len() % 2 != 0 {
+    // Byte-wise so a non-ASCII operator input yields `None` instead of a
+    // char-boundary panic from slicing a `&str`.
+    let t = text.trim().trim_start_matches("0x").as_bytes();
+    if t.len() % 2 != 0 || !t.is_ascii() {
         return None;
     }
-    (0..t.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok())
+    t.chunks(2)
+        .map(|pair| {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            Some(((hi << 4) | lo) as u8)
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_decode_rejects_non_ascii_and_odd_input_without_panicking() {
+        assert_eq!(hex_decode("0xAbCd"), Some(vec![0xAB, 0xCD]));
+        assert_eq!(hex_decode(" abcd "), Some(vec![0xAB, 0xCD]));
+        assert_eq!(hex_decode("abc"), None);
+        assert_eq!(hex_decode("\u{20ac}a"), None, "multi-byte input must not panic");
+        assert_eq!(hex_decode("zz"), None);
+    }
     use bdp_sync_prover::manifest::BuildProfile;
     use sev::firmware::guest::GuestPolicy;
 
