@@ -140,6 +140,12 @@ enum TeeAction {
         /// Precomputed OVMF hash (hex) to use instead of hashing --ovmf's pages.
         #[arg(long = "ovmf-hash", value_name = "HEX")]
         ovmf_hash: Option<String>,
+        /// The guest's SEV_FEATURES (VMSA guest features) as a hex value,
+        /// e.g. 0x1 (SNPActive only, the default) or 0x21 (with debug-swap).
+        /// They are part of the launch digest: a guest launched with other
+        /// features never lands on a measurement computed without them.
+        #[arg(long = "guest-features", value_name = "HEX", default_value = "0x1")]
+        guest_features: String,
     },
 }
 
@@ -518,7 +524,27 @@ fn handle_tee(action: TeeAction) {
             json,
             label,
             ovmf_hash,
+            guest_features,
         } => {
+            let features = u64::from_str_radix(
+                guest_features
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X"),
+                16,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("--guest-features {guest_features}: not a hex value: {e}");
+                std::process::exit(2);
+            });
+            let guest_features_value = {
+                use sev::parser::Decoder;
+                GuestFeatures::decode(&mut std::io::Cursor::new(features.to_le_bytes()), ())
+                    .unwrap_or_else(|e| {
+                        eprintln!("--guest-features: {e}");
+                        std::process::exit(2);
+                    })
+            };
             let vcpu_type = CpuType::try_from(cpu_type.as_str()).unwrap_or_else(|e| {
                 eprintln!("--cpu-type {cpu_type}: {e}");
                 std::process::exit(2);
@@ -531,7 +557,7 @@ fn handle_tee(action: TeeAction) {
                 vcpus,
                 vcpu_type,
                 ovmf_file: PathBuf::from(&ovmf),
-                guest_features: GuestFeatures::default(),
+                guest_features: guest_features_value,
                 kernel_file: kernel.as_ref().map(PathBuf::from),
                 initrd_file: initrd.as_ref().map(PathBuf::from),
                 append: cmdline.as_deref(),
@@ -554,6 +580,7 @@ fn handle_tee(action: TeeAction) {
                 eprintln!("  Cmdline:    {c}");
             }
             eprintln!("  vCPUs:      {vcpus} × {cpu_type} on {vmm}");
+            eprintln!("  Features:   {features:#x} (SEV_FEATURES)");
             if json {
                 // A registry fragment: what a release publishes and a
                 // verifier passes to --registry (RFC-0013).
@@ -563,7 +590,7 @@ fn handle_tee(action: TeeAction) {
                     } else {
                         "OVMF"
                     };
-                    format!("{vcpus} vCPU · {cpu_type} · {vmm} · {boot}")
+                    format!("{vcpus} vCPU · {cpu_type} · {vmm} · {boot} · features {features:#x}")
                 });
                 let fragment = VerifierRegistry {
                     measurements: vec![bdp_sync_validator::MeasurementEntry {

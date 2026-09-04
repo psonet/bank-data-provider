@@ -268,8 +268,8 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    the VMM launches with, and it prints the digest the PSP will produce.
    This is the right way to update members' allow-lists ahead of a
    rollout and to publish an expected measurement alongside a release
-   (design §9.1 reproducible builds; the CI step that does so is not
-   written yet).
+   (design §9.1 reproducible builds; section 2.4 is the CI step that does
+   so).
 
    ```sh
    # Measured direct boot on QEMU, 4 vCPUs, Milan hosts:
@@ -293,9 +293,10 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    ```
 
    The result is only as good as the inputs: a different vCPU count, CPU
-   model, VMM, OVMF build or command line gives a different digest, and the
-   value must be compared with what a booted instance actually reports
-   (method 1) at least once per image.
+   model, VMM, OVMF build, command line or guest feature set
+   (`--guest-features`, the VMSA `SEV_FEATURES`; `0x1` = SNPActive only)
+   gives a different digest, and the value must be compared with what a
+   booted instance actually reports (method 1) at least once per image.
 3. **From the registration.** `cli attester show` lists the measurements
    the attester certified; if the deployment is registered, that set and
    the allow-list should agree.
@@ -313,9 +314,12 @@ only when the crate version does.
 
 Each release publishes `attestation-registry-<version>.json` (RFC-0013): the
 launch measurements of the **reference guest profile** in
-`deploy/snp/reference-guest.json` (Ubuntu's `OVMF.amdsev.fd`, `qemu`, the
-listed vCPU counts and CPU types; the label of every entry names the
-version, the profile entry and the SHA-256 of the OVMF that was measured)
+`deploy/snp/reference-guest.json` (Ubuntu's `OVMF.amdsev.fd`, `qemu`,
+`guest_features = 0x1`, the listed vCPU counts and CPU types; the label
+of every entry names the version, the profile entry, the guest features
+and the SHA-256 of the OVMF that was measured; the profile also records
+the `ovmf` package build and the archive URL so the OVMF can be fetched
+after Ubuntu drops the build)
 and the SHA-256 of every release binary. It is a verifier-registry
 fragment (section 5.1): a verifier passes it next to its own policy, an
 operator launching the reference profile lands on one of its
@@ -894,12 +898,20 @@ disables the check for a single-instance development setup.
 ## Known gaps to plan around
 
 - **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
-  table in the extended report (AWS, some GCP images) are covered by the
-  KDS fallback (`tee.snp.kds`, RFC-0013): the guest fetches the chain for
-  its own chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's
-  roots before starting. The guest therefore needs egress to the KDS (or a
-  mirror named in `base_url`) on such hosts; firmware older than report
-  version 3 does not state the product, so set `tee.snp.kds.product` there.
+  table in the extended report are covered by the KDS fallback
+  (`tee.snp.kds`, RFC-0013) **only when the report is VCEK-signed and
+  the chip id is not masked**: the guest fetches the chain for its own
+  chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's roots
+  before starting. What the fallback cannot do, and refuses by name at
+  boot: a VLEK-signed report (`KEY_INFO.SIGNING_KEY = 1` — AWS's model;
+  the host must provision the VLEK table, which this stack does not
+  verify) and a report whose `CHIP_ID` is all zeros (`MASK_CHIP_ID` set
+  on the host). The guest needs egress to the KDS (or a mirror named in
+  `base_url`) on table-less hosts, **and a CA bundle** (`ca-certificates`
+  in the image): the fetch trusts the platform store, and a scratch image
+  without one fails with `GET …: error sending request`. Firmware older
+  than report version 3 does not state the product, so set
+  `tee.snp.kds.product` there.
 - **First SNP boot on hardware** has not been done; the report, derived-key
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
@@ -957,6 +969,7 @@ tee {
       base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy
       product      = "auto"                                # auto | Milan | Genoa | Turin (set for report version < 3)
       timeout_secs = 10
+      # allow_insecure_base_url = false                    # permit http:// for a loopback stand-in or proxy; never in production
     }
   }
 }

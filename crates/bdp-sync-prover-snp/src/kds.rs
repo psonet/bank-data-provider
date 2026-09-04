@@ -15,6 +15,7 @@
 //! starts (RFC-0008), so a wrong or hostile answer fails the boot rather
 //! than weakening the identity.
 
+use std::io::Read;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -45,7 +46,17 @@ pub struct KdsConfig {
     /// Per request.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Allow a plain `http://` `base_url` (a local stand-in or an egress
+    /// proxy on the loopback). Off by default: the chain is verified to
+    /// AMD's roots either way, but the chip id and TCB travel in the URL,
+    /// and redirects are never followed.
+    #[serde(default)]
+    pub allow_insecure_base_url: bool,
 }
+
+/// Largest KDS answer read: a VCEK is ~1.5 KiB, the ASK+ARK bundle ~4 KiB.
+/// Bounds what a mirror or proxy can make the guest buffer at boot.
+pub const MAX_KDS_BODY: usize = 64 * 1024;
 
 fn default_true() -> bool {
     true
@@ -67,6 +78,7 @@ impl Default for KdsConfig {
             base_url: default_base_url(),
             product: default_product(),
             timeout_secs: default_timeout_secs(),
+            allow_insecure_base_url: false,
         }
     }
 }
@@ -128,7 +140,36 @@ pub struct KdsRequest {
 impl KdsRequest {
     /// Derive the request from a report, inferring the product unless
     /// `configured` names one.
+    ///
+    /// Refuses, by name, the two reports the KDS cannot serve: one signed
+    /// by a VLEK (`KEY_INFO.SIGNING_KEY = 1`; the `/vcek/` endpoint serves
+    /// VCEKs only, and the host must provision the VLEK table) and one
+    /// whose `CHIP_ID` is all zeros (the host set `MASK_CHIP_ID`; the KDS
+    /// cannot name the chip's VCEK).
     pub fn from_report(report: &SnpReport, configured: &str) -> Result<Self, SnpError> {
+        match report.key_info.signing_key() {
+            0 => {}
+            1 => {
+                return Err(SnpError::Kds(
+                    "report is signed by the VLEK (KEY_INFO.SIGNING_KEY = 1); the KDS fallback \
+                     serves VCEKs only — the host must provision the VLEK certificate table"
+                        .into(),
+                ))
+            }
+            other => {
+                return Err(SnpError::Kds(format!(
+                    "report KEY_INFO.SIGNING_KEY = {other}: not signed by a VCEK; the KDS cannot serve it"
+                )))
+            }
+        }
+        if report.chip_id.iter().all(|b| *b == 0) {
+            return Err(SnpError::Kds(
+                "report CHIP_ID is all zeros (the host set MASK_CHIP_ID); the KDS cannot name \
+                 this chip's VCEK — unmask the chip id on the host or provision the certificate \
+                 table"
+                    .into(),
+            ));
+        }
         let product = if configured.eq_ignore_ascii_case("auto") {
             match (report.cpuid_fam_id, report.cpuid_mod_id) {
                 (Some(fam), Some(model)) => Product::infer(fam, model).ok_or_else(|| {
@@ -224,21 +265,41 @@ impl KdsClient {
         // Blocking HTTP on a plain thread: the boot runs inside the async
         // runtime, and a blocking client must not run on one of its workers.
         let timeout = Duration::from_secs(self.config.timeout_secs);
+        let insecure = self.config.allow_insecure_base_url;
         let url_owned = url.to_string();
         std::thread::scope(|s| {
             s.spawn(move || {
+                // AMD's KDS never redirects; following one could move the
+                // chip id and TCB onto plaintext. `https_only` covers the
+                // configured URL and anything reqwest would connect to.
                 let client = reqwest::blocking::Client::builder()
                     .timeout(timeout)
+                    .https_only(!insecure)
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|e| SnpError::Kds(format!("HTTP client: {e}")))?;
-                let response = client
+                let mut response = client
                     .get(&url_owned)
                     .send()
                     .map_err(|e| SnpError::Kds(format!("GET {url_owned}: {e}")))?;
                 let status = response.status();
-                let body = response
-                    .bytes()
+                if let Some(len) = response.content_length() {
+                    if len > MAX_KDS_BODY as u64 {
+                        return Err(SnpError::Kds(format!(
+                            "GET {url_owned}: body of {len} bytes exceeds the {MAX_KDS_BODY}-byte limit"
+                        )));
+                    }
+                }
+                let mut body = Vec::new();
+                (&mut response)
+                    .take(MAX_KDS_BODY as u64 + 1)
+                    .read_to_end(&mut body)
                     .map_err(|e| SnpError::Kds(format!("GET {url_owned}: reading body: {e}")))?;
+                if body.len() > MAX_KDS_BODY {
+                    return Err(SnpError::Kds(format!(
+                        "GET {url_owned}: body exceeds the {MAX_KDS_BODY}-byte limit"
+                    )));
+                }
                 if !status.is_success() {
                     let excerpt: String = String::from_utf8_lossy(&body[..body.len().min(120)])
                         .trim()
@@ -458,7 +519,49 @@ mod tests {
             base_url: base_url.to_string(),
             product: product.to_string(),
             timeout_secs: 5,
+            allow_insecure_base_url: true,
         }
+    }
+
+    /// The Milan fixture, signed by a VLEK (`KEY_INFO.SIGNING_KEY = 1`)
+    /// and/or with `CHIP_ID` zeroed as `MASK_CHIP_ID` leaves it.
+    fn mutated_report(vlek: bool, masked: bool) -> SnpReport {
+        use sev::parser::Decoder;
+        let mut report = SnpReport::from_bytes(&milan_report()).expect("parses");
+        if vlek {
+            report.key_info = sev::firmware::guest::KeyInfo::decode(
+                &mut std::io::Cursor::new(4u32.to_le_bytes()),
+                (),
+            )
+            .expect("key info");
+        }
+        if masked {
+            report.chip_id = [0u8; 64];
+        }
+        report
+    }
+
+    #[test]
+    fn test_reports_the_kds_cannot_serve_are_refused_by_name() {
+        let vlek = KdsRequest::from_report(&mutated_report(true, false), "Milan").unwrap_err();
+        assert!(vlek.to_string().contains("VLEK"), "{vlek}");
+        let masked = KdsRequest::from_report(&mutated_report(false, true), "Milan").unwrap_err();
+        assert!(masked.to_string().contains("MASK_CHIP_ID"), "{masked}");
+        assert!(KdsRequest::from_report(&mutated_report(false, false), "Milan").is_ok());
+    }
+
+    #[test]
+    fn test_plain_http_is_refused_unless_allowed() {
+        let base = serve_kds(VCEK_DER.to_vec(), milan_bundle_pem());
+        let mut strict = config(&base, "Milan");
+        strict.allow_insecure_base_url = false;
+        let err = KdsClient::new(strict)
+            .fetch_chain(&milan_report())
+            .unwrap_err();
+        assert!(matches!(err, SnpError::Kds(_)), "{err}");
+        assert!(KdsClient::new(config(&base, "Milan"))
+            .fetch_chain(&milan_report())
+            .is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
