@@ -155,7 +155,16 @@ impl<B, SS, T: SyncCommitment + SyncCommitmentState> TransactionSyncCommitment<B
 /// `curr_proof` cannot open (the proof is taken after the last write). So:
 /// keep the last change per key; an `Added` followed by a `Modified` stays
 /// an `Added` carrying the later record (the committed tree still lacks
-/// the key); an `Added` followed by a `Removed` cancels out.
+/// the key); an `Added` followed by a `Removed` cancels out; a `Removed` or
+/// `Modified` followed by an `Added` becomes a `Modified` (the key *is* in
+/// the committed tree, and an `Added` would take a membership `prev_proof`
+/// that the validator checks as an absence proof).
+///
+/// The adapter cannot produce those last two sequences today — `diff_page`
+/// reports `Added` only for keys absent from the previous snapshot, and
+/// `Removed` changes are appended after every page — so the mapping is
+/// defensive: it keeps the table total over what the enum allows rather
+/// than over what one producer emits.
 pub fn coalesce_changes<F: PrimeField>(changes: Vec<TransactionChange>) -> Vec<TransactionChange>
 where
     TransactionChange: CommitmentSupport<F>,
@@ -178,6 +187,10 @@ where
                         Some(TransactionChange::Added(tx))
                     }
                     (Some(TransactionChange::Added(_)), TransactionChange::Removed { .. }) => None,
+                    (
+                        Some(TransactionChange::Removed { .. } | TransactionChange::Modified(_)),
+                        TransactionChange::Added(tx),
+                    ) => Some(TransactionChange::Modified(tx)),
                     (_, later) => Some(later),
                 };
             }
@@ -504,6 +517,27 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(matches!(&out[0], TransactionChange::Added(t) if t.content_hash == [2; 32]));
         assert!(matches!(&out[1], TransactionChange::Removed { id, .. } if id == "c"));
+    }
+
+    /// A re-creation within one sync must not claim the key was absent from
+    /// the committed tree: the validator would check the membership
+    /// `prev_proof` of an `Added` as an absence proof and reject it. The
+    /// adapter cannot emit these sequences today (see `coalesce_changes`).
+    #[test]
+    fn coalesce_removed_or_modified_then_added_becomes_modified() {
+        let out = coalesce_changes::<Fr>(vec![
+            removed("a"),
+            TransactionChange::Added(tx("a", 2)),
+            TransactionChange::Modified(tx("b", 1)),
+            TransactionChange::Added(tx("b", 2)),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert!(
+            matches!(&out[0], TransactionChange::Modified(t) if t.id == "a" && t.content_hash == [2; 32])
+        );
+        assert!(
+            matches!(&out[1], TransactionChange::Modified(t) if t.id == "b" && t.content_hash == [2; 32])
+        );
     }
 
     #[test]
