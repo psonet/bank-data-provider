@@ -327,8 +327,8 @@ What is missing and how to compensate meanwhile:
   sealing key would still verify. Compensate by treating the sealing key
   as the secret it is (compromise = rotate, section above) and by keeping
   the set of active `enclave_public_key` values in your consumer-side
-  configuration, which the CLI's `--accept-measurement` and
-  `--trusted-attester` flags only approximate.
+  configuration, which the CLI's `--accept-measurement` flag only
+  approximates.
 - **Cross-instance serialization.** Stopping an instance mid-sync leaves
   no partial writes (stores write only on `Finished`), but a consent whose
   sync was interrupted simply restarts from its last cursor on the next
@@ -344,8 +344,11 @@ records it with a lifecycle status (§10.3). **There is no L2 today.** What
 is built is the artefact L2 would store, produced and verified end to end
 (`platform_tcb` is recorded for L2's benefit; no verifier in this
 repository compares it with the report's TCB):
-the `DeploymentRegistration`. Until L2 exists, consumers are given the
-trusted attester addresses out of band.
+the `DeploymentRegistration`. Which attester is *registered* is L2's
+question: an infrastructure runs one attester, the `AttesterRegistry`
+contract is the only registry of them, and a verifier that needs
+membership (the transaction processor) asks the chain. The verifiers in
+this repository establish which attester signed and stop there.
 
 ### 4.1 Create the attester key (once per operator)
 
@@ -402,17 +405,14 @@ convenience follow-up, no longer a prerequisite.
 
 ### 4.4 What consumers do with it
 
-Consumers pass the attester addresses they trust:
-
-```sh
-cli transaction load … --trusted-attester 0x5e4a… --trusted-attester 0x77c0…
-```
-
-With any `--trusted-attester` given, a stream without a registration, or
-with one signed by an unlisted attester, is rejected. `--require-production`
-also rejects unregistered deployments. The design's L2 would replace this
-flag with a registry lookup and a lifecycle check; the verification the
-CLI performs is the same one L2 would (design §10.1 step 6).
+The CLI verifies the registration's signature and that it certifies the
+commitment's enclave key, the report's measurement and the manifest
+digest, and prints the attester address (`Registration: certified by
+attester 0x5e4a… ✓`). It does not decide whether that attester is a
+registered one: there is no attester list on the verifier side, the L2
+`AttesterRegistry` is the registry, and the transaction processor checks
+it there. `--require-production` rejects a stream without a registration
+or with one that does not verify.
 
 ---
 
@@ -468,10 +468,12 @@ Verification order, as the CLI does it and as a consumer should:
    `REMOVED`), and an `ADDED` change's pre-mutation proof must open
    `prev_commitment_root` to absence (RFC-0010, RFC-0011). An `ADDED`
    change without one cannot show the key was new.
-5. **Registration.** `verify_registration_trusted(RegistrationFields {
+5. **Registration.** `verify_registration(RegistrationFields {
    enclave_public_key: <the commitment's>, measurements, platform_tcb,
    rm_digest: <recomputed>, attester_public_key, signature }, enclave_pk,
-   measurement, rm_digest, trusted_attesters)`. The registration's
+   measurement, rm_digest)` returns the attester address; membership in
+   the L2 `AttesterRegistry` is the transaction processor's check, not
+   this one's. The registration's
    certified key and manifest digest are deliberately not on the wire: the
    verifier plugs in the commitment's, so a registration for another key
    or manifest fails its signature.
