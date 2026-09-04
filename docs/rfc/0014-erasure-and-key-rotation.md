@@ -107,9 +107,13 @@ A **retention janitor** runs in every binary: every
 `delete_consent` path (so the provider is told and everything cascades),
 consents that are `Revoked`, `Expired` or `Error` for longer than
 `consent.retention.terminal_days` (default 30), and consents still
-`AwaitingAuthorization` after `consent.retention.pending_hours` (default
-24). Authorized consents are never touched. Deletion is logged per
-consent with the reason and the counts.
+`AwaitingAuthorization` `consent.retention.pending_hours` (default 24)
+after their last update — not after creation, so a consent that
+`RecoverConsent` moved back into the pending state gets a fresh window
+instead of being swept mid-authorization. Authorized consents are never
+touched. Deletion is logged per consent with the reason and the counts.
+Erasure refuses (`SyncInProgress`) while a sync holds one of the
+consent's account leases (RFC-0012); the caller retries after the lease.
 
 Together with Stage 1 this gives the two erasure levels the design names:
 a consent's data is gone when deleted (record level, by deletion rather

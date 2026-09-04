@@ -524,6 +524,12 @@ impl EnvelopeKeyring {
 // ── EnvelopeKvStore ──────────────────────────────────────────────────────
 
 /// The `tee.store_envelope` settings.
+///
+/// `Default` is the sealed posture (`enabled = true`, pre-envelope
+/// plaintext still readable): a deployment that never configures the
+/// section seals its consent records. Whether the envelope is on is
+/// **not** disclosed in the runtime manifest (RFC-0010); verifiers cannot
+/// tell a sealed store from a plaintext one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvelopeConfig {
     /// Seal writes and open sealed reads. Off: plaintext writes, and a
@@ -543,6 +549,11 @@ impl Default for EnvelopeConfig {
 }
 
 /// A [`KvStore`] whose values are sealed at rest.
+///
+/// Only values are sealed: keys (the lookup identifiers) stay plaintext in
+/// the backend, and `delete` is a pass-through to the inner store. The
+/// AAD binds the namespace name given to [`EnvelopeKvStore::new`], so a
+/// record moved to another namespace does not open.
 #[derive(Clone)]
 pub struct EnvelopeKvStore<S> {
     inner: S,
@@ -617,7 +628,22 @@ impl<S> EnvelopeKvStore<S> {
 impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         match self.inner.get(key).await? {
-            Some(stored) => Ok(Some(self.decode(key, stored)?)),
+            Some(stored) => match self.decode(key, stored) {
+                Ok(value) => Ok(Some(value)),
+                // Sealed under a retired epoch: the record is erased by
+                // policy, so it reads as absent (a consent looks deleted,
+                // not broken) rather than as a backend failure.
+                Err(EnvelopeError::KeyRetired { epoch }) => {
+                    tracing::warn!(
+                        namespace = %String::from_utf8_lossy(&self.namespace),
+                        key = %String::from_utf8_lossy(key),
+                        epoch,
+                        "record sealed under a retired epoch: reading it as absent"
+                    );
+                    Ok(None)
+                }
+                Err(e) => Err(e.into()),
+            },
             None => Ok(None),
         }
     }
@@ -1435,7 +1461,10 @@ mod tests {
             EnvelopeKeyring::with_keys(epochs(2, &[2], &[1])),
         );
         store.put(b"new", b"fresh").await.unwrap();
-        let err = store.get(b"old").await.unwrap_err().to_string();
+        // Sealed under the retired epoch: reads as absent (erased by policy),
+        // while the versioned read still names the reason.
+        assert_eq!(store.get(b"old").await.unwrap(), None);
+        let err = store.get_versioned(b"old").await.unwrap_err().to_string();
         assert!(err.contains("retired epoch 1"), "{err}");
         assert_eq!(store.get(b"new").await.unwrap(), Some(b"fresh".to_vec()));
         let report = store.rewrap_all().await.unwrap();

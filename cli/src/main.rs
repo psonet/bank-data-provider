@@ -141,6 +141,12 @@ enum TeeAction {
         /// Precomputed OVMF hash (hex) to use instead of hashing --ovmf's pages.
         #[arg(long = "ovmf-hash", value_name = "HEX")]
         ovmf_hash: Option<String>,
+        /// The guest's SEV_FEATURES (VMSA guest features) as a hex value,
+        /// e.g. 0x1 (SNPActive only, the default) or 0x21 (with debug-swap).
+        /// They are part of the launch digest: a guest launched with other
+        /// features never lands on a measurement computed without them.
+        #[arg(long = "guest-features", value_name = "HEX", default_value = "0x1")]
+        guest_features: String,
     },
 }
 
@@ -390,12 +396,27 @@ fn parse_after(after: Option<String>) -> Option<(u64, Vec<u8>)> {
         eprintln!("--after: the root must be hex");
         std::process::exit(2);
     });
+    if root.len() != 48 {
+        eprintln!(
+            "--after: the root must be a 48-byte compressed commitment (got {} bytes)",
+            root.len()
+        );
+        std::process::exit(2);
+    }
     Some((seq, root))
 }
 
 /// Build the SRS spec from the CLI flags.
 fn srs_spec(srs: Option<String>, srs_format: &str, srs_sha256: Option<String>) -> SrsSpec {
     let Some(source) = srs else {
+        if srs_sha256.is_some() {
+            eprintln!("--srs-sha256 given without --srs: nothing to pin");
+            std::process::exit(2);
+        }
+        if srs_format != "ethereum-kzg-json" {
+            eprintln!("--srs-format given without --srs: nothing to parse");
+            std::process::exit(2);
+        }
         return SrsSpec::default();
     };
     let format = match srs_format {
@@ -506,7 +527,27 @@ fn handle_tee(action: TeeAction) {
             json,
             label,
             ovmf_hash,
+            guest_features,
         } => {
+            let features = u64::from_str_radix(
+                guest_features
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X"),
+                16,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("--guest-features {guest_features}: not a hex value: {e}");
+                std::process::exit(2);
+            });
+            let guest_features_value = {
+                use sev::parser::Decoder;
+                GuestFeatures::decode(&mut std::io::Cursor::new(features.to_le_bytes()), ())
+                    .unwrap_or_else(|e| {
+                        eprintln!("--guest-features: {e}");
+                        std::process::exit(2);
+                    })
+            };
             let vcpu_type = CpuType::try_from(cpu_type.as_str()).unwrap_or_else(|e| {
                 eprintln!("--cpu-type {cpu_type}: {e}");
                 std::process::exit(2);
@@ -519,7 +560,7 @@ fn handle_tee(action: TeeAction) {
                 vcpus,
                 vcpu_type,
                 ovmf_file: PathBuf::from(&ovmf),
-                guest_features: GuestFeatures::default(),
+                guest_features: guest_features_value,
                 kernel_file: kernel.as_ref().map(PathBuf::from),
                 initrd_file: initrd.as_ref().map(PathBuf::from),
                 append: cmdline.as_deref(),
@@ -542,6 +583,7 @@ fn handle_tee(action: TeeAction) {
                 eprintln!("  Cmdline:    {c}");
             }
             eprintln!("  vCPUs:      {vcpus} × {cpu_type} on {vmm}");
+            eprintln!("  Features:   {features:#x} (SEV_FEATURES)");
             if json {
                 // A registry fragment: what a release publishes and a
                 // verifier passes to --registry (RFC-0013).
@@ -551,7 +593,7 @@ fn handle_tee(action: TeeAction) {
                     } else {
                         "OVMF"
                     };
-                    format!("{vcpus} vCPU · {cpu_type} · {vmm} · {boot}")
+                    format!("{vcpus} vCPU · {cpu_type} · {vmm} · {boot} · features {features:#x}")
                 });
                 let fragment = VerifierRegistry {
                     measurements: vec![bdp_sync_validator::MeasurementEntry {
@@ -1687,6 +1729,19 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 eprintln!("  SRS disclosed:  none (manifest not disclosed)");
                 eprintln!("  Proofs:         not checked");
             }
+        }
+    } else {
+        // RFC-0012: a stream that ends without a SyncCommitment carries
+        // nothing a consumer can check continuity or policy against. Under
+        // --after (the caller expects a successor) or --require-production
+        // that is a rejection, not a pass.
+        if after_head.is_some() || require_production {
+            eprintln!();
+            eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
+            eprintln!(
+                "  Root:           none (the stream ended without a SyncCommitment) \u{2717}"
+            );
+            source_policy_failed = true;
         }
     }
 

@@ -49,19 +49,35 @@ impl<S: KvStore> SyncHeadStore for SyncHeadStoreKv<S> {
         for _ in 0..2 {
             let (head, version) = self.current(&key).await?;
             if let Some(lease) = head.lease.as_ref().filter(|l| l.holder != holder) {
-                if lease.expires_at > now {
+                // A lease is never granted for longer than `lease_secs` (every
+                // instance of a deployment shares the setting), so one that
+                // expires further ahead came from a clock that ran ahead or
+                // from a bad write. Treating it as live would lock the
+                // account fleet-wide for as long as the skew says.
+                let far_future = lease.expires_at > now.saturating_add(lease_secs);
+                if far_future {
+                    tracing::warn!(
+                        consent_id,
+                        account_id,
+                        expires_in_secs = lease.expires_at - now,
+                        lease_secs,
+                        "sync lease expires further ahead than this deployment grants: treating it as stale"
+                    );
+                } else if lease.expires_at > now {
                     return Err(DomainError::SyncInProgress {
                         consent_id: consent_id.to_string(),
                         account_id: account_id.to_string(),
                         retry_after_secs: (lease.expires_at - now).max(1),
                     });
                 }
-                tracing::warn!(
-                    consent_id,
-                    account_id,
-                    expired_secs_ago = now - lease.expires_at,
-                    "taking over an expired sync lease"
-                );
+                if !far_future {
+                    tracing::warn!(
+                        consent_id,
+                        account_id,
+                        expired_secs_ago = now - lease.expires_at,
+                        "taking over an expired sync lease"
+                    );
+                }
             }
             let mut leased = head.clone();
             leased.lease = Some(Lease {
@@ -209,6 +225,22 @@ mod tests {
         let err = store.advance("c", "a", &stale, head(1)).await.unwrap_err();
         assert!(matches!(err, DomainError::TemporarilyUnavailable { .. }));
         store.advance("c", "a", &fresh, head(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_a_lease_beyond_the_deployment_horizon_is_treated_as_stale() {
+        let store = make_store();
+        // A holder whose clock ran a day ahead wrote a lease expiring at
+        // 86_500; everyone else is at 100 with 60-second leases.
+        let skewed = store.acquire("c", "a", [1; 16], 86_440, 60).await.unwrap();
+        let taken = store.acquire("c", "a", [2; 16], 100, 60).await.unwrap();
+        let err = store.advance("c", "a", &skewed, head(1)).await.unwrap_err();
+        assert!(matches!(err, DomainError::TemporarilyUnavailable { .. }));
+        store.advance("c", "a", &taken, head(1)).await.unwrap();
+        // A lease within the horizon is still honoured.
+        let _live = store.acquire("c", "b", [1; 16], 100, 60).await.unwrap();
+        let err = store.acquire("c", "b", [2; 16], 120, 60).await.unwrap_err();
+        assert!(matches!(err, DomainError::SyncInProgress { .. }));
     }
 
     #[tokio::test]
