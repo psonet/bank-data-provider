@@ -8,8 +8,19 @@
 use bdp_core::consent::{ConsentStateEraser, ErasureReport};
 use bdp_integration::error::DomainError;
 use bdp_kv_store::KvStore;
+use bdp_sync_commitment::SyncHead;
 
-use crate::kv_to_domain;
+use crate::{deserialize, kv_to_domain};
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    )
+    .unwrap_or(i64::MAX)
+}
 
 /// Erases a consent's snapshots, tree states and sync heads.
 pub struct KvConsentEraser<S> {
@@ -25,6 +36,37 @@ impl<S: KvStore> KvConsentEraser<S> {
             sync_state,
             sync_heads,
         }
+    }
+
+    /// Refuse while a sync holds one of the consent's account leases
+    /// (RFC-0012): erasing under a running sync would leave the tree state
+    /// and snapshots that sync writes afterwards orphaned until their TTL,
+    /// and pull the head from under its final advance.
+    async fn check_no_live_lease(
+        &self,
+        consent_id: &str,
+        prefix: &[u8],
+    ) -> Result<(), DomainError> {
+        let now = unix_now();
+        for (key, value) in self.sync_heads.list_all().await.map_err(kv_to_domain)? {
+            if !key.starts_with(prefix) {
+                continue;
+            }
+            let head: SyncHead = match deserialize(&value) {
+                Ok(head) => head,
+                // An unreadable head cannot be leased in any way we honour.
+                Err(_) => continue,
+            };
+            if let Some(lease) = head.lease.filter(|l| l.expires_at > now) {
+                let account_id = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
+                return Err(DomainError::SyncInProgress {
+                    consent_id: consent_id.to_string(),
+                    account_id,
+                    retry_after_secs: (lease.expires_at - now).max(1),
+                });
+            }
+        }
+        Ok(())
     }
 
     async fn erase_prefix(store: &S, prefix: &[u8]) -> Result<usize, DomainError> {
@@ -48,6 +90,7 @@ impl<S: KvStore + 'static> ConsentStateEraser for KvConsentEraser<S> {
     > {
         Box::pin(async move {
             let prefix = format!("{consent_id}:").into_bytes();
+            self.check_no_live_lease(consent_id, &prefix).await?;
             Ok(ErasureReport {
                 snapshots: Self::erase_prefix(&self.snapshots, &prefix).await?,
                 sync_states: Self::erase_prefix(&self.sync_state, &prefix).await?,
@@ -121,5 +164,54 @@ mod tests {
             eraser.erase_consent("c1").await.unwrap(),
             ErasureReport::default()
         );
+    }
+
+    #[tokio::test]
+    async fn test_erase_refuses_while_an_account_lease_is_live() {
+        use bdp_sync_commitment::Lease;
+        let b = InMemoryBackend::open(&[
+            NamespaceConfig::new("snapshots"),
+            NamespaceConfig::new("sync_state"),
+            NamespaceConfig::new("sync_heads"),
+        ]);
+        let heads = b.namespace("sync_heads");
+        let now = unix_now();
+        let mut leased = SyncHead::genesis();
+        leased.lease = Some(Lease {
+            holder: [7; 16],
+            expires_at: now + 60,
+        });
+        heads
+            .put(b"c1:a1", &crate::serialize(&leased).unwrap())
+            .await
+            .unwrap();
+        let mut expired = SyncHead::genesis();
+        expired.lease = Some(Lease {
+            holder: [8; 16],
+            expires_at: now - 60,
+        });
+        heads
+            .put(b"c2:a1", &crate::serialize(&expired).unwrap())
+            .await
+            .unwrap();
+        let eraser = KvConsentEraser::new(
+            b.namespace("snapshots"),
+            b.namespace("sync_state"),
+            b.namespace("sync_heads"),
+        );
+
+        let err = eraser.erase_consent("c1").await.unwrap_err();
+        assert!(
+            matches!(&err, DomainError::SyncInProgress { account_id, .. } if account_id == "a1"),
+            "{err:?}"
+        );
+        assert!(
+            heads.get(b"c1:a1").await.unwrap().is_some(),
+            "nothing erased"
+        );
+
+        let report = eraser.erase_consent("c2").await.unwrap();
+        assert_eq!(report.sync_heads, 1);
+        assert!(heads.get(b"c2:a1").await.unwrap().is_none());
     }
 }

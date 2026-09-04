@@ -278,8 +278,12 @@ where
                 (now - record.updated_at >= horizon).then_some("terminal state past retention")
             }
             ConsentRecordStatus::AwaitingAuthorization => {
+                // Measured from the last update, not from creation: a consent
+                // that re-enters the pending state through RecoverConsent
+                // (set_awaiting_authorization touches updated_at) gets a
+                // fresh window instead of being swept mid-authorization.
                 let horizon = chrono::Duration::hours(i64::from(policy.pending_hours));
-                (now - record.created_at >= horizon).then_some("never authorized")
+                (now - record.updated_at >= horizon).then_some("not authorized")
             }
             ConsentRecordStatus::Authorized | ConsentRecordStatus::ReauthorizationRequired => None,
         }
@@ -2954,25 +2958,38 @@ mod tests {
                     authorization_url_expires_at: now - chrono::Duration::hours(hours),
                 })
             };
+            // A 90-day-old consent that a user is re-authorizing: RecoverConsent
+            // moved it back to pending an hour ago.
+            let mut recovered = record("recovered-pending", pending(1), chrono::Duration::hours(1));
+            recovered.created_at = now - chrono::Duration::days(90);
             let (service, store, eraser) = service_with(vec![
                 record("old-revoked", revoked(40), chrono::Duration::days(40)),
                 record("fresh-revoked", revoked(2), chrono::Duration::days(2)),
                 record("old-authorized", authorized, chrono::Duration::days(400)),
                 record("stale-pending", pending(30), chrono::Duration::hours(30)),
                 record("fresh-pending", pending(1), chrono::Duration::hours(1)),
+                recovered,
             ])
             .await;
             let sweep = service
                 .sweep_retention(&RetentionPolicy::default(), now)
                 .await
                 .unwrap();
-            assert_eq!(sweep.scanned, 5);
+            assert_eq!(sweep.scanned, 6);
             let mut deleted: Vec<&str> = sweep.deleted.iter().map(|(id, _)| id.as_str()).collect();
             deleted.sort_unstable();
             assert_eq!(deleted, ["old-revoked", "stale-pending"]);
             assert!(sweep.failed.is_empty());
-            assert_eq!(store.list_all().await.unwrap().len(), 3);
+            assert_eq!(store.list_all().await.unwrap().len(), 4);
             assert!(store.get_by_id("old-authorized").await.unwrap().is_some());
+            assert!(
+                store
+                    .get_by_id("recovered-pending")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "a consent re-entering the pending state gets a fresh window"
+            );
             let mut erased = eraser.0.lock().unwrap().clone();
             erased.sort_unstable();
             assert_eq!(erased, ["old-revoked", "stale-pending"]);

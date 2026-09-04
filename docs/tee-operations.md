@@ -691,17 +691,32 @@ on every instance of the deployment, not by destroying key material; the
 setting is not in the runtime manifest, so a verifier cannot see it on the
 wire. The design's threshold variant would make it a destruction.
 
+A record sealed under a retired epoch **reads as absent**: `GetConsent`
+answers `NOT_FOUND` and the store logs
+`record sealed under a retired epoch: reading it as absent` with the
+epoch. That is what retirement means (the data is erased by derivation
+refusal); a consent that was still in use when its epoch was retired must
+be re-initialized.
+
 ### 6.5 Retention
 
 Consents that can no longer produce data are deleted by a janitor
 (`consent.retention`, RFC-0014): `Revoked`, `Expired` and `Error` consents
-`terminal_days` (default 30) after their last update, and consents never
-authorized `pending_hours` (default 24) after creation. Deletion goes
-through the same path as `DeleteConsent`: the provider is told, and the
-consent's snapshots, tree states and sync heads are erased with the record
+`terminal_days` (default 30) after their last update, and consents still
+awaiting authorization `pending_hours` (default 24) after their last
+update. The pending window restarts when `RecoverConsent` moves a consent
+back into the pending state, so a user re-authorizing an old consent is
+not swept mid-flow. Deletion goes through the same path as
+`DeleteConsent`: the provider is told, and the consent's snapshots, tree
+states and sync heads are erased with the record
 (`Consent sync state erased snapshots=… sync_states=… sync_heads=…`).
 Authorized consents are never touched. `enabled = false` turns the janitor
 off; `DeleteConsent` still cascades.
+
+Erasure refuses while a sync holds one of the consent's account leases
+(section 8.1): `DeleteConsent` answers `ABORTED … retry in Ns`, and the
+janitor logs `Retention could not delete consent` and retries on its next
+sweep.
 
 ### 6.6 What losing the key means
 
@@ -1039,7 +1054,7 @@ consent {
   retention {                                  # RFC-0014: consents that can no longer produce data
     enabled             = true
     terminal_days       = 30                   # revoked / expired / errored, after their last update
-    pending_hours       = 24                   # never authorized, after creation
+    pending_hours       = 24                   # still awaiting authorization, after the last update
     sweep_interval_secs = 3600
   }
 }
