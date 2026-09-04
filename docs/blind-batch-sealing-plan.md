@@ -160,14 +160,21 @@ On success, ≥t validators BLS-sign (partials under `PK_att(fs_epoch)`,
 Lagrange-combined):
 
 ```
-handle' = { attester, ctx (batchId), seal_id }
-handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+handle' = { attester, ctx (batchId), seal_id, fs_epoch, worldwide_day }
+handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+                                    ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
 ```
 
-**The handle contains exactly these three fields.** The FS signs only facts
-it *establishes*, and its signature is **authorization**, not
-certification: the party it authenticated (`attester`), the batch and the
-attempt (`ctx`, `seal_id`). `N` is gone: the submission is authenticated
+**The handle contains exactly these five fields** (the message RFC-0015
+specifies and `bdp-sync-prover`'s `seal.rs` implements; the v1 form above
+carried the first three only). The FS signs only facts it *establishes*,
+and its signature is **authorization**, not certification: the party it
+authenticated (`attester`), the batch and the attempt (`ctx`, `seal_id`),
+and the two facts only the FS can state — the signing epoch it verified
+the batch in (`fs_epoch`, which selects the group key) and the day it
+dated the batch to (`worldwide_day`), so the enclave certifies a day the
+committee stated rather than one an untrusted host supplied. `N` is gone:
+the submission is authenticated
 by the organisation's attester key (step 5), which the FS authenticated
 in the first place, so a separate one-time key bound into the handle
 protects nothing the attester key does not.

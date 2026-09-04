@@ -182,6 +182,12 @@ pub struct SnpConfig {
     /// AMD certificate revocation list(s), PEM or DER, consulted for a
     /// joiner's or member's chain (RFC-0016). Absent: peers' chains are not
     /// checked for revocation.
+    ///
+    /// The peer policy is the production one, so a list past its
+    /// `nextUpdate` refuses **every** joiner (`RevocationListStale`):
+    /// refresh it on AMD's cadence or leave the setting unset. The file is
+    /// read once, at boot ([`SnpConfig::peer_crls`]), so a refreshed file
+    /// takes effect at the next restart.
     #[serde(default)]
     pub amd_crl_file: Option<String>,
 
@@ -230,6 +236,11 @@ impl SnpConfig {
     /// The CRLs named by `amd_crl_file`, as DER. Every entry parses as a
     /// revocation list, so a file that is not one fails at startup rather
     /// than at the first join.
+    ///
+    /// Called once during the boot sequence; the lists then live for the
+    /// life of the process. Refreshing the file needs a restart, and a
+    /// list that goes past its `nextUpdate` while the process runs refuses
+    /// every joiner until then.
     pub fn peer_crls(&self) -> Result<Vec<Vec<u8>>, SnpError> {
         let Some(path) = &self.amd_crl_file else {
             return Ok(Vec::new());

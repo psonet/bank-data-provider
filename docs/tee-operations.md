@@ -147,6 +147,15 @@ Then one `SNP_GET_EXT_REPORT` binds the key and manifest digest
 life of the process, the key is sealed to the cache, and, if
 `peer_listen_address` is set, the key-distribution listener starts.
 
+The certificate table is verified before the enclave starts, whether the
+host provisioned it or the KDS served it (RFC-0013): the same check a
+consumer runs — chain to AMD's roots, report signed by the VCEK. A table
+of exactly three certificates is taken as host-provisioned and verified;
+anything else is discarded and re-fetched, then verified. A table that
+does not verify stops the boot (`the host-provisioned chain does not
+verify for this report`) instead of producing a stream every verifier
+rejects.
+
 Consequences:
 
 - The identity survives a restart on the same host (cache) and a host
@@ -311,7 +320,8 @@ image on another host of the same CPU family has the same one. It is
 peers read it from there and only from there.
 
 Three ways to obtain the value for `peer_measurements` (and for the
-CLI's `--accept-measurement` and the registration's `--measurement`):
+CLI's `--accept-measurement` and `attester sign`'s
+`--also-measurement`):
 
 1. **From a running instance.** The identity request log line prints
    `measurement=<hex>`, and the CLI prints `Measurement:` after verifying
@@ -629,7 +639,9 @@ Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
 be cached per `(enclave_public_key, rm_digest)`, for as long as the CRL
 consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload.
 The measurements step 2 accepts should come from a release fragment the
-release signing key key signed (section 10), not from a file someone handed you. The library is `bdp-sync-validator`; the C FFI (built with `cargo build -p bdp-sync-validator --features ffi`) exposes
+release signing key signed (section 10), not from a file someone handed
+you. The library is `bdp-sync-validator`; the C FFI (built with
+`cargo build -p bdp-sync-validator --features ffi`) exposes
 `bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
 `bdp_verify_proof` for non-Rust consumers.
 
@@ -1555,7 +1567,10 @@ puts real digests there.
   available`) and one whose lists are all stale; any policy rejects a
   revoked certificate; a CRL that names the ARK but does not verify makes
   the stream fail rather than pass. A PEM file may hold several lists.
-  Refresh on the cadence AMD states in `nextUpdate`.
+  Refresh on the cadence AMD states in `nextUpdate`. An instance reads
+  `tee.snp.amd_crl_file` **once, at boot**: a refreshed file reaches the
+  peer path only after a restart, and a list that goes stale while the
+  process runs refuses every joiner until then.
 - **Chip revocation.** The CLI prints the `Chip id:` line; an
   organisation that stops trusting a machine lists it under
   `revoked_chip_ids` and its reports are rejected (`chip … is revoked by
@@ -1756,6 +1771,8 @@ commitment {
 | Committee pinned | `Deduplication committee pinned (RFC-0015) committee=… epochs=[…] fs_committee=…` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |
+| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `unknown_epoch`, `committee_error` (RFC-0015) |
+| Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
 | Quarantined (clone) | `instance record written by another holder of this instance id: a clone or a restored snapshot is running; QUARANTINED (restart one of the two)` |
 | Quarantined (store rolled back) | `instance record is older than this instance last wrote it: the store was restored from a backup; QUARANTINED (restart on the restored store)`; a store that lost the record altogether: `instance record gone: the store was rolled back or replaced; QUARANTINED` |

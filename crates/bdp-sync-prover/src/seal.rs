@@ -19,11 +19,18 @@
 //! consume it. The handle format is what this crate will accept:
 //!
 //! ```text
-//! handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+//! handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+//!                                     ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+//! lp(x)            = u32le(len x) ‖ x
 //! handle.signature = BLS12-381 threshold signature over handle_message (G1, 48 bytes compressed)
 //! group_key        = the committee's public key for handle.fs_epoch (G2, 96 bytes compressed)
 //! verify:  e(signature, G2) == e(H2C(handle_message), group_key),  H2C per RFC 9380 with `dst`
 //! ```
+//!
+//! The epoch and the day are in the message (v2, RFC-0015) so the enclave
+//! certifies a day the committee stated rather than one the host put in
+//! the response, and so a handle cannot be replayed under another epoch's
+//! key.
 
 use std::collections::BTreeMap;
 use std::fmt;
