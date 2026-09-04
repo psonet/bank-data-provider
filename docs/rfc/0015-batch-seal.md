@@ -250,15 +250,21 @@ This RFC states what the BDP will consume. The sealing response
 | `handle_sig` | the threshold signature over the handle message below: BLS12-381 **G1, compressed, 48 bytes** |
 
 ```text
-handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+                 ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
 verify:  e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
 ```
 
 `{attester, ctx, seal_id}` are the enclave's own proposal, echo-checked
 against the response before anything is signed: a valid signature over a
-different tuple unlocks nothing. The ephemeral key `N` the plan bound into
-the handle is no longer needed. Requests are authenticated with the
-attester key.
+different tuple unlocks nothing; `fs_epoch` and `worldwide_day` are the
+two facts only the committee can state, and signing them is what lets the
+enclave certify a day the committee dated rather than one the host put in
+the response. The ephemeral key `N` the plan bound into the handle is no
+longer needed. Requests are authenticated with the **organisation's
+attester key** (`attester_sig` on `SealBatchRequest`, verified by the
+service against the L2 `AttesterRegistry` only — never against an
+enclave key; the enclave reaches the service only through its quote).
 
 `group_key` and `dst` travel **with every seal** rather than being
 configured once, for the reason above: the BDP is not a place where a
