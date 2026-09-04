@@ -2936,7 +2936,7 @@ mod attestation_policy_tests {
     #[test]
     fn test_a_measurement_flag_extends_the_registry() {
         let extra = "1a".repeat(48);
-        let policy = attestation_policy(false, &[extra.clone()], &[], &registry())
+        let policy = attestation_policy(false, std::slice::from_ref(&extra), &[], &registry())
             .expect("an unrelated measurement is accepted");
         assert!(policy
             .accepted_measurements
@@ -2955,7 +2955,7 @@ mod attestation_policy_tests {
             format!("0x{}", withdrawn()),
             withdrawn().to_uppercase(),
         ] {
-            let err = attestation_policy(true, &[written.clone()], &[], &registry())
+            let err = attestation_policy(true, std::slice::from_ref(&written), &[], &registry())
                 .expect_err("a revoked measurement must be refused");
             assert!(err.contains("revokes this measurement"), "{written}: {err}");
         }
