@@ -8,7 +8,7 @@ complete drift check.
 | --- | --- |
 | Upstream repo | `fingerprint-service-next` |
 | Upstream path | `crates/fp-grpc/proto/net/pso/transaction_fingerprinting/` |
-| Vendored revision | `fb94ab888d927029b66fd819765fd8013d1ffe69` (v0.12.0) |
+| Vendored revision | `cfe22a4494ebb049959b19d6901bfd5a2de8fc75` (branch `feat/seal-contract-attester-sig`, [PR #49](https://github.com/psonet/fingerprint-service-next/pull/49), on top of v0.12.0) |
 
 ## Files
 

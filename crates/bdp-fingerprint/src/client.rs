@@ -338,9 +338,14 @@ impl FingerprintClient {
         let request = ComputeBatchFingerprintRequest {
             transaction_batch: items.iter().map(build_item).collect(),
             loader_context: ctx.to_vec().into(),
-            // Identity fields: the wire carries them, the service does not verify
-            // them yet, and this client has no signing identity to put there.
-            bdp_sig: Default::default(),
+            // Identity fields: the wire carries them and the service does not
+            // verify them yet. `attester_sig`/`attester` are the organisation's
+            // attester-key signature over the page and its address (checked by
+            // the service against the L2 AttesterRegistry, never an enclave key);
+            // this client holds no attester key, so they stay empty until the
+            // page canonicalisation is pinned with the service.
+            attester_sig: Default::default(),
+            attester: Default::default(),
             page_sig: Default::default(),
             _unknown_fields: Default::default(),
         };

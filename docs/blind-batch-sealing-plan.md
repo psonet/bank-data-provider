@@ -115,12 +115,12 @@ ProposeSeal' {
 ```
 
 `currency` and the batch total never travel to the FS. `worldwide_day` does: it is the epoch
-key, and carrying it under `bdp_sig` supersedes the I0 fallback of requiring the cursor to
+key, and carrying it under `attester_sig` supersedes the I0 fallback of requiring the cursor to
 occupy exactly one live pool (including the rollover overlap I0 conservatively rejects).
 
 FS apply-time checks:
 
-1. `bdp_sig` by an active registry key; ctx→attester binding;
+1. `attester_sig` by an attester registered on L2 (the `AttesterRegistry`; never an enclave key); ctx→attester binding;
 2. ctx not SEALED, `seal_id` fresh;
 3. `count == n_claims(ctx, fs_epoch)` — **nonzero**, bound to a *single* epoch's pool, and
    **never the cross-epoch sum** (summing would let boundary duplicates inflate the count);
