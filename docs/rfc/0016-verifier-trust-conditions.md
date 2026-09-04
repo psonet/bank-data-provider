@@ -74,8 +74,19 @@ fragments it ignored and the policy fields it dropped from them). A
 fragment therefore cannot name its own signer, and `cli tee measure
 --json` output that nobody signed is a candidate, not a policy. For SEV-SNP this ties the
 launch measurement to a signed release; for the local profile it ties the
-enclave version string. The seed reaches the workflow as a secret and is
-read from the environment (`--key-env`), never written to disk.
+enclave version string. Under `require_production` a fragment nobody can
+check is refused rather than counted: with `--release-fragment` files and
+no `release_signers` in the policy, `merge_all` returns
+`UnsignedFragmentsUnderProduction` and the CLI exits 2. The seed's custody
+model — the `release` environment, the split signing and publishing jobs,
+and rotation — is in the operations guide, section 10; the workflow reads
+it from the environment (`--key-env`), never writes it to disk.
+
+A published fragment cannot be unsigned, so a withdrawn release is
+withdrawn by the verifier: `revoked_measurements` in a policy document
+removes those measurements from the merged registry whichever document
+carried them and whichever signer signed them, and the derived policy
+never accepts one.
 
 ### Revocation and trusted roots (Stage 3)
 

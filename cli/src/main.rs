@@ -432,14 +432,47 @@ enum TransactionAction {
 /// `--release-fragment` files it was handed (RFC-0016): fragments
 /// contribute measurements and binaries only, and only when a listed
 /// release signer signed them.
-fn load_registries(policy_paths: &[String], fragment_paths: &[String]) -> VerifierRegistry {
+///
+/// A `--registry` file carrying `signatures` is a release fragment and is
+/// refused: as policy its trust-expanding fields would be taken at face
+/// value. Under production — the `--require-production` flag or any
+/// policy file's `require_production`, since the two are OR-ed — fragments
+/// without a `release_signers` entry to check them against are refused
+/// too. Both exit 2 (configuration).
+fn load_registries(
+    require_production: bool,
+    policy_paths: &[String],
+    fragment_paths: &[String],
+) -> VerifierRegistry {
     let load = |flag: &str, path: &String| {
         VerifierRegistry::load(path).unwrap_or_else(|e| {
             eprintln!("{flag} {path}: {e}");
             std::process::exit(2);
         })
     };
-    let policy = policy_paths.iter().map(|p| load("--registry", p)).collect();
+    let mut policy: Vec<VerifierRegistry> = Vec::with_capacity(policy_paths.len() + 1);
+    for (path, registry) in policy_paths
+        .iter()
+        .map(|p| (p, load("--registry", p)))
+        .collect::<Vec<_>>()
+    {
+        if registry.is_fragment() {
+            eprintln!(
+                "--registry {path}: this file carries release signatures, so it is a release \
+                 fragment, not a policy; pass it as --release-fragment"
+            );
+            std::process::exit(2);
+        }
+        policy.push(registry);
+    }
+    if require_production {
+        // The flag is OR-ed into the registry below; the merge must see it
+        // so an unsigned fragment is refused for a flag-only production run.
+        policy.push(VerifierRegistry {
+            require_production: true,
+            ..VerifierRegistry::default()
+        });
+    }
     let fragments = fragment_paths
         .iter()
         .map(|p| load("--release-fragment", p))
@@ -1316,7 +1349,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         after_head,
         registry,
         amd_crl,
-        release_fragment,
     ) = match action {
         TransactionAction::Load {
             consent,
@@ -1349,9 +1381,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after(after),
-            load_registries(&registry, &release_fragment),
+            load_registries(require_production, &registry, &release_fragment),
             amd_crl,
-            release_fragment,
         ),
         TransactionAction::Continue {
             consent,
@@ -1380,12 +1411,10 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             trusted_attester,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after(after),
-            load_registries(&registry, &release_fragment),
+            load_registries(require_production, &registry, &release_fragment),
             amd_crl,
-            release_fragment,
         ),
     };
-    let _ = release_fragment;
     // RFC-0016: revocation lists from the registry and the flags.
     let mut amd_crls = registry
         .amd_crl_bytes()

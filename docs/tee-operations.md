@@ -574,6 +574,7 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
   "require_production": true,
   "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
+  "revoked_measurements": [ "3f77…" ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ],
   "upstream_pins": { "teller": [ "4f8b…" ] },
@@ -584,8 +585,12 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
 }
 ```
 
-`amd_crls`, `revoked_chip_ids` and `local_attestation_keys` are the
-revocation and trust-root inputs of section 10 (RFC-0016).
+`amd_crls`, `revoked_chip_ids`, `revoked_measurements` and
+`local_attestation_keys` are the revocation and trust-root inputs of
+section 10 (RFC-0016). `revoked_measurements` names launch measurements
+this verifier has withdrawn: every entry is removed from the merged
+`measurements` whichever document carried it and whoever signed it, and
+the derived policy never accepts one.
 
 `release_signers` (RFC-0016) names the Ed25519 keys whose signature a
 release fragment must carry. Two flags, two kinds of file: `--registry`
@@ -595,6 +600,16 @@ release published, which contributes `measurements` and `binaries` only,
 and only when a listed signer signed it (its `signatures` field). The CLI
 says which fragments it ignored and why, and which carried policy fields
 it dropped. A fragment can never name its own signer.
+
+The two flags are not interchangeable, and the CLI refuses to confuse
+them. A `--registry` file carrying `signatures` is a release fragment, not
+a policy, and is refused with "pass it as `--release-fragment`" (exit 2) —
+as policy its attesters, signers and pins would be taken at face value.
+Under production — `--require-production` or any policy file's
+`require_production`; the two are OR-ed — passing `--release-fragment`
+with no `release_signers` in the policy is refused too (exit 2), because
+nothing could check the fragment. Without production such a fragment still
+counts and the CLI warns that its measurements were not checked.
 
 `upstream_pins` (RFC-0016) lists, per provider, the SHA-256 of the DER CA
 certificates a deployment may pin its upstream to (section 10); a
@@ -1100,6 +1115,14 @@ check the configuration a deployment runs against:
   attester or a pin.
   Generate a key with `cli release keygen --out release.seed`; the public
   key it prints is what verifiers pin, from a channel they trust.
+- **Withdrawing a release.** A signed fragment cannot be unsigned: it is
+  published, and anyone holding a copy can still hand it to a verifier.
+  Withdrawal is therefore the verifier's, not the release's — list the
+  measurement under `revoked_measurements` in your policy file. The merge
+  removes it from `measurements` whichever document carried it and
+  whichever signer signed it, and the derived policy never accepts it, so
+  a stream from that build is rejected like an unknown one. Keep the entry
+  after the fragment stops being distributed: old copies do not expire.
 - **`upstream_pins`** — set `<provider>.upstream_ca_file` to a PEM bundle
   of the CA certificate(s) the provider's API is served under. The HTTP
   client then trusts **only** those certificates for the upstream (the

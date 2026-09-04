@@ -7,6 +7,7 @@
 //!   "require_production": true,
 //!   "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
 //!   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
+//!   "revoked_measurements": [ "3f77… (a withdrawn release, never accepted)" ],
 //!   "tcb_floors":   { "snp": 21, "microcode": 209 },
 //!   "srs_digests":  [ "61c0…" ],
 //!   "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
@@ -140,6 +141,13 @@ pub struct VerifierRegistry {
     pub attesters: Vec<AttesterEntry>,
     #[serde(default)]
     pub measurements: Vec<MeasurementEntry>,
+    /// Launch measurements this verifier has withdrawn (hex, same shape as
+    /// `measurements`; RFC-0016). A policy field: a signed release fragment
+    /// cannot be unsigned once published, so a withdrawn release is named
+    /// here. Every entry is removed from the merged `measurements` whatever
+    /// document carried it and whoever signed it, and is never accepted.
+    #[serde(default)]
+    pub revoked_measurements: Vec<String>,
     /// Minimum version per TCB component name (`bootloader`, `tee`, `snp`,
     /// `microcode`).
     #[serde(default)]
@@ -192,6 +200,7 @@ impl Default for VerifierRegistry {
             require_production: false,
             attesters: Vec::new(),
             measurements: Vec::new(),
+            revoked_measurements: Vec::new(),
             tcb_floors: BTreeMap::new(),
             srs_digests: Vec::new(),
             binaries: Vec::new(),
@@ -230,6 +239,11 @@ pub enum RegistryError {
     BadReleaseSignature {
         signer: String,
     },
+    /// `require_production` is set, release fragments were handed in, and
+    /// no policy document lists a release signer to check them against.
+    UnsignedFragmentsUnderProduction {
+        fragments: usize,
+    },
 }
 
 impl fmt::Display for RegistryError {
@@ -252,6 +266,12 @@ impl fmt::Display for RegistryError {
             Self::BadReleaseSignature { signer } => write!(
                 f,
                 "release signature by {signer} does not verify over the document's measurements and binaries"
+            ),
+            Self::UnsignedFragmentsUnderProduction { fragments } => write!(
+                f,
+                "require_production with {fragments} release fragment(s) but no release_signers \
+                 in the policy: unsigned fragments are refused under production; list the \
+                 release signing key under release_signers"
             ),
         }
     }
@@ -321,6 +341,7 @@ impl VerifierRegistry {
         }
         self.trusted_attesters()?;
         self.measurement_bytes()?;
+        self.revoked_measurement_bytes()?;
         self.srs_digest_bytes()?;
         for b in &self.binaries {
             decode_hex("binaries.sha256", &b.sha256, Some(&[32]))?;
@@ -492,6 +513,7 @@ impl VerifierRegistry {
     fn carries_policy_fields(&self) -> bool {
         self.require_production
             || !self.attesters.is_empty()
+            || !self.revoked_measurements.is_empty()
             || !self.tcb_floors.is_empty()
             || !self.srs_digests.is_empty()
             || !self.fs_group_keys.is_empty()
@@ -511,6 +533,18 @@ impl VerifierRegistry {
     /// contributes them only if one of those keys signed it. A fragment can
     /// therefore neither name its own signer nor add an attester, a pin or
     /// a key. Signatures do not survive the merge.
+    ///
+    /// Under `require_production` a fragment must be checkable: with
+    /// fragments handed in and no `release_signers` in the policy this
+    /// returns [`RegistryError::UnsignedFragmentsUnderProduction`] instead
+    /// of counting their measurements unchecked. Without
+    /// `require_production` they still count, and
+    /// [`MergedRegistries::unsigned_fragments_accepted`] says so.
+    ///
+    /// Finally every `revoked_measurements` entry of the merged policy is
+    /// removed from the merged `measurements`, whichever document carried
+    /// it and whoever signed it (RFC-0016: a published fragment cannot be
+    /// unsigned, so a withdrawn release is named in the policy).
     pub fn merge_all(
         policy: Vec<Self>,
         fragments: Vec<Self>,
@@ -521,6 +555,11 @@ impl VerifierRegistry {
             merged.merge(p);
         }
         let accepted = merged.release_signer_keys()?;
+        if merged.require_production && accepted.is_empty() && !fragments.is_empty() {
+            return Err(RegistryError::UnsignedFragmentsUnderProduction {
+                fragments: fragments.len(),
+            });
+        }
 
         let mut ignored = Vec::new();
         let mut stripped = Vec::new();
@@ -548,12 +587,38 @@ impl VerifierRegistry {
                 ..Self::default()
             });
         }
+        merged.drop_revoked_measurements()?;
         Ok(MergedRegistries {
             registry: merged,
             ignored,
             stripped,
             unsigned_fragments_accepted: accepted.is_empty(),
         })
+    }
+
+    /// Drop every `measurements` entry named by `revoked_measurements`.
+    fn drop_revoked_measurements(&mut self) -> Result<(), RegistryError> {
+        let revoked = self.revoked_measurement_bytes()?;
+        if revoked.is_empty() {
+            return Ok(());
+        }
+        let mut kept = Vec::with_capacity(self.measurements.len());
+        for m in std::mem::take(&mut self.measurements) {
+            let bytes = decode_hex("measurements.measurement", &m.measurement, Some(&[32, 48]))?;
+            if !revoked.contains(&bytes) {
+                kept.push(m);
+            }
+        }
+        self.measurements = kept;
+        Ok(())
+    }
+
+    /// Whether this document is a release fragment rather than a verifier's
+    /// own policy: it carries `signatures` over its measurements and
+    /// binaries. Such a file must be handed in as a fragment, not as
+    /// policy, or its trust-expanding fields would be taken at face value.
+    pub fn is_fragment(&self) -> bool {
+        !self.signatures.is_empty()
     }
 
     /// The accepted upstream CA pins per provider.
@@ -603,6 +668,15 @@ impl VerifierRegistry {
                 .any(|x| x.measurement.eq_ignore_ascii_case(&m.measurement))
             {
                 self.measurements.push(m);
+            }
+        }
+        for m in other.revoked_measurements {
+            if !self
+                .revoked_measurements
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&m))
+            {
+                self.revoked_measurements.push(m);
             }
         }
         for (name, floor) in other.tcb_floors {
@@ -692,6 +766,15 @@ impl VerifierRegistry {
             .collect()
     }
 
+    /// The withdrawn measurements as bytes (RFC-0016). Never accepted, and
+    /// removed from the merged `measurements` by [`Self::merge_all`].
+    pub fn revoked_measurement_bytes(&self) -> Result<Vec<Vec<u8>>, RegistryError> {
+        self.revoked_measurements
+            .iter()
+            .map(|m| decode_hex("revoked_measurements", m, Some(&[32, 48])))
+            .collect()
+    }
+
     /// The accepted SRS digests.
     pub fn srs_digest_bytes(&self) -> Result<Vec<[u8; 32]>, RegistryError> {
         self.srs_digests
@@ -708,9 +791,16 @@ impl VerifierRegistry {
 
     /// The attestation policy this registry describes: the production
     /// baseline with its measurements and floors when `require_production`,
-    /// otherwise the permissive policy narrowed by them.
+    /// otherwise the permissive policy narrowed by them. A measurement
+    /// listed under `revoked_measurements` is never accepted, even when
+    /// `measurements` still names it.
     pub fn attestation_policy(&self) -> Result<AttestationPolicy, RegistryError> {
-        let measurements = self.measurement_bytes()?;
+        let revoked = self.revoked_measurement_bytes()?;
+        let measurements: Vec<Vec<u8>> = self
+            .measurement_bytes()?
+            .into_iter()
+            .filter(|m| !revoked.contains(m))
+            .collect();
         let floors = self.tcb_floors.clone();
         let mut policy = if self.require_production {
             AttestationPolicy::production(measurements, floors)
@@ -1053,6 +1143,148 @@ mod tests {
         assert!(
             VerifierRegistry::from_json(r#"{ "local_attestation_keys": [ "0402" ] }"#).is_err()
         );
+    }
+
+    /// Under `require_production` a fragment nobody can check is refused,
+    /// not merged with a warning (RFC-0016 stage 2).
+    #[test]
+    fn test_production_refuses_fragments_without_release_signers() {
+        let fragment = VerifierRegistry::from_json(SAMPLE).unwrap();
+        let production = VerifierRegistry::from_json(r#"{ "require_production": true }"#).unwrap();
+
+        let err = VerifierRegistry::merge_all(
+            vec![production.clone()],
+            vec![fragment.clone(), fragment.clone()],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RegistryError::UnsignedFragmentsUnderProduction { fragments: 2 }
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("release_signers"), "{err}");
+
+        // No fragments: nothing to check, nothing to refuse.
+        assert!(VerifierRegistry::merge_all(vec![production.clone()], Vec::new()).is_ok());
+
+        // A release signer to check them against: back to the normal rules.
+        let signer = release_key(1);
+        let mut signed = VerifierRegistry::from_json(SAMPLE).unwrap();
+        signed.sign_release(&signer, "release").unwrap();
+        let policy = VerifierRegistry::from_json(&format!(
+            r#"{{ "require_production": true, "release_signers": [ {{ "public_key": "{}" }} ] }}"#,
+            hex::encode(signer.verifying_key().as_bytes())
+        ))
+        .unwrap();
+        let merged = VerifierRegistry::merge_all(vec![policy], vec![signed]).unwrap();
+        assert_eq!(merged.registry.measurements.len(), 1);
+        assert!(!merged.unsigned_fragments_accepted);
+
+        // Without production an unsigned fragment still counts, and the
+        // result says it was not checked.
+        let merged =
+            VerifierRegistry::merge_all(vec![VerifierRegistry::default()], vec![fragment.clone()])
+                .unwrap();
+        assert_eq!(merged.registry.measurements.len(), 1);
+        assert!(merged.unsigned_fragments_accepted);
+        // …even when the fragment itself asks for production: a fragment's
+        // policy fields are stripped, so it cannot arm the rule either.
+        assert!(fragment.require_production);
+        let merged = VerifierRegistry::merge_all(Vec::new(), vec![fragment]).unwrap();
+        assert!(merged.unsigned_fragments_accepted);
+        assert!(!merged.registry.require_production);
+    }
+
+    /// A withdrawn release is dropped from the merged registry however it
+    /// arrived, and is never accepted by the derived policy (RFC-0016).
+    #[test]
+    fn test_revoked_measurements_are_dropped_from_the_merge() {
+        let signer = release_key(1);
+        let withdrawn = "8c".repeat(48);
+        let current = "7b".repeat(48);
+
+        let mut fragment = VerifierRegistry::from_json(SAMPLE).unwrap();
+        assert_eq!(fragment.measurements[0].measurement, withdrawn);
+        fragment.measurements.push(MeasurementEntry {
+            measurement: current.clone(),
+            label: "bdp v1.4.1".into(),
+            platform: Some("snp".into()),
+        });
+        fragment.sign_release(&signer, "release").unwrap();
+
+        let policy = VerifierRegistry::from_json(&format!(
+            r#"{{
+                "require_production": true,
+                "release_signers": [ {{ "public_key": "{}" }} ],
+                "measurements": [ {{ "measurement": "0x{}" }} ],
+                "revoked_measurements": [ "0x{}" ]
+            }}"#,
+            hex::encode(signer.verifying_key().as_bytes()),
+            withdrawn.to_uppercase(),
+            withdrawn.to_uppercase(),
+        ))
+        .unwrap();
+
+        let merged = VerifierRegistry::merge_all(vec![policy], vec![fragment]).unwrap();
+        assert_eq!(
+            merged.registry.measurement_bytes().unwrap(),
+            vec![vec![0x7B; 48]],
+            "the withdrawn measurement is gone, however it was written"
+        );
+        assert!(merged.ignored.is_empty(), "the fragment itself is fine");
+        assert_eq!(
+            merged
+                .registry
+                .attestation_policy()
+                .unwrap()
+                .accepted_measurements,
+            vec![vec![0x7B; 48]]
+        );
+
+        // The policy never accepts a revoked measurement even when a
+        // registry is used unmerged.
+        let reg = VerifierRegistry::from_json(&format!(
+            r#"{{ "measurements": [ {{ "measurement": "{withdrawn}" }} ],
+                  "revoked_measurements": [ "{withdrawn}" ] }}"#
+        ))
+        .unwrap();
+        assert!(reg
+            .attestation_policy()
+            .unwrap()
+            .accepted_measurements
+            .is_empty());
+
+        // It is a policy field: a fragment carrying it is stripped and
+        // reported, and cannot un-revoke anything either.
+        let mut hostile = VerifierRegistry::default();
+        hostile.revoked_measurements.push(current.clone());
+        hostile.measurements.push(MeasurementEntry {
+            measurement: current.clone(),
+            label: String::new(),
+            platform: None,
+        });
+        let merged = VerifierRegistry::merge_all(Vec::new(), vec![hostile]).unwrap();
+        assert!(merged.registry.revoked_measurements.is_empty());
+        assert_eq!(merged.registry.measurements.len(), 1);
+        assert_eq!(merged.stripped, vec![0]);
+
+        assert!(VerifierRegistry::from_json(r#"{ "revoked_measurements": [ "8c8c" ] }"#).is_err());
+    }
+
+    /// A release fragment handed in as `--registry` is recognisable.
+    #[test]
+    fn test_is_fragment_flags_a_signed_document() {
+        let mut fragment = VerifierRegistry::from_json(SAMPLE).unwrap();
+        assert!(!fragment.is_fragment(), "unsigned policy");
+        fragment.sign_release(&release_key(1), "release").unwrap();
+        assert!(fragment.is_fragment());
+        let reloaded = VerifierRegistry::from_json(&fragment.to_json()).unwrap();
+        assert!(reloaded.is_fragment());
+        // The merge clears signatures, so a merged document is policy again.
+        let merged = VerifierRegistry::merge_all(vec![reloaded], Vec::new()).unwrap();
+        assert!(!merged.registry.is_fragment());
     }
 
     #[test]
