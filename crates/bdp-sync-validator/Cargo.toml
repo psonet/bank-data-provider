@@ -24,7 +24,7 @@ bdp-sync-commitment.workspace = true
 bdp-sync-commitment-verkle.workspace = true
 
 # Cryptography — BLS12-381 curve and finite fields; `ark-serialize` and
-# `ark-ec` decode a committee's G2 key at registry load (RFC-0015)
+# `ark-ec` decode the committee key a seal discloses (RFC-0015)
 ark-ff.workspace = true
 ark-bls12-381.workspace = true
 ark-ec.workspace = true

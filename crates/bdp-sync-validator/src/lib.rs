@@ -61,14 +61,13 @@ pub use registration::{
     verify_registration, AttesterAddress, RegistrationFields, RegistrationVerificationError,
 };
 pub use registry::{
-    BinaryEntry, CommitteeEntry, MeasurementEntry, RegistryError, VerifierRegistry,
-    REGISTRY_SCHEMA_VERSION,
+    BinaryEntry, MeasurementEntry, RegistryError, VerifierRegistry, REGISTRY_SCHEMA_VERSION,
 };
 pub use signature::{
     build_change_signing_message, build_commitment_signing_message,
     build_settlement_signing_message, build_signing_payload, compute_content_hash, compute_id_hash,
-    verify_change_signature, verify_commitment_signature, verify_settlement_signature,
-    ChangeFields, CommitmentFields, SettlementFields,
+    decode_committee_key, verify_change_signature, verify_commitment_signature,
+    verify_settlement_signature, ChangeFields, CommitmentFields, SettlementFields,
 };
 pub use snp::{
     summarise_snp_report, verify_snp_attestation, verify_snp_report, SnpReportSummary, SnpRoots,
