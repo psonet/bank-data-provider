@@ -4,6 +4,11 @@
 //! heads `{consent}:{account}`; everything under `{consent}:` goes when the
 //! consent does. Backends have no prefix scan, so this lists each namespace
 //! and filters; deletion is rare and the namespaces are TTL-bounded.
+//!
+//! Erasure is **best-effort against a concurrent sync**: the lease check and
+//! the deletions are separate reads and writes, not one transaction. See
+//! [`KvConsentEraser::erase_consent`] for what a sync that starts in between
+//! sees.
 
 use bdp_core::consent::{ConsentStateEraser, ErasureReport};
 use bdp_integration::error::DomainError;
@@ -42,6 +47,10 @@ impl<S: KvStore> KvConsentEraser<S> {
     /// (RFC-0012): erasing under a running sync would leave the tree state
     /// and snapshots that sync writes afterwards orphaned until their TTL,
     /// and pull the head from under its final advance.
+    ///
+    /// The check is a read, so it only narrows the window: a sync that
+    /// acquires its lease after this scan is not seen. See
+    /// [`KvConsentEraser::erase_consent`].
     async fn check_no_live_lease(
         &self,
         consent_id: &str,
@@ -82,6 +91,26 @@ impl<S: KvStore> KvConsentEraser<S> {
 }
 
 impl<S: KvStore + 'static> ConsentStateEraser for KvConsentEraser<S> {
+    /// Erase every snapshot, tree state and sync head under `{consent_id}:`.
+    ///
+    /// Idempotent: a consent with nothing left (already erased, or one that
+    /// never synced) reports zeroes. Refuses with
+    /// [`DomainError::SyncInProgress`] while a sync holds one of the
+    /// consent's account leases (RFC-0012).
+    ///
+    /// # Best-effort against a concurrent sync
+    ///
+    /// The lease check and the deletions are not one transaction, so a sync
+    /// that acquires a lease between them is not refused: its head is
+    /// deleted under it, and the `advance` at the end of its page fails the
+    /// compare-and-swap (the head it read is gone), so that sync ends in
+    /// error rather than writing onto an erased consent. The window is the
+    /// duration of the three scans. What can then remain is what that sync
+    /// wrote after the corresponding namespace was scanned — snapshots and
+    /// tree states, both TTL-bounded; the deletion of the consent record
+    /// itself is not undone. A caller that must close the window entirely
+    /// has to stop the syncs first (revoke the consent and wait out
+    /// `sync_lease_secs`).
     fn erase_consent<'a>(
         &'a self,
         consent_id: &'a str,
