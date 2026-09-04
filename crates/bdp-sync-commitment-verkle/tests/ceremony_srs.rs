@@ -21,7 +21,8 @@ const CEREMONY_HEAD: &[u8] = include_bytes!("../data/ethereum_kzg_4096_head.json
 
 /// `srs_digest` of the ceremony setup as this crate derives it. Verifiers
 /// pin this value (`accepted_srs_digests`); see the ops guide §7.
-const CEREMONY_SRS_DIGEST: &str = "21395a905fe4ee9f089b2330d5198e159e436164452f64be195d93f80468ff47";
+const CEREMONY_SRS_DIGEST: &str =
+    "21395a905fe4ee9f089b2330d5198e159e436164452f64be195d93f80468ff47";
 
 type Tree = VerkleTree<Fr, KzgVectorCommitment<ark_bls12_381::Bls12_381>>;
 

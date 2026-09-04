@@ -357,6 +357,13 @@ fn parse_after(after: Option<String>) -> Option<(u64, Vec<u8>)> {
         eprintln!("--after: the root must be hex");
         std::process::exit(2);
     });
+    if root.len() != 48 {
+        eprintln!(
+            "--after: the root must be a 48-byte compressed commitment (got {} bytes)",
+            root.len()
+        );
+        std::process::exit(2);
+    }
     Some((seq, root))
 }
 
@@ -1572,6 +1579,19 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 eprintln!("  SRS disclosed:  none (manifest not disclosed)");
                 eprintln!("  Proofs:         not checked");
             }
+        }
+    } else {
+        // RFC-0012: a stream that ends without a SyncCommitment carries
+        // nothing a consumer can check continuity or policy against. Under
+        // --after (the caller expects a successor) or --require-production
+        // that is a rejection, not a pass.
+        if after_head.is_some() || require_production {
+            eprintln!();
+            eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
+            eprintln!(
+                "  Root:           none (the stream ended without a SyncCommitment) \u{2717}"
+            );
+            source_policy_failed = true;
         }
     }
 

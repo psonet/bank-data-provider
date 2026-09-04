@@ -755,9 +755,20 @@ the same account at once. A client that hits a live lease gets
 ABORTED: a sync of consent … account … is in progress; retry in 118s
 ```
 
-and retries. Only a crashed sync leaves a lease behind; it is taken over
-after `commitment.sync_lease_secs` (default 120). Distinct accounts never
-wait for each other, and nothing serializes across consents.
+and retries. A sync that ends early — the instance crashed, or the client
+abandoned the stream — leaves its lease behind; it is taken over after
+`commitment.sync_lease_secs` (default 120). While a sync streams, it
+renews the lease page by page, so a slow reader holds its account for the
+whole stream. Distinct accounts never wait for each other, and nothing
+serializes across consents.
+
+A lease whose `expires_at` lies more than `sync_lease_secs` ahead of the
+reader's clock is treated as stale (no instance of the deployment grants
+a longer one), so a guest whose clock ran ahead cannot lock an account
+for everyone. If an account is nevertheless stuck behind a lease, delete
+its `sync_heads` row (`<consent_id>:<account_id>`; the next sync
+re-creates it at the same `sequence`, which the stream then reports as
+a fresh head — consumers holding a newer root see the fork).
 
 ### 8.2 What consumers see
 
@@ -790,9 +801,10 @@ FAILED_PRECONDITION: sync head of consent … regressed: this enclave advanced i
 and the instance's heartbeat (8.4) quarantines it as soon as it notices
 its own record is gone. The rule is the design's (§7.6): a restored-behind
 instance stops rather than re-emitting successors of roots that already
-have them. To recover, restart the instances after the restore; a fresh
-process has no memory of the higher sequence and continues from the
-restored heads. Consumers holding a newer `(sequence, root)` than the
+have them. To recover, restart **every** instance after the restore; a
+fresh process has no memory of the higher sequence and continues from
+the restored heads, while one that was not restarted keeps refusing every
+account it had advanced past the restored head, for as long as it runs. Consumers holding a newer `(sequence, root)` than the
 restored deployment will reject its next commitment as not following
 theirs; that is the intended signal that a rollback happened.
 
@@ -813,6 +825,22 @@ quarantined …`, keeps its identity, and keeps serving its key to peers.
 Stop one of the two (the older one, if you can tell) and restart the
 other; a restart draws a new instance id. `tee.heartbeat_secs = 0`
 disables the check for a single-instance development setup.
+
+### 8.5 What the mechanism relies on
+
+- **Guest and store restored separately.** The heartbeat and the
+  in-process sequence mark catch a store rolled back under a running
+  guest and a guest cloned against a live store. A *consistent* snapshot
+  of guest and store restored together is invisible to both: the guest's
+  record and its mark were restored with it. Consumers still see the
+  fork (8.2); the deployment does not. The design calls this the bounded
+  residual (§7.6).
+- **Clocks.** `expires_at` is compared across instances, so their clocks
+  must agree to within `sync_lease_secs`. Under SNP the host controls
+  guest time; the stale-lease rule above bounds what a skewed clock can
+  do, it does not remove the dependency.
+- **Restarts after a restore.** Every instance must restart (8.3); one
+  forgotten instance stays broken for the accounts it had advanced.
 
 ---
 
