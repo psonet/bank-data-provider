@@ -62,7 +62,7 @@ pub use registration::{
     RegistrationVerificationError,
 };
 pub use registry::{
-    AttesterEntry, BinaryEntry, MeasurementEntry, RegistryError, VerifierRegistry,
+    AttesterEntry, BinaryEntry, CommitteeEntry, MeasurementEntry, RegistryError, VerifierRegistry,
     REGISTRY_SCHEMA_VERSION,
 };
 pub use signature::{

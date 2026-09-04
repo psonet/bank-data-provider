@@ -181,6 +181,9 @@ pub enum SourceViolation {
     /// No deduplication committee is pinned: the deployment cannot seal
     /// batches (RFC-0015).
     NoCommittee,
+    /// The pinned committee is not one this verifier trusts: the pin does
+    /// not equal any committee in its registry (RFC-0015).
+    UnknownCommittee { actual: [u8; 32] },
 }
 
 impl fmt::Display for SourceViolation {
@@ -209,6 +212,11 @@ impl fmt::Display for SourceViolation {
                 write!(f, "SRS digest {} is not accepted", hex::encode(actual))
             }
             Self::NoCommittee => f.write_str("no deduplication committee is pinned"),
+            Self::UnknownCommittee { actual } => write!(
+                f,
+                "committee pin {} is not a committee this verifier trusts",
+                hex::encode(actual)
+            ),
         }
     }
 }
@@ -218,7 +226,11 @@ impl fmt::Display for SourceViolation {
 /// [`SourcePolicy::production`] encodes the design's real-value rule:
 /// `provider ≠ mock ∧ build_profile = release ∧ effective_base_url =
 /// registered production host ∧ provider_environment = production ∧
-/// ¬sealing_key_is_zero`. Consumers may build their own.
+/// ¬sealing_key_is_zero`, plus a deduplication committee the verifier
+/// trusts (RFC-0015). It is returned with an empty
+/// [`accepted_committees`](Self::accepted_committees), which accepts no
+/// stream: fill it from a verifier registry, as
+/// `VerifierRegistry::source_policy` does. Consumers may build their own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourcePolicy {
     /// Reject `provider == "mock"`.
@@ -240,6 +252,12 @@ pub struct SourcePolicy {
     pub accepted_srs_digests: Vec<[u8; 32]>,
     /// Require a deduplication committee to be pinned (RFC-0015).
     pub require_committee: bool,
+    /// The committee pins this verifier accepts: `SHA-256` over each
+    /// trusted committee's id, tag and epoch keys, recomputed from the
+    /// verifier registry (`VerifierRegistry::committee_pins`). Consulted
+    /// only when `require_committee`, and then an empty list accepts
+    /// nothing: a verifier that demands a committee must say which one.
+    pub accepted_committees: Vec<[u8; 32]>,
 }
 
 impl SourcePolicy {
@@ -255,6 +273,7 @@ impl SourcePolicy {
             forbid_dev_srs: false,
             accepted_srs_digests: Vec::new(),
             require_committee: false,
+            accepted_committees: Vec::new(),
         }
     }
 
@@ -293,6 +312,7 @@ impl SourcePolicy {
             forbid_dev_srs: true,
             accepted_srs_digests: Vec::new(),
             require_committee: true,
+            accepted_committees: Vec::new(),
         }
     }
 
@@ -353,8 +373,17 @@ impl SourcePolicy {
             });
         }
 
-        if self.require_committee && *m.fs_committee == [0u8; 32] {
-            violations.push(SourceViolation::NoCommittee);
+        if self.require_committee {
+            if *m.fs_committee == [0u8; 32] {
+                violations.push(SourceViolation::NoCommittee);
+            } else if !self.accepted_committees.contains(m.fs_committee) {
+                // The pin is the deployment's statement of which committee
+                // it seals against; a verifier that cannot match it to a
+                // committee of its own has learnt nothing from it.
+                violations.push(SourceViolation::UnknownCommittee {
+                    actual: *m.fs_committee,
+                });
+            }
         }
 
         if violations.is_empty() {
@@ -372,6 +401,16 @@ mod tests {
     const PEERS: &[Vec<u8>] = &[];
     const SRS: &[u8; 32] = &[0xD1; 32];
     const FS: &[u8; 32] = &[0xF1; 32];
+
+    /// The production policy of a verifier whose registry names the
+    /// committee these manifests pin (RFC-0015); `SourcePolicy::production`
+    /// on its own trusts no committee.
+    fn production() -> SourcePolicy {
+        SourcePolicy {
+            accepted_committees: vec![*FS],
+            ..SourcePolicy::production()
+        }
+    }
 
     fn teller_prod() -> ManifestFields<'static> {
         ManifestFields {
@@ -456,14 +495,12 @@ mod tests {
 
     #[test]
     fn test_production_policy_accepts_release_production_teller() {
-        assert_eq!(SourcePolicy::production().evaluate(&teller_prod()), Ok(()));
+        assert_eq!(production().evaluate(&teller_prod()), Ok(()));
     }
 
     #[test]
     fn test_production_policy_rejects_mock_for_every_reason_it_has() {
-        let violations = SourcePolicy::production()
-            .evaluate(&mock())
-            .expect_err("mock must fail");
+        let violations = production().evaluate(&mock()).expect_err("mock must fail");
         assert!(violations.contains(&SourceViolation::MockProvider));
         assert!(violations.contains(&SourceViolation::ZeroSealingKey));
         assert!(!violations
@@ -473,7 +510,7 @@ mod tests {
 
     #[test]
     fn test_production_policy_rejects_each_sandbox_tell() {
-        let policy = SourcePolicy::production();
+        let policy = production();
 
         let devmode = ManifestFields {
             build_profile: "devmode",
@@ -523,7 +560,7 @@ mod tests {
 
     #[test]
     fn test_production_policy_yapily_requires_checksum_fix_off() {
-        let policy = SourcePolicy::production();
+        let policy = production();
         let yapily = ManifestFields {
             provider: "yapily",
             effective_base_url: "https://api.yapily.com",
@@ -542,7 +579,7 @@ mod tests {
 
     #[test]
     fn test_production_policy_plaid_is_judged_by_base_url() {
-        let policy = SourcePolicy::production();
+        let policy = production();
         let plaid = ManifestFields {
             provider: "plaid",
             effective_base_url: "https://production.plaid.com",
@@ -561,7 +598,7 @@ mod tests {
     #[test]
     fn test_production_policy_rejects_dev_srs_and_unlisted_srs() {
         let dev = bdp_sync_commitment_verkle::dev_srs_digest();
-        let policy = SourcePolicy::production();
+        let policy = production();
         let on_dev = ManifestFields {
             srs_digest: &dev,
             ..teller_prod()
@@ -570,7 +607,7 @@ mod tests {
             policy.evaluate(&on_dev),
             Err(vec![SourceViolation::DevelopmentSrs])
         );
-        let mut pinned = SourcePolicy::production();
+        let mut pinned = production();
         pinned.accepted_srs_digests = vec![[0xEE; 32]];
         assert!(matches!(
             pinned.evaluate(&teller_prod()).unwrap_err()[..],
@@ -581,8 +618,8 @@ mod tests {
     }
 
     #[test]
-    fn test_production_policy_requires_a_committee() {
-        let policy = SourcePolicy::production();
+    fn test_production_policy_requires_a_committee_it_trusts() {
+        let policy = production();
         let none = ManifestFields {
             fs_committee: &[0u8; 32],
             ..teller_prod()
@@ -592,6 +629,27 @@ mod tests {
             Err(vec![SourceViolation::NoCommittee])
         );
         assert_eq!(SourcePolicy::permissive().evaluate(&none), Ok(()));
+
+        // A pin the verifier cannot match to a committee of its own is not
+        // evidence of anything, whether or not it is well formed.
+        let other = [0xF2; 32];
+        let unknown = ManifestFields {
+            fs_committee: &other,
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&unknown),
+            Err(vec![SourceViolation::UnknownCommittee { actual: other }])
+        );
+        assert_eq!(SourcePolicy::permissive().evaluate(&unknown), Ok(()));
+
+        // The bare production policy names no committee, so it accepts
+        // none: the list comes from the verifier's registry.
+        assert_eq!(
+            SourcePolicy::production().evaluate(&teller_prod()),
+            Err(vec![SourceViolation::UnknownCommittee { actual: *FS }])
+        );
+        assert_eq!(policy.evaluate(&teller_prod()), Ok(()));
     }
 
     #[test]

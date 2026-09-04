@@ -518,8 +518,9 @@ design §10.2.
 ### 5.1 The verifier registry
 
 The policy inputs of the steps above (trusted attesters, accepted
-measurements, TCB floors, accepted SRS digests, the production switch)
-are one reviewed JSON document rather than a set of flags (RFC-0013):
+measurements, TCB floors, accepted SRS digests, the deduplication
+committees, the production switch) are one reviewed JSON document rather
+than a set of flags (RFC-0013):
 
 ```json
 {
@@ -528,9 +529,25 @@ are one reviewed JSON document rather than a set of flags (RFC-0013):
   "attesters":    [ { "address": "0x5e4a…", "label": "Acme Bank Operations" } ],
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
-  "srs_digests":  [ "61c0…" ]
+  "srs_digests":  [ "61c0…" ],
+  "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
+  "fs_committees": [
+    { "id": "psonet-fs-mainnet",
+      "handle_dst": "BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_",
+      "group_keys": { "1": "8f2c…" } }
+  ]
 }
 ```
+
+| Field | What it decides |
+|-------|-----------------|
+| `require_production` | Apply the production attestation and source policies (same as `--require-production`). |
+| `attesters` | Whose registration of an enclave key is accepted (section 4.4). |
+| `measurements` | Which launch measurements are accepted; 48 bytes for SNP, 32 for the local profile. |
+| `tcb_floors` | Minimum version per TCB component (`bootloader`, `tee`, `snp`, `microcode`). |
+| `srs_digests` | Which KZG SRS the proofs may be made under (section 7). |
+| `binaries` | Release binary digests; informational (section 2.4). |
+| `fs_committees` | Which deduplication committees are trusted (RFC-0015): the `id` and `handle_dst` are what the deployment configures, `group_keys` its threshold key (96 bytes, hex) per signing epoch. The verifier hashes the three exactly as the enclave does and compares the result with the manifest's `fs_committee`, so it learns **which** committee a deployment seals against; the keys then verify `settle_sig`. Under `require_production` a stream whose pin matches no entry here is rejected (`committee pin … is not a committee this verifier trusts`), so a production registry must name its committee. |
 
 `cli transaction load … --registry policy.json --registry
 attestation-registry-v1.4.0.json` merges the files (lists union, floors
@@ -946,21 +963,38 @@ mismatch is a startup failure.
 
 ### 9.2 What a verifier does
 
-Consumers and the CLI verify every seal under the stream's enclave key
-with the committee key from the verifier registry (`fs_group_keys` by
-epoch, RFC-0013), the manifest digest they recompute, and the commitment's
-root and sequence:
+First it decides **which committee** the deployment sealed against. The
+manifest discloses `fs_committee`, and the verifier recomputes that hash
+from each `fs_committees` entry of its registry (section 5.1) — the id,
+the tag and the epoch keys, in the enclave's byte order. The manifest
+block names the match:
+
+```text
+    committee:      psonet-fs-mainnet (pin 3f9a1c…)
+```
+
+or says `pin 3f9a1c… is not in the registry (fs_committees)`, which under
+`--require-production` rejects the stream: an unrecognised pin is not
+evidence of anything.
+
+Every seal is then verified under the stream's enclave key with the key
+that committee holds for the seal's `fs_epoch`, the manifest digest the
+verifier recomputes, and the commitment's root and sequence:
 
 ```text
   Seals:          2/2 verified under the enclave key ✓
 ```
 
-`epoch N not in the registry (fs_group_keys): not verifiable` means the
-registry lacks that epoch's key; with `--require-production` that is a
-rejection. L2 verifies the same signature with the committee key from its
-own registry and the `rm_digest` of the registration the submitter names,
-spends `context` and `seal_id` once, and checks the posting window; the
-transaction itself is signed with the attester key.
+`no key for epoch N in the pinned committee (registry fs_committees)`
+means the trusted committee has no key for that epoch; the seal is
+counted as not verifiable, and with `--require-production` that is a
+rejection. Keys from another committee are never tried: the enclave bound
+the key it verified the handle against into `settle_sig`, so a seal
+"verified" with a key the deployment never pinned would say nothing about
+deduplication. L2 verifies the same signature with the committee key from
+its own registry and the `rm_digest` of the registration the submitter
+names, spends `context` and `seal_id` once, and checks the posting window;
+the transaction itself is signed with the attester key.
 
 ### 9.3 Until the committee serves seals
 

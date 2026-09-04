@@ -1750,6 +1750,25 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             source_policy.accepted_srs_digests = registry
                 .srs_digest_bytes()
                 .expect("registry validated on load");
+            source_policy.accepted_committees = registry
+                .committee_pins()
+                .expect("registry validated on load");
+            // RFC-0015: the pin says which committee this deployment seals
+            // against; a verifier that knows the committee can say so by
+            // name, and one that does not says that instead.
+            if m.fs_committee != [0u8; 32] {
+                match registry.committee_by_pin(&m.fs_committee) {
+                    Some(c) => eprintln!(
+                        "    committee:      {} (pin {})",
+                        c.id,
+                        hex::encode(&m.fs_committee[..8])
+                    ),
+                    None => eprintln!(
+                        "    committee:      pin {} is not in the registry (fs_committees)",
+                        hex::encode(&m.fs_committee[..8])
+                    ),
+                }
+            }
             match source_policy.evaluate(&fields) {
                 Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),
                 Ok(()) => {
@@ -1942,10 +1961,13 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     );
                     continue;
                 };
-                let Some(group_key) = registry.fs_group_key(seal.fs_epoch) else {
+                // The key comes from the committee the manifest pins, not
+                // from any committee that happens to have this epoch.
+                let pinned = runtime_manifest.as_ref().map(|m| &m.fs_committee);
+                let Some(group_key) = registry.committee_group_key(pinned, seal.fs_epoch) else {
                     unverifiable += 1;
                     eprintln!(
-                        "  Seal #{}:        epoch {} not in the registry (fs_group_keys): not verifiable",
+                        "  Seal #{}:        no key for epoch {} in the pinned committee (registry fs_committees): not verifiable",
                         i + 1,
                         seal.fs_epoch
                     );

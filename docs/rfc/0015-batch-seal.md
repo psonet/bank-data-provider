@@ -139,11 +139,24 @@ never depended on the handle and remain the structural guard against
 double settlement and forks. The contract does no pairing.
 
 The committee key the enclave verifies against is **pinned in the runtime
-manifest** (`fs_committee`: the committee's registry identity, from which
-epoch keys are resolved), so it is attested, disclosed on every stream and
-bound into the registration through `rm_digest`. The binding into
-`settle_sig` makes a swapped committee detectable; the pin makes the
-enclave refuse to work with one it was not registered against.
+manifest**: `fs_committee = SHA-256("bdp-fs-committee-v1" ‖ lp(id) ‖
+lp(dst) ‖ [u32le(epoch) ‖ lp(key)]*)` over the committee's identity, its
+hash-to-curve tag and its key per signing epoch. It is attested, disclosed
+on every stream and bound into the registration through `rm_digest`.
+
+The pin is **recomputable, not opaque**. A verifier's registry names the
+committees it trusts (`fs_committees: [{ id, handle_dst, group_keys }]`,
+RFC-0013) and hashes each one the same way; a stream therefore tells it
+*which* committee this deployment seals against, by name, and not merely
+that some committee was pinned. Under the production source policy a pin
+that matches no committee in the registry is a violation
+(`UnknownCommittee`), alongside the absence of a pin (`NoCommittee`); the
+permissive policy checks neither. The same match then selects the
+`fs_group_key` for a seal's `fs_epoch`: keys from another committee are
+never tried, because the enclave bound the key it verified the handle
+against into `settle_sig`. The binding into `settle_sig` makes a swapped
+committee detectable; the pin makes the enclave refuse to work with one it
+was not registered against.
 
 ### Where the numbers come from
 
@@ -179,7 +192,7 @@ Three stacked pull requests on RFC-0014's stack (PR #97).
 
 - `BatchSeal` aligned; `SettlementPayload` and tag `0x12` in
   `bdp-sync-prover`; `verify_settlement_signature` and `SettlementFields`
-  in `bdp-sync-validator`; `fs_group_keys` in the verifier registry; the
+  in `bdp-sync-validator`; `fs_committees` in the verifier registry; the
   prover signs seals handed to it by a `SealSource` (none in production
   yet); the CLI verifies every seal on a stream.
 - **Milestone**: a seal signed by the local enclave verifies under the
