@@ -2008,18 +2008,19 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             let mut verified = 0usize;
             let mut unverifiable = 0usize;
             for (i, seal) in disclosed_seals.iter().enumerate() {
-                let Some(rm) = rm_digest.as_ref() else {
+                // A seal is signed over the manifest digest and verified
+                // with the key of the committee the manifest pins, so a
+                // stream that disclosed no manifest has neither: nothing
+                // to check it with, and no committee to check it against.
+                let Some((m, rm)) = runtime_manifest.as_ref().zip(rm_digest.as_ref()) else {
                     unverifiable += 1;
-                    eprintln!(
-                        "  Seal #{}:        manifest not disclosed: not verifiable",
-                        i + 1
-                    );
+                    eprintln!("  Seal #{}:        no manifest, seal not checked", i + 1);
                     continue;
                 };
                 // The key comes from the committee the manifest pins, not
                 // from any committee that happens to have this epoch.
-                let pinned = runtime_manifest.as_ref().map(|m| &m.fs_committee);
-                let Some(group_key) = registry.committee_group_key(pinned, seal.fs_epoch) else {
+                let Some(group_key) = registry.committee_group_key(&m.fs_committee, seal.fs_epoch)
+                else {
                     unverifiable += 1;
                     eprintln!(
                         "  Seal #{}:        no key for epoch {} in the pinned committee (registry fs_committees): not verifiable",

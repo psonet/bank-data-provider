@@ -565,7 +565,7 @@ than a set of flags (RFC-0013):
 | `tcb_floors` | Minimum version per TCB component (`bootloader`, `tee`, `snp`, `microcode`). |
 | `srs_digests` | Which KZG SRS the proofs may be made under (section 7). |
 | `binaries` | Release binary digests; informational (section 2.4). |
-| `fs_committees` | Which deduplication committees are trusted (RFC-0015): the `id` and `handle_dst` are what the deployment configures, `group_keys` its threshold key (96 bytes, hex) per signing epoch. The verifier hashes the three exactly as the enclave does and compares the result with the manifest's `fs_committee`, so it learns **which** committee a deployment seals against; the keys then verify `settle_sig`. Under `require_production` a stream whose pin matches no entry here is rejected (`committee pin … is not a committee this verifier trusts`), so a production registry must name its committee. |
+| `fs_committees` | Which deduplication committees are trusted (RFC-0015): the `id` and `handle_dst` are what the deployment configures, `group_keys` its threshold key (96 bytes, hex) per signing epoch. The verifier hashes the three exactly as the enclave does and compares the result with the manifest's `fs_committee`, so it learns **which** committee a deployment seals against; the keys then verify `settle_sig`. Under `require_production` a stream whose pin matches no entry here is rejected (`committee pin … is not a committee this verifier trusts`), so a production registry must name its committee. Each key is decoded as a compressed BLS12-381 G2 point when the file loads; a mistyped one is refused there, naming the epoch (`group_keys epoch 7 is not a compressed BLS12-381 G2 point`), rather than surfacing later as a failed `settle_sig`. |
 
 `cli transaction load … --registry policy.json --registry
 attestation-registry-v1.4.0.json` merges the files (lists union, floors
@@ -574,8 +574,10 @@ to the result. Library consumers load the same file with
 `VerifierRegistry::load` and derive `attestation_policy()`,
 `source_policy()` and `trusted_attesters()`. A malformed file is refused
 naming the field. `deploy/verifier/registry.example.json` is a template;
-each release publishes its measurements as a registry fragment (section
-2.3).
+its committee key is the BLS12-381 G2 generator, a placeholder no
+committee holds, present only so the template parses — replace it with
+the committee's published key. Each release publishes its measurements as
+a registry fragment (section 2.3).
 
 ### 5.2 Between instances: what a peer checks (RA-TLS)
 
@@ -1075,7 +1077,10 @@ verifier recomputes, and the commitment's root and sequence:
 `no key for epoch N in the pinned committee (registry fs_committees)`
 means the trusted committee has no key for that epoch; the seal is
 counted as not verifiable and the summary line reads
-`1/2 verified under the enclave key ? (1 not verifiable)`. The tick is
+`1/2 verified under the enclave key ? (1 not verifiable)`. A stream that
+disclosed no runtime manifest has no pin to name a committee with and no
+manifest digest to check the signature against, so each of its seals
+reads `no manifest, seal not checked` and counts the same way. The tick is
 only for a stream whose every seal verified, `✗` means one failed, and
 with `--require-production` anything but the tick is a rejection. Keys from another committee are never tried: the enclave bound
 the key it verified the handle against into `settle_sig`, so a seal

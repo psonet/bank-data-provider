@@ -19,7 +19,11 @@
 //! prover hashes into the runtime manifest's `fs_committee` pin, so a
 //! verifier recomputes that pin ([`CommitteeEntry::pin`]) and can tell
 //! *which* committee a deployment seals against instead of only that it
-//! pinned something.
+//! pinned something. Each `group_keys` value must be a compressed
+//! BLS12-381 G2 point, checked when the document loads; the shipped
+//! template `deploy/verifier/registry.example.json` therefore carries the
+//! G2 generator as its placeholder key — a valid point that no committee
+//! uses, and which an operator replaces along with the id.
 //!
 //! Several registries merge (a verifier's own policy plus a release's
 //! published measurements): lists union, floors take the maximum, and
@@ -30,6 +34,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+use ark_bls12_381::G2Affine;
+use ark_serialize::CanonicalDeserialize;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -125,25 +131,55 @@ impl CommitteeEntry {
     ///
     /// # Errors
     ///
-    /// [`RegistryError::InvalidHex`] when a key is not 96 hex-encoded bytes.
+    /// [`RegistryError::InvalidHex`] when a key is not 96 hex-encoded bytes,
+    /// [`RegistryError::InvalidCommittee`] when it is not a compressed
+    /// BLS12-381 G2 point.
     pub fn pin(&self) -> Result<[u8; 32], RegistryError> {
         let mut h = Sha256::new();
         h.update(COMMITTEE_PIN_DOMAIN);
         push_len_prefixed(&mut h, self.id.as_bytes());
         push_len_prefixed(&mut h, self.dst());
         for (epoch, key) in &self.group_keys {
-            let key = decode_hex("fs_committees.group_keys", key, Some(&[GROUP_KEY_LEN]))?;
+            let key = self.decode_group_key(*epoch, key)?;
             h.update(epoch.to_le_bytes());
             push_len_prefixed(&mut h, &key);
         }
         Ok(h.finalize().into())
     }
 
-    /// This committee's key for `epoch`, if it has one.
+    /// This committee's key for `epoch`, if it has a usable one.
     pub fn group_key(&self, epoch: u32) -> Option<Vec<u8>> {
         self.group_keys
             .get(&epoch)
-            .and_then(|k| decode_hex("fs_committees.group_keys", k, Some(&[GROUP_KEY_LEN])).ok())
+            .and_then(|k| self.decode_group_key(epoch, k).ok())
+    }
+
+    /// The bytes of one `group_keys` entry: 96 hex-encoded bytes that
+    /// deserialize as a compressed BLS12-381 G2 point.
+    ///
+    /// The curve check is why a mistyped key is an `InvalidCommittee` at
+    /// load and not a `settle_sig FAILED` in the middle of a stream, where
+    /// it would be indistinguishable from a forged seal: a key that is not
+    /// a point verifies nothing, and the deployment's prover refuses the
+    /// same bytes at boot (AR-2). `deserialize_compressed` is what performs
+    /// the on-curve and prime-order subgroup checks.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::InvalidHex`] when the value is not 96 hex-encoded
+    /// bytes, [`RegistryError::InvalidCommittee`] naming `epoch` when those
+    /// bytes are not a compressed G2 point.
+    fn decode_group_key(&self, epoch: u32, key: &str) -> Result<Vec<u8>, RegistryError> {
+        let bytes = decode_hex("fs_committees.group_keys", key, Some(&[GROUP_KEY_LEN]))?;
+        if let Err(e) = G2Affine::deserialize_compressed(bytes.as_slice()) {
+            return Err(RegistryError::InvalidCommittee {
+                id: self.id.clone(),
+                reason: format!(
+                    "group_keys epoch {epoch} is not a compressed BLS12-381 G2 point: {e}"
+                ),
+            });
+        }
+        Ok(bytes)
     }
 }
 
@@ -336,8 +372,10 @@ impl VerifierRegistry {
     ///
     /// [`RegistryError::InvalidHex`] when a committee key is not 96
     /// hex-encoded bytes, and [`RegistryError::InvalidCommittee`] when a
-    /// committee names no id, no key, or a tag that is not a non-empty
-    /// ASCII string (RFC 9380 forbids an empty one).
+    /// committee names no id, no key, a tag that is not a non-empty ASCII
+    /// string (RFC 9380 forbids an empty one), or a key that is not a
+    /// compressed BLS12-381 G2 point — a key no seal could ever be
+    /// verified with.
     pub fn committee_pins(&self) -> Result<Vec<[u8; 32]>, RegistryError> {
         self.fs_committees
             .iter()
@@ -365,20 +403,19 @@ impl VerifierRegistry {
             .collect()
     }
 
-    /// The committee key to verify a seal's `settle_sig` with.
+    /// The committee key to verify a seal's `settle_sig` with: the key for
+    /// `epoch` of the committee whose recomputed pin equals `pinned`.
     ///
-    /// The rule: when the stream disclosed a runtime manifest, `pinned` is
-    /// its `fs_committee` and **only the committee whose recomputed pin
-    /// equals it** is consulted — a deployment seals against the committee
-    /// it pinned, and a key from any other one would verify a seal the
-    /// enclave never made under it. `None` (no manifest disclosed, which
-    /// only a permissive verifier tolerates) falls back to the first
-    /// committee in the document that has a key for `epoch`.
-    pub fn committee_group_key(&self, pinned: Option<&[u8; 32]>, epoch: u32) -> Option<Vec<u8>> {
-        self.fs_committees
-            .iter()
-            .filter(|c| pinned.is_none_or(|p| c.pin().is_ok_and(|own| own == *p)))
-            .find_map(|c| c.group_key(epoch))
+    /// `pinned` is the stream's `fs_committee` from its runtime manifest,
+    /// and **only** the committee it names is consulted — a deployment
+    /// seals against the committee it pinned, and a key from any other one
+    /// would verify a seal the enclave never made under it. A stream that
+    /// disclosed no manifest has no pin, hence no key here: its seals
+    /// cannot be checked at all, since the manifest digest is one of the
+    /// signed fields.
+    pub fn committee_group_key(&self, pinned: &[u8; 32], epoch: u32) -> Option<Vec<u8>> {
+        self.committee_by_pin(pinned)
+            .and_then(|c| c.group_key(epoch))
     }
 
     /// The committee this registry knows by its manifest pin, if any.
@@ -428,10 +465,25 @@ impl VerifierRegistry {
                 self.binaries.push(b);
             }
         }
-        // By id, whole: merging two key sets for one committee would
-        // produce an entry whose pin matches neither file's committee.
+        // By pin, like every other list here, and whole: merging two key
+        // sets for one committee would produce an entry whose pin matches
+        // neither file's committee. Two entries with the same id and
+        // different key sets are two committees to a verifier — a base
+        // policy plus an updated one during a rotation — and both are
+        // kept, which is the "two entries, two pins" recipe the operations
+        // guide prescribes for verifying historical streams. The id
+        // fallback covers an entry that cannot be pinned at all; loading
+        // refuses those, so it is a safety net, not a path.
         for c in other.fs_committees {
-            if !self.fs_committees.iter().any(|x| x.id == c.id) {
+            let pin = c.pin().ok();
+            let known = self
+                .fs_committees
+                .iter()
+                .any(|x| match (pin, x.pin().ok()) {
+                    (Some(theirs), Some(ours)) => theirs == ours,
+                    _ => x.id == c.id,
+                });
+            if !known {
                 self.fs_committees.push(c);
             }
         }
@@ -584,9 +636,24 @@ mod tests {
         assert!(matches!(err, RegistryError::Json(_)));
     }
 
-    /// 96 hex-encoded bytes: what a compressed BLS12-381 G2 point is.
-    fn group_key(byte: u8) -> String {
-        hex::encode([byte; GROUP_KEY_LEN])
+    /// A committee key as one must be: `n · G2`, compressed, hex — 96
+    /// bytes that decode as a point. `n` picks a distinct key.
+    fn group_key(n: u64) -> String {
+        use ark_ec::{AffineRepr, CurveGroup};
+        use ark_serialize::CanonicalSerialize;
+
+        let point =
+            (ark_bls12_381::G2Affine::generator() * ark_bls12_381::Fr::from(n)).into_affine();
+        let mut bytes = Vec::with_capacity(GROUP_KEY_LEN);
+        point
+            .serialize_compressed(&mut bytes)
+            .expect("a G2 point serializes");
+        hex::encode(bytes)
+    }
+
+    /// The same key as bytes, for the prover side of the pin cross-check.
+    fn group_key_bytes(n: u64) -> Vec<u8> {
+        hex::decode(group_key(n)).expect("the fixture is hex")
     }
 
     fn committees(json: &str) -> VerifierRegistry {
@@ -598,20 +665,19 @@ mod tests {
     fn test_fs_committees_parse_and_merge() {
         let mut reg = committees(&format!(
             r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "7": "{}" }} }} ]"#,
-            group_key(0xAA)
+            group_key(7)
         ));
         let pin = reg.fs_committees[0].pin().expect("a well-formed committee");
-        assert_eq!(reg.committee_group_key(Some(&pin), 7), Some(vec![0xAA; 96]));
-        assert_eq!(reg.committee_group_key(Some(&pin), 8), None);
         assert_eq!(
-            reg.committee_group_key(Some(&[0x11; 32]), 7),
+            reg.committee_group_key(&pin, 7),
+            Some(group_key_bytes(7)),
+            "the pinned committee's key for the seal's epoch"
+        );
+        assert_eq!(reg.committee_group_key(&pin, 8), None);
+        assert_eq!(
+            reg.committee_group_key(&[0x11; 32], 7),
             None,
             "another deployment's committee is not consulted"
-        );
-        assert_eq!(
-            reg.committee_group_key(None, 7),
-            Some(vec![0xAA; 96]),
-            "with no pin to match, any trusted committee's key is offered"
         );
         assert_eq!(
             reg.committee_by_pin(&pin).map(|c| c.id.as_str()),
@@ -619,21 +685,76 @@ mod tests {
         );
         assert!(reg.committee_by_pin(&[0x11; 32]).is_none());
 
-        // A committee already known by id is not merged into: two key sets
-        // under one id would pin to neither.
+        // The same committee twice is one entry; a second committee is a
+        // second entry.
         reg.merge(committees(&format!(
             r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "7": "{}" }} }},
                   {{ "id": "psonet-fs-testnet", "group_keys": {{ "8": "{}" }} }} ]"#,
-            group_key(0xFF),
-            group_key(0xCC)
+            group_key(7),
+            group_key(8)
         )));
         assert_eq!(reg.fs_committees.len(), 2);
-        assert_eq!(
-            reg.committee_group_key(Some(&pin), 7),
-            Some(vec![0xAA; 96]),
-            "the first file wins"
-        );
+        assert_eq!(reg.committee_group_key(&pin, 7), Some(group_key_bytes(7)));
         assert_eq!(reg.committee_pins().expect("both pin").len(), 2);
+    }
+
+    #[test]
+    fn test_merge_keeps_both_key_sets_of_one_committee() {
+        // Ops section 9.3: during a rotation a verifier of historical
+        // streams trusts the retired key set and the new one — two
+        // entries, two pins — and the two may arrive in two files (a base
+        // policy plus an updated one). Dedup is by pin, so the id they
+        // share does not swallow the second.
+        let mut reg = committees(&format!(
+            r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "7": "{}" }} }} ]"#,
+            group_key(7)
+        ));
+        let retired = reg.fs_committees[0].pin().expect("a well-formed committee");
+        reg.merge(committees(&format!(
+            r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "8": "{}" }} }} ]"#,
+            group_key(8)
+        )));
+        assert_eq!(reg.fs_committees.len(), 2, "both key sets are trusted");
+        let current = reg.fs_committees[1].pin().expect("a well-formed committee");
+        assert_ne!(retired, current, "a different key set is a different pin");
+        assert_eq!(
+            reg.committee_group_key(&retired, 7),
+            Some(group_key_bytes(7))
+        );
+        assert_eq!(
+            reg.committee_group_key(&current, 8),
+            Some(group_key_bytes(8))
+        );
+        assert_eq!(
+            reg.committee_group_key(&retired, 8),
+            None,
+            "each pin answers only for its own key set"
+        );
+    }
+
+    #[test]
+    fn test_a_committee_key_that_is_not_a_g2_point_is_refused() {
+        // 96 bytes of hex is not enough: a key that is not a point on the
+        // curve (or not in the prime-order subgroup) verifies no seal, so
+        // it is refused at load, naming the epoch — not at the first seal,
+        // where it would read as a forged `settle_sig`.
+        for key in [
+            hex::encode([0u8; GROUP_KEY_LEN]),
+            hex::encode([0xAAu8; GROUP_KEY_LEN]),
+        ] {
+            let err = VerifierRegistry::from_json(&format!(
+                r#"{{ "fs_committees": [ {{ "id": "c", "group_keys": {{ "7": "{key}" }} }} ] }}"#
+            ))
+            .expect_err("96 bytes that are not a compressed G2 point");
+            assert!(
+                matches!(
+                    &err,
+                    RegistryError::InvalidCommittee { id, reason }
+                        if id == "c" && reason.contains("epoch 7") && reason.contains("G2 point")
+                ),
+                "{err}"
+            );
+        }
     }
 
     #[test]
@@ -679,13 +800,11 @@ mod tests {
         let entry = CommitteeEntry {
             id: "psonet-fs-mainnet".to_string(),
             handle_dst: None,
-            group_keys: [(1, group_key(0x8F)), (2, group_key(0x2C))]
-                .into_iter()
-                .collect(),
+            group_keys: [(1, group_key(1)), (2, group_key(2))].into_iter().collect(),
         };
         let theirs = CommitteeKeys::new(
             entry.id.clone(),
-            [(1, vec![0x8F; 96]), (2, vec![0x2C; 96])]
+            [(1, group_key_bytes(1)), (2, group_key_bytes(2))]
                 .into_iter()
                 .collect(),
             None,
@@ -700,7 +819,7 @@ mod tests {
         };
         let theirs_tagged = CommitteeKeys::new(
             tagged.id.clone(),
-            [(1, vec![0x8F; 96]), (2, vec![0x2C; 96])]
+            [(1, group_key_bytes(1)), (2, group_key_bytes(2))]
                 .into_iter()
                 .collect(),
             Some(b"BDP-FS-HANDLE-V9".to_vec()),
@@ -721,7 +840,7 @@ mod tests {
     fn test_the_source_policy_carries_the_committee_pins() {
         let reg = committees(&format!(
             r#"[ {{ "id": "psonet-fs-mainnet", "group_keys": {{ "1": "{}" }} }} ]"#,
-            group_key(0xAA)
+            group_key(1)
         ));
         assert_eq!(
             reg.source_policy()
@@ -734,7 +853,9 @@ mod tests {
     #[test]
     fn test_the_shipped_template_parses() {
         // `deploy/verifier/registry.example.json` is what an operator copies;
-        // a template that does not parse is worse than none.
+        // a template that does not parse is worse than none. Its committee
+        // key is the G2 generator, the placeholder that lets the template
+        // parse now that keys are decoded as points; no committee holds it.
         let reg = VerifierRegistry::load(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../deploy/verifier/registry.example.json"
@@ -742,6 +863,11 @@ mod tests {
         .expect("the shipped template is a valid registry");
         assert!(reg.require_production);
         assert_eq!(reg.committee_pins().expect("its committee pins").len(), 1);
+        assert_eq!(
+            reg.fs_committees[0].group_key(1),
+            Some(group_key_bytes(1)),
+            "the template's placeholder key is the G2 generator"
+        );
     }
 
     #[test]
