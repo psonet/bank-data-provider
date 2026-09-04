@@ -4,7 +4,7 @@
 # SHA-256 of every release binary.
 #
 #   scripts/measure-release.sh --cli target/release/cli --version 1.4.0 \
-#       --reference deploy/snp/reference-guest.json --ovmf /usr/share/OVMF/OVMF.amdsev.fd \
+#       --reference deploy/snp/reference-guest.json --ovmf /usr/share/ovmf/OVMF.amdsev.fd \
 #       [--dist dist/nondev] --out attestation-registry-1.4.0.json
 #
 # Needs jq. The OVMF file is the one the reference profile names; its
