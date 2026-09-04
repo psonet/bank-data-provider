@@ -305,6 +305,12 @@ impl EnvelopeKeyring {
 // ── EnvelopeKvStore ──────────────────────────────────────────────────────
 
 /// The `tee.store_envelope` settings.
+///
+/// `Default` is the sealed posture (`enabled = true`, pre-envelope
+/// plaintext still readable): a deployment that never configures the
+/// section seals its consent records. Whether the envelope is on is
+/// **not** disclosed in the runtime manifest (RFC-0010); verifiers cannot
+/// tell a sealed store from a plaintext one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvelopeConfig {
     /// Seal writes and open sealed reads. Off: plaintext writes, and a
@@ -324,6 +330,11 @@ impl Default for EnvelopeConfig {
 }
 
 /// A [`KvStore`] whose values are sealed at rest.
+///
+/// Only values are sealed: keys (the lookup identifiers) stay plaintext in
+/// the backend, and `delete` is a pass-through to the inner store. The
+/// AAD binds the namespace name given to [`EnvelopeKvStore::new`], so a
+/// record moved to another namespace does not open.
 pub struct EnvelopeKvStore<S> {
     inner: S,
     namespace: Vec<u8>,

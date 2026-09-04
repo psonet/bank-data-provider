@@ -666,19 +666,38 @@ Then pin it:
 ```hocon
 commitment {
   srs {
-    source = "s3://…/trusted_setup_4096.json"   # or file:///etc/bdp/…, or the GitHub URL
+    source = "file:///etc/bdp/trusted_setup_4096.json"   # or a bare path, or an http(s) URL
     format = "ethereum-kzg-json"
     sha256 = "f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f"
   }
 }
 ```
 
-At startup the binary fetches the bytes, checks the pin (`SRS pin
-mismatch` is a startup failure), checks `e(τ·G₁, G₂) = e(G₁, τ·G₂)`,
-derives the tree's Lagrange basis and logs
-`KZG SRS installed from pinned source` with the `srs_digest`. Leaving the section out keeps the
-embedded development SRS and logs a warning; the mock provider runs that
-way. (The Aztec Ignition transcript is over BN254, not the production
+At startup the binary fetches the bytes (`file://`, a bare path or
+`http(s)://`; one attempt, no size cap — the pin is checked before
+anything is parsed), checks the pin (`SRS pin mismatch` is a startup
+failure), checks that the setup is built on the standard generators and
+that `e(τ·G₁, G₂) = e(G₁, τ·G₂)`, derives the tree's Lagrange basis and
+logs `KZG SRS installed from pinned source` with the `srs_digest`. The
+generator check matters: the RFC-0011 extension offset `H` is hashed to
+the curve independently of the setup, and its nothing-up-my-sleeve
+property assumes the basis is built on `G₁`; a setup on `s·G₁` for a
+known `s` would pass the pairing check and make `H` a known polynomial.
+Leaving the section out keeps the embedded development SRS and logs a
+warning; the mock provider runs that way.
+
+The `srs_digest` covers the canonical bytes **including the Lagrange
+basis this release derives** from the ceremony's monomial points, so it
+identifies the setup *as this code uses it*: the Ethereum ceremony
+setup's digest is
+
+```text
+21395a905fe4ee9f089b2330d5198e159e436164452f64be195d93f80468ff47
+```
+
+(pinned by `crates/bdp-sync-commitment-verkle/tests/ceremony_srs.rs`,
+which fails if the derivation changes). This is the value to put in
+`accepted_srs_digests` and to compare with `SRS disclosed`. (The Aztec Ignition transcript is over BN254, not the production
 curve; it is not usable here.)
 
 ### 7.2 Verifying proofs with the CLI
@@ -696,8 +715,8 @@ cli transaction load … \
   Root:           8f…
   Prev root:      a3…
   Transactions:   42
-  SRS loaded:     61c0…
-  SRS disclosed:  61c0… (matches) ✓
+  SRS loaded:     2139…
+  SRS disclosed:  2139… (matches) ✓
   Proofs:         42/42 verified against the root ✓
 ```
 

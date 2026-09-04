@@ -363,6 +363,14 @@ fn parse_after(after: Option<String>) -> Option<(u64, Vec<u8>)> {
 /// Build the SRS spec from the CLI flags.
 fn srs_spec(srs: Option<String>, srs_format: &str, srs_sha256: Option<String>) -> SrsSpec {
     let Some(source) = srs else {
+        if srs_sha256.is_some() {
+            eprintln!("--srs-sha256 given without --srs: nothing to pin");
+            std::process::exit(2);
+        }
+        if srs_format != "ethereum-kzg-json" {
+            eprintln!("--srs-format given without --srs: nothing to parse");
+            std::process::exit(2);
+        }
         return SrsSpec::default();
     };
     let format = match srs_format {
