@@ -80,10 +80,15 @@ version 3: family 0x19 model 0x00–0x0F Milan, 0x10–0x1F Genoa; family
 `product`. The fetched chain goes through the same verification as a
 provisioned one (RFC-0008: ARK pinned to AMD's roots, VCEK → ASK → ARK,
 report signature) before the enclave starts, so a wrong or hostile KDS
-answer is a startup failure, not a weaker identity. The fetch runs on a
-plain thread outside the async runtime, with a bounded timeout, and is
-logged with the product and TCB it asked for. A host that does provision
-the table never contacts the KDS.
+answer is a startup failure, not a weaker identity. A host-provisioned
+table is verified at boot by exactly the same code, on the same roots: it
+is host-controlled material too, and a stale-TCB VCEK, another chip's
+certificate or a chain to a non-AMD root would otherwise boot a prover
+every verifier rejects. Whichever way the chain arrived, a failure names
+which one it was (`SnpError::UnverifiedChain`). The fetch runs on a plain
+thread outside the async runtime, with a bounded timeout, and is logged
+with the product and TCB it asked for. A host that does provision the
+table never contacts the KDS.
 
 ### Verifier registry (Stage 2)
 
@@ -148,7 +153,8 @@ Three stacked pull requests on RFC-0012's stack (PR #90).
 
 - `bdp-sync-prover-snp::kds`: URL construction, product inference, PEM
   chain splitting, a report-source wrapper that completes an incomplete
-  chain **and verifies it to AMD's roots before the enclave starts**
+  chain and **verifies the chain — provisioned or fetched — to AMD's
+  roots before the enclave starts**
   (`verify_snp_report`, the same check every consumer runs); retries with
   backoff on 429 / 5xx / connection errors, honouring `Retry-After`;
   `https://` required unless `allow_insecure_base_url`; `tee.snp.kds`
@@ -156,8 +162,9 @@ Three stacked pull requests on RFC-0012's stack (PR #90).
 - **Milestone**: against a local stand-in KDS serving the genuine Milan
   VCEK and AMD's ASK/ARK, a report source that returns no certificate
   table boots an enclave whose chain verifies to AMD's roots; a table
-  that is complete never triggers a fetch; a wrong product, a 404 and a
-  VCEK for another chip fail the boot with the reason.
+  that is complete never triggers a fetch and is verified where it lies;
+  a wrong product, a 404, a VCEK for another chip and a provisioned chain
+  that does not verify fail the boot with the reason.
 
 ### Stage 2 — Verifier registry — *implemented*
 

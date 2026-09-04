@@ -86,7 +86,10 @@ INFO Enclave ready — identity request platform=Local enclave_type=bdp-sync-pro
      enclave_public_key=3f9a…  measurement=8c1e…  rm_digest=b02d…  runtime_manifest=RuntimeManifest { … }
 ```
 
-Keep these three hex values; the attester signs them in section 4.
+Set `tee.identity_request_file` and the same boot writes those values,
+with the attestation document behind them, to a file; that file is what
+the attester signs in section 4. The hex in the log is for eyeballing, not
+for typing into a registration.
 
 5. If `deployment_registration_file` is set it is installed (or startup
    fails); otherwise a warning says the deployment is unregistered.
@@ -162,6 +165,28 @@ Consequences:
 If `platform = "snp"` is set on a host without the device, startup fails
 with `tee.platform = "snp" requires a Linux SEV-SNP guest`.
 
+**Upgrading to this release invalidates every sealed identity cache.**
+The sealing key now mixes the guest's `FAMILY_ID` and `IMAGE_ID` in
+addition to what it mixed before, so a cache written by an earlier build
+cannot be opened by this one on any host: every instance logs the failed
+unseal and falls through to the next source. Plan the upgrade so it
+falls through to **peers**, not to genesis:
+
+1. Upgrade the instances one at a time, leaving at least one member of
+   the old build running and reachable on `peer_listen_address`, with the
+   new build's measurement already in the members' `peer_measurements`.
+2. Each upgraded instance fails to open its cache, receives the key from
+   a peer (`enclave identity received from a deployment member`), and
+   seals a fresh cache under the new key.
+3. If the whole cohort is down and no peer can serve the key, the only
+   way forward is `allow_genesis = true` for one boot — a **new
+   deployment identity**: a new registration, and every existing consent
+   record unreadable because the store key derives from the seed. Do that
+   only for a store you are prepared to lose.
+
+There is no way to open an old cache with this build; `seal_with_measurement
+= false` does not help, the change is in the key derivation itself.
+
 ### 1.4 First check with the CLI
 
 ```sh
@@ -182,6 +207,15 @@ column) and how many `ADDED` changes proved their key absent before.
 Pass `--after <sequence>:<root>` from the previous run to check
 `Continuity`, `--registry <file>` (section 5.1) instead of repeating the
 policy flags, and `--amd-crl <file>` (section 10) for a SEV-SNP stream.
+
+**After upgrading to this release every `--after` check fails once.** The
+Verkle state moved from v2 to v3 (the extension offset changed, RFC-0011),
+so the stored tree of every account is rebuilt on its first read and its
+commitment root changes. The first sync after the upgrade therefore
+reports `does NOT follow` for every account whose `--after SEQ:ROOT` was
+taken before it, once, without anything being wrong. Record the new root
+from that run and continue from it; a `does NOT follow` on any later run
+means what it always meant.
 The exit code is 1 whenever a signature, a proof or the commitment
 signature fails to verify, whatever the flags. Add `--require-production`
 to also gate on the policies (attestation, source, registration, an
@@ -308,11 +342,19 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    # Reuse a published OVMF hash instead of hashing the file's pages:
    cli tee measure --ovmf ./OVMF.fd --ovmf-hash 3a9f… --vcpus 4
 
-   # Feed it straight into a registration or the allow-list:
+   # Feed it into a registration next to the measurement the instance
+   # reports itself (a rolling upgrade under two images, design §9.2):
    M=$(cli tee measure --ovmf ./OVMF.fd --kernel ./vmlinuz --initrd ./initrd.img \
         --cmdline "$CMDLINE" --vcpus 4 2>/dev/null)
-   cli attester sign --key attester.seed --enclave-pk … --rm-digest … --measurement "$M" --out registration.hex
+   cli attester sign --key attester.seed \
+     --identity-request /var/lib/bdp/identity-request.json \
+     --also-measurement "$M" --out registration.hex
    ```
+
+   A registration is always signed from an instance's identity request
+   (section 4.2): the measurement and TCB it certifies are read out of the
+   verified attestation document, never typed. A precomputed digest can
+   only be *added* to that set, with `--also-measurement`.
 
    The result is only as good as the inputs: a different vCPU count, CPU
    model, VMM, OVMF build or command line gives a different digest, and the
@@ -397,6 +439,11 @@ cli attester keygen --out /secure/attester.seed
 #   Attester address: 0x5e4a…  (20 bytes)
 ```
 
+`keygen` refuses to overwrite an existing file (`cli release keygen` too):
+generating over a seed that is still in use would silently retire an
+operator identity. Move the old file away first if that is really what
+you want.
+
 The attester address **is** the operator identity. The seed is the
 organisation's credential (RFC-0015): the BDP loads it to authenticate to
 the fingerprint committee, the submitter to L2, and this CLI to sign
@@ -425,7 +472,17 @@ and manifest digest, debug and migration off, and the CRL when passed; the
 measurement and TCB that go into the registration are read out of the
 verified report, never typed. A local-profile request is self-signed and
 certifies configuration, not hardware: signing it needs `--allow-local`
-and is for development. Pass `--also-measurement <hex>` to accept a second
+and is for development.
+
+What signing deliberately does **not** check, so that a registration is
+not read as a policy decision: it does not require SMT to be off, does
+not apply TCB floors, does not compare the measurement with any
+allow-list or published release fragment, and does not refuse a CRL that
+is past its `nextUpdate` — only debugging and migration must be off (plus
+the CRL, when passed, must not revoke the chain). Certifying "this key
+came out of this measured enclave" is the attester's job; deciding which
+measurements and TCB levels are acceptable is the verifier's, through its
+registry (section 5.1). Pass `--also-measurement <hex>` to accept a second
 measurement during a rolling upgrade (design §9.2). Inspect the result with
 `cli attester show --registration registration.hex`; it decodes the
 payload and checks the signature.
@@ -441,9 +498,9 @@ protection against serving under a stale certificate (threat A7).
 
 With RFC-0009 the SNP enclave key is stable (sealed cache, peers), so the
 same file-based flow applies: boot the first member, sign its identity
-request, install the registration on every member. List every member
-measurement in `--measurement` (repeatable) so one registration covers the
-whole deployment. Only a genesis (no cache, no reachable peer) produces a
+request, install the registration on every member. Add the other members'
+measurements with `--also-measurement` (repeatable) so one registration
+covers the whole deployment. Only a genesis (no cache, no reachable peer) produces a
 key the registration does not certify; the log then says so and the
 process starts unregistered until re-signed. The runtime registration
 endpoint (`GET /tee/identity`, `PUT /tee/registration`) remains a
@@ -1178,8 +1235,9 @@ check the configuration a deployment runs against:
   or from someone's `cli tee measure --json`. A fragment contributes
   nothing but measurements and binaries: it cannot add a signer, an
   attester or a pin.
-  Generate a key with `cli release keygen --out release.seed`; the public
-  key it prints is what verifiers pin, from a channel they trust.
+  Generate a key with `cli release keygen --out release.seed` (it refuses
+  to overwrite an existing file); the public key it prints is what
+  verifiers pin, from a channel they trust.
 - **Withdrawing a release.** A signed fragment cannot be unsigned: it is
   published, and anyone holding a copy can still hand it to a verifier.
   Withdrawal is therefore the verifier's, not the release's — list the
@@ -1309,7 +1367,11 @@ tee {
     allow_genesis         = false                          # peers configured but none answered: refuse (default)
                                                            # or start a NEW deployment identity (true, one boot)
     peer_tcb_floors       { snp = 21, microcode = 209 }    # optional: floors a peer must report
-    amd_crl_file          = "/etc/bdp/amd-milan.crl"       # optional: revocation checked for peers' chains
+    amd_crl_file          = "/etc/bdp/amd-milan.crl"       # optional: revocation checked for peers' chains.
+                                                           # The peer policy is the production one, so a list
+                                                           # past its nextUpdate refuses EVERY joiner: refresh
+                                                           # it on AMD's cadence or leave it unset.
+                                                           # A file that is not a CRL fails at startup.
     kds {                                                  # RFC-0013: when the host provisions no certificate table
       enabled      = true                                  # fetch VCEK → ASK → ARK from AMD's KDS; verified to
                                                            # AMD's roots before the enclave starts
@@ -1379,5 +1441,7 @@ commitment {
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
-| Quarantined | `… QUARANTINED …` (clone, lost record, or store unreachable 10 times) |
+| Quarantined (clone) | `instance record written by another holder of this instance id: a clone or a restored snapshot is running; QUARANTINED (restart one of the two)` |
+| Quarantined (store rolled back) | `instance record is older than this instance last wrote it: the store was restored from a backup; QUARANTINED (restart on the restored store)`; a store that lost the record altogether: `instance record gone: the store was rolled back or replaced; QUARANTINED` |
+| Store unreachable | `instance heartbeat write failed; retrying` (a warning): the heartbeat retries with backoff and quarantines nothing; the next successful compare-and-swap decides |
 | Peer refused a joiner | `key distribution: joiner rejected` (member side), `could not obtain the enclave key from peer` (joiner side) |

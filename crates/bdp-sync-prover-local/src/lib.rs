@@ -114,16 +114,11 @@ pub enum LocalEnclaveError {
     Registration(#[from] RegistrationError),
 }
 
-/// Load the registration named by `tee.deployment_registration_file`, if
-/// any, and install it in `slot` after checking it certifies `enclave`.
-///
-/// Returns the attester address when a registration was installed. A
-/// registration for another key, measurement or manifest is a startup
-/// failure: serving under a stale certificate would be the silent
-/// re-genesis of design threat A7.
 /// Write the enclave's identity request to `tee.identity_request_file`, if
 /// configured, for `cli attester sign --identity-request` (RFC-0008 stage 5
 /// as revised by the stack review: the signer verifies the document).
+///
+/// Returns the path it wrote, or `None` when no file is configured.
 pub fn write_identity_request(
     config: &TeeConfig,
     enclave: &dyn EnclaveOperations,
@@ -139,6 +134,13 @@ pub fn write_identity_request(
     Ok(Some(path.clone()))
 }
 
+/// Load the registration named by `tee.deployment_registration_file`, if
+/// any, and install it in `slot` after checking it certifies `enclave`.
+///
+/// Returns the attester address when a registration was installed. A
+/// registration for another key, measurement or manifest is a startup
+/// failure: serving under a stale certificate would be the silent
+/// re-genesis of design threat A7.
 pub fn install_configured_registration(
     config: &TeeConfig,
     enclave: &dyn EnclaveOperations,
