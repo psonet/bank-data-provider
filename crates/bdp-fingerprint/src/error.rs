@@ -65,6 +65,31 @@ pub enum FingerprintError {
         /// The length actually received.
         len: usize,
     },
+
+    /// A seal proposal did not authenticate as a trusted attester
+    /// (`AttesterRejectedError`): its signature recovered no signer, recovered
+    /// an address other than the one the request declared, or recovered one
+    /// the service does not hold as active.
+    ///
+    /// `reason` is the service's own wording, which names which of those it
+    /// was. It carries no key material and no request bytes — an address is
+    /// public and a signature travelled on the wire, but neither belongs in a
+    /// log line this deployment writes.
+    #[error("fingerprint service rejected the attester: {reason}")]
+    AttesterRejected {
+        /// Why the service refused the identity, in its own terms.
+        reason: String,
+    },
+
+    /// A seal proposal was refused on its merits (`DedupRejectedError`, or a
+    /// response reporting the batch unsealed): the count or the fold does not
+    /// match the claims the service finalized for the context, or the context
+    /// was already sealed under a different attempt.
+    #[error("fingerprint service refused the seal: {reason}")]
+    SealRejected {
+        /// Why the service refused the batch, in its own terms.
+        reason: String,
+    },
 }
 
 impl FingerprintError {
@@ -77,6 +102,8 @@ impl FingerprintError {
             Self::Status { code, .. } => code,
             Self::MissingResult { .. } => "missing_result",
             Self::MalformedFingerprint { .. } => "malformed_fingerprint",
+            Self::AttesterRejected { .. } => "attester_rejected",
+            Self::SealRejected { .. } => "seal_rejected",
         }
     }
 
@@ -120,10 +147,17 @@ impl FingerprintError {
             // A malformed or incomplete response is a bug on one side or the
             // other and will not fix itself. Neither does a TLS configuration
             // the deployment got wrong.
+            //
+            // A refused seal is the service's considered answer about a batch
+            // it holds and this one does not: the same proposal proposed again
+            // is refused again, and the disagreement is resolved by re-reading
+            // the batch, not by waiting.
             Self::TlsSettingsWithoutTls
             | Self::Tls { .. }
             | Self::MissingResult { .. }
-            | Self::MalformedFingerprint { .. } => false,
+            | Self::MalformedFingerprint { .. }
+            | Self::AttesterRejected { .. }
+            | Self::SealRejected { .. } => false,
         }
     }
 }
