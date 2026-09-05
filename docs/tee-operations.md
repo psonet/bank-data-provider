@@ -17,7 +17,7 @@ that applies now.
 | Topic | Built today | Design target still open |
 |---|---|---|
 | Enclave profiles | `local` (software, sealing-key derived) and `snp` (AMD SEV-SNP, in-guest key, one hardware report per boot) | TDX / Nitro profiles |
-| Identity | Ed25519 enclave key, bound with the runtime-manifest digest into the boot report; attester root certifies it (`DeploymentRegistration`). On SNP the key survives restarts (sealed cache) and is shared across instances (RA-TLS key distribution) | L2 registry with lifecycle (`active` / `revoked`) |
+| Identity | Ed25519 enclave key, bound with the runtime-manifest digest into the boot report; the SRA's secp256k1 attester key certifies it (`DeploymentRegistration`). On SNP the key survives restarts (sealed cache) and is shared across instances (RA-TLS key distribution) | L2 registry with lifecycle (`active` / `revoked`) |
 | Instance-to-instance channel | RA-TLS: mutually attested TLS, each certificate bound by the peer's own hardware report; peers must run the same runtime manifest | Used for anything beyond key distribution (roster ops, OPRF) |
 | Instances of one deployment | `local`: instances sharing a sealing key share one identity. `snp`: one enclave key per deployment, kept across restarts in a sealed cache and handed to attested joiners over RA-TLS (RFC-0009) | Roster and eviction by resharing (design §5.3) |
 | Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment` | Submission to L2 |
@@ -338,9 +338,10 @@ What is missing and how to compensate meanwhile:
 
 ## 4. Registering an enclave (the L2 step)
 
-The design registers a deployment on L2: the operator's attester key
-signs `(enclave_pk, measurement set, platform_tcb, rm_digest)` and L2
-records it with a lifecycle status (§10.3). **There is no L2 today.** What
+The design registers a deployment on L2: the SRA's attester key (its
+secp256k1 wallet key, §4.1) signs `(enclave_pk, measurement set,
+platform_tcb, rm_digest)` and L2 records it under that key's Ethereum
+address with a lifecycle status (§10.3). **There is no L2 today.** What
 is built is the artefact L2 would store, produced and verified end to end
 (`platform_tcb` is recorded for L2's benefit; no verifier in this
 repository compares it with the report's TCB):
@@ -350,19 +351,30 @@ contract is the only registry of them, and a verifier that needs
 membership (the transaction processor) asks the chain. The verifiers in
 this repository establish which attester signed and stop there.
 
-### 4.1 Create the attester key (once per operator)
+### 4.1 Create the attester key (once per SRA)
 
 ```sh
 cli attester keygen --out /secure/attester.seed
-# Attester seed written to /secure/attester.seed (secret — operator custody only)
-#   Public key:       9b21…
-#   Attester address: 0x5e4a…  (20 bytes)
+# Attester seed written to /secure/attester.seed (secret — the SRA's wallet key)
+#   Public key:       02a1…                                  (33 bytes, compressed)
+#   Attester address: 0x5e4A…                                (EIP-55 checksummed)
 ```
 
-The attester address **is** the operator identity. The seed never goes on
-a server and never into an enclave; it signs registrations and nothing
-else. Losing it means a new operator identity; leaking it lets someone
-certify enclaves in your name.
+The attester key is the organisation's **secp256k1 wallet key**, and the
+printed address is its ordinary **Ethereum address** — the same address
+L2's `AttesterRegistry` records, derived the standard way
+(`keccak256` of the uncompressed public key without its `0x04` prefix,
+last 20 bytes). It is printed EIP-55 checksummed for copying; the checksum
+is a typo check on the same 20 bytes, so tools that lower-case it are
+talking about the same attester.
+
+The seed file holds the 32-byte scalar as hex. Losing it means a new SRA
+identity; leaking it lets someone certify enclaves in your name and speak
+for you wherever the SRA is recognised, so treat it as a production secret
+(`chmod 600`, custody, backup) rather than a file on a laptop.
+
+L2 lists an Ed25519 *consensus* key next to each attester. That key is the
+attester node's own L2 identity; the BDP never holds or uses it.
 
 ### 4.2 Sign a registration
 
@@ -382,7 +394,8 @@ cli attester sign \
 `--measurement` may be repeated to accept two measurements during a
 rolling upgrade (design §9.2). Inspect the result with
 `cli attester show --registration registration.hex`; it decodes the
-payload and checks the signature.
+payload, checks the signature and prints the address the signature
+recovers to.
 
 Install it: copy `registration.hex` to the hosts, set
 `tee.deployment_registration_file`, restart. The log now reads
@@ -405,10 +418,11 @@ convenience follow-up, no longer a prerequisite.
 
 ### 4.4 What consumers do with it
 
-The CLI verifies the registration's signature and that it certifies the
-commitment's enclave key, the report's measurement and the manifest
-digest, and prints the attester address (`Registration: certified by
-attester 0x5e4a… ✓`). It does not decide whether that attester is a
+The CLI verifies the registration's signature — under the disclosed
+compressed key and by recovering the signer's address from it, which must
+be the same address — and that it certifies the commitment's enclave key,
+the report's measurement and the manifest digest, then prints the attester
+address (`Registration: certified by attester 0x5e4a… ✓`). It does not decide whether that attester is a
 registered one: there is no attester list on the verifier side, the L2
 `AttesterRegistry` is the registry, and the transaction processor checks
 it there. `--require-production` rejects a stream without a registration
@@ -429,7 +443,9 @@ SYNC_CHANGE     0x11   Ed25519(DST ‖ 0x11 ‖ ctx ‖ change_payload)
 SETTLEMENT      0x12   reserved
 SYNC_COMMITMENT 0x13   Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
 RA_TLS          0x14   report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_public_key) ‖ rm_digest)
-REGISTRATION    0x21   Ed25519_attester(DST ‖ 0x21 ‖ registration_payload)
+REGISTRATION    0x21   secp256k1_recoverable_attester(
+                           keccak256(DST ‖ 0x21 ‖ registration_payload))
+                       — r(32) ‖ s(32) ‖ v(1), v ∈ {27, 28}, s low
 
 ctx = SHA-256(consent_id) ‖ SHA-256(account_id)      — the session you asked for
 ```
