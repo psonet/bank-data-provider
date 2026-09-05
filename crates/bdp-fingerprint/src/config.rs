@@ -8,6 +8,7 @@
 //!     endpoint = "fingerprint.example:8443"   # required — host:port
 //!     tls_enabled = true                      # optional, defaults to false (plaintext)
 //!     attester = "0x1234…"                    # required — this SRA's L2 address
+//!                                             #            (its wallet key's Ethereum address)
 //!
 //!     # optional — these have canonical values and are rarely set
 //!     timeout_secs = 10
@@ -85,15 +86,29 @@ pub struct FingerprintConfig {
     pub tls_enabled: bool,
 
     /// This SRA's attester address — its protocol identity, as admitted to the
-    /// L2 attester registry. A 20-byte address, written as hex with or without
-    /// a `0x` prefix. **Required.**
+    /// L2 attester registry. **Required.**
+    ///
+    /// It is an ordinary **Ethereum address**: the 20 bytes of
+    /// `keccak256(uncompressed public key without its 0x04 prefix)[12..32]`
+    /// for the SRA's secp256k1 **wallet key**, which is the attester key of
+    /// RFC-0008. Written as hex with or without a `0x` prefix, in any case —
+    /// an EIP-55 checksummed address is the same 20 bytes and is accepted
+    /// verbatim.
     ///
     /// The SRA is the organisation operating this provider, not this process:
     /// one attester covers every BDP instance the SRA runs. It is used here to
     /// derive the batch's deduplication context, which the settled protocol
-    /// binds to the attester so two SRAs can never share a claim pool. It will
-    /// broaden beyond this section when the wider attestation identity work
-    /// lands.
+    /// binds to the attester so two SRAs can never share a claim pool.
+    ///
+    /// The address must be the address of the wallet key this deployment
+    /// signs with — the key that signs its deployment registration
+    /// (`cli attester keygen` prints both). A deployment that names one
+    /// SRA's address while signing with another's key claims batches it
+    /// cannot then stand behind.
+    ///
+    /// The Ed25519 *consensus* key L2 lists next to each attester is that
+    /// attester node's own L2 identity. It is not this key, and nothing in
+    /// this repository holds or uses it.
     #[serde(deserialize_with = "de_attester")]
     pub attester: [u8; 20],
 
