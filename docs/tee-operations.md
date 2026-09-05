@@ -26,7 +26,7 @@ that applies now.
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
 | What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the release signing key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
-| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
+| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; a seal proposed per claimed batch, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | Currency conversion for mixed batches, an epoch-keyed tally for batches straddling an epoch boundary, the L2 contract |
 
 ---
 
@@ -749,7 +749,7 @@ reject every production stream until they are replaced.
 There is nothing here about the deduplication committee. Since RFC-0015 a
 deployment configures none and every seal carries the committee key it was
 made under, so a verifier checks `settle_sig` under the key the stream
-discloses (section 9.2).
+discloses (section 9.3).
 
 `cli transaction load … --registry policy.json --release-fragment
 attestation-registry-1.4.0.json` merges the policy files (lists union,
@@ -1406,9 +1406,8 @@ rollback). A fleet-wide database blip therefore costs nothing.
 ## 9. Settlement seals (RFC-0015)
 
 A sync's `SyncCommitment` carries one `BatchSeal` per deduplication
-context the sync claimed, once the deduplication committee serves its
-two-step seal. Each seal is one enclave signature over the settlement
-facts:
+context the sync claimed and the committee certified. Each seal is one
+enclave signature over the settlement facts:
 
 ```text
 settle_sig = Ed25519( DST ‖ 0x12 ‖ ctx ‖ seal_id ‖ fs_epoch ‖ fs_group_key ‖ rm_digest
@@ -1424,7 +1423,7 @@ wire: every verifier supplies its own, so a seal by the same enclave key
 booted under another manifest fails. `commitment_root` and `sequence` name
 the committed state the total came from.
 
-### 9.1 What to configure
+### 9.1 Turning sealing on
 
 Nothing about the deduplication committee. There is no committee key, id
 or hash-to-curve tag in the configuration and no pin in the runtime
@@ -1434,7 +1433,8 @@ enclave verifies the handle under exactly those, and the seal discloses
 both. A committee key rotation therefore touches no BDP configuration, no
 manifest digest and no registration.
 
-What the deployment does hold is the organisation's attester credential:
+One setting decides whether this deployment seals at all — the
+organisation's attester credential:
 
 ```hocon
 fingerprint {
@@ -1443,10 +1443,70 @@ fingerprint {
 ```
 
 The file must hold the key of `fingerprint.attester`; a mismatch is a
-startup failure. The boot log prints `batch sealing: waiting for the
-committee to serve seals (RFC-0015)`.
+startup failure. There is no separate flag: the request is authenticated
+by a signature this key makes, so a deployment without the key has
+nothing to send.
 
-### 9.2 What a verifier does
+**The fingerprint service must accept the address.** It holds no public
+keys — it recovers the signer of each proposal and asks whether that
+address is one it accepts — so the deployment's `fingerprint.attester`
+has to appear in the service's `attesters { addresses = [...] }`. Adding
+the key here without adding the address there produces syncs that
+complete with no seal and a `permission denied` reason in the log; it
+costs nothing else, because the records are claimed before a seal is ever
+proposed.
+
+The boot log says which of the two is in force, once, at startup:
+
+```text
+INFO batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=0x9f2c…
+INFO batch sealing: no fingerprint.attester_key_file, so no seal is proposed and syncs
+     complete without a settlement certificate (RFC-0015) attester=9f2c…
+```
+
+### 9.2 What to expect per batch
+
+Every claimed batch of every sync ends in exactly one
+`prover_seals_total{outcome}`:
+
+| `outcome` | What happened |
+|---|---|
+| `sealed` | the committee certified the batch; the `SyncCommitment` carries its `BatchSeal` |
+| `not_served` | no proposal was made (no attester key), or the batch is sealed and the committee could not sign for its epoch. Not an error |
+| `committee_error` | the service refused the proposal or could not be reached; the log carries its reason |
+| `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify — not sealed until conversion exists |
+| `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
+| `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
+
+Two `committee_error` reasons are worth telling apart in the log, because
+the fixes are different:
+
+- `attester rejected: …` — the service did not authenticate the request.
+  Its reason names which: no signer recovered (a producer bug), an
+  address other than the declared one (the key file is not
+  `fingerprint.attester`'s), or an address it does not accept (the
+  address is missing from the service's `attesters`).
+- `the declared count or fold is not this cursor's finalized claims` —
+  the two views of the batch differ. The BDP proposed the fingerprints it
+  was told it won; the service recomputed the fold over the claims it
+  finalized for that cursor and got something else. **This is a
+  disagreement about the batch's contents, not a transient fault**: the
+  same proposal will be refused again, and retrying cannot resolve it.
+  Investigate with the cursor (`context` in the log) on both sides —
+  claims finalized after the page was answered, a page answered by a node
+  that later lost the record, or two deployments claiming under one
+  context. The records themselves are unaffected: they were claimed
+  before the seal was proposed and stay claimed.
+
+A `SealBatch` that times out is not a lost seal. The BDP reads the
+finalized record once (`GetSealedBatch`) and uses the certificate it
+returns, which is byte-identical; it never proposes the batch a second
+time, because a second attempt id over a sealed cursor is equivocation to
+the service. If the read finds nothing sealed, the outcome is
+`committee_error` and the next sync of that account proposes afresh under
+the same context.
+
+### 9.3 What a verifier does
 
 Nothing to configure either. Every seal is verified under the stream's
 enclave key with the committee key **the seal itself discloses**, the
@@ -1478,7 +1538,7 @@ directory, and additionally spends `context` and `seal_id` once and checks
 the posting window; the transaction itself is signed with the attester
 key.
 
-### 9.3 Rotating or retiring a committee key
+### 9.4 Rotating or retiring a committee key
 
 A rotation is the committee's business and reaches the BDP only through
 the seals it signs: the next handle simply comes back under the new key
@@ -1491,12 +1551,15 @@ the key it was made under, and there is no way to invalidate a signature
 the enclave already made. Whether a settlement against a retired key is
 still *accepted* is L2's decision, taken against the epoch directory.
 
-### 9.4 Until the committee serves seals
+### 9.5 A deployment that does not seal
 
-Every sync logs once `the deduplication committee does not serve seals
-yet: syncs complete without a settlement certificate`, and `seals` is
-empty. A batch whose claimed records span currencies is not sealed either
-(`claimed records span currencies; no total`) until conversion exists.
+Without `fingerprint.attester_key_file` every sync logs once `the
+deduplication committee does not serve seals yet: syncs complete without
+a settlement certificate`, `seals` is empty and every claimed batch
+counts as `not_served`. Nothing else changes: records are still claimed,
+still delivered with their fingerprints, and a later boot that gains the
+key seals the batches it claims from then on. Seals are not retroactive —
+a batch is sealed by the sync that claimed it, or not at all.
 
 ## 10. What a verifier trusts (RFC-0016)
 
@@ -1817,7 +1880,9 @@ teller {                                       # likewise plaid { … } / yapily
 
 fingerprint {                                  # RFC-0015: no committee is configured — it is
                                                # disclosed with each seal (section 9.1)
-  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential; address must be `attester`
+  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential and the sealing
+                                               # switch; address must be `attester`, and the
+                                               # service must accept it (section 9.1)
 }
 
 commitment {

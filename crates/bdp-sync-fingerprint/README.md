@@ -5,6 +5,13 @@ cross-provider deduplication fingerprint, computed where the record data
 already is rather than by a downstream consumer re-deriving it from the
 fields on the wire.
 
+It also holds the other half of that exchange: the **batch seal**
+(RFC-0015). The stage claims records one page at a time; when the sync
+finishes, `FingerprintSealer` asks the same service to certify what the
+whole batch won, signing the request with the organisation's attester
+key. The two live together because they are one conversation with one
+service about one batch.
+
 ## Architecture
 
 ```mermaid
@@ -15,9 +22,13 @@ graph TD
     CLIENT["FingerprintClient<br/><i>bdp-fingerprint</i>"]
     FS["Fingerprint Service<br/><i>threshold OPRF, first-claim dedup</i>"]
 
+    SEALER["FingerprintSealer<br/><i>bdp-sync-fingerprint</i>"]
+
     PROVER --> FP
+    PROVER -->|"one seal per claimed batch"| SEALER
     FP --> TSC
     FP --> CLIENT
+    SEALER --> CLIENT
     CLIENT -->|"one call per page"| FS
 
     style FP fill:#e1f5fe,stroke:#0288d1
@@ -102,6 +113,46 @@ what was stranded there. `derive_ctx` pins the preimage and the reason for each
 departure from the protocol's two-field form; a consumer deriving the value
 independently must reproduce those bytes exactly.
 
+## The batch seal
+
+When a sync finishes, the prover tallies what the whole sync claimed per
+context — deduplicated by fingerprint, because the service's pool counts a
+re-claim of a record it already holds once — and asks the seal source to
+certify each batch. `FingerprintSealer` is what answers:
+
+```text
+seal_request_message = "pso-fp-seal-request-v1" ‖ ctx(32) ‖ seal_id(32)
+                       ‖ u64le(count) ‖ f_fold(32)
+attester_sig         = secp256k1 recoverable ECDSA over keccak256(message),
+                       low-s, no EIP-191 prefix
+```
+
+`count` is the distinct fingerprints the batch won, `f_fold` their
+BN254 Poseidon2 fold under the context (`bdp_sync_prover::fold`) — the
+one aggregate the service can recompute from its own finalized claims,
+and therefore refute. The service holds no public keys: it recovers the
+signer's Ethereum address from the signature and requires it to be one it
+accepts, so all four values that decide what the seal is are inside the
+signature.
+
+What comes back is the committee's certificate — the epoch and day it
+established, and the group key, tag and signature the handle verifies
+under. Nothing here checks it: `CommitteeSealSource` does, in the
+enclave, under exactly the key and tag delivered, and the `BatchSeal` it
+signs discloses both. An empty signature means the batch is sealed with
+no certificate, which is an answer and not an error.
+
+**The call is bounded**, because it happens inside the sync's RFC-0012
+lease: the client's deadline plus one `GetSealedBatch`. A timed-out
+proposal may have sealed — the answer was lost, not the seal — and the
+read returns the identical certificate; proposing again would risk a
+second attempt id over a cursor already sealed.
+
+**Enabled by `fingerprint.attester_key_file`.** A deployment holding the
+organisation's attester key installs this sealer; one without it installs
+`NotServedYet` and completes syncs with no certificate. See
+`docs/tee-operations.md` §9.
+
 ## Primary Types
 
 | Type | Purpose |
@@ -111,6 +162,8 @@ independently must reproduce those bytes exactly.
 | `FingerprintBatchInfo<BI>` | Per-batch state: the starting position the context derives from |
 | `NotFingerprinted` | Why a record carries no fingerprint — the reason delivered on the wire and used as the metric label |
 | `HasRecord` | What the stage needs of an inner change: the record, or `None` for a removal |
+| `FingerprintSealer` | The production `CommitteeSealer`: signs a seal proposal with the attester key and sends it |
+| `seal_request_message` | The canonical bytes the attester signs — a cross-repo contract, byte-pinned |
 
 ## Dependencies
 
@@ -119,9 +172,10 @@ independently must reproduce those bytes exactly.
 | `bdp-integration` | `TransactionSyncIntegration`, `TransactionChange`, `DomainError` |
 | `bdp-fingerprint` | The fingerprint-service client, eligibility window, dedup verdicts |
 | `bdp-sync-commitment` | `CommitmentChange`, `BatchCommitment` |
-| `bdp-sync-prover` | `ProvedChange` -- the seam that lets this stage sit under the prover |
+| `bdp-sync-prover` | `ProvedChange` -- the seam that lets this stage sit under the prover; `CommitteeSealer`, `AttesterKey` and the fold, for the seal |
 | `bdp-metrics` | Page, record, verdict and latency metrics |
 | `sha2` | Batch-context derivation |
+| `hex` | Contexts and attester addresses in logs |
 | `chrono` | Settlement-age eligibility |
 
 ## Tests
@@ -131,10 +185,18 @@ fingerprint service over real gRPC: won, idempotent, duplicate and
 unrecognised verdicts; the wire mapping; a three-page batch claiming under one
 context; and a retried batch re-claiming under the context it used before.
 
+The seal tests take the whole path through the prover against the same
+stand-in, which authenticates the proposal the way the real service does
+(recovering the signer), checks the count and the fold against the claims
+it recorded, and certifies with a stand-in committee: a sealed batch's
+`settle_sig` is verified with `bdp-sync-validator`, and an attester the
+service does not accept, a batch it holds differently, a committee that
+cannot certify and a lost answer each end where they should.
+
 ## Not here yet
 
-The settlement certificate on the closing message (`BatchSeal`) is empty. Its
-batch total waits on currency conversion -- a batch whose records span several
-currencies has no total until they are converted into the one it settles in --
-and the rest of the certificate on the two-step seal, which the deduplication
-network does not serve yet.
+A batch whose claimed records span several currencies has no total until
+they are converted into the one it settles in, so it is not sealed. Nor is
+one whose claimed records straddle a committee epoch boundary: the tally is
+keyed by context alone, the committee's pool is per `(ctx, fs_epoch)`, and
+returning the epoch per record from the claim response is the follow-up.

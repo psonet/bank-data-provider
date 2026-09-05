@@ -32,10 +32,30 @@ graph TD
 
 | Module | Purpose |
 |--------|---------|
-| `client` | The client and its wire mapping (`FingerprintClient`, `DedupVerdict`, `RecordFingerprint`) |
+| `client` | The client and its wire mapping (`FingerprintClient`, `DedupVerdict`, `RecordFingerprint`), including the batch seal (`SealProposal`, `SealAnswer`) |
 | `config` | Connection and window settings, deserialized from the app config |
 | `eligibility` | Which records may be sent, and why that filter is load-bearing |
 | `error` | Failure classification, for metrics and for telling an operator where to look |
+
+## The batch seal
+
+`seal_batch` sends a proposal the caller already signed with the
+organisation's attester key — the cursor, the attempt id, the count and
+the fold of the fingerprints the batch won — and returns the committee's
+certificate: the epoch and day it established, and the group key, tag and
+signature a handle is verified under. Nothing is verified here; the caller
+is the enclave, and it verifies under exactly what it was handed.
+
+`get_sealed_batch` reads the same certificate back out of finalized state.
+That is what a lost answer costs: the committee re-signs a message rebuilt
+from the record's own facts and threshold BLS is deterministic, so the
+bytes are identical, and the batch need not — must not — be proposed twice.
+
+Both read the typed detail out of the status trailer, so a refusal says
+whether this deployment's attester is not one the service accepts
+(`AttesterRejectedError`) or the batch described is not the batch the
+service holds (`DedupRejectedError`). The status codes alone do not say,
+and the two have entirely different fixes.
 
 ## Eligibility is not an optimisation
 
