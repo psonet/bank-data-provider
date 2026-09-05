@@ -192,19 +192,39 @@ reviewer can run to see the stage working.
 ### Stage 5 — Attester certification of the enclave key (§2.2, A7, OQ-M3) — *implemented*
 
 - `DeploymentRegistration { enclave_pk, measurement_set, platform_tcb,
-  rm_digest, attester_pk, signature }` signed offline by the operator's
-  attester Ed25519 key; `attester_address = SHA-256(attester_pk)[..20]`.
+  rm_digest, attester_pk, signature }` signed by the SRA's **attester
+  key**: the organisation's long-lived secp256k1 wallet key, whose
+  Ethereum address is its identity in L2's `AttesterRegistry`.
+  - `attester_address = keccak256(uncompressed attester_pk without its
+    0x04 prefix, 64 bytes)[12..32]` — the standard Ethereum derivation,
+    so the address that certifies a deployment here is the same address
+    L2 registers.
+  - `attester_pk` travels as the **33-byte compressed** point, for
+    verifiers with no key recovery; `signature` is a **65-byte
+    recoverable ECDSA** signature, `r(32) ‖ s(32) ‖ v(1)` with
+    `v ∈ {27, 28}` and `s` normalised low, over
+    `keccak256("bdp-enclave-v1" ‖ 0x21 ‖ payload)`.
+  - **No EIP-191 prefix.** The domain tag `0x21` already separates this
+    artefact from everything else the key signs, and L2 verifies it the
+    same way this repository does: hash the canonical bytes with
+    Keccak-256 and `ecrecover` the signer.
+  - The Ed25519 *consensus* key L2 also lists per attester is that
+    attester node's own L2 identity; nothing in this repository uses it.
+    The enclave key remains Ed25519.
 - CLI subcommands `attester keygen` and `attester sign` produce the
-  registration; `tee.deployment_registration` loads it at boot and the
-  enclave refuses to start if it does not certify its own `enclave_pk`
+  registration (`keygen` prints the compressed public key and the EIP-55
+  checksummed address); `tee.deployment_registration` loads it at boot and
+  the enclave refuses to start if it does not certify its own `enclave_pk`
   and `rm_digest`.
 - Wire: `SyncCommitment.deployment_registration`, carrying only what the
   commitment does not already state (measurement set, TCB, attester key,
   signature); the certified enclave key and manifest digest are the
   commitment's own.
-- `bdp-sync-validator` checks the registration signature and that it
-  covers the presented `enclave_pk`, measurement and `rm_digest`, and
-  returns the attester address. Whether that attester is registered is
+- `bdp-sync-validator` checks the registration signature — it must verify
+  under the disclosed compressed key **and** recover to that key's address,
+  so the two can never disagree about who signed — and that it covers the
+  presented `enclave_pk`, measurement and `rm_digest`, and returns the
+  attester address. Whether that attester is registered is
   not a verifier-side list: an infrastructure runs one attester and the
   L2 `AttesterRegistry` is the only registry of them, consulted by the
   transaction processor.
@@ -246,6 +266,13 @@ fact once and verifiers re-derive the rest:
 | `AttestationReport.measurement`, `.report_data`, `.platform_tcb`, `.policy_bits` | parsed out of the verified `report` (SNP: the native report; Local: `pcrs[0]` and `user_data` of the signed document) |
 | `SyncCommitment.rm_digest` | `SHA-256(canonical(runtime_manifest))` |
 | `DeploymentRegistration.enclave_public_key`, `.rm_digest` | the commitment's `enclave_public_key` and the recomputed manifest digest; a registration for another key or manifest therefore fails its signature check |
+
+`DeploymentRegistration.attester_public_key` is 33 bytes and `.signature`
+is 65: both field numbers keep their meaning, so nothing is renumbered, but
+a consumer that pinned 32 and 64 bytes must be updated with this stack. The
+attester address is nowhere on the wire — a verifier derives it from the
+key it was handed and from the signature it recovers, and the two must
+agree.
 
 The rule behind it: a copy the prover wrote is not evidence until the
 verifier has re-derived it, and carrying both invites trusting the wrong

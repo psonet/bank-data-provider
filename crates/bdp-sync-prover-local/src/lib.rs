@@ -670,7 +670,9 @@ mod tests {
 
     #[test]
     fn test_install_configured_registration() {
-        use bdp_sync_prover::registration::{AttesterKey, RegistrationPayload};
+        use bdp_sync_prover::registration::{
+            AttesterKey, RegistrationPayload, ATTESTER_PUBLIC_KEY_LEN,
+        };
 
         let cfg = TeeConfig {
             sealing_key: "ab".repeat(32),
@@ -687,13 +689,13 @@ mod tests {
         assert!(slot.current().is_none());
 
         // A registration that certifies this enclave installs.
-        let attester = AttesterKey::from_seed([5; 32]);
+        let attester = AttesterKey::from_seed([5; 32]).expect("valid secp256k1 scalar");
         let reg = attester.sign(RegistrationPayload {
             enclave_public_key: enclave.public_key(),
             measurements: vec![enclave.identity_report().measurement.clone()],
             platform_tcb: vec![],
             rm_digest: *enclave.rm_digest(),
-            attester_public_key: [0; 32],
+            attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
         });
         let dir = std::env::temp_dir().join(format!("bdp-reg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("tmp dir");
