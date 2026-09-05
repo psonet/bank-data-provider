@@ -705,6 +705,35 @@ mod tests {
         assert_eq!(&msg[108..], &20_331u64.to_le_bytes());
     }
 
+    /// The hash-to-curve point the fingerprint service signs: pinned so the two
+    /// implementations cannot drift apart. The service (`fingerprint-service-next`,
+    /// `fp-core/tests/seal_handle.rs`) computes this same vector with blst
+    /// (`blst_hash_to_g1`, RFC 9380 `BLS12381G1_XMD:SHA-256_SSWU_RO_`) under its
+    /// `DST_SEAL`; this side computes it with arkworks. Message: attester
+    /// `0xA7`×20, ctx `0xC7`×32, `seal_id(ctx, 5)`, epoch 9, day 20331.
+    #[test]
+    fn test_handle_point_matches_the_fingerprint_service_vector() {
+        use ark_serialize::CanonicalSerialize;
+        const DST_SEAL: &[u8] = b"PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_";
+        let ctx = [0xC7; 32];
+        let id = seal_id(&ctx, 5);
+        assert_eq!(
+            hex::encode(id),
+            "10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b"
+        );
+        let msg = handle_message(&[0xA7; 20], &ctx, &id, 9, 20_331);
+        assert_eq!(msg.len(), 116);
+        let point = hash_to_g1(&msg, DST_SEAL).expect("hash-to-curve");
+        let mut compressed = Vec::new();
+        point
+            .serialize_compressed(&mut compressed)
+            .expect("serialize");
+        assert_eq!(
+            hex::encode(compressed),
+            "88feb5b34d3c36dc919c06448bf5a5c222d236ff7beae034c3a8befc42dc45f2932a24cb2466566efa2b2361ba7c6d42"
+        );
+    }
+
     #[test]
     fn test_handle_verifies_under_the_key_and_tag_it_carries_only() {
         let committee = StandInCommittee::new(1, 7);
