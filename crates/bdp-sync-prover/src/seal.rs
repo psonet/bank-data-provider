@@ -20,9 +20,11 @@
 //! answered against the committee's on-chain epoch directory — not the
 //! BDP's, and not a consumer's registry file.
 //!
-//! The committee's two-step seal is not served yet; [`NotServedYet`] is the
-//! production sealer until it is, and [`CommitteeSealSource`] is what will
-//! consume it. The handle format is what this crate will accept:
+//! [`CommitteeSealSource`] consumes the committee's two-step seal through a
+//! [`CommitteeSealer`]; the production one lives in `bdp-sync-fingerprint`,
+//! which holds the client and the attester key a proposal needs.
+//! [`NotServedYet`] is what a deployment without that key installs: it can
+//! sign no proposal, so it sends none. The handle format this crate accepts:
 //!
 //! ```text
 //! handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
@@ -302,9 +304,14 @@ pub trait CommitteeSealer: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>;
 }
 
-/// The production sealer until the committee serves its two-step seal:
-/// holds the organisation's attester address (the identity whose key will
-/// sign proposals), seals nothing, and says so once.
+/// The sealer of a deployment that holds no attester key: it can sign no
+/// proposal, so it sends none, seals nothing, and says so once.
+///
+/// A seal request is authenticated by a signature the organisation's
+/// attester key makes over it, and this deployment has no such key
+/// (`fingerprint.attester_key_file` is unset). It still holds the attester
+/// *address*, so a request for another attester is a bug worth naming
+/// rather than a silent no-op.
 pub struct NotServedYet {
     attester: [u8; 20],
     logged: std::sync::atomic::AtomicBool,
@@ -332,8 +339,8 @@ impl CommitteeSealer for NotServedYet {
             }
             if !self.logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 info!(
-                    "the deduplication committee does not serve seals yet: syncs complete \
-                     without a settlement certificate"
+                    "no attester key configured: this deployment proposes no batch seals, \
+                     so syncs complete without a settlement certificate"
                 );
             }
             Ok(None)
@@ -461,8 +468,9 @@ impl SealSource for CommitteeSealSource {
     }
 }
 
-/// One claimed batch's seal outcome: the facts to sign, nothing (the
-/// committee does not seal it, or does not serve seals yet), or why not.
+/// One claimed batch's seal outcome: the facts to sign, nothing (no
+/// proposal was made, or the committee could not certify the batch), or why
+/// not.
 pub struct SealAttempt {
     pub ctx: [u8; 32],
     pub result: Result<Option<SealInput>, SealError>,

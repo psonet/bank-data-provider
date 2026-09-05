@@ -1553,10 +1553,10 @@ still *accepted* is L2's decision, taken against the epoch directory.
 
 ### 9.5 A deployment that does not seal
 
-Without `fingerprint.attester_key_file` every sync logs once `the
-deduplication committee does not serve seals yet: syncs complete without
-a settlement certificate`, `seals` is empty and every claimed batch
-counts as `not_served`. Nothing else changes: records are still claimed,
+Without `fingerprint.attester_key_file` every sync logs once `no attester
+key configured: this deployment proposes no batch seals, so syncs
+complete without a settlement certificate`, `seals` is empty and every
+claimed batch counts as `not_served`. Nothing else changes: records are still claimed,
 still delivered with their fingerprints, and a later boot that gains the
 key seals the batches it claims from then on. Seals are not retroactive —
 a batch is sealed by the sync that claimed it, or not at all.
@@ -1785,11 +1785,13 @@ puts real digests there.
 - **First SNP boot on hardware** has not been done; the report, derived-key
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
-- **Seals wait on the committee.** The BDP side of settlement is built
-  (RFC-0015): the enclave verifies the committee's handle under the key
-  and tag delivered with it and signs `settle_sig`. The committee's two-step seal is not served yet, so no
-  stream carries a seal; and a batch whose claimed records span currencies
-  has no total until conversion exists.
+- **Seals need the service to accept the attester.** The BDP side of
+  settlement is built (RFC-0015): a seal is proposed per claimed batch,
+  signed with the organisation's attester key, and the enclave verifies the
+  committee's handle under the key and tag delivered with it before signing
+  `settle_sig`. A deployment whose address the fingerprint service does not
+  accept produces no seals, and neither does a batch whose claimed records
+  span currencies or straddle a committee epoch boundary.
 - **Continuity is deployment-local.** Syncs of one account are serialized
   and a rolled-back or cloned instance quarantines itself (section 8), but
   nothing outside the deployment anchors the heads: a store restored from
@@ -1924,9 +1926,9 @@ commitment {
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
-| Batch sealing | `batch sealing: waiting for the committee to serve seals (RFC-0015) attester=…` |
+| Batch sealing | `batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=…`, or `batch sealing: no fingerprint.attester_key_file, so no seal is proposed … attester=…` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
-| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |
+| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; with no key: `no attester key configured: this deployment proposes no batch seals …`; refused: `batch not sealed … error=committee: …` |
 | Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `committee_error` (RFC-0015) |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |

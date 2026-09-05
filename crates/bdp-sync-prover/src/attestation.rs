@@ -180,7 +180,8 @@ pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync>
     /// Inner batch commitment (cursor, roots, transaction count).
     pub batch: BatchCommitment<R>,
     /// Settlement certificates for the batches this sync claimed
-    /// (RFC-0015); empty until the committee serves seals.
+    /// (RFC-0015); empty when the deployment proposes no seals or the
+    /// committee certified none of them.
     pub seals: Vec<BatchSeal>,
     /// The boot IDENTITY report binding `enclave_public_key` and
     /// `rm_digest` to the measured binary. Identical for every sync of a

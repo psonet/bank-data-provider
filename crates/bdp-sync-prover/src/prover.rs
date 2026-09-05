@@ -261,7 +261,7 @@ where
                 );
 
                 // RFC-0015: sign a seal for every batch the seal source
-                // hands back (none until the committee serves seals).
+                // hands back (none if this deployment proposes no seals).
                 //
                 // `signed_changes` is every change of this sync, not of this
                 // page: the commitment stage below this one holds inner pages

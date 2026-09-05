@@ -238,8 +238,8 @@ whose seals mean something else.
   `(ctx, fs_epoch)`; a sync whose claimed records straddle an epoch
   boundary proposes one count for two pools and the committee refuses
   it. Such a batch is not sealed. Returning the epoch per record from the
-  claim response, and keying the tally by `(ctx, epoch)`, is the follow-up
-  once the committee serves seals.
+  claim response, and keying the tally by `(ctx, epoch)`, is the
+  follow-up.
 
 ### What the BDP sends, and what the service must provide
 
