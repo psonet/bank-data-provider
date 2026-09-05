@@ -22,7 +22,7 @@
 //!   context and the commitment payload (the cross-repo byte contract).
 //! - [`manifest`] — the attested runtime manifest (`RuntimeManifest`) whose
 //!   digest the IDENTITY report binds (design §4.5).
-//! - [`registration`] — the attester root's certification of the enclave
+//! - [`registration`] — the SRA attester key's certification of the enclave
 //!   key (`DeploymentRegistration`, `AttesterKey`, design §2.2).
 //! - [`enclave`] — `EnclaveOperations` trait and `EnclaveError`.
 //! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`,
@@ -58,8 +58,8 @@ pub use identity::{
 pub use manifest::{BuildProfile, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
 pub use prover::{SealInput, SealSource, TransactionSyncProver};
 pub use registration::{
-    AttesterAddress, AttesterKey, DeploymentRegistration, RegistrationError, RegistrationPayload,
-    RegistrationSlot,
+    AttesterAddress, AttesterKey, AttesterKeyError, DeploymentRegistration, RegistrationError,
+    RegistrationPayload, RegistrationSlot,
 };
 pub use seal::{
     seal_id, tally_claimed, verify_handle, ClaimedBatch, CommitteeHandle, CommitteeSealSource,

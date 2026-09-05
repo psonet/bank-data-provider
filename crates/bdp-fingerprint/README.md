@@ -64,6 +64,11 @@ fingerprint {
 }
 ```
 
+`attester` is the Ethereum address of the SRA's secp256k1 attester (wallet)
+key — the key that signs this deployment's registration, RFC-0008 — written
+as hex with or without `0x`, in any case. L2's per-attester Ed25519 consensus
+key is the attester node's own identity and is not used here.
+
 There is no on/off switch and no `Default` impl, and the providers' embedded
 `default.conf` supplies no endpoint either: a deployment that omits this
 section fails to start naming the missing key, rather than resolving to a

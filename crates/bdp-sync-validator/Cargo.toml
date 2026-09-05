@@ -46,8 +46,14 @@ base64 = "0.22"
 # Test PKI (feature `test-util` only)
 rand_core = { workspace = true, optional = true }
 
-# Cryptography — hashing
+# Cryptography — secp256k1 recoverable ECDSA, for recovering the attester
+# address from a deployment registration signature (RFC-0008)
+k256.workspace = true
+
+# Cryptography — hashing (SHA-2 for the payload digests, Keccak-256 for the
+# attester address derivation)
 sha2.workspace = true
+sha3.workspace = true
 
 # CBOR decoding (COSE_Sign1 attestation documents)
 ciborium.workspace = true
