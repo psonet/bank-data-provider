@@ -752,17 +752,19 @@ mod tests {
     /// commitment, and the slot refuses one that certifies another enclave.
     #[tokio::test]
     async fn test_finished_discloses_installed_registration() {
-        use crate::registration::{AttesterKey, RegistrationError, RegistrationPayload};
+        use crate::registration::{
+            AttesterKey, RegistrationError, RegistrationPayload, ATTESTER_PUBLIC_KEY_LEN,
+        };
 
         let enclave = Arc::new(MockEnclave::new());
         let slot = RegistrationSlot::empty();
-        let attester = AttesterKey::from_seed([3; 32]);
+        let attester = AttesterKey::from_seed([3; 32]).expect("valid secp256k1 scalar");
         let payload = RegistrationPayload {
             enclave_public_key: enclave.public_key(),
             measurements: vec![enclave.identity.measurement.clone()],
             platform_tcb: vec![],
             rm_digest: *enclave.rm_digest(),
-            attester_public_key: [0; 32],
+            attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
         };
         let foreign = attester.sign(RegistrationPayload {
             enclave_public_key: [0x99; 32],
@@ -792,7 +794,7 @@ mod tests {
         let disclosed = summary
             .deployment_registration
             .expect("registration disclosed");
-        assert_eq!(disclosed.attester_address(), attester.address());
+        assert_eq!(disclosed.attester_address(), Some(attester.address()));
         assert_eq!(Some(disclosed), slot.current());
     }
 
