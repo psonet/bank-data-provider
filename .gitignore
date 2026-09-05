@@ -7,6 +7,12 @@
 .serena
 .mise/
 
+
+# Helm: subchart vendored by dev/helm-template.sh, and the lockfile it
+# cannot produce offline. Neither belongs in the repo.
+/helm/*/charts/
+/helm/*/Chart.lock
+
 # AI Rules - Generated Files
 /.agents/commands/*-ai-rules.md
 /.agents/skills/ai-rules-generated-*

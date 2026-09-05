@@ -1,0 +1,36 @@
+# Runs the chart as the yapily provider. Everything else comes from values.yaml.
+#
+#   helm install bdp-yapily chart/bdp -f chart/bdp/values-yapily.yaml
+
+app:
+  image:
+    tag: 3.0.0-rc.6-yapily-server
+
+  secretConfigFiles:
+    app.conf:
+      mountDir: /etc/server
+      content: |
+        yapily {
+            api_key = "REPLACE_ME"
+            api_secret = "REPLACE_ME"
+
+            grpc.host = "[::]"
+            callback_listen_address = "[::]:8081"
+            callback_url = "https://REPLACE_ME/callback"
+
+            store {
+                type = "sql"
+                connection_string = "postgresql://REPLACE_ME@postgres:5432/bdp"
+            }
+
+            fingerprint {
+                endpoint = "REPLACE_ME:8443"
+                tls_enabled = true
+                attester = "0xREPLACE_ME"
+                timeout_secs = 10
+                max_settlement_age_days = 21
+                future_skew_secs = 300
+            }
+
+            tee.sealing_key = "REPLACE_ME"
+        }

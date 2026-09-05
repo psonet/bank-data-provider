@@ -1,0 +1,132 @@
+# Bank Data Provider.
+#
+# One server binary, one deployment. The provider it runs as is chosen by the
+# image tag and the config file, both of which a values file supplies — see
+# values-yapily.yaml, values-plaid.yaml and values-teller.yaml next to this one.
+# Defaults here run the mock provider.
+#
+# Ports: gRPC 8080, provider HTTP 8081 (consent page or OAuth callback),
+# management 9090 (/metrics and /health).
+
+global:
+  chart:
+    name: bdp
+    version: "3.0.0-rc.6"
+
+  image:
+    registry: ghcr.io
+    # One repository for every binary; the binary is the tag suffix.
+    repository: psonet/bank-data-provider
+    pullPolicy: IfNotPresent
+
+app:
+  image:
+    tag: 3.0.0-rc.6-mock-server
+
+  ports:
+    grpc:
+      enabled: true
+      containerPort: 8080
+      servicePort: 8080
+      protocol: TCP
+      appProtocol: http2
+    http:
+      enabled: true
+      containerPort: 8081
+      servicePort: 8081
+      protocol: TCP
+    management:
+      enabled: true
+      containerPort: 9090
+      servicePort: 9090
+      protocol: TCP
+
+  startupProbe:
+    httpGet:
+      scheme: HTTP
+      path: /health
+      port: management
+    failureThreshold: 60
+    periodSeconds: 5
+    successThreshold: 1
+    timeoutSeconds: 2
+
+  livenessProbe:
+    httpGet:
+      scheme: HTTP
+      path: /health
+      port: management
+    failureThreshold: 5
+    periodSeconds: 10
+    successThreshold: 1
+    timeoutSeconds: 10
+
+  # Readiness uses grpc.health.v1. httpGet is nulled because Helm merges this
+  # over the template default, and two handlers on one probe are rejected.
+  readinessProbe:
+    httpGet: null
+    grpc:
+      port: 8080
+    failureThreshold: 2
+    periodSeconds: 10
+    successThreshold: 1
+    timeoutSeconds: 10
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+  # Needs the prometheus-operator CRD; turn off where it is absent.
+  serviceMonitor:
+    enabled: true
+    additionalLabels:
+      prometheus.io/instance: prometheus-operator
+    port: management
+    path: /metrics
+    interval: 15s
+    honorLabels: true
+    metricRelabelings: []
+
+  # The image entrypoint points at the config baked into it. Both are replaced
+  # so the mounted file is the only config the binary is told about.
+  commandOverride:
+    - /usr/local/bin/server
+  argsOverride:
+    - -vv
+    - -c
+    - /etc/server/app.conf
+
+  # One file, because the binary reads exactly one. Override it whole at deploy.
+  secretConfigFiles:
+    app.conf:
+      mountDir: /etc/server
+      content: |
+        mock {
+            grpc.host = "[::]"
+            consent_listen_address = "[::]:8081"
+            # consent_public_url = "https://consent.example.com"
+
+            store {
+                type = "sql"
+                connection_string = "postgresql://REPLACE_ME@postgres:5432/bdp"
+            }
+
+            # Generated accounts and transactions. May share the store database.
+            bank_data_connection_string = "postgresql://REPLACE_ME@postgres:5432/bdp"
+
+            fingerprint {
+                endpoint = "REPLACE_ME:8443"
+                tls_enabled = true
+                attester = "0xREPLACE_ME"
+                timeout_secs = 10
+                # 21 is the maximum the service accepts; raising it is a bug.
+                max_settlement_age_days = 21
+                future_skew_secs = 300
+            }
+
+            # 32-byte hex. The embedded default is all zeros.
+            tee.sealing_key = "REPLACE_ME"
+        }

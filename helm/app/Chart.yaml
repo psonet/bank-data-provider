@@ -1,0 +1,17 @@
+apiVersion: v2
+name: bdp
+description: Bank Data Provider — gRPC bank-data server (mock, Yapily, Plaid, Teller)
+type: application
+
+# Tracks the workspace release tag.
+version: 3.0.0-rc.6
+appVersion: "3.0.0-rc.6"
+
+sources:
+  - https://github.com/psonet/bank-data-provider
+
+dependencies:
+  - name: generic-app-template
+    alias: app
+    version: "3.11.*"
+    repository: oci://helm-registry.base.our-own.cloud/base/tools

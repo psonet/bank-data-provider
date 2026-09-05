@@ -1,0 +1,45 @@
+# Runs the chart as the teller provider. Everything else comes from values.yaml.
+#
+#   helm install bdp-teller chart/bdp -f chart/bdp/values-teller.yaml
+
+app:
+  image:
+    tag: 3.0.0-rc.6-teller-server
+
+  secretConfigFiles:
+    app.conf:
+      mountDir: /etc/server
+      content: |
+        teller {
+            application_id = "REPLACE_ME"
+
+            # Outside "sandbox" the mTLS pair and webhook secret are mandatory.
+            environment = "sandbox"
+
+            connect_base_url = "https://REPLACE_ME"
+            webhook_signing_secret = "REPLACE_ME"
+            token_signing_key = ""
+
+            # Mount the PEM pair separately and point these at it.
+            # cert_pem_path = "/etc/teller/certificate.pem"
+            # key_pem_path  = "/etc/teller/private_key.pem"
+
+            grpc.host = "[::]"
+            callback_listen_address = "[::]:8081"
+
+            store {
+                type = "sql"
+                connection_string = "postgresql://REPLACE_ME@postgres:5432/bdp"
+            }
+
+            fingerprint {
+                endpoint = "REPLACE_ME:8443"
+                tls_enabled = true
+                attester = "0xREPLACE_ME"
+                timeout_secs = 10
+                max_settlement_age_days = 21
+                future_skew_secs = 300
+            }
+
+            tee.sealing_key = "REPLACE_ME"
+        }
