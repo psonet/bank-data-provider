@@ -126,9 +126,10 @@ message SyncCommitment {
   // source policy (production only, or sandbox tolerated).
   net.pso.sra.provider.attestation.v1.RuntimeManifest runtime_manifest = 11;
 
-  // The operator's attester certifying `enclave_public_key` (RFC-0008,
-  // design §2.2). Absent for an unregistered deployment; a consumer that
-  // requires a known operator rejects the stream in that case.
+  // The SRA's attester (secp256k1 wallet) key certifying
+  // `enclave_public_key` (RFC-0008, design §2.2). Absent for an
+  // unregistered deployment; a consumer that requires a known operator
+  // rejects the stream in that case.
   net.pso.sra.provider.attestation.v1.DeploymentRegistration deployment_registration = 12;
 }
 

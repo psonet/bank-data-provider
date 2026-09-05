@@ -17,9 +17,10 @@
 //! - **AMD SEV-SNP reports** — VCEK → ASK → ARK chain to a trusted root,
 //!   report signature, identity binding, and the platform-neutral
 //!   attestation policy (measurements, policy bits, TCB floors).
-//! - **Deployment registrations** — the operator's attester root
-//!   certifying the enclave key: signature, coverage of the presented
-//!   enclave, and membership of the attester in the consumer's trusted set.
+//! - **Deployment registrations** — the SRA's attester (secp256k1 wallet)
+//!   key certifying the enclave key: the recoverable signature and the
+//!   address it recovers to, coverage of the presented enclave, and
+//!   membership of the attester in the consumer's trusted set.
 //!
 //! The crate is designed for dual use:
 //!
@@ -53,6 +54,7 @@ pub use manifest::{
 pub use policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts};
 pub use registration::{
     verify_registration, AttesterAddress, RegistrationFields, RegistrationVerificationError,
+    ATTESTER_ADDRESS_LEN, ATTESTER_PUBLIC_KEY_LEN, SIGNATURE_LEN,
 };
 pub use signature::{
     build_change_signing_message, build_commitment_signing_message, build_signing_payload,
