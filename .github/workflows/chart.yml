@@ -1,0 +1,89 @@
+name: Chart
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag name to publish the chart for, e.g. "v1.2.3".
+        required: true
+        type: string
+
+concurrency:
+  group: chart-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  CHART_DIR: helm/app
+  # Where the packaged chart is published. Charts land beside the server images.
+  CHART_REGISTRY: ghcr.io
+  CHART_REPO: psonet/charts
+
+jobs:
+  publish:
+    name: Package & push Helm chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+
+      - name: Resolve version from tag
+        id: version
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      # generic-app-template lives in an internal registry. Without it
+      # `helm package` refuses to build, so this step is not optional.
+      - name: Log in to the template chart registry
+        env:
+          HOST: ${{ vars.TEMPLATE_REGISTRY_HOST }}
+          USERNAME: ${{ secrets.TEMPLATE_REGISTRY_USERNAME }}
+          PASSWORD: ${{ secrets.TEMPLATE_REGISTRY_PASSWORD }}
+        run: |
+          if [ -z "$PASSWORD" ]; then
+            echo "::error::TEMPLATE_REGISTRY_PASSWORD is unset — the chart cannot resolve generic-app-template." >&2
+            exit 1
+          fi
+          echo "$PASSWORD" | helm registry login -u "$USERNAME" --password-stdin "$HOST"
+
+      # The tag is the single source of truth: the chart version, the label
+      # version and the four image tags are all derived from it here, so a
+      # release never depends on those having been bumped by hand.
+      - name: Stamp the release version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          yq -i ".global.chart.version = \"$VERSION\"" "$CHART_DIR/values.yaml"
+          yq -i ".app.image.tag = \"$VERSION-mock-server\"" "$CHART_DIR/values.yaml"
+          for p in yapily plaid teller; do
+            yq -i ".app.image.tag = \"$VERSION-$p-server\"" "$CHART_DIR/values-$p.yaml"
+          done
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          helm package "$CHART_DIR" \
+            --version "$VERSION" \
+            --app-version "$VERSION" \
+            --dependency-update
+
+      - name: Push
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" \
+            | helm registry login -u "${{ github.actor }}" --password-stdin "$CHART_REGISTRY"
+          helm push "bdp-$VERSION.tgz" "oci://$CHART_REGISTRY/$CHART_REPO"
