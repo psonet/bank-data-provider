@@ -12,7 +12,8 @@
 //! SETTLEMENT      0x12   sig = Ed25519(DST ‖ 0x12 ‖ handle_hash ‖ amount ‖ currency ‖ wwd)
 //! SYNC_COMMITMENT 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
 //! RA_TLS          0x14   report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_pk) ‖ rm_digest)
-//! REGISTRATION    0x21   sig = Ed25519_attester(DST ‖ 0x21 ‖ registration_payload)
+//! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
+//!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
 //!
 //! ctx = SHA-256(consent_id) ‖ SHA-256(account_id)
 //! ```
@@ -66,9 +67,11 @@ pub enum SigningTag {
     /// Binding of an RA-TLS certificate key to an enclave (RFC-0009):
     /// `report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_public_key) ‖ rm_digest)`.
     RaTls = 0x14,
-    /// The attester root's certification of an enclave key (design §2.2).
-    /// Signed by the **attester** key, not the enclave key; it shares the
-    /// tag space so no artefact of one key can be mistaken for the other's.
+    /// The attester key's certification of an enclave key (design §2.2).
+    /// Signed by the SRA's **attester** (secp256k1 wallet) key, not the
+    /// enclave key, and over `keccak256` of the tagged message rather than
+    /// the message itself; it shares the tag space so no artefact of one
+    /// key can be mistaken for the other's.
     DeploymentRegistration = 0x21,
 }
 

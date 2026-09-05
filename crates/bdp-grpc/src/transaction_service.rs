@@ -406,7 +406,9 @@ where
                         deployment_registration: summary.deployment_registration.map(|reg| {
                             // `enclave_public_key` and `rm_digest` of the payload are
                             // the commitment's own; the verifier rebuilds the payload
-                            // from them.
+                            // from them. `attester_public_key` goes out as the 33-byte
+                            // compressed secp256k1 point and `signature` as the 65-byte
+                            // recoverable `r ‖ s ‖ v` (RFC-0008).
                             ProtoDeploymentRegistration {
                                 measurements: reg
                                     .payload
