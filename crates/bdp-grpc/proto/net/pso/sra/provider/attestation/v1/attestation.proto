@@ -86,20 +86,27 @@ message RuntimeManifest {
   bytes srs_digest = 10;
 }
 
-// The operator's attester root certifying the enclave key (RFC-0008,
-// design §2.2). Identity is a two-level delegation: the long-lived
-// attester key (its address = the operator identity, held off any hot
-// path) signs the in-TEE enclave key, its accepted measurement set, the
-// TCB level and the runtime-manifest digest. A verifier checks the
-// signature, that the registration covers the enclave that produced the
-// stream, and that the attester address is a trusted operator.
+// The SRA's attester key certifying the enclave key (RFC-0008, design
+// §2.2). Identity is a two-level delegation: the SRA's long-lived
+// secp256k1 wallet key — whose Ethereum address is its identity in L2's
+// AttesterRegistry — signs the in-TEE Ed25519 enclave key, its accepted
+// measurement set, the TCB level and the runtime-manifest digest. A
+// verifier checks the signature, that the registration covers the enclave
+// that produced the stream, and that the attester address is a registered
+// one (L2's question, not this stream's).
 //
-//   attester_address = SHA-256(attester_public_key)[..20]
+//   attester_address = keccak256(uncompressed attester_public_key without
+//                                its 0x04 prefix, 64 bytes)[12..32]
+//                      -- the standard Ethereum derivation
 //   payload = 0x01 || enclave_public_key || rm_digest        (from the SyncCommitment)
 //           || u32le(n) || [u32le(len) || measurement]*
 //           || u32le(n) || [u32le(len) || name || u32le(version)]*
-//           || attester_public_key
-//   signature = Ed25519_attester("bdp-enclave-v1" || 0x21 || payload)
+//           || attester_public_key                            (33, compressed)
+//   signature = secp256k1_recoverable(keccak256(
+//                   "bdp-enclave-v1" || 0x21 || payload))
+//
+// The message is NOT wrapped in an EIP-191 envelope: the domain tag
+// separates it, and L2 verifies it the same keccak-then-ecrecover way.
 message DeploymentRegistration {
   // Removed by RFC-0008: `enclave_public_key` (1) and `rm_digest` (4) are
   // the SyncCommitment's `enclave_public_key` and
@@ -113,9 +120,14 @@ message DeploymentRegistration {
   repeated bytes measurements = 2;
   // TCB level recorded from the identity report at registration.
   repeated TcbComponent platform_tcb = 3;
-  // The attester's Ed25519 public key.
+  // The attester's secp256k1 public key: 33 bytes, SEC1 compressed
+  // (0x02/0x03 || x). Carried for verifiers that have no key recovery; the
+  // address the signature recovers to must be this key's.
   bytes attester_public_key = 5;
-  // Ed25519 signature over the payload above.
+  // Recoverable ECDSA signature over the payload above: 65 bytes,
+  // r(32) || s(32) || v(1), with v in {27, 28} and s in the lower half of
+  // the group order. `ecrecover(keccak256(message), signature)` yields the
+  // attester address.
   bytes signature = 6;
 }
 

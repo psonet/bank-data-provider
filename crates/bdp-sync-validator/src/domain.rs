@@ -11,7 +11,8 @@
 //! SYNC_CHANGE     0x11   sig = Ed25519(DST ‖ 0x11 ‖ ctx ‖ change_payload)
 //! SETTLEMENT      0x12   (reserved)
 //! SYNC_COMMITMENT 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
-//! REGISTRATION    0x21   sig = Ed25519_attester(DST ‖ 0x21 ‖ registration_payload)
+//! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
+//!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
 //!
 //! ctx = SHA-256(consent_id) ‖ SHA-256(account_id)
 //! ```
@@ -32,8 +33,9 @@ pub const TAG_SETTLEMENT: u8 = 0x12;
 pub const TAG_SYNC_COMMITMENT: u8 = 0x13;
 /// Tag of the RA-TLS certificate-key binding (RFC-0009).
 pub const TAG_RA_TLS: u8 = 0x14;
-/// Tag of the attester root's deployment registration (signed by the
-/// attester key, not the enclave key).
+/// Tag of the deployment registration (signed by the SRA's attester
+/// secp256k1 key, over `keccak256` of the tagged message, not by the
+/// enclave key).
 pub const TAG_DEPLOYMENT_REGISTRATION: u8 = 0x21;
 
 /// Length of the session context in bytes.

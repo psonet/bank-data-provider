@@ -66,7 +66,7 @@ Where it **diverges from the generic "sealer quorum"** assumed in §2/§7 — th
 
 Identity is a **two-level delegation**, not one shared signing key:
 
-- **Attester key** (`attester_sk` / `attester_pk`) — the operator's **root key for deployments**. Its public half yields the **attester address** = the operator identity. It is long-lived, held in operator/root custody, and is used **only to sign deployment registrations** — never on the payload hot path. One operator, one attester address; it can register more than one deployment.
+- **Attester key** (`attester_sk` / `attester_pk`) — the SRA's **secp256k1 wallet key**, its root key for deployments. Its public half yields the **attester address** = the SRA identity, by the standard Ethereum derivation `keccak256(uncompressed attester_pk without its 0x04 prefix)[12..32]`, so the address that certifies a deployment is the address L2's `AttesterRegistry` records. Registrations are signed as 65-byte recoverable ECDSA (`r ‖ s ‖ v`, `v ∈ {27,28}`, low `s`) over `keccak256` of the domain-tagged payload, which is what L2 `ecrecover`s. (The Ed25519 *consensus* key L2 lists per attester is the attester node's own L2 identity and appears nowhere in the BDP; the **enclave** key is Ed25519.) It is long-lived, held in operator/root custody, and is used **only to sign deployment registrations** — never on the payload hot path. One operator, one attester address; it can register more than one deployment.
 - **Enclave key** (`enclave_sk` / `enclave_pk`) — **derived in-TEE and report-bound** (§4.2): the enclave generates it, and its SNP report binds it (`report_data = H(ctx ‖ enclave_pk)`) to the approved measurement. This is the key that **signs payloads, receipts, and seals**.
 
 **Registration = `attester_sk` signs `enclave_pk`** (plus `measurement set`, `RM digest §4.5`, committee/group public keys) → the deployment record on L2. So the enclave identity is **certified under the attester identity**, giving a clean chain:
@@ -237,7 +237,7 @@ Everything else is **allowlisted-inert** and explicitly excluded from `RM`: bind
 | `s_j` (share) | TEE memory of roster member `j` | Partial evals; weight ≥ t+1 derives, ≤ t reveals nothing |
 | `KEK_e` | TEE cache; `KEK_e = KDF(OPRF_s("kek" ‖ ns ‖ e))` | Wraps DEKs of records **created** in epoch `e` |
 | `DEK_r` | Generated at write; at rest only wrapped in the envelope | AEAD over one record |
-| `attester_sk` (operator root) | Operator/root custody, **off enclave, off hot path** | Signs deployment registrations; its address = operator identity (§2.2) |
+| `attester_sk` (SRA root) | secp256k1 wallet key in SRA custody, **off enclave** | Signs deployment registrations (recoverable ECDSA over `keccak256`); its Ethereum address = SRA identity on L2 (§2.2) |
 | `enclave_sk` | Derived in-TEE, report-bound (§4.2); certified under `attester_sk` | Signs payloads/receipts/seals. Formerly `SK_inst`; today the `sealing_key`-derived Ed25519 key = `enclave_public_key` |
 | `PK_att` (committee group key) | The **fingerprint committee's** threshold key (dealerless BLS DKG, `n ≥ 3f+1`; §2.1) — external, not a BDP key | **Threshold BLS** finalizes FS seals; per-epoch group pk in the L2 registry |
 | `SK_policy` | Offline, DevLab k-of-n | Policy, roles, TCB floors, genesis format |
@@ -674,7 +674,7 @@ SEV-SNP device paths is still outstanding.
 | P1-7b Attested runtime manifest (§4.5, A13) | Built | Bound at boot, disclosed in every commitment, source policy in the validator. Yapily prod/sandbox tell remains a credential commitment only. |
 | P1-8 True non-membership proofs (OQ-S5.2) | Built (RFC-0011) | Absence through an empty slot, a foreign stem, or a zero slot; every ADDED change carries one under the previous root, and the CLI rejects an ADDED without it under `--require-production`. |
 | P1-8b BDP → fingerprint committee (§2.1, §7.4) | Built (PR #74) | Claims per page; seals not yet consumed. |
-| §2.2 / OQ-M3 Attester certification | Built | Offline attester key signs `(enclave_pk, measurements, TCB, rm_digest)`; loaded at boot, disclosed on the wire, verified against a trusted set. No L2, no revocation record, no runtime registration endpoint. |
+| §2.2 / OQ-M3 Attester certification | Built | The SRA's secp256k1 attester key signs `(enclave_pk, measurements, TCB, rm_digest)` recoverably over `keccak256`; loaded at boot, disclosed on the wire, verified by recovering the signer's Ethereum address. No L2, no revocation record, no runtime registration endpoint. |
 | §4.4 RA-TLS | Built (intra-deployment) | Mutually attested TLS between instances, used for key distribution. Client-facing TLS terminating in-TEE and RA-TLS to consumers: open. |
 | §10.3 Scale-out join | Built | `enclave_sk` distributed to attested joiners with the allow-list disclosed in the manifest; sealed per-host cache for restarts. No `s` share (no DKG). |
 | §7.5 / §7.6 Cursor monotonicity in-TEE, reconciliation on snapshot restore | **Open** | A cloned or restored guest is not detected. |

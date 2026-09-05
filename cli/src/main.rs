@@ -137,11 +137,13 @@ enum TeeAction {
 
 #[derive(Subcommand)]
 enum AttesterAction {
-    /// Generate an attester root key. Writes the 32-byte seed as hex to
-    /// `--out`; prints the public key and attester address.
+    /// Generate an attester key: the SRA's secp256k1 wallet key. Writes the
+    /// 32-byte scalar as hex to `--out`; prints the compressed public key
+    /// and the EIP-55 checksummed Ethereum address that is the SRA's L2
+    /// identity.
     Keygen {
-        /// Where to write the seed (keep it in operator custody, never in
-        /// an enclave).
+        /// Where to write the seed (a deployment secret: it also signs the
+        /// provider's requests to the fingerprint service).
         #[arg(long)]
         out: String,
     },
@@ -149,7 +151,7 @@ enum AttesterAction {
     /// (the `enclave_public_key`, `measurement` and `rm_digest` a server logs
     /// at startup).
     Sign {
-        /// Attester seed file from `keygen`.
+        /// Attester seed file from `keygen` (32-byte secp256k1 scalar, hex).
         #[arg(long)]
         key: String,
         /// The enclave's Ed25519 public key, hex.
@@ -507,18 +509,19 @@ fn decode_hex32(what: &str, text: &str) -> [u8; 32] {
 
 fn handle_attester(action: AttesterAction) {
     use bdp_sync_prover::attestation::TcbComponent;
+    use bdp_sync_prover::registration::ATTESTER_PUBLIC_KEY_LEN;
     use bdp_sync_prover::{AttesterKey, DeploymentRegistration, RegistrationPayload};
 
     match action {
         AttesterAction::Keygen { out } => {
             let key = AttesterKey::generate();
-            if let Err(e) = std::fs::write(&out, hex::encode(key.seed())) {
+            if let Err(e) = std::fs::write(&out, hex::encode(key.seed().as_slice())) {
                 eprintln!("cannot write {out}: {e}");
                 std::process::exit(1);
             }
-            eprintln!("Attester seed written to {out} (secret — operator custody only)");
+            eprintln!("Attester seed written to {out} (secret — the SRA's wallet key)");
             eprintln!("  Public key:       {}", hex::encode(key.public_key()));
-            eprintln!("  Attester address: {}", key.address());
+            eprintln!("  Attester address: {}", key.address().to_checksum());
         }
         AttesterAction::Sign {
             key,
@@ -528,11 +531,10 @@ fn handle_attester(action: AttesterAction) {
             tcb,
             out,
         } => {
-            let seed_hex = std::fs::read_to_string(&key).unwrap_or_else(|e| {
-                eprintln!("cannot read {key}: {e}");
+            let attester = AttesterKey::from_seed_file(&key).unwrap_or_else(|e| {
+                eprintln!("{e}");
                 std::process::exit(1);
             });
-            let attester = AttesterKey::from_seed(decode_hex32("attester seed", &seed_hex));
             let measurements = measurement
                 .iter()
                 .map(|m| {
@@ -563,14 +565,15 @@ fn handle_attester(action: AttesterAction) {
                 measurements,
                 platform_tcb,
                 rm_digest: decode_hex32("--rm-digest", &rm_digest),
-                attester_public_key: [0; 32],
+                // Overwritten by `sign` with this key's compressed point.
+                attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
             });
             if let Err(e) = std::fs::write(&out, registration.to_hex()) {
                 eprintln!("cannot write {out}: {e}");
                 std::process::exit(1);
             }
             eprintln!("Registration written to {out}");
-            eprintln!("  Attester address: {}", registration.attester_address());
+            eprintln!("  Attester address: {}", attester.address().to_checksum());
             eprintln!("  Enclave key:      {enclave_pk}");
         }
         AttesterAction::Show { registration } => {
@@ -582,12 +585,18 @@ fn handle_attester(action: AttesterAction) {
                 eprintln!("{registration}: {e}");
                 std::process::exit(1);
             });
-            let sig = match reg.verify_signature() {
-                Ok(()) => "valid \u{2713}".to_string(),
-                Err(e) => format!("INVALID \u{2717} ({e})"),
+            // The address is what the signature recovers to; an
+            // unverifiable registration has no attester to name.
+            let (sig, address) = match reg.verify_signature() {
+                Ok(address) => ("valid \u{2713}".to_string(), address.to_checksum()),
+                Err(e) => (
+                    format!("INVALID \u{2717} ({e})"),
+                    reg.attester_address()
+                        .map_or_else(|| "unknown".to_string(), |a| a.to_checksum()),
+                ),
             };
             eprintln!("Deployment registration");
-            eprintln!("  Attester address: {}", reg.attester_address());
+            eprintln!("  Attester address: {address}");
             eprintln!(
                 "  Attester key:     {}",
                 hex::encode(reg.payload.attester_public_key)
@@ -1047,7 +1056,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     struct DisclosedRegistration {
         measurements: Vec<Vec<u8>>,
         platform_tcb: Vec<(String, u32)>,
-        attester_public_key: [u8; 32],
+        /// The compressed secp256k1 attester key, as it arrived: a wrong
+        /// length is a rejection with a reason, not a dropped field.
+        attester_public_key: Vec<u8>,
         signature: Vec<u8>,
     }
     impl DisclosedRegistration {
@@ -1257,18 +1268,17 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     }
                     sync_timestamp_secs = commitment.sync_timestamp.as_ref().map(|t| t.seconds);
                     deployment_registration =
-                        commitment.deployment_registration.as_ref().and_then(|r| {
-                            let apk: [u8; 32] = r.attester_public_key.as_ref().try_into().ok()?;
-                            Some(DisclosedRegistration {
+                        commitment.deployment_registration.as_ref().map(|r| {
+                            DisclosedRegistration {
                                 measurements: r.measurements.iter().map(|m| m.to_vec()).collect(),
                                 platform_tcb: r
                                     .platform_tcb
                                     .iter()
                                     .map(|c| (c.name.to_string(), c.version))
                                     .collect(),
-                                attester_public_key: apk,
+                                attester_public_key: r.attester_public_key.to_vec(),
                                 signature: r.signature.to_vec(),
-                            })
+                            }
                         });
                     runtime_manifest =
                         commitment
