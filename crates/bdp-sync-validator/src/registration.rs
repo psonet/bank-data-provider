@@ -1,31 +1,40 @@
 //! Deployment registration verification (design §2.2, §10.1 step 6,
 //! RFC-0008 Stage 5).
 //!
-//! A registration is the operator's attester root certifying the enclave
-//! key. The verifier checks:
+//! A registration is the SRA's attester key certifying the enclave key. The
+//! attester key is the organisation's secp256k1 wallet key and its Ethereum
+//! address is the SRA's identity in L2's `AttesterRegistry`. The verifier
+//! checks:
 //!
-//! 1. the Ed25519 signature under the embedded attester public key;
+//! 1. the recoverable secp256k1 signature: it must verify under the
+//!    embedded compressed public key **and** recover to that key's address;
 //! 2. that the registration certifies **this** enclave: the presented
 //!    `enclave_public_key`, the report's measurement, and `rm_digest`;
 //! 3. that the attester address is one the consumer trusts (its registry
-//!    of operators — design's L2 registry, or a local list).
+//!    of operators — the design's L2 registry, or a local list).
 //!
 //! Re-implemented from wire fields without depending on
 //! `bdp-sync-prover`; tests cross-check the byte layout against it.
 //!
 //! ```text
-//! attester_address = SHA-256(attester_pk)[..20]
+//! attester_address = keccak256( uncompressed attester_pk without the
+//!                               0x04 prefix, 64 bytes )[12..32]
 //! payload = 0x01 ‖ enclave_pk ‖ rm_digest
 //!         ‖ u32le(n) ‖ [u32le(len) ‖ measurement]*
 //!         ‖ u32le(n) ‖ [u32le(len) ‖ name ‖ u32le(version)]*
-//!         ‖ attester_pk
-//! signature = Ed25519_attester(DST ‖ 0x21 ‖ payload)
+//!         ‖ attester_pk (33, compressed secp256k1)
+//! signature = secp256k1 recoverable ECDSA over
+//!             keccak256(DST ‖ 0x21 ‖ payload), r(32) ‖ s(32) ‖ v(1)
 //! ```
+//!
+//! Nothing wraps the message in an EIP-191 envelope: the domain tag
+//! separates it, and L2 verifies the same keccak-then-`ecrecover` way.
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use sha2::{Digest, Sha256};
+use k256::ecdsa::signature::hazmat::PrehashVerifier;
+use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+use sha3::{Digest, Keccak256};
 
 use crate::domain::{push_len_prefixed, tagged_message, TAG_DEPLOYMENT_REGISTRATION};
 
@@ -36,6 +45,15 @@ pub const REGISTRATION_VERSION: u8 = 1;
 
 /// Length of an attester address in bytes.
 pub const ATTESTER_ADDRESS_LEN: usize = 20;
+
+/// Length of a compressed secp256k1 public key.
+pub const ATTESTER_PUBLIC_KEY_LEN: usize = 33;
+
+/// Length of a recoverable ECDSA signature: `r(32) ‖ s(32) ‖ v(1)`.
+pub const SIGNATURE_LEN: usize = 65;
+
+/// What a recovery id is offset by to become the `v` byte: `v ∈ {27, 28}`.
+const V_OFFSET: u8 = 27;
 
 // ── RegistrationFields ───────────────────────────────────────────────────
 
@@ -50,9 +68,11 @@ pub struct RegistrationFields<'a> {
     pub platform_tcb: &'a [(String, u32)],
     /// Digest of the runtime manifest bound at registration.
     pub rm_digest: &'a [u8; 32],
-    /// The attester's Ed25519 public key.
-    pub attester_public_key: &'a [u8; 32],
-    /// Ed25519 signature over the payload.
+    /// The attester's secp256k1 public key, compressed. A slice, not a
+    /// fixed array: a wire key of the wrong length is a rejection with a
+    /// reason, not something the caller has to pre-validate.
+    pub attester_public_key: &'a [u8],
+    /// Recoverable secp256k1 signature over the payload, `r ‖ s ‖ v`.
     pub signature: &'a [u8],
 }
 
@@ -81,30 +101,48 @@ impl RegistrationFields<'_> {
         tagged_message(TAG_DEPLOYMENT_REGISTRATION, &self.payload_bytes())
     }
 
-    /// The operator identity behind this registration.
-    pub fn attester_address(&self) -> AttesterAddress {
-        AttesterAddress::of(self.attester_public_key)
+    /// The SRA identity claimed by the embedded public key.
+    ///
+    /// The claim is only sound once [`verify_registration`] has passed; a
+    /// key that is not a compressed point is an error, not an address.
+    pub fn attester_address(&self) -> Result<AttesterAddress, RegistrationVerificationError> {
+        Ok(AttesterAddress::of(&attester_key(
+            self.attester_public_key,
+        )?))
     }
 }
 
 // ── AttesterAddress ──────────────────────────────────────────────────────
 
-/// `SHA-256(attester_pk)[..20]`.
+/// The SRA identity: the Ethereum address of its attester wallet key,
+/// `keccak256(uncompressed_pk[1..])[12..32]`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AttesterAddress([u8; ATTESTER_ADDRESS_LEN]);
 
 impl AttesterAddress {
     /// Derive the address of an attester public key.
-    pub fn of(attester_public_key: &[u8; 32]) -> Self {
-        let digest = Sha256::digest(attester_public_key);
+    ///
+    /// The standard Ethereum derivation: Keccak-256 of the 64 bytes of the
+    /// uncompressed point (the `0x04` SEC1 tag dropped), last 20 bytes.
+    pub fn of(attester_public_key: &VerifyingKey) -> Self {
+        let point = attester_public_key.to_encoded_point(false);
+        let digest = Keccak256::digest(&point.as_bytes()[1..]);
         let mut out = [0u8; ATTESTER_ADDRESS_LEN];
-        out.copy_from_slice(&digest[..ATTESTER_ADDRESS_LEN]);
+        out.copy_from_slice(&digest[digest.len() - ATTESTER_ADDRESS_LEN..]);
         Self(out)
     }
 
-    /// Parse `0x`-prefixed or bare hex.
+    /// Parse `0x`-prefixed or bare hex, in any case.
+    ///
+    /// The EIP-55 checksum an address is usually written with is a typo
+    /// check on the same 20 bytes, so mixed case parses to the same value
+    /// as lower case; [`Display`](fmt::Display) writes it back lower case.
     pub fn parse(text: &str) -> Result<Self, RegistrationVerificationError> {
-        let hex_part = text.trim().trim_start_matches("0x");
+        let trimmed = text.trim();
+        let hex_part = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
         let bytes = hex::decode(hex_part)
             .map_err(|e| RegistrationVerificationError::Malformed(format!("address hex: {e}")))?;
         let arr: [u8; ATTESTER_ADDRESS_LEN] = bytes.try_into().map_err(|v: Vec<u8>| {
@@ -142,10 +180,12 @@ pub enum RegistrationVerificationError {
     /// A field could not be decoded.
     #[error("malformed registration: {0}")]
     Malformed(String),
-    /// The attester public key is not a valid Ed25519 point.
+    /// The attester public key is not a 33-byte compressed secp256k1
+    /// point.
     #[error("invalid attester public key")]
     InvalidAttesterKey,
-    /// The signature does not verify under the attester key.
+    /// The signature is malformed, does not verify under the attester key,
+    /// or recovers a different address.
     #[error("registration signature does not verify under the attester key")]
     BadSignature,
     /// The registration certifies a different enclave key.
@@ -169,20 +209,30 @@ pub enum RegistrationVerificationError {
 /// L2's `AttesterRegistry`, and a verifier that wants membership asks the
 /// chain (the transaction processor does); this crate only establishes
 /// which attester signed.
+///
+/// The signature is checked both ways round — recovered against the
+/// embedded compressed key, and verified under it. Recovery is what L2
+/// does (`ecrecover`); verifying under the disclosed key is what a verifier
+/// with no recovery code can do on its own. Requiring both means the two
+/// can never disagree about who signed.
 pub fn verify_registration(
     reg: &RegistrationFields<'_>,
     enclave_public_key: &[u8; 32],
     measurement: &[u8],
     rm_digest: &[u8; 32],
 ) -> Result<AttesterAddress, RegistrationVerificationError> {
-    let key = VerifyingKey::from_bytes(reg.attester_public_key)
-        .map_err(|_| RegistrationVerificationError::InvalidAttesterKey)?;
-    let sig: [u8; 64] = reg
-        .signature
-        .try_into()
+    let claimed = attester_key(reg.attester_public_key)?;
+    let (signature, recovery_id) = split_signature(reg.signature)?;
+    let prehash = Keccak256::digest(reg.signing_message());
+    claimed
+        .verify_prehash(&prehash, &signature)
         .map_err(|_| RegistrationVerificationError::BadSignature)?;
-    key.verify_strict(&reg.signing_message(), &Signature::from_bytes(&sig))
+    let recovered = VerifyingKey::recover_from_prehash(&prehash, &signature, recovery_id)
         .map_err(|_| RegistrationVerificationError::BadSignature)?;
+    let address = AttesterAddress::of(&recovered);
+    if address != AttesterAddress::of(&claimed) {
+        return Err(RegistrationVerificationError::BadSignature);
+    }
 
     if reg.enclave_public_key != enclave_public_key {
         return Err(RegistrationVerificationError::EnclaveKeyMismatch);
@@ -193,7 +243,40 @@ pub fn verify_registration(
     if reg.rm_digest != rm_digest {
         return Err(RegistrationVerificationError::ManifestMismatch);
     }
-    Ok(reg.attester_address())
+    Ok(address)
+}
+
+/// Parse the disclosed compressed public key.
+fn attester_key(bytes: &[u8]) -> Result<VerifyingKey, RegistrationVerificationError> {
+    if bytes.len() != ATTESTER_PUBLIC_KEY_LEN {
+        return Err(RegistrationVerificationError::InvalidAttesterKey);
+    }
+    VerifyingKey::from_sec1_bytes(bytes)
+        .map_err(|_| RegistrationVerificationError::InvalidAttesterKey)
+}
+
+/// Split `r(32) ‖ s(32) ‖ v(1)` into what the curve needs.
+///
+/// `v` must be 27 or 28 and `s` must be in the lower half of the group
+/// order: the malleable twin `(r, n - s, v ^ 1)` of a valid signature must
+/// not verify, or the same registration would have two encodings.
+fn split_signature(
+    signature: &[u8],
+) -> Result<(Signature, RecoveryId), RegistrationVerificationError> {
+    let bytes: &[u8; SIGNATURE_LEN] = signature
+        .try_into()
+        .map_err(|_| RegistrationVerificationError::BadSignature)?;
+    let recovery_id = bytes[SIGNATURE_LEN - 1]
+        .checked_sub(V_OFFSET)
+        .filter(|id| *id <= 1)
+        .and_then(RecoveryId::from_byte)
+        .ok_or(RegistrationVerificationError::BadSignature)?;
+    let signature = Signature::from_slice(&bytes[..SIGNATURE_LEN - 1])
+        .map_err(|_| RegistrationVerificationError::BadSignature)?;
+    if signature.normalize_s().is_some() {
+        return Err(RegistrationVerificationError::BadSignature);
+    }
+    Ok((signature, recovery_id))
 }
 
 fn push_u32(out: &mut Vec<u8>, n: usize) {
@@ -206,7 +289,9 @@ fn push_u32(out: &mut Vec<u8>, n: usize) {
 mod tests {
     use super::*;
     use bdp_sync_prover::attestation::TcbComponent;
-    use bdp_sync_prover::registration::{AttesterKey, RegistrationPayload};
+    use bdp_sync_prover::registration::{
+        AttesterKey, RegistrationPayload, ATTESTER_PUBLIC_KEY_LEN as PROVER_PK_LEN,
+    };
 
     const ENCLAVE_PK: [u8; 32] = [0x42; 32];
     const RM: [u8; 32] = [0x5A; 32];
@@ -215,7 +300,7 @@ mod tests {
         AttesterKey,
         bdp_sync_prover::registration::DeploymentRegistration,
     ) {
-        let key = AttesterKey::from_seed([9; 32]);
+        let key = AttesterKey::from_seed([9; 32]).expect("valid secp256k1 scalar");
         let reg = key.sign(RegistrationPayload {
             enclave_public_key: ENCLAVE_PK,
             measurements: vec![vec![0x4D; 48]],
@@ -224,7 +309,7 @@ mod tests {
                 version: 21,
             }],
             rm_digest: RM,
-            attester_public_key: [0; 32],
+            attester_public_key: [0; PROVER_PK_LEN],
         });
         (key, reg)
     }
@@ -249,15 +334,28 @@ mod tests {
 
     #[test]
     fn test_payload_matches_prover_crate() {
-        let (_, reg) = signed();
+        let (key, reg) = signed();
         let tcb = tcb();
         let f = fields(&reg, &tcb);
         assert_eq!(f.payload_bytes(), reg.payload.to_bytes());
         assert_eq!(f.signing_message(), reg.payload.signing_message());
         assert_eq!(
-            f.attester_address().as_bytes(),
-            reg.attester_address().as_bytes()
+            f.attester_address().expect("valid key").as_bytes(),
+            key.address().as_bytes()
         );
+    }
+
+    #[test]
+    fn test_wire_lengths_are_the_secp256k1_ones() {
+        let (_, reg) = signed();
+        assert_eq!(
+            reg.payload.attester_public_key.len(),
+            ATTESTER_PUBLIC_KEY_LEN
+        );
+        assert_eq!(reg.signature.len(), SIGNATURE_LEN);
+        // Compressed SEC1: an even/odd-y tag over a 32-byte x.
+        assert!(matches!(reg.payload.attester_public_key[0], 0x02 | 0x03));
+        assert!(matches!(reg.signature[SIGNATURE_LEN - 1], 27 | 28));
     }
 
     #[test]
@@ -269,6 +367,13 @@ mod tests {
         assert_eq!(address.as_bytes(), key.address().as_bytes());
         assert_eq!(
             AttesterAddress::parse(&address.to_string()).expect("parse"),
+            address
+        );
+        // Any case, with or without the prefix, is the same address.
+        let bare = hex::encode(address.as_bytes());
+        assert_eq!(AttesterAddress::parse(&bare).expect("bare"), address);
+        assert_eq!(
+            AttesterAddress::parse(&format!("0x{}", bare.to_uppercase())).expect("upper"),
             address
         );
     }
@@ -305,6 +410,94 @@ mod tests {
         rotated.payload.enclave_public_key = [0x99; 32];
         assert_eq!(
             verify_registration(&fields(&rotated, &tcb), &[0x99; 32], &[0x4D; 48], &RM),
+            Err(RegistrationVerificationError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn test_a_key_of_the_wrong_length_or_off_the_curve_is_refused() {
+        let (_key, reg) = signed();
+        let tcb = tcb();
+
+        for key in [
+            vec![0u8; 32],
+            vec![0u8; 64],
+            Vec::new(),
+            // A compressed tag over an x that is not a field element.
+            {
+                let mut off_curve = vec![0xff; ATTESTER_PUBLIC_KEY_LEN];
+                off_curve[0] = 0x02;
+                off_curve
+            },
+        ] {
+            let mut f = fields(&reg, &tcb);
+            f.attester_public_key = &key;
+            assert_eq!(
+                verify_registration(&f, &ENCLAVE_PK, &[0x4D; 48], &RM),
+                Err(RegistrationVerificationError::InvalidAttesterKey),
+                "key of {} bytes must be refused",
+                key.len()
+            );
+            assert_eq!(
+                f.attester_address(),
+                Err(RegistrationVerificationError::InvalidAttesterKey)
+            );
+        }
+    }
+
+    #[test]
+    fn test_signature_shape_is_enforced() {
+        let (_key, reg) = signed();
+        let tcb = tcb();
+
+        // Wrong length.
+        for len in [64usize, 66] {
+            let mut wrong = reg.clone();
+            wrong.signature.resize(len, 0);
+            assert_eq!(
+                verify_registration(&fields(&wrong, &tcb), &ENCLAVE_PK, &[0x4D; 48], &RM),
+                Err(RegistrationVerificationError::BadSignature)
+            );
+        }
+
+        // `v` outside {27, 28}.
+        for v in [0u8, 1, 26, 29] {
+            let mut wrong_v = reg.clone();
+            wrong_v.signature[SIGNATURE_LEN - 1] = v;
+            assert_eq!(
+                verify_registration(&fields(&wrong_v, &tcb), &ENCLAVE_PK, &[0x4D; 48], &RM),
+                Err(RegistrationVerificationError::BadSignature),
+                "v = {v} must be refused"
+            );
+        }
+
+        // The malleable twin (r, n - s, v ^ 1): a valid ECDSA signature for
+        // the same key and message, refused so there is one encoding only.
+        use k256::elliptic_curve::PrimeField;
+        let (signature, recovery_id) = split_signature(&reg.signature).expect("well formed");
+        let (r, s) = signature.split_scalars();
+        let high = Signature::from_scalars(r.to_repr(), (-*s).to_repr()).expect("scalars");
+        let mut malleable = reg.clone();
+        malleable.signature[..SIGNATURE_LEN - 1].copy_from_slice(&high.to_bytes());
+        malleable.signature[SIGNATURE_LEN - 1] = (recovery_id.to_byte() ^ 1) + V_OFFSET;
+        assert_eq!(
+            verify_registration(&fields(&malleable, &tcb), &ENCLAVE_PK, &[0x4D; 48], &RM),
+            Err(RegistrationVerificationError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn test_a_signature_under_another_key_is_refused() {
+        // The signature verifies, but is presented under a different
+        // attester's public key: recovery and the disclosed key disagree.
+        let (_key, reg) = signed();
+        let tcb = tcb();
+        let other = AttesterKey::from_seed([11; 32]).expect("valid secp256k1 scalar");
+        let other_pk = other.public_key();
+        let mut f = fields(&reg, &tcb);
+        f.attester_public_key = &other_pk;
+        assert_eq!(
+            verify_registration(&f, &ENCLAVE_PK, &[0x4D; 48], &RM),
             Err(RegistrationVerificationError::BadSignature)
         );
     }

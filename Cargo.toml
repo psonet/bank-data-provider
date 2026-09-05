@@ -75,6 +75,12 @@ hkdf = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
 p384 = { version = "0.13", features = ["ecdsa"] }
+# Cryptography — secp256k1 for the attester (wallet) key: recoverable ECDSA
+# over Keccak-256, so L2 can `ecrecover` the signer of a registration
+# (RFC-0008). Keccak-256 comes from `sha3`; the address is the standard
+# Ethereum derivation from the uncompressed public key.
+k256 = { version = "0.13", features = ["ecdsa"] }
+sha3 = "0.10"
 ciborium = "0.2"
 rand_core = { version = "0.6", features = ["getrandom"] }
 chacha20poly1305 = "0.10"
