@@ -802,15 +802,25 @@ mod tests {
     async fn test_seal_round_trip_with_the_local_enclave_and_a_stand_in_committee() {
         use bdp_sync_prover::seal::stand_in::StandInCommittee;
         use bdp_sync_prover::{
-            settlement_signing_message, tally_claimed, CommitteeSealSource, EnclaveOperations,
-            SealSource, SettlementPayload,
+            settlement_signing_message, tally_claimed, Claim, CommitteeSealSource,
+            EnclaveOperations, SealSource, SettlementPayload,
         };
         use bdp_sync_prover_local::{LocalEnclave, SealingKey};
 
         let committee = std::sync::Arc::new(StandInCommittee::new(11, 3));
         let attester = [0xA7; 20];
         let source = CommitteeSealSource::new(committee.clone(), attester);
-        let claimed = tally_claimed([([0xC7; 32], 826, 42, 5), ([0xC7; 32], 826, 8, 7)]);
+        // Two records of one batch, each with its own fingerprint: the count
+        // and the fold the seal states range over the distinct fingerprints
+        // the batch won.
+        let claim = |fingerprint: [u8; 32], units: u64, atto: u64| Claim {
+            ctx: [0xC7; 32],
+            fingerprint,
+            currency: 826,
+            units,
+            atto,
+        };
+        let claimed = tally_claimed([claim([0x11; 32], 42, 5), claim([0x22; 32], 8, 7)]);
         let attempts = source.seals_for(&claimed, 2).await;
         assert_eq!(attempts.len(), 1);
         let input = attempts[0]

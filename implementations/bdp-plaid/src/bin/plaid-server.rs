@@ -35,11 +35,11 @@ use bdp_sync_commitment::{SyncCommitmentStore, SyncHeadStore};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
-use bdp_sync_fingerprint::TransactionSyncFingerprinter;
+use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
 use bdp_sync_prover::manifest::upstream_pins_from_pem;
 use bdp_sync_prover::{
-    AttesterKey, BuildProfile, CommitteeSealSource, EnclaveOperations, NotServedYet,
-    RegistrationSlot, RuntimeManifest, TransactionSyncProver,
+    AttesterKey, BuildProfile, CommitteeSealSource, CommitteeSealer, EnclaveOperations,
+    NotServedYet, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
 };
 use bdp_sync_prover_local::{
     build_enclave, install_configured_registration, write_identity_request,
@@ -185,7 +185,7 @@ async fn run_server<CS, SSS, HS>(
     }
     let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
         Arc::clone(&commitment),
-        fingerprint_client,
+        Arc::clone(&fingerprint_client),
         config.fingerprint.attester,
         config.fingerprint.window(),
         Arc::clone(&metrics),
@@ -209,7 +209,12 @@ async fn run_server<CS, SSS, HS>(
     // What the deployment does hold is the organisation's attester
     // credential, which must be the configured attester.
     let fs_committee = [0u8; 32];
-    if let Some(path) = &config.fingerprint.attester_key_file {
+    // That credential is also the switch: a deployment holding it proposes a
+    // seal per claimed batch, signed with it, and one without it proposes
+    // none. There is no separate flag, because there is nothing a deployment
+    // could do with the flag on and no key.
+    let sealer: Arc<dyn CommitteeSealer> = if let Some(path) = &config.fingerprint.attester_key_file
+    {
         // Reads, decodes and zeroizes what it read: the seed ends up in the
         // key and nowhere else.
         let key = AttesterKey::from_seed_file(path)
@@ -219,12 +224,23 @@ async fn run_server<CS, SSS, HS>(
             config.fingerprint.attester,
             "fingerprint.attester_key_file is not the key of fingerprint.attester"
         );
-        info!(attester = %key.address(), "Attester credential loaded (RFC-0015)");
-    }
-    info!(
-        attester = %hex::encode(config.fingerprint.attester),
-        "batch sealing: waiting for the committee to serve seals (RFC-0015)"
-    );
+        info!(
+            attester = %key.address(),
+            "batch sealing: proposing seals to the deduplication committee (RFC-0015)",
+        );
+        Arc::new(FingerprintSealer::new(
+            Arc::clone(&fingerprint_client),
+            key,
+            config.fingerprint.attester,
+        ))
+    } else {
+        info!(
+            attester = %hex::encode(config.fingerprint.attester),
+            "batch sealing: no fingerprint.attester_key_file, so no seal is proposed \
+             and syncs complete without a settlement certificate (RFC-0015)",
+        );
+        Arc::new(NotServedYet::new(config.fingerprint.attester))
+    };
 
     let upstream_ca_pem = config.upstream_ca_file.as_ref().map(|path| {
         std::fs::read(path)
@@ -376,7 +392,7 @@ async fn run_server<CS, SSS, HS>(
         TransactionSyncProver::new(fingerprinter, enclave, Arc::clone(&metrics))
             .with_registration(registration)
             .with_seal_source(Arc::new(CommitteeSealSource::new(
-                Arc::new(NotServedYet::new(config.fingerprint.attester)),
+                sealer,
                 config.fingerprint.attester,
             ))),
     );
