@@ -209,7 +209,8 @@ async fn run_server<CS, SSS, HS>(
             .ok()
             .and_then(|b| b.try_into().ok())
             .expect("fingerprint.attester_key_file must hold 32 hex bytes");
-        let key = AttesterKey::from_seed(seed);
+        let key = AttesterKey::from_seed(seed)
+            .unwrap_or_else(|e| panic!("fingerprint.attester_key_file: {e}"));
         assert_eq!(
             *key.address().as_bytes(),
             config.fingerprint.attester,
