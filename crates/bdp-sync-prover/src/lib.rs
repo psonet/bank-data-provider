@@ -36,6 +36,7 @@
 
 pub mod attestation;
 pub mod enclave;
+pub mod fold;
 pub mod identity;
 pub mod manifest;
 pub mod prover;
@@ -63,4 +64,4 @@ pub use seal::{
     seal_id, tally_claimed, verify_handle, ClaimedBatch, CommitteeHandle, CommitteeSealSource,
     CommitteeSealer, NotServedYet, SealError, SealRequest,
 };
-pub use signing::{ProvedChange, SignedChange};
+pub use signing::{Claim, ClaimedRecord, ProvedChange, SignedChange};

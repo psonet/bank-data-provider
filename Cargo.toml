@@ -69,6 +69,18 @@ ark-ec = "0.5"
 ark-ff = { version = "0.5", features = ["asm"] }
 ark-serialize = "0.5"
 
+# Cryptography — the BN254 Poseidon2 fold a batch seal declares (RFC-0015
+# `f_fold`). The fingerprint service computes it with these exact crates
+# (`fp-core`'s `PsoFpV1`: `pso-poseidon` over `ark_bn254::Fr`), and a batch
+# whose fold differs by a bit is refused, so the instance is pinned to the
+# service's rather than re-derived. It is a major ahead of the BLS12-381
+# stack above; the two coexist as separate crates, which is why `ark-ff` is
+# taken twice under two names. Nothing of the 0.6 line appears in a public
+# API — see `bdp_sync_prover::fold`.
+pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" }
+ark-bn254 = "0.6"
+ark-ff-bn254 = { package = "ark-ff", version = "0.6" }
+
 # Cryptography — per-change signing, key derivation, attestation
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hkdf = "0.12"

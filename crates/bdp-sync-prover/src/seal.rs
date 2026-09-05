@@ -39,7 +39,7 @@
 //! the response, and so a handle cannot be replayed under another epoch's
 //! key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -56,7 +56,9 @@ use ark_serialize::CanonicalDeserialize;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
+use crate::fold::FoldAccumulator;
 use crate::prover::{SealInput, SealSource};
+use crate::signing::Claim;
 
 /// Domain of the handle message.
 pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v2";
@@ -264,13 +266,22 @@ fn decode_group_key(bytes: &[u8]) -> Result<G2Affine, String> {
 }
 
 /// What the enclave asks the committee to seal.
+///
+/// `count` and `f_fold` are the two statements about the batch's contents the
+/// service can check against the claims it finalized for `ctx`, and both range
+/// over the same set: the **distinct fingerprints** this sync won. They are
+/// also, with the context and the attempt, the whole of what the attester
+/// signs, so a request altered in flight authenticates as nobody.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealRequest {
     pub attester: [u8; 20],
     pub ctx: [u8; 32],
     pub seal_id: [u8; 32],
-    /// Records this sync claimed under `ctx`.
+    /// Distinct fingerprints this sync claimed under `ctx`.
     pub count: u64,
+    /// The fold of those fingerprints under `ctx` (RFC-0015, see
+    /// [`crate::fold`]).
+    pub f_fold: [u8; 32],
 }
 
 /// The committee's two-step seal, as the enclave consumes it.
@@ -341,8 +352,14 @@ impl CommitteeSealer for NotServedYet {
 pub struct ClaimedBatch {
     /// The deduplication context the records were claimed under.
     pub ctx: [u8; 32],
-    /// How many records this sync claimed under `ctx`.
+    /// How many **distinct fingerprints** this sync claimed under `ctx`. Two
+    /// deliveries of one record are one claim to the deduplication network
+    /// and one here.
     pub count: u64,
+    /// The fold of those fingerprints under `ctx`: what the committee
+    /// recomputes from its own finalized claims to decide whether this batch
+    /// is the batch it holds (see [`crate::fold`]).
+    pub f_fold: [u8; 32],
     /// ISO 4217 numeric code, or `None` when the records span currencies.
     pub currency: Option<u16>,
     /// Whole units of the batch total.
@@ -391,6 +408,7 @@ impl CommitteeSealSource {
             ctx: batch.ctx,
             seal_id: id,
             count: batch.count,
+            f_fold: batch.f_fold,
         };
         let Some(handle) = self.sealer.seal(&request).await? else {
             return Ok(None);
@@ -469,21 +487,47 @@ fn hex_short(bytes: &[u8]) -> String {
 }
 
 /// Tally claimed records into one [`ClaimedBatch`] per context.
-pub fn tally_claimed(
-    records: impl IntoIterator<Item = ([u8; 32], u16, u64, u64)>,
-) -> Vec<ClaimedBatch> {
+///
+/// **Deduplicated by fingerprint within a context**, because that is what the
+/// committee's pool counts: a record delivered twice in one sync — the same
+/// fingerprint re-claimed under the same context — is one claim there
+/// (`Idempotent`), and a batch that counted it twice, folded it twice or
+/// totalled it twice would state a batch the service does not hold and be
+/// refused. So the second sighting contributes nothing at all, amount
+/// included: the sync won one record, and the seal certifies what it won.
+pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBatch> {
     const ATTO: u64 = 1_000_000_000_000_000_000;
-    let mut by_ctx: BTreeMap<[u8; 32], ClaimedBatch> = BTreeMap::new();
-    for (ctx, currency, units, atto) in records {
-        let entry = by_ctx.entry(ctx).or_insert(ClaimedBatch {
-            ctx,
-            count: 0,
-            currency: Some(currency),
-            units: 0,
-            atto: 0,
-            invalid: None,
+    let mut by_ctx: BTreeMap<[u8; 32], (ClaimedBatch, FoldAccumulator, BTreeSet<[u8; 32]>)> =
+        BTreeMap::new();
+    for Claim {
+        ctx,
+        fingerprint,
+        currency,
+        units,
+        atto,
+    } in records
+    {
+        let (entry, fold, seen) = by_ctx.entry(ctx).or_insert_with(|| {
+            (
+                ClaimedBatch {
+                    ctx,
+                    count: 0,
+                    f_fold: FoldAccumulator::new().root_bytes(),
+                    currency: Some(currency),
+                    units: 0,
+                    atto: 0,
+                    invalid: None,
+                },
+                FoldAccumulator::new(),
+                BTreeSet::new(),
+            )
         });
+        if !seen.insert(fingerprint) {
+            continue;
+        }
         entry.count += 1;
+        fold.add(&fingerprint, &ctx);
+        entry.f_fold = fold.root_bytes();
         if entry.currency != Some(currency) {
             entry.currency = None;
         }
@@ -509,7 +553,7 @@ pub fn tally_claimed(
             None => entry.invalid = Some("batch total exceeds u64 units".to_string()),
         }
     }
-    by_ctx.into_values().collect()
+    by_ctx.into_values().map(|(batch, _, _)| batch).collect()
 }
 
 /// A stand-in committee for tests: one BLS12-381 key signs every handle.
@@ -674,15 +718,21 @@ mod tests {
         }
     }
 
-    fn one_batch() -> ClaimedBatch {
-        ClaimedBatch {
-            ctx: [0xC7; 32],
-            count: 1,
-            currency: Some(826),
-            units: 42,
-            atto: 0,
-            invalid: None,
+    /// A claim of one record, with a fingerprint distinct per `n`.
+    fn claim(ctx: [u8; 32], n: u8, currency: u16, units: u64, atto: u64) -> Claim {
+        Claim {
+            ctx,
+            fingerprint: [n; 32],
+            currency,
+            units,
+            atto,
         }
+    }
+
+    fn one_batch() -> ClaimedBatch {
+        tally_claimed([claim([0xC7; 32], 1, 826, 42, 0)])
+            .pop()
+            .expect("one context")
     }
 
     #[test]
@@ -743,6 +793,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 3,
+            f_fold: [0xF0; 32],
         };
         let handle = committee.handle(&request);
         assert_eq!(handle.group_key, committee.group_key());
@@ -803,6 +854,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 3,
+            f_fold: [0xF0; 32],
         });
         for key in [
             Vec::new(),
@@ -830,6 +882,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 3,
+            f_fold: [0xF0; 32],
         });
         for dst in [Vec::new(), "BDP-FS-HANDLE-Vé".as_bytes().to_vec()] {
             let err = verify_handle(&CommitteeHandle {
@@ -845,10 +898,10 @@ mod tests {
     fn test_tally_sums_per_context_and_flags_mixed_currencies() {
         const ATTO: u64 = 1_000_000_000_000_000_000;
         let batches = tally_claimed([
-            ([1u8; 32], 826, 10, ATTO - 1),
-            ([1u8; 32], 826, 5, 2),
-            ([2u8; 32], 826, 1, 0),
-            ([2u8; 32], 978, 1, 0),
+            claim([1u8; 32], 1, 826, 10, ATTO - 1),
+            claim([1u8; 32], 2, 826, 5, 2),
+            claim([2u8; 32], 3, 826, 1, 0),
+            claim([2u8; 32], 4, 978, 1, 0),
         ]);
         assert_eq!(batches.len(), 2);
         let one = &batches[0];
@@ -858,14 +911,60 @@ mod tests {
         );
         let two = &batches[1];
         assert_eq!((two.count, two.currency), (2, None));
+        assert_ne!(
+            one.f_fold, two.f_fold,
+            "the context is inside every leaf, so two batches never share a fold",
+        );
+    }
+
+    #[test]
+    fn test_a_record_claimed_twice_counts_folds_and_totals_once() {
+        // The same fingerprint under one context is one claim to the
+        // committee (`Idempotent`), so a seal that counted, folded or
+        // totalled it twice would describe a batch the service does not hold.
+        let twice = tally_claimed([
+            claim([5u8; 32], 1, 826, 7, 0),
+            claim([5u8; 32], 1, 826, 7, 0),
+        ]);
+        let once = tally_claimed([claim([5u8; 32], 1, 826, 7, 0)]);
+        assert_eq!(twice.len(), 1);
+        assert_eq!(twice[0].count, 1);
+        assert_eq!(twice[0].units, 7);
+        assert_eq!(twice[0], once[0]);
+
+        // Two records that really are two still count and fold as two.
+        let two = tally_claimed([
+            claim([5u8; 32], 1, 826, 7, 0),
+            claim([5u8; 32], 2, 826, 7, 0),
+        ]);
+        assert_eq!((two[0].count, two[0].units), (2, 14));
+        assert_ne!(two[0].f_fold, once[0].f_fold);
+    }
+
+    #[test]
+    fn test_the_tally_folds_what_the_service_folds() {
+        // The fold a batch declares is the fold of its own won fingerprints
+        // under its own context — the value the committee recomputes from its
+        // pool. Checked against the module that owns the layout so the tally
+        // cannot quietly fold something else (a different order, the amounts,
+        // no context).
+        let ctx = [0xC7u8; 32];
+        let batches = tally_claimed([claim(ctx, 0x22, 826, 1, 0), claim(ctx, 0x11, 826, 2, 0)]);
+        let mut expected = crate::fold::FoldAccumulator::new();
+        expected.add(&[0x11; 32], &ctx);
+        expected.add(&[0x22; 32], &ctx);
+        assert_eq!(batches[0].f_fold, expected.root_bytes());
     }
 
     #[tokio::test]
     async fn test_tally_refuses_to_wrap_or_accept_malformed_amounts() {
         const ATTO: u64 = 1_000_000_000_000_000_000;
-        let over = tally_claimed([([3u8; 32], 826, u64::MAX, 0), ([3u8; 32], 826, 1, 0)]);
+        let over = tally_claimed([
+            claim([3u8; 32], 1, 826, u64::MAX, 0),
+            claim([3u8; 32], 2, 826, 1, 0),
+        ]);
         assert!(over[0].invalid.as_deref().unwrap().contains("exceeds"));
-        let bad_atto = tally_claimed([([4u8; 32], 826, 1, ATTO)]);
+        let bad_atto = tally_claimed([claim([4u8; 32], 1, 826, 1, ATTO)]);
         assert!(bad_atto[0].invalid.as_deref().unwrap().contains("10^18"));
         // A bad batch is reported as such by the seal source, not sealed.
         let committee = Arc::new(StandInCommittee::new(3, 9));
@@ -883,9 +982,9 @@ mod tests {
         let committee = Arc::new(StandInCommittee::new(3, 9));
         let source = CommitteeSealSource::new(committee.clone(), ATTESTER);
         let claimed = tally_claimed([
-            ([0xC7; 32], 826, 42, 0),
-            ([0xC8; 32], 826, 1, 0),
-            ([0xC8; 32], 978, 1, 0),
+            claim([0xC7; 32], 1, 826, 42, 0),
+            claim([0xC8; 32], 2, 826, 1, 0),
+            claim([0xC8; 32], 3, 978, 1, 0),
         ]);
         let attempts = source.seals_for(&claimed, 4).await;
         // The mixed-currency batch is not sealed, and says so; the other is.
@@ -946,6 +1045,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 1,
+            f_fold: [0xF0; 32],
         };
         assert_eq!(sealer.seal(&request).await, Ok(None));
         let other = SealRequest {
@@ -1003,6 +1103,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 1,
+            f_fold: [0xF0; 32],
         };
         let handle = committee.handle(&request);
         assert!(verify_handle(&handle).is_ok());

@@ -16,7 +16,7 @@ use bdp_integration::{
 };
 use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_sync_commitment::CommitmentChange;
-use bdp_sync_prover::ProvedChange;
+use bdp_sync_prover::{Claim, ProvedChange};
 
 use crate::claim::{self, NotFingerprinted};
 
@@ -75,20 +75,24 @@ pub struct FingerprintedChange<C> {
 }
 
 impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedChange<C> {
-    fn claimed(&self) -> Option<([u8; 32], u16, u64, u64)> {
-        if self.fingerprint.is_err() {
+    fn claimed(&self) -> Option<Claim> {
+        // The fingerprint is the claim's identity, not an attribute of it: the
+        // seal's count and fold range over the distinct fingerprints the batch
+        // won, so a record with none is not in the batch at all.
+        let Ok(fingerprint) = &self.fingerprint else {
             return None;
-        }
+        };
         let tx = match &self.change.commitment_change().change {
             TransactionChange::Added(tx) | TransactionChange::Modified(tx) => tx,
             TransactionChange::Removed { .. } => return None,
         };
-        Some((
-            self.ctx,
-            tx.amount.currency as u16,
-            tx.amount.base,
-            tx.amount.atto,
-        ))
+        Some(Claim {
+            ctx: self.ctx,
+            fingerprint: *fingerprint.as_bytes(),
+            currency: tx.amount.currency as u16,
+            units: tx.amount.base,
+            atto: tx.amount.atto,
+        })
     }
 }
 
