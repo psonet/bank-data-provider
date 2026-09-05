@@ -145,9 +145,11 @@ pub struct FingerprintConfig {
     #[serde(default)]
     pub tls: Option<TlsConfig>,
 
-    /// Path to the organisation's attester key seed (32 bytes, hex; the
-    /// file `cli attester keygen --out` writes). The BDP authenticates to
-    /// the committee with it (RFC-0015); its address must be `attester`.
+    /// Path to the organisation's attester key seed: the SRA's secp256k1
+    /// wallet key as a 32-byte hex scalar (the file `cli attester keygen
+    /// --out` writes). The BDP signs its seal requests to the committee with
+    /// it (RFC-0015; recoverable ECDSA over keccak256, so the service
+    /// recovers the address); its Ethereum address must be `attester`.
     /// Absent: seal proposals cannot be signed once the committee serves
     /// them.
     #[serde(default)]
