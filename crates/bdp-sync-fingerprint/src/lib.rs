@@ -92,10 +92,12 @@
 //! `derive_ctx` in this crate's `stage` module.
 
 pub mod claim;
+pub mod seal;
 
 mod stage;
 
 pub use claim::NotFingerprinted;
+pub use seal::{seal_request_message, FingerprintSealer, SEAL_REQUEST_DOMAIN};
 pub use stage::{
     FingerprintBatchInfo, FingerprintedChange, HasRecord, TransactionSyncFingerprinter,
 };
