@@ -106,6 +106,25 @@ provisions the VCEK certificate table in the extended report (GCP does;
 see "Known gaps"). The binary must be the release build (`devmode` off) so
 the upstream URL is compiled in.
 
+The published images are `FROM scratch` and drop to UID 65534, which
+has two consequences for `/dev/sev-guest`:
+
+- The image contains no `/dev`; the container runtime populates it. Pass
+  the node through explicitly (`--device /dev/sev-guest` for Docker and
+  Podman; a `hostPath` volume plus a matching device rule in Kubernetes).
+  Without it the binary reports the device as missing even though the
+  guest kernel created it.
+- The guest kernel creates the node as `0600 root:root`. Either install a
+  udev rule on the guest that opens it to the container's UID or group
+  (e.g. `KERNEL=="sev-guest", MODE="0660", GROUP="sev"` and `--group-add`
+  the matching GID), or run the container as root. The image itself does
+  not need to change.
+
+The identity cache (`SNP_GET_DERIVED_KEY`) is requested as `MSG_KEY_REQ`
+version 1: the mainline `sev-guest` driver carries the version 1 request
+layout, and the key is not bound to the launch mitigation vector, so it
+survives host firmware and mitigation updates.
+
 ```hocon
 tee {
   platform = "snp"
