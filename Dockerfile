@@ -15,6 +15,10 @@
 FROM alpine:3.21 AS certs
 RUN apk add --no-cache ca-certificates
 
+# A static shell, for the entrypoint alone. `scratch` has none, and the snp
+# profile needs one command run before the server starts (see entrypoint.sh).
+FROM busybox:1.36-musl AS busybox
+
 FROM scratch AS runtime
 ARG BIN_NAME
 
@@ -23,7 +27,11 @@ COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 # arrives at 0644 in CI. Force the bit back on at COPY time.
 COPY --chmod=0755 dist/${BIN_NAME} /usr/local/bin/server
 COPY docker/docker.conf /etc/server/docker.conf
+COPY --from=busybox /bin/busybox /bin/busybox
+COPY --chmod=0755 docker/entrypoint.sh /entrypoint.sh
 
+# Unchanged: the entrypoint creates the SEV-SNP device node only where the
+# driver is present and the capability granted, and otherwise does nothing.
 USER 65534
 
-ENTRYPOINT ["/usr/local/bin/server", "-vv", "-c", "/etc/server/docker.conf"]
+ENTRYPOINT ["/entrypoint.sh", "-vv", "-c", "/etc/server/docker.conf"]
