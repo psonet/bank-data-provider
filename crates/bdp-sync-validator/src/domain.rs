@@ -9,7 +9,7 @@
 //!
 //! IDENTITY        0x01   report_data = SHA-512(DST ‖ 0x01 ‖ enclave_pk ‖ rm_digest)
 //! SYNC_CHANGE     0x11   sig = Ed25519(DST ‖ 0x11 ‖ ctx ‖ change_payload)
-//! SETTLEMENT      0x12   (reserved)
+//! SETTLEMENT      0x12   sig = Ed25519(DST ‖ 0x12 ‖ settlement_payload)
 //! SYNC_COMMITMENT 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
 //! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
 //!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
@@ -27,7 +27,7 @@ pub const DOMAIN_SEPARATOR: &[u8] = b"bdp-enclave-v1";
 pub const TAG_IDENTITY: u8 = 0x01;
 /// Tag of a per-change signature.
 pub const TAG_SYNC_CHANGE: u8 = 0x11;
-/// Tag of the settlement statement (reserved; nothing produces it yet).
+/// Tag of the settlement statement of a `BatchSeal` (RFC-0015).
 pub const TAG_SETTLEMENT: u8 = 0x12;
 /// Tag of the session-level commitment signature.
 pub const TAG_SYNC_COMMITMENT: u8 = 0x13;

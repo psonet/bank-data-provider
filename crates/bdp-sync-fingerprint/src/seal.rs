@@ -23,13 +23,15 @@
 //!
 //! # What comes back, and what is done with it
 //!
-//! The committee's certificate: the epoch and day it established, and the
-//! group key, tag and signature the handle is verified under. Nothing here
-//! verifies it — [`CommitteeSealSource`](bdp_sync_prover::CommitteeSealSource)
-//! does, in the enclave, under exactly the key and tag delivered, and the seal
-//! it signs discloses both. An empty `handle_sig` is an answer and not an
-//! error: the batch is sealed, no certificate exists for it, and the sync
-//! completes without one.
+//! The committee's certificate: the signing epoch it certified under, the day
+//! it established, and the group key, tag and signature the handle is verified
+//! under. Nothing here verifies it —
+//! [`CommitteeSealSource`](bdp_sync_prover::CommitteeSealSource) does, in the
+//! enclave, under exactly the key and tag delivered, and the seal it signs
+//! discloses both, together with the count and fold the certificate commits
+//! to. An empty `handle_sig` is an answer and not an error: the batch is
+//! sealed, no certificate exists for it, and the sync completes without one —
+//! and the recovery read may return one for the same batch later.
 //!
 //! # The call is bounded
 //!
@@ -43,8 +45,15 @@
 //! and the certificate is recoverable from finalized state
 //! (`GetSealedBatch`), byte-identical, because the committee re-signs a
 //! message rebuilt from the record's own facts and threshold BLS is
-//! deterministic. Proposing again instead would risk a second attempt id over
-//! a cursor already sealed, which the service refuses as equivocation.
+//! deterministic.
+//!
+//! Proposing again is not a second attempt at the same thing: the id is the
+//! *batch's*, derived from the context and the commitment sequence, and both
+//! are stable until the batch commits. So an honest re-run of a failed sync
+//! sends the identical `(ctx, seal_id, count, f_fold)` tuple, which the
+//! service answers idempotently; a re-proposal whose tuple differs over a
+//! cursor already sealed is equivocation, refused, and that batch completes
+//! uncertified.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -135,10 +144,11 @@ impl FingerprintSealer {
     /// The certificate an answer carries, or `None` when it carries none.
     ///
     /// The handle is built from the values **this side sent**, not from the
-    /// response: the committee's signature covers the attester, the context
-    /// and the attempt, so a certificate over a different tuple fails the
-    /// pairing check the enclave then runs. There is nothing to echo-check
-    /// that the signature does not already bind.
+    /// response: the committee's signature covers the attester, the context,
+    /// the seal id and — since the v3 handle message — the count and the
+    /// fold, so a certificate over a different tuple fails the pairing check
+    /// the enclave then runs. There is nothing to echo-check that the
+    /// signature does not already bind.
     fn handle_of(request: &SealRequest, answer: SealAnswer) -> Option<CommitteeHandle> {
         if answer.handle_sig.is_empty() {
             return None;
@@ -147,6 +157,8 @@ impl FingerprintSealer {
             attester: request.attester,
             ctx: request.ctx,
             seal_id: request.seal_id.to_vec(),
+            count: request.count,
+            f_fold: request.f_fold,
             fs_epoch: answer.fs_epoch,
             group_key: answer.group_key,
             dst: answer.dst.into_bytes(),
@@ -230,7 +242,7 @@ mod tests {
     use super::*;
 
     /// The 20-byte attester and 32-byte cursor of the cross-repo pin, and the
-    /// attempt id they go with — the same fixed values the fingerprint
+    /// seal id they go with — the same fixed values the fingerprint
     /// service's `fp-core::seal` tests use.
     const CTX: [u8; 32] = [0xC7; 32];
     const SEAL_ID_HEX: &str = "10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b";
@@ -246,7 +258,7 @@ mod tests {
     /// (`fp-core`, `seal::tests::seal_request_message_layout_is_pinned`).
     #[test]
     fn test_the_seal_request_message_matches_the_service_vector() {
-        assert_eq!(hex::encode(seal_id()), SEAL_ID_HEX, "the attempt id");
+        assert_eq!(hex::encode(seal_id()), SEAL_ID_HEX, "the seal id");
         let msg = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32]);
         assert_eq!(msg.len(), 22 + 32 + 32 + 8 + 32);
         assert_eq!(&msg[..22], b"pso-fp-seal-request-v1");
@@ -290,7 +302,15 @@ mod tests {
         // committee's statement and the proposer's cannot be confused.
         assert_ne!(
             &base[..16],
-            &bdp_sync_prover::seal::handle_message(&[0xA7; 20], &CTX, &seal_id(), 9, 20_331)[..16]
+            &bdp_sync_prover::seal::handle_message(
+                &[0xA7; 20],
+                &CTX,
+                &seal_id(),
+                42,
+                &[0xF0; 32],
+                9,
+                20_331
+            )[..16]
         );
     }
 
@@ -376,6 +396,13 @@ mod tests {
         assert_eq!(handle.attester, request.attester);
         assert_eq!(handle.ctx, request.ctx);
         assert_eq!(handle.seal_id, request.seal_id.to_vec());
+        // The count and the fold come from the request, not the response:
+        // the committee signed the values this side sent, so a certificate
+        // over any other tuple fails the pairing check in the enclave.
+        assert_eq!(
+            (handle.count, handle.f_fold),
+            (request.count, request.f_fold)
+        );
         assert_eq!((handle.fs_epoch, handle.worldwide_day), (9, 20_331));
         assert_eq!(handle.group_key, vec![0xAA; 96]);
         assert_eq!(

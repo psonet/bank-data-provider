@@ -148,9 +148,20 @@ pub struct AttestationReport {
 pub struct BatchSeal {
     /// The deduplication context the seal covers.
     pub context: [u8; 32],
-    /// This sealing attempt.
+    /// This batch's seal id.
     pub seal_id: Vec<u8>,
-    /// The committee signing epoch that verified the batch.
+    /// How many **distinct fingerprints** the batch claimed under
+    /// `context`: what the enclave tallied, what the fingerprint service
+    /// checked against its finalized claims, and what the committee's
+    /// handle certified. Signed into `settle_sig`.
+    pub count: u64,
+    /// The fold of those fingerprints under `context` (RFC-0015): the one
+    /// aggregate a reader can recompute from the claimed records and
+    /// compare with what the committee certified. Signed into `settle_sig`.
+    pub f_fold: [u8; 32],
+    /// The committee signing epoch that certified the batch: the epoch of
+    /// the key the handle verified under, not of the claim pool the batch
+    /// was accumulated in.
     pub fs_epoch: u32,
     /// The committee key the enclave verified the handle under, as the
     /// fingerprint service delivered it with the seal (BLS12-381 G2,

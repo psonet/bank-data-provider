@@ -397,6 +397,10 @@ where
                                 // fingerprint service delivered them.
                                 fs_group_key: seal.fs_group_key.clone().into(),
                                 handle_dst: seal.handle_dst.clone().into(),
+                                // What the batch claimed, as the committee
+                                // certified it and the enclave signed it.
+                                count: seal.count,
+                                f_fold: seal.f_fold.to_vec().into(),
                                 _unknown_fields: Default::default(),
                             })
                             .collect(),

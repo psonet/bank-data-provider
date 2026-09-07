@@ -70,10 +70,10 @@ pub use registry::{
     BinaryEntry, MeasurementEntry, RegistryError, VerifierRegistry, REGISTRY_SCHEMA_VERSION,
 };
 pub use signature::{
-    build_change_signing_message, build_commitment_signing_message,
+    build_change_signing_message, build_commitment_signing_message, build_handle_message,
     build_settlement_signing_message, build_signing_payload, compute_content_hash, compute_id_hash,
-    decode_committee_key, verify_change_signature, verify_commitment_signature,
-    verify_settlement_signature, ChangeFields, CommitmentFields, SettlementFields,
+    decode_committee_key, decode_seal_fold, verify_change_signature, verify_commitment_signature,
+    verify_settlement_signature, ChangeFields, CommitmentFields, SettlementFields, HANDLE_DOMAIN,
 };
 pub use snp::{
     verify_snp_attestation_with_crls, verify_snp_report, SnpReportSummary, SnpRoots,

@@ -169,14 +169,18 @@ message BatchSeal {
   reserved 1, 3, 4;
   reserved "deployment_id", "handle_signature", "submission_private_key";
 
-  // Identifies this sealing attempt. Derived in the enclave as
+  // Identifies this batch. Derived in the enclave as
   // SHA-256("bdp-seal-id-v1" || context || u64le(sequence)) from the
-  // deduplication context and the account's commitment sequence, so retries
-  // of one batch are distinct. Both inputs are known outside the enclave
-  // (the context is rederivable, the sequence is on the wire), so the id is
-  // NOT a secret and nothing may be built on its unpredictability: what
-  // binds it is the committee's signature over it and the enclave's over
-  // the seal. L2 spends it once.
+  // deduplication context and the account's commitment sequence, both of
+  // which are stable until the batch commits — so an honest retry of a
+  // failed sync re-proposes the identical (context, seal_id, count, f_fold)
+  // tuple and the fingerprint service answers it idempotently, while a
+  // changed tuple over a cursor already sealed is equivocation and leaves
+  // that batch uncertified. Both inputs are known outside the enclave (the
+  // context is rederivable, the sequence is on the wire), so the id is NOT
+  // a secret and nothing may be built on its unpredictability: what binds
+  // it is the committee's signature over it and the enclave's over the
+  // seal. L2 spends it once.
   bytes seal_id = 2;
 
   // The batch total: the sum over exactly the records this sync claimed —
@@ -196,6 +200,7 @@ message BatchSeal {
   //     || u32le(len) || fs_group_key || rm_digest
   //     || u32le(len) || commitment_root || u64le(sequence)
   //     || u16le(currency) || u64le(units) || u64le(atto) || u64le(worldwide_day)
+  //     || u64le(count) || f_fold
   //
   // `commitment_root` and `sequence` are the enclosing SyncCommitment's:
   // the seal names the committed state its total was computed from, so a
@@ -217,9 +222,11 @@ message BatchSeal {
   // its committee key.
   bytes settle_sig = 7;
 
-  // Which of the committee's signing epochs verified this batch; selects
-  // the `fs_group_key` a verifier rebuilds the payload with. Signed through
-  // the payload above.
+  // Which of the committee's signing epochs certified this batch — the
+  // epoch of the key `handle_sig` was made under, established at
+  // certification time, not the epoch of the claim pool the batch was
+  // accumulated in. It selects the `fs_group_key` a verifier rebuilds the
+  // payload with. Signed through the payload above.
   uint32 fs_epoch = 8;
 
   // The deduplication context this seal covers
@@ -241,6 +248,22 @@ message BatchSeal {
   // how the handle signature was checked.
   bytes fs_group_key = 10;
   string handle_dst = 11;
+
+  // What the batch claimed, as the enclave tallied it and the committee
+  // certified it (RFC-0015): `count` is the number of DISTINCT fingerprints
+  // the sync won under `context` — a record delivered twice is one claim —
+  // and `f_fold` is their 32-byte fold under that same context, the one
+  // aggregate a reader can recompute from the claimed records. The
+  // committee's handle signs both, so the certificate is a statement about
+  // this batch's contents and cannot be moved onto a batch of another size
+  // or another set of fingerprints; `settle_sig` signs both too, so a
+  // verifier reads them as the enclave's statement rather than the host's.
+  //
+  // A seal from a provider older than this contract carries neither: its
+  // `f_fold` is absent, and a verifier refuses such a seal rather than
+  // rebuild the settlement payload under a guessed message.
+  uint64 count = 12;
+  bytes f_fold = 13;
 }
 
 message ListTransactionsResponseItem {

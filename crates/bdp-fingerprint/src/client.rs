@@ -252,7 +252,9 @@ pub const ATTESTER_ADDRESS_LEN: usize = 20;
 pub struct SealProposal {
     /// The batch cursor being sealed.
     pub ctx: [u8; 32],
-    /// This sealing attempt, distinct per attempt.
+    /// This batch's seal id. Derived from the cursor and the account's
+    /// commitment sequence, so a re-run of a failed sync proposes the same
+    /// one and the service answers it idempotently.
     pub seal_id: [u8; 32],
     /// Distinct fingerprints the batch won under `ctx`.
     pub count: u64,
@@ -277,7 +279,10 @@ pub struct SealProposal {
 pub struct SealAnswer {
     /// The finalized height the seal was applied at.
     pub applied_height: u64,
-    /// The committee signing epoch that produced `handle_sig`.
+    /// The committee **signing epoch** that produced `handle_sig`: the epoch
+    /// of the key the certificate is verified under, as it stood when the
+    /// batch was certified. It is not the epoch of the claim pool the batch
+    /// accumulated in, and a caller must not read it as one.
     pub fs_epoch: u32,
     /// The settlement day the committee dates the batch to.
     pub worldwide_day: u64,
@@ -286,9 +291,12 @@ pub struct SealAnswer {
     /// The RFC 9380 hash-to-curve tag `handle_sig` verifies under.
     pub dst: String,
     /// The committee's threshold signature over the handle message:
-    /// BLS12-381 G1, compressed. **Empty means no certificate** — the batch is
-    /// sealed, but the committee could not sign for its epoch — which is an
-    /// answer, not an error.
+    /// BLS12-381 G1, compressed. **Empty means not yet certified** — the batch
+    /// is sealed, but the committee could not sign for its epoch — which is an
+    /// answer, not an error. It is not a final answer either: the batch stays
+    /// sealed, and a later recovery read
+    /// ([`get_sealed_batch`](FingerprintClient::get_sealed_batch)) may return
+    /// a certificate for it. The sync that proposed it completes without one.
     pub handle_sig: Vec<u8>,
 }
 

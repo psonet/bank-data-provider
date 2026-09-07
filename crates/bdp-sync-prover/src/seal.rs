@@ -2,13 +2,12 @@
 //!
 //! A sealed batch needs three things the enclave establishes before it
 //! signs `settle_sig`: the deduplication committee's **handle** over the
-//! batch, verified here against the committee key for the handle's epoch;
-//! the **certified total**, the sum of the records this sync claimed, in one
-//! currency; and a **seal id** distinct per attempt. The id is not a
-//! secret — it is derived from the context and the account's commitment
-//! sequence, both of which whoever holds the stream can compute — what
-//! binds it is the committee's signature over it and the enclave's over the
-//! seal.
+//! batch, verified here against the committee key the handle carries; the
+//! **certified total**, the sum of the records this sync claimed, in one
+//! currency; and a **seal id** for the batch. The id is not a secret — it is
+//! derived from the context and the account's commitment sequence, both of
+//! which whoever holds the stream can compute — what binds it is the
+//! committee's signature over it and the enclave's over the seal.
 //!
 //! **The BDP holds no committee configuration**: no group key, no committee
 //! id, no hash-to-curve tag, no pin. The fingerprint service returns, with
@@ -27,7 +26,8 @@
 //! sign no proposal, so it sends none. The handle format this crate accepts:
 //!
 //! ```text
-//! handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+//! handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+//!                                     ‖ u64le(count) ‖ f_fold(32)
 //!                                     ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
 //! lp(x)            = u32le(len x) ‖ x
 //! handle.signature = BLS12-381 threshold signature over handle_message (G1, 48 bytes compressed)
@@ -36,10 +36,14 @@
 //! verify:  e(signature, G2) == e(H2C(handle_message, dst), group_key)
 //! ```
 //!
-//! The epoch and the day are in the message (v2, RFC-0015) so the enclave
-//! certifies a day the committee stated rather than one the host put in
-//! the response, and so a handle cannot be replayed under another epoch's
-//! key.
+//! **The certificate commits to the batch's contents** (v3, RFC-0015):
+//! `count` and `f_fold` are the two statements about the batch this side
+//! sent and the service checked against its own finalized claims, and the
+//! committee now signs them, so a certificate cannot be moved onto a batch
+//! of another size or another set of fingerprints. The epoch and the day
+//! are in the message for the same reason: the enclave certifies a day the
+//! committee stated rather than one the host put in the response, and a
+//! handle cannot be replayed under another epoch's key.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -63,7 +67,7 @@ use crate::prover::{SealInput, SealSource};
 use crate::signing::Claim;
 
 /// Domain of the handle message.
-pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v2";
+pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v3";
 /// Domain of the seal id derivation.
 const SEAL_ID_DOMAIN: &[u8] = b"bdp-seal-id-v1";
 
@@ -96,8 +100,20 @@ impl fmt::Display for SealError {
 
 impl std::error::Error for SealError {}
 
-/// `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`: distinct per attempt
-/// of a batch.
+/// `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`: the id of a batch,
+/// not of an attempt at one.
+///
+/// **This is what makes a retry safe.** Both inputs are stable until the
+/// batch commits — the context is derived from the previous cursor and
+/// `sequence` is the account's commitment sequence, which advances only
+/// when the batch commits (RFC-0012) — so a sync that fails and is run
+/// again re-derives the identical `(ctx, seal_id, count, f_fold)` tuple and
+/// the service answers it idempotently, with the certificate it already
+/// made. A *different* tuple over a cursor already sealed is not a retry
+/// but equivocation: the service refuses it, and that batch completes
+/// uncertified. Nothing here retries on its own; see
+/// [`CommitteeSealer`]'s contract for the one recovery read a timeout is
+/// allowed.
 ///
 /// Both inputs are known outside the enclave — the context is rederivable
 /// and `sequence` is on the wire in the commitment — so the id is not a
@@ -111,15 +127,28 @@ pub fn seal_id(ctx: &[u8; 32], sequence: u64) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The bytes the committee signs for a handle.
+/// The bytes the committee signs for a handle (v3, RFC-0015).
+///
+/// ```text
+/// "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+///                    ‖ u64le(count) ‖ f_fold(32)
+///                    ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+/// ```
+///
+/// **A cross-repo wire contract**: the fingerprint service builds the same
+/// bytes from the claims it finalized for the batch and signs them
+/// (`fp-core`'s `seal`). A byte of drift refuses every certificate.
 pub fn handle_message(
     attester: &[u8; 20],
     ctx: &[u8; 32],
     seal_id: &[u8],
+    count: u64,
+    f_fold: &[u8; 32],
     fs_epoch: u32,
     worldwide_day: u64,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HANDLE_DOMAIN.len() + 20 + 32 + 4 + seal_id.len() + 12);
+    let mut out =
+        Vec::with_capacity(HANDLE_DOMAIN.len() + 20 + 32 + 4 + seal_id.len() + 8 + 32 + 12);
     out.extend_from_slice(HANDLE_DOMAIN);
     out.extend_from_slice(attester);
     out.extend_from_slice(ctx);
@@ -129,9 +158,16 @@ pub fn handle_message(
             .to_le_bytes(),
     );
     out.extend_from_slice(seal_id);
-    // The committee signs the epoch it verified the batch in and the day it
-    // dated the batch to: the enclave then certifies a day the committee
-    // stated, not one an untrusted host put in the response (stack review).
+    // The certificate commits to the batch's contents: the count and the
+    // fold this side sent are the two values the service checked against
+    // its own finalized claims, so a signature over them cannot be moved
+    // onto a batch of another size or another set of fingerprints.
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(f_fold);
+    // The committee signs the signing epoch that certified the batch and
+    // the day it dated the batch to: the enclave then certifies a day the
+    // committee stated, not one an untrusted host put in the response
+    // (stack review).
     out.extend_from_slice(&fs_epoch.to_le_bytes());
     out.extend_from_slice(&worldwide_day.to_le_bytes());
     out
@@ -151,7 +187,15 @@ pub struct CommitteeHandle {
     pub attester: [u8; 20],
     pub ctx: [u8; 32],
     pub seal_id: Vec<u8>,
-    /// The committee signing epoch that produced `signature`.
+    /// The distinct fingerprints the batch claimed, as the proposal stated
+    /// them: the certificate commits to the batch's contents (v3), so this
+    /// is a signed field and not an echo the enclave has to trust.
+    pub count: u64,
+    /// The fold of those fingerprints under `ctx`, likewise signed.
+    pub f_fold: [u8; 32],
+    /// The committee signing epoch that certified the batch — the epoch of
+    /// the key `signature` was made under, not the epoch of the claim pool
+    /// the batch was accumulated in.
     pub fs_epoch: u32,
     /// The key `signature` was made under: BLS12-381 G2, compressed
     /// (96 bytes).
@@ -235,6 +279,8 @@ pub fn verify_handle(handle: &CommitteeHandle) -> Result<(), SealError> {
         &handle.attester,
         &handle.ctx,
         &handle.seal_id,
+        handle.count,
+        &handle.f_fold,
         handle.fs_epoch,
         handle.worldwide_day,
     );
@@ -425,10 +471,22 @@ impl CommitteeSealSource {
                 "handle is for another attester, context or attempt".into(),
             ));
         }
+        // The certificate commits to the batch's contents, so a handle over
+        // another count or fold is a certificate for another batch — caught
+        // here by name rather than as a pairing failure, and never signed
+        // into a seal that would disclose numbers the committee did not
+        // certify.
+        if handle.count != batch.count || handle.f_fold != batch.f_fold {
+            return Err(SealError::HandleInvalid(
+                "handle certifies another count or fold than this batch".into(),
+            ));
+        }
         verify_handle(&handle)?;
         Ok(Some(SealInput {
             context: batch.ctx,
             seal_id: id.to_vec(),
+            count: batch.count,
+            f_fold: batch.f_fold,
             fs_epoch: handle.fs_epoch,
             fs_group_key: handle.group_key,
             handle_dst: handle.dst,
@@ -628,6 +686,8 @@ pub mod stand_in {
                 attester: request.attester,
                 ctx: request.ctx,
                 seal_id: request.seal_id.to_vec(),
+                count: request.count,
+                f_fold: request.f_fold,
                 fs_epoch: self.epoch,
                 group_key: self.group_key(),
                 dst: self.dst.clone(),
@@ -635,6 +695,8 @@ pub mod stand_in {
                     &request.attester,
                     &request.ctx,
                     &request.seal_id,
+                    request.count,
+                    &request.f_fold,
                     self.epoch,
                     self.worldwide_day,
                 )),
@@ -666,6 +728,8 @@ mod tests {
         Attester,
         Ctx,
         SealId,
+        Count,
+        Fold,
     }
 
     /// A committee that signs a valid handle — for another request than the
@@ -686,6 +750,8 @@ mod tests {
                 Swap::Attester => other.attester = [0xB0; 20],
                 Swap::Ctx => other.ctx[0] ^= 0xFF,
                 Swap::SealId => other.seal_id = seal_id(&other.ctx, u64::MAX),
+                Swap::Count => other.count += 1,
+                Swap::Fold => other.f_fold[0] ^= 0xFF,
             }
             Box::pin(async move { Ok(Some(self.committee.handle(&other))) })
         }
@@ -743,6 +809,10 @@ mod tests {
             .expect("one context")
     }
 
+    /// **Byte-for-byte pin of the handle message (v3).** The fingerprint
+    /// service builds the same bytes from its own finalized claims and signs
+    /// them; a byte of drift refuses every certificate, so the layout is
+    /// pinned field by field and as a whole.
     #[test]
     fn test_seal_id_and_handle_message_are_pinned() {
         let ctx = [0xC7; 32];
@@ -753,22 +823,68 @@ mod tests {
         h.update(5u64.to_le_bytes());
         assert_eq!(id, <[u8; 32]>::from(h.finalize()));
         assert_ne!(id, seal_id(&ctx, 6));
-        let msg = handle_message(&ATTESTER, &ctx, &id, 9, 20_331);
-        assert_eq!(&msg[..16], b"bdp-fs-handle-v2");
+        let msg = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
+        assert_eq!(msg.len(), 16 + 20 + 32 + 4 + 32 + 8 + 32 + 4 + 8);
+        assert_eq!(&msg[..16], b"bdp-fs-handle-v3");
         assert_eq!(&msg[16..36], &ATTESTER);
         assert_eq!(&msg[36..68], &ctx);
         assert_eq!(&msg[68..72], &32u32.to_le_bytes());
         assert_eq!(&msg[72..104], &id);
-        assert_eq!(&msg[104..108], &9u32.to_le_bytes());
-        assert_eq!(&msg[108..], &20_331u64.to_le_bytes());
+        assert_eq!(&msg[104..112], &42u64.to_le_bytes(), "u64le count");
+        assert_eq!(&msg[112..144], &[0xF0; 32], "f_fold");
+        assert_eq!(&msg[144..148], &9u32.to_le_bytes());
+        assert_eq!(&msg[148..], &20_331u64.to_le_bytes());
+        assert_eq!(
+            hex::encode(&msg),
+            "6264702d66732d68616e646c652d7633\
+             a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
+             c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\
+             20000000\
+             10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b\
+             2a00000000000000\
+             f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0\
+             09000000\
+             6b4f000000000000"
+                .replace(['\n', ' '], "")
+        );
+    }
+
+    #[test]
+    fn test_every_field_of_the_handle_message_moves_the_bytes() {
+        // Nothing the committee certifies rides outside the signature: the
+        // batch's contents move the message exactly as the cursor and the
+        // attempt do.
+        let ctx = [0xC7; 32];
+        let id = seal_id(&ctx, 5);
+        let base = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
+        for other in [
+            handle_message(&[0xA8; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331),
+            handle_message(&ATTESTER, &[0xC8; 32], &id, 42, &[0xF0; 32], 9, 20_331),
+            handle_message(
+                &ATTESTER,
+                &ctx,
+                &seal_id(&ctx, 6),
+                42,
+                &[0xF0; 32],
+                9,
+                20_331,
+            ),
+            handle_message(&ATTESTER, &ctx, &id, 43, &[0xF0; 32], 9, 20_331),
+            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF1; 32], 9, 20_331),
+            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 10, 20_331),
+            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_332),
+        ] {
+            assert_ne!(base, other);
+        }
     }
 
     /// The hash-to-curve point the fingerprint service signs: pinned so the two
     /// implementations cannot drift apart. The service (`fingerprint-service-next`,
     /// `fp-core/tests/seal_handle.rs`) computes this same vector with blst
     /// (`blst_hash_to_g1`, RFC 9380 `BLS12381G1_XMD:SHA-256_SSWU_RO_`) under its
-    /// `DST_SEAL`; this side computes it with arkworks. Message: attester
-    /// `0xA7`×20, ctx `0xC7`×32, `seal_id(ctx, 5)`, epoch 9, day 20331.
+    /// `DST_SEAL`; this side computes it with arkworks. Message (v3): attester
+    /// `0xA7`×20, ctx `0xC7`×32, `seal_id(ctx, 5)`, count 42, fold `0xF0`×32,
+    /// epoch 9, day 20331.
     #[test]
     fn test_handle_point_matches_the_fingerprint_service_vector() {
         use ark_serialize::CanonicalSerialize;
@@ -779,8 +895,8 @@ mod tests {
             hex::encode(id),
             "10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b"
         );
-        let msg = handle_message(&[0xA7; 20], &ctx, &id, 9, 20_331);
-        assert_eq!(msg.len(), 116);
+        let msg = handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
+        assert_eq!(msg.len(), 156);
         let point = hash_to_g1(&msg, DST_SEAL).expect("hash-to-curve");
         let mut compressed = Vec::new();
         point
@@ -788,7 +904,9 @@ mod tests {
             .expect("serialize");
         assert_eq!(
             hex::encode(compressed),
-            "88feb5b34d3c36dc919c06448bf5a5c222d236ff7beae034c3a8befc42dc45f2932a24cb2466566efa2b2361ba7c6d42"
+            "b2a65457b260a50c91dc8a9ce8e224b6a922bb9f4d8503d4464ba6304b79a9b1\
+             084ef6c22fb0702f20455b4bd7ce9e0e"
+                .replace(['\n', ' '], "")
         );
     }
 
@@ -831,6 +949,15 @@ mod tests {
         let mut other_epoch = handle.clone();
         other_epoch.fs_epoch += 1;
         assert!(verify_handle(&other_epoch).is_err());
+        // The batch's contents are certified, not echoed: a certificate read
+        // as covering another count or another set of fingerprints does not
+        // verify.
+        let mut other_count = handle.clone();
+        other_count.count += 1;
+        assert!(verify_handle(&other_count).is_err());
+        let mut other_fold = handle.clone();
+        other_fold.f_fold[0] ^= 1;
+        assert!(verify_handle(&other_fold).is_err());
         let mut other_attester = handle.clone();
         other_attester.attester[0] ^= 1;
         assert!(verify_handle(&other_attester).is_err());
@@ -849,6 +976,46 @@ mod tests {
             ..handle.clone()
         })
         .is_err());
+    }
+
+    /// A certificate the committee really made — over a batch of another
+    /// size, or another set of fingerprints — verifies as what it is: a
+    /// statement about something else. Since the v3 handle message the
+    /// batch's contents are inside the signature, so this is a pairing
+    /// failure and not a matter of trusting an echoed field.
+    #[test]
+    fn test_a_certificate_over_another_count_or_fold_does_not_verify() {
+        let committee = StandInCommittee::new(1, 7);
+        let request = SealRequest {
+            attester: ATTESTER,
+            ctx: [0xC7; 32],
+            seal_id: seal_id(&[0xC7; 32], 1),
+            count: 3,
+            f_fold: [0xF0; 32],
+        };
+        assert!(verify_handle(&committee.handle(&request)).is_ok());
+
+        // The committee signed another batch; the handle reports this one's
+        // count and fold beside that signature.
+        for other in [
+            SealRequest {
+                count: 4,
+                ..request.clone()
+            },
+            SealRequest {
+                f_fold: [0xF1; 32],
+                ..request.clone()
+            },
+        ] {
+            let handle = CommitteeHandle {
+                count: request.count,
+                f_fold: request.f_fold,
+                ..committee.handle(&other)
+            };
+            let err = verify_handle(&handle)
+                .expect_err("a certificate for another batch certifies this one of nothing");
+            assert!(matches!(err, SealError::HandleInvalid(_)), "{err}");
+        }
     }
 
     #[test]
@@ -1069,7 +1236,13 @@ mod tests {
     #[tokio::test]
     async fn test_handle_for_another_request_is_rejected() {
         let batch = one_batch();
-        for swap in [Swap::Attester, Swap::Ctx, Swap::SealId] {
+        for swap in [
+            Swap::Attester,
+            Swap::Ctx,
+            Swap::SealId,
+            Swap::Count,
+            Swap::Fold,
+        ] {
             let committee = StandInCommittee::new(5, 9);
             let sealer = Arc::new(SealsAnotherRequest { committee, swap });
             let source = CommitteeSealSource::new(sealer, ATTESTER);

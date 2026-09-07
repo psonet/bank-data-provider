@@ -45,8 +45,9 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 /// under `fs_group_key` with `handle_dst`, and the total is the sum of the
 /// claimed records in one currency.
 ///
-/// Who supplies what: `context`, `seal_id`, `currency`, `units` and `atto`
-/// are the enclave's own, computed from the records the commitment covers.
+/// Who supplies what: `context`, `seal_id`, `count`, `f_fold`, `currency`,
+/// `units` and `atto` are the enclave's own, computed from the records the
+/// commitment covers.
 /// `fs_epoch`, `worldwide_day`, `fs_group_key` and `handle_dst` come from
 /// the committee's response, and the last two are the very values the
 /// handle verified under — the deployment configures no committee, so a
@@ -57,9 +58,14 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 pub struct SealInput {
     /// The deduplication context this seal covers.
     pub context: [u8; 32],
-    /// This sealing attempt, derived in the enclave (not a secret).
+    /// This batch's seal id, derived in the enclave (not a secret).
     pub seal_id: Vec<u8>,
-    /// The committee signing epoch that produced the handle.
+    /// Distinct fingerprints this sync claimed under `context`, as tallied
+    /// in the enclave and certified by the committee's handle.
+    pub count: u64,
+    /// The fold of those fingerprints under `context`, likewise.
+    pub f_fold: [u8; 32],
+    /// The committee signing epoch that certified the batch.
     pub fs_epoch: u32,
     /// The committee key the handle verified under, as the committee
     /// delivered it: bound into the signature and disclosed with the seal.
@@ -286,6 +292,8 @@ where
                         let payload = SettlementPayload {
                             context: &input.context,
                             seal_id: &input.seal_id,
+                            count: input.count,
+                            f_fold: &input.f_fold,
                             fs_epoch: input.fs_epoch,
                             fs_group_key: &input.fs_group_key,
                             rm_digest: &rm_digest,
@@ -313,6 +321,11 @@ where
                         seals.push(BatchSeal {
                             context: input.context,
                             seal_id: input.seal_id,
+                            // The batch's contents, disclosed so a reader
+                            // can compare them with the records the stream
+                            // carries (RFC-0015).
+                            count: input.count,
+                            f_fold: input.f_fold,
                             fs_epoch: input.fs_epoch,
                             // The seal discloses the committee key and tag
                             // the enclave verified the handle under
@@ -590,6 +603,8 @@ mod tests {
                         result: Ok(Some(SealInput {
                             context: [0xC7; 32],
                             seal_id: vec![1, 2, 3],
+                            count: 2,
+                            f_fold: [0xF0; 32],
                             fs_epoch: 7,
                             fs_group_key: vec![0xAA; 96],
                             handle_dst: b"BDP-FS-HANDLE-V1".to_vec(),
@@ -620,12 +635,16 @@ mod tests {
         let seal = &summary.seals[0];
         assert_eq!(seal.fs_epoch, 7);
         assert_eq!(seal.units, 42);
+        // The seal discloses the batch's contents as the source stated them.
+        assert_eq!((seal.count, seal.f_fold), (2, [0xF0; 32]));
         // The seal discloses the committee key and tag it was made under.
         assert_eq!(seal.fs_group_key, vec![0xAA; 96]);
         assert_eq!(seal.handle_dst, "BDP-FS-HANDLE-V1");
         let expected = settlement_signing_message(&SettlementPayload {
             context: &[0xC7; 32],
             seal_id: &[1, 2, 3],
+            count: 2,
+            f_fold: &[0xF0; 32],
             fs_epoch: 7,
             fs_group_key: &[0xAA; 96],
             rm_digest: enclave.rm_digest(),

@@ -48,7 +48,7 @@ use pilota::pb::well_known_types::any::Any;
 // Verification
 use bdp_sync_validator::{
     check_srs_digest, compute_content_hash, compute_id_hash, crl_ders, decode_committee_key,
-    install_srs_from_spec, is_dev_srs, manifest_digest, verify_change_proof,
+    decode_seal_fold, install_srs_from_spec, is_dev_srs, manifest_digest, verify_change_proof,
     verify_change_signature, verify_commitment_signature, verify_local_attestation,
     verify_registration, verify_settlement_signature, verify_snp_attestation_with_crls,
     AttestationPolicy, ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
@@ -1661,6 +1661,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         fs_group_key: Vec<u8>,
         /// The hash-to-curve tag that key was used with.
         handle_dst: String,
+        /// The distinct fingerprints the batch claimed, as the seal
+        /// discloses them (RFC-0015 v3).
+        count: u64,
+        /// Their fold under the context, as disclosed — 32 bytes, or
+        /// absent on a seal older than the v3 contract.
+        f_fold: Vec<u8>,
         currency: u16,
         units: u64,
         atto: u64,
@@ -1929,6 +1935,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             fs_epoch: seal.fs_epoch,
                             fs_group_key: seal.fs_group_key.to_vec(),
                             handle_dst: seal.handle_dst.to_string(),
+                            count: seal.count,
+                            f_fold: seal.f_fold.to_vec(),
                             currency: seal
                                 .certified_total
                                 .as_ref()
@@ -2620,9 +2628,28 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
                     continue;
                 }
+                // The batch's contents are part of what the enclave signed
+                // (RFC-0015 v3). A seal that discloses no fold is one this
+                // verifier refuses rather than checks under a guessed
+                // message.
+                let f_fold = match decode_seal_fold(&seal.f_fold) {
+                    Ok(fold) => fold,
+                    Err(why) => {
+                        eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
+                        continue;
+                    }
+                };
+                eprintln!(
+                    "  Seal #{}:        {} claimed record(s), fold {}",
+                    i + 1,
+                    seal.count,
+                    hex::encode(&f_fold[..8]),
+                );
                 let fields = SettlementFields {
                     context: &seal.context,
                     seal_id: &seal.seal_id,
+                    count: seal.count,
+                    f_fold: &f_fold,
                     fs_epoch: seal.fs_epoch,
                     fs_group_key: &seal.fs_group_key,
                     rm_digest: rm,

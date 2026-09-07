@@ -61,7 +61,7 @@ const ATTESTER: [u8; 20] = [0xAB; 20];
 /// stand-in service is configured to accept.
 const ATTESTER_SEED: [u8; 32] = [0x11; 32];
 
-/// The per-account commitment sequence the seal attempt id derives from.
+/// The per-account commitment sequence the seal id derives from.
 const SEQUENCE: u64 = 4;
 
 // ── the stand-in service ────────────────────────────────────────────────
@@ -78,6 +78,11 @@ enum SealMode {
     /// Record the seal, then never answer — the response is lost, not the
     /// seal. The caller's one recovery read is what has to find it.
     LoseTheAnswer,
+    /// Certify a batch of another size: a valid threshold signature over a
+    /// statement about something else.
+    CertifyAnotherCount,
+    /// Certify another set of fingerprints, likewise.
+    CertifyAnotherFold,
 }
 
 /// Answers every item with a fingerprint derived from its id and a verdict the
@@ -155,16 +160,32 @@ impl FakeFs {
     }
 
     /// The certificate for a finalized seal, as both seal paths return it.
-    fn certificate(&self, ctx: &[u8; 32], attester: &[u8; 20], id: &[u8; 32]) -> SealBatchResponse {
+    ///
+    /// The committee signs the batch's contents with everything else (handle
+    /// message v3): `count` and `f_fold` are the ones the service checked
+    /// against its own finalized claims, so the certificate is a statement
+    /// about *this* batch and cannot be read as covering another.
+    fn certificate(
+        &self,
+        ctx: &[u8; 32],
+        attester: &[u8; 20],
+        id: &[u8; 32],
+        count: u64,
+        f_fold: &[u8; 32],
+    ) -> SealBatchResponse {
         let epoch = self.committee.epoch;
         let day = self.committee.worldwide_day;
+        let (count, f_fold) = match self.mode {
+            SealMode::CertifyAnotherCount => (count + 1, *f_fold),
+            SealMode::CertifyAnotherFold => (count, [0x99; 32]),
+            _ => (count, *f_fold),
+        };
         let handle_sig = if self.mode == SealMode::NoCertificate {
             Bytes::new()
         } else {
-            Bytes::from(
-                self.committee
-                    .sign(&handle_message(attester, ctx, id, epoch, day)),
-            )
+            Bytes::from(self.committee.sign(&handle_message(
+                attester, ctx, id, count, &f_fold, epoch, day,
+            )))
         };
         SealBatchResponse {
             sealed: true,
@@ -361,7 +382,7 @@ impl FingerprintService for FakeFs {
             ));
         }
 
-        let response = self.certificate(&ctx, &attester, &id);
+        let response = self.certificate(&ctx, &attester, &id, req.count, &f_fold);
         self.sealed
             .lock()
             .expect("lock poisoned")
@@ -394,16 +415,22 @@ impl FingerprintService for FakeFs {
         // The read returns the same certificate the seal did: the committee
         // re-signs a message rebuilt from the record's own facts, and
         // threshold BLS is deterministic, so the bytes are identical.
+        let won = self
+            .pool
+            .lock()
+            .expect("lock poisoned")
+            .get(&ctx)
+            .cloned()
+            .unwrap_or_default();
+        let mut fold = FoldAccumulator::new();
+        for f in &won {
+            fold.add(f, &ctx);
+        }
         Ok(Response::new(GetSealedBatchResponse {
             sealed: true,
-            count: self
-                .pool
-                .lock()
-                .expect("lock poisoned")
-                .get(&ctx)
-                .map_or(0, |won| won.len() as u64),
+            count: won.len() as u64,
             applied_height: record.applied_height,
-            f_fold: Default::default(),
+            f_fold: Bytes::from(fold.root_bytes().to_vec()),
             fs_epoch: record.fs_epoch,
             worldwide_day: record.worldwide_day,
             group_key: record.group_key,
@@ -902,7 +929,7 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     assert_eq!(
         proposal.seal_id.as_ref(),
         &seal_id(&ctx, SEQUENCE),
-        "the attempt id derives from the cursor and the commitment sequence",
+        "the seal id derives from the cursor and the commitment sequence, both stable until the batch commits",
     );
     assert_eq!(proposal.attester.as_ref(), &attester);
     assert_eq!(proposal.attester_sig.len(), 65);
@@ -940,6 +967,11 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
         "and the tag it was used with",
     );
     assert_eq!(
+        (seal.count, seal.f_fold),
+        (2, expected.root_bytes()),
+        "the seal discloses the batch's contents: the tally the certificate covers",
+    );
+    assert_eq!(
         (seal.currency, seal.units, seal.atto),
         (978, 24, 680_000_000_000_000_000),
         "the certified total is the sum over the records the batch won",
@@ -950,6 +982,8 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
         &SettlementFields {
             context: &seal.context,
             seal_id: &seal.seal_id,
+            count: seal.count,
+            f_fold: &seal.f_fold,
             fs_epoch: seal.fs_epoch,
             fs_group_key: &seal.fs_group_key,
             rm_digest: enclave.rm_digest(),
@@ -965,7 +999,52 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     )
     .expect("the seal verifies under the stream's enclave key");
 
+    // The certificate the committee made is rebuildable from the seal's own
+    // fields: the same bytes the enclave checked the threshold signature
+    // over, which is what makes `count` and `f_fold` on the seal the
+    // committee's statement rather than the provider's.
+    assert!(
+        bdp_sync_prover::verify_handle(&bdp_sync_prover::CommitteeHandle {
+            attester,
+            ctx: seal.context,
+            seal_id: seal.seal_id.clone(),
+            count: seal.count,
+            f_fold: seal.f_fold,
+            fs_epoch: seal.fs_epoch,
+            group_key: seal.fs_group_key.clone(),
+            dst: seal.handle_dst.clone().into_bytes(),
+            signature: fake.committee.sign(&handle_message(
+                &attester,
+                &seal.context,
+                &seal.seal_id,
+                seal.count,
+                &seal.f_fold,
+                seal.fs_epoch,
+                seal.worldwide_day,
+            )),
+            worldwide_day: seal.worldwide_day,
+        })
+        .is_ok()
+    );
+
     assert_eq!(seals_counted(&metrics, "sealed"), 1);
+}
+
+#[tokio::test]
+async fn a_certificate_over_another_count_or_fold_seals_nothing() {
+    // The committee certifies what the service checked; a certificate whose
+    // count or fold is not this batch's is a certificate for another batch.
+    // The enclave refuses it and the sync completes uncertified.
+    for wrong in [SealMode::CertifyAnotherCount, SealMode::CertifyAnotherFold] {
+        let fake = FakeFs::sealing(attester_address()).with_mode(wrong);
+        let (_fake, _enclave, metrics, summary) = sealed_sync(fake, 10, &["t1", "t2"]).await;
+        assert!(
+            summary.seals.is_empty(),
+            "a certificate over another batch seals nothing",
+        );
+        assert_eq!(seals_counted(&metrics, "handle_invalid"), 1);
+        assert_eq!(seals_counted(&metrics, "sealed"), 0);
+    }
 }
 
 #[tokio::test]
@@ -1029,9 +1108,9 @@ async fn a_batch_the_committee_cannot_certify_completes_without_a_seal() {
 #[tokio::test]
 async fn a_lost_seal_answer_is_recovered_by_reading_the_finalized_record() {
     // The proposal landed and the batch was sealed; the response never
-    // arrived. Proposing again would risk a second attempt id over a cursor
-    // already sealed, so the one thing this call is allowed is a read of
-    // finalized state — which returns the identical certificate.
+    // arrived. The one thing this call is allowed is a read of finalized
+    // state, which returns the identical certificate — cheaper than a
+    // re-proposal and with the same answer.
     let fake = FakeFs::sealing(attester_address()).with_mode(SealMode::LoseTheAnswer);
     let (fake, enclave, metrics, summary) = sealed_sync(fake, 1, &["t1"]).await;
 
@@ -1048,6 +1127,8 @@ async fn a_lost_seal_answer_is_recovered_by_reading_the_finalized_record() {
         &SettlementFields {
             context: &seal.context,
             seal_id: &seal.seal_id,
+            count: seal.count,
+            f_fold: &seal.f_fold,
             fs_epoch: seal.fs_epoch,
             fs_group_key: &seal.fs_group_key,
             rm_digest: enclave.rm_digest(),

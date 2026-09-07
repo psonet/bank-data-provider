@@ -195,9 +195,10 @@ impl CommitmentPayload<'_> {
 pub struct SettlementPayload<'a> {
     /// The deduplication context the seal covers.
     pub context: &'a [u8; 32],
-    /// This sealing attempt.
+    /// This batch's seal id.
     pub seal_id: &'a [u8],
-    /// The committee signing epoch that verified the batch.
+    /// The committee signing epoch that certified the batch: the epoch of
+    /// the key the handle verified under, not of the claim pool.
     pub fs_epoch: u32,
     /// The committee's public key for that epoch, as the enclave verified
     /// the handle against it.
@@ -219,12 +220,27 @@ pub struct SettlementPayload<'a> {
     pub atto: u64,
     /// The settlement day the batch is dated to.
     pub worldwide_day: u64,
+    /// Distinct fingerprints the batch claimed under `context`, as the
+    /// committee's handle certified them.
+    pub count: u64,
+    /// The fold of those fingerprints under `context`, likewise certified.
+    pub f_fold: &'a [u8; 32],
 }
 
 impl SettlementPayload<'_> {
     /// Serialize as `ctx ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key)
     /// ‖ rm_digest ‖ lp(commitment_root) ‖ u64le(sequence) ‖ u16le(currency)
-    /// ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day)`.
+    /// ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day) ‖ u64le(count)
+    /// ‖ f_fold(32)`.
+    ///
+    /// `count` and `f_fold` are appended, not interleaved: the layout is
+    /// rebuilt by every verifier rather than parsed, so a field added at
+    /// the end leaves the rest of the message byte-identical and makes the
+    /// two encodings easy to hold side by side. There is no version number
+    /// in the signed bytes to bump — the statement is versioned by the
+    /// domain separator and the tag (RFC-0008) — so a seal that discloses
+    /// no fold is refused at the wire boundary rather than rebuilt under a
+    /// guessed layout (`bdp_sync_validator::decode_seal_fold`).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             32 + 4
@@ -239,7 +255,9 @@ impl SettlementPayload<'_> {
                 + 2
                 + 8
                 + 8
-                + 8,
+                + 8
+                + 8
+                + 32,
         );
         out.extend_from_slice(self.context);
         push_len_prefixed(&mut out, self.seal_id);
@@ -252,6 +270,8 @@ impl SettlementPayload<'_> {
         out.extend_from_slice(&self.units.to_le_bytes());
         out.extend_from_slice(&self.atto.to_le_bytes());
         out.extend_from_slice(&self.worldwide_day.to_le_bytes());
+        out.extend_from_slice(&self.count.to_le_bytes());
+        out.extend_from_slice(self.f_fold);
         out
     }
 }
@@ -395,6 +415,8 @@ mod tests {
             units: 1_234,
             atto: 500_000_000_000_000_000,
             worldwide_day: 20_331,
+            count: 42,
+            f_fold: &[0xF0; 32],
         };
         let mut expected = Vec::new();
         expected.extend_from_slice(&[0xC7; 32]);
@@ -411,6 +433,8 @@ mod tests {
         expected.extend_from_slice(&1_234u64.to_le_bytes());
         expected.extend_from_slice(&500_000_000_000_000_000u64.to_le_bytes());
         expected.extend_from_slice(&20_331u64.to_le_bytes());
+        expected.extend_from_slice(&42u64.to_le_bytes());
+        expected.extend_from_slice(&[0xF0; 32]);
         assert_eq!(payload.to_bytes(), expected);
         let msg = settlement_signing_message(&payload);
         assert_eq!(&msg[..14], DOMAIN_SEPARATOR);
