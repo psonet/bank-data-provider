@@ -107,7 +107,9 @@ struct FakeFs {
     /// never saw — a divergence between the two views of the batch.
     phantom_claim: Option<[u8; 32]>,
     /// Finalized seal records, by cursor.
-    sealed: Arc<Mutex<HashMap<[u8; 32], SealBatchResponse>>>,
+    // The answer plus the attester and attempt it was recorded for, which the
+    // read returns so a reader can rebuild the handle message from it alone.
+    sealed: Arc<Mutex<HashMap<[u8; 32], (SealBatchResponse, [u8; 20], [u8; 32])>>>,
     /// Every seal proposal received, in order.
     proposals: Arc<Mutex<Vec<SealBatchRequest>>>,
     mode: SealMode,
@@ -386,7 +388,7 @@ impl FingerprintService for FakeFs {
         self.sealed
             .lock()
             .expect("lock poisoned")
-            .insert(ctx, response.clone());
+            .insert(ctx, (response.clone(), attester, id));
 
         if self.mode == SealMode::LoseTheAnswer {
             // Sealed and recorded; the answer simply never arrives.
@@ -406,7 +408,7 @@ impl FingerprintService for FakeFs {
             .expect("lock poisoned")
             .get(&ctx)
             .cloned();
-        let Some(record) = record else {
+        let Some((record, attester, seal_id)) = record else {
             return Ok(Response::new(GetSealedBatchResponse {
                 sealed: false,
                 ..Default::default()
@@ -436,6 +438,8 @@ impl FingerprintService for FakeFs {
             group_key: record.group_key,
             dst: record.dst,
             handle_sig: record.handle_sig,
+            attester: Bytes::copy_from_slice(&attester),
+            seal_id: Bytes::copy_from_slice(&seal_id),
             _unknown_fields: Default::default(),
         }))
     }
