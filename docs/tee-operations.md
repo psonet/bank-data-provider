@@ -1411,7 +1411,8 @@ enclave signature over the settlement facts:
 
 ```text
 settle_sig = Ed25519( DST ‖ 0x12 ‖ ctx ‖ seal_id ‖ fs_epoch ‖ fs_group_key ‖ rm_digest
-                      ‖ commitment_root ‖ sequence ‖ currency ‖ units ‖ atto ‖ worldwide_day )
+                      ‖ commitment_root ‖ sequence ‖ currency ‖ units ‖ atto ‖ worldwide_day
+                      ‖ count ‖ f_fold )
 ```
 
 `fs_group_key` is the committee key the enclave verified the committee's
@@ -1422,6 +1423,45 @@ other. `rm_digest` (the manifest the enclave booted with) is not on the
 wire: every verifier supplies its own, so a seal by the same enclave key
 booted under another manifest fails. `commitment_root` and `sequence` name
 the committed state the total came from.
+
+`fs_epoch` is the committee's **signing epoch at certification time** — it
+selects the key the certificate is verified under. It is not the epoch of
+the claim pool the batch accumulated in, and nothing you operate reads it
+as one.
+
+### 9.0 What `count` and `f_fold` say about a batch
+
+Every seal states two things about the batch's contents, beside the money:
+
+| Field | What it means to you |
+|---|---|
+| `count` | how many **distinct fingerprints** the sync won under this context. Not the number of transactions delivered: a record delivered twice in one sync is one claim to the deduplication network and one here, and a record another SRA claimed first is not counted at all |
+| `f_fold` | the 32-byte fold of exactly those fingerprints under the same context — the one aggregate anyone can recompute from the records and compare |
+
+They are the two aggregates the fingerprint service checked against the
+claims it finalized for the cursor, and since the v3 handle
+(`"bdp-fs-handle-v3"`) the committee **signs them**. So a certificate is a
+statement about *this* batch and cannot be re-used over a batch of another
+size or another set of fingerprints; a certificate that arrives naming
+different ones is refused as `handle_invalid` and nothing is sealed. The
+enclave signs them into `settle_sig` too, so they are also the enclave's
+statement, not the host's.
+
+What to do with them in practice:
+
+- **Reconciling a settlement with a sync.** `count` is what to compare
+  with the records of that context in the stream (the ones delivered with
+  a fingerprint), not with the transaction count of the commitment, which
+  counts the whole account.
+- **A count lower than the records delivered is normal.** Records another
+  SRA claimed first arrive without a fingerprint and are not part of the
+  batch; so are repeat deliveries of one record.
+- **`f_fold` is for a verifier, not for an eye.** Comparing the first
+  bytes tells you two seals are not the same batch; agreeing on the full
+  value is what the standalone verifier and the service do.
+- **A seal without them is a seal from an older provider.** Nothing
+  current produces one; a verifier refuses it rather than checking it
+  under a guessed message (see §9.3).
 
 ### 9.1 Turning sealing on
 
@@ -1472,7 +1512,7 @@ Every claimed batch of every sync ends in exactly one
 | `outcome` | What happened |
 |---|---|
 | `sealed` | the committee certified the batch; the `SyncCommitment` carries its `BatchSeal` |
-| `not_served` | no proposal was made (no attester key), or the batch is sealed and the committee could not sign for its epoch. Not an error |
+| `not_served` | no proposal was made (no attester key), or the batch is sealed and the committee could not sign for its epoch — the batch stays sealed on the service and may be certified later, but this sync completes without one. Not an error |
 | `committee_error` | the service refused the proposal or could not be reached; the log carries its reason |
 | `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify — not sealed until conversion exists |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
@@ -1500,11 +1540,21 @@ the fixes are different:
 
 A `SealBatch` that times out is not a lost seal. The BDP reads the
 finalized record once (`GetSealedBatch`) and uses the certificate it
-returns, which is byte-identical; it never proposes the batch a second
-time, because a second attempt id over a sealed cursor is equivocation to
-the service. If the read finds nothing sealed, the outcome is
+returns, which is byte-identical; it does not propose the batch a second
+time within the call. If the read finds nothing sealed, the outcome is
 `committee_error` and the next sync of that account proposes afresh under
 the same context.
+
+**A re-run of a failed sync is safe by construction.** The seal id is the
+batch's, derived from the context and the account's commitment sequence,
+and both are stable until the batch commits — so the re-run sends the
+identical `(context, seal_id, count, f_fold)` tuple and the service answers
+it idempotently with the certificate it already made. There is nothing to
+tune here and no backoff to configure. The failure mode this rules out is
+the opposite one: a *different* tuple over a cursor already sealed is
+equivocation, the service refuses it, and that batch stays uncertified. If
+you ever see that, the two views of the batch have diverged (see the
+`count or fold` reason above) — it is not something to retry.
 
 ### 9.3 What a verifier does
 
@@ -1515,13 +1565,19 @@ sequence. Each seal prints the key it names and the tag it was used with:
 
 ```text
   Seal #1:        committee key 8f2c1a04… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_ (epoch 7)
+  Seal #1:        2 claimed record(s), fold 4d1b9c07…
   Seals:          2/2 verified under the enclave key ✓
 ```
 
 A seal whose key is not a compressed BLS12-381 G2 point verified no
 handle, so it certifies nothing: it prints
 `committee key is not a compressed BLS12-381 G2 point: …` and counts as a
-failure, `✗`, not as a seal this verifier cannot judge. A stream that
+failure, `✗`, not as a seal this verifier cannot judge. A seal that
+discloses no fold is refused the same way — `seal discloses no f_fold: it
+predates the v3 batch seal (RFC-0015) and its settlement message cannot be
+rebuilt` — because the batch's contents are part of what the enclave
+signed, so there is no message to check such a seal against and guessing
+one would verify bytes nobody certified. A stream that
 disclosed no runtime manifest has no digest to check the signature
 against, so each of its seals reads `no manifest, seal not checked` and
 counts as not verifiable: `1/2 verified under the enclave key ?
@@ -1530,7 +1586,8 @@ verified, `✗` means one failed, and with `--require-production` anything
 but the tick is a rejection.
 
 What this establishes is exactly: *this measured enclave certified this
-total for this context against this committee key*. Whether that key is
+total, over this many distinct fingerprints with this fold, for this
+context against this committee key*. Whether that key is
 the deduplication committee's key for the seal's `fs_epoch` is not a
 question the stream answers, and not one a registry file at each consumer
 could keep current. L2 answers it, against the committee's on-chain epoch

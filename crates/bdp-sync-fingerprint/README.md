@@ -135,18 +135,26 @@ signer's Ethereum address from the signature and requires it to be one it
 accepts, so all four values that decide what the seal is are inside the
 signature.
 
-What comes back is the committee's certificate — the epoch and day it
-established, and the group key, tag and signature the handle verifies
-under. Nothing here checks it: `CommitteeSealSource` does, in the
-enclave, under exactly the key and tag delivered, and the `BatchSeal` it
-signs discloses both. An empty signature means the batch is sealed with
-no certificate, which is an answer and not an error.
+What comes back is the committee's certificate — the signing epoch and the
+day it established, and the group key, tag and signature the handle
+verifies under. It covers the count and the fold as well (handle message
+v3), so it is a statement about *this* batch's contents and not a blanket
+authorization for the cursor. Nothing here checks it:
+`CommitteeSealSource` does, in the enclave, under exactly the key and tag
+delivered, and the `BatchSeal` it signs discloses the key, the tag, the
+count and the fold. An empty signature means the batch is sealed with no
+certificate yet, which is an answer and not an error.
 
 **The call is bounded**, because it happens inside the sync's RFC-0012
 lease: the client's deadline plus one `GetSealedBatch`. A timed-out
 proposal may have sealed — the answer was lost, not the seal — and the
-read returns the identical certificate; proposing again would risk a
-second attempt id over a cursor already sealed.
+read returns the identical certificate, which is cheaper than proposing
+again for the same answer. Re-proposing is not unsafe in itself: the seal
+id is the batch's, derived from the cursor and the commitment sequence,
+both stable until the batch commits, so an honest re-run sends the same
+tuple and is answered idempotently. What the service refuses is a
+*different* tuple over a cursor already sealed — equivocation — and that
+batch then completes uncertified.
 
 **Enabled by `fingerprint.attester_key_file`.** A deployment holding the
 organisation's attester key installs this sealer; one without it installs

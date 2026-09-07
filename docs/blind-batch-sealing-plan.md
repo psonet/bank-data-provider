@@ -161,21 +161,24 @@ On success, ≥t validators BLS-sign (partials under `PK_att(fs_epoch)`,
 Lagrange-combined):
 
 ```
-handle' = { attester, ctx (batchId), seal_id, fs_epoch, worldwide_day }
-handle_message = "bdp-fs-handle-v2" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+handle' = { attester, ctx (batchId), seal_id, count, f_fold, fs_epoch, worldwide_day }
+handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+                                    ‖ u64le(count) ‖ f_fold(32)
                                     ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
 ```
 
-**The handle signs exactly these five fields** (the message RFC-0015
+**The handle signs exactly these seven fields** (the message RFC-0015
 specifies and `bdp-sync-prover`'s `seal.rs` implements), and carries
 beside them the group key and hash-to-curve tag the signature is to be
 verified under, since the BDP configures no committee. The FS signs only facts it *establishes*,
-and its signature is **authorization**, not certification: the party it
-authenticated (`attester`), the batch and the attempt (`ctx`, `seal_id`),
-and the two facts only the FS can state — the signing epoch it verified
-the batch in (`fs_epoch`, which selects the group key) and the day it
-dated the batch to (`worldwide_day`), so the enclave certifies a day the
-committee stated rather than one an untrusted host supplied. `N` is gone:
+and its signature is both authorization and a **statement about the batch's
+contents**: the party it authenticated (`attester`), the batch and its seal
+id (`ctx`, `seal_id`), the two aggregates it checked against its own
+finalized claims (`count`, `f_fold` — see the revision under the dropped-field
+table below), and the two facts only the FS can state — the signing epoch
+that certified the batch (`fs_epoch`, which selects the group key) and the
+day it dated the batch to (`worldwide_day`), so the enclave certifies a day
+the committee stated rather than one an untrusted host supplied. `N` is gone:
 the submission is authenticated
 by the organisation's attester key (step 5), which the FS authenticated
 in the first place, so a separate one-time key bound into the handle
@@ -197,7 +200,7 @@ Phase 3) has not fixed them yet.
 | Dropped field | Where its duty moves |
 |---|---|
 | `currency`, `worldwideDay` | the enclave's settlement signature (step 4) |
-| `count`, `f_fold` | propose-time FS checks only (checks 3/4); recoverable via `GetSealedBatch` |
+| `count`, `f_fold` | ~~propose-time FS checks only~~ — **revised**: the certificate commits to both (handle message v3), and the seal discloses them |
 | `state` | FS-internal lifecycle |
 | `fs_epoch` | on the closing message as a **selector**: which committee key a verifier rebuilds the settlement payload with (step 4) |
 | `N` | removed; the attester signs the L2 transaction (step 5) |

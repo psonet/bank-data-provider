@@ -40,7 +40,7 @@ graph TD
 ## The batch seal
 
 `seal_batch` sends a proposal the caller already signed with the
-organisation's attester key — the cursor, the attempt id, the count and
+organisation's attester key — the cursor, the seal id, the count and
 the fold of the fingerprints the batch won — and returns the committee's
 certificate: the epoch and day it established, and the group key, tag and
 signature a handle is verified under. Nothing is verified here; the caller
