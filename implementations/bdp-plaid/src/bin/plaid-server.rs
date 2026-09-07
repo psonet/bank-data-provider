@@ -50,11 +50,12 @@ struct Cli {
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
 
-    /// Path to a HOCON configuration file.
-    /// When omitted the built-in default config is used;
-    /// when provided its values are merged on top of the defaults.
-    #[arg(short, long, value_name = "FILE")]
-    config: Option<String>,
+    /// HOCON configuration files, merged on top of the built-in defaults in
+    /// the order given: the last file to set a key wins. May be repeated, so
+    /// an image can carry a base config and a deployment add only its
+    /// difference rather than restating the whole thing.
+    #[arg(short, long, value_name = "FILE", action = clap::ArgAction::Append)]
+    config: Vec<String>,
 }
 
 /// Map `-v` repeat count to a `tracing` filter directive.
@@ -339,7 +340,7 @@ async fn main() {
         .load_str(DEFAULT_CONFIG)
         .expect("failed to parse embedded default config");
 
-    if let Some(ref path) = cli.config {
+    for path in &cli.config {
         loader = loader
             .load_file(path)
             .unwrap_or_else(|e| panic!("failed to load config file {path}: {e}"));

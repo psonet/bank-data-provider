@@ -31,7 +31,15 @@ COPY --from=busybox /bin/busybox /bin/busybox
 COPY --chmod=0755 docker/entrypoint.sh /entrypoint.sh
 
 # Unchanged: the entrypoint creates the SEV-SNP device node only where the
-# driver is present and the capability granted, and otherwise does nothing.
+# driver is present and the deployment runs as uid 0 with CAP_MKNOD, and
+# otherwise does nothing.
 USER 65534
 
+# The base flags stay in ENTRYPOINT so an override cannot drop them. `--config`
+# is repeatable and layered, so a caller adds its own file rather than replacing
+# this one: `docker run <image> -c /config/override.conf` and a Kubernetes
+# `args:` both append, and the server loads the image's config first and the
+# caller's on top. Putting the flag in CMD instead would let any override
+# silently discard /etc/server/docker.conf and fall back to the embedded
+# defaults, which bind loopback and store consents in memory.
 ENTRYPOINT ["/entrypoint.sh", "-vv", "-c", "/etc/server/docker.conf"]

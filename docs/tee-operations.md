@@ -106,6 +106,34 @@ provisions the VCEK certificate table in the extended report (GCP does;
 see "Known gaps"). The binary must be the release build (`devmode` off) so
 the upstream URL is compiled in.
 
+**In a container the node usually does not exist.** The driver is in the
+guest kernel, but a container's `/dev` is a fresh tmpfs carrying only the
+standard nodes, and creating the node on a mounted volume does not help --
+volumes are mounted `nodev`, so opening a device there returns `EACCES`. The
+image's entrypoint creates it in the container's own `/dev` when the driver
+is there, which needs **uid 0 and `CAP_MKNOD` together**; the capability
+alone is not enough, a non-root process receiving no effective capabilities
+without an ambient set. Under Kubernetes:
+
+```yaml
+securityContext:
+  runAsUser: 0
+  capabilities:
+    drop: ["ALL"]
+    add: ["MKNOD"]
+```
+
+A deployment that leaves the `local` profile alone needs none of this.
+
+**Container storage may not be persistent.** Under confidential runtimes a
+volume can be materialised as a tmpfs copy inside the guest, so the initial
+contents are readable but writes never reach the host -- observed with
+`kata-qemu-snp` and a `local-path` PersistentVolumeClaim, where both mounts
+appeared as `tmpfs` and `identity.seal` was gone after the pod was recreated.
+Where that is so, `identity_cache_path` survives only a restart of the
+process, not of the pod, and `peers` is the only thing keeping the deployment
+identity alive across a rollout. Check the mount before relying on the cache.
+
 ```hocon
 tee {
   platform = "snp"
