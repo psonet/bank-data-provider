@@ -22,6 +22,9 @@ test-util = ["dep:rand_core"]
 # Workspace crates — commitment tree traits and verkle implementation
 bdp-sync-commitment.workspace = true
 bdp-sync-commitment-verkle.workspace = true
+# The byte layouts shared with the enclave — a leaf crate, so this
+# verifier still links none of `bdp-sync-prover`
+bdp-seal-codec.workspace = true
 
 # Cryptography — BLS12-381 curve and finite fields; `ark-serialize` and
 # `ark-ec` decode the committee key a seal discloses (RFC-0015)

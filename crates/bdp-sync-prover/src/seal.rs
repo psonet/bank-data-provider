@@ -13,9 +13,9 @@
 //! id, no hash-to-curve tag, no pin. The fingerprint service returns, with
 //! every seal it signs, the group key it signed under and the tag the
 //! signature verifies under; the enclave verifies the handle under exactly
-//! those two values and discloses both on the wire, bound into
-//! `settle_sig`, so a verifier re-checks the enclave signature under the
-//! same key. Whether that key is the committee's real key is L2's question,
+//! those two values and discloses both on the wire — the key bound into
+//! `settle_sig`, the tag beside it — so a verifier re-checks the enclave
+//! signature under the same key. Whether that key is the committee's real key is L2's question,
 //! answered against the committee's on-chain epoch directory — not the
 //! BDP's, and not a consumer's registry file.
 //!
@@ -59,6 +59,7 @@ use ark_ec::pairing::Pairing;
 use ark_ec::AffineRepr;
 use ark_ff::field_hashers::DefaultFieldHasher;
 use ark_serialize::CanonicalDeserialize;
+use bdp_seal_codec::group_key::decode_group_key;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
@@ -66,8 +67,6 @@ use crate::fold::FoldAccumulator;
 use crate::prover::{SealInput, SealSource};
 use crate::signing::Claim;
 
-/// Domain of the handle message.
-pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v3";
 /// Domain of the seal id derivation.
 const SEAL_ID_DOMAIN: &[u8] = b"bdp-seal-id-v1";
 
@@ -127,51 +126,10 @@ pub fn seal_id(ctx: &[u8; 32], sequence: u64) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The bytes the committee signs for a handle (v3, RFC-0015).
-///
-/// ```text
-/// "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
-///                    ‖ u64le(count) ‖ f_fold(32)
-///                    ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
-/// ```
-///
-/// **A cross-repo wire contract**: the fingerprint service builds the same
-/// bytes from the claims it finalized for the batch and signs them
-/// (`fp-core`'s `seal`). A byte of drift refuses every certificate.
-pub fn handle_message(
-    attester: &[u8; 20],
-    ctx: &[u8; 32],
-    seal_id: &[u8],
-    count: u64,
-    f_fold: &[u8; 32],
-    fs_epoch: u32,
-    worldwide_day: u64,
-) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(HANDLE_DOMAIN.len() + 20 + 32 + 4 + seal_id.len() + 8 + 32 + 12);
-    out.extend_from_slice(HANDLE_DOMAIN);
-    out.extend_from_slice(attester);
-    out.extend_from_slice(ctx);
-    out.extend_from_slice(
-        &u32::try_from(seal_id.len())
-            .expect("length fits")
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(seal_id);
-    // The certificate commits to the batch's contents: the count and the
-    // fold this side sent are the two values the service checked against
-    // its own finalized claims, so a signature over them cannot be moved
-    // onto a batch of another size or another set of fingerprints.
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(f_fold);
-    // The committee signs the signing epoch that certified the batch and
-    // the day it dated the batch to: the enclave then certifies a day the
-    // committee stated, not one an untrusted host put in the response
-    // (stack review).
-    out.extend_from_slice(&fs_epoch.to_le_bytes());
-    out.extend_from_slice(&worldwide_day.to_le_bytes());
-    out
-}
+/// The bytes the committee signs for a handle (v3, RFC-0015), and their
+/// domain: the layout lives in `bdp-seal-codec`, where a verifier that
+/// holds the committee's signature rebuilds it from.
+pub use bdp_seal_codec::handle::{handle_message, HANDLE_DOMAIN};
 
 /// The committee's answer to a seal proposal, as the fingerprint service
 /// delivers it.
@@ -233,8 +191,9 @@ fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
 /// Both are the handle's own (see [`CommitteeHandle`]): this deployment
 /// pins no committee, so what is checked here is that the signature is the
 /// one the named key makes over this handle. The key and tag then travel on
-/// the wire with the seal and are bound into `settle_sig`, so the statement
-/// a verifier reads is "the enclave verified this handle under *this* key",
+/// the wire with the seal, the key bound into `settle_sig` and the tag
+/// beside it (unsigned: it says how the handle was checked, not what the
+/// enclave certified), so the statement a verifier reads is "the enclave verified this handle under *this* key",
 /// and the key's legitimacy is settled against the committee's epoch
 /// directory at L2.
 ///
@@ -297,22 +256,6 @@ pub fn verify_handle(handle: &CommitteeHandle) -> Result<(), SealError> {
     }
 }
 
-/// A committee public key: exactly 96 bytes, a valid compressed G2 point in
-/// the prime-order subgroup, not the identity.
-fn decode_group_key(bytes: &[u8]) -> Result<G2Affine, String> {
-    if bytes.len() != 96 {
-        return Err(format!(
-            "group key is {} bytes, a compressed G2 point is 96",
-            bytes.len()
-        ));
-    }
-    let pk = G2Affine::deserialize_compressed(bytes).map_err(|e| format!("group key: {e}"))?;
-    if pk.is_zero() {
-        return Err("group key is the identity element".into());
-    }
-    Ok(pk)
-}
-
 /// What the enclave asks the committee to seal.
 ///
 /// `count` and `f_fold` are the two statements about the batch's contents the
@@ -358,6 +301,7 @@ pub trait CommitteeSealer: Send + Sync {
 /// (`fingerprint.attester_key_file` is unset). It still holds the attester
 /// *address*, so a request for another attester is a bug worth naming
 /// rather than a silent no-op.
+#[derive(Debug)]
 pub struct NotServedYet {
     attester: [u8; 20],
     logged: std::sync::atomic::AtomicBool,
@@ -431,6 +375,14 @@ pub struct ClaimedBatch {
 pub struct CommitteeSealSource {
     sealer: Arc<dyn CommitteeSealer>,
     attester: [u8; 20],
+}
+
+impl std::fmt::Debug for CommitteeSealSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitteeSealSource")
+            .field("attester", &hex::encode(self.attester))
+            .finish_non_exhaustive()
+    }
 }
 
 impl CommitteeSealSource {
@@ -510,7 +462,7 @@ impl SealSource for CommitteeSealSource {
                 let result = self.seal_one(batch, sequence).await;
                 if let Err(e) = &result {
                     warn!(
-                        ctx = %hex_short(&batch.ctx),
+                        ctx = %hex::encode(&batch.ctx[..8]),
                         count = batch.count,
                         error = %e,
                         "batch not sealed"
@@ -529,6 +481,7 @@ impl SealSource for CommitteeSealSource {
 /// One claimed batch's seal outcome: the facts to sign, nothing (no
 /// proposal was made, or the committee could not certify the batch), or why
 /// not.
+#[derive(Debug)]
 pub struct SealAttempt {
     pub ctx: [u8; 32],
     pub result: Result<Option<SealInput>, SealError>,
@@ -546,10 +499,6 @@ impl SealAttempt {
             Err(SealError::Committee(_)) => "committee_error",
         }
     }
-}
-
-fn hex_short(bytes: &[u8]) -> String {
-    bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 /// Tally claimed records into one [`ClaimedBatch`] per context.

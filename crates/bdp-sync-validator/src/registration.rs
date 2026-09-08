@@ -36,6 +36,8 @@ use k256::ecdsa::signature::hazmat::PrehashVerifier;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use sha3::{Digest, Keccak256};
 
+use bdp_seal_codec::wire::push_u32;
+
 use crate::domain::{push_len_prefixed, tagged_message, TAG_DEPLOYMENT_REGISTRATION};
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -277,12 +279,6 @@ fn split_signature(
         return Err(RegistrationVerificationError::BadSignature);
     }
     Ok((signature, recovery_id))
-}
-
-fn push_u32(out: &mut Vec<u8>, n: usize) {
-    #[allow(clippy::cast_possible_truncation)] // counts of a handful of items
-    let n = n as u32;
-    out.extend_from_slice(&n.to_le_bytes());
 }
 
 #[cfg(test)]

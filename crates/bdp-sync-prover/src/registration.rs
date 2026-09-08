@@ -56,6 +56,7 @@ use zeroize::Zeroize as _;
 use crate::attestation::TcbComponent;
 use crate::enclave::EnclaveOperations;
 use crate::identity::{tagged_message, SigningTag};
+use bdp_seal_codec::wire::{push_len_prefixed, push_u32, Reader, WireError};
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -237,7 +238,7 @@ impl RegistrationPayload {
 
     /// Parse canonical bytes; returns the payload and the bytes consumed.
     pub fn from_bytes(bytes: &[u8]) -> Result<(Self, usize), RegistrationError> {
-        let mut r = Reader { bytes, pos: 0 };
+        let mut r = Reader::new(bytes);
         let version = r.u8()?;
         if version != REGISTRATION_VERSION {
             return Err(RegistrationError::Malformed(format!(
@@ -268,7 +269,7 @@ impl RegistrationPayload {
                 rm_digest,
                 attester_public_key,
             },
-            r.pos,
+            r.position(),
         ))
     }
 
@@ -605,59 +606,16 @@ impl RegistrationSlot {
     }
 }
 
-// ── Byte helpers ─────────────────────────────────────────────────────────
-
-fn push_u32(out: &mut Vec<u8>, n: usize) {
-    let n = u32::try_from(n).expect("registration field count exceeds u32");
-    out.extend_from_slice(&n.to_le_bytes());
-}
-
-fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-    push_u32(out, bytes.len());
-    out.extend_from_slice(bytes);
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Result<&[u8], RegistrationError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| RegistrationError::Malformed("truncated".into()))?;
-        let out = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(out)
-    }
-
-    fn u8(&mut self) -> Result<u8, RegistrationError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> Result<usize, RegistrationError> {
-        let b = self.array::<4>()?;
-        usize::try_from(u32::from_le_bytes(b))
-            .map_err(|_| RegistrationError::Malformed("count".into()))
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], RegistrationError> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.take(N)?);
-        Ok(out)
-    }
-
-    fn len_prefixed(&mut self) -> Result<&[u8], RegistrationError> {
-        let len = self.u32()?;
-        self.take(len)
+impl From<WireError> for RegistrationError {
+    fn from(e: WireError) -> Self {
+        Self::Malformed(e.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
 
     /// The secp256k1 scalar 1 — the canonical known-answer key.

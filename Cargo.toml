@@ -13,6 +13,7 @@ members = [
     "crates/bdp-institution-catalog",
     "crates/bdp-sync-commitment",
     "crates/bdp-sync-commitment-verkle",
+    "crates/bdp-seal-codec",
     "crates/bdp-sync-validator",
     "crates/bdp-sync-adapter",
     "crates/bdp-sync-fingerprint",
@@ -35,6 +36,7 @@ resolver = "2"
 # Workspace crates — core domain logic
 bdp-integration = { version = "0.1", path = "crates/bdp-integration" }
 bdp-core = { version = "0.1", path = "crates/bdp-core" }
+bdp-seal-codec = { version = "0.1", path = "crates/bdp-seal-codec" }
 bdp-misc = { version = "0.1", path = "crates/bdp-misc" }
 bdp-grpc = { version = "0.1", path = "crates/bdp-grpc" }
 bdp-fingerprint = { version = "0.1", path = "crates/bdp-fingerprint" }

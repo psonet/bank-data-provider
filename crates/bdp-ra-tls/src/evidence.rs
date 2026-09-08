@@ -21,6 +21,7 @@
 
 use bdp_sync_prover::attestation::EnclaveType;
 use bdp_sync_prover::manifest::{BuildProfile, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
+use bdp_sync_prover::wire::{push_len_prefixed as push_lp, push_u32, Reader, WireError};
 use bdp_sync_prover::TeePlatform;
 
 use crate::RaTlsError;
@@ -87,7 +88,7 @@ impl Evidence {
 
     /// Decode a certificate extension.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RaTlsError> {
-        let mut r = Reader { bytes, pos: 0 };
+        let mut r = Reader::new(bytes);
         let version = r.u8()?;
         if version != EVIDENCE_VERSION {
             return Err(RaTlsError::Evidence(format!(
@@ -106,13 +107,13 @@ impl Evidence {
             id: r.string()?,
             version: r.string()?,
         };
-        let report = r.lp()?.to_vec();
+        let report = r.len_prefixed()?.to_vec();
         // Counts come off the wire from an unauthenticated peer: never
         // pre-allocate from them (RFC-0009 review).
         let n = r.u32()?;
         let mut cert_chain = Vec::new();
         for _ in 0..n {
-            cert_chain.push(r.lp()?.to_vec());
+            cert_chain.push(r.len_prefixed()?.to_vec());
         }
         let schema = u16::from_le_bytes(r.array::<2>()?);
         if schema != MANIFEST_SCHEMA_VERSION {
@@ -137,7 +138,7 @@ impl Evidence {
                 let n = r.u32()?;
                 let mut v = Vec::new();
                 for _ in 0..n {
-                    v.push(r.lp()?.to_vec());
+                    v.push(r.len_prefixed()?.to_vec());
                 }
                 v
             },
@@ -153,7 +154,7 @@ impl Evidence {
                 v
             },
         };
-        if r.pos != bytes.len() {
+        if !r.is_at_end() {
             return Err(RaTlsError::Evidence("trailing bytes".into()));
         }
         Ok(Self {
@@ -166,51 +167,9 @@ impl Evidence {
     }
 }
 
-fn push_u32(out: &mut Vec<u8>, n: usize) {
-    let n = u32::try_from(n).expect("evidence field exceeds u32");
-    out.extend_from_slice(&n.to_le_bytes());
-}
-
-fn push_lp(out: &mut Vec<u8>, bytes: &[u8]) {
-    push_u32(out, bytes.len());
-    out.extend_from_slice(bytes);
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Result<&[u8], RaTlsError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| RaTlsError::Evidence("truncated".into()))?;
-        let out = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(out)
-    }
-    fn u8(&mut self) -> Result<u8, RaTlsError> {
-        Ok(self.take(1)?[0])
-    }
-    fn u32(&mut self) -> Result<usize, RaTlsError> {
-        let b = self.array::<4>()?;
-        usize::try_from(u32::from_le_bytes(b)).map_err(|_| RaTlsError::Evidence("count".into()))
-    }
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], RaTlsError> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.take(N)?);
-        Ok(out)
-    }
-    fn lp(&mut self) -> Result<&[u8], RaTlsError> {
-        let len = self.u32()?;
-        self.take(len)
-    }
-    fn string(&mut self) -> Result<String, RaTlsError> {
-        String::from_utf8(self.lp()?.to_vec())
-            .map_err(|e| RaTlsError::Evidence(format!("utf-8: {e}")))
+impl From<WireError> for RaTlsError {
+    fn from(e: WireError) -> Self {
+        Self::Evidence(e.to_string())
     }
 }
 

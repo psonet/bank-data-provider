@@ -44,6 +44,10 @@ pub mod registration;
 pub mod seal;
 pub mod signing;
 
+/// The wire cursor every canonical encoding is written and read with
+/// (shared with every verifier through `bdp-seal-codec`).
+pub use bdp_seal_codec::wire;
+
 // Re-export the main types at crate root.
 pub use attestation::{
     AttestationReport, AttestedBatchCommitment, BatchSeal, EnclaveType, IdentityRequest,

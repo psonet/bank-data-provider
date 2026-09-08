@@ -134,6 +134,14 @@ pub struct TransactionSyncProver<B, E> {
     seal_source: Option<Arc<dyn SealSource>>,
 }
 
+impl<B, E> std::fmt::Debug for TransactionSyncProver<B, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionSyncProver")
+            .field("seal_source", &self.seal_source.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<B, E> TransactionSyncProver<B, E> {
     /// A prover for an unregistered deployment; see
     /// [`Self::with_registration`].

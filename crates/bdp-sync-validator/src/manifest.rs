@@ -16,20 +16,17 @@
 //! would not hash-match.
 //!
 //! The canonical encoding is re-implemented here from wire fields, without
-//! depending on `bdp-sync-prover`; tests cross-check the two byte for byte.
+//! depending on `bdp-sync-prover` (the cursor itself is `bdp-seal-codec`'s,
+//! shared with it); tests cross-check the two byte for byte.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use sha2::{Digest, Sha256};
 
-use crate::domain::push_len_prefixed;
+use bdp_seal_codec::wire::push_u32;
 
-fn push_u32(out: &mut Vec<u8>, n: usize) {
-    #[allow(clippy::cast_possible_truncation)] // a handful of measurements
-    let n = n as u32;
-    out.extend_from_slice(&n.to_le_bytes());
-}
+use crate::domain::push_len_prefixed;
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -542,6 +539,8 @@ impl SourcePolicy {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
 
     const PEERS: &[Vec<u8>] = &[];

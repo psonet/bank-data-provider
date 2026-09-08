@@ -638,6 +638,7 @@ dependencies = [
  "chrono",
  "mockall",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "url",
@@ -879,6 +880,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdp-seal-codec"
+version = "0.1.0"
+dependencies = [
+ "ark-bls12-381",
+ "ark-ec 0.5.0",
+ "ark-serialize 0.5.0",
+]
+
+[[package]]
 name = "bdp-store"
 version = "0.1.0"
 dependencies = [
@@ -891,6 +901,7 @@ dependencies = [
  "bincode",
  "chacha20poly1305",
  "chrono",
+ "hex",
  "prost",
  "rand_core 0.6.4",
  "serde",
@@ -950,6 +961,7 @@ dependencies = [
  "blst",
  "criterion",
  "hashbrown 0.16.1",
+ "hex",
  "reqwest 0.13.2",
  "serde",
  "serde_json",
@@ -997,9 +1009,9 @@ dependencies = [
  "base64 0.22.1",
  "bdp-integration",
  "bdp-metrics",
+ "bdp-seal-codec",
  "bdp-sync-commitment",
  "chrono",
- "ed25519-dalek",
  "hex",
  "hkdf",
  "k256",
@@ -1019,7 +1031,11 @@ dependencies = [
 name = "bdp-sync-prover-local"
 version = "0.1.0"
 dependencies = [
+ "bdp-fingerprint",
+ "bdp-metrics",
  "bdp-ra-tls",
+ "bdp-store",
+ "bdp-sync-fingerprint",
  "bdp-sync-prover",
  "bdp-sync-prover-snp",
  "ciborium",
@@ -1044,6 +1060,7 @@ dependencies = [
  "bdp-sync-validator",
  "chacha20poly1305",
  "ed25519-dalek",
+ "hex",
  "hkdf",
  "rand_core 0.6.4",
  "reqwest 0.13.2",
@@ -1053,6 +1070,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "x509-cert",
 ]
 
 [[package]]
@@ -1065,6 +1083,7 @@ dependencies = [
  "ark-serialize 0.5.0",
  "base64 0.22.1",
  "bdp-integration",
+ "bdp-seal-codec",
  "bdp-sync-commitment",
  "bdp-sync-commitment-verkle",
  "bdp-sync-prover",
