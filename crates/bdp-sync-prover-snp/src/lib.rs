@@ -50,7 +50,7 @@ pub mod kds;
 pub mod seal;
 
 pub use cluster::{boot_cluster, ClusterConfig, SnpCluster};
-pub use kds::{KdsClient, KdsConfig, KdsReportSource, KdsRequest, Product};
+pub use kds::{KdsClient, KdsConfig, KdsReportSource, KdsRequest};
 pub use seal::{IdentityCache, SealFlags, Sealer};
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -396,29 +396,37 @@ impl ReportSource for DeviceReportSource {
 pub fn cert_chain_from_table(
     table: Vec<sev::firmware::host::CertTableEntry>,
 ) -> Result<Vec<Vec<u8>>, SnpError> {
+    use sev::certs::snp::Chain;
     use sev::firmware::host::CertType;
 
-    let mut vek = None;
-    let mut ask = None;
-    let mut ark = None;
-    for entry in table {
-        let der = normalise_der(&entry.data)?;
-        match entry.cert_type {
-            CertType::VCEK | CertType::VLEK => vek = Some(der),
-            CertType::ASK => ask = Some(der),
-            CertType::ARK => ark = Some(der),
-            _ => {}
-        }
+    // An incomplete table is a different outcome from a malformed one (the
+    // KDS may complete the former), and `sev` reports both as one error
+    // kind, so check presence first.
+    let has = |wanted: fn(&CertType) -> bool| table.iter().any(|e| wanted(&e.cert_type));
+    let vek = has(|t| matches!(t, CertType::VCEK | CertType::VLEK));
+    let ask = has(|t| matches!(t, CertType::ASK));
+    let ark = has(|t| matches!(t, CertType::ARK));
+    if !(vek && ask && ark) {
+        return Err(SnpError::IncompleteChain(format!(
+            "vek={vek} ask={ask} ark={ark}"
+        )));
     }
-    match (vek, ask, ark) {
-        (Some(vek), Some(ask), Some(ark)) => Ok(vec![vek, ask, ark]),
-        (vek, ask, ark) => Err(SnpError::IncompleteChain(format!(
-            "vek={} ask={} ark={}",
-            vek.is_some(),
-            ask.is_some(),
-            ark.is_some()
-        ))),
+    // `sev` refuses a table that names a certificate twice and prefers the
+    // VLEK when both endorsement keys are present.
+    let pem = table.iter().any(|e| e.data.starts_with(b"-----BEGIN"));
+    let chain = if pem {
+        Chain::from_cert_table_pem(table)
+    } else {
+        Chain::from_cert_table_der(table)
     }
+    .map_err(|e| SnpError::MalformedCertificate(e.to_string()))?;
+    [&chain.vek, &chain.ca.ask, &chain.ca.ark]
+        .into_iter()
+        .map(|cert| {
+            cert.to_der()
+                .map_err(|e| SnpError::MalformedCertificate(e.to_string()))
+        })
+        .collect()
 }
 
 fn normalise_der(data: &[u8]) -> Result<Vec<u8>, SnpError> {
@@ -719,13 +727,15 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         .map(|pair| {
             let hi = (pair[0] as char).to_digit(16)?;
             let lo = (pair[1] as char).to_digit(16)?;
-            Some(((hi << 4) | lo) as u8)
+            u8::try_from((hi << 4) | lo).ok()
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
 
     #[test]

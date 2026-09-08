@@ -1915,7 +1915,7 @@ tee {
                                                            # AMD's roots before the enclave starts
       base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy (https unless
                                                            # allow_insecure_base_url = true, lab only)
-      product      = "auto"                                # auto | Milan | Genoa | Turin (set for report version < 3)
+      product      = "auto"                                # auto | Milan | Genoa | Turin | Venice (set for report version < 3)
       timeout_secs = 10
       retries      = 4                                     # on 429 / 5xx / connection errors, with backoff
       # allow_insecure_base_url = false                    # permit http:// for a loopback stand-in or proxy; never in production

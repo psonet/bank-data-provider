@@ -23,6 +23,8 @@ use sev::firmware::guest::AttestationReport as SnpReport;
 use sev::parser::ByteParser;
 use tracing::{info, warn};
 
+use sev::Generation;
+
 use crate::{normalise_der, RawSnpReport, ReportSource, SnpError, CERT_CHAIN_LEN};
 
 /// AMD's public KDS.
@@ -116,9 +118,9 @@ impl KdsConfig {
                 )))
             }
         }
-        if self.product != "auto" && Product::parse(&self.product).is_none() {
+        if self.product != "auto" && parse_product(&self.product).is_none() {
             return Err(SnpError::Config(format!(
-                "kds.product '{}' is not auto, Milan, Genoa or Turin",
+                "kds.product '{}' is not auto or one of {PRODUCT_NAMES}",
                 self.product
             )));
         }
@@ -134,53 +136,23 @@ impl KdsConfig {
     }
 }
 
-/// The AMD product line a chip belongs to; names the KDS path segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Product {
-    Milan,
-    Genoa,
-    Turin,
-}
+/// The product names `tee.snp.kds.product` accepts besides `auto`, as the
+/// error messages list them. `sev` also takes the Genoa-family aliases
+/// `bergamo` and `siena`.
+const PRODUCT_NAMES: &str = "Milan, Genoa, Turin, Venice";
 
-impl Product {
-    /// The KDS path segment.
-    pub fn kds_name(self) -> &'static str {
-        match self {
-            Self::Milan => "Milan",
-            Self::Genoa => "Genoa",
-            Self::Turin => "Turin",
-        }
-    }
-
-    /// From a configured name.
-    pub fn parse(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "milan" => Some(Self::Milan),
-            "genoa" => Some(Self::Genoa),
-            "turin" => Some(Self::Turin),
-            _ => None,
-        }
-    }
-
-    /// From the report's CPUID family and model (version 3 reports).
-    ///
-    /// Family 0x19 is Zen 3/4: models 0x00–0x0F are Milan, 0x10–0x1F Genoa
-    /// (Bergamo and Siena, 0xA0–0xAF, share Genoa's KDS endpoint). Family
-    /// 0x1A is Turin.
-    pub fn infer(family: u8, model: u8) -> Option<Self> {
-        match (family, model) {
-            (0x19, 0x00..=0x0F) => Some(Self::Milan),
-            (0x19, 0x10..=0x1F) | (0x19, 0xA0..=0xAF) => Some(Self::Genoa),
-            (0x1A, _) => Some(Self::Turin),
-            _ => None,
-        }
-    }
+/// A configured product name, through `sev`'s own table (case-insensitive;
+/// the SEV-only generations are compiled out, so `rome` is refused).
+fn parse_product(name: &str) -> Option<Generation> {
+    Generation::try_from(name.to_string()).ok()
 }
 
 /// What the KDS is asked for a report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KdsRequest {
-    pub product: Product,
+    /// The KDS path segment for the chip's product line (`Milan`, `Genoa`,
+    /// `Turin`, `Venice`), from [`sev::Generation::titlecase`].
+    pub product: String,
     pub chip_id: [u8; 64],
     pub bootloader: u8,
     pub tee: u8,
@@ -221,9 +193,12 @@ impl KdsRequest {
                     .into(),
             ));
         }
-        let product = if configured.eq_ignore_ascii_case("auto") {
+        // The same CPUID table `sev` picks the report's TCB layout with, so
+        // the product the report decodes under and the one the KDS is asked
+        // for cannot drift apart.
+        let generation = if configured.eq_ignore_ascii_case("auto") {
             match (report.cpuid_fam_id, report.cpuid_mod_id) {
-                (Some(fam), Some(model)) => Product::infer(fam, model).ok_or_else(|| {
+                (Some(fam), Some(model)) => Generation::identify_cpu(fam, model).map_err(|_| {
                     SnpError::Kds(format!(
                         "no KDS product for CPUID family {fam:#x} model {model:#x}; set tee.snp.kds.product"
                     ))
@@ -236,14 +211,14 @@ impl KdsRequest {
                 }
             }
         } else {
-            Product::parse(configured).ok_or_else(|| {
+            parse_product(configured).ok_or_else(|| {
                 SnpError::Kds(format!(
-                    "tee.snp.kds.product '{configured}' is not one of auto, Milan, Genoa, Turin"
+                    "tee.snp.kds.product '{configured}' is not one of auto, {PRODUCT_NAMES}"
                 ))
             })?
         };
         Ok(Self {
-            product,
+            product: generation.titlecase(),
             chip_id: report.chip_id,
             bootloader: report.reported_tcb.bootloader,
             tee: report.reported_tcb.tee,
@@ -257,7 +232,7 @@ impl KdsRequest {
         format!(
             "{}/vcek/v1/{}/{}?blSPL={}&teeSPL={}&snpSPL={}&ucodeSPL={}",
             base_url.trim_end_matches('/'),
-            self.product.kds_name(),
+            self.product,
             hex(&self.chip_id),
             self.bootloader,
             self.tee,
@@ -271,7 +246,7 @@ impl KdsRequest {
         format!(
             "{}/vcek/v1/{}/cert_chain",
             base_url.trim_end_matches('/'),
-            self.product.kds_name()
+            self.product
         )
     }
 }
@@ -416,7 +391,7 @@ impl KdsClient {
             .map_err(|e| SnpError::MalformedReport(e.to_string()))?;
         let request = KdsRequest::from_report(&report, &self.config.product)?;
         info!(
-            product = request.product.kds_name(),
+            product = %request.product,
             chip_id = %hex(&request.chip_id),
             bootloader = request.bootloader,
             tee = request.tee,
@@ -524,6 +499,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -551,18 +528,26 @@ mod tests {
     }
 
     #[test]
-    fn test_product_inference_and_names() {
-        assert_eq!(Product::infer(0x19, 0x01), Some(Product::Milan));
-        assert_eq!(Product::infer(0x19, 0x11), Some(Product::Genoa));
-        assert_eq!(Product::infer(0x19, 0xA1), Some(Product::Genoa));
-        assert_eq!(Product::infer(0x1A, 0x02), Some(Product::Turin));
-        assert_eq!(Product::infer(0x17, 0x31), None);
-        assert_eq!(Product::parse("milan"), Some(Product::Milan));
-        assert_eq!(
-            Product::parse("Turin").map(Product::kds_name),
-            Some("Turin")
-        );
-        assert_eq!(Product::parse("rome"), None);
+    fn test_product_inference_and_names_follow_sev() {
+        // `sev` owns the CPUID table; this pins what the KDS path is built
+        // from, including the Venice models the old local table folded into
+        // Turin and the Genoa-family aliases it refused.
+        let infer = |fam, model| {
+            Generation::identify_cpu(fam, model)
+                .ok()
+                .map(|g| g.titlecase())
+        };
+        assert_eq!(infer(0x19, 0x01).as_deref(), Some("Milan"));
+        assert_eq!(infer(0x19, 0x11).as_deref(), Some("Genoa"));
+        assert_eq!(infer(0x19, 0xA1).as_deref(), Some("Genoa"));
+        assert_eq!(infer(0x1A, 0x02).as_deref(), Some("Turin"));
+        assert_eq!(infer(0x1A, 0x50).as_deref(), Some("Venice"));
+        assert_eq!(infer(0x17, 0x31), None);
+        let parse = |name| parse_product(name).map(|g| g.titlecase());
+        assert_eq!(parse("milan").as_deref(), Some("Milan"));
+        assert_eq!(parse("Turin").as_deref(), Some("Turin"));
+        assert_eq!(parse("bergamo").as_deref(), Some("Genoa"));
+        assert_eq!(parse("rome"), None);
     }
 
     #[test]

@@ -32,7 +32,7 @@
 
 use std::fmt;
 
-use sev::certs::snp::{ca, Certificate, Chain, Verifiable};
+use sev::certs::snp::{Certificate, Chain, Verifiable};
 use sev::firmware::guest::AttestationReport as SnpReport;
 use sev::parser::ByteParser;
 use x509_cert::der::{asn1::OctetString, Decode as _};
@@ -183,17 +183,8 @@ pub fn verify_snp_report(
     let [vek, ask, ark] = cert_chain else {
         return Err(SnpVerificationError::ChainLength(cert_chain.len()));
     };
-    let decode = |der: &[u8]| {
-        Certificate::from_der(der)
-            .map_err(|e| SnpVerificationError::InvalidCertificate(e.to_string()))
-    };
-    let chain = Chain {
-        ca: ca::Chain {
-            ark: decode(ark)?,
-            ask: decode(ask)?,
-        },
-        vek: decode(vek)?,
-    };
+    let chain = Chain::from_der(ark, ask, vek)
+        .map_err(|e| SnpVerificationError::InvalidCertificate(e.to_string()))?;
 
     // Pin the root before doing any signature work: an attacker-supplied
     // chain is internally consistent by construction.
@@ -341,6 +332,8 @@ fn summarise(report: &SnpReport, cert_chip_id: Option<[u8; HW_ID_LEN]>) -> SnpRe
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::panic)] // test code: a panic is the report
+
     //! Chain logic against the generated AMD-shaped PKI of
     //! [`crate::test_pki`]: the verifier's real code runs against an
     //! injected root.
