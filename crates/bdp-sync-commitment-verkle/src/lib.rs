@@ -794,7 +794,7 @@ mod tests {
         assert_eq!(ark, blst);
         // Pinned: a change here changes every root in every deployment.
         assert_eq!(
-            hex_of(&ark),
+            hex::encode(&ark),
             EXPECTED_EXTENSION_OFFSET_HEX,
             "extension offset moved"
         );
@@ -802,10 +802,6 @@ mod tests {
 
     const EXPECTED_EXTENSION_OFFSET_HEX: &str =
         "b77f8f40ba968e21a54fac37b132bf0c7a18d7f6225003f5346d8243da425ff1c5f320c29d844a754e9db7c3523e482d";
-
-    fn hex_of(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
 
     #[test]
     fn raw_entries_matches_inserts() {

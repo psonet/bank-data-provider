@@ -323,6 +323,10 @@ pub struct KzgSrs<P: Pairing> {
     /// The G₂ generator — used as the second pairing argument for the
     /// commitment side: `e(C - y·G₁, G₂)`.
     pub g2_gen: P::G2Affine,
+    /// `SHA-256(canonical_bytes)`, computed on first request and kept: the
+    /// runtime manifest and every proof ask for it, and the SRS never
+    /// changes after construction.
+    digest: OnceLock<[u8; 32]>,
 }
 
 impl<P: Pairing> KzgSrs<P> {
@@ -357,6 +361,7 @@ impl<P: Pairing> KzgSrs<P> {
             g1_monomial,
             tau_g2,
             g2_gen,
+            digest: OnceLock::new(),
         })
     }
 
@@ -367,8 +372,11 @@ impl<P: Pairing> KzgSrs<P> {
     }
 
     /// `SHA-256(canonical_bytes)` — the value the runtime manifest discloses.
+    /// Hashed once per SRS; later calls return the kept value.
     pub fn digest(&self) -> [u8; 32] {
-        Sha256::digest(self.canonical_bytes()).into()
+        *self
+            .digest
+            .get_or_init(|| Sha256::digest(self.canonical_bytes()).into())
     }
 
     /// Parse canonical bytes (the embedded / `bdp-srs-bin` format).
@@ -537,7 +545,7 @@ pub fn install_bls12_381_srs(srs: KzgSrs<Bls12_381>) -> Result<[u8; 32], SrsErro
     let digest = srs.digest();
     BLS12_381_SRS
         .set(srs)
-        .map_err(|_| SrsError::AlreadyInstalled(hex_lower(&bls12_381_srs().digest())))?;
+        .map_err(|_| SrsError::AlreadyInstalled(hex::encode(bls12_381_srs().digest())))?;
     BLS12_381_SRS_EXPLICIT.store(true, Ordering::Release);
     Ok(digest)
 }
@@ -557,7 +565,7 @@ pub fn install_bls12_381_srs(srs: KzgSrs<Bls12_381>) -> Result<[u8; 32], SrsErro
 pub fn install_embedded_dev_srs() -> Result<[u8; 32], SrsError> {
     let installed = bls12_381_srs().digest();
     if installed != dev_srs_digest() {
-        return Err(SrsError::AlreadyInstalled(hex_lower(&installed)));
+        return Err(SrsError::AlreadyInstalled(hex::encode(installed)));
     }
     BLS12_381_SRS_EXPLICIT.store(true, Ordering::Release);
     Ok(installed)
@@ -596,10 +604,6 @@ pub fn embedded_dev_srs() -> KzgSrs<Bls12_381> {
 pub fn dev_srs_digest() -> [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     *DIGEST.get_or_init(|| embedded_dev_srs().digest())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Global BN254 SRS, deserialized from pre-generated binary data.
@@ -716,6 +720,7 @@ pub(crate) fn try_deserialize_srs<P: Pairing>(bytes: &[u8]) -> Result<KzgSrs<P>,
         g1_monomial,
         tau_g2,
         g2_gen,
+        digest: OnceLock::new(),
     })
 }
 
@@ -747,6 +752,7 @@ pub(crate) fn deserialize_srs<P: Pairing>(bytes: &[u8]) -> KzgSrs<P> {
         g1_monomial,
         tau_g2,
         g2_gen,
+        digest: OnceLock::new(),
     }
 }
 
@@ -824,6 +830,7 @@ pub fn generate_dev_srs<P: Pairing>() -> KzgSrs<P> {
         g1_monomial,
         tau_g2,
         g2_gen: g2_gen.into_affine(),
+        digest: OnceLock::new(),
     }
 }
 

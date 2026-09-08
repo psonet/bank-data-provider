@@ -966,7 +966,7 @@ fn disclosed_upstream_pins<B: AsRef<[u8]>>(pins: &[B]) -> Vec<[u8; 32]> {
 }
 
 fn decode_hex32(what: &str, text: &str) -> [u8; 32] {
-    let bytes = hex::decode(text.trim()).unwrap_or_else(|e| {
+    let bytes = hex::decode(text.trim().trim_start_matches("0x")).unwrap_or_else(|e| {
         eprintln!("{what}: invalid hex: {e}");
         std::process::exit(2);
     });
