@@ -1,14 +1,18 @@
 # Vendored fingerprint-service IDL
 
-These `.proto` files are copied verbatim from the fingerprint service and are **not**
-edited here. Keeping them byte-identical to upstream means a plain `diff -r` is a
-complete drift check.
+These `.proto` files are exported verbatim from the fingerprint service's module on
+the Buf Schema Registry and are **not** edited here. Keeping them byte-identical to
+the registry means a plain `diff -r` is a complete drift check — CI runs exactly
+that (`scripts/sync-fingerprint-protos.sh --check` in the PR workflow). BSR labels
+are mutable: a re-pointed label turns the drift gate red, and a resync's diff is
+the review surface for what actually changed.
 
 | | |
 | --- | --- |
+| Registry module | `buf.build/psonet/fingerprint-service-next` |
+| Pinned label | `PINNED_LABEL` (next to this file) — a release tag of the upstream repo |
 | Upstream repo | `fingerprint-service-next` |
 | Upstream path | `crates/fp-grpc/proto/net/pso/transaction_fingerprinting/` |
-| Vendored revision | `52c98f944f43cbec8382ba9f46f104322065548e` (tag `v0.13.0`, main after [PR #52](https://github.com/psonet/fingerprint-service-next/pull/52) landed the #49–#52 seal stack) |
 
 ## Files
 
@@ -22,24 +26,21 @@ complete drift check.
 Only `fingerprint.v2` is generated. `fingerprint.v1` is the compute-only surface
 served for the legacy drop-in path and is not a client of this crate's concern.
 
-## Why vendored
+## Why vendored at all
 
-Publishing this IDL to a registry and consuming a generated client is tracked
-separately. Until that lands, a vendored copy is the smaller of two costs: the
-alternative is a git dependency on the whole service crate, which would pull its
-consensus and cryptography stack into this build for four `.proto` files.
+volo-build generates from local files, and a build that pulls the IDL from the
+network is not hermetic. The registry stays the source of truth; the vendored copy
+is a pinned, checked snapshot of it.
 
 ## Resyncing
 
 ```sh
-FS=../path/to/fingerprint-service-next/crates/fp-grpc/proto/net/pso/transaction_fingerprinting
-DST=crates/bdp-fingerprint/proto/net/pso/transaction_fingerprinting
-
-diff -r "$FS/fingerprint/v2" "$DST/fingerprint/v2"   # expect no output
-diff -r "$FS/common/v1"      "$DST/common/v1"        # expect only v1-only files
-
-# to update: copy the four files above, bump the revision in this table,
-# then `cargo check -p bdp-fingerprint`
+# 1. bump the label
+echo vX.Y.Z > crates/bdp-fingerprint/proto/PINNED_LABEL
+# 2. re-export from the registry
+scripts/sync-fingerprint-protos.sh
+# 3. regenerate + typecheck
+cargo check -p bdp-fingerprint
 ```
 
 Two upstream properties this client depends on, worth re-checking on every resync:
