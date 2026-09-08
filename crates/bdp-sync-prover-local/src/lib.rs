@@ -63,9 +63,11 @@ use bdp_sync_prover::registration::{
     AttesterAddress, DeploymentRegistration, RegistrationError, RegistrationSlot,
 };
 
+pub mod boot;
 pub mod config;
 
 pub use bdp_ra_tls::KeyDistributionServer;
+pub use boot::{boot_tee, upstream_pins, BootError, TeeBoot};
 pub use config::{
     SealingKey, SnpConfig, StoreEnvelopeConfig, TeeConfig, TeeConfigError, TeePlatformKind,
     SEALING_KEY_LEN,

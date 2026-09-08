@@ -17,6 +17,7 @@ pub mod eraser;
 pub mod heartbeat;
 pub mod snapshot;
 pub mod sync_head;
+pub mod wiring;
 
 pub use commitment::CommitmentStoreKv;
 pub use consent::ConsentStoreKv;
@@ -29,6 +30,7 @@ pub use eraser::KvConsentEraser;
 pub use heartbeat::{BeatOutcome, Heartbeat};
 pub use snapshot::SnapshotStoreKv;
 pub use sync_head::SyncHeadStoreKv;
+pub use wiring::{wire_sealed_stores, SealedStores};
 
 use bdp_integration::error::DomainError;
 use bdp_kv_store::KvError;

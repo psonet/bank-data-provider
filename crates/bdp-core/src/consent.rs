@@ -167,6 +167,81 @@ impl Default for RetentionPolicy {
     }
 }
 
+/// The `consent.retention { … }` configuration section (RFC-0014), shared
+/// by every provider binary: the switch, and the [`RetentionPolicy`] it
+/// enables. The horizons default to the policy's own defaults, so the
+/// numbers live in one place.
+///
+/// The fields are spelled out rather than flattening a [`RetentionPolicy`]
+/// because serde's `flatten` cannot be combined with `deny_unknown_fields`,
+/// and a misspelt horizon must be a startup error, not a silent default.
+#[cfg(feature = "serde")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Run the retention janitor. Off by default: consent-service owns the
+    /// consent lifecycle today, and a BDP that deletes on its own clock
+    /// changes what other services see. Turn on deliberately.
+    pub enabled: bool,
+    /// Delete revoked, expired and errored consents this many days after
+    /// their last update.
+    pub terminal_days: u32,
+    /// Delete consents never authorized this many hours after creation.
+    pub pending_hours: u32,
+    /// Sweep interval, in seconds.
+    pub sweep_interval_secs: u64,
+}
+
+#[cfg(feature = "serde")]
+impl RetentionConfig {
+    /// The policy this section configures.
+    pub fn policy(&self) -> RetentionPolicy {
+        RetentionPolicy {
+            terminal_days: self.terminal_days,
+            pending_hours: self.pending_hours,
+            sweep_interval_secs: self.sweep_interval_secs,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        let policy = RetentionPolicy::default();
+        Self {
+            enabled: false,
+            terminal_days: policy.terminal_days,
+            pending_hours: policy.pending_hours,
+            sweep_interval_secs: policy.sweep_interval_secs,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod retention_config_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_follow_the_policy_and_are_off() {
+        let c: RetentionConfig = serde_json::from_str("{}").expect("empty section");
+        assert!(!c.enabled);
+        assert_eq!(c.policy(), RetentionPolicy::default());
+    }
+
+    #[test]
+    fn partial_sections_keep_the_other_defaults_and_typos_are_refused() {
+        let c: RetentionConfig =
+            serde_json::from_str(r#"{"enabled": true, "terminal_days": 7}"#).expect("partial");
+        assert!(c.enabled);
+        assert_eq!(c.policy().terminal_days, 7);
+        assert_eq!(
+            c.policy().pending_hours,
+            RetentionPolicy::default().pending_hours
+        );
+        assert!(serde_json::from_str::<RetentionConfig>(r#"{"terminal_day": 7}"#).is_err());
+    }
+}
+
 /// What one retention sweep did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetentionSweep {

@@ -11,6 +11,9 @@ use bdp_metrics::ManagementConfig;
 use bdp_sync_commitment_verkle::SrsSpec;
 use serde::Deserialize;
 
+// The `consent.retention` section is shared by every provider (RFC-0014).
+pub use bdp_core::consent::RetentionConfig;
+
 /// Configuration for the store backend.
 ///
 /// Selects between in-memory (default, no persistence) and SQL
@@ -368,55 +371,6 @@ impl Default for ConsentConfig {
             authorization_url_expiration_mins: default_authorization_url_expiration_mins(),
         }
     }
-}
-
-/// The `consent.retention { … }` section (RFC-0014): consents that can no
-/// longer produce data are deleted, with everything they left in the sync
-/// stores, after a horizon. Authorized consents are never touched.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RetentionConfig {
-    /// Run the retention janitor.
-    #[serde(default = "default_retention_enabled")]
-    pub enabled: bool,
-    /// Delete revoked, expired and errored consents this many days after
-    /// their last update. Default 30.
-    #[serde(default = "default_retention_terminal_days")]
-    pub terminal_days: u32,
-    /// Delete consents never authorized this many hours after creation.
-    /// Default 24.
-    #[serde(default = "default_retention_pending_hours")]
-    pub pending_hours: u32,
-    /// Sweep interval. Default 3600.
-    #[serde(default = "default_retention_sweep_interval_secs")]
-    pub sweep_interval_secs: u64,
-}
-
-impl Default for RetentionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: default_retention_enabled(),
-            terminal_days: default_retention_terminal_days(),
-            pending_hours: default_retention_pending_hours(),
-            sweep_interval_secs: default_retention_sweep_interval_secs(),
-        }
-    }
-}
-
-fn default_retention_enabled() -> bool {
-    // Off: consent-service owns the consent lifecycle today; a BDP that
-    // deletes on its own clock changes what other services see. Turn on
-    // deliberately (RFC-0014).
-    false
-}
-fn default_retention_terminal_days() -> u32 {
-    30
-}
-fn default_retention_pending_hours() -> u32 {
-    24
-}
-fn default_retention_sweep_interval_secs() -> u64 {
-    3600
 }
 
 fn default_max_confirmation_age_secs() -> u64 {

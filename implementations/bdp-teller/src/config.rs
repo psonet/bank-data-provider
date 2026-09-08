@@ -14,6 +14,9 @@ use bdp_metrics::ManagementConfig;
 use bdp_sync_commitment_verkle::SrsSpec;
 use serde::Deserialize;
 
+// The `consent.retention` section is shared by every provider (RFC-0014).
+pub use bdp_core::consent::RetentionConfig;
+
 /// Store backend selection: in-memory (default) or SQL (Postgres-backed).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
@@ -361,55 +364,6 @@ impl Default for ConsentConfig {
     }
 }
 
-/// The `consent.retention { … }` section (RFC-0014): consents that can no
-/// longer produce data are deleted, with everything they left in the sync
-/// stores, after a horizon. Authorized consents are never touched.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RetentionConfig {
-    /// Run the retention janitor.
-    #[serde(default = "default_retention_enabled")]
-    pub enabled: bool,
-    /// Delete revoked, expired and errored consents this many days after
-    /// their last update. Default 30.
-    #[serde(default = "default_retention_terminal_days")]
-    pub terminal_days: u32,
-    /// Delete consents never authorized this many hours after creation.
-    /// Default 24.
-    #[serde(default = "default_retention_pending_hours")]
-    pub pending_hours: u32,
-    /// Sweep interval. Default 3600.
-    #[serde(default = "default_retention_sweep_interval_secs")]
-    pub sweep_interval_secs: u64,
-}
-
-impl Default for RetentionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: default_retention_enabled(),
-            terminal_days: default_retention_terminal_days(),
-            pending_hours: default_retention_pending_hours(),
-            sweep_interval_secs: default_retention_sweep_interval_secs(),
-        }
-    }
-}
-
-fn default_retention_enabled() -> bool {
-    // Off: consent-service owns the consent lifecycle today; a BDP that
-    // deletes on its own clock changes what other services see. Turn on
-    // deliberately (RFC-0014).
-    false
-}
-fn default_retention_terminal_days() -> u32 {
-    30
-}
-fn default_retention_pending_hours() -> u32 {
-    24
-}
-fn default_retention_sweep_interval_secs() -> u64 {
-    3600
-}
-
 fn default_max_confirmation_age_secs() -> u64 {
     300
 }
@@ -555,6 +509,53 @@ mod tests {
         assert_eq!(c.commitment.retention_days, 21);
         assert_eq!(c.bank_identifier_scheme, BankIdentifierScheme::Aba);
         assert_eq!(c.authorization_url_ttl_secs, 1800);
+    }
+
+    /// The `consent.retention` section is the shared `bdp_core` one: every
+    /// key is read, the missing ones default, and a misspelt key is refused
+    /// rather than silently defaulted (RFC-0014).
+    #[test]
+    fn retention_section_reads_every_key_and_refuses_typos() {
+        let with = format!(
+            "{}\nteller.consent.retention {{ enabled = true, terminal_days = 7, pending_hours = 2, sweep_interval_secs = 120 }}",
+            base_hocon()
+        );
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(&with)
+            .expect("hocon")
+            .resolve()
+            .expect("every key read");
+        let r = root.teller.consent.retention;
+        assert!(r.enabled);
+        assert_eq!(
+            (r.terminal_days, r.pending_hours, r.sweep_interval_secs),
+            (7, 2, 120)
+        );
+        assert_eq!(r.policy().terminal_days, 7);
+
+        let partial = format!(
+            "{}\nteller.consent.retention {{ enabled = true }}",
+            base_hocon()
+        );
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(&partial)
+            .expect("hocon")
+            .resolve()
+            .expect("missing keys default");
+        assert_eq!(
+            root.teller.consent.retention.policy(),
+            bdp_core::consent::RetentionPolicy::default()
+        );
+
+        let typo = format!(
+            "{}\nteller.consent.retention {{ terminal_day = 7 }}",
+            base_hocon()
+        );
+        assert!(HoconLoader::new()
+            .load_str(&typo)
+            .expect("hocon")
+            .resolve::<ConfigRoot>()
+            .is_err());
     }
 
     #[test]

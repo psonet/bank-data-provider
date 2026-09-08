@@ -11,6 +11,15 @@ bdp-sync-prover.workspace = true
 bdp-sync-prover-snp.workspace = true
 bdp-ra-tls.workspace = true
 
+# The boot sequence the provider binaries share (`boot_tee`): the committee
+# sealer over the fingerprint client, the store envelope keys, metrics for
+# the prover it assembles
+bdp-fingerprint.workspace = true
+bdp-sync-fingerprint.workspace = true
+bdp-store.workspace = true
+bdp-metrics.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
 # Crypto — Ed25519 per-change signing + HKDF key derivation
 ed25519-dalek.workspace = true
 hkdf.workspace = true
