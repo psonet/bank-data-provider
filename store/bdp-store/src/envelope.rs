@@ -579,6 +579,16 @@ pub struct EnvelopeKvStore<S> {
     legacy_logged: Arc<AtomicBool>,
 }
 
+impl<S> std::fmt::Debug for EnvelopeKvStore<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keys never reach a log line: the namespace and the epoch layout do.
+        f.debug_struct("EnvelopeKvStore")
+            .field("namespace", &String::from_utf8_lossy(&self.namespace))
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S> EnvelopeKvStore<S> {
     /// Wrap `inner`, the backend's namespace called `namespace`.
     pub fn new(
@@ -731,6 +741,30 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
             other => Ok(other),
         }
     }
+
+    async fn rewrite_if_version(
+        &self,
+        key: &[u8],
+        expected: u64,
+        value: &[u8],
+    ) -> Result<CasOutcome, KvError> {
+        let stored = self.encode(key, value)?;
+        match self
+            .inner
+            .rewrite_if_version(key, expected, &stored)
+            .await?
+        {
+            CasOutcome::Conflict {
+                current: Some(Versioned { value, version }),
+            } => Ok(CasOutcome::Conflict {
+                current: Some(Versioned {
+                    value: self.decode(key, value)?,
+                    version,
+                }),
+            }),
+            other => Ok(other),
+        }
+    }
 }
 
 /// What a re-wrap sweep did to one namespace.
@@ -767,6 +801,11 @@ impl<S: KvStore> EnvelopeKvStore<S> {
     /// Each write is conditioned on the record's version, so a record
     /// updated during the sweep is skipped: its own write sealed it under
     /// the current key already, or the next sweep gets it.
+    ///
+    /// The sweep lists keys only and reads each record once, and it
+    /// rewrites a record in place ([`KvStore::rewrite_if_version`]): a row
+    /// in a TTL namespace keeps the deadline it had, since re-sealing it
+    /// says nothing about its age.
     pub async fn rewrap_all(&self) -> Result<RewrapReport, KvError> {
         let mut report = RewrapReport {
             namespace: String::from_utf8_lossy(&self.namespace).into_owned(),
@@ -784,7 +823,7 @@ impl<S: KvStore> EnvelopeKvStore<S> {
                 }
             }
         }
-        for (key, _) in self.inner.list_all().await? {
+        for key in self.inner.list_keys_with_prefix(&[]).await? {
             report.scanned += 1;
             let Some(Versioned { value, version }) = self.inner.get_versioned(&key).await? else {
                 continue;
@@ -862,7 +901,7 @@ impl<S: KvStore> EnvelopeKvStore<S> {
             };
             match self
                 .inner
-                .put_if_version(&key, Some(version), &replacement)
+                .rewrite_if_version(&key, version, &replacement)
                 .await?
             {
                 CasOutcome::Stored { .. } => report.rewrapped += 1,
@@ -1030,6 +1069,7 @@ pub trait EpochLedger: Send + Sync {
 const LEDGER_KEY: &[u8] = b"envelope";
 
 /// [`EpochLedger`] over a KV namespace, with compare-and-swap.
+#[derive(Debug)]
 pub struct KvEpochLedger<S> {
     store: S,
 }
@@ -1253,6 +1293,21 @@ pub struct EpochPlan {
     pub deriver: Option<Arc<dyn EpochKeyDeriver>>,
 }
 
+impl std::fmt::Debug for EpochPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The epochs, never the keys.
+        f.debug_struct("EpochPlan")
+            .field("current", &self.current)
+            .field(
+                "open_epochs",
+                &self.keks.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            )
+            .field("retired", &self.retired)
+            .field("deriver", &self.deriver.is_some())
+            .finish()
+    }
+}
+
 /// What a binary hands `run_server`: the keyring the stores were built
 /// with, the sealed namespaces to sweep, and the ledger.
 #[derive(Clone)]
@@ -1260,6 +1315,15 @@ pub struct EnvelopeRuntime {
     pub keyring: EnvelopeKeyring,
     targets: Vec<Arc<dyn Rewrapper>>,
     ledger: Option<Arc<dyn EpochLedger>>,
+}
+
+impl std::fmt::Debug for EnvelopeRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvelopeRuntime")
+            .field("targets", &self.targets.len())
+            .field("ledger", &self.ledger.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Outcome of [`EnvelopeRuntime::activate`].
@@ -1566,7 +1630,7 @@ impl EnvelopeRuntime {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(bytes)
 }
 
 #[cfg(test)]
@@ -2070,6 +2134,126 @@ mod tests {
             }
             self.inner.put_if_version(key, expected, value).await
         }
+    }
+
+    /// Counts what the sweep asks of the backend.
+    #[derive(Clone)]
+    struct Counting {
+        inner: InMemoryNamespace,
+        lists: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl KvStore for Counting {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &[u8]) -> Result<(), KvError> {
+            self.inner.delete(key).await
+        }
+        async fn list_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_all().await
+        }
+        async fn list_keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, KvError> {
+            self.inner.list_keys_with_prefix(prefix).await
+        }
+        async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_versioned(key).await
+        }
+        async fn put_if_version(
+            &self,
+            key: &[u8],
+            expected: Option<u64>,
+            value: &[u8],
+        ) -> Result<CasOutcome, KvError> {
+            self.inner.put_if_version(key, expected, value).await
+        }
+        async fn rewrite_if_version(
+            &self,
+            key: &[u8],
+            expected: u64,
+            value: &[u8],
+        ) -> Result<CasOutcome, KvError> {
+            self.inner.rewrite_if_version(key, expected, value).await
+        }
+    }
+
+    /// The sweep lists keys, never values, and reads each record once.
+    #[tokio::test]
+    async fn test_rewrap_all_lists_keys_only_and_reads_each_record_once() {
+        let b = backend();
+        let old = sealed(
+            &b,
+            EnvelopeConfig::default(),
+            EnvelopeKeyring::with_key(kek(1)),
+        );
+        for k in [b"a", b"b", b"c"] {
+            old.put(k, b"v").await.unwrap();
+        }
+        let counting = Counting {
+            inner: b.namespace("records"),
+            lists: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let store = EnvelopeKvStore::new(
+            counting.clone(),
+            "records",
+            EnvelopeKeyring::with_keys(epochs(2, &[1, 2], &[])),
+            EnvelopeConfig::default(),
+        );
+        let report = store.rewrap_all().await.unwrap();
+        assert_eq!((report.scanned, report.rewrapped), (3, 3));
+        assert_eq!(
+            counting.lists.load(Ordering::SeqCst),
+            0,
+            "values are not listed"
+        );
+        assert_eq!(
+            counting.reads.load(Ordering::SeqCst),
+            3,
+            "one read per record"
+        );
+    }
+
+    /// Re-sealing a record says nothing about its age: a TTL row keeps the
+    /// deadline it had (a re-wrap must not extend `pending_index` rows by a
+    /// retention period on every epoch activation).
+    #[tokio::test]
+    async fn test_rewrap_all_keeps_the_ttl_deadline() {
+        let ttl = std::time::Duration::from_millis(80);
+        let b = InMemoryBackend::open(&[NamespaceConfig::new("records").with_ttl(ttl)]);
+        sealed(
+            &b,
+            EnvelopeConfig::default(),
+            EnvelopeKeyring::with_key(kek(1)),
+        )
+        .put(b"a", b"v-a")
+        .await
+        .unwrap();
+        tokio::time::sleep(ttl / 2).await;
+        let store = sealed(
+            &b,
+            EnvelopeConfig::default(),
+            EnvelopeKeyring::with_keys(epochs(2, &[1, 2], &[])),
+        );
+        let report = store.rewrap_all().await.unwrap();
+        assert_eq!((report.scanned, report.rewrapped), (1, 1));
+        assert_eq!(
+            record_kek_id(&b.namespace("records").get(b"a").await.unwrap().unwrap()),
+            Some(kek(2).id()),
+            "moved to the current epoch"
+        );
+        tokio::time::sleep(ttl / 2 + ttl / 4).await;
+        assert_eq!(
+            store.get(b"a").await.unwrap(),
+            None,
+            "the re-wrap did not renew the deadline"
+        );
     }
 
     /// A record that changed under the sweep is not a conflict when the

@@ -352,6 +352,42 @@ async fn test_pg_version_column_migration() {
 
 /// RFC-0012: an expired row counts as absent for CAS and restarts at 1.
 #[tokio::test]
+async fn test_pg_rewrite_keeps_the_deadline() {
+    let docker = Cli::default();
+    let container = docker.run(Postgres::default());
+    let port = container.get_host_port_ipv4(5432);
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
+    let pool = Arc::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&url)
+            .await
+            .expect("Failed to connect to PostgreSQL"),
+    );
+    // The SQL deadline has one-second resolution (`ttl_seconds`), so the
+    // shared contract test runs with a two-second TTL.
+    let ttl = Duration::from_secs(2);
+    let store = SqlKvStore::open(
+        pool,
+        &[
+            NamespaceConfig::new("rewrite_versions"),
+            NamespaceConfig::new("rewrite_ttl").with_ttl(ttl),
+        ],
+    )
+    .await
+    .unwrap();
+    bdp_kv_store::test_utils::test_rewrite_if_version_requires_current_version(
+        &store.namespace("rewrite_versions").unwrap(),
+    )
+    .await;
+    bdp_kv_store::test_utils::test_rewrite_if_version_keeps_the_deadline(
+        &store.namespace("rewrite_ttl").unwrap(),
+        ttl,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn test_pg_cas_expired_rows() {
     let docker = Cli::default();
     let container = docker.run(Postgres::default());

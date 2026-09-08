@@ -31,6 +31,7 @@ struct Beat {
 }
 
 /// One instance's heartbeat state.
+#[derive(Debug)]
 pub struct Heartbeat<S> {
     store: S,
     instance_id: [u8; 16],
@@ -204,7 +205,7 @@ impl<S: KvStore> Heartbeat<S> {
 }
 
 fn hex_id(id: &[u8; 16]) -> String {
-    id.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(id)
 }
 
 fn unix_now() -> i64 {
