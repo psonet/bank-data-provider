@@ -42,7 +42,10 @@ pub use bdp_sync_validator::{AttestationPolicy, SnpRoots};
 pub use cert::{issue_identity, TlsIdentity};
 pub use evidence::Evidence;
 pub use join::{fetch_seed, KeyDistributionServer, SeedProvider};
-pub use tls::{client_config, peer_identity, server_config, RaTlsVerifier};
+pub use tls::{
+    client_config, client_config_with_verifier, peer_identity, server_config,
+    server_config_with_verifier, RaTlsVerifier,
+};
 pub use verify::{verify_peer_certificate, PeerIdentity, PeerPolicy};
 
 /// OID of the evidence extension (private enterprise arc; not registered).

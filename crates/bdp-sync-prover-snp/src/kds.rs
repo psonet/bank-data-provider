@@ -233,7 +233,7 @@ impl KdsRequest {
             "{}/vcek/v1/{}/{}?blSPL={}&teeSPL={}&snpSPL={}&ucodeSPL={}",
             base_url.trim_end_matches('/'),
             self.product,
-            hex(&self.chip_id),
+            hex::encode(self.chip_id),
             self.bootloader,
             self.tee,
             self.snp,
@@ -253,27 +253,22 @@ impl KdsRequest {
 
 /// Split a PEM bundle into DER certificates, in order.
 pub fn split_pem_bundle(pem: &[u8]) -> Result<Vec<Vec<u8>>, SnpError> {
-    const END: &str = "-----END CERTIFICATE-----";
-    let text = std::str::from_utf8(pem)
-        .map_err(|e| SnpError::MalformedCertificate(format!("PEM bundle is not UTF-8: {e}")))?;
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
-        let Some(end_rel) = rest[start..].find(END) else {
-            return Err(SnpError::MalformedCertificate(
-                "PEM bundle: unterminated certificate".into(),
-            ));
-        };
-        let end = start + end_rel + END.len();
-        out.push(normalise_der(&rest.as_bytes()[start..end])?);
-        rest = &rest[end..];
-    }
-    if out.is_empty() {
+    use x509_cert::der::Encode;
+
+    let certs = x509_cert::Certificate::load_pem_chain(pem)
+        .map_err(|e| SnpError::MalformedCertificate(format!("PEM bundle: {e}")))?;
+    if certs.is_empty() {
         return Err(SnpError::MalformedCertificate(
             "PEM bundle holds no certificate".into(),
         ));
     }
-    Ok(out)
+    certs
+        .iter()
+        .map(|cert| {
+            cert.to_der()
+                .map_err(|e| SnpError::MalformedCertificate(format!("PEM bundle: {e}")))
+        })
+        .collect()
 }
 
 /// Fetches chains from a KDS.
@@ -287,15 +282,23 @@ impl KdsClient {
         Self { config }
     }
 
-    fn get(&self, url: &str) -> Result<Vec<u8>, SnpError> {
-        // A blocking reqwest client panics when built inside a Tokio runtime
-        // context, and the boot runs inside one, so the fetch lives on a
-        // plain thread. The caller still waits for it: this is boot, and
-        // nothing else can proceed without the chain.
+    /// Run `fetch` against a fresh HTTP client on a plain thread, and wait
+    /// for it.
+    ///
+    /// The blocking reqwest client refuses to be built or waited on inside
+    /// a Tokio runtime context (it runs its own runtime on an internal
+    /// thread, and its `Drop` joins that thread), and the boot runs inside
+    /// one; so the client lives and dies on a thread of its own, one per
+    /// fetch rather than one per URL. The caller waits: this is boot, and
+    /// nothing proceeds without the chain. `boot_cluster` wraps the
+    /// synchronous boot steps in `block_in_place` on a multi-thread
+    /// runtime, so the wait does not hold an executor thread hostage.
+    fn on_fetch_thread<T: Send>(
+        &self,
+        fetch: impl FnOnce(&reqwest::blocking::Client) -> Result<T, SnpError> + Send,
+    ) -> Result<T, SnpError> {
         let timeout = Duration::from_secs(self.config.timeout_secs);
-        let retries = self.config.retries;
         let insecure = self.config.allow_insecure_base_url;
-        let url_owned = url.to_string();
         std::thread::scope(|s| {
             s.spawn(move || {
                 // AMD's KDS never redirects; following one could move the
@@ -307,30 +310,58 @@ impl KdsClient {
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|e| SnpError::Kds(format!("HTTP client: {e}")))?;
-                let mut attempt = 0u32;
-                loop {
-                    match Self::get_once(&client, &url_owned) {
-                        Ok(body) => return Ok(body),
-                        Err(Transient(e, retry_after)) if attempt < retries => {
-                            // Exponential backoff with jitter, capped, honouring
-                            // Retry-After when the server states one.
-                            let base = Duration::from_millis(500u64 << attempt.min(4));
-                            let jitter = Duration::from_millis(u64::from(rand_core::RngCore::next_u32(
-                                &mut rand_core::OsRng,
-                            ) % 250));
-                            let wait = retry_after.unwrap_or(base + jitter).min(Duration::from_secs(15));
-                            warn!(url = %url_owned, attempt = attempt + 1, error = %e, wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX), "KDS request failed; retrying");
-                            std::thread::sleep(wait);
-                            attempt += 1;
-                        }
-                        Err(Transient(e, _)) => return Err(SnpError::Kds(format!("GET {url_owned}: {e} (after {retries} retries)"))),
-                        Err(Permanent(e)) => return Err(SnpError::Kds(e)),
-                    }
-                }
+                fetch(&client)
             })
             .join()
             .unwrap_or_else(|_| Err(SnpError::Kds("fetch thread panicked".into())))
         })
+    }
+
+    /// GET `url` on its own fetch thread.
+    fn get(&self, url: &str) -> Result<Vec<u8>, SnpError> {
+        self.on_fetch_thread(|client| self.get_with_retries(client, url))
+    }
+
+    /// GET `url` with `client`, retrying transient failures up to
+    /// `kds.retries` times.
+    fn get_with_retries(
+        &self,
+        client: &reqwest::blocking::Client,
+        url: &str,
+    ) -> Result<Vec<u8>, SnpError> {
+        let retries = self.config.retries;
+        let mut attempt = 0u32;
+        loop {
+            match Self::get_once(client, url) {
+                Ok(body) => return Ok(body),
+                Err(Transient(e, retry_after)) if attempt < retries => {
+                    // Exponential backoff with jitter, capped, honouring
+                    // Retry-After when the server states one.
+                    let base = Duration::from_millis(500u64 << attempt.min(4));
+                    let jitter = Duration::from_millis(u64::from(
+                        rand_core::RngCore::next_u32(&mut rand_core::OsRng) % 250,
+                    ));
+                    let wait = retry_after
+                        .unwrap_or(base + jitter)
+                        .min(Duration::from_secs(15));
+                    warn!(
+                        url,
+                        attempt = attempt + 1,
+                        error = %e,
+                        wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                        "KDS request failed; retrying"
+                    );
+                    std::thread::sleep(wait);
+                    attempt += 1;
+                }
+                Err(Transient(e, _)) => {
+                    return Err(SnpError::Kds(format!(
+                        "GET {url}: {e} (after {retries} retries)"
+                    )))
+                }
+                Err(Permanent(e)) => return Err(SnpError::Kds(e)),
+            }
+        }
     }
 
     /// One attempt; the error says whether another may help.
@@ -392,7 +423,7 @@ impl KdsClient {
         let request = KdsRequest::from_report(&report, &self.config.product)?;
         info!(
             product = %request.product,
-            chip_id = %hex(&request.chip_id),
+            chip_id = %hex::encode(request.chip_id),
             bootloader = request.bootloader,
             tee = request.tee,
             snp = request.snp,
@@ -400,8 +431,16 @@ impl KdsClient {
             base_url = %self.config.base_url,
             "certificate table incomplete: fetching the VCEK chain from the KDS"
         );
-        let vcek = normalise_der(&self.get(&request.vcek_url(&self.config.base_url))?)?;
-        let bundle = split_pem_bundle(&self.get(&request.cert_chain_url(&self.config.base_url))?)?;
+        let vcek_url = request.vcek_url(&self.config.base_url);
+        let chain_url = request.cert_chain_url(&self.config.base_url);
+        let (vcek, bundle) = self.on_fetch_thread(|client| {
+            Ok((
+                self.get_with_retries(client, &vcek_url)?,
+                self.get_with_retries(client, &chain_url)?,
+            ))
+        })?;
+        let vcek = normalise_der(&vcek)?;
+        let bundle = split_pem_bundle(&bundle)?;
         let [ask, ark] = <[Vec<u8>; 2]>::try_from(bundle).map_err(|b| {
             SnpError::Kds(format!(
                 "cert_chain bundle holds {} certificates, expected ASK and ARK",
@@ -493,10 +532,6 @@ impl<S: ReportSource> ReportSource for KdsReportSource<S> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)] // test code: a panic is the report
@@ -559,7 +594,7 @@ mod tests {
             url.starts_with("https://kds.example/vcek/v1/Milan/"),
             "{url}"
         );
-        assert!(url.contains(&hex(&report.chip_id)));
+        assert!(url.contains(&hex::encode(report.chip_id)));
         assert!(url.contains(&format!("&snpSPL={}&", report.reported_tcb.snp)));
         assert_eq!(
             req.cert_chain_url("https://kds.example"),

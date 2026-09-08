@@ -177,8 +177,8 @@ pub fn verify_peer_certificate(
     if let Some(required) = policy.required_rm_digest {
         if required != rm_digest {
             return Err(RaTlsError::ManifestMismatch {
-                required: hex_lower(&required),
-                actual: hex_lower(&rm_digest),
+                required: hex::encode(required),
+                actual: hex::encode(rm_digest),
             });
         }
     }
@@ -198,8 +198,4 @@ struct ChipEvidence {
     chip_id: Option<[u8; 64]>,
     cert_chip_id: Option<[u8; 64]>,
     signing_key: Option<ReportSigningKey>,
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

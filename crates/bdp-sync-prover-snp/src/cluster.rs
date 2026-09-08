@@ -70,6 +70,16 @@ pub struct SnpCluster {
     pub key_distribution: Option<KeyDistributionServer>,
 }
 
+impl std::fmt::Debug for SnpCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnpCluster")
+            .field("enclave", &self.enclave)
+            .field("origin", &self.origin)
+            .field("key_distribution", &self.key_distribution.is_some())
+            .finish()
+    }
+}
+
 struct SeedHolder([u8; 32]);
 
 impl SeedProvider for SeedHolder {
@@ -84,6 +94,24 @@ impl SeedProvider for SeedHolder {
 /// injected in tests). The seed a joiner receives is the same secret the
 /// member protects in its cache; it exists only in guest memory and inside
 /// the RA-TLS session.
+/// Run a synchronous boot step — taking a report, which may fetch the
+/// VCEK chain from the KDS — without holding a runtime worker.
+///
+/// On a multi-thread runtime `block_in_place` hands the worker's queue to
+/// another thread for the duration; on a current-thread runtime there is
+/// no other worker to free, so the step simply runs (boot is sequential
+/// and nothing else is scheduled behind it).
+fn blocking_boot_step<T>(step: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(step)
+        }
+        _ => step(),
+    }
+}
+
 pub async fn boot_cluster<S>(
     source: S,
     sealer: &dyn Sealer,
@@ -113,7 +141,10 @@ where
     // The RA-TLS identity is needed both to join and to serve; issue it once.
     let tls_identity = if cluster.is_clustered() {
         let attester = SnpAttester::new(source.clone(), manifest.clone());
-        Some(issue_identity(&attester).map_err(|e| SnpError::Peer(e.to_string()))?)
+        Some(
+            blocking_boot_step(|| issue_identity(&attester))
+                .map_err(|e| SnpError::Peer(e.to_string()))?,
+        )
     } else {
         None
     };
@@ -170,7 +201,9 @@ where
         )
     });
 
-    let enclave = SnpEnclave::with_signing_key(&source, manifest, SigningKey::from_bytes(&seed))?;
+    let enclave = blocking_boot_step(|| {
+        SnpEnclave::with_signing_key(&source, manifest, SigningKey::from_bytes(&seed))
+    })?;
     if let Some(cache) = cache {
         if origin != IdentityOrigin::RestoredFromCache {
             cache.store(sealer, ENCLAVE_TYPE_ID, &seed)?;

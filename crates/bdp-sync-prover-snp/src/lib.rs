@@ -68,6 +68,8 @@ pub const TCB_BOOTLOADER: &str = "bootloader";
 pub const TCB_TEE: &str = "tee";
 pub const TCB_SNP: &str = "snp";
 pub const TCB_MICROCODE: &str = "microcode";
+/// All of them, in report order: the names a TCB floor may be keyed on.
+pub const TCB_COMPONENTS: [&str; 5] = [TCB_FMC, TCB_BOOTLOADER, TCB_TEE, TCB_SNP, TCB_MICROCODE];
 
 /// Number of certificates in a complete chain: VCEK/VLEK, ASK, ARK.
 pub const CERT_CHAIN_LEN: usize = 3;
@@ -266,7 +268,7 @@ impl SnpConfig {
             return Err(SnpError::Config("join_rounds must be at least 1".into()));
         }
         for name in self.peer_tcb_floors.keys() {
-            if !["fmc", "bootloader", "tee", "snp", "microcode"].contains(&name.as_str()) {
+            if !TCB_COMPONENTS.contains(&name.as_str()) {
                 return Err(SnpError::Config(format!(
                     "peer_tcb_floors: unknown TCB component '{name}'"
                 )));
@@ -516,6 +518,7 @@ fn enclave_type() -> EnclaveType {
 
 /// RA-TLS attester for the SEV-SNP profile: a fresh hardware report per
 /// binding (RFC-0009 Stage 2).
+#[derive(Debug)]
 pub struct SnpAttester<S: ReportSource> {
     source: S,
     manifest: RuntimeManifest,
@@ -568,6 +571,16 @@ pub struct SnpEnclave {
     identity: AttestationReport,
 }
 
+impl std::fmt::Debug for SnpEnclave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The signing key stays out of every log line.
+        f.debug_struct("SnpEnclave")
+            .field("rm_digest", &hex::encode(self.rm_digest))
+            .field("manifest", &self.manifest)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SnpEnclave {
     /// Boot: generate the enclave key in-guest and take the identity
     /// report from `source`.
@@ -597,7 +610,7 @@ impl SnpEnclave {
         let identity = abstract_report(&raw, &report_data)?;
         info!(
             enclave_type = ENCLAVE_TYPE_ID,
-            measurement = %hex(&identity.measurement),
+            measurement = %hex::encode(&identity.measurement),
             debug_enabled = identity.policy_bits.debug_enabled,
             "SEV-SNP identity report taken",
         );
@@ -712,24 +725,10 @@ impl EnclaveOperations for SnpEnclave {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
+/// An operator-supplied hex string (`0x` prefix and surrounding whitespace
+/// tolerated); `None` for odd length, non-hex or non-ASCII input.
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    // Byte-wise so a non-ASCII operator input yields `None` instead of a
-    // char-boundary panic from slicing a `&str`.
-    let t = text.trim().trim_start_matches("0x").as_bytes();
-    if t.len() % 2 != 0 || !t.is_ascii() {
-        return None;
-    }
-    t.chunks(2)
-        .map(|pair| {
-            let hi = (pair[0] as char).to_digit(16)?;
-            let lo = (pair[1] as char).to_digit(16)?;
-            u8::try_from((hi << 4) | lo).ok()
-        })
-        .collect()
+    hex::decode(text.trim().trim_start_matches("0x")).ok()
 }
 
 #[cfg(test)]
@@ -833,19 +832,19 @@ mod tests {
             report.platform_tcb,
             vec![
                 TcbComponent {
-                    name: "bootloader".into(),
+                    name: TCB_BOOTLOADER.into(),
                     version: 3
                 },
                 TcbComponent {
-                    name: "tee".into(),
+                    name: TCB_TEE.into(),
                     version: 0
                 },
                 TcbComponent {
-                    name: "snp".into(),
+                    name: TCB_SNP.into(),
                     version: 21
                 },
                 TcbComponent {
-                    name: "microcode".into(),
+                    name: TCB_MICROCODE.into(),
                     version: 209
                 },
             ]

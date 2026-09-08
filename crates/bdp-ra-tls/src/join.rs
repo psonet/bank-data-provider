@@ -4,7 +4,9 @@
 //! deployment's enclave seed. Both certificates were verified in the
 //! handshake under the [`PeerPolicy`] (roots, measurement allow-list,
 //! same runtime manifest), so by the time bytes flow each side knows the
-//! other runs approved code against the same configuration.
+//! other runs approved code against the same configuration; the identity
+//! logged afterwards is the handshake's own result, not a second
+//! verification.
 //!
 //! ```text
 //! client → server : "JOIN" ‖ 0x01
@@ -24,7 +26,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{info, warn};
 
 use crate::cert::{TlsIdentity, ENCLAVE_SAN};
-use crate::tls::{client_config, peer_identity, server_config};
+use crate::tls::{client_config_with_verifier, server_config_with_verifier, RaTlsVerifier};
 use crate::verify::PeerPolicy;
 use crate::RaTlsError;
 
@@ -63,7 +65,8 @@ async fn fetch_seed_inner(
     identity: &TlsIdentity,
     policy: &PeerPolicy,
 ) -> Result<[u8; 32], RaTlsError> {
-    let connector = TlsConnector::from(Arc::new(client_config(identity, policy.clone())?));
+    let (config, verifier) = client_config_with_verifier(identity, policy.clone())?;
+    let connector = TlsConnector::from(Arc::new(config));
     let tcp = TcpStream::connect(peer)
         .await
         .map_err(|e| RaTlsError::Peer(format!("{peer}: connect: {e}")))?;
@@ -73,7 +76,7 @@ async fn fetch_seed_inner(
         .connect(name, tcp)
         .await
         .map_err(|e| RaTlsError::Peer(format!("{peer}: handshake: {e}")))?;
-    let server = peer_identity(tls.get_ref().1, policy)?;
+    let server = verifier.verified_identity(tls.get_ref().1)?;
 
     let mut request = JOIN_MAGIC.to_vec();
     request.push(JOIN_VERSION);
@@ -97,7 +100,7 @@ async fn fetch_seed_inner(
     info!(
         peer,
         enclave_type = %server.enclave_type,
-        measurement = %hex_lower(&server.measurement),
+        measurement = %hex::encode(&server.measurement),
         "received the deployment enclave key from an attested peer"
     );
     Ok(seed)
@@ -107,7 +110,7 @@ async fn fetch_seed_inner(
 pub struct KeyDistributionServer {
     listener: TcpListener,
     acceptor: TlsAcceptor,
-    policy: PeerPolicy,
+    verifier: Arc<RaTlsVerifier>,
     seeds: Arc<dyn SeedProvider>,
 }
 
@@ -131,11 +134,12 @@ impl KeyDistributionServer {
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| RaTlsError::Peer(format!("bind {addr}: {e}")))?;
-        let acceptor = TlsAcceptor::from(Arc::new(server_config(identity, policy.clone())?));
+        let (config, verifier) = server_config_with_verifier(identity, policy)?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
         Ok(Self {
             listener,
             acceptor,
-            policy,
+            verifier,
             seeds,
         })
     }
@@ -169,13 +173,13 @@ impl KeyDistributionServer {
                 continue;
             };
             let acceptor = self.acceptor.clone();
-            let policy = self.policy.clone();
+            let verifier = Arc::clone(&self.verifier);
             let seeds = Arc::clone(&self.seeds);
             tokio::spawn(async move {
                 let _permit = permit;
                 match tokio::time::timeout(
                     JOIN_DEADLINE,
-                    serve_one(tcp, acceptor, &policy, seeds.as_ref()),
+                    serve_one(tcp, acceptor, &verifier, seeds.as_ref()),
                 )
                 .await
                 {
@@ -196,16 +200,16 @@ const JOIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 async fn serve_one(
     tcp: TcpStream,
     acceptor: TlsAcceptor,
-    policy: &PeerPolicy,
+    verifier: &RaTlsVerifier,
     seeds: &dyn SeedProvider,
 ) -> Result<(), RaTlsError> {
     // The handshake already enforced the policy on the client certificate;
-    // re-derive the identity for the log line.
+    // read its result for the log line.
     let mut tls = acceptor
         .accept(tcp)
         .await
         .map_err(|e| RaTlsError::Peer(format!("handshake: {e}")))?;
-    let joiner = peer_identity(tls.get_ref().1, policy)?;
+    let joiner = verifier.verified_identity(tls.get_ref().1)?;
 
     let mut request = [0u8; 5];
     tls.read_exact(&mut request)
@@ -224,12 +228,8 @@ async fn serve_one(
     tls.shutdown().await.ok();
     info!(
         enclave_type = %joiner.enclave_type,
-        measurement = %hex_lower(&joiner.measurement),
+        measurement = %hex::encode(&joiner.measurement),
         "distributed the deployment enclave key to an attested joiner"
     );
     Ok(())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
