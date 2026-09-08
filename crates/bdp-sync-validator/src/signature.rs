@@ -601,6 +601,8 @@ pub unsafe extern "C" fn bdp_verify_commitment_signature(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -910,7 +912,10 @@ mod tests {
 
         let committee = std::sync::Arc::new(StandInCommittee::new(11, 3));
         let attester = [0xA7; 20];
-        let source = CommitteeSealSource::new(committee.clone(), attester);
+        let source = CommitteeSealSource::new(
+            std::sync::Arc::<StandInCommittee>::clone(&committee),
+            attester,
+        );
         // Two records of one batch, each with its own fingerprint: the count
         // and the fold the seal states range over the distinct fingerprints
         // the batch won.

@@ -625,7 +625,10 @@ pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBat
 /// A stand-in committee for tests: one BLS12-381 key signs every handle.
 #[cfg(any(test, feature = "test-util"))]
 pub mod stand_in {
-    use super::*;
+    use super::{
+        handle_message, hash_to_g1, AffineRepr, CommitteeHandle, CommitteeSealer, Digest, Future,
+        G2Affine, HashToCurve, Pin, SealError, SealRequest,
+    };
     use ark_ec::CurveGroup;
     use ark_ff::{PrimeField, UniformRand};
     use ark_serialize::CanonicalSerialize;
@@ -667,15 +670,17 @@ pub mod stand_in {
         pub fn group_key(&self) -> Vec<u8> {
             let pk = (G2Affine::generator() * self.sk).into_affine();
             let mut out = Vec::new();
-            pk.serialize_compressed(&mut out).unwrap();
+            pk.serialize_compressed(&mut out)
+                .expect("a G2 point serialises into a Vec");
             out
         }
 
         pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
-            let h = hash_to_g1(msg, &self.dst).unwrap();
+            let h = hash_to_g1(msg, &self.dst).expect("the stand-in tag is a well-formed DST");
             let sig = (h * self.sk).into_affine();
             let mut out = Vec::new();
-            sig.serialize_compressed(&mut out).unwrap();
+            sig.serialize_compressed(&mut out)
+                .expect("a G1 point serialises into a Vec");
             out
         }
 
@@ -718,6 +723,8 @@ pub mod stand_in {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::stand_in::{StandInCommittee, STAND_IN_HANDLE_DST};
     use super::*;
 
@@ -1155,7 +1162,7 @@ mod tests {
     #[tokio::test]
     async fn test_seal_source_verifies_then_hands_over_the_facts() {
         let committee = Arc::new(StandInCommittee::new(3, 9));
-        let source = CommitteeSealSource::new(committee.clone(), ATTESTER);
+        let source = CommitteeSealSource::new(Arc::<StandInCommittee>::clone(&committee), ATTESTER);
         let claimed = tally_claimed([
             claim([0xC7; 32], 1, 826, 42, 0),
             claim([0xC8; 32], 2, 826, 1, 0),

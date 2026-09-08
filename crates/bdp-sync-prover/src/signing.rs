@@ -124,11 +124,12 @@ pub fn signing_payload(change: &CommitmentChange<TransactionChange>) -> Vec<u8> 
         .prev_proof
         .as_ref()
         .map_or(&[] as &[u8], |p| &p.proof_data);
-    let prev_len = prev_data.len() as u32;
+    let prev_len = u32::try_from(prev_data.len()).expect("proof data longer than u32::MAX");
     payload.extend_from_slice(&prev_len.to_le_bytes());
     payload.extend_from_slice(prev_data);
 
-    let curr_len = change.curr_proof.proof_data.len() as u32;
+    let curr_len =
+        u32::try_from(change.curr_proof.proof_data.len()).expect("proof data longer than u32::MAX");
     payload.extend_from_slice(&curr_len.to_le_bytes());
     payload.extend_from_slice(&change.curr_proof.proof_data);
 
