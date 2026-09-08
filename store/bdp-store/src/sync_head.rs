@@ -33,6 +33,7 @@ fn deserialize(bytes: &[u8]) -> Result<SyncHead, DomainError> {
 const LEASE_SKEW_TOLERANCE_LEASES: i64 = 1;
 
 /// [`SyncHeadStore`] over one KV namespace (`sync_heads`, no TTL).
+#[derive(Debug)]
 pub struct SyncHeadStoreKv<S> {
     store: S,
 }

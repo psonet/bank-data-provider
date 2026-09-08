@@ -56,6 +56,7 @@ where
 ///   → `consent_id` (for fast pending consent lookup)
 /// - `provider_ref_index`: secondary index keyed by a provider-specific
 ///   reference string → `consent_id` (for O(1) callback/webhook lookup)
+#[derive(Debug)]
 pub struct ConsentStoreKv<S> {
     records: S,
     pending_index: S,

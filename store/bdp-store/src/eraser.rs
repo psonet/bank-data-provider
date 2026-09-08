@@ -29,6 +29,7 @@ fn unix_now() -> i64 {
 }
 
 /// Erases a consent's snapshots, tree states and sync heads.
+#[derive(Debug)]
 pub struct KvConsentEraser<S> {
     snapshots: S,
     sync_state: S,
