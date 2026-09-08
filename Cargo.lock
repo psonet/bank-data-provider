@@ -991,6 +991,7 @@ dependencies = [
  "sha3",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "volo",
  "volo-grpc",
 ]
