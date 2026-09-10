@@ -14,6 +14,7 @@
 //! u8   sealing_key_is_zero
 //! u32  n ‖ lp peer_measurement*
 //! 32   srs_digest
+//! 32   fs_committee
 //! ```
 
 use bdp_sync_prover::attestation::EnclaveType;
@@ -72,6 +73,7 @@ impl Evidence {
             push_lp(&mut out, pm);
         }
         out.extend_from_slice(&m.srs_digest);
+        out.extend_from_slice(&m.fs_committee);
         out
     }
 
@@ -130,6 +132,7 @@ impl Evidence {
                 v
             },
             srs_digest: r.array::<32>()?,
+            fs_committee: r.array::<32>()?,
         };
         if r.pos != bytes.len() {
             return Err(RaTlsError::Evidence("trailing bytes".into()));
@@ -215,6 +218,7 @@ mod tests {
                 sealing_key_is_zero: false,
                 peer_measurements: vec![vec![0x8C; 48]],
                 srs_digest: [0u8; 32],
+                fs_committee: [0u8; 32],
             },
         }
     }

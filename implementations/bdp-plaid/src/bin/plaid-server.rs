@@ -37,7 +37,8 @@ use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::{
-    BuildProfile, EnclaveOperations, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
+    AttesterKey, BuildProfile, CommitteeSealSource, EnclaveOperations, NotServedYet,
+    RegistrationSlot, RuntimeManifest, TransactionSyncProver,
 };
 use bdp_sync_prover_local::{build_enclave, install_configured_registration};
 use clap::Parser;
@@ -194,6 +195,34 @@ async fn run_server<CS, SSS, HS>(
     // measured binary is configured against; its digest is bound into the
     // enclave's boot IDENTITY report so a verifier can tell production from
     // sandbox or mock. Secrets never enter it.
+    // RFC-0015: no committee is configured here. The fingerprint service
+    // discloses the group key and the hash-to-curve tag with every seal it
+    // signs, the enclave verifies the handle under exactly those, and the
+    // seal carries both. The manifest's `fs_committee` is reserved zero.
+    // What the deployment does hold is the organisation's attester
+    // credential, which must be the configured attester.
+    let fs_committee = [0u8; 32];
+    if let Some(path) = &config.fingerprint.attester_key_file {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("cannot read fingerprint.attester_key_file {path}: {e}"));
+        let seed: [u8; 32] = hex::decode(text.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .expect("fingerprint.attester_key_file must hold 32 hex bytes");
+        let key = AttesterKey::from_seed(seed)
+            .unwrap_or_else(|e| panic!("fingerprint.attester_key_file: {e}"));
+        assert_eq!(
+            *key.address().as_bytes(),
+            config.fingerprint.attester,
+            "fingerprint.attester_key_file is not the key of fingerprint.attester"
+        );
+        info!(attester = %key.address(), "Attester credential loaded (RFC-0015)");
+    }
+    info!(
+        attester = %hex::encode(config.fingerprint.attester),
+        "batch sealing: waiting for the committee to serve seals (RFC-0015)"
+    );
+
     let runtime_manifest = RuntimeManifest {
         provider: "plaid".to_string(),
         build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
@@ -211,6 +240,7 @@ async fn run_server<CS, SSS, HS>(
             .peer_measurement_bytes()
             .expect("tee.snp.peer_measurements must be hex measurements"),
         srs_digest,
+        fs_committee,
     };
 
     // `tee.platform` selects the software enclave (sealing-key derived, the
@@ -294,7 +324,11 @@ async fn run_server<CS, SSS, HS>(
     }
     let prover = Arc::new(
         TransactionSyncProver::new(fingerprinter, enclave, Arc::clone(&metrics))
-            .with_registration(registration),
+            .with_registration(registration)
+            .with_seal_source(Arc::new(CommitteeSealSource::new(
+                Arc::new(NotServedYet::new(config.fingerprint.attester)),
+                config.fingerprint.attester,
+            ))),
     );
     let orchestrator = Arc::new(bdp_core::TransactionSyncOrchestrator::new(
         Arc::clone(&consent_service),

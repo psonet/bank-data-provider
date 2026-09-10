@@ -47,12 +47,13 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    check_srs_digest, compute_content_hash, compute_id_hash, install_srs_from_spec, is_dev_srs,
-    manifest_digest, verify_change_proof, verify_change_signature, verify_commitment_signature,
-    verify_local_attestation, verify_registration, verify_snp_attestation, AttestationPolicy,
+    check_srs_digest, compute_content_hash, compute_id_hash, decode_committee_key,
+    install_srs_from_spec, is_dev_srs, manifest_digest, verify_change_proof,
+    verify_change_signature, verify_commitment_signature, verify_local_attestation,
+    verify_registration, verify_settlement_signature, verify_snp_attestation, AttestationPolicy,
     ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
-    ProofVerificationError, RegistrationFields, SnpRoots, SourcePolicy, SrsFormat, SrsSpec,
-    VerifierRegistry,
+    ProofVerificationError, RegistrationFields, SettlementFields, SnpRoots, SourcePolicy,
+    SrsFormat, SrsSpec, VerifierRegistry,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -156,8 +157,10 @@ enum AttesterAction {
     /// and the EIP-55 checksummed Ethereum address that is the SRA's L2
     /// identity.
     Keygen {
-        /// Where to write the seed (a deployment secret: it also signs the
-        /// provider's requests to the fingerprint service).
+        /// Where to write the seed. The attester key is the SRA's secp256k1
+        /// wallet key — the organisation's credential (RFC-0015): keep it in
+        /// the secret store, from which the BDP (`fingerprint.attester_key_file`),
+        /// the submitter and this CLI load it.
         #[arg(long)]
         out: String,
     },
@@ -686,7 +689,7 @@ fn handle_attester(action: AttesterAction) {
                 eprintln!("cannot write {out}: {e}");
                 std::process::exit(1);
             }
-            eprintln!("Attester seed written to {out} (secret — the SRA's wallet key)");
+            eprintln!("Attester seed written to {out} (secret — the SRA's wallet key, the organisation's credential)");
             eprintln!("  Public key:       {}", hex::encode(key.public_key()));
             eprintln!("  Attester address: {}", key.address().to_checksum());
         }
@@ -1206,6 +1209,22 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let mut commitment_root = Vec::new();
     let mut prev_commitment_root = Vec::new();
     let mut commitment_sequence: u64 = 0;
+    struct DisclosedSeal {
+        context: [u8; 32],
+        seal_id: Vec<u8>,
+        fs_epoch: u32,
+        /// The committee key the enclave verified the handle under, as the
+        /// seal discloses it (RFC-0015).
+        fs_group_key: Vec<u8>,
+        /// The hash-to-curve tag that key was used with.
+        handle_dst: String,
+        currency: u16,
+        units: u64,
+        atto: u64,
+        worldwide_day: u64,
+        settle_sig: Vec<u8>,
+    }
+    let mut disclosed_seals: Vec<DisclosedSeal> = Vec::new();
     let mut commitment_tx_count = 0u64;
 
     // Timing accumulators.
@@ -1233,6 +1252,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         sealing_key_is_zero: bool,
         peer_measurements: Vec<Vec<u8>>,
         srs_digest: [u8; 32],
+        fs_committee: [u8; 32],
     }
     impl DisclosedManifest {
         fn fields(&self) -> ManifestFields<'_> {
@@ -1247,6 +1267,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 sealing_key_is_zero: self.sealing_key_is_zero,
                 peer_measurements: &self.peer_measurements,
                 srs_digest: &self.srs_digest,
+                fs_committee: &self.fs_committee,
             }
         }
     }
@@ -1451,6 +1472,27 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     prev_commitment_root = commitment.prev_commitment_root.to_vec();
                     commitment_tx_count = commitment.transaction_count;
                     commitment_sequence = commitment.sequence;
+                    // RFC-0015: the settlement certificates of this sync.
+                    disclosed_seals = commitment
+                        .seals
+                        .iter()
+                        .map(|seal| DisclosedSeal {
+                            context: seal.context.as_ref().try_into().unwrap_or([0u8; 32]),
+                            seal_id: seal.seal_id.to_vec(),
+                            fs_epoch: seal.fs_epoch,
+                            fs_group_key: seal.fs_group_key.to_vec(),
+                            handle_dst: seal.handle_dst.to_string(),
+                            currency: seal
+                                .certified_total
+                                .as_ref()
+                                .map(|m| m.currency.inner() as u16)
+                                .unwrap_or(0),
+                            units: seal.certified_total.as_ref().map(|m| m.units).unwrap_or(0),
+                            atto: seal.certified_total.as_ref().map(|m| m.atto).unwrap_or(0),
+                            worldwide_day: seal.worldwide_day,
+                            settle_sig: seal.settle_sig.to_vec(),
+                        })
+                        .collect();
 
                     // Extract enclave public key.
                     let pk_bytes: &[u8] = commitment.enclave_public_key.as_ref();
@@ -1501,6 +1543,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                     .map(|pm| pm.to_vec())
                                     .collect(),
                                 srs_digest: m.srs_digest.as_ref().try_into().unwrap_or([0u8; 32]),
+                                fs_committee: m
+                                    .fs_committee
+                                    .as_ref()
+                                    .try_into()
+                                    .unwrap_or([0u8; 32]),
                             });
 
                     // Extract attestation fields.
@@ -1989,6 +2036,86 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             }
         }
 
+        // RFC-0015: every seal's settle_sig, under the stream's enclave key
+        // and the committee key the seal itself discloses. Nothing is
+        // configured for this: the enclave verified the committee's handle
+        // under that key and bound it into the signature, so the seal is
+        // checkable on its own. Whether the key is the committee's key for
+        // the epoch is L2's question, against the committee's directory.
+        if !disclosed_seals.is_empty() {
+            let mut verified = 0usize;
+            let mut unverifiable = 0usize;
+            for (i, seal) in disclosed_seals.iter().enumerate() {
+                // A seal is signed over the manifest digest, so a stream
+                // that disclosed no manifest has nothing to check it with.
+                let Some(rm) = rm_digest.as_ref() else {
+                    unverifiable += 1;
+                    eprintln!("  Seal #{}:        no manifest, seal not checked", i + 1);
+                    continue;
+                };
+                eprintln!(
+                    "  Seal #{}:        committee key {} dst {} (epoch {})",
+                    i + 1,
+                    hex::encode(&seal.fs_group_key[..seal.fs_group_key.len().min(8)]),
+                    if seal.handle_dst.is_empty() {
+                        "-"
+                    } else {
+                        &seal.handle_dst
+                    },
+                    seal.fs_epoch,
+                );
+                // A key that is not a point verified no handle, so the
+                // seal certifies nothing: a failure, not a seal this
+                // verifier merely cannot judge.
+                if let Err(why) = decode_committee_key(&seal.fs_group_key) {
+                    eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
+                    continue;
+                }
+                let fields = SettlementFields {
+                    context: &seal.context,
+                    seal_id: &seal.seal_id,
+                    fs_epoch: seal.fs_epoch,
+                    fs_group_key: &seal.fs_group_key,
+                    rm_digest: rm,
+                    commitment_root: &commitment_root,
+                    sequence: commitment_sequence,
+                    currency: seal.currency,
+                    units: seal.units,
+                    atto: seal.atto,
+                    worldwide_day: seal.worldwide_day,
+                };
+                let ok = <&[u8; 64]>::try_from(seal.settle_sig.as_slice())
+                    .ok()
+                    .is_some_and(|sig| verify_settlement_signature(&fields, sig, &pk).is_ok());
+                if ok {
+                    verified += 1;
+                } else {
+                    eprintln!(
+                        "  Seal #{}:        settle_sig FAILED \u{2717} (ctx {}, epoch {}, {} units of {} on day {})",
+                        i + 1,
+                        hex::encode(&seal.context[..8]),
+                        seal.fs_epoch,
+                        seal.units,
+                        seal.currency,
+                        seal.worldwide_day
+                    );
+                }
+            }
+            let total = disclosed_seals.len();
+            let (mark, reject_under_production) = seal_summary(verified, unverifiable, total);
+            eprintln!(
+                "  Seals:          {verified}/{total} verified under the enclave key {mark}{}",
+                if unverifiable > 0 {
+                    format!(" ({unverifiable} not verifiable)")
+                } else {
+                    String::new()
+                }
+            );
+            if mark == SEAL_MARK_FAILED || (require_production && reject_under_production) {
+                source_policy_failed = true;
+            }
+        }
+
         // Enclave public key display.
         eprintln!("  Enclave key:    {}", hex::encode(pk));
     }
@@ -2025,6 +2152,33 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         eprintln!();
         eprintln!("Rejected: the stream does not satisfy the requested policy (see the verification summary).");
         std::process::exit(1);
+    }
+}
+
+/// Every seal verified.
+const SEAL_MARK_OK: &str = "\u{2713}";
+/// A seal this verifier could not check: the stream disclosed no runtime
+/// manifest, whose digest the signature covers.
+const SEAL_MARK_UNVERIFIABLE: &str = "?";
+/// A seal whose `settle_sig` did not verify.
+const SEAL_MARK_FAILED: &str = "\u{2717}";
+
+/// The mark for the seal summary line and whether the stream is rejected
+/// under `--require-production` (RFC-0015).
+///
+/// A seal nobody could check has not verified: the tick is only for a
+/// stream whose every seal verified, `?` is for one this verifier lacks
+/// the manifest to judge, and `✗` for one that failed — a signature that
+/// did not verify, or a committee key that is not a point — which is a
+/// rejection for any verifier, production or not.
+fn seal_summary(verified: usize, unverifiable: usize, total: usize) -> (&'static str, bool) {
+    let failed = total.saturating_sub(verified + unverifiable);
+    if failed > 0 {
+        (SEAL_MARK_FAILED, true)
+    } else if unverifiable > 0 {
+        (SEAL_MARK_UNVERIFIABLE, true)
+    } else {
+        (SEAL_MARK_OK, false)
     }
 }
 
@@ -2258,6 +2412,35 @@ fn format_grpc_code(code: volo_grpc::Code) -> &'static str {
         volo_grpc::Code::Unavailable => "UNAVAILABLE",
         volo_grpc::Code::DataLoss => "DATA_LOSS",
         volo_grpc::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seal_summary_marks_and_the_production_gate() {
+        assert_eq!(
+            seal_summary(2, 0, 2),
+            (SEAL_MARK_OK, false),
+            "every seal verified"
+        );
+        assert_eq!(
+            seal_summary(1, 1, 2),
+            (SEAL_MARK_UNVERIFIABLE, true),
+            "one seal could not be checked: no tick, and production rejects"
+        );
+        assert_eq!(
+            seal_summary(1, 0, 2),
+            (SEAL_MARK_FAILED, true),
+            "one settle_sig did not verify"
+        );
+        assert_eq!(
+            seal_summary(0, 1, 2),
+            (SEAL_MARK_FAILED, true),
+            "a failure outranks an unverifiable seal"
+        );
     }
 }
 

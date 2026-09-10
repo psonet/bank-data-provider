@@ -95,6 +95,7 @@ pub fn verify_peer_certificate(
         sealing_key_is_zero: m.sealing_key_is_zero,
         peer_measurements: &m.peer_measurements,
         srs_digest: &m.srs_digest,
+        fs_committee: &m.fs_committee,
     };
     let rm_digest = manifest_digest(&fields)?;
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);

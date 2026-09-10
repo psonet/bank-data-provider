@@ -14,6 +14,12 @@ bdp-sync-commitment.workspace = true
 # deployment registration: secp256k1 recoverable ECDSA over Keccak-256
 sha2.workspace = true
 hkdf.workspace = true
+# RFC-0015: BLS12-381 verification of the deduplication committee's handle
+ark-bls12-381.workspace = true
+ark-ec.workspace = true
+ark-ff.workspace = true
+ark-serialize.workspace = true
+ark-std = "0.5"
 sha3.workspace = true
 ed25519-dalek.workspace = true
 k256.workspace = true
@@ -30,6 +36,10 @@ tracing.workspace = true
 
 # Error handling
 thiserror.workspace = true
+
+[features]
+# The stand-in committee for tests of dependants.
+test-util = []
 
 [dev-dependencies]
 # Async runtime — needed for #[tokio::test]

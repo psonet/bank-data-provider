@@ -34,7 +34,7 @@ fn push_u32(out: &mut Vec<u8>, n: usize) {
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Version of the canonical form this verifier understands.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 3;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 4;
 
 /// Provider name of the mock data source.
 pub const MOCK_PROVIDER: &str = "mock";
@@ -64,6 +64,11 @@ pub struct ManifestFields<'a> {
     pub peer_measurements: &'a [Vec<u8>],
     /// Digest of the KZG SRS the proofs are made under (RFC-0010).
     pub srs_digest: &'a [u8; 32],
+    /// Reserved, always all zeros (RFC-0015): a deployment configures no
+    /// deduplication committee, it discloses the key and tag it verified
+    /// each seal's handle under with the seal itself. Part of the canonical
+    /// form, so it is still hashed; a non-zero value is a violation.
+    pub fs_committee: &'a [u8; 32],
 }
 
 impl ManifestFields<'_> {
@@ -87,6 +92,7 @@ impl ManifestFields<'_> {
             push_len_prefixed(&mut out, m);
         }
         out.extend_from_slice(self.srs_digest);
+        out.extend_from_slice(self.fs_committee);
         out
     }
 
@@ -174,6 +180,12 @@ pub enum SourceViolation {
     DevelopmentSrs,
     /// The SRS digest is not one the policy accepts.
     UnknownSrs { actual: [u8; 32] },
+    /// The manifest pins a deduplication committee. Since RFC-0015 the
+    /// field is reserved zero — the committee is disclosed with each seal,
+    /// not configured — so a non-zero value is a manifest written under
+    /// rules this verifier does not apply, and reading it as if it were
+    /// current would be the misreading. Refused under every policy.
+    UnexpectedCommitteePin { actual: [u8; 32] },
 }
 
 impl fmt::Display for SourceViolation {
@@ -201,6 +213,12 @@ impl fmt::Display for SourceViolation {
             Self::UnknownSrs { actual } => {
                 write!(f, "SRS digest {} is not accepted", hex::encode(actual))
             }
+            Self::UnexpectedCommitteePin { actual } => write!(
+                f,
+                "runtime manifest pins committee {}; the field is reserved zero since the \
+                 committee is disclosed with each seal, not configured",
+                hex::encode(actual)
+            ),
         }
     }
 }
@@ -211,6 +229,11 @@ impl fmt::Display for SourceViolation {
 /// `provider ≠ mock ∧ build_profile = release ∧ effective_base_url =
 /// registered production host ∧ provider_environment = production ∧
 /// ¬sealing_key_is_zero`. Consumers may build their own.
+///
+/// Nothing here concerns the deduplication committee: since RFC-0015 a
+/// deployment configures none, and a seal names the key it was made under
+/// on the wire. The one committee-related rule — a manifest that pins one
+/// is refused — holds under every policy and is not a setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourcePolicy {
     /// Reject `provider == "mock"`.
@@ -341,6 +364,15 @@ impl SourcePolicy {
             });
         }
 
+        // Not a policy setting: a manifest that pins a committee was
+        // written under rules this verifier does not apply (RFC-0015), so
+        // it is refused rather than read as if it were current.
+        if *m.fs_committee != [0u8; 32] {
+            violations.push(SourceViolation::UnexpectedCommitteePin {
+                actual: *m.fs_committee,
+            });
+        }
+
         if violations.is_empty() {
             Ok(())
         } else {
@@ -355,10 +387,18 @@ mod tests {
 
     const PEERS: &[Vec<u8>] = &[];
     const SRS: &[u8; 32] = &[0xD1; 32];
+    /// `fs_committee` is reserved zero since RFC-0015.
+    const NO_COMMITTEE: &[u8; 32] = &[0u8; 32];
+    /// What a manifest written before RFC-0015 carries there.
+    const LEGACY_PIN: &[u8; 32] = &[0xF1; 32];
+
+    fn production() -> SourcePolicy {
+        SourcePolicy::production()
+    }
 
     fn teller_prod() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 3,
+            schema_version: 4,
             provider: "teller",
             build_profile: "release",
             effective_base_url: "https://api.teller.io",
@@ -368,12 +408,13 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: PEERS,
             srs_digest: SRS,
+            fs_committee: NO_COMMITTEE,
         }
     }
 
     fn mock() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 3,
+            schema_version: 4,
             provider: "mock",
             build_profile: "release",
             effective_base_url: "",
@@ -383,6 +424,7 @@ mod tests {
             sealing_key_is_zero: true,
             peer_measurements: PEERS,
             srs_digest: SRS,
+            fs_committee: NO_COMMITTEE,
         }
     }
 
@@ -400,9 +442,16 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: Vec::new(),
             srs_digest: [0xD1; 32],
+            fs_committee: [0xF1; 32],
         };
-        assert_eq!(teller_prod().canonical_bytes(), theirs.canonical_bytes());
-        assert_eq!(teller_prod().digest(), theirs.digest());
+        // The reserved field is still part of the canonical form on both
+        // sides, whatever it holds.
+        let legacy = ManifestFields {
+            fs_committee: LEGACY_PIN,
+            ..teller_prod()
+        };
+        assert_eq!(legacy.canonical_bytes(), theirs.canonical_bytes());
+        assert_eq!(legacy.digest(), theirs.digest());
         assert_eq!(
             MANIFEST_SCHEMA_VERSION,
             bdp_sync_prover::MANIFEST_SCHEMA_VERSION
@@ -425,25 +474,23 @@ mod tests {
         ));
 
         let future = ManifestFields {
-            schema_version: 4,
+            schema_version: 5,
             ..m.clone()
         };
         assert!(matches!(
             verify_manifest_digest(&future, &future.digest()),
-            Err(ManifestVerificationError::UnsupportedSchema { version: 4 })
+            Err(ManifestVerificationError::UnsupportedSchema { version: 5 })
         ));
     }
 
     #[test]
     fn test_production_policy_accepts_release_production_teller() {
-        assert_eq!(SourcePolicy::production().evaluate(&teller_prod()), Ok(()));
+        assert_eq!(production().evaluate(&teller_prod()), Ok(()));
     }
 
     #[test]
     fn test_production_policy_rejects_mock_for_every_reason_it_has() {
-        let violations = SourcePolicy::production()
-            .evaluate(&mock())
-            .expect_err("mock must fail");
+        let violations = production().evaluate(&mock()).expect_err("mock must fail");
         assert!(violations.contains(&SourceViolation::MockProvider));
         assert!(violations.contains(&SourceViolation::ZeroSealingKey));
         assert!(!violations
@@ -453,7 +500,7 @@ mod tests {
 
     #[test]
     fn test_production_policy_rejects_each_sandbox_tell() {
-        let policy = SourcePolicy::production();
+        let policy = production();
 
         let devmode = ManifestFields {
             build_profile: "devmode",
@@ -503,7 +550,7 @@ mod tests {
 
     #[test]
     fn test_production_policy_yapily_requires_checksum_fix_off() {
-        let policy = SourcePolicy::production();
+        let policy = production();
         let yapily = ManifestFields {
             provider: "yapily",
             effective_base_url: "https://api.yapily.com",
@@ -522,7 +569,7 @@ mod tests {
 
     #[test]
     fn test_production_policy_plaid_is_judged_by_base_url() {
-        let policy = SourcePolicy::production();
+        let policy = production();
         let plaid = ManifestFields {
             provider: "plaid",
             effective_base_url: "https://production.plaid.com",
@@ -541,7 +588,7 @@ mod tests {
     #[test]
     fn test_production_policy_rejects_dev_srs_and_unlisted_srs() {
         let dev = bdp_sync_commitment_verkle::dev_srs_digest();
-        let policy = SourcePolicy::production();
+        let policy = production();
         let on_dev = ManifestFields {
             srs_digest: &dev,
             ..teller_prod()
@@ -550,7 +597,7 @@ mod tests {
             policy.evaluate(&on_dev),
             Err(vec![SourceViolation::DevelopmentSrs])
         );
-        let mut pinned = SourcePolicy::production();
+        let mut pinned = production();
         pinned.accepted_srs_digests = vec![[0xEE; 32]];
         assert!(matches!(
             pinned.evaluate(&teller_prod()).unwrap_err()[..],
@@ -558,6 +605,26 @@ mod tests {
         ));
         pinned.accepted_srs_digests = vec![*SRS];
         assert_eq!(pinned.evaluate(&teller_prod()), Ok(()));
+    }
+
+    #[test]
+    fn test_every_policy_refuses_a_manifest_that_pins_a_committee() {
+        // Since RFC-0015 the committee is disclosed with each seal and
+        // `fs_committee` is reserved zero. A manifest that carries a pin
+        // comes from a build whose seals mean something else, so it is
+        // refused under every policy rather than read as current.
+        let pinned = ManifestFields {
+            fs_committee: LEGACY_PIN,
+            ..teller_prod()
+        };
+        let expected = vec![SourceViolation::UnexpectedCommitteePin {
+            actual: *LEGACY_PIN,
+        }];
+        assert_eq!(production().evaluate(&pinned), Err(expected.clone()));
+        assert_eq!(SourcePolicy::permissive().evaluate(&pinned), Err(expected));
+        // The reserved zero is what a current deployment discloses.
+        assert_eq!(production().evaluate(&teller_prod()), Ok(()));
+        assert_eq!(SourcePolicy::permissive().evaluate(&teller_prod()), Ok(()));
     }
 
     #[test]

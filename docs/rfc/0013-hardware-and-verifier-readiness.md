@@ -136,9 +136,11 @@ could never track it. The registry therefore carries no attester field:
 `verify_registration` establishes which attester signed a deployment's
 registration, the CLI prints that address, and membership is the
 transaction processor's check against L2. The other governance lists
-later RFCs add (`revoked_chip_ids`, `release_signers`, `fs_committees`,
-RFC-0015/0016) are the verifier's own policy inputs, published by AMD,
-the release process and the committee, and belong here.
+later RFCs add (`revoked_chip_ids`, `release_signers`, RFC-0016) are the
+verifier's own policy inputs, published by AMD and the release process,
+and belong here. The deduplication committee is not among them: RFC-0015
+settled that a seal discloses the committee key it was made under, so
+there is nothing about the committee for a verifier to configure.
 
 ### Published measurements (Stage 3)
 

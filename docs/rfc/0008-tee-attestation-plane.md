@@ -211,6 +211,11 @@ reviewer can run to see the stage working.
   - The Ed25519 *consensus* key L2 also lists per attester is that
     attester node's own L2 identity; nothing in this repository uses it.
     The enclave key remains Ed25519.
+  - RFC-0015 settles the key's role: it is the organisation's credential,
+    held by every system that speaks for the SRA — the BDP included
+    (`fingerprint.attester_key_file`) — for authenticating to the
+    deduplication committee and L2. It makes no enclave; the enclave key
+    does.
 - CLI subcommands `attester keygen` and `attester sign` produce the
   registration (`keygen` prints the compressed public key and the EIP-55
   checksummed address); `tee.deployment_registration` loads it at boot and

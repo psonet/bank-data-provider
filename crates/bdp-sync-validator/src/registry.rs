@@ -12,6 +12,12 @@
 //! }
 //! ```
 //!
+//! There is nothing here about the deduplication committee. Since RFC-0015
+//! a deployment configures none and every seal carries the group key it
+//! was made under, so a verifier checks `settle_sig` under the key the
+//! stream discloses and leaves the question of whether that key is the
+//! committee's to L2, which holds the committee's epoch directory.
+//!
 //! Several registries merge (a verifier's own policy plus a release's
 //! published measurements): lists union, floors take the maximum, and
 //! `require_production` holds if any file sets it. From the merged
@@ -354,6 +360,18 @@ mod tests {
         assert!(err.to_string().contains("srs_digests"), "{err}");
         let err = VerifierRegistry::from_json(r#"{ "unknown": 1 }"#).unwrap_err();
         assert!(matches!(err, RegistryError::Json(_)));
+    }
+
+    #[test]
+    fn test_the_shipped_template_parses() {
+        // `deploy/verifier/registry.example.json` is what an operator
+        // copies; a template that does not parse is worse than none.
+        let reg = VerifierRegistry::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/verifier/registry.example.json"
+        ))
+        .expect("the shipped template is a valid registry");
+        assert!(reg.require_production);
     }
 
     #[test]

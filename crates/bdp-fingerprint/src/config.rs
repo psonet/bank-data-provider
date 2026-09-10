@@ -144,6 +144,14 @@ pub struct FingerprintConfig {
     /// connection that is in fact plaintext.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+
+    /// Path to the organisation's attester key seed (32 bytes, hex; the
+    /// file `cli attester keygen --out` writes). The BDP authenticates to
+    /// the committee with it (RFC-0015); its address must be `attester`.
+    /// Absent: seal proposals cannot be signed once the committee serves
+    /// them.
+    #[serde(default)]
+    pub attester_key_file: Option<String>,
 }
 
 /// Extra TLS settings for the connection to the fingerprint service.
@@ -284,6 +292,7 @@ impl FingerprintConfig {
             max_settlement_age_days: MAX_SETTLEMENT_AGE_DAYS,
             future_skew_secs: DEFAULT_FUTURE_SKEW_SECS,
             tls: None,
+            attester_key_file: None,
         }
     }
 
