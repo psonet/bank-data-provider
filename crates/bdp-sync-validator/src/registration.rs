@@ -38,15 +38,14 @@ use sha3::{Digest, Keccak256};
 
 use bdp_seal_codec::wire::push_u32;
 
+pub use bdp_seal_codec::address::{AttesterAddress, ATTESTER_ADDRESS_LEN};
+
 use crate::domain::{push_len_prefixed, tagged_message, TAG_DEPLOYMENT_REGISTRATION};
 
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Serialization version of the registration payload this verifier knows.
 pub const REGISTRATION_VERSION: u8 = 1;
-
-/// Length of an attester address in bytes.
-pub const ATTESTER_ADDRESS_LEN: usize = 20;
 
 /// Length of a compressed secp256k1 public key.
 pub const ATTESTER_PUBLIC_KEY_LEN: usize = 33;
@@ -111,66 +110,6 @@ impl RegistrationFields<'_> {
         Ok(AttesterAddress::of(&attester_key(
             self.attester_public_key,
         )?))
-    }
-}
-
-// ── AttesterAddress ──────────────────────────────────────────────────────
-
-/// The SRA identity: the Ethereum address of its attester wallet key,
-/// `keccak256(uncompressed_pk[1..])[12..32]`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AttesterAddress([u8; ATTESTER_ADDRESS_LEN]);
-
-impl AttesterAddress {
-    /// Derive the address of an attester public key.
-    ///
-    /// The standard Ethereum derivation: Keccak-256 of the 64 bytes of the
-    /// uncompressed point (the `0x04` SEC1 tag dropped), last 20 bytes.
-    pub fn of(attester_public_key: &VerifyingKey) -> Self {
-        let point = attester_public_key.to_encoded_point(false);
-        let digest = Keccak256::digest(&point.as_bytes()[1..]);
-        let mut out = [0u8; ATTESTER_ADDRESS_LEN];
-        out.copy_from_slice(&digest[digest.len() - ATTESTER_ADDRESS_LEN..]);
-        Self(out)
-    }
-
-    /// Parse `0x`-prefixed or bare hex, in any case.
-    ///
-    /// The EIP-55 checksum an address is usually written with is a typo
-    /// check on the same 20 bytes, so mixed case parses to the same value
-    /// as lower case; [`Display`](fmt::Display) writes it back lower case.
-    pub fn parse(text: &str) -> Result<Self, RegistrationVerificationError> {
-        let trimmed = text.trim();
-        let hex_part = trimmed
-            .strip_prefix("0x")
-            .or_else(|| trimmed.strip_prefix("0X"))
-            .unwrap_or(trimmed);
-        let bytes = hex::decode(hex_part)
-            .map_err(|e| RegistrationVerificationError::Malformed(format!("address hex: {e}")))?;
-        let arr: [u8; ATTESTER_ADDRESS_LEN] = bytes.try_into().map_err(|v: Vec<u8>| {
-            RegistrationVerificationError::Malformed(format!(
-                "address must be {ATTESTER_ADDRESS_LEN} bytes, got {}",
-                v.len()
-            ))
-        })?;
-        Ok(Self(arr))
-    }
-
-    /// The raw address bytes.
-    pub fn as_bytes(&self) -> &[u8; ATTESTER_ADDRESS_LEN] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for AttesterAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "AttesterAddress(0x{})", hex::encode(self.0))
-    }
-}
-
-impl fmt::Display for AttesterAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", hex::encode(self.0))
     }
 }
 

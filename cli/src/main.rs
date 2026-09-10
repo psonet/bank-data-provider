@@ -632,8 +632,8 @@ fn parse_after(after: &str) -> Result<(u64, [u8; 48]), String> {
     let seq: u64 = seq
         .parse()
         .map_err(|_| format!("--after: '{seq}' is not a sequence number"))?;
-    let root = hex::decode(root.trim_start_matches("0x"))
-        .map_err(|_| "--after: the root must be hex".to_string())?;
+    let root =
+        bdp_misc::decode_hex0x(root).map_err(|_| "--after: the root must be hex".to_string())?;
     let root: [u8; 48] = root.as_slice().try_into().map_err(|_| {
         format!(
             "--after: the root must be a 48-byte compressed commitment (got {} bytes)",
@@ -744,8 +744,8 @@ fn attestation_policy(
         .filter(|m| !revoked.contains(m))
         .collect();
     for m in accept_measurement {
-        let bytes = hex::decode(m.trim().trim_start_matches("0x"))
-            .map_err(|e| format!("--accept-measurement {m}: {e}"))?;
+        let bytes =
+            bdp_misc::decode_hex0x(m).map_err(|e| format!("--accept-measurement {m}: {e}"))?;
         if revoked.contains(&bytes) {
             return Err(format!(
                 "--accept-measurement {m}: the registry revokes this measurement \
@@ -966,7 +966,7 @@ fn disclosed_upstream_pins<B: AsRef<[u8]>>(pins: &[B]) -> Vec<[u8; 32]> {
 }
 
 fn decode_hex32(what: &str, text: &str) -> [u8; 32] {
-    let bytes = hex::decode(text.trim().trim_start_matches("0x")).unwrap_or_else(|e| {
+    let bytes = bdp_misc::decode_hex0x(text).unwrap_or_else(|e| {
         eprintln!("{what}: invalid hex: {e}");
         std::process::exit(2);
     });

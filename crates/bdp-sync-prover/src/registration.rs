@@ -58,13 +58,12 @@ use crate::enclave::EnclaveOperations;
 use crate::identity::{tagged_message, SigningTag};
 use bdp_seal_codec::wire::{push_len_prefixed, push_u32, Reader, WireError};
 
+pub use bdp_seal_codec::address::{AttesterAddress, ATTESTER_ADDRESS_LEN};
+
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Serialization version of the registration payload.
 pub const REGISTRATION_VERSION: u8 = 1;
-
-/// Length of an attester address in bytes.
-pub const ATTESTER_ADDRESS_LEN: usize = 20;
 
 /// Length of a compressed secp256k1 public key.
 pub const ATTESTER_PUBLIC_KEY_LEN: usize = 33;
@@ -78,76 +77,6 @@ const V_OFFSET: u8 = 27;
 
 /// Length of the attester seed: a 32-byte secp256k1 scalar.
 const SEED_LEN: usize = 32;
-
-// ── AttesterAddress ──────────────────────────────────────────────────────
-
-/// The SRA's identity: the Ethereum address of its attester wallet key,
-/// `keccak256(uncompressed_pk[1..])[12..32]`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AttesterAddress([u8; ATTESTER_ADDRESS_LEN]);
-
-impl AttesterAddress {
-    /// Derive the address of an attester public key.
-    ///
-    /// The standard Ethereum derivation: Keccak-256 of the 64 bytes of the
-    /// uncompressed point (the `0x04` SEC1 tag dropped), last 20 bytes.
-    pub fn of(attester_public_key: &VerifyingKey) -> Self {
-        let point = attester_public_key.to_encoded_point(false);
-        // `as_bytes()` is `0x04 ‖ X(32) ‖ Y(32)`; the tag is not hashed.
-        let digest = Keccak256::digest(&point.as_bytes()[1..]);
-        let mut out = [0u8; ATTESTER_ADDRESS_LEN];
-        out.copy_from_slice(&digest[digest.len() - ATTESTER_ADDRESS_LEN..]);
-        Self(out)
-    }
-
-    /// Wrap raw address bytes.
-    pub fn from_bytes(bytes: [u8; ATTESTER_ADDRESS_LEN]) -> Self {
-        Self(bytes)
-    }
-
-    /// The raw address bytes.
-    pub fn as_bytes(&self) -> &[u8; ATTESTER_ADDRESS_LEN] {
-        &self.0
-    }
-
-    /// The address in EIP-55 checksummed form, `0x` prefixed.
-    ///
-    /// The mixed case is a typo check, not a different value: a consumer
-    /// that lower-cases it gets [`Display`](fmt::Display) back.
-    pub fn to_checksum(&self) -> String {
-        let lower = hex::encode(self.0);
-        let hash = Keccak256::digest(lower.as_bytes());
-        let mut out = String::with_capacity(2 + lower.len());
-        out.push_str("0x");
-        for (i, c) in lower.char_indices() {
-            // EIP-55: upper-case a hex letter when the matching nibble of
-            // keccak256(lowercase address) is >= 8.
-            let nibble = if i % 2 == 0 {
-                hash[i / 2] >> 4
-            } else {
-                hash[i / 2] & 0x0f
-            };
-            if nibble >= 8 {
-                out.extend(c.to_uppercase());
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    }
-}
-
-impl fmt::Debug for AttesterAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "AttesterAddress(0x{})", hex::encode(self.0))
-    }
-}
-
-impl fmt::Display for AttesterAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", hex::encode(self.0))
-    }
-}
 
 // ── RegistrationError ────────────────────────────────────────────────────
 

@@ -15,5 +15,10 @@ ark-bls12-381.workspace = true
 ark-ec.workspace = true
 ark-serialize.workspace = true
 
+# The attester address: secp256k1 keys, keccak-256 and hex
+hex.workspace = true
+k256.workspace = true
+sha3.workspace = true
+
 [lints]
 workspace = true

@@ -24,8 +24,7 @@ use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::
 use crate::net::pso::sra::provider::transaction::v1::{
     list_transactions_response_item, BatchSeal as ProtoBatchSeal, ChangeType as ProtoChangeType,
     CommitmentProof as ProtoCommitmentProof, FingerprintSkipReason as ProtoFingerprintSkipReason,
-    ListTransactionsRequest, ListTransactionsResponseItem, RefreshTransactionsRequest,
-    RefreshTransactionsResponse, SyncCommitment as ProtoSyncCommitment,
+    ListTransactionsRequest, ListTransactionsResponseItem, SyncCommitment as ProtoSyncCommitment,
     Transaction as ProtoTransaction, TransactionChange as ProtoTransactionChange,
     TransactionStatus as ProtoTransactionStatus,
 };
@@ -492,12 +491,5 @@ where
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(stream_rx))))
-    }
-
-    async fn refresh_transactions(
-        &self,
-        _req: Request<RefreshTransactionsRequest>,
-    ) -> Result<Response<RefreshTransactionsResponse>, Status> {
-        todo!()
     }
 }

@@ -271,12 +271,10 @@ fn decode_hex(
     value: &str,
     len: Option<&[usize]>,
 ) -> Result<Vec<u8>, RegistryError> {
-    let bytes = hex::decode(value.trim().trim_start_matches("0x")).map_err(|e| {
-        RegistryError::InvalidHex {
-            field,
-            value: value.to_string(),
-            reason: e.to_string(),
-        }
+    let bytes = bdp_misc::decode_hex0x(value).map_err(|e| RegistryError::InvalidHex {
+        field,
+        value: value.to_string(),
+        reason: e.to_string(),
     })?;
     if let Some(lens) = len {
         if !lens.contains(&bytes.len()) {

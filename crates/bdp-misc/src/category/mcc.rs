@@ -4518,8 +4518,7 @@ impl std::error::Error for MccParseError {}
 
 /// Trait for types that can be interpreted as an MCC code.
 ///
-/// Implemented for: `u16`, `u32`, `u64`, `i32`, `i64`, `&str`, `String`,
-/// `&String`, and `&[u8]` (UTF-8 bytes).
+/// Implemented for `u16`, `str` and `String`.
 pub trait MccQuery {
     /// Try to convert this value into a valid MCC code (0–9999).
     fn to_mcc_code(&self) -> Result<u16, MccParseError>;
@@ -4531,82 +4530,6 @@ impl MccQuery for u16 {
             Err(MccParseError::OutOfRange(i64::from(*self)))
         } else {
             Ok(*self)
-        }
-    }
-}
-
-impl MccQuery for u32 {
-    fn to_mcc_code(&self) -> Result<u16, MccParseError> {
-        if *self > 9999 {
-            Err(MccParseError::OutOfRange(i64::from(*self)))
-        } else {
-            // Safe: value is <= 9999, which fits in u16.
-            u16::try_from(*self).map_err(|_| MccParseError::OutOfRange(i64::from(*self)))
-        }
-    }
-}
-
-impl MccQuery for u64 {
-    fn to_mcc_code(&self) -> Result<u16, MccParseError> {
-        if *self > 9999 {
-            // Saturate to i64::MAX for values that don't fit in i64.
-            let err_val = i64::try_from(*self).unwrap_or(i64::MAX);
-            Err(MccParseError::OutOfRange(err_val))
-        } else {
-            // Safe: value is <= 9999, which fits in u16.
-            u16::try_from(*self)
-                .map_err(|_| MccParseError::OutOfRange(i64::try_from(*self).unwrap_or(i64::MAX)))
-        }
-    }
-}
-
-impl MccQuery for usize {
-    fn to_mcc_code(&self) -> Result<u16, MccParseError> {
-        if *self > 9999 {
-            // Saturate to i64::MAX for values that don't fit in i64.
-            let err_val = i64::try_from(*self).unwrap_or(i64::MAX);
-            Err(MccParseError::OutOfRange(err_val))
-        } else {
-            // Safe: value is <= 9999, which fits in u16.
-            u16::try_from(*self)
-                .map_err(|_| MccParseError::OutOfRange(i64::try_from(*self).unwrap_or(i64::MAX)))
-        }
-    }
-}
-
-impl MccQuery for i32 {
-    fn to_mcc_code(&self) -> Result<u16, MccParseError> {
-        if *self < 0 || *self > 9999 {
-            Err(MccParseError::OutOfRange(i64::from(*self)))
-        } else {
-            // Safe: value is in 0..=9999, which fits in u16.
-            u16::try_from(*self).map_err(|_| MccParseError::OutOfRange(i64::from(*self)))
-        }
-    }
-}
-
-impl MccQuery for i64 {
-    fn to_mcc_code(&self) -> Result<u16, MccParseError> {
-        if *self < 0 || *self > 9999 {
-            Err(MccParseError::OutOfRange(*self))
-        } else {
-            // Safe: value is in 0..=9999, which fits in u16.
-            u16::try_from(*self).map_err(|_| MccParseError::OutOfRange(*self))
-        }
-    }
-}
-
-impl MccQuery for isize {
-    fn to_mcc_code(&self) -> Result<u16, MccParseError> {
-        if *self < 0 || *self > 9999 {
-            // Saturate to i64::MAX/MIN for values that don't fit in i64.
-            let err_val =
-                i64::try_from(*self).unwrap_or(if *self < 0 { i64::MIN } else { i64::MAX });
-            Err(MccParseError::OutOfRange(err_val))
-        } else {
-            // Safe: value is in 0..=9999, which fits in u16.
-            u16::try_from(*self)
-                .map_err(|_| MccParseError::OutOfRange(i64::try_from(*self).unwrap_or(i64::MAX)))
         }
     }
 }
@@ -4631,20 +4554,6 @@ impl MccQuery for str {
 impl MccQuery for String {
     fn to_mcc_code(&self) -> Result<u16, MccParseError> {
         self.as_str().to_mcc_code()
-    }
-}
-
-impl MccQuery for &String {
-    fn to_mcc_code(&self) -> Result<u16, MccParseError> {
-        self.as_str().to_mcc_code()
-    }
-}
-
-impl MccQuery for [u8] {
-    fn to_mcc_code(&self) -> Result<u16, MccParseError> {
-        std::str::from_utf8(self)
-            .map_err(|_| MccParseError::InvalidFormat("<non-utf8>".into()))
-            .and_then(MccQuery::to_mcc_code)
     }
 }
 
@@ -4712,23 +4621,19 @@ mod tests {
     fn query_various_formats() {
         // u16
         assert!(query(&5411u16).unwrap().is_some());
-        // i32
-        assert!(query(&5411i32).unwrap().is_some());
         // &str
         assert!(query("5411").unwrap().is_some());
         // String with whitespace
         assert!(query(&" 5411 ".to_string()).unwrap().is_some());
         // Leading zero
         assert!(query("0742").unwrap().is_some());
-        // bytes
-        assert!(query(b"5411".as_slice()).unwrap().is_some());
     }
 
     #[test]
     fn query_invalid() {
         assert!(query("not_a_number").is_err());
-        assert!(query(&-1i32).is_err());
-        assert!(query(&99999u32).is_err());
+        assert!(query("-1").is_err());
+        assert!(query(&65535u16).is_err());
     }
 
     #[test]

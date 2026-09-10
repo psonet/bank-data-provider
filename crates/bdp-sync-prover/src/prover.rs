@@ -36,6 +36,7 @@ use crate::identity::{
     CommitmentPayload, SessionContext, SettlementPayload, SigningTag,
 };
 use crate::registration::RegistrationSlot;
+use crate::seal::CommitteeSealSource;
 use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange};
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
@@ -85,32 +86,6 @@ pub struct SealInput {
     pub worldwide_day: u64,
 }
 
-/// Where sealable batches come from (RFC-0015): the deduplication
-/// committee's two-step seal, verified in the enclave. Object-safe so the
-/// binary can plug in the committee-backed source, or none.
-///
-/// # Implementation Contract
-///
-/// The source is what the enclave trusts for the committee's part of a
-/// seal: it is supplied by the binary at startup (in production,
-/// [`crate::seal::CommitteeSealSource`] over the committee's two-step
-/// seal) and runs inside the measured code. It must return only batches
-/// whose handle it verified, under the key and tag it reports in
-/// [`SealInput`], because the prover signs and discloses what it hands over
-/// without re-checking, and it must return promptly: the call happens
-/// inside the sync's RFC-0012 lease.
-pub trait SealSource: Send + Sync {
-    /// The batches of this session that are sealed and ready to sign, given
-    /// what the session claimed per context and the commitment's sequence.
-    fn seals_for<'a>(
-        &'a self,
-        claimed: &'a [crate::seal::ClaimedBatch],
-        sequence: u64,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Vec<crate::seal::SealAttempt>> + Send + 'a>,
-    >;
-}
-
 /// TEE prover pipeline stage.
 ///
 /// Sits between `TransactionSyncCommitment`
@@ -130,8 +105,10 @@ pub struct TransactionSyncProver<B, E> {
     enclave: Arc<E>,
     metrics: Arc<Metrics>,
     registration: RegistrationSlot,
-    /// RFC-0015: sealed batches to sign at the end of a session.
-    seal_source: Option<Arc<dyn SealSource>>,
+    /// RFC-0015: sealed batches to sign at the end of a session. The
+    /// extension point is the `Option`: a deployment that proposes no
+    /// seals leaves it empty.
+    seal_source: Option<Arc<CommitteeSealSource>>,
 }
 
 impl<B, E> std::fmt::Debug for TransactionSyncProver<B, E> {
@@ -156,7 +133,13 @@ impl<B, E> TransactionSyncProver<B, E> {
     }
 
     /// Sign a `BatchSeal` for every batch `source` reports sealed (RFC-0015).
-    pub fn with_seal_source(mut self, source: Arc<dyn SealSource>) -> Self {
+    ///
+    /// The source is what the enclave trusts for the committee's part of a
+    /// seal: it runs inside the measured code and returns only batches
+    /// whose handle it verified, under the key and tag it reports in
+    /// [`SealInput`], because the prover signs and discloses what it hands
+    /// over without re-checking.
+    pub fn with_seal_source(mut self, source: Arc<CommitteeSealSource>) -> Self {
         self.seal_source = Some(source);
         self
     }
@@ -391,6 +374,8 @@ mod tests {
     use crate::enclave::EnclaveError;
     use crate::identity::{identity_report_data, DOMAIN_SEPARATOR};
     use crate::manifest::{BuildProfile, RuntimeManifest};
+    use crate::seal::stand_in::{StandInCommittee, STAND_IN_HANDLE_DST};
+    use crate::signing::Claim;
 
     // ── Test fixtures ──────────────────────────────────────────────────
 
@@ -592,46 +577,85 @@ mod tests {
 
     // ── Tests ──────────────────────────────────────────────────────────
 
-    /// RFC-0015: every batch the seal source reports is signed under tag
-    /// 0x12 over the settlement payload, committee key included.
+    /// RFC-0015: every batch the committee seals is signed under tag 0x12
+    /// over the settlement payload, committee key included.
     #[tokio::test]
     async fn test_prover_signs_batch_seals() {
-        struct OneSeal;
-        impl SealSource for OneSeal {
-            fn seals_for<'a>(
-                &'a self,
-                _claimed: &'a [crate::seal::ClaimedBatch],
-                _sequence: u64,
-            ) -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = Vec<crate::seal::SealAttempt>> + Send + 'a>,
-            > {
-                Box::pin(async {
-                    vec![crate::seal::SealAttempt {
-                        ctx: [0xC7; 32],
-                        result: Ok(Some(SealInput {
-                            context: [0xC7; 32],
-                            seal_id: vec![1, 2, 3],
-                            count: 2,
-                            f_fold: [0xF0; 32],
-                            fs_epoch: 7,
-                            fs_group_key: vec![0xAA; 96],
-                            handle_dst: b"BDP-FS-HANDLE-V1".to_vec(),
-                            currency: 826,
-                            units: 42,
-                            atto: 0,
-                            worldwide_day: 20_331,
-                        })),
-                    }]
+        /// A change carrying a claim, as a fingerprinting stage's does
+        /// (`CommitmentChange` itself claims nothing).
+        struct ClaimedChange(CommitmentChange<TransactionChange>);
+
+        impl ProvedChange for ClaimedChange {
+            fn commitment_change(&self) -> &CommitmentChange<TransactionChange> {
+                &self.0
+            }
+        }
+
+        impl ClaimedRecord for ClaimedChange {
+            fn claimed(&self) -> Option<Claim> {
+                let TransactionChange::Added(tx) = &self.0.change else {
+                    return None;
+                };
+                Some(Claim {
+                    ctx: [0xC7; 32],
+                    // Distinct per record: the seal counts distinct
+                    // fingerprints, not rows.
+                    fingerprint: tx.id_hash,
+                    currency: 978,
+                    units: 100,
+                    atto: 0,
                 })
             }
         }
+
+        struct ClaimingInner {
+            batch:
+                Mutex<Option<ChangeBatch<ClaimedChange, TestBatchInfo, BatchCommitment<Vec<u8>>>>>,
+        }
+
+        impl TransactionSyncIntegration for ClaimingInner {
+            type BatchInfo = TestBatchInfo;
+            type Change = ClaimedChange;
+            type Summary = BatchCommitment<Vec<u8>>;
+
+            async fn load_changes(
+                &self,
+                _consent_id: &str,
+                _account_id: &str,
+                _consent_token: &str,
+                _options: LoadingOptions<Self::BatchInfo>,
+            ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>
+            {
+                self.batch
+                    .lock()
+                    .expect("lock poisoned")
+                    .take()
+                    .ok_or(DomainError::Internal {
+                        message: "no batch prepared".into(),
+                    })
+            }
+        }
+
         let enclave = Arc::new(MockEnclave::new());
-        let inner = Arc::new(MockInner {
-            batch: Mutex::new(Some(finished_batch(vec![], vec![0x11; 48]))),
+        let inner = Arc::new(ClaimingInner {
+            batch: Mutex::new(Some(ChangeBatch {
+                changes: vec![
+                    ClaimedChange(make_commitment_change("tx-1")),
+                    ClaimedChange(make_commitment_change("tx-2")),
+                ],
+                state: BatchLoadingState::Finished(BatchCommitment {
+                    next_cursor: "cursor-out".into(),
+                    commitment_root: vec![0x11; 48],
+                    prev_commitment_root: vec![0x00; 48],
+                    transaction_count: 2,
+                    sequence: 1,
+                }),
+            })),
         });
+        let committee = Arc::new(StandInCommittee::new(3, 7));
         let prover =
             TransactionSyncProver::new(inner, Arc::clone(&enclave), Arc::new(Metrics::new()))
-                .with_seal_source(Arc::new(OneSeal));
+                .with_seal_source(Arc::new(CommitteeSealSource::new(committee, [0xA7; 20])));
         let result = prover
             .load_changes("consent-1", "account-1", "token", make_options())
             .await
@@ -642,26 +666,31 @@ mod tests {
         assert_eq!(summary.seals.len(), 1);
         let seal = &summary.seals[0];
         assert_eq!(seal.fs_epoch, 7);
-        assert_eq!(seal.units, 42);
-        // The seal discloses the batch's contents as the source stated them.
-        assert_eq!((seal.count, seal.f_fold), (2, [0xF0; 32]));
+        // The seal discloses the batch as the tally stated it: two distinct
+        // fingerprints, 100 + 100 EUR.
+        assert_eq!(
+            (seal.count, seal.currency, seal.units, seal.atto),
+            (2, 978, 200, 0)
+        );
+        assert_eq!(seal.context, [0xC7; 32]);
         // The seal discloses the committee key and tag it was made under.
-        assert_eq!(seal.fs_group_key, vec![0xAA; 96]);
-        assert_eq!(seal.handle_dst, "BDP-FS-HANDLE-V1");
+        assert_eq!(seal.fs_group_key.len(), 96);
+        assert_eq!(seal.handle_dst.as_bytes(), STAND_IN_HANDLE_DST);
+        // A verifier rebuilds the message from what the seal disclosed.
         let expected = settlement_signing_message(&SettlementPayload {
-            context: &[0xC7; 32],
-            seal_id: &[1, 2, 3],
-            count: 2,
-            f_fold: &[0xF0; 32],
-            fs_epoch: 7,
-            fs_group_key: &[0xAA; 96],
+            context: &seal.context,
+            seal_id: &seal.seal_id,
+            count: seal.count,
+            f_fold: &seal.f_fold,
+            fs_epoch: seal.fs_epoch,
+            fs_group_key: &seal.fs_group_key,
             rm_digest: enclave.rm_digest(),
             commitment_root: &[0x11; 48],
             sequence: 1,
-            currency: 826,
-            units: 42,
-            atto: 0,
-            worldwide_day: 20_331,
+            currency: seal.currency,
+            units: seal.units,
+            atto: seal.atto,
+            worldwide_day: seal.worldwide_day,
         });
         let signed = enclave.signed_messages.lock().expect("lock");
         assert!(

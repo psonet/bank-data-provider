@@ -865,7 +865,7 @@ mod tests {
         use bdp_sync_prover::seal::stand_in::StandInCommittee;
         use bdp_sync_prover::{
             settlement_signing_message, tally_claimed, Claim, CommitteeSealSource,
-            EnclaveOperations, SealSource, SettlementPayload,
+            EnclaveOperations, SettlementPayload,
         };
         use bdp_sync_prover_local::{LocalEnclave, SealingKey};
 

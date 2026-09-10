@@ -4,6 +4,7 @@
 //! (`bdp-sync-validator`, the CLI, L2) rebuild the exact bytes to check the
 //! signatures. Each layout lives here once, so the two sides cannot drift:
 //!
+//! - [`address`]: the attester address both sides derive from a key;
 //! - [`domain`]: the RFC-0008 domain separator and purpose tags, and the
 //!   `DST ‖ tag ‖ body` framing;
 //! - [`wire`]: the little-endian, length-prefixed cursor every canonical
@@ -17,6 +18,7 @@
 //! committee key needs and on nothing else in the workspace, so a verifier
 //! built from `bdp-sync-validator` still does not link the enclave code.
 
+pub mod address;
 pub mod domain;
 pub mod group_key;
 pub mod handle;

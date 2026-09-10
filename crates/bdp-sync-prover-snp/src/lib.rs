@@ -730,7 +730,7 @@ impl EnclaveOperations for SnpEnclave {
 /// An operator-supplied hex string (`0x` prefix and surrounding whitespace
 /// tolerated); `None` for odd length, non-hex or non-ASCII input.
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    hex::decode(text.trim().trim_start_matches("0x")).ok()
+    bdp_misc::decode_hex0x(text).ok()
 }
 
 #[cfg(test)]

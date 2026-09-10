@@ -190,17 +190,6 @@ dependencies = [
 
 [[package]]
 name = "ark-bn254"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d69eab57e8d2663efa5c63135b2af4f396d66424f88954c21104125ab6b3e6bc"
-dependencies = [
- "ark-ec 0.5.0",
- "ark-ff 0.5.0",
- "ark-std 0.5.0",
-]
-
-[[package]]
-name = "ark-bn254"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bc66f96ebe2a17a499475b4f94791d379817592ef494171586967ffdc6f95db"
@@ -648,6 +637,7 @@ dependencies = [
 name = "bdp-fingerprint"
 version = "0.1.0"
 dependencies = [
+ "bdp-misc",
  "chrono",
  "pilota",
  "serde",
@@ -750,6 +740,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "volo",
  "volo-http",
 ]
@@ -757,6 +748,9 @@ dependencies = [
 [[package]]
 name = "bdp-misc"
 version = "0.1.0"
+dependencies = [
+ "hex",
+]
 
 [[package]]
 name = "bdp-mock"
@@ -794,7 +788,6 @@ dependencies = [
  "tempfile",
  "testcontainers",
  "testcontainers-modules",
- "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -808,7 +801,6 @@ dependencies = [
 name = "bdp-plaid"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "b58",
  "base64 0.22.1",
  "bdp-core",
@@ -821,12 +813,12 @@ dependencies = [
  "bdp-kv-store-sql",
  "bdp-metrics",
  "bdp-store",
+ "bdp-sync-adapter",
  "bdp-sync-commitment",
  "bdp-sync-commitment-verkle",
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
  "bdp-sync-prover-local",
- "bincode",
  "chrono",
  "clap",
  "csv",
@@ -888,6 +880,9 @@ dependencies = [
  "ark-bls12-381",
  "ark-ec 0.5.0",
  "ark-serialize 0.5.0",
+ "hex",
+ "k256",
+ "sha3",
 ]
 
 [[package]]
@@ -898,8 +893,10 @@ dependencies = [
  "bdp-integration",
  "bdp-kv-store",
  "bdp-kv-store-inmemory",
+ "bdp-kv-store-sql",
  "bdp-sync-adapter",
  "bdp-sync-commitment",
+ "bdp-sync-commitment-verkle",
  "bincode",
  "chacha20poly1305",
  "chrono",
@@ -918,11 +915,15 @@ name = "bdp-sync-adapter"
 version = "0.1.0"
 dependencies = [
  "ark-ff 0.5.0",
+ "b58",
  "bdp-core",
  "bdp-metrics",
  "chrono",
  "hex",
+ "hmac",
+ "reqwest 0.13.2",
  "sha2",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
 ]
@@ -955,10 +956,10 @@ name = "bdp-sync-commitment-verkle"
 version = "0.1.0"
 dependencies = [
  "ark-bls12-381",
- "ark-bn254 0.5.0",
  "ark-ec 0.5.0",
  "ark-ff 0.5.0",
  "ark-serialize 0.5.0",
+ "bdp-misc",
  "bdp-sync-commitment",
  "bincode",
  "blst",
@@ -982,6 +983,7 @@ dependencies = [
  "bdp-fingerprint",
  "bdp-integration",
  "bdp-metrics",
+ "bdp-misc",
  "bdp-sync-commitment",
  "bdp-sync-prover",
  "bdp-sync-prover-local",
@@ -1004,7 +1006,7 @@ name = "bdp-sync-prover"
 version = "0.1.0"
 dependencies = [
  "ark-bls12-381",
- "ark-bn254 0.6.0",
+ "ark-bn254",
  "ark-ec 0.5.0",
  "ark-ff 0.5.0",
  "ark-ff 0.6.0",
@@ -1039,6 +1041,7 @@ dependencies = [
  "bdp-metrics",
  "bdp-ra-tls",
  "bdp-store",
+ "bdp-sync-commitment-verkle",
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
  "bdp-sync-prover-snp",
@@ -1059,6 +1062,7 @@ dependencies = [
 name = "bdp-sync-prover-snp"
 version = "0.1.0"
 dependencies = [
+ "bdp-misc",
  "bdp-ra-tls",
  "bdp-sync-prover",
  "bdp-sync-validator",
@@ -1087,6 +1091,7 @@ dependencies = [
  "ark-serialize 0.5.0",
  "base64 0.22.1",
  "bdp-integration",
+ "bdp-misc",
  "bdp-seal-codec",
  "bdp-sync-commitment",
  "bdp-sync-commitment-verkle",
@@ -1115,7 +1120,6 @@ name = "bdp-teller"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "b58",
  "base64 0.22.1",
  "bdp-core",
  "bdp-fingerprint",
@@ -1183,7 +1187,6 @@ dependencies = [
  "clap",
  "futures",
  "hex",
- "hmac",
  "hocon",
  "iban",
  "openapiv3",
@@ -1499,6 +1502,7 @@ dependencies = [
  "ark-bls12-381",
  "ark-ff 0.5.0",
  "bdp-grpc",
+ "bdp-misc",
  "bdp-sync-commitment-verkle",
  "bdp-sync-prover",
  "bdp-sync-validator",
@@ -4673,7 +4677,7 @@ name = "pso-poseidon"
 version = "0.4.0"
 source = "git+https://github.com/psonet/pso-poseidon?tag=v0.4.0#14fbb4616af90189a38b50449e026b7f5762f74b"
 dependencies = [
- "ark-bn254 0.6.0",
+ "ark-bn254",
  "ark-ff 0.6.0",
  "thiserror 2.0.18",
 ]

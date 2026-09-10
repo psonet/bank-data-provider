@@ -930,10 +930,11 @@ impl<S: KvStore> EnvelopeKvStore<S> {
     }
 }
 
-/// Object-safe view of [`EnvelopeKvStore::rewrap_all`], so a binary can
-/// hand its sealed namespaces to the [`EnvelopeRuntime`] whatever the
-/// backend.
-pub trait Rewrapper: Send + Sync {
+// Object-safe view of `EnvelopeKvStore::rewrap_all`: `EnvelopeRuntime` is
+// not generic over the backend (its consumers hold a plain
+// `&EnvelopeRuntime`), so the sweep targets are erased here. Crate-private
+// — callers hand over the concrete store.
+trait Rewrapper: Send + Sync {
     fn rewrap_all_boxed(
         &self,
     ) -> std::pin::Pin<
@@ -1025,15 +1026,17 @@ fn decode_ledger(bytes: &[u8]) -> Result<EpochLedgerState, EnvelopeError> {
     }
 }
 
-/// Before and after a [`EpochLedger::reconcile`].
+/// Before and after a [`KvEpochLedger::reconcile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reconciled {
     pub before: EpochLedgerState,
     pub after: EpochLedgerState,
 }
 
-/// Persistence of [`EpochLedgerState`] (the `store_meta` namespace).
-pub trait EpochLedger: Send + Sync {
+// Persistence of `EpochLedgerState` (the `store_meta` namespace). Erased
+// for the same reason as `Rewrapper`, and crate-private for the same
+// reason: `KvEpochLedger` is the only implementation.
+trait EpochLedger: Send + Sync {
     /// Record `current`, `retired` and the ids of the `open` epochs' keys if
     /// they do not roll the ledger back; returns the state before and after.
     ///
@@ -1068,7 +1071,7 @@ pub trait EpochLedger: Send + Sync {
 
 const LEDGER_KEY: &[u8] = b"envelope";
 
-/// [`EpochLedger`] over a KV namespace, with compare-and-swap.
+/// The epoch ledger over a KV namespace, with compare-and-swap.
 #[derive(Debug)]
 pub struct KvEpochLedger<S> {
     store: S,
@@ -1352,12 +1355,12 @@ impl EnvelopeRuntime {
     }
 
     /// A sealed namespace to include in re-wrap sweeps.
-    pub fn with_target(mut self, target: Arc<dyn Rewrapper>) -> Self {
+    pub fn with_target<S: KvStore + 'static>(mut self, target: Arc<EnvelopeKvStore<S>>) -> Self {
         self.targets.push(target);
         self
     }
 
-    pub fn with_ledger(mut self, ledger: Arc<dyn EpochLedger>) -> Self {
+    pub fn with_ledger<S: KvStore + 'static>(mut self, ledger: Arc<KvEpochLedger<S>>) -> Self {
         self.ledger = Some(ledger);
         self
     }

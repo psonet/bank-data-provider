@@ -5,6 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+bdp-misc.workspace = true
 # Workspace crates — gRPC client, verification, attester key handling
 bdp-grpc.workspace = true
 bdp-sync-validator.workspace = true

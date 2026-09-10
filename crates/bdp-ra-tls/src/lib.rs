@@ -41,7 +41,7 @@ pub mod verify;
 pub use bdp_sync_validator::{AttestationPolicy, SnpRoots};
 pub use cert::{issue_identity, TlsIdentity};
 pub use evidence::Evidence;
-pub use join::{fetch_seed, KeyDistributionServer, SeedProvider};
+pub use join::{fetch_seed, KeyDistributionServer};
 pub use tls::{
     client_config, client_config_with_verifier, peer_identity, server_config,
     server_config_with_verifier, RaTlsVerifier,

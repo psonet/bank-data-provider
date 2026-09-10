@@ -38,12 +38,6 @@ const JOIN_VERSION: u8 = 1;
 const STATUS_OK: u8 = 0;
 const STATUS_REFUSED: u8 = 1;
 
-/// Source of the seed a member hands out.
-pub trait SeedProvider: Send + Sync {
-    /// The 32-byte enclave seed.
-    fn seed(&self) -> [u8; 32];
-}
-
 /// Ask `peer` for the enclave seed.
 ///
 /// The server's certificate must satisfy `policy`; the server, in turn,
@@ -111,7 +105,8 @@ pub struct KeyDistributionServer {
     listener: TcpListener,
     acceptor: TlsAcceptor,
     verifier: Arc<RaTlsVerifier>,
-    seeds: Arc<dyn SeedProvider>,
+    /// The 32-byte enclave seed this member hands out.
+    seed: [u8; 32],
 }
 
 impl std::fmt::Debug for KeyDistributionServer {
@@ -129,7 +124,7 @@ impl KeyDistributionServer {
         addr: &str,
         identity: &TlsIdentity,
         policy: PeerPolicy,
-        seeds: Arc<dyn SeedProvider>,
+        seed: [u8; 32],
     ) -> Result<Self, RaTlsError> {
         let listener = TcpListener::bind(addr)
             .await
@@ -140,7 +135,7 @@ impl KeyDistributionServer {
             listener,
             acceptor,
             verifier,
-            seeds,
+            seed,
         })
     }
 
@@ -174,14 +169,11 @@ impl KeyDistributionServer {
             };
             let acceptor = self.acceptor.clone();
             let verifier = Arc::clone(&self.verifier);
-            let seeds = Arc::clone(&self.seeds);
+            let seed = self.seed;
             tokio::spawn(async move {
                 let _permit = permit;
-                match tokio::time::timeout(
-                    JOIN_DEADLINE,
-                    serve_one(tcp, acceptor, &verifier, seeds.as_ref()),
-                )
-                .await
+                match tokio::time::timeout(JOIN_DEADLINE, serve_one(tcp, acceptor, &verifier, seed))
+                    .await
                 {
                     Ok(Ok(())) => {}
                     // A fatal alert from the client means the *joiner* did
@@ -210,7 +202,7 @@ async fn serve_one(
     tcp: TcpStream,
     acceptor: TlsAcceptor,
     verifier: &RaTlsVerifier,
-    seeds: &dyn SeedProvider,
+    seed: [u8; 32],
 ) -> Result<(), RaTlsError> {
     // The handshake already enforced the policy on the client certificate;
     // read its result for the log line.
@@ -230,7 +222,7 @@ async fn serve_one(
     }
 
     let mut response = vec![STATUS_OK];
-    response.extend_from_slice(&seeds.seed());
+    response.extend_from_slice(&seed);
     tls.write_all(&response)
         .await
         .map_err(|e| RaTlsError::Peer(format!("write seed: {e}")))?;

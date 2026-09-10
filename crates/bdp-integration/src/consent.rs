@@ -58,9 +58,10 @@ pub enum ConsentFeature {
 /// when it refetches the consent record. The wire format is a stable
 /// UPPER_SNAKE_CASE string; new variants are appended and clients should
 /// treat unknown values as [`ConsentErrorCode::Unknown`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ConsentErrorCode {
+    #[default]
     Unspecified,
     Unknown,
     UrlExpired,
@@ -79,12 +80,6 @@ pub enum ConsentErrorCode {
     /// Plaid-specific today, but applicable to any provider that lets
     /// the user choose the institution mid-flow.
     UnsupportedInstitution,
-}
-
-impl Default for ConsentErrorCode {
-    fn default() -> Self {
-        Self::Unspecified
-    }
 }
 
 impl ConsentErrorCode {
