@@ -827,9 +827,6 @@ fn manifest() -> RuntimeManifest {
         sealing_key_is_zero: false,
         peer_measurements: Vec::new(),
         srs_digest: [0u8; 32],
-        // RFC-0015: no committee is pinned; every seal discloses the key it
-        // was verified under.
-        fs_committee: [0u8; 32],
     }
 }
 

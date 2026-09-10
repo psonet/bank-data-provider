@@ -217,10 +217,9 @@ All intra-deployment BDP channels (BDP↔BDP: roster ops, OPRF partial evals, go
 | `sealing_key_is_zero` (bool) | `tee.sealing_key` == all-zeros | An all-zeros key is the dev/mock tell and a world-known identity (P0-3). Its *derived pubkey* is already in `report_data`; surface the boolean too. |
 | `peer_measurements` (schema 2, RFC-0009) | `tee.snp.peer_measurements` | The launch measurements this instance hands the enclave key to: the admission policy, disclosed. |
 | `srs_digest` (schema 3, RFC-0010) | `commitment.srs` | The KZG SRS the proofs are made under; a verifier loads the same one by digest. |
-| `fs_committee` (schema 4, RFC-0015) | `fingerprint.committee` | Pin of the deduplication committee the deployment seals against. |
 | `jurisdiction` (schema 5, RFC-0016) | Plaid / Teller / Yapily `jurisdiction` | The deployment's jurisdiction; the production policy requires `bank_identifier_scheme` to fit it (US → `aba`; GB, EU and the EU codes → `dbc`/`bic`; …). |
 | `upstream_pins` (schema 5, RFC-0016) | `<provider>.upstream_ca_file` | SHA-256 of each DER CA certificate the provider HTTP client trusts *exclusively*; empty means the platform root store. The measured client enforces exactly the bundle it discloses, so the production policy can require a pinned upstream and the verifier can list which CAs it accepts. |
-| `manifest_schema_version` | constant | Canonical-form evolution (never in-place, per §9.3). Today 5. |
+| `manifest_schema_version` | constant | Canonical-form evolution (never in-place, per §9.3). Today 6, which dropped the reserved-zero `fs_committee` of schema 4 (RFC-0015). |
 
 Everything else is **allowlisted-inert** and explicitly excluded from `RM`: bind addresses and ports (`grpc.host/port`, callback/consent listen addrs, public URLs), `store` backend + pool/TTL knobs, `management.*`, `commitment.retention_days`, consent-timing fields, log level. These must be provably unable to change data semantics (§9.3); if any ever does, it moves into `RM`.
 

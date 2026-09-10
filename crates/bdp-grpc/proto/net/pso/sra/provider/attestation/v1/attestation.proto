@@ -43,14 +43,14 @@ message TcbComponent {
 //       || u32le(len) || credential_id
 //       || sealing_key_is_zero (1 byte)
 //       || u32le(n) || [u32le(len) || peer_measurement]*
-//       || srs_digest || fs_committee
+//       || srs_digest
 //       || u32le(len) || jurisdiction
 //       || u32le(n) || [upstream_pin (32 bytes)]*)
 //
 // is bound into the enclave's IDENTITY report (AttestationReport.report_data),
 // so a verifier recomputes it and rejects a manifest that does not match.
 message RuntimeManifest {
-  // Version of the canonical form above. Currently 4.
+  // Version of the canonical form above. Currently 6.
   uint32 schema_version = 1;
   // Provider type: "mock", "plaid", "yapily", "teller". "mock" means
   // fabricated data.
@@ -86,16 +86,14 @@ message RuntimeManifest {
   // policies reject. Part of the canonical form (schema 3): appended after
   // the peer measurements.
   bytes srs_digest = 10;
-  // Reserved, always all zeros (RFC-0015). It once pinned the deduplication
-  // committee a deployment sealed batches against; a deployment configures
-  // no committee any more. The fingerprint service discloses the group key
-  // and the hash-to-curve tag with every seal it signs, the enclave
-  // verifies the handle under exactly those and carries both in the
-  // `BatchSeal`, and whether the key is the committee's is L2's check
-  // against the committee's epoch directory. The field stays in the
-  // canonical form (schema 4, after srs_digest) so the schema does not
-  // move; a non-zero value is a manifest a verifier refuses.
-  bytes fs_committee = 11;
+  // Was `fs_committee`, the pin of the deduplication committee a deployment
+  // sealed batches against. A deployment configures no committee: the
+  // fingerprint service discloses the group key and the hash-to-curve tag
+  // with every seal it signs, the enclave verifies the handle under exactly
+  // those and carries both in the `BatchSeal`, and whether the key is the
+  // committee's is L2's check against the committee's epoch directory.
+  // Dropped from the canonical form in schema 6 (RFC-0015).
+  reserved 11;
   // The deployment's configured jurisdiction (RFC-0016): `US`, `GB`, `EU`,
   // an ISO 3166-1 alpha-2 code, or `mock`. A verifier pairs it with
   // bank_identifier_scheme. Part of the canonical form (schema 5).
