@@ -940,30 +940,6 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
             other => Ok(other),
         }
     }
-
-    async fn rewrite_if_version(
-        &self,
-        key: &[u8],
-        expected: u64,
-        value: &[u8],
-    ) -> Result<CasOutcome, KvError> {
-        let stored = self.encode(key, value).await?;
-        match self
-            .inner
-            .rewrite_if_version(key, expected, &stored)
-            .await?
-        {
-            CasOutcome::Conflict {
-                current: Some(Versioned { value, version }),
-            } => Ok(CasOutcome::Conflict {
-                current: Some(Versioned {
-                    value: self.decode(key, value).await?,
-                    version,
-                }),
-            }),
-            other => Ok(other),
-        }
-    }
 }
 
 // ── EnvelopeRuntime ──────────────────────────────────────────────────────
