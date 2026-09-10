@@ -10,6 +10,7 @@
 //! - [`ConsentStoreKv`] — implements [`ConsentStore`](bdp_core::consent::ConsentStore)
 
 pub mod commitment;
+pub mod config;
 pub mod consent;
 pub mod consent_proto;
 pub mod envelope;
@@ -20,17 +21,20 @@ pub mod sync_head;
 pub mod wiring;
 
 pub use commitment::CommitmentStoreKv;
+pub use config::{CommitmentConfig, CommonConsentConfig, SqlStoreConfig, StoreConfig};
 pub use consent::ConsentStoreKv;
 pub use envelope::{
     store_kek_label, Activation, EnvelopeConfig, EnvelopeError, EnvelopeKeyring, EnvelopeKvStore,
-    EnvelopeRuntime, EpochKeys, EpochLedger, EpochLedgerState, EpochPlan, KvEpochLedger,
-    Reconciled, RewrapReport, Rewrapper, StoreKek, STORE_KEK_LABEL,
+    EnvelopeRuntime, EpochKeys, EpochLedgerState, EpochPlan, KvEpochLedger, Reconciled,
+    RewrapReport, StoreKek, STORE_KEK_LABEL,
 };
 pub use eraser::KvConsentEraser;
 pub use heartbeat::{BeatOutcome, Heartbeat};
 pub use snapshot::SnapshotStoreKv;
 pub use sync_head::SyncHeadStoreKv;
-pub use wiring::{wire_sealed_stores, SealedStores};
+pub use wiring::{
+    open_stores_and_run, redact_connection_string, wire_sealed_stores, RunWithStores, SealedStores,
+};
 
 use bdp_integration::error::DomainError;
 use bdp_kv_store::KvError;

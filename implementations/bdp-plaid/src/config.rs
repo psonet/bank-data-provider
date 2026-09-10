@@ -9,7 +9,6 @@ use bdp_fingerprint::FingerprintConfig;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_integration::bank_identifier::BankIdentifierScheme;
 use bdp_metrics::ManagementConfig;
-use bdp_sync_commitment_verkle::SrsSpec;
 use serde::Deserialize;
 
 // The `consent.retention` section is shared by every provider (RFC-0014).
@@ -36,107 +35,10 @@ pub(crate) const EU_COUNTRY_CODES: [&str; 15] = [
 
 // ── Store config ──────────────────────────────────────────────────────
 
-/// Configuration for the store backend.
-///
-/// Selects between in-memory (default, no persistence) and SQL
-/// (persistent, Postgres-backed) storage.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum StoreConfig {
-    #[serde(rename = "inmemory")]
-    InMemory,
-    #[serde(rename = "sql")]
-    Sql {
-        connection_string: String,
-        #[serde(default)]
-        sql: SqlStoreConfig,
-    },
-}
-
-/// SQL-specific configuration options.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SqlStoreConfig {
-    #[serde(default = "default_pool_size")]
-    pub pool_size: u32,
-    #[serde(default = "default_pool_idle_timeout")]
-    pub pool_idle_timeout: u64,
-    #[serde(default = "default_cleanup_interval")]
-    pub cleanup_interval_secs: u64,
-}
-
-impl Default for SqlStoreConfig {
-    fn default() -> Self {
-        Self {
-            pool_size: default_pool_size(),
-            pool_idle_timeout: default_pool_idle_timeout(),
-            cleanup_interval_secs: default_cleanup_interval(),
-        }
-    }
-}
-
-fn default_pool_size() -> u32 {
-    16
-}
-
-fn default_pool_idle_timeout() -> u64 {
-    300
-}
-
-fn default_cleanup_interval() -> u64 {
-    300
-}
-
-#[allow(clippy::derivable_impls)] // Default must be InMemory — kept explicit for clarity
-impl Default for StoreConfig {
-    fn default() -> Self {
-        StoreConfig::InMemory
-    }
-}
-
-// ── Commitment config ─────────────────────────────────────────────────
-
-/// Configuration for the commitment tree.
-///
-/// Controls how long commitment tree states are retained per cursor.
-///
-/// # HOCON
-///
-/// ```hocon
-/// commitment {
-///     retention_days = 21
-/// }
-/// ```
-#[derive(Debug, Clone, Deserialize)]
-pub struct CommitmentConfig {
-    /// Number of days to retain commitment tree states per cursor.
-    ///
-    /// Each sync produces a tree state keyed to its outgoing cursor.
-    /// States older than this are evicted. Defaults to 21 days.
-    #[serde(default = "default_commitment_retention_days")]
-    pub retention_days: u32,
-
-    /// The KZG SRS the commitment proofs are made under (RFC-0010): a pinned
-    /// trusted source, or the embedded development SRS by default (which
-    /// production verifiers reject).
-    #[serde(default)]
-    pub srs: SrsSpec,
-
-    /// How long a sync holds its account's lease before another sync may
-    /// take it over (RFC-0012): the wait after a crashed sync. Defaults to
-    /// 120 seconds.
-    #[serde(default = "default_sync_lease_secs")]
-    pub sync_lease_secs: u32,
-}
-
-impl Default for CommitmentConfig {
-    fn default() -> Self {
-        Self {
-            retention_days: default_commitment_retention_days(),
-            srs: SrsSpec::default(),
-            sync_lease_secs: default_sync_lease_secs(),
-        }
-    }
-}
+// The `store { … }` and `commitment { … }` sections are the same for every
+// provider, and are defined with the store wiring they configure. See
+// `bdp_store::config`.
+pub use bdp_store::{CommitmentConfig, CommonConsentConfig, SqlStoreConfig, StoreConfig};
 
 // ── TEE config ────────────────────────────────────────────────────────
 
@@ -422,16 +324,9 @@ impl std::fmt::Debug for PlaidConfig {
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConsentConfig {
-    /// Maximum age in seconds for `user_confirmed_at` in `ExtendConsent`
-    /// requests. Requests with older timestamps are rejected.
-    ///
-    /// Default: 300 (5 minutes).
-    #[serde(default = "default_max_confirmation_age_secs")]
-    pub max_confirmation_age_secs: u64,
-
-    /// Retention of consents that can no longer produce data (RFC-0014).
-    #[serde(default)]
-    pub retention: RetentionConfig,
+    /// The consent keys every provider shares.
+    #[serde(flatten)]
+    pub common: CommonConsentConfig,
 
     /// Default consent expiration period in days.
     ///
@@ -447,15 +342,10 @@ pub struct ConsentConfig {
 impl Default for ConsentConfig {
     fn default() -> Self {
         Self {
-            max_confirmation_age_secs: default_max_confirmation_age_secs(),
-            retention: RetentionConfig::default(),
+            common: CommonConsentConfig::default(),
             default_consent_expiration_days: default_consent_expiration_days(),
         }
     }
-}
-
-fn default_max_confirmation_age_secs() -> u64 {
-    300
 }
 
 fn default_consent_expiration_days() -> u64 {
@@ -466,14 +356,6 @@ fn default_consent_expiration_days() -> u64 {
 
 fn default_callback_address() -> String {
     "[::1]:8081".to_string()
-}
-
-fn default_sync_lease_secs() -> u32 {
-    120
-}
-
-fn default_commitment_retention_days() -> u32 {
-    21
 }
 
 fn default_language() -> String {

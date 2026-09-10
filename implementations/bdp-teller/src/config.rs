@@ -11,57 +11,15 @@ use base64::Engine;
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
-use bdp_sync_commitment_verkle::SrsSpec;
 use serde::Deserialize;
 
 // The `consent.retention` section is shared by every provider (RFC-0014).
 pub use bdp_core::consent::RetentionConfig;
 
-/// Store backend selection: in-memory (default) or SQL (Postgres-backed).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum StoreConfig {
-    #[serde(rename = "inmemory")]
-    InMemory,
-    #[serde(rename = "sql")]
-    Sql {
-        connection_string: String,
-        #[serde(default)]
-        sql: SqlStoreConfig,
-    },
-}
-
-impl Default for StoreConfig {
-    fn default() -> Self {
-        StoreConfig::InMemory
-    }
-}
-
-/// SQL-specific tuning options.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SqlStoreConfig {
-    #[serde(default = "default_pool_size")]
-    pub pool_size: u32,
-    #[serde(default = "default_pool_idle_timeout")]
-    pub pool_idle_timeout: u64,
-}
-
-impl Default for SqlStoreConfig {
-    fn default() -> Self {
-        Self {
-            pool_size: default_pool_size(),
-            pool_idle_timeout: default_pool_idle_timeout(),
-        }
-    }
-}
-
-fn default_pool_size() -> u32 {
-    16
-}
-
-fn default_pool_idle_timeout() -> u64 {
-    300
-}
+// The `store { … }` and `commitment { … }` sections are the same for every
+// provider, and are defined with the store wiring they configure. See
+// `bdp_store::config`.
+pub use bdp_store::{CommitmentConfig, CommonConsentConfig, SqlStoreConfig, StoreConfig};
 
 /// Root wrapper: the HOCON file has a single top-level key `teller`.
 #[derive(Clone, Deserialize)]
@@ -341,12 +299,9 @@ fn is_loopback_http(url: &str) -> bool {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConsentConfig {
-    #[serde(default = "default_max_confirmation_age_secs")]
-    pub max_confirmation_age_secs: u64,
-
-    /// Retention of consents that can no longer produce data (RFC-0014).
-    #[serde(default)]
-    pub retention: RetentionConfig,
+    /// The consent keys every provider shares.
+    #[serde(flatten)]
+    pub common: CommonConsentConfig,
 
     /// Validity assigned to an authorized consent. Teller enrollments have no
     /// expiry, so we set one ourselves to satisfy consumers that require it.
@@ -357,57 +312,14 @@ pub struct ConsentConfig {
 impl Default for ConsentConfig {
     fn default() -> Self {
         Self {
-            max_confirmation_age_secs: default_max_confirmation_age_secs(),
-            retention: RetentionConfig::default(),
+            common: CommonConsentConfig::default(),
             default_expiry_secs: default_consent_expiry_secs(),
         }
     }
 }
 
-fn default_max_confirmation_age_secs() -> u64 {
-    300
-}
-
 fn default_consent_expiry_secs() -> u64 {
     90 * 24 * 60 * 60 // 90 days
-}
-
-// ── Commitment config ─────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CommitmentConfig {
-    #[serde(default = "default_commitment_retention_days")]
-    pub retention_days: u32,
-
-    /// The KZG SRS the commitment proofs are made under (RFC-0010): a pinned
-    /// trusted source, or the embedded development SRS by default (which
-    /// production verifiers reject).
-    #[serde(default)]
-    pub srs: SrsSpec,
-
-    /// How long a sync holds its account's lease before another sync may
-    /// take it over (RFC-0012): the wait after a crashed sync. Defaults to
-    /// 120 seconds.
-    #[serde(default = "default_sync_lease_secs")]
-    pub sync_lease_secs: u32,
-}
-
-impl Default for CommitmentConfig {
-    fn default() -> Self {
-        Self {
-            retention_days: default_commitment_retention_days(),
-            srs: SrsSpec::default(),
-            sync_lease_secs: default_sync_lease_secs(),
-        }
-    }
-}
-
-fn default_sync_lease_secs() -> u32 {
-    120
-}
-
-fn default_commitment_retention_days() -> u32 {
-    21
 }
 
 // ── TEE config ────────────────────────────────────────────────────────
@@ -525,7 +437,7 @@ mod tests {
             .expect("hocon")
             .resolve()
             .expect("every key read");
-        let r = root.teller.consent.retention;
+        let r = root.teller.consent.common.retention;
         assert!(r.enabled);
         assert_eq!(
             (r.terminal_days, r.pending_hours, r.sweep_interval_secs),
@@ -543,9 +455,23 @@ mod tests {
             .resolve()
             .expect("missing keys default");
         assert_eq!(
-            root.teller.consent.retention.policy(),
+            root.teller.consent.common.retention.policy(),
             bdp_core::consent::RetentionPolicy::default()
         );
+
+        // The shared keys are flattened into the provider's own section, so
+        // one `consent { … }` map fills both halves.
+        let both = format!(
+            "{}\nteller.consent {{ max_confirmation_age_secs = 42, default_expiry_secs = 7 }}",
+            base_hocon()
+        );
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(&both)
+            .expect("hocon")
+            .resolve()
+            .expect("shared and provider keys read together");
+        assert_eq!(root.teller.consent.common.max_confirmation_age_secs, 42);
+        assert_eq!(root.teller.consent.default_expiry_secs, 7);
 
         let typo = format!(
             "{}\nteller.consent.retention {{ terminal_day = 7 }}",

@@ -10,32 +10,25 @@ use std::time::Duration;
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::integration::instance::Quarantine;
-use bdp_fingerprint::FingerprintClient;
 use bdp_grpc::grpc::health::v1::HealthServer;
 use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
 use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
 use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer;
 use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, HealthRegistry, TransactionGrpcApi};
 use bdp_kv_store::{KvStore, NamespaceConfig};
-use bdp_kv_store_inmemory::InMemoryBackend;
-use bdp_kv_store_sql::SqlKvStore;
-use bdp_metrics::{start_management_server, Metrics};
+use bdp_metrics::{start_management_server, verbosity_to_filter, Metrics};
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
     callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
     PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
 };
-use bdp_store::{wire_sealed_stores, EnvelopeConfig, EnvelopeKeyring, SealedStores};
+use bdp_store::{open_stores_and_run, EnvelopeConfig, RunWithStores, SealedStores};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
-use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
-use bdp_sync_fingerprint::TransactionSyncFingerprinter;
-use bdp_sync_prover::{BuildProfile, RuntimeManifest};
-use bdp_sync_prover_local::{boot_tee, upstream_pins};
+use bdp_sync_prover_local::{boot_prover, upstream_pins, ProviderManifest};
 use clap::Parser;
 use hocon::HoconLoader;
-use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
+use tracing::info;
 use volo_http::server::Server as HttpServer;
 
 /// Default configuration embedded into the binary at compile time.
@@ -56,22 +49,6 @@ struct Cli {
     /// difference rather than restating the whole thing.
     #[arg(short, long, value_name = "FILE", action = clap::ArgAction::Append)]
     config: Vec<String>,
-}
-
-/// Map `-v` repeat count to a `tracing` filter directive.
-fn verbosity_to_filter(level: u8) -> EnvFilter {
-    // RUST_LOG always wins when set.
-    if let Ok(filter) = EnvFilter::try_from_default_env() {
-        return filter;
-    }
-    let directive = match level {
-        0 => "error",
-        1 => "warn",
-        2 => "info",
-        3 => "debug",
-        _ => "trace",
-    };
-    EnvFilter::new(directive)
 }
 
 /// Namespace configuration for Path B providers.
@@ -123,7 +100,7 @@ async fn run_server<S>(
         ConsentServiceOrchestrator::new(
             Arc::clone(&integration),
             Arc::clone(&stores.consent_store),
-            config.consent.max_confirmation_age_secs,
+            config.consent.common.max_confirmation_age_secs,
             Arc::clone(&metrics),
         )
         // RFC-0014: deleting a consent erases its snapshots, tree states and
@@ -132,8 +109,8 @@ async fn run_server<S>(
     );
     // RFC-0014: consents that can no longer produce data are deleted after
     // their retention, through the same path.
-    if config.consent.retention.enabled {
-        let retention = config.consent.retention.policy();
+    if config.consent.common.retention.enabled {
+        let retention = config.consent.common.retention.policy();
         // AR-2: a horizon that would delete on the first sweep stops the
         // process here rather than disabling retention at runtime.
         retention
@@ -156,85 +133,33 @@ async fn run_server<S>(
         ),
     );
 
-    // Fingerprinting sits between the commitment stage and the prover. `F` is
-    // derived, so it has no place in the commitment root; the prover signs
-    // straight through this stage, leaving the signing payload untouched — see
-    // `bdp_sync_fingerprint` for both, and for what will attest `F` later.
-    let fingerprint_client = Arc::new(
-        FingerprintClient::new(&config.fingerprint)
-            .expect("Failed to build fingerprint client from `fingerprint` config"),
-    );
-    if config.fingerprint.exceeds_safe_age_window() {
-        warn!(
-            max_settlement_age_days = config.fingerprint.max_settlement_age_days,
-            "fingerprint.max_settlement_age_days exceeds the service's guaranteed window; \
-             pages containing a record settled late in an epoch will be rejected whole",
-        );
-    }
-    let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
-        Arc::clone(&commitment),
-        Arc::clone(&fingerprint_client),
-        config.fingerprint.attester,
-        config.fingerprint.window(),
-        Arc::clone(&metrics),
-    ));
-
-    // The KZG SRS the commitment proofs are made under (RFC-0010): fetched
-    // from the pinned trusted source and installed process-wide before any
-    // commitment is computed; its digest is bound into the manifest.
-    let srs_digest = install_srs_from_spec(&config.commitment.srs)
-        .await
-        .expect("Failed to install the KZG SRS from `commitment.srs`");
-
-    // The runtime manifest (design §4.5) discloses which data source this
-    // measured binary is configured against; its digest is bound into the
-    // enclave's boot IDENTITY report so a verifier can tell production from
-    // sandbox or mock. Secrets never enter it.
-    // RFC-0015: no committee is configured here. The fingerprint service
-    // discloses the group key and the hash-to-curve tag with every seal it
-    // signs, the enclave verifies the handle under exactly those, and the
-    // seal carries both. The manifest's `fs_committee` is reserved zero.
-    // What the deployment does hold is the organisation's attester
-    // credential, which must be the configured attester.
-    let fs_committee = [0u8; 32];
-    let upstream_pins = upstream_pins("plaid", &config.jurisdiction, upstream_ca_pem.as_deref())
-        .unwrap_or_else(|e| panic!("plaid.upstream_ca_file: {e}"));
-
-    let runtime_manifest = RuntimeManifest {
-        provider: "plaid".to_string(),
-        build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
-        effective_base_url: config.effective_base_url().to_string(),
-        // Plaid selects the environment by base URL; the jurisdiction is the
-        // in-binary semantics selector (it fixes the bank identifier scheme).
-        provider_environment: config.jurisdiction.clone(),
-        bank_identifier_scheme: config.bank_identifier_scheme().to_string(),
-        // Public half of the credential; `secret` stays out.
-        credential_id: config.client_id.clone(),
-        sealing_key_is_zero: config.tee.sealing_key_is_zero(),
-        peer_measurements: config
-            .tee
-            .snp
-            .peer_measurement_bytes()
-            .expect("tee.snp.peer_measurements must be hex measurements"),
-        srs_digest,
-        fs_committee,
-        jurisdiction: config.jurisdiction.clone(),
-        upstream_pins,
-    };
-
-    // RFC-0008/0009/0010/0014/0015: the enclave, its envelope keys, the
-    // identity request, the registration and the seal source, in one place
-    // for every provider binary.
-    let boot = boot_tee(
+    // Fingerprinting between the commitment stage and the prover, the KZG
+    // SRS, the runtime manifest and the enclave over them: the boot every
+    // provider binary shares (RFC-0008/0009/0010/0014/0015).
+    let prover = boot_prover(
+        ProviderManifest {
+            provider: "plaid".to_string(),
+            devmode: cfg!(feature = "devmode"),
+            effective_base_url: config.effective_base_url().to_string(),
+            // Plaid selects the environment by base URL; the jurisdiction is
+            // the in-binary semantics selector (it fixes the bank identifier
+            // scheme).
+            provider_environment: config.jurisdiction.clone(),
+            jurisdiction: config.jurisdiction.clone(),
+            bank_identifier_scheme: config.bank_identifier_scheme().to_string(),
+            // Public half of the credential; `secret` stays out.
+            credential_id: config.client_id.clone(),
+            upstream_pins: upstream_pins("plaid", &config.jurisdiction, upstream_ca_pem.as_deref())
+                .unwrap_or_else(|e| panic!("plaid.upstream_ca_file: {e}")),
+        },
         &config.tee,
         &config.fingerprint,
-        fingerprint_client,
-        runtime_manifest,
+        &config.commitment.srs,
         &stores.envelope,
+        commitment,
+        Arc::clone(&metrics),
     )
-    .await
-    .unwrap_or_else(|e| panic!("TEE boot failed: {e}"));
-    let prover = Arc::new(boot.prover(fingerprinter, Arc::clone(&metrics)));
+    .await;
     let orchestrator = Arc::new(bdp_core::TransactionSyncOrchestrator::new(
         Arc::clone(&consent_service),
         prover,
@@ -328,6 +253,34 @@ async fn run_server<S>(
     }
 }
 
+/// What `main` does once the stores are open. The two backends hand back
+/// different namespace handles, so this step is generic over them.
+struct RunPlaid {
+    config: PlaidConfig,
+    integration: Arc<PlaidIntegration>,
+    client: Arc<PlaidClient>,
+    metrics: Arc<Metrics>,
+    upstream_ca_pem: Option<Vec<u8>>,
+    quarantine: Quarantine,
+}
+
+impl RunWithStores for RunPlaid {
+    type State = VerkleTreeState;
+
+    async fn run<S: KvStore + Clone + 'static>(self, stores: SealedStores<S, Self::State>) {
+        run_server(
+            self.config,
+            stores,
+            self.integration,
+            self.client,
+            self.metrics,
+            self.upstream_ca_pem,
+            self.quarantine,
+        )
+        .await;
+    }
+}
+
 // Startup-boundary: panics are acceptable in main() for invalid
 // configuration — the server must fail fast with a clear error message.
 #[allow(clippy::panic)]
@@ -389,72 +342,27 @@ async fn main() {
 
     let retention = Duration::from_secs(u64::from(config.commitment.retention_days) * 86400);
 
-    // RFC-0010: the consent namespaces are sealed under a key the enclave
-    // derives once it has booted (see run_server); the keyring is filled then.
-    let envelope = EnvelopeKeyring::new();
     // RFC-0012: the instance heartbeat quarantines a clone or a restored
     // instance; the transaction service refuses syncs while it is set.
     let quarantine = Quarantine::new();
-    let envelope_config = EnvelopeConfig {
-        enabled: config.tee.store_envelope.enabled,
-        accept_plaintext: config.tee.store_envelope.accept_plaintext,
-    };
 
-    match config.store {
-        StoreConfig::InMemory => {
-            info!("Using in-memory stores (data will not persist across restarts)");
-            let backend = InMemoryBackend::open(&store_namespaces(retention));
-            let stores = wire_sealed_stores(
-                |name| Ok(backend.namespace(name)),
-                &envelope,
-                envelope_config,
-                &quarantine,
-                config.tee.heartbeat_secs,
-            )
-            .expect("failed to open the in-memory store namespaces");
-            run_server(
-                config,
-                stores,
-                integration,
-                client,
-                metrics,
-                upstream_ca_pem,
-                quarantine,
-            )
-            .await;
-        }
-        StoreConfig::Sql {
-            ref connection_string,
-            ref sql,
-        } => {
-            info!(pool_size = sql.pool_size, "Using PostgreSQL stores");
-            let pool = bdp_kv_store_sql::sqlx::postgres::PgPoolOptions::new()
-                .max_connections(sql.pool_size)
-                .idle_timeout(Duration::from_secs(sql.pool_idle_timeout))
-                .connect(connection_string)
-                .await
-                .expect("failed to connect to PostgreSQL");
-            let backend = SqlKvStore::open(Arc::new(pool), &store_namespaces(retention))
-                .await
-                .expect("failed to initialize SQL store");
-            let stores = wire_sealed_stores(
-                |name| backend.namespace(name),
-                &envelope,
-                envelope_config,
-                &quarantine,
-                config.tee.heartbeat_secs,
-            )
-            .expect("failed to open the SQL store namespaces");
-            run_server(
-                config,
-                stores,
-                integration,
-                client,
-                metrics,
-                upstream_ca_pem,
-                quarantine,
-            )
-            .await;
-        }
-    }
+    open_stores_and_run(
+        config.store.clone(),
+        &store_namespaces(retention),
+        EnvelopeConfig {
+            enabled: config.tee.store_envelope.enabled,
+            accept_plaintext: config.tee.store_envelope.accept_plaintext,
+        },
+        &quarantine,
+        config.tee.heartbeat_secs,
+        RunPlaid {
+            quarantine: quarantine.clone(),
+            config,
+            integration,
+            client,
+            metrics,
+            upstream_ca_pem,
+        },
+    )
+    .await;
 }
