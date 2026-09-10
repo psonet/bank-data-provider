@@ -33,8 +33,10 @@ hex.workspace = true
 
 # Serialization
 bincode.workspace = true
+# `provider_data` is self-describing CBOR (PL-403).
+ciborium.workspace = true
 serde.workspace = true
-# Consent records are stored as protobuf (prost); provider_data stays opaque bincode.
+# Consent records are stored as protobuf (prost); provider_data stays opaque CBOR.
 prost.workspace = true
 url.workspace = true
 

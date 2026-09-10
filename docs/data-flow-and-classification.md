@@ -52,8 +52,9 @@ a record.
 | `created_at` | Metadata | Record creation timestamp |
 | `updated_at` | Metadata | Last modification timestamp |
 
-**Provider data** is provider-specific and serialized as JSON within the
-consent record. Typical contents:
+**Provider data** is provider-specific and serialized as a tagged,
+self-describing CBOR blob within the consent record (`provider_data`).
+Typical contents:
 
 | Provider | Field | Classification |
 |----------|-------|---------------|
@@ -73,7 +74,11 @@ consent record. Typical contents:
 | Fake | `consent_token` | Credentials |
 | Fake | `institution_id` | Metadata |
 
-**Serialization**: bincode.
+**Serialization**: the record is protobuf (prost). Its `provider_data` field
+is `magic "PDAT" ‖ format version 1 ‖ CBOR body`: self-describing, so a
+provider can add a field or drop an optional one without a format version
+bump, while a blob of another record kind or of an unknown version is
+rejected rather than misread (AR-5).
 
 #### Column Family: `pending_index`
 
