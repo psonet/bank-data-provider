@@ -113,8 +113,8 @@ The embedded config uses the SQL (Postgres) backend. All durable state
 (consents, snapshots, commitment tree, sync heads, instance heartbeats)
 lives in Postgres — the image itself is stateless and carries no writable
 volume. Consent records are ciphertext (RFC-0010); every table carries a
-`version` column used for compare-and-swap (RFC-0012), added in place on
-first start after an upgrade. Ephemeral testing can override to
+`version` column used for compare-and-swap (RFC-0012). Ephemeral testing
+can override to
 `type = "inmemory"` in a custom config.
 
 See [RFC-0007](rfc/0007-remove-rocksdb-backend.md) for the removal

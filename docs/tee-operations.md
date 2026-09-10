@@ -274,14 +274,6 @@ Pass `--after <sequence>:<root>` from the previous run to check
 `Continuity`, `--registry <file>` (section 5.1) instead of repeating the
 policy flags, and `--amd-crl <file>` (section 10) for a SEV-SNP stream.
 
-**After upgrading to this release every `--after` check fails once.** The
-Verkle state moved from v2 to v3 (the extension offset changed, RFC-0011),
-so the stored tree of every account is rebuilt on its first read and its
-commitment root changes. The first sync after the upgrade therefore
-reports `does NOT follow` for every account whose `--after SEQ:ROOT` was
-taken before it, once, without anything being wrong. Record the new root
-from that run and continue from it; a `does NOT follow` on any later run
-means what it always meant.
 The exit code is 1 whenever a signature, a proof or the commitment
 signature fails to verify, whatever the flags. Add `--require-production`
 to also gate on the policies (attestation, source, registration, an
@@ -945,26 +937,10 @@ record     = "BDPENV1" ‖ kek_id ‖ wrap_nonce ‖ wrap ‖ nonce ‖ cipherte
   right after `build_enclave`; a request that somehow arrived earlier
   fails closed. Look for `Consent store envelope enabled (RFC-0010)` with
   the `kek_id` in the startup log.
-
-### 6.3 Migrating an existing store
-
-Records written before RFC-0010 have no envelope. With the default
-`accept_plaintext = true` they are read as plaintext (one warning per
-namespace per process), and re-sealed by their next write. To finish a
-migration: run with the default until every consent has been updated at
-least once (or trigger updates), then set
-
-```hocon
-tee {
-  store_envelope {
-    enabled = true
-    accept_plaintext = false   # an unsealed record is now a read error
-  }
-}
-```
-
-`enabled = false` writes plaintext and refuses to read sealed records; it
-is for development, not a way to fall back on a sealed store.
+- **`enabled = false` writes plaintext** and refuses to read sealed
+  records; it is for development, not a way to fall back on a sealed
+  store. With the envelope on, a record without the `BDPENV1` prefix is a
+  read error.
 
 ### 6.4 Rotating and retiring the key (RFC-0014)
 
@@ -1704,12 +1680,11 @@ sequence. Each seal prints the key it names and the tag it was used with:
 A seal whose key is not a compressed BLS12-381 G2 point verified no
 handle, so it certifies nothing: it prints
 `committee key is not a compressed BLS12-381 G2 point: …` and counts as a
-failure, `✗`, not as a seal this verifier cannot judge. A seal that
-discloses no fold is refused the same way — `seal discloses no f_fold: it
-predates the v3 batch seal (RFC-0015) and its settlement message cannot be
-rebuilt` — because the batch's contents are part of what the enclave
-signed, so there is no message to check such a seal against and guessing
-one would verify bytes nobody certified. A stream that
+failure, `✗`, not as a seal this verifier cannot judge. A seal whose
+fold is not 32 bytes is refused the same way — `seal f_fold is 0 bytes,
+not the 32 of a fold` — because the batch's contents are part of what
+the enclave signed, so there is no message to check such a seal against
+and guessing one would verify bytes nobody certified. A stream that
 disclosed no runtime manifest has no digest to check the signature
 against, so each of its seals reads `no manifest, seal not checked` and
 counts as not verifiable: `1/2 verified under the enclave key ?
@@ -2017,7 +1992,6 @@ tee {
   # consent store envelope (RFC-0010)
   store_envelope {
     enabled          = true                    # seal consent records under HKDF(enclave seed)
-    accept_plaintext = true                    # read pre-envelope records; false once all are re-sealed
     epoch            = 1                       # RFC-0014: raise to rotate the key (records re-wrapped in place)
     retired_epochs   = []                      # RFC-0014: epochs never derived again; their records are erased
   }
@@ -2097,7 +2071,6 @@ commitment {
 | SRS installed | `KZG SRS installed from pinned source` (a warning names the development SRS) |
 | Store envelope on | `Consent store envelope enabled (RFC-0010)` with `kek_id` |
 | Store envelope off | `tee.store_envelope.enabled = false: consent records (provider tokens) are written in PLAINTEXT` |
-| Legacy record read | `read a pre-envelope plaintext record; it is re-sealed on its next write` |
 | Envelope epochs | `Consent store envelope enabled (RFC-0010, RFC-0014) … epoch=2 open_epochs=[1, 2] retired_epochs=[] retiring_epochs=[] previous_epoch=1 sweeping=true` |
 | Re-wrap sweep | `store envelope re-wrap sweep report=RewrapReport { … }`, then `every consent record is sealed under the current epoch; earlier epochs may be retired` |
 | Epoch retired | `epochs retired after re-wrapping the records still sealed under them epochs=[1]` |

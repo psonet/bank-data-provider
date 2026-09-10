@@ -352,7 +352,6 @@ async fn main() {
         &store_namespaces(retention),
         EnvelopeConfig {
             enabled: config.tee.store_envelope.enabled,
-            accept_plaintext: config.tee.store_envelope.accept_plaintext,
         },
         &quarantine,
         config.tee.heartbeat_secs,

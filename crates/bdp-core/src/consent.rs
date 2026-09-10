@@ -907,10 +907,6 @@ where
             }
         })?;
 
-        // Legacy consents carry no meaningful bank identifier.
-        if record.processing_version == ProcessingVersion::Legacy {
-            return Ok(None);
-        }
         let scheme = record.bank_identifier_scheme;
 
         let value = match self
@@ -2493,7 +2489,7 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
-            processing_version: ProcessingVersion::Legacy,
+            processing_version: ProcessingVersion::current(),
             bank_identifier_scheme: None,
         };
         let store = Arc::new(MockStore::empty());
@@ -2534,7 +2530,7 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
-            processing_version: ProcessingVersion::Legacy,
+            processing_version: ProcessingVersion::current(),
             bank_identifier_scheme: None,
         };
         let mut provider = MockProvider::new();
@@ -2620,7 +2616,7 @@ mod tests {
                 authorization_url_expires_at: None,
                 features: vec![],
                 provider_ref: None,
-                processing_version: ProcessingVersion::Legacy,
+                processing_version: ProcessingVersion::current(),
                 bank_identifier_scheme: None,
             };
             let service = ConsentServiceOrchestrator::new(
@@ -2665,7 +2661,7 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
-            processing_version: ProcessingVersion::Legacy,
+            processing_version: ProcessingVersion::current(),
             bank_identifier_scheme: None,
         };
         let service = ConsentServiceOrchestrator::new(
@@ -2713,7 +2709,7 @@ mod tests {
             authorization_url_expires_at: None,
             features: vec![],
             provider_ref: None,
-            processing_version: ProcessingVersion::Legacy,
+            processing_version: ProcessingVersion::current(),
             bank_identifier_scheme: None,
         };
         let service = ConsentServiceOrchestrator::new(

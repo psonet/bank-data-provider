@@ -410,17 +410,6 @@ async fn create_namespace_table(
         KvError::Backend(format!("Table creation error: {}", e))
     })?;
 
-    // RFC-0012: the version column, added in place on tables created
-    // before it existed (their rows start at version 1).
-    let alter_sql = format!(
-        "ALTER TABLE {} ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1",
-        table_name
-    );
-    sqlx::query(&alter_sql).execute(pool).await.map_err(|e| {
-        error!("Failed to add version column to {}: {}", table_name, e);
-        KvError::Backend(format!("Table migration error: {}", e))
-    })?;
-
     // Create partial index for TTL cleanup (only rows with TTL)
     if ttl.is_some() {
         let index_sql = format!(

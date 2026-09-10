@@ -188,12 +188,6 @@ pub struct StoreEnvelopeConfig {
     /// cannot be read.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Read records written before the envelope existed (no magic prefix)
-    /// as plaintext; they are re-sealed on their next write. Set to
-    /// `false` once every record has been rewritten, after which an
-    /// unsealed record is a read error.
-    #[serde(default = "default_true")]
-    pub accept_plaintext: bool,
     /// The key epoch new writes are sealed under (RFC-0014). Raise it to
     /// rotate: the deployment records the epoch, re-wraps every record
     /// under the new key, and refuses to start on a lower value.
@@ -217,7 +211,6 @@ impl Default for StoreEnvelopeConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            accept_plaintext: true,
             epoch: default_epoch(),
             retired_epochs: Vec::new(),
         }

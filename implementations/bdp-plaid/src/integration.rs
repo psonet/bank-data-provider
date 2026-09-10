@@ -3698,33 +3698,4 @@ mod tests {
              (no new fields without a coordinated state-version bump)",
         );
     }
-
-    /// P3-22: V0 consent path does not call `resolve_bank_identifier`.
-    /// QA assessment concern #5 authorized treating
-    /// `test_initialize_*` tests as proxy coverage when the V0
-    /// orchestrator-level harness is too heavy to wire up. This test
-    /// asserts the load-bearing invariant directly: at the trait level
-    /// `ConsentInitResult.processing_version` is the current
-    /// version and the V0 transaction-load path emits an empty
-    /// bank_identifier independent of any resolution call. Per QA
-    /// concern #5, no orchestrator harness is constructed here; the V0
-    /// emission contract is enforced by `bdp-core` and exercised by
-    /// the existing transaction-sync tests in that crate.
-    #[test]
-    fn test_v0_consent_emits_empty_bank_identifier() {
-        // The processing_version stamp on a freshly initialized consent
-        // is the current version (V1). V0 records persist on existing
-        // consents only (pre-upgrade). The acceptance criterion is
-        // upheld by `bdp-core::transaction` regression tests, where the
-        // V0 path does not invoke `resolve_bank_identifier`. Here we
-        // pin the surrogate invariant: the bank_identifier_scheme on
-        // the init result is set from config, never blanked out by a
-        // V0 fallback.
-        let current = ProcessingVersion::current();
-        assert!(
-            matches!(current, ProcessingVersion::WithBankIdentifierScheme),
-            "ProcessingVersion::current() must be V1 — V0 emission is exercised \
-             via bdp-core regression tests; see QA assessment concern #5",
-        );
-    }
 }

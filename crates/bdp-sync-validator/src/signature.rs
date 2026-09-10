@@ -209,12 +209,9 @@ pub fn build_handle_message(
 
 /// The fold a seal discloses, as the 32 bytes the settlement message needs.
 ///
-/// A seal made before RFC-0015's v3 contract discloses none: the field is
-/// absent on the wire and the batch's contents were never part of what the
-/// enclave signed. Such a seal cannot be verified here — rebuilding the
-/// message with a guessed fold would either fail for the wrong reason or,
-/// worse, succeed against bytes nobody certified — so it is refused with a
-/// reason that names what is missing.
+/// The batch's contents are part of what the enclave signed (RFC-0015), so
+/// a seal whose fold is not exactly 32 bytes cannot have its settlement
+/// message rebuilt and is refused rather than verified under a guess.
 ///
 /// # Errors
 ///
@@ -222,16 +219,10 @@ pub fn build_handle_message(
 /// seal.
 pub fn decode_seal_fold(f_fold: &[u8]) -> Result<[u8; 32], String> {
     <[u8; 32]>::try_from(f_fold).map_err(|_| {
-        if f_fold.is_empty() {
-            "seal discloses no f_fold: it predates the v3 batch seal (RFC-0015) and its \
-             settlement message cannot be rebuilt"
-                .to_string()
-        } else {
-            format!(
-                "seal f_fold is {} bytes, not the 32 of a fold",
-                f_fold.len()
-            )
-        }
+        format!(
+            "seal f_fold is {} bytes, not the 32 of a fold",
+            f_fold.len()
+        )
     })
 }
 
@@ -1028,14 +1019,13 @@ mod tests {
         );
     }
 
-    /// A seal older than the v3 contract discloses no fold, so its
-    /// settlement message cannot be rebuilt: it is refused by name rather
-    /// than verified under a message nobody signed.
+    /// A fold that is not 32 bytes — absent or truncated — cannot rebuild
+    /// the settlement message and is refused by length.
     #[test]
     fn test_a_seal_without_a_disclosed_fold_is_refused() {
         assert_eq!(decode_seal_fold(&[0xF0; 32]), Ok([0xF0; 32]));
         let err = decode_seal_fold(&[]).expect_err("no fold, no verification");
-        assert!(err.contains("predates the v3 batch seal"), "{err}");
+        assert!(err.contains("0 bytes"), "{err}");
         let err = decode_seal_fold(&[0xF0; 31]).expect_err("a truncated fold is no fold");
         assert!(err.contains("31 bytes"), "{err}");
     }

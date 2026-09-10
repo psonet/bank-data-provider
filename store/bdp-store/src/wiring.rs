@@ -254,10 +254,7 @@ mod tests {
             .collect();
         let backend = InMemoryBackend::open(&configs);
         let keyring = EnvelopeKeyring::new();
-        let config = EnvelopeConfig {
-            enabled: true,
-            accept_plaintext: false,
-        };
+        let config = EnvelopeConfig { enabled: true };
         let quarantine = Quarantine::new();
         let with: SealedStores<_, ()> = wire_sealed_stores(
             |n| Ok(backend.namespace(n)),
