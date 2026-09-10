@@ -12,7 +12,7 @@
 pub mod commitment;
 pub mod config;
 pub mod consent;
-pub mod consent_proto;
+pub mod consent_codec;
 pub mod envelope;
 pub mod eraser;
 pub mod heartbeat;

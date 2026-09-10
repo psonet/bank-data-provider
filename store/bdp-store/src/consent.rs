@@ -14,30 +14,30 @@ use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
 use bdp_integration::error::DomainError;
 use bdp_kv_store::KvStore;
 
-use crate::consent_proto;
+use crate::consent_codec;
 use crate::kv_to_domain;
 
 // ── On-disk (de)serialization ────────────────────────────────────────────────
 //
-// Consent records are persisted as protobuf (see [`consent_proto`]). Field-number
-// evolution gives non-breaking schema changes, so there is no version envelope:
-// adding a field is backward-compatible by construction. `provider_data` is
-// carried as opaque bytes (bincode) inside the proto message.
+// A consent record is one tagged, self-describing CBOR document (see
+// [`consent_codec`]): the Rust types are the schema, an added field with a
+// default decodes from an older record, and the provider's data is encoded
+// inline by the same rules.
 
-/// Serialize a consent record to its protobuf on-disk form.
+/// Serialize a consent record to its on-disk form.
 fn serialize_consent<D>(record: &ConsentRecord<D>) -> Result<Vec<u8>, DomainError>
 where
     D: Clone + Serialize,
 {
-    consent_proto::encode(record)
+    consent_codec::encode(record)
 }
 
-/// Deserialize a consent record from its protobuf on-disk form.
+/// Deserialize a consent record from its on-disk form.
 fn deserialize_consent<D>(bytes: &[u8]) -> Result<ConsentRecord<D>, DomainError>
 where
     D: Clone + DeserializeOwned,
 {
-    consent_proto::decode(bytes)
+    consent_codec::decode(bytes)
 }
 
 /// Decode a stored consent record. Read-only counterpart used by CLI tools and
