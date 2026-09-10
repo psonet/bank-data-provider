@@ -113,6 +113,10 @@ pub struct Metrics {
     /// `not_served`, `mixed_currencies`, `overflow`, `handle_invalid`,
     /// `committee_error`, `tally_error`.
     pub prover_seals_total: Family<OutcomeLabel, Counter>,
+    /// Seals whose committee-stated `worldwide_day` cannot date the batch
+    /// (RFC-0015): `not_a_date`, `out_of_span`. The seal is still made; this
+    /// is the alerting signal.
+    pub prover_seal_day_mismatches_total: Family<ReasonLabel, Counter>,
 
     // ── Fingerprint Stage ───────────────────────────────────────────────
     /// Page-level fingerprinting outcomes: `ok`, or the failure's label.
@@ -279,6 +283,13 @@ impl Metrics {
             "prover_seals",
             "Batch seal outcomes per claimed batch (RFC-0015)",
             prover_seals_total.clone(),
+        );
+
+        let prover_seal_day_mismatches_total = Family::<ReasonLabel, Counter>::default();
+        registry.register(
+            "prover_seal_day_mismatches",
+            "Seals whose committee-stated worldwide_day cannot date the batch (RFC-0015)",
+            prover_seal_day_mismatches_total.clone(),
         );
 
         let prover_attestation_duration_seconds =
@@ -480,6 +491,7 @@ impl Metrics {
             prover_signature_duration_seconds,
             prover_attestations_total,
             prover_seals_total,
+            prover_seal_day_mismatches_total,
             prover_attestation_duration_seconds,
             fingerprint_pages_total,
             fingerprint_records_total,
