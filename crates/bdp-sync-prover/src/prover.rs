@@ -26,7 +26,7 @@ use tracing::info;
 
 use bdp_integration::error::DomainError;
 use bdp_integration::{BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration};
-use bdp_metrics::{Metrics, OutcomeLabel};
+use bdp_metrics::{Metrics, OutcomeLabel, ReasonLabel};
 use bdp_sync_commitment::BatchCommitment;
 
 use crate::attestation::{AttestedBatchCommitment, BatchSeal};
@@ -277,6 +277,14 @@ where
                                 outcome: attempt.outcome().to_string(),
                             })
                             .inc();
+                        if let Some(mismatch) = &attempt.day_mismatch {
+                            self.metrics
+                                .prover_seal_day_mismatches_total
+                                .get_or_create(&ReasonLabel {
+                                    reason: mismatch.label().to_string(),
+                                })
+                                .inc();
+                        }
                     }
                     let inputs = attempts.into_iter().filter_map(|a| a.result.ok().flatten());
                     for input in inputs {

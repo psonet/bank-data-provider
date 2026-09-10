@@ -1624,7 +1624,7 @@ Every claimed batch of every sync ends in exactly one
 | `committee_error` | the service refused the proposal or could not be reached; the log carries its reason |
 | `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify — not sealed until conversion exists |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
-| `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with, or dated to a day that cannot belong to the batch — a broken or dishonest service |
+| `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
 
 Two `committee_error` reasons are worth telling apart in the log, because
 the fixes are different:
@@ -1646,18 +1646,22 @@ the fixes are different:
   context. The records themselves are unaffected: they were claimed
   before the seal was proposed and stay claimed.
 
-The day a certificate carries (`worldwide_day`) is checked too. It is a
-`YYYYMMDD` calendar date, and day `D` is the ~50 hours during which that
-date exists somewhere on Earth, `[(D−1) 10:00Z, (D+1) 12:00Z)` — from
-UTC+14 to UTC−12. A day that is not a date, or whose span does not meet
-`[the earliest settlement in the batch, now + future_skew_secs]`, dates
-some other batch: the log reads `worldwide day … is not a YYYYMMDD date`
-or `worldwide day … cannot date this batch: span [a, b) does not meet
-[…]`, the outcome is `handle_invalid`, and nothing is signed. It is a
-service or clock fault, not something to retry: check the committee's
-day and this host's clock. The check bites once the fingerprint service
-exports `YYYYMMDD` days (PL-406) — the genesis-relative index it sends
-today is not a date.
+The day a certificate carries (`worldwide_day`) is checked too, softly.
+It is a `YYYYMMDD` calendar date, and day `D` is the ~50 hours during
+which that date exists somewhere on Earth, `[(D−1) 10:00Z, (D+1) 12:00Z)`
+— from UTC+14 to UTC−12. A day that is not a date, or whose span does not
+meet `[the earliest settlement in the batch, now + future_skew_secs]`,
+**is still signed into the seal as the committee stated it**; the log
+reads `batch sealed under a day that cannot date it: worldwide day … is
+not a YYYYMMDD date` or `… cannot date this batch: span [a, b) does not
+meet […]`, and `prover_seal_day_mismatches_total{reason}` counts it
+(`not_a_date`, `out_of_span`). Alert on that counter: a steady rate is a
+service or clock fault (check the committee's day and this host's clock),
+not something the enclave decides for you — which day a batch is offered
+under is the committee's and L2's, and a provider that delivers records
+days late does not trip it (its settlement opens the window). Until the
+fingerprint service exports `YYYYMMDD` days (PL-406), the genesis-relative
+index it sends counts as `not_a_date` on every seal.
 
 A `SealBatch` that times out is not a lost seal. The BDP reads the
 finalized record once (`GetSealedBatch`) and uses the certificate it
@@ -1705,10 +1709,11 @@ counts as not verifiable: `1/2 verified under the enclave key ?
 verified, `✗` means one failed, and with `--require-production` anything
 but the tick is a rejection.
 
-A seal's `worldwide_day` was already refused by the enclave unless it is a
-`YYYYMMDD` date whose ~50-hour span could cover the batch it certifies
-(§9.2), so a verifier reads the day as the enclave's statement about when
-the batch settled rather than as an unchecked echo of the committee's.
+A seal's `worldwide_day` is the committee's statement, signed through by
+the enclave as received (§9.2): the enclave checks it against the batch's
+settlement window and reports a mismatch on its own metrics, but does not
+edit or refuse it, so a verifier reads the day as the committee's dating
+of the batch, not the enclave's.
 
 What this establishes is exactly: *this measured enclave certified this
 total, over this many distinct fingerprints with this fold, for this
@@ -2110,6 +2115,7 @@ commitment {
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; with no key: `no attester key configured: this deployment proposes no batch seals …`; refused: `batch not sealed … error=committee: …` |
 | Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `committee_error` (RFC-0015) |
+| Seal day mismatch (metric, alert on it) | `prover_seal_day_mismatches_total{reason}` — `not_a_date`, `out_of_span`: the committee's `worldwide_day` cannot date the batch; the seal is still made (section 9.2). Log: `batch sealed under a day that cannot date it: …` |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
 | Quarantined (clone) | `instance record written by another holder of this instance id: a clone or a restored snapshot is running; QUARANTINED (restart one of the two)` |

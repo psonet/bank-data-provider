@@ -266,26 +266,31 @@ reserved.
   below): the enclave certifies a day the committee stated, never one the
   host put in the response. A response whose day or epoch was edited fails
   the pairing check.
-- **`worldwide_day` must be able to date the batch.** It is the
-  `YYYYMMDD` local calendar date the committee dates the batch to. Day `D`
-  is the span during which that date exists somewhere on Earth — from
+- **`worldwide_day` is checked, and signed through as received.** It is
+  the `YYYYMMDD` local calendar date the committee dates the batch to. Day
+  `D` is the span during which that date exists somewhere on Earth — from
   `D 00:00` at UTC+14 to `D 24:00` at UTC−12, that is
   `[(D−1) 10:00Z, (D+1) 12:00Z)`, about 50 hours — so consecutive days
   overlap and one instant is dated by either of two days. After the handle
-  verifies and before `settle_sig` is made, the enclave refuses
-  (`handle_invalid`, no new outcome) a day that is **not a `YYYYMMDD`
-  calendar date** (four-digit year from 1970, a month and day that exist),
-  and one **whose span does not meet
-  `[earliest settlement of the claimed records, now + future skew]`** —
-  including a span that has not opened yet. The skew is the eligibility
-  window's `future_skew_secs` (300s by default), the same allowance the
-  fingerprint stage makes for a settlement dated slightly ahead of local
-  time. The earliest settlement is the enclave's own: every claimed record
-  settled, or it would not have been fingerprinted. Nothing narrower is
-  checkable here — the enclave holds no committee calendar. The check
-  takes effect once the fingerprint service exports `YYYYMMDD` days
-  (PL-406); the genesis-relative index it sends today is not a date and is
-  refused. `fs_epoch` is the committee's **signing epoch at
+  verifies, the enclave checks the day against what it knows: it is a
+  **`YYYYMMDD` calendar date** (four-digit year from 1970, a month and day
+  that exist), and its span **meets `[earliest settlement of the claimed
+  records, now + future skew]`**. A day that fails is a **soft** finding:
+  the seal is made with the day exactly as the committee stated it, the
+  log carries the reason, and `prover_seal_day_mismatches_total{reason}`
+  counts it (`not_a_date`, `out_of_span`) for the operator to alert on.
+  It is not a refusal because which day a batch is offered under is the
+  committee's and L2's call, and a provider that delivers records days
+  late must not lose their seal to the enclave's own calendar — such a
+  batch passes anyway (its settlement opens the window, and any later day
+  meets it); what the check catches is a day before the batch existed, a
+  day not yet begun, or a value that is no date. The skew is the
+  eligibility window's `future_skew_secs` (300s by default). The earliest
+  settlement is the enclave's own: every claimed record settled, or it
+  would not have been fingerprinted. The check is meaningful once the
+  fingerprint service exports `YYYYMMDD` days (PL-406); the genesis-relative
+  index it sends today counts as `not_a_date` on every seal.
+  `fs_epoch` is the committee's **signing epoch at
   certification time** — the epoch of the key `handle_sig` was made under,
   which is what a verifier needs to look the key up. It is *not* the epoch
   of the claim pool the batch accumulated in, and no verification step

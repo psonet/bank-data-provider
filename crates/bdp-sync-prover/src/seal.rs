@@ -281,15 +281,69 @@ pub fn worldwide_day_span(day: u64) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     Some((start, end))
 }
 
+/// Why the day a committee dated a batch to cannot be the day it settled
+/// on. A **soft** finding: the seal is signed as received, the mismatch is
+/// logged and counted (`prover_seal_day_mismatches_total{reason}`), and the
+/// operator decides what to alert on. The day is the committee's statement
+/// inside its own signature; which day a batch is *offered* under is the
+/// committee's and L2's call, and a batch a provider delivered late is not
+/// something the enclave should keep out of a seal on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DayMismatch {
+    /// Not a `YYYYMMDD` calendar date.
+    NotADate { day: u64 },
+    /// A date whose span does not meet the window the batch could have
+    /// settled in.
+    OutOfSpan {
+        day: u64,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        earliest_settlement: DateTime<Utc>,
+        latest: DateTime<Utc>,
+    },
+}
+
+impl DayMismatch {
+    /// The `reason` label of `prover_seal_day_mismatches_total`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NotADate { .. } => "not_a_date",
+            Self::OutOfSpan { .. } => "out_of_span",
+        }
+    }
+}
+
+impl fmt::Display for DayMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotADate { day } => write!(f, "worldwide day {day} is not a YYYYMMDD date"),
+            Self::OutOfSpan {
+                day,
+                start,
+                end,
+                earliest_settlement,
+                latest,
+            } => write!(
+                f,
+                "worldwide day {day} cannot date this batch: span [{}, {}) does not meet [{}, {}]",
+                start.to_rfc3339(),
+                end.to_rfc3339(),
+                earliest_settlement.to_rfc3339(),
+                latest.to_rfc3339(),
+            ),
+        }
+    }
+}
+
 /// Whether `day` can be the day this batch settled on.
 ///
-/// The committee states the day; the enclave signs it into the seal, so it
-/// refuses a day that cannot belong to the batch it tallied itself. The day
-/// has to be a date, and its span has to meet the window the batch could
-/// have settled in: from the earliest record's settlement instant to now
-/// plus the clock skew the deployment tolerates. A span entirely before the
-/// first record settled dates another batch; one that starts after now +
-/// skew dates a batch that has not happened.
+/// The day has to be a date, and its span has to meet the window the batch
+/// could have settled in: from the earliest record's settlement instant to
+/// now plus the clock skew the deployment tolerates. A span entirely before
+/// the first record settled dates another batch; one that starts after now
+/// + skew dates a batch that has not happened. A record a provider
+/// delivered days late passes: its settlement is the window's start, and
+/// any day from then on meets it.
 ///
 /// Nothing narrower is checkable here: the enclave holds no committee
 /// calendar, and one instant belongs to two days by construction.
@@ -298,23 +352,21 @@ fn check_worldwide_day(
     earliest_settlement: DateTime<Utc>,
     now: DateTime<Utc>,
     future_skew_secs: i64,
-) -> Result<(), SealError> {
+) -> Result<(), DayMismatch> {
     let Some((start, end)) = worldwide_day_span(day) else {
-        return Err(SealError::HandleInvalid(format!(
-            "worldwide day {day} is not a YYYYMMDD date"
-        )));
+        return Err(DayMismatch::NotADate { day });
     };
     let latest = Duration::try_seconds(future_skew_secs)
         .and_then(|skew| now.checked_add_signed(skew))
         .unwrap_or(now);
     if start > latest || end <= earliest_settlement {
-        return Err(SealError::HandleInvalid(format!(
-            "worldwide day {day} cannot date this batch: span [{}, {}) does not meet [{}, {}]",
-            start.to_rfc3339(),
-            end.to_rfc3339(),
-            earliest_settlement.to_rfc3339(),
-            latest.to_rfc3339(),
-        )));
+        return Err(DayMismatch::OutOfSpan {
+            day,
+            start,
+            end,
+            earliest_settlement,
+            latest,
+        });
     }
     Ok(())
 }
@@ -474,11 +526,13 @@ impl CommitteeSealSource {
         }
     }
 
+    /// The seal input when the committee certified the batch, and the day
+    /// mismatch to report if its day cannot date the batch.
     async fn seal_one(
         &self,
         batch: &ClaimedBatch,
         sequence: u64,
-    ) -> Result<Option<SealInput>, SealError> {
+    ) -> Result<(Option<SealInput>, Option<DayMismatch>), SealError> {
         // The enclave certifies a total only over records whose amounts it
         // could add exactly.
         if let Some(reason) = &batch.invalid {
@@ -496,7 +550,7 @@ impl CommitteeSealSource {
             f_fold: batch.f_fold,
         };
         let Some(handle) = self.sealer.seal(&request).await? else {
-            return Ok(None);
+            return Ok((None, None));
         };
         if handle.ctx != batch.ctx || handle.seal_id != id || handle.attester != self.attester {
             return Err(SealError::HandleInvalid(
@@ -514,18 +568,29 @@ impl CommitteeSealSource {
             ));
         }
         verify_handle(&handle)?;
-        // The day is inside the committee's signature, so it is the
-        // committee's statement and not the host's — but the enclave signs
-        // it into the seal as its own, so it refuses one that cannot date
-        // the batch it tallied (RFC-0015). Takes effect once the service
-        // exports `YYYYMMDD` days (PL-406).
-        check_worldwide_day(
+        // The day is inside the committee's signature: the committee's
+        // statement, signed through as received. A day that cannot date the
+        // batch the enclave tallied is a soft finding — logged, counted, and
+        // left to the operator's alerting (RFC-0015). Meaningful once the
+        // service exports `YYYYMMDD` days (PL-406); until then every day is
+        // `not_a_date`.
+        let day_mismatch = check_worldwide_day(
             handle.worldwide_day,
             batch.earliest_settlement,
             Utc::now(),
             self.future_skew_secs,
-        )?;
-        Ok(Some(SealInput {
+        )
+        .err();
+        if let Some(mismatch) = &day_mismatch {
+            warn!(
+                ctx = %hex::encode(&batch.ctx[..8]),
+                count = batch.count,
+                worldwide_day = handle.worldwide_day,
+                reason = mismatch.label(),
+                "batch sealed under a day that cannot date it: {mismatch}"
+            );
+        }
+        let input = SealInput {
             context: batch.ctx,
             seal_id: id.to_vec(),
             count: batch.count,
@@ -537,7 +602,8 @@ impl CommitteeSealSource {
             units: batch.units,
             atto: batch.atto,
             worldwide_day: handle.worldwide_day,
-        }))
+        };
+        Ok((Some(input), day_mismatch))
     }
 }
 
@@ -551,7 +617,10 @@ impl CommitteeSealSource {
     pub async fn seals_for(&self, claimed: &[ClaimedBatch], sequence: u64) -> Vec<SealAttempt> {
         let mut out = Vec::with_capacity(claimed.len());
         for batch in claimed {
-            let result = self.seal_one(batch, sequence).await;
+            let (result, day_mismatch) = match self.seal_one(batch, sequence).await {
+                Ok((input, mismatch)) => (Ok(input), mismatch),
+                Err(e) => (Err(e), None),
+            };
             if let Err(e) = &result {
                 warn!(
                     ctx = %hex::encode(&batch.ctx[..8]),
@@ -563,6 +632,7 @@ impl CommitteeSealSource {
             out.push(SealAttempt {
                 ctx: batch.ctx,
                 result,
+                day_mismatch,
             });
         }
         out
@@ -576,6 +646,10 @@ impl CommitteeSealSource {
 pub struct SealAttempt {
     pub ctx: [u8; 32],
     pub result: Result<Option<SealInput>, SealError>,
+    /// The committee dated the batch to a day that cannot date it. The seal
+    /// is still made; this is for the log and
+    /// `prover_seal_day_mismatches_total{reason}`.
+    pub day_mismatch: Option<DayMismatch>,
 }
 
 impl SealAttempt {
@@ -1245,11 +1319,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_a_batch_is_not_sealed_under_a_day_it_cannot_belong_to() {
+    async fn test_a_day_that_cannot_date_the_batch_is_sealed_through_and_reported() {
         // End to end through the seal source: the committee signs the day,
-        // so it is not the host's to edit — but a day that cannot date this
-        // batch is refused before `settle_sig` is made, and reported as
-        // `handle_invalid` like any other unusable handle.
+        // so it is not the host's to edit, and the enclave signs it through
+        // as received — a provider that delivers late must not lose its seal
+        // to the enclave's own calendar. The mismatch rides on the attempt
+        // for the log and the metric.
         async fn day_of(batch: &ClaimedBatch, day: u64) -> Vec<SealAttempt> {
             let mut committee = StandInCommittee::new(5, 9);
             committee.worldwide_day = day;
@@ -1267,18 +1342,26 @@ mod tests {
                 "sealed",
                 "day {good} dates the batch"
             );
+            assert_eq!(attempts[0].day_mismatch, None, "day {good}");
         }
-        for bad in [
-            20_331,                         // the genesis-relative index: not a date
-            20_260_827,                     // a fortnight before the batch settled
-            stand_in::today() + 10_000_000, // a decade from now
+        for (bad, label) in [
+            (20_331, "not_a_date"),      // the genesis-relative index: not a date
+            (20_260_827, "out_of_span"), // a fortnight before the batch settled
+            (stand_in::today() + 10_000_000, "out_of_span"), // a decade from now
         ] {
             let attempts = day_of(&batch, bad).await;
-            assert_eq!(attempts[0].outcome(), "handle_invalid", "day {bad}");
-            assert!(matches!(
-                attempts[0].result,
-                Err(SealError::HandleInvalid(_))
-            ));
+            assert_eq!(
+                attempts[0].outcome(),
+                "sealed",
+                "day {bad} is signed through"
+            );
+            let input = attempts[0].result.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(input.worldwide_day, bad, "as the committee stated it");
+            assert_eq!(
+                attempts[0].day_mismatch.as_ref().map(DayMismatch::label),
+                Some(label),
+                "day {bad}"
+            );
         }
     }
 
