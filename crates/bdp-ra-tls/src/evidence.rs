@@ -15,6 +15,8 @@
 //! u32  n ‖ lp peer_measurement*
 //! 32   srs_digest
 //! 32   fs_committee
+//! lp   jurisdiction
+//! u32  n ‖ 32 upstream_pin*
 //! ```
 
 use bdp_sync_prover::attestation::EnclaveType;
@@ -74,6 +76,11 @@ impl Evidence {
         }
         out.extend_from_slice(&m.srs_digest);
         out.extend_from_slice(&m.fs_committee);
+        push_lp(&mut out, m.jurisdiction.as_bytes());
+        push_u32(&mut out, m.upstream_pins.len());
+        for pin in &m.upstream_pins {
+            out.extend_from_slice(pin);
+        }
         out
     }
 
@@ -133,6 +140,15 @@ impl Evidence {
             },
             srs_digest: r.array::<32>()?,
             fs_committee: r.array::<32>()?,
+            jurisdiction: r.string()?,
+            upstream_pins: {
+                let n = r.u32()?;
+                let mut v = Vec::with_capacity(n.min(64));
+                for _ in 0..n {
+                    v.push(r.array::<32>()?);
+                }
+                v
+            },
         };
         if r.pos != bytes.len() {
             return Err(RaTlsError::Evidence("trailing bytes".into()));
@@ -219,6 +235,8 @@ mod tests {
                 peer_measurements: vec![vec![0x8C; 48]],
                 srs_digest: [0u8; 32],
                 fs_committee: [0u8; 32],
+                jurisdiction: String::new(),
+                upstream_pins: Vec::new(),
             },
         }
     }

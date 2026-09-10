@@ -29,7 +29,11 @@ tokio-stream.workspace = true
 
 # Serialization and cryptography
 hex.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
 sha2.workspace = true
+# `cli release sign`: wipe the signing seed after building the key
+zeroize.workspace = true
 
 # Date/time
 chrono.workspace = true

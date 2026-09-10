@@ -26,6 +26,7 @@ use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
+use bdp_sync_prover::manifest::upstream_pins_from_pem;
 use bdp_sync_prover::{
     AttesterKey, BuildProfile, CommitteeSealSource, EnclaveOperations, NotServedYet,
     RegistrationSlot, RuntimeManifest, TransactionSyncProver,
@@ -231,6 +232,25 @@ async fn run_server<CS, SS, SSS, HS>(
         "batch sealing: waiting for the committee to serve seals (RFC-0015)"
     );
 
+    let upstream_ca_pem = config.upstream_ca_file.as_ref().map(|path| {
+        std::fs::read(path)
+            .unwrap_or_else(|e| panic!("failed to read yapily.upstream_ca_file '{path}': {e}"))
+    });
+    let upstream_pins = upstream_ca_pem.as_deref().map_or_else(Vec::new, |pem| {
+        upstream_pins_from_pem(pem).unwrap_or_else(|e| panic!("yapily.upstream_ca_file: {e}"))
+    });
+    match upstream_pins.len() {
+        0 => warn!(
+            "no yapily.upstream_ca_file configured: the upstream is reached through the platform \
+             root store and the production source policy rejects this stream (RFC-0016)"
+        ),
+        n => info!(
+            pins = n,
+            jurisdiction = %config.jurisdiction,
+            "Upstream CA pinned (RFC-0016)"
+        ),
+    }
+
     let runtime_manifest = RuntimeManifest {
         provider: "yapily".to_string(),
         build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
@@ -253,6 +273,8 @@ async fn run_server<CS, SS, SSS, HS>(
             .expect("tee.snp.peer_measurements must be hex measurements"),
         srs_digest,
         fs_committee,
+        jurisdiction: config.jurisdiction.clone(),
+        upstream_pins,
     };
 
     // `tee.platform` selects the software enclave (sealing-key derived, the
@@ -439,11 +461,19 @@ async fn main() {
     #[cfg(not(feature = "devmode"))]
     let api_base_url = "https://api.yapily.com";
 
-    let api_client = Arc::new(YapilyClient::new_with_base_url(
-        api_base_url,
-        &config.api_key,
-        &config.api_secret,
-    ));
+    let upstream_ca_pem = config.upstream_ca_file.as_ref().map(|path| {
+        std::fs::read(path)
+            .unwrap_or_else(|e| panic!("failed to read yapily.upstream_ca_file '{path}': {e}"))
+    });
+    let api_client = Arc::new(
+        YapilyClient::new_pinned(
+            api_base_url,
+            &config.api_key,
+            &config.api_secret,
+            upstream_ca_pem.as_deref(),
+        )
+        .expect("failed to build Yapily client"),
+    );
     info!(
         strategy = ?config.mutability.strategy,
         immutable_after_days = config.mutability.immutable_after_days,

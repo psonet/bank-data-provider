@@ -549,6 +549,8 @@ mod tests {
             peer_measurements: Vec::new(),
             srs_digest: [0u8; 32],
             fs_committee: [0u8; 32],
+            jurisdiction: String::new(),
+            upstream_pins: Vec::new(),
         }
     }
 

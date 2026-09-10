@@ -36,6 +36,7 @@ use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
+use bdp_sync_prover::manifest::upstream_pins_from_pem;
 use bdp_sync_prover::{
     AttesterKey, BuildProfile, CommitteeSealSource, EnclaveOperations, NotServedYet,
     RegistrationSlot, RuntimeManifest, TransactionSyncProver,
@@ -223,6 +224,25 @@ async fn run_server<CS, SSS, HS>(
         "batch sealing: waiting for the committee to serve seals (RFC-0015)"
     );
 
+    let upstream_ca_pem = config.upstream_ca_file.as_ref().map(|path| {
+        std::fs::read(path)
+            .unwrap_or_else(|e| panic!("failed to read plaid.upstream_ca_file '{path}': {e}"))
+    });
+    let upstream_pins = upstream_ca_pem.as_deref().map_or_else(Vec::new, |pem| {
+        upstream_pins_from_pem(pem).unwrap_or_else(|e| panic!("plaid.upstream_ca_file: {e}"))
+    });
+    match upstream_pins.len() {
+        0 => warn!(
+            "no plaid.upstream_ca_file configured: the upstream is reached through the platform \
+             root store and the production source policy rejects this stream (RFC-0016)"
+        ),
+        n => info!(
+            pins = n,
+            jurisdiction = %config.jurisdiction,
+            "Upstream CA pinned (RFC-0016)"
+        ),
+    }
+
     let runtime_manifest = RuntimeManifest {
         provider: "plaid".to_string(),
         build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
@@ -241,6 +261,8 @@ async fn run_server<CS, SSS, HS>(
             .expect("tee.snp.peer_measurements must be hex measurements"),
         srs_digest,
         fs_committee,
+        jurisdiction: config.jurisdiction.clone(),
+        upstream_pins,
     };
 
     // `tee.platform` selects the software enclave (sealing-key derived, the
@@ -445,11 +467,19 @@ async fn main() {
     config.validate();
 
     let base_url = config.effective_base_url();
-    let client = Arc::new(PlaidClient::new(
-        base_url,
-        &config.client_id,
-        &config.secret,
-    ));
+    let upstream_ca_pem = config.upstream_ca_file.as_ref().map(|path| {
+        std::fs::read(path)
+            .unwrap_or_else(|e| panic!("failed to read plaid.upstream_ca_file '{path}': {e}"))
+    });
+    let client = Arc::new(
+        PlaidClient::new_pinned(
+            base_url,
+            &config.client_id,
+            &config.secret,
+            upstream_ca_pem.as_deref(),
+        )
+        .expect("failed to build Plaid client"),
+    );
     info!(
         base_url = %base_url,
         "Plaid client configured",

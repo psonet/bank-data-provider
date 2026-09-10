@@ -826,6 +826,8 @@ mod tests {
             peer_measurements: Vec::new(),
             srs_digest: [0xD1; 32],
             fs_committee: [0u8; 32],
+            jurisdiction: String::new(),
+            upstream_pins: Vec::new(),
         };
         let enclave = LocalEnclave::new(SealingKey::new([0x42; 32]), manifest).unwrap();
         let rm = *enclave.rm_digest();
@@ -1005,6 +1007,8 @@ mod tests {
             peer_measurements: Vec::new(),
             srs_digest: [0u8; 32],
             fs_committee: [0u8; 32],
+            jurisdiction: String::new(),
+            upstream_pins: Vec::new(),
         };
         let enclave = LocalEnclave::new([9u8; 32].into(), manifest).expect("enclave");
         let pk = enclave.public_key();

@@ -309,9 +309,17 @@ Each `TransactionChange` is independently verifiable. The client can:
    `--after <seq>:<root>`). Anything else is a fork or a rollback, now
    visible rather than silent.
 6. **Carry the policy as a document** -- accepted measurements, TCB
-   floors and SRS digests live in a verifier registry
-   file (RFC-0013; `--registry`, `VerifierRegistry::load`), and each
-   release publishes its measurements as a fragment of that format.
+   floors, SRS digests, accepted upstream CAs, release
+   signers, AMD CRLs and revoked chip ids live in a verifier registry
+   file (RFC-0013, RFC-0016; `--registry`, `VerifierRegistry::load`).
+   Each release publishes its measurements as a fragment of that format,
+   signed by the release signing key; a verifier that lists the key counts
+   measurements only from signed fragments.
+7. **Know what the manifest says about the source** -- the runtime
+   manifest discloses the deployment's jurisdiction and the digests of
+   the CA bundle its upstream client trusts exclusively (RFC-0016); the
+   production policy requires the bank-identifier scheme to fit the
+   jurisdiction and the upstream to be pinned to a CA the verifier lists.
 5. **Replay and audit** -- recompute the tree by replaying all changes
    and confirm the final root matches `commitment_root`.
 
@@ -498,6 +506,14 @@ cargo run -p cli -- transaction load \
     --account <ACCOUNT_ID> \
     --start -90d --end now
 
+# Verify against a reviewed policy and the release's signed measurements
+# (RFC-0013, RFC-0016); add --amd-crl for a SEV-SNP deployment:
+cargo run -p cli -- transaction load \
+    --consent <CONSENT_ID> --account <ACCOUNT_ID> --start -90d --end now \
+    --registry deploy/verifier/registry.example.json \
+    --registry attestation-registry-<version>.json \
+    --amd-crl milan.crl --require-production
+
 # For Yapily UK consents, extend the reconfirmation deadline:
 cargo run -p cli -- consent extend --consent <CONSENT_ID>
 ```
@@ -552,7 +568,7 @@ Design documents for the protocol and trust model:
 | [RFC-0001: Force Refresh](docs/rfc/0001-get-consent-force-refresh.md) | Implemented | Consent status force refresh from downstream provider. Detects and reconciles drift between local store and bank API when callback delivery fails. |
 | [RFC-0002: Delta Sync](docs/rfc/0002-delta-sync-response.md) | Implemented | Cursor-based delta sync with content-hash snapshots. Streams Added/Modified/Removed changes instead of full transaction lists. No PII/PFI persisted -- only opaque SHA-256 hashes stored between syncs. Note: some code examples in the RFC predate RFC-0003 (commitment proofs) and RFC-0005 (orderable cursor). |
 | [RFC-0003: Tree Commitment](docs/rfc/0003-tree-commitment.md) | Implemented | Verkle tree commitment for sync integrity. Each change carries pre/post KZG proofs; the stream ends with a `SyncCommitment` containing the tree root. Uses KZG polynomial commitments over BLS12-381. |
-| [RFC-0004: TEE RA-TLS](docs/rfc/0004-tee-ra-tls-attestation.md) | Partially Implemented | Trusted Execution Environment attestation via RA-TLS. Proves code integrity (attested binary measurement) and data provenance (TLS terminated inside enclave with certificate pinning), closing the trust chain from bank API to verifier. Implemented: attestation types, `EnclaveOperations` trait, `LocalEnclave`, per-change Ed25519 signing, `TransactionSyncProver` pipeline stage, `EnclaveVerifierRegistry` for multi-enclave verification, proto wire format, client-side verification library (`bdp-sync-validator`). Not yet implemented: sealed KV storage, certificate pinning, production TEE backends (TDX, Nitro). |
+| [RFC-0004: TEE RA-TLS](docs/rfc/0004-tee-ra-tls-attestation.md) | Partially Implemented | Trusted Execution Environment attestation via RA-TLS. Proves code integrity (attested binary measurement) and data provenance (TLS terminated inside enclave with certificate pinning), closing the trust chain from bank API to verifier. Implemented: attestation types, `EnclaveOperations` trait, `LocalEnclave`, per-change Ed25519 signing, `TransactionSyncProver` pipeline stage, `EnclaveVerifierRegistry` for multi-enclave verification, proto wire format, client-side verification library (`bdp-sync-validator`). Since then: sealed consent storage (RFC-0010, RFC-0014), upstream CA pinning disclosed in the manifest (RFC-0016), the AMD SEV-SNP backend (RFC-0008, RFC-0009, RFC-0013). Not yet implemented: TDX and Nitro backends. |
 | [RFC-0008: TEE Attestation Plane](docs/rfc/0008-tee-attestation-plane.md) | Implemented | Enclave identity hygiene, one IDENTITY report per boot, domain-separated and session-bound signatures, attested runtime manifest, AMD SEV-SNP profile with verifier policy engine, attester certification of the enclave key. Five stacked stages. |
 | [RFC-0009: Stable Enclave Identity](docs/rfc/0009-stable-enclave-identity.md) | Implemented | Keeps the SEV-SNP enclave key across restarts and shares it across instances: sealed identity cache under `SNP_GET_DERIVED_KEY`, RA-TLS between instances, key distribution to attested joiners with the peer allow-list disclosed in the runtime manifest. |
 | [RFC-0010: Verkle SRS Provenance and the Token Store Envelope](docs/rfc/0010-srs-provenance-and-store-envelope.md) | Implemented | Replaces the compiled-in development SRS with one fetched from a pinned trusted source (the Ethereum KZG ceremony) and disclosed by digest in the runtime manifest, so verifiers check RFC-0003 proofs under the same SRS; then seals provider tokens at rest under an enclave-derived key. Two stacked stages. |
@@ -560,6 +576,7 @@ Design documents for the protocol and trust model:
 | [RFC-0012: State Continuity](docs/rfc/0012-state-continuity.md) | Implemented | Versioned compare-and-swap in the KV layer; one sync per account at a time across a deployment (lease), a per-account commitment sequence on the wire so forks and equivocation are visible, refusal of a store that went backwards, and quarantine of a cloned or restored instance. Three stacked stages. |
 | [RFC-0013: Hardware and Verifier Readiness](docs/rfc/0013-hardware-and-verifier-readiness.md) | Implemented | Fetches the SEV-SNP certificate chain from AMD's KDS when the host provisions none; a verifier registry file for trusted attesters, measurements, TCB floors and SRS digests; release-published launch measurements of a reference guest profile. Three stacked stages. |
 | [RFC-0014: Erasure and Key Rotation](docs/rfc/0014-erasure-and-key-rotation.md) | Implemented | Epoch keys for the consent store envelope with in-place re-wrap and epoch retirement, cascading erasure of a deleted consent's snapshots, tree states and sync heads, and a retention janitor for consents that can no longer produce data. Two stacked stages. |
+| [RFC-0016: Verifier Trust Conditions](docs/rfc/0016-verifier-trust-conditions.md) | Implemented | The conditions under which a verifier trusts an enclave signature: the deployment's jurisdiction and exclusively-trusted upstream CA disclosed in the manifest and checked by the production policy; devlab-signed release measurements; the AMD CRL verified and consulted, chip ids revocable by the verifier, and pinned local-profile signing keys. Three stacked stages. |
 | [RFC-0015: The Batch Seal](docs/rfc/0015-batch-seal.md) | Implemented (BDP side) | One enclave signature per settled batch: the `BatchSeal` aligned with the commitment (no duplicate identity, no private key on the wire), the committee's handle verified in the enclave under the key and hash-to-curve tag the fingerprint service delivers with each seal — nothing about the committee is configured — with that key disclosed on the wire and bound into the signature, the attester key as the organisation's credential. Three stacked stages. |
 | [RFC-0005: Orderable Cursor](docs/rfc/0005-orderable-cursor.md) | Draft (Partially Implemented) | Replaces opaque `type Cursor = String` with a structured cursor whose serialized form is lexicographically ordered by sync time (big-endian timestamp + sequence). Enables range-scanned GC for snapshot and commitment stores, `load_latest` for tree state, and domain-level HMAC integrity. Already implemented: cursor-keyed storage in `SyncCommitmentStore` and `SnapshotStore`, `NO_CURSOR` sentinel, TTL-based retention. Pending: structured `Cursor` type with big-endian encoding, `load_latest` / `gc` store methods, domain-level HMAC. |
 

@@ -30,6 +30,7 @@ chrono.workspace = true
 
 # Serialization
 hex.workspace = true
+base64 = "0.22"
 
 # Observability
 tracing.workspace = true

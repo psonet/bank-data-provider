@@ -43,7 +43,9 @@ message TcbComponent {
 //       || u32le(len) || credential_id
 //       || sealing_key_is_zero (1 byte)
 //       || u32le(n) || [u32le(len) || peer_measurement]*
-//       || srs_digest || fs_committee)
+//       || srs_digest || fs_committee
+//       || u32le(len) || jurisdiction
+//       || u32le(n) || [upstream_pin (32 bytes)]*)
 //
 // is bound into the enclave's IDENTITY report (AttestationReport.report_data),
 // so a verifier recomputes it and rejects a manifest that does not match.
@@ -94,6 +96,15 @@ message RuntimeManifest {
   // canonical form (schema 4, after srs_digest) so the schema does not
   // move; a non-zero value is a manifest a verifier refuses.
   bytes fs_committee = 11;
+  // The deployment's configured jurisdiction (RFC-0016): `US`, `GB`, `EU`,
+  // an ISO 3166-1 alpha-2 code, or `mock`. A verifier pairs it with
+  // bank_identifier_scheme. Part of the canonical form (schema 5).
+  string jurisdiction = 12;
+  // SHA-256 of each DER CA certificate the upstream HTTP client trusts
+  // exclusively (RFC-0016; `<provider>.upstream_ca_file`). Empty when the
+  // client trusts the platform root store. Sorted; part of the canonical
+  // form (schema 5).
+  repeated bytes upstream_pins = 13;
 }
 
 // The SRA's attester key certifying the enclave key (RFC-0008, design

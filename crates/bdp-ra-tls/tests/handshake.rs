@@ -30,6 +30,8 @@ fn manifest(env: &str) -> RuntimeManifest {
         peer_measurements: Vec::new(),
         srs_digest: [0u8; 32],
         fs_committee: [0u8; 32],
+        jurisdiction: String::new(),
+        upstream_pins: Vec::new(),
     }
 }
 
@@ -124,6 +126,8 @@ fn test_policy_rejections_on_local_evidence() {
 
     let mut production = permissive();
     production.attestation = AttestationPolicy::production(vec![], Default::default());
+    // Peers hold no CRL (RFC-0016).
+    production.attestation.require_revocation_check = false;
     match verify_peer_certificate(&identity.certificate, &production) {
         Err(RaTlsError::Policy(v)) => assert!(v.contains(&PolicyViolation::DebugEnabled)),
         other => panic!("a software enclave must fail a production policy: {other:?}"),
@@ -228,7 +232,11 @@ impl ReportSource for PkiSource {
 fn snp_policy(required_manifest: Option<&RuntimeManifest>) -> PeerPolicy {
     PeerPolicy {
         snp_roots: TestPki::get().roots(),
-        attestation: AttestationPolicy::production(vec![vec![0x4D; 48]], Default::default()),
+        attestation: {
+            let mut p = AttestationPolicy::production(vec![vec![0x4D; 48]], Default::default());
+            p.require_revocation_check = false;
+            p
+        },
         required_rm_digest: required_manifest.map(RuntimeManifest::digest),
         accept_local: false,
     }

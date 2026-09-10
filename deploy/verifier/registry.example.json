@@ -10,5 +10,16 @@
   ],
   "tcb_floors": { "bootloader": 3, "tee": 0, "snp": 21, "microcode": 209 },
   "srs_digests": [],
-  "binaries": []
+  "binaries": [],
+  "upstream_pins": {
+    "teller": [ "0000000000000000000000000000000000000000000000000000000000000000" ],
+    "plaid": [ "0000000000000000000000000000000000000000000000000000000000000000" ],
+    "yapily": [ "0000000000000000000000000000000000000000000000000000000000000000" ]
+  },
+  "revoked_chip_ids": [],
+  "amd_crls": [],
+  "local_attestation_keys": [],
+  "release_signers": [
+    { "public_key": "0000000000000000000000000000000000000000000000000000000000000000", "label": "replace with the devlab release signing key (cli release keygen); measurements then count only from fragments it signed" }
+  ]
 }

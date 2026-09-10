@@ -37,6 +37,8 @@ deployment on SEV-SNP hardware:
 
 - Anchoring policy on an L2 or signing it with `SK_policy` (design §9.2):
   the registry file here is the input such a mechanism would sign.
+  (RFC-0016 since signs the release fragments with the devlab key;
+  anchoring stays open.)
 - Reproducing the *container* image bit-for-bit: the SNP launch
   measurement covers the guest firmware, kernel, initrd and command line
   of the confidential VM, not the container layers inside it. This RFC
@@ -118,7 +120,13 @@ A JSON document a verifier reviews once and passes to every check:
 `bdp-sync-validator::registry::VerifierRegistry` loads it (`load`,
 `from_json`), merges several (`merge`: unions of lists, maxima of floors,
 `require_production` if any says so), and derives the existing policy
-objects: `attestation_policy()` and `source_policy()`. The CLI takes `--registry <file>` (repeatable);
+objects: `attestation_policy()` and `source_policy()`. RFC-0015 adds
+nothing here (the committee is disclosed per seal, not configured);
+RFC-0016 added
+`upstream_pins`, `release_signers` with per-document `signatures`
+(merging goes through `merge_all`, which counts measurements only from
+signed documents once a signer is listed), `amd_crls`, `revoked_chip_ids`
+and `local_attestation_keys`. The CLI takes `--registry <file>` (repeatable);
 flags still work and add to what the registry says. A release's published
 measurement file (Stage 3) is a registry fragment, so a verifier's policy
 for a new release is `--registry my-policy.json --registry
@@ -158,7 +166,10 @@ reference profile and attaches `attestation-registry-<version>.json` to
 the GitHub release, labelled with the version, vCPU count, CPU type and
 VMM, together with the SHA-256 of every release binary. A verifier that
 trusts the repository's releases can accept exactly those measurements; an
-operator launching the reference profile lands on one of them.
+operator launching the reference profile lands on one of them. Since
+RFC-0016 the fragment is signed by the devlab release key, so "trusts the
+repository's releases" is a key a verifier pins rather than a download it
+believes.
 
 What this does and does not prove: the launch digest covers the guest
 firmware, kernel, initrd and command line, so it pins *the confidential VM

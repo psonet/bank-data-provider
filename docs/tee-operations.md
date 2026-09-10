@@ -25,6 +25,7 @@ that applies now.
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
+| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the devlab key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
 | Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
 
 ---
@@ -163,18 +164,22 @@ cli --addr host:8080 transaction load --consent C --account A --start -7d --end 
 
 The `--- Verification ---` block prints one line per check: per-change
 signatures, manifest and source policy (including the `peer admission`
-list when the instance distributes its key), commitment signature,
-attestation (with the measurement read out of the verified document),
-registration, enclave key. The `--- Sync Commitment ---` block above it
+list when the instance distributes its key and the `upstream pins` line,
+section 10), commitment signature, attestation (with the measurement read
+out of the verified document; on SNP also the `Chip id` and `Revocation`
+lines, on the local profile the `Local key` line), registration, enclave
+key. The `--- Sync Commitment ---` block above it
 shows the roots, the account's commitment `Sequence` (section 8), the SRS
 the prover disclosed and, when it is the one the CLI loaded (`--srs`,
 section 7), whether every change's proof opens the root (the `PRF`
 column) and how many `ADDED` changes proved their key absent before.
 Pass `--after <sequence>:<root>` from the previous run to check
-`Continuity`, and `--registry <file>` (section 5.1) instead of repeating
-the policy flags. Add `--require-production` to turn all of it into a gate
-(exit code 1 on any rejection); against the mock provider that gate fails
-by design (`provider is mock`, `all-zero sealing key`, development SRS).
+`Continuity`, `--registry <file>` (section 5.1) instead of repeating the
+policy flags, and `--amd-crl <file>` (section 10) for a SEV-SNP stream.
+Add `--require-production` to turn all of it into a gate (exit code 1 on
+any rejection); against the mock provider that gate fails by design
+(`provider is mock`, `all-zero sealing key`, development SRS, no
+jurisdiction rule for `mock`, no upstream pinned).
 
 ---
 
@@ -330,6 +335,10 @@ operator launching the reference profile lands on one of its
 measurements, and `scripts/measure-release.sh` reproduces it from the
 same inputs. A deployment that uses another firmware, kernel or vCPU
 count computes its own with `cli tee measure --json` and publishes that.
+The release fragment is signed by the devlab release key (RFC-0016;
+section 10): a verifier that lists the key under `release_signers` counts
+measurements only from fragments it signed, so a self-computed fragment
+has to be signed by an accepted key too before it counts there.
 
 ## 3. Removing an instance from an enclave
 
@@ -497,12 +506,20 @@ Verification order, as the CLI does it and as a consumer should:
 2. **Attestation.** Local: `verify_local_attestation(report, version,
    enclave_pk, rm_digest)` checks the COSE signature, `pcrs[0]` against
    the claimed version, and that `user_data` is the identity binding.
-   SNP: `verify_snp_attestation(report, cert_chain, SnpRoots::amd(),
-   enclave_pk, rm_digest, policy)` pins the ARK to AMD's roots, verifies
-   VCEK → ASK → ARK and the report signature, checks the binding, and
-   applies the policy (accepted measurements, TCB floors, debug and
-   migration off). Both return the **measurement read from the verified
-   document**; never trust a measurement from anywhere else.
+   SNP: `verify_snp_attestation_with_crls(report, cert_chain,
+   SnpRoots::amd(), enclave_pk, rm_digest, policy, crls)` pins the ARK to
+   AMD's roots, verifies VCEK → ASK → ARK and the report signature, checks
+   the binding, and applies the policy (accepted measurements, TCB floors,
+   debug and migration off). The AMD CRL whose issuer is the chain's ARK
+   is verified under the ARK and consulted for the ASK and ARK serials,
+   and the chip id — taken from the VCEK's `hwID`, not from the report
+   (RFC-0016, section 10) — is checked against the verifier's
+   `revoked_chip_ids`; the production policy refuses a chain it could not
+   check, a masked or unbound chip id, and a VLEK-signed report. Pass
+   `&[]` for `crls` when the caller holds none. Both return the
+   **measurement read from the verified document**; never trust a
+   measurement from anywhere else. A local document's summary also names
+   the P-384 key that signed it, which `local_attestation_keys` pins.
 3. **Per-change signatures.** For each `TransactionChange`,
    `verify_change_signature(consent_id, account_id, ChangeFields {
    change_type, id_hash, content_hash, prev_proof, curr_proof },
@@ -536,7 +553,10 @@ Verification order, as the CLI does it and as a consumer should:
 6. **Source policy.** `SourcePolicy::production().evaluate(manifest)`:
    provider is not `mock`, release build, production host and environment
    for the provider, non-zero sealing key, not the development SRS
-   (`forbid_dev_srs`; `accepted_srs_digests` pins the SRS further).
+   (`forbid_dev_srs`; `accepted_srs_digests` pins the SRS further), a
+   committee pinned, the bank-identifier scheme fits the disclosed
+   `jurisdiction`, and the upstream pinned to a CA
+   (`accepted_upstream_pins` lists which, per provider; RFC-0016).
 7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
    for the account and require the next commitment to carry
    `sequence + 1` with that root as its `prev_commitment_root`
@@ -546,8 +566,10 @@ Verification order, as the CLI does it and as a consumer should:
    accept.
 
 Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
-be cached per `(enclave_public_key, rm_digest)`; steps 3, 4, 4b and 7 run
-per payload. The library is `bdp-sync-validator`; the C FFI exposes
+be cached per `(enclave_public_key, rm_digest)`, for as long as the CRL
+consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload.
+The measurements step 2 accepts should come from a release fragment the
+devlab key signed (section 10), not from a file someone handed you. The library is `bdp-sync-validator`; the C FFI exposes
 `bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
 `bdp_verify_proof` for non-Rust consumers.
 
@@ -570,7 +592,12 @@ document rather than a set of flags (RFC-0013):
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ],
-  "binaries":     [ { "name": "plaid-server", "sha256": "…" } ]
+  "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
+  "upstream_pins": { "teller": [ "4f8b…" ] },
+  "release_signers": [ { "public_key": "5f9c…", "label": "devlab release key" } ],
+  "amd_crls": [ "-----BEGIN X509 CRL-----…" ],
+  "revoked_chip_ids": [],
+  "local_attestation_keys": []
 }
 ```
 
@@ -582,6 +609,29 @@ document rather than a set of flags (RFC-0013):
 | `tcb_floors` | Minimum version per TCB component (`bootloader`, `tee`, `snp`, `microcode`). |
 | `srs_digests` | Which KZG SRS the proofs may be made under (section 7). |
 | `binaries` | Release binary digests; informational (section 2.4). |
+| `upstream_pins` | Per provider, the SHA-256 of the DER CA certificates a deployment may pin its upstream to (section 10). |
+| `release_signers` | Ed25519 keys whose signature a release fragment must carry for its measurements and binaries to count. |
+| `amd_crls` | AMD certificate revocation lists consulted under the chain's ARK (section 10). |
+| `revoked_chip_ids` | Chip ids this verifier no longer trusts (section 10). |
+| `local_attestation_keys` | Local-profile signing keys accepted (section 10). |
+
+
+`amd_crls`, `revoked_chip_ids` and `local_attestation_keys` are the
+revocation and trust-root inputs of section 10 (RFC-0016).
+
+`release_signers` (RFC-0016) names the Ed25519 keys whose signature a
+release fragment must carry: with any listed, `measurements` and
+`binaries` count only from a file one of those keys signed (its
+`signatures` field), and the CLI says which files it ignored and why.
+Anything else in an unsigned file (floors, attesters, pins) still merges.
+
+`upstream_pins` (RFC-0016) lists, per provider, the SHA-256 of the DER CA
+certificates a deployment may pin its upstream to; a provider absent from
+it may be pinned to anything, one present only to what is listed. The
+digests are the verifier's own — obtained from the provider's public
+chain, not from the deployment's manifest (section 10). The all-zero
+values in `registry.example.json` are placeholders: they parse, and they
+reject every production stream until they are replaced.
 
 There is nothing here about the deduplication committee. Since RFC-0015 a
 deployment configures none and every seal carries the committee key it was
@@ -1206,7 +1256,139 @@ yet: syncs complete without a settlement certificate`, and `seals` is
 empty. A batch whose claimed records span currencies is not sealed either
 (`claimed records span currencies; no total`) until conversion exists.
 
+## 10. What a verifier trusts (RFC-0016)
+
+A verifier trusts an enclave signature when the code is measured and
+published, the hardware chain reaches the vendor, and the configuration
+is the production one. The manifest carries what the measurement does not
+fix; RFC-0016 adds two fields to it (schema 5) so a production policy can
+check the configuration a deployment runs against.
+
+Schema 5 is a hard break, not an extension: the schema version is part of
+the canonical form, so a verifier from this stack rejects every
+deployment that still discloses schema 4 (`Unsupported manifest schema
+version 4 (verifier knows 5)`) and every stream from it fails. Upgrade
+the deployments first and the verifiers last.
+
+- **`jurisdiction`** — `teller.jurisdiction` (default `US`),
+  `yapily.jurisdiction` (default `GB`), Plaid's existing `jurisdiction`;
+  `mock` for the mock. The production policy has a table of which
+  bank-identifier schemes fit which jurisdiction (`US` → `aba`; `GB`, `EU`
+  and the EU codes → `dbc` or `bic`; `AU` → `aubsb`; …) and rejects a
+  pair outside it (`scheme 'dbc' does not fit jurisdiction 'US'`) or a
+  jurisdiction it has no rule for.
+- **Signed releases.** The release workflow signs
+  `attestation-registry-<version>.json` with the devlab release key
+  (`cli release sign`, seed from the `RELEASE_SIGNING_SEED` secret) over its
+  measurements and binaries; labels stay editable. `cli release verify
+  --registry <file> --signer <key>` checks a fragment; a fragment whose
+  signature does not verify is refused outright, wherever it is passed.
+  List the key under `release_signers` in your policy file and a
+  measurement counts only when a signed fragment carries it, whether it
+  came from a release page or from someone's `cli tee measure --json`.
+  Generate a key with `cli release keygen --out release.seed`; the public
+  key it prints is what verifiers pin, from a channel they trust.
+- **`upstream_pins`** — set `<provider>.upstream_ca_file` to a PEM bundle
+  of the CA certificate(s) the provider's API is served under. The HTTP
+  client then trusts **only** those certificates for the upstream (the
+  platform root store is off), and the manifest discloses their SHA-256
+  digests. The boot log prints `Upstream CA pinned (RFC-0016) pins=1
+  jurisdiction=US`, or a warning that the platform store is in use. The
+  production policy rejects an unpinned upstream (`upstream client trusts
+  the platform root store`) and, when the registry lists `upstream_pins`
+  for the provider, any pin outside that list. Because the measurement
+  covers the client, a binary that does not enforce the pins cannot claim
+  them.
+
+Both change `rm_digest`, so setting or rotating them means re-signing the
+registration (section 4.2). The CLI prints them on the `Manifest:` line
+and the `upstream pins:` line under it.
+
+**Where a verifier gets the pins.** Not from the deployment it is
+verifying: a pin read off that deployment's own manifest says only that
+it pinned whatever it pinned, which is the thing in question. The pin is
+the verifier's statement about the public CA that fronts the provider's
+API — `api.teller.io`, `production.plaid.com`, `api.yapily.com`. Check
+the provider's current certificate chain from an independent client
+(`openssl s_client -showcerts -connect api.teller.io:443 </dev/null`,
+likewise for the others), pin the root of that chain, and add its
+announced successor while a CA rotation is in flight. The digest is over
+the DER: `openssl x509 -in ca.pem -outform DER | sha256sum`. Pin the CA
+the provider publishes, not an intermediate that rotates on its own
+schedule.
+
+**A CA rotation is a fleet-wide event.** The day a provider begins
+serving under a new root, every pinned deployment fails closed at once —
+its HTTP client refuses the upstream, because that is what pinning is
+for — and the fix changes the manifest, `rm_digest` and the registration
+together with `upstream_ca_file`. Treat it as a release: put the
+successor CA in the bundle *before* the provider switches, re-sign the
+registration, let verifiers list both digests, then drop the retired one.
+
+`deploy/verifier/registry.example.json` ships one all-zero placeholder
+pin per provider to show the shape; a registry that keeps the
+placeholders rejects every production stream (`upstream pin … is not in
+the verifier registry`), which is the intended failure until an operator
+puts real digests there.
+
+- **Chain revocation.** AMD publishes, per product, a CRL signed by the
+  ARK that lists revoked ASK and ARK certificates
+  (`https://kdsintf.amd.com/vcek/v1/<product>/crl`, DER). Keep it in the
+  registry (`amd_crls`, PEM or base64 DER) or pass `--amd-crl <file>`. The
+  CLI verifies the CRL that names the chain's ARK under the ARK's key,
+  consults it for the ASK and ARK serials, and prints `Revocation: CRL by
+  the chain's ARK consulted ✓`, adding `past its next update: refresh it`
+  when the list is stale. The production policy rejects a chain it could
+  not check (`no revocation list for the chain's root was available`),
+  any policy rejects a revoked certificate, and a CRL that names the ARK
+  but does not verify makes the stream fail rather than pass. The list is
+  matched by issuer, so a CRL for another product line — a Milan list
+  handed to a verifier of Genoa reports — names no ARK in the chain, is
+  silently not consulted, and leaves the chain unchecked: under the
+  production policy that is a refusal (`no revocation list for the
+  chain's root was available`), so keep one CRL per product you verify.
+  Refresh the list on the cadence AMD states in `nextUpdate`.
+- **Chip revocation.** The CLI prints the `Chip id:` line; an
+  organisation that stops trusting a machine lists it under
+  `revoked_chip_ids` and its reports are rejected (`chip … is revoked by
+  this verifier`), whatever AMD says. The id is taken from the **VCEK's
+  `hwID` extension**, not from the report: a host that sets
+  `MASK_CHIP_ID` makes the firmware write zeros into `CHIP_ID` in every
+  report of that platform, and the host is the party a revocation names.
+  So the verifier also refuses, whenever `revoked_chip_ids` is non-empty
+  or the policy is the production one:
+  - an all-zero report id (`the host hid its chip id in the report
+    (MASK_CHIP_ID)`), even when the certificate's `hwID` names the chip
+    and the revocation list was matched against it;
+  - a certificate with no `hwID` to bind the report to (`carries no hwID
+    extension`);
+  - and, under any policy, a report whose `CHIP_ID` and whose
+    certificate's `hwID` name different chips.
+
+  The `Chip id:` line says which of the two it printed. On a host you
+  control, leave `MASK_CHIP_ID` clear; a masked platform can only be
+  verified by a permissive policy with no chip revocation list, which is
+  a development setting.
+- **VLEK-signed reports are refused under production.** `KEY_INFO` says
+  which key signed a report: the chip-unique VCEK (0) or the per-provider
+  VLEK (1). Only the VCEK is in scope for this stack. A VLEK chain does
+  verify — its ASVK is signed by the same AMD ARK — but the key is issued
+  per provider, not per chip, and its certificate carries no `hwID`, so
+  the report names no machine and `revoked_chip_ids` has nothing to match;
+  the production policy therefore rejects it (`this verifier supports the
+  VCEK only`). A cloud image that attests with a VLEK cannot be verified
+  here; use a host that serves the VCEK chain.
+- **Trusted development roots.** A local-profile stream prints
+  `Local key:`, the P-384 key that signed the document. With
+  `local_attestation_keys` empty any key is accepted (the development
+  setting, marked as such in the output); with keys listed, a document
+  under any other key is rejected. This makes a local deployment's
+  statement attributable to a party the verifier chose, but not a
+  hardware statement: `--require-production` still rejects the local
+  profile.
+
 ## Known gaps to plan around
+
 
 - **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
   table in the extended report are covered by the KDS fallback
@@ -1239,9 +1421,10 @@ empty. A batch whose claimed records span currencies is not sealed either
   detectable only by consumers that kept the last `(sequence, root)`.
   Reconciliation against an external finalized state waits for the
   settlement path (design §7.6).
-- **No revocation and no L2** (sections 3 and 4); the runtime registration
-  endpoint is a convenience now that the SNP key is stable, not a
-  prerequisite.
+- **No L2** (sections 3 and 4); revocation of an enclave's registration
+  waits for it, while revocation of the hardware chain and of a chip id is
+  the verifier's (section 10). The runtime registration endpoint is a
+  convenience now that the SNP key is stable, not a prerequisite.
 - **Whole-cohort restart of an SNP deployment** whose members all lost
   their caches (for example a simultaneous host migration) is a re-genesis
   that must be re-registered; stagger such operations.
@@ -1302,6 +1485,11 @@ consent {
   }
 }
 
+teller {                                       # likewise plaid { … } / yapily { … }
+  jurisdiction     = "US"                      # RFC-0016: disclosed in the manifest; must fit bank_identifier_scheme
+  upstream_ca_file = "/etc/bdp/teller-ca.pem"  # RFC-0016: the only CA(s) trusted for the upstream; digests disclosed
+}
+
 fingerprint {                                  # RFC-0015: no committee is configured — it is
                                                # disclosed with each seal (section 9.1)
   attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential; address must be `attester`
@@ -1337,6 +1525,7 @@ commitment {
 | Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Batch sealing | `batch sealing: waiting for the committee to serve seals (RFC-0015) attester=…` |
+| Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
 | Quarantined | `… QUARANTINED …` (clone, lost record, or store unreachable 10 times) |

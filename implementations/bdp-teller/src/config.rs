@@ -92,6 +92,21 @@ pub struct TellerConfig {
     #[serde(default = "default_environment")]
     pub environment: String,
 
+    /// Deployment jurisdiction disclosed in the runtime manifest
+    /// (RFC-0016). Teller serves US institutions, so the default is `US`;
+    /// a verifier's production policy pairs it with
+    /// `bank_identifier_scheme` (`US` fits `aba`).
+    #[serde(default = "default_jurisdiction")]
+    pub jurisdiction: String,
+
+    /// PEM bundle of the CA certificate(s) the Teller API is reached
+    /// through (RFC-0016). When set, the HTTP client trusts **only** these
+    /// certificates for the upstream and the manifest discloses their
+    /// digests as `upstream_pins`; a verifier's production policy requires
+    /// it. Unset means the platform root store.
+    #[serde(default)]
+    pub upstream_ca_file: Option<String>,
+
     /// Teller products requested at Connect enrollment. `verify` grants
     /// account/routing numbers via `/accounts/{id}/details`, which the
     /// per-account bank identifiers require — without it every account is
@@ -182,6 +197,9 @@ impl TellerConfig {
         if self.connect_base_url.is_empty() {
             anyhow::bail!("teller.connect_base_url must be set");
         }
+        if self.jurisdiction.is_empty() {
+            anyhow::bail!("teller.jurisdiction must be set (e.g. \"US\")");
+        }
         let is_sandbox = self.environment == "sandbox";
         // mTLS is mandatory in development and production.
         if !is_sandbox && (self.cert_pem_path.is_none() || self.key_pem_path.is_none()) {
@@ -241,6 +259,18 @@ impl TellerConfig {
     /// Read and concatenate the client certificate and key into a single PEM
     /// blob suitable for `reqwest::Identity::from_pem`. Returns `None` when no
     /// certificate is configured (sandbox).
+    /// Read `upstream_ca_file`, if configured.
+    pub fn load_upstream_ca_pem(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        self.upstream_ca_file
+            .as_ref()
+            .map(|path| {
+                std::fs::read(path).map_err(|e| {
+                    anyhow::anyhow!("failed to read teller.upstream_ca_file '{path}': {e}")
+                })
+            })
+            .transpose()
+    }
+
     pub fn load_client_cert_pem(&self) -> anyhow::Result<Option<Vec<u8>>> {
         match (&self.cert_pem_path, &self.key_pem_path) {
             (Some(cert_path), Some(key_path)) => {
@@ -439,6 +469,10 @@ fn default_api_base_url() -> String {
 /// required unless the operator explicitly opts into `environment = "sandbox"`.
 fn default_environment() -> String {
     "production".to_string()
+}
+
+fn default_jurisdiction() -> String {
+    "US".to_string()
 }
 
 fn default_products() -> Vec<String> {

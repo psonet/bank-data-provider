@@ -47,13 +47,13 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    check_srs_digest, compute_content_hash, compute_id_hash, decode_committee_key,
+    check_srs_digest, compute_content_hash, compute_id_hash, crl_der, decode_committee_key,
     install_srs_from_spec, is_dev_srs, manifest_digest, verify_change_proof,
     verify_change_signature, verify_commitment_signature, verify_local_attestation,
-    verify_registration, verify_settlement_signature, verify_snp_attestation, AttestationPolicy,
-    ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
-    ProofVerificationError, RegistrationFields, SettlementFields, SnpRoots, SourcePolicy,
-    SrsFormat, SrsSpec, VerifierRegistry,
+    verify_registration, verify_settlement_signature, verify_snp_attestation_with_crls,
+    AttestationPolicy, ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
+    ProofVerificationError, RegistrationFields, RevocationFacts, SettlementFields, SnpRoots,
+    SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -95,6 +95,51 @@ enum Command {
     Tee {
         #[command(subcommand)]
         action: TeeAction,
+    },
+    /// Devlab release signing of verifier-registry fragments (RFC-0016)
+    Release {
+        #[command(subcommand)]
+        action: ReleaseAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseAction {
+    /// Generate a release signing key. Writes the 32-byte Ed25519 seed as
+    /// hex to `--out`; prints the public key verifiers list under
+    /// `release_signers`.
+    Keygen {
+        #[arg(long)]
+        out: String,
+    },
+    /// Sign a registry fragment's measurements and binaries. Appends to
+    /// its `signatures`; other fields are left as they are.
+    Sign {
+        /// The fragment to sign (e.g. attestation-registry-<version>.json).
+        #[arg(long, value_name = "FILE")]
+        registry: String,
+        /// Seed file written by `release keygen`.
+        #[arg(long, value_name = "FILE", conflicts_with = "key_env")]
+        key: Option<String>,
+        /// Name of an environment variable holding the hex seed (for CI,
+        /// where the secret should not touch the disk).
+        #[arg(long = "key-env", value_name = "VAR")]
+        key_env: Option<String>,
+        /// Label recorded with the signature.
+        #[arg(long, value_name = "TEXT", default_value = "")]
+        label: String,
+        /// Where to write the signed fragment. Default: in place.
+        #[arg(long, value_name = "FILE")]
+        out: Option<String>,
+    },
+    /// Check a fragment's signatures; with `--signer`, require one of them
+    /// to be by that key.
+    Verify {
+        #[arg(long, value_name = "FILE")]
+        registry: String,
+        /// Accepted signer public key, hex (repeatable).
+        #[arg(long, value_name = "HEX")]
+        signer: Vec<String>,
     },
 }
 
@@ -321,6 +366,12 @@ enum TransactionAction {
         /// require_production. The flags above add to it.
         #[arg(long = "registry", value_name = "FILE")]
         registry: Vec<String>,
+        /// AMD certificate revocation list, PEM or DER (RFC-0016;
+        /// repeatable; the registry's `amd_crls` add to it). The one issued
+        /// by the chain's ARK is verified and consulted; the production
+        /// policy rejects a chain it cannot check.
+        #[arg(long = "amd-crl", value_name = "FILE")]
+        amd_crl: Vec<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -368,22 +419,143 @@ enum TransactionAction {
         /// Verifier registry file (RFC-0013; repeatable, merged).
         #[arg(long = "registry", value_name = "FILE")]
         registry: Vec<String>,
+        /// AMD certificate revocation list, PEM or DER (RFC-0016; repeatable).
+        #[arg(long = "amd-crl", value_name = "FILE")]
+        amd_crl: Vec<String>,
     },
 }
 
-/// Load and merge `--registry` files.
+/// Load and merge `--registry` files under the release-signer rule
+/// (RFC-0016): when any file lists `release_signers`, measurements and
+/// binaries count only from files one of those keys signed.
 fn load_registries(paths: &[String]) -> VerifierRegistry {
-    let mut merged = VerifierRegistry::default();
-    for path in paths {
-        match VerifierRegistry::load(path) {
-            Ok(r) => merged.merge(r),
-            Err(e) => {
+    let docs = paths
+        .iter()
+        .map(|path| {
+            VerifierRegistry::load(path).unwrap_or_else(|e| {
                 eprintln!("--registry {path}: {e}");
                 std::process::exit(2);
+            })
+        })
+        .collect();
+    let merged = VerifierRegistry::merge_all(docs).unwrap_or_else(|e| {
+        eprintln!("--registry: {e}");
+        std::process::exit(2);
+    });
+    for ignored in &merged.ignored {
+        eprintln!(
+            "--registry {}: {} measurement(s) and {} binar{} ignored: {}",
+            paths[ignored.index],
+            ignored.measurements,
+            ignored.binaries,
+            if ignored.binaries == 1 { "y" } else { "ies" },
+            ignored.reason
+        );
+    }
+    merged.registry
+}
+
+fn handle_release(action: ReleaseAction) {
+    use ed25519_dalek::SigningKey;
+    use zeroize::Zeroize as _;
+
+    fn load_signing_key(key: Option<String>, key_env: Option<String>) -> SigningKey {
+        let mut seed_hex = match (key, key_env) {
+            (Some(path), _) => std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(1);
+            }),
+            (None, Some(var)) => std::env::var(&var).unwrap_or_else(|_| {
+                eprintln!("environment variable {var} is not set");
+                std::process::exit(1);
+            }),
+            (None, None) => {
+                eprintln!("pass --key <file> or --key-env <VAR>");
+                std::process::exit(2);
+            }
+        };
+        let mut seed = decode_hex32("release signing seed", &seed_hex);
+        let signing_key = SigningKey::from_bytes(&seed);
+        // The release identity lives no longer in this process than
+        // building the key takes.
+        seed.zeroize();
+        seed_hex.zeroize();
+        signing_key
+    }
+
+    match action {
+        ReleaseAction::Keygen { out } => {
+            let key = SigningKey::generate(&mut rand_core::OsRng);
+            if let Err(e) = std::fs::write(&out, hex::encode(key.to_bytes())) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!("Release signing seed written to {out} (secret)");
+            eprintln!(
+                "  Public key: {}  (verifiers list it under release_signers)",
+                hex::encode(key.verifying_key().as_bytes())
+            );
+        }
+        ReleaseAction::Sign {
+            registry,
+            key,
+            key_env,
+            label,
+            out,
+        } => {
+            let signing_key = load_signing_key(key, key_env);
+            let mut fragment = VerifierRegistry::load(&registry).unwrap_or_else(|e| {
+                eprintln!("{registry}: {e}");
+                std::process::exit(2);
+            });
+            if let Err(e) = fragment.sign_release(&signing_key, &label) {
+                eprintln!("{registry}: {e}");
+                std::process::exit(2);
+            }
+            let out = out.unwrap_or(registry);
+            if let Err(e) = std::fs::write(&out, fragment.to_json()) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!(
+                "Signed {} measurement(s) and {} binar{} in {out} as {}",
+                fragment.measurements.len(),
+                fragment.binaries.len(),
+                if fragment.binaries.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                hex::encode(signing_key.verifying_key().as_bytes())
+            );
+        }
+        ReleaseAction::Verify { registry, signer } => {
+            // `load` already refuses a signature that does not verify.
+            let fragment = VerifierRegistry::load(&registry).unwrap_or_else(|e| {
+                eprintln!("{registry}: {e}");
+                std::process::exit(2);
+            });
+            let signers = fragment
+                .verified_release_signers()
+                .expect("validated on load");
+            if signers.is_empty() {
+                eprintln!("{registry}: unsigned");
+                std::process::exit(1);
+            }
+            for s in &signers {
+                eprintln!(
+                    "{registry}: signature by {} verified \u{2713}",
+                    hex::encode(s)
+                );
+            }
+            let accepted: Vec<[u8; 32]> =
+                signer.iter().map(|s| decode_hex32("--signer", s)).collect();
+            if !accepted.is_empty() && !signers.iter().any(|s| accepted.contains(s)) {
+                eprintln!("{registry}: signed, but by none of the --signer keys");
+                std::process::exit(1);
             }
         }
     }
-    merged
 }
 
 /// Parse `--after <sequence>:<root hex>` into the last accepted head.
@@ -507,15 +679,23 @@ fn attestation_policy(
         let entry = floor.entry(name.to_string()).or_insert(0);
         *entry = (*entry).max(ver);
     }
-    if require_production {
-        Ok(AttestationPolicy::production(measurements, floor))
+    let mut policy = if require_production {
+        AttestationPolicy::production(measurements, floor)
     } else {
-        Ok(AttestationPolicy {
+        AttestationPolicy {
             accepted_measurements: measurements,
             tcb_floor: floor,
             ..AttestationPolicy::permissive()
-        })
-    }
+        }
+    };
+    // RFC-0016: the verifier's own revocations and trusted local keys.
+    policy.revoked_chip_ids = registry
+        .revoked_chip_id_bytes()
+        .map_err(|e| e.to_string())?;
+    policy.local_attestation_keys = registry
+        .local_attestation_key_bytes()
+        .map_err(|e| e.to_string())?;
+    Ok(policy)
 }
 
 #[derive(Clone, ValueEnum)]
@@ -551,6 +731,7 @@ async fn main() {
         Command::Transaction { action } => handle_transaction(cli.addr, action).await,
         Command::Attester { action } => handle_attester(action),
         Command::Tee { action } => handle_tee(action),
+        Command::Release { action } => handle_release(action),
     }
 }
 
@@ -664,6 +845,27 @@ fn handle_tee(action: TeeAction) {
             }
         }
     }
+}
+
+/// The disclosed manifest's `upstream_pins` as SHA-256 digests.
+///
+/// A pin of any other length is not a digest this verifier can compare,
+/// and silently dropping it would surface later as an unexplained
+/// manifest digest mismatch: name the entry and stop.
+fn disclosed_upstream_pins<B: AsRef<[u8]>>(pins: &[B]) -> Vec<[u8; 32]> {
+    pins.iter()
+        .enumerate()
+        .map(|(index, pin)| {
+            let pin = pin.as_ref();
+            pin.try_into().unwrap_or_else(|_| {
+                eprintln!(
+                    "runtime manifest: upstream_pins[{index}] is {} bytes, expected a 32-byte SHA-256 digest",
+                    pin.len()
+                );
+                std::process::exit(2);
+            })
+        })
+        .collect()
 }
 
 fn decode_hex32(what: &str, text: &str) -> [u8; 32] {
@@ -1076,6 +1278,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         srs,
         after_head,
         registry,
+        amd_crl,
     ) = match action {
         TransactionAction::Load {
             consent,
@@ -1090,6 +1293,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_sha256,
             after,
             registry,
+            amd_crl,
         } => (
             consent,
             account,
@@ -1105,6 +1309,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after_or_exit(after),
             load_registries(&registry),
+            amd_crl,
         ),
         TransactionAction::Continue {
             consent,
@@ -1119,6 +1324,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_sha256,
             after,
             registry,
+            amd_crl,
         } => (
             consent,
             account,
@@ -1130,8 +1336,23 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after_or_exit(after),
             load_registries(&registry),
+            amd_crl,
         ),
     };
+    // RFC-0016: revocation lists from the registry and the flags.
+    let mut amd_crls = registry
+        .amd_crl_bytes()
+        .expect("registry validated on load");
+    for path in &amd_crl {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| {
+            eprintln!("--amd-crl {path}: {e}");
+            std::process::exit(2);
+        });
+        amd_crls.push(crl_der(&bytes).unwrap_or_else(|e| {
+            eprintln!("--amd-crl {path}: {e}");
+            std::process::exit(2);
+        }));
+    }
     // RFC-0013: the registry is the base; the flags add to it.
     let require_production = require_production || registry.require_production;
     if !registry.measurements.is_empty()
@@ -1253,6 +1474,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         peer_measurements: Vec<Vec<u8>>,
         srs_digest: [u8; 32],
         fs_committee: [u8; 32],
+        jurisdiction: String,
+        upstream_pins: Vec<[u8; 32]>,
     }
     impl DisclosedManifest {
         fn fields(&self) -> ManifestFields<'_> {
@@ -1268,6 +1491,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 peer_measurements: &self.peer_measurements,
                 srs_digest: &self.srs_digest,
                 fs_committee: &self.fs_committee,
+                jurisdiction: &self.jurisdiction,
+                upstream_pins: &self.upstream_pins,
             }
         }
     }
@@ -1548,6 +1773,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                     .as_ref()
                                     .try_into()
                                     .unwrap_or([0u8; 32]),
+                                jurisdiction: m.jurisdiction.to_string(),
+                                upstream_pins: disclosed_upstream_pins(&m.upstream_pins),
                             });
 
                     // Extract attestation fields.
@@ -1828,7 +2055,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         let rm_digest: Option<[u8; 32]> = if let Some(m) = &runtime_manifest {
             let fields = m.fields();
             eprintln!(
-                "  Manifest:       provider={} build={} base_url={} env={} scheme={} credential={} zero_key={}",
+                "  Manifest:       provider={} build={} base_url={} env={} jurisdiction={} scheme={} credential={} zero_key={}",
                 m.provider,
                 m.build_profile,
                 if m.effective_base_url.is_empty() {
@@ -1837,6 +2064,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     &m.effective_base_url
                 },
                 m.provider_environment,
+                if m.jurisdiction.is_empty() {
+                    "-"
+                } else {
+                    &m.jurisdiction
+                },
                 m.bank_identifier_scheme,
                 if m.credential_id.is_empty() {
                     "-"
@@ -1855,6 +2087,18 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         .join(", ")
                 );
             }
+            eprintln!(
+                "    upstream pins:  {}",
+                if m.upstream_pins.is_empty() {
+                    "none (platform root store)".to_string()
+                } else {
+                    m.upstream_pins
+                        .iter()
+                        .map(hex::encode)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
             let mut source_policy = if require_production {
                 SourcePolicy::production()
             } else {
@@ -1862,6 +2106,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             };
             source_policy.accepted_srs_digests = registry
                 .srs_digest_bytes()
+                .expect("registry validated on load");
+            source_policy.accepted_upstream_pins = registry
+                .upstream_pin_bytes()
                 .expect("registry validated on load");
             match source_policy.evaluate(&fields) {
                 Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),
@@ -1935,6 +2182,24 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             "  Measurement:    {enclave_label}@{version} {}",
                             hex::encode(&summary.measurement)
                         );
+                        // RFC-0016: whose statement this is. A listed set of
+                        // keys turns "some holder of a sealing key" into a
+                        // party the verifier chose to trust.
+                        eprintln!(
+                            "  Local key:      {}{}",
+                            hex::encode(&summary.signing_key),
+                            if policy.local_attestation_keys.is_empty() {
+                                " (any key accepted; list local_attestation_keys to pin)"
+                            } else if policy.accepts_local_key(&summary.signing_key) {
+                                " (listed in local_attestation_keys \u{2713})"
+                            } else {
+                                ""
+                            }
+                        );
+                        if !policy.accepts_local_key(&summary.signing_key) {
+                            eprintln!("  Policy:         REJECTED \u{2717} local signing key is not in local_attestation_keys");
+                            source_policy_failed = true;
+                        }
                         // The Local profile has no hardware policy bits; only
                         // the measurement rule applies.
                         if !policy.accepted_measurements.is_empty()
@@ -1958,13 +2223,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
             } else if platform == ProtoTeePlatform::TEE_PLATFORM_AMD_SEV_SNP {
                 let roots = SnpRoots::amd().expect("AMD root certificates ship with the verifier");
-                match verify_snp_attestation(
+                match verify_snp_attestation_with_crls(
                     report_bytes,
                     &attestation_cert_chain,
                     &roots,
                     &pk,
                     rm,
                     &policy,
+                    &amd_crls,
                 ) {
                     Ok(summary) => {
                         attestation_ok = true;
@@ -1985,6 +2251,41 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             .map(|(n, v)| format!("{n}={v}"))
                             .collect();
                         eprintln!("  Reported TCB:   {}", tcb.join(" "));
+                        // The chip id AMD certified (the VCEK's hwID) is the
+                        // one revocation is judged on; the report's own field
+                        // is zero when the host set MASK_CHIP_ID (RFC-0016).
+                        match summary.cert_chip_id {
+                            Some(hw_id) if hw_id == summary.chip_id => eprintln!(
+                                "  Chip id:        {} (VCEK hwID \u{2713})",
+                                hex::encode(hw_id)
+                            ),
+                            Some(hw_id) => eprintln!(
+                                "  Chip id:        {} (VCEK hwID; the report says {})",
+                                hex::encode(hw_id),
+                                hex::encode(summary.chip_id)
+                            ),
+                            None => eprintln!(
+                                "  Chip id:        {} (report only: the certificate carries no hwID)",
+                                hex::encode(summary.chip_id)
+                            ),
+                        }
+                        match &summary.revocation {
+                            RevocationFacts::Checked => {
+                                let stale = summary
+                                    .crl_next_update
+                                    .is_some_and(|t| t < std::time::SystemTime::now());
+                                eprintln!(
+                                    "  Revocation:     CRL by the chain's ARK consulted \u{2713}{}",
+                                    if stale { " (past its next update: refresh it)" } else { "" }
+                                );
+                            }
+                            RevocationFacts::NotChecked => eprintln!(
+                                "  Revocation:     not checked (no CRL for the chain's ARK; pass --amd-crl)"
+                            ),
+                            RevocationFacts::Revoked { .. } => {
+                                unreachable!("a revoked chain fails the policy above")
+                            }
+                        }
                         verified_measurement = Some(summary.measurement);
                     }
                     Err(e) => {

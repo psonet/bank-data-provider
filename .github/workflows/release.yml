@@ -159,6 +159,27 @@ jobs:
             --out "attestation-registry-${version}.json"
           cat "attestation-registry-${version}.json"
 
+      # RFC-0016 stage 2: the devlab release key signs the fragment's
+      # measurements and binaries. Verifiers that list the key under
+      # `release_signers` count measurements only from signed fragments.
+      # The seed never touches the disk: the CLI reads it from the
+      # environment. Skipped, with a notice, when the secret is not set.
+      - name: Sign the registry fragment with the devlab release key
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+          RELEASE_SIGNING_SEED: ${{ secrets.RELEASE_SIGNING_SEED }}
+        run: |
+          version="${TAG#v}"
+          if [ -z "${RELEASE_SIGNING_SEED:-}" ]; then
+            echo "::warning::RELEASE_SIGNING_SEED is not set; attestation-registry-${version}.json is published unsigned"
+            exit 0
+          fi
+          target/release/cli release sign \
+            --registry "attestation-registry-${version}.json" \
+            --key-env RELEASE_SIGNING_SEED \
+            --label "devlab release ${version}"
+          target/release/cli release verify --registry "attestation-registry-${version}.json"
+
       - name: Upload registry fragment
         uses: actions/upload-artifact@v4
         with:
@@ -202,7 +223,9 @@ jobs:
             echo "\`attestation-registry-${version}.json\` lists the SEV-SNP launch measurements of the"
             echo "reference guest profile (\`deploy/snp/reference-guest.json\`) and the SHA-256 of every"
             echo "release binary. Verifiers pass it to \`cli transaction load --registry\` next to their"
-            echo "own policy (RFC-0013)."
+            echo "own policy (RFC-0013). It is signed by the devlab release key when one is configured;"
+            echo "check it with \`cli release verify --registry attestation-registry-${version}.json --signer <key>\`"
+            echo "and list the key under \`release_signers\` so only signed measurements count (RFC-0016)."
           } > body.md
           cat body.md
 
