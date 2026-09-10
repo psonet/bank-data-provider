@@ -373,6 +373,11 @@ On Kata (`kata-qemu-snp`) and similar guests, a volume inside the guest
 is a tmpfs copy, so `identity_cache_path` does not survive pod
 recreation; every recreated pod starts as a joiner and `peers` is what
 keeps the identity. The cache is a convenience there, not the source.
+Kata sizes the guest from the pod's CPU and memory limits (plus the
+runtime class default, one vCPU and 2 GiB); with no limits the enclave
+runs on one core and the batch prover cannot parallelise. Set
+`resources.limits.cpu` to the size you want (section 2.4) and pin the
+resulting measurement, since the vCPU count is part of it.
 The launch measurement is the Kata guest's, not a release-profile one,
 so record it from the boot log and pin it (`--accept-measurement`, the
 registration's measurement set); the released fragment cannot certify it.
@@ -459,12 +464,38 @@ only when the crate version does.
 Each release publishes `attestation-registry-<version>.json` (RFC-0013): the
 launch measurements of the **reference guest profile** in
 `deploy/snp/reference-guest.json` (Ubuntu's `/usr/share/ovmf/OVMF.amdsev.fd`, `qemu`,
-`guest_features = 0x1`, the listed vCPU counts and CPU types; the label
-of every entry names the version, the profile entry, the guest features
-and the SHA-256 of the OVMF that was measured; the profile also records
-the `ovmf` package build and the archive URL so the OVMF can be fetched
-after Ubuntu drops the build)
-and the SHA-256 of every release binary. It is a verifier-registry
+`guest_features = 0x1`, one entry per **guest size** and CPU model; the
+label of every entry names the version, the size, its vCPU count, the CPU
+model, the guest features and the SHA-256 of the OVMF that was measured;
+the profile also records the `ovmf` package build and the archive URL so
+the OVMF can be fetched after Ubuntu drops the build)
+and the SHA-256 of every release binary.
+
+The sizes, published for `EPYC-Milan` and `EPYC-Genoa` each:
+
+| Size | vCPUs | Memory | Launch with |
+|---|---|---|---|
+| `xsmall` | 1 | 2 GiB | `-smp 1 -m 2G` |
+| `small` | 2 | 4 GiB | `-smp 2 -m 4G` |
+| `large` | 4 | 8 GiB | `-smp 4 -m 8G` |
+| `xlarge` | 8 | 16 GiB | `-smp 8 -m 16G` |
+| `xxlarge` | 16 | 32 GiB | `-smp 16 -m 32G` |
+
+The vCPU count is part of the launch digest (the PSP measures one VMSA
+per vCPU), so a guest lands on a size's measurement only with exactly
+that many vCPUs. The memory is **not** measured: it is what the size is
+documented and sized for (the prover runs one proof per vCPU and holds
+the SRS and the account's tree), and a guest may run with more or less
+and still land on the row. Proving is CPU-bound and scales with vCPUs,
+so pick the size by the batch sizes the deployment syncs, and remember
+that changing a running deployment's size changes its measurement: pin
+the new one, add it to the registration's measurement set, re-sign.
+
+A **Kata** guest (`kata-qemu-snp`) is a different profile — Kata's own
+firmware, kernel, initrd and command line — so its measurements are not
+in the fragment; pin them from the boot log (section 2.2). Its vCPU
+count is the runtime class default (one) plus the pod's CPU limit, so a
+pod with no `resources.limits.cpu` proves on one core. It is a verifier-registry
 fragment (section 5.1): a verifier passes it next to its own policy, an
 operator launching the reference profile lands on one of its
 measurements, and `scripts/measure-release.sh` reproduces it from the
@@ -1557,7 +1588,8 @@ What to do with them in practice:
 
 Nothing about the deduplication committee. There is no committee key, id
 or hash-to-curve tag in the configuration and no pin in the runtime
-manifest (`fs_committee` is reserved zero since RFC-0015): the fingerprint
+manifest (`fs_committee` was reserved zero from RFC-0015 and dropped in
+manifest schema 6): the fingerprint
 service returns the group key and the tag with every seal it signs, the
 enclave verifies the handle under exactly those, and the seal discloses
 both. A committee key rotation therefore touches no BDP configuration, no
@@ -1726,11 +1758,11 @@ is the production one. The manifest carries what the measurement does not
 fix; RFC-0016 adds two fields to it (schema 5) so a production policy can
 check the configuration a deployment runs against.
 
-Schema 5 is a hard break, not an extension: the schema version is part of
-the canonical form, so a verifier from this stack rejects every
-deployment that still discloses schema 4 (`Unsupported manifest schema
-version 4 (verifier knows 5)`) and every stream from it fails. Upgrade
-the deployments first and the verifiers last.
+A schema bump is a hard break, not an extension: the schema version is
+part of the canonical form, so a verifier from this stack rejects every
+deployment that still discloses an older schema (`Unsupported manifest
+schema version 5 (verifier knows 6)`) and every stream from it fails.
+Upgrade the deployments first and the verifiers last.
 
 - **`jurisdiction`** — `teller.jurisdiction` (default `US`),
   `yapily.jurisdiction` (default `GB`), Plaid's existing `jurisdiction`;

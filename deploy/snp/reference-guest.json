@@ -17,11 +17,24 @@
   "kernel": null,
   "initrd": null,
   "cmdline": null,
+  "$comment_entries": "One entry per guest size and CPU model. `size` names the row in the fragment's labels and in the operations guide; `vcpus` is part of the launch digest (one VMSA per vCPU); `memory_gib` is the memory the size is documented with and is NOT part of the digest, so a guest may run with more or less of it and still land on the row. Adding a size is adding rows here.",
+  "sizes": {
+    "xsmall":  { "vcpus": 1,  "memory_gib": 2 },
+    "small":   { "vcpus": 2,  "memory_gib": 4 },
+    "large":   { "vcpus": 4,  "memory_gib": 8 },
+    "xlarge":  { "vcpus": 8,  "memory_gib": 16 },
+    "xxlarge": { "vcpus": 16, "memory_gib": 32 }
+  },
   "entries": [
-    { "vcpus": 1, "cpu_type": "EPYC-Milan" },
-    { "vcpus": 2, "cpu_type": "EPYC-Milan" },
-    { "vcpus": 4, "cpu_type": "EPYC-Milan" },
-    { "vcpus": 2, "cpu_type": "EPYC-Genoa" },
-    { "vcpus": 4, "cpu_type": "EPYC-Genoa" }
+    { "size": "xsmall",  "cpu_type": "EPYC-Milan" },
+    { "size": "small",   "cpu_type": "EPYC-Milan" },
+    { "size": "large",   "cpu_type": "EPYC-Milan" },
+    { "size": "xlarge",  "cpu_type": "EPYC-Milan" },
+    { "size": "xxlarge", "cpu_type": "EPYC-Milan" },
+    { "size": "xsmall",  "cpu_type": "EPYC-Genoa" },
+    { "size": "small",   "cpu_type": "EPYC-Genoa" },
+    { "size": "large",   "cpu_type": "EPYC-Genoa" },
+    { "size": "xlarge",  "cpu_type": "EPYC-Genoa" },
+    { "size": "xxlarge", "cpu_type": "EPYC-Genoa" }
   ]
 }

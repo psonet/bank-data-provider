@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Produce a release's verifier-registry fragment (RFC-0013 stage 3):
-# one launch measurement per entry of the reference guest profile, plus the
-# SHA-256 of every release binary.
+# one launch measurement per entry of the reference guest profile (a guest
+# size × CPU model; the size names the vCPU count, which is part of the
+# digest, and the memory the size is documented with, which is not), plus
+# the SHA-256 of every release binary.
 #
 #   scripts/measure-release.sh --cli target/release/cli --version 1.4.0 \
 #       --reference deploy/snp/reference-guest.json --ovmf /usr/share/ovmf/OVMF.amdsev.fd \
@@ -56,20 +58,20 @@ fragments=()
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 i=0
-while IFS=$'\t' read -r vcpus cpu_type; do
+while IFS=$'\t' read -r size vcpus cpu_type; do
   i=$((i+1))
-  label="bdp v${version} · ${vcpus} vCPU · ${cpu_type} · ${vmm} · features ${guest_features} · OVMF ${ovmf_short}"
+  label="bdp v${version} · ${size} · ${vcpus} vCPU · ${cpu_type} · ${vmm} · features ${guest_features} · OVMF ${ovmf_short}"
   args=(tee measure --ovmf "$ovmf" --vcpus "$vcpus" --cpu-type "$cpu_type" --vmm "$vmm" --guest-features "$guest_features" --json --label "$label")
   [ -n "$kernel" ] && args+=(--kernel "$kernel")
   [ -n "$initrd" ] && args+=(--initrd "$initrd")
   [ -n "$cmdline" ] && args+=(--cmdline "$cmdline")
   if ! "$cli" "${args[@]}" 2>"$tmpdir/m$i.err" > "$tmpdir/m$i.json"; then
-    echo "ERROR: measuring entry $i (${vcpus} vCPU, ${cpu_type}) failed:" >&2
+    echo "ERROR: measuring entry $i (${size}: ${vcpus} vCPU, ${cpu_type}) failed:" >&2
     cat "$tmpdir/m$i.err" >&2
     exit 4
   fi
   fragments+=("$tmpdir/m$i.json")
-done < <(jq -r '.entries[] | [.vcpus, .cpu_type] | @tsv' "$reference")
+done < <(jq -r '.sizes as $sizes | .entries[] | [.size, $sizes[.size].vcpus, .cpu_type] | @tsv' "$reference")
 [ "${#fragments[@]}" -gt 0 ] || { echo "ERROR: the reference profile has no entries" >&2; exit 4; }
 
 binaries="[]"
