@@ -133,7 +133,9 @@ enum ReleaseAction {
         out: Option<String>,
     },
     /// Check a fragment's signatures; with `--signer`, require one of them
-    /// to be by that key.
+    /// to be by that key. Exit 1 when a signature or field is missing or
+    /// wrong; exit 2 when the file cannot be read as a registry of this
+    /// schema; exit 3 when it is signed, but by none of the accepted keys.
     Verify {
         #[arg(long, value_name = "FILE")]
         registry: String,
@@ -593,10 +595,12 @@ fn handle_release(action: ReleaseAction) {
             );
         }
         ReleaseAction::Verify { registry, signer } => {
+            let accepted: Vec<[u8; 32]> =
+                signer.iter().map(|s| decode_hex32("--signer", s)).collect();
             // `load` already refuses a signature that does not verify.
             let fragment = VerifierRegistry::load(&registry).unwrap_or_else(|e| {
                 eprintln!("{registry}: {e}");
-                std::process::exit(2);
+                std::process::exit(if e.is_content_failure() { 1 } else { 2 });
             });
             let signers = fragment
                 .verified_release_signers()
@@ -611,11 +615,9 @@ fn handle_release(action: ReleaseAction) {
                     hex::encode(s)
                 );
             }
-            let accepted: Vec<[u8; 32]> =
-                signer.iter().map(|s| decode_hex32("--signer", s)).collect();
             if !accepted.is_empty() && !signers.iter().any(|s| accepted.contains(s)) {
                 eprintln!("{registry}: signed, but by none of the --signer keys");
-                std::process::exit(1);
+                std::process::exit(3);
             }
         }
     }

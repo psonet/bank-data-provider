@@ -317,6 +317,9 @@ Each `TransactionChange` is independently verifiable. The client can:
    signed by the release signing key; a verifier lists the key in its own
    policy and passes the fragment with `--release-fragment`, which
    contributes measurements and binaries only, and only when signed.
+   Every release's fragment is mirrored to the public release registry
+   at <https://psonet.github.io/bank-data-provider/>, indexed by
+   `releases.json`.
 7. **Know what the manifest says about the source** -- the runtime
    manifest discloses the deployment's jurisdiction and the digests of
    the CA bundle its upstream client trusts exclusively (RFC-0016); the
@@ -512,6 +515,8 @@ cargo run -p cli -- transaction load \
 
 # Verify against a reviewed policy and the release's signed measurements
 # (RFC-0013, RFC-0016); add --amd-crl for a SEV-SNP deployment:
+curl -fsSLO https://psonet.github.io/bank-data-provider/fragments/attestation-registry-<version>.json
+cargo run -p cli -- release verify --registry attestation-registry-<version>.json --signer <release public key>
 cargo run -p cli -- transaction load \
     --consent <CONSENT_ID> --account <ACCOUNT_ID> --start -90d --end now \
     --registry deploy/verifier/registry.example.json \

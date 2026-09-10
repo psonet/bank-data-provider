@@ -335,6 +335,11 @@ jobs:
             echo "their own \`--registry\` policy (RFC-0013). It is signed by the release signing key;"
             echo "check it with \`cli release verify --registry attestation-registry-${version}.json --signer <key>\`"
             echo "and list the key under \`release_signers\` in your policy so only signed measurements count (RFC-0016)."
+            echo
+            echo "The asset attached here is the copy of record. Once this run's registry job has published,"
+            echo "the public release registry also mirrors it, together with every earlier one:"
+            echo "https://psonet.github.io/bank-data-provider/releases.json (index) and"
+            echo "https://psonet.github.io/bank-data-provider/fragments/attestation-registry-${version}.json."
           } > body.md
           cat body.md
 
@@ -344,4 +349,18 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           body_path: body.md
           files: registry/attestation-registry-*.json
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           generate_release_notes: true
+
+  # The public registry is rebuilt from the release listing, so the
+  # release must exist first.
+  release-registry:
+    name: Publish the public release registry
+    needs: github-release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-registry.yml
+    with:
+      # `env` is not available in a reusable workflow's `with`.
+      expect-version: ${{ inputs.tag || github.ref_name }}
+      cli-artifact: release-cli

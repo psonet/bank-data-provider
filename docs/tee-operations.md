@@ -522,6 +522,32 @@ section 10): a verifier that lists the key under `release_signers` counts
 measurements only from fragments it signed, so a self-computed fragment
 has to be signed by an accepted key too before it counts there.
 
+A release page holds one fragment and needs access to the repository. The
+**public release registry** at <https://psonet.github.io/bank-data-provider/>
+holds every fragment at a stable URL: the release workflow rebuilds it
+after every release
+(`scripts/build-release-registry.sh`, workflow `release-registry.yml`)
+from the release listing, verifying every fragment under the pinned
+release key before it is copied, byte for byte, to
+`fragments/attestation-registry-<version>.json`, and commits the result
+to the repository's `registry` branch, which Pages serves. Every publish
+is a commit: pin one to name an exact registry state, and read the
+branch's history to see what changed. `releases.json` indexes
+them — version, tag, publication date, the fragment's SHA-256 and signers,
+and its measurements and binary digests copied out — and maps each
+measurement to the versions that published it (the reference profile
+measures the firmware and vCPU shape only, so consecutive releases share
+measurements and differ in their binaries). A fragment the current CLI
+cannot read (an earlier registry schema), or that only a key no longer
+in `RELEASE_SIGNING_PUBLIC_KEY` or `RELEASE_SIGNING_RETIRED_PUBLIC_KEYS`
+signed, is listed under `unverifiable_fragments` and not mirrored; a
+fragment whose signature does not verify fails the whole run, and a
+rebuild that would drop a fragment the branch already serves is refused
+(delete it from the `registry` branch by hand first). The index is a
+directory, not a trust root: it is unsigned, and a verifier checks the
+fragment it points at under the release key exactly as it would one from
+the release page.
+
 ## 3. Removing an instance from an enclave
 
 Design target: eviction by resharing, making the departed member's share
@@ -1730,12 +1756,20 @@ Upgrade the deployments first and the verifiers last.
   - [ ] A repository **tag protection / ruleset for `v*`**, so pushing a
         release tag is not the same right as pushing a commit.
   - [ ] The repository variable `RELEASE_SIGNING_PUBLIC_KEY` holds the
-        public key (`6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad` for psonet's releases). Both jobs **fail** when it
+        public key (`6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad` for psonet's releases). Every job that checks it, the registry publisher included, **fails** when it
         is unset — there is no fallback to verifying a signature against
         the key that made it — so a wrong seed fails the run instead of
-        shipping a fragment nobody's policy accepts.
+        shipping a fragment nobody's policy accepts. The optional
+        `RELEASE_SIGNING_RETIRED_PUBLIC_KEYS` (whitespace-separated) names
+        the rotated-out keys whose fragments the registry still mirrors.
   - [ ] The seed's copy of record is in the organisation's secret store,
         not on a laptop; `cli release keygen` refuses to overwrite one.
+  - [ ] GitHub Pages is enabled with source **Deploy from a branch**,
+        branch `registry`, folder `/`, so the public release registry
+        (section 2.4) is served. The publishing job writes only that
+        branch, re-verifies every fragment under
+        `RELEASE_SIGNING_PUBLIC_KEY` before it does, and never sees the
+        seed.
 
   Without the environment gate, condition 3 is only as strong as anyone's
   push rights: a `workflow_dispatch` or a throwaway workflow could sign
@@ -1749,7 +1783,10 @@ Upgrade the deployments first and the verifiers last.
      re-sign the releases still in use (`cli release sign --registry
      attestation-registry-<version>.json --key release-2.seed --label
      "release <version> (key 2)"`); a fragment may carry several
-     signatures, so re-signing does not invalidate the old one.
+     signatures, so re-signing does not invalidate the old one. Set
+     `RELEASE_SIGNING_PUBLIC_KEY` to the new key and add the old one to
+     `RELEASE_SIGNING_RETIRED_PUBLIC_KEYS`, so the public release registry
+     (section 2.4) keeps mirroring the fragments only the old key signed.
   4. Once every verifier has the new key, remove the old one from
      `release_signers`.
 
@@ -1757,9 +1794,13 @@ Upgrade the deployments first and the verifiers last.
   from `release_signers` first and tell verifiers to do the same, then
   list every measurement that key signed and that you did not intend to
   publish under `revoked_measurements` (section 5.1), then rotate as
-  above. A fragment signed by a key nobody lists counts for nothing, and a
-  revoked measurement is refused even in a fragment signed by a key that
-  is still listed.
+  above but leave the compromised key out of
+  `RELEASE_SIGNING_RETIRED_PUBLIC_KEYS` and delete the fragments only it
+  signed from the `registry` branch: the next build lists them as
+  unverifiable instead of mirroring them (it refuses to drop a published
+  fragment on its own). A fragment signed by a key nobody lists counts
+  for nothing, and a revoked measurement is refused even in a fragment
+  signed by a key that is still listed.
 - **Withdrawing a release.** A signed fragment cannot be unsigned: it is
   published, and anyone holding a copy can still hand it to a verifier.
   Withdrawal is therefore the verifier's, not the release's — list the
