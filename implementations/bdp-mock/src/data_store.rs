@@ -278,7 +278,19 @@ impl MockBankDataStore {
         Ok(())
     }
 
-    /// Load a page of transactions filtered by date range, ordered by initiation_date.
+    /// Load a page of transactions in the window, ordered by initiation_date.
+    ///
+    /// The window is `[start_date, end_date)` on the initiation date, **plus
+    /// every still-pending transaction and every transaction settled since
+    /// `start_date`**, whatever their initiation date. A continuation resumes
+    /// from the previous window's end, and the sync adapter reads a mutable
+    /// (pending) record that stops appearing as removed: a pending record
+    /// initiated before the cursor must therefore keep appearing until it
+    /// settles, and appear once more when it does, so its settlement is
+    /// reported as a modification rather than a disappearance (the same
+    /// contract the Yapily and Teller cursors keep with their
+    /// `oldest_mutable_tx`). A cancelled record is excluded outright, which
+    /// the adapter reports as removed — the right reading of a cancellation.
     pub async fn load_transactions_page(
         &self,
         consent_id: Uuid,
@@ -307,7 +319,10 @@ impl MockBankDataStore {
              FROM mock_transactions
              WHERE consent_id = $1
                AND account_id = $2
-               AND ($3::timestamptz IS NULL OR initiation_date >= $3)
+               AND ($3::timestamptz IS NULL
+                    OR initiation_date >= $3
+                    OR is_pending = TRUE
+                    OR settlement_date >= $3)
                AND initiation_date < $4
                AND is_cancelled = FALSE
              ORDER BY initiation_date ASC NULLS LAST
@@ -325,7 +340,8 @@ impl MockBankDataStore {
         Ok(rows.into_iter().map(Self::row_to_transaction).collect())
     }
 
-    /// Count transactions matching the date range filter.
+    /// Count transactions in the window (same window as
+    /// [`Self::load_transactions_page`]).
     pub async fn count_transactions(
         &self,
         consent_id: Uuid,
@@ -338,7 +354,10 @@ impl MockBankDataStore {
              FROM mock_transactions
              WHERE consent_id = $1
                AND account_id = $2
-               AND ($3::timestamptz IS NULL OR initiation_date >= $3)
+               AND ($3::timestamptz IS NULL
+                    OR initiation_date >= $3
+                    OR is_pending = TRUE
+                    OR settlement_date >= $3)
                AND initiation_date < $4
                AND is_cancelled = FALSE",
         )

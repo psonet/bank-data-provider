@@ -7,6 +7,9 @@ license.workspace = true
 [features]
 # Enable blst-accelerated BLS12-381 backend for Verkle tree commitments.
 blst = ["bdp-sync-commitment-verkle/blst"]
+# PostgreSQL integration tests (testcontainers; needs Docker):
+# `cargo test -p bdp-mock --features test-integration`.
+test-integration = []
 
 [dependencies]
 # Workspace crates — domain
@@ -84,6 +87,10 @@ tracing-subscriber.workspace = true
 # Testing — async runtime and temp dirs
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
+
+# Test database containers (`test-integration`)
+testcontainers = "0.15"
+testcontainers-modules = { version = "0.3", features = ["postgres"] }
 
 [lints]
 workspace = true
