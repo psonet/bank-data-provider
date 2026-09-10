@@ -93,6 +93,11 @@ enum SealMode {
 /// the request declares and one it accepts, and checks the declared count and
 /// fold against the claims it recorded for the cursor. Only then does the
 /// stand-in committee certify the batch.
+/// A claim pool: the cursor and the key epoch the service recorded it in.
+type PoolKey = ([u8; 32], u32);
+/// A finalized seal: the answer, and the attester and seal id it was made for.
+type SealedRecord = (SealBatchResponse, [u8; 20], [u8; 32]);
+
 #[derive(Clone)]
 struct FakeFs {
     verdict: DedupStatus,
@@ -101,15 +106,18 @@ struct FakeFs {
     committee: Arc<StandInCommittee>,
     /// The addresses this deployment holds as active attesters.
     attesters: Arc<HashSet<[u8; 20]>>,
-    /// What was claimed per cursor: the distinct fingerprints it won.
-    pool: Arc<Mutex<HashMap<[u8; 32], BTreeSet<[u8; 32]>>>>,
+    /// What was claimed per `(cursor, pool)`: the distinct fingerprints it won.
+    pool: Arc<Mutex<HashMap<PoolKey, BTreeSet<[u8; 32]>>>>,
+    /// Item ids the service records in the pool after the committee's
+    /// epoch — a record that settled across an epoch boundary.
+    late_items: HashSet<String>,
     /// A fingerprint the service records as this cursor's that the caller
     /// never saw — a divergence between the two views of the batch.
     phantom_claim: Option<[u8; 32]>,
-    /// Finalized seal records, by cursor.
+    /// Finalized seal records, by `(cursor, pool)`.
     // The answer plus the attester and attempt it was recorded for, which the
     // read returns so a reader can rebuild the handle message from it alone.
-    sealed: Arc<Mutex<HashMap<[u8; 32], (SealBatchResponse, [u8; 20], [u8; 32])>>>,
+    sealed: Arc<Mutex<HashMap<PoolKey, SealedRecord>>>,
     /// Every seal proposal received, in order.
     proposals: Arc<Mutex<Vec<SealBatchRequest>>>,
     mode: SealMode,
@@ -123,6 +131,7 @@ impl Default for FakeFs {
             committee: Arc::new(StandInCommittee::new(11, 9)),
             attesters: Arc::new(HashSet::new()),
             pool: Arc::default(),
+            late_items: HashSet::new(),
             phantom_claim: None,
             sealed: Arc::default(),
             proposals: Arc::default(),
@@ -151,6 +160,24 @@ impl FakeFs {
 
     fn with_mode(self, mode: SealMode) -> Self {
         Self { mode, ..self }
+    }
+
+    /// Record these items in the pool after the committee's epoch: a batch
+    /// straddling an epoch boundary, sealed once per pool.
+    fn with_late_items(self, ids: &[&str]) -> Self {
+        Self {
+            late_items: ids.iter().map(|id| id.to_string()).collect(),
+            ..self
+        }
+    }
+
+    /// The pool an item is recorded in.
+    fn pool_of(&self, item_id: &str) -> u32 {
+        if self.late_items.contains(item_id) {
+            self.committee.epoch + 1
+        } else {
+            self.committee.epoch
+        }
     }
 
     /// Record a fingerprint the caller never won as this cursor's.
@@ -301,15 +328,16 @@ impl FingerprintService for FakeFs {
                     }),
                     dedup_status: self.verdict,
                     winning_context: Default::default(),
+                    fs_epoch: self.pool_of(&item.item_id),
                 }
             })
             .collect();
 
-        // The claim pool this cursor's seal will be checked against: only
-        // records the caller won, counted once each however often re-claimed.
+        // The claim pools this cursor's seals will be checked against: only
+        // records the caller won, counted once each however often re-claimed,
+        // each in the pool its epoch selects.
         if let Ok(ctx) = <[u8; 32]>::try_from(req.loader_context.as_ref()) {
             let mut pool = self.pool.lock().expect("lock poisoned");
-            let won = pool.entry(ctx).or_default();
             if matches!(
                 self.verdict,
                 DedupStatus::DEDUP_STATUS_FIRST | DedupStatus::DEDUP_STATUS_IDEMPOTENT
@@ -317,13 +345,15 @@ impl FingerprintService for FakeFs {
                 for result in &results {
                     if let Some(f) = &result.fingerprint {
                         if let Ok(f) = <[u8; 32]>::try_from(f.fingerprint.as_ref()) {
-                            won.insert(f);
+                            pool.entry((ctx, result.fs_epoch)).or_default().insert(f);
                         }
                     }
                 }
             }
             if let Some(phantom) = self.phantom_claim {
-                won.insert(phantom);
+                pool.entry((ctx, self.committee.epoch))
+                    .or_default()
+                    .insert(phantom);
             }
         }
 
@@ -353,7 +383,7 @@ impl FingerprintService for FakeFs {
 
         // Authenticate first: an unauthenticated proposal is refused and
         // nothing about the batch is looked at, let alone recorded.
-        let message = seal_request_message(&ctx, &id, req.count, &f_fold);
+        let message = seal_request_message(&ctx, &id, req.count, &f_fold, req.fs_epoch);
         let signer = recover_attester(&message, &signature)
             .ok_or_else(|| attester_rejected("no signer could be recovered"))?;
         if signer != attester {
@@ -366,12 +396,12 @@ impl FingerprintService for FakeFs {
         }
 
         // Then the two aggregates the service can recompute from its own
-        // finalized claims.
+        // finalized claims, in the pool the request names.
         let won = self
             .pool
             .lock()
             .expect("lock poisoned")
-            .get(&ctx)
+            .get(&(ctx, req.fs_epoch))
             .cloned()
             .unwrap_or_default();
         let mut expected = FoldAccumulator::new();
@@ -388,7 +418,7 @@ impl FingerprintService for FakeFs {
         self.sealed
             .lock()
             .expect("lock poisoned")
-            .insert(ctx, (response.clone(), attester, id));
+            .insert((ctx, req.fs_epoch), (response.clone(), attester, id));
 
         if self.mode == SealMode::LoseTheAnswer {
             // Sealed and recorded; the answer simply never arrives.
@@ -401,12 +431,13 @@ impl FingerprintService for FakeFs {
         &self,
         req: Request<GetSealedBatchRequest>,
     ) -> Result<Response<GetSealedBatchResponse>, Status> {
-        let ctx = fixed::<32>(req.into_inner().loader_context.as_ref(), "loader_context")?;
+        let req = req.into_inner();
+        let ctx = fixed::<32>(req.loader_context.as_ref(), "loader_context")?;
         let record = self
             .sealed
             .lock()
             .expect("lock poisoned")
-            .get(&ctx)
+            .get(&(ctx, req.fs_epoch))
             .cloned();
         let Some((record, attester, seal_id)) = record else {
             return Ok(Response::new(GetSealedBatchResponse {
@@ -421,7 +452,7 @@ impl FingerprintService for FakeFs {
             .pool
             .lock()
             .expect("lock poisoned")
-            .get(&ctx)
+            .get(&(ctx, req.fs_epoch))
             .cloned()
             .unwrap_or_default();
         let mut fold = FoldAccumulator::new();
@@ -932,9 +963,13 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     let ctx = <[u8; 32]>::try_from(proposal.loader_context.as_ref()).expect("32 bytes");
     assert_eq!(proposal.count, 2, "two records, two distinct fingerprints");
     assert_eq!(
+        proposal.fs_epoch, fake.committee.epoch,
+        "the pool the batch was recorded in"
+    );
+    assert_eq!(
         proposal.seal_id.as_ref(),
-        &seal_id(&ctx, SEQUENCE),
-        "the seal id derives from the cursor and the commitment sequence, both stable until the batch commits",
+        &seal_id(&ctx, fake.committee.epoch, SEQUENCE),
+        "the seal id derives from the cursor, the pool and the commitment sequence, all stable until the batch commits",
     );
     assert_eq!(proposal.attester.as_ref(), &attester);
     assert_eq!(proposal.attester_sig.len(), 65);
@@ -942,7 +977,7 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
         .pool
         .lock()
         .expect("lock poisoned")
-        .get(&ctx)
+        .get(&(ctx, fake.committee.epoch))
         .cloned()
         .expect("the cursor claimed");
     let mut expected = FoldAccumulator::new();
@@ -1033,6 +1068,56 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     );
 
     assert_eq!(seals_counted(&metrics, "sealed"), 1);
+}
+
+/// A sync whose records the service recorded in two pools (they settled in
+/// two key epochs) is sealed once per pool: two proposals naming their
+/// pools, two seal ids from one context, two enclave signatures, each
+/// over its own pool's count and total (RFC-0015, PL-408).
+#[tokio::test]
+async fn a_sync_straddling_an_epoch_boundary_is_sealed_once_per_pool() {
+    let attester = attester_address();
+    let (fake, _enclave, metrics, summary) = sealed_sync(
+        FakeFs::sealing(attester).with_late_items(&["t2"]),
+        10,
+        &["t1", "t2"],
+    )
+    .await;
+    let epoch = fake.committee.epoch;
+
+    let proposals = fake.proposals.lock().expect("lock poisoned");
+    assert_eq!(proposals.len(), 2, "one proposal per pool");
+    let named: BTreeSet<u32> = proposals.iter().map(|p| p.fs_epoch).collect();
+    assert_eq!(
+        named,
+        BTreeSet::from([epoch, epoch + 1]),
+        "each proposal names its pool"
+    );
+    assert!(
+        proposals.iter().all(|p| p.count == 1),
+        "each pool holds one record"
+    );
+
+    assert_eq!(summary.seals.len(), 2, "one seal per pool");
+    let ctx = summary.seals[0].context;
+    assert!(
+        summary.seals.iter().all(|s| s.context == ctx),
+        "one context"
+    );
+    let ids: BTreeSet<Vec<u8>> = summary.seals.iter().map(|s| s.seal_id.clone()).collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from([
+            seal_id(&ctx, epoch, SEQUENCE).to_vec(),
+            seal_id(&ctx, epoch + 1, SEQUENCE).to_vec(),
+        ]),
+        "one seal id per pool, from the same cursor and sequence"
+    );
+    assert!(summary
+        .seals
+        .iter()
+        .all(|s| s.count == 1 && !s.settle_sig.is_empty()));
+    assert_eq!(seals_counted(&metrics, "sealed"), 2);
 }
 
 #[tokio::test]

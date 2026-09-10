@@ -43,17 +43,33 @@ use crate::net::pso::transaction_fingerprinting::fingerprint::v2::{
 /// encoding that downstream consumers expect as a record identifier, so it is never
 /// re-encoded here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RecordFingerprint([u8; 32]);
+pub struct RecordFingerprint {
+    bytes: [u8; 32],
+    /// The claim pool the service recorded the fingerprint in: the key epoch
+    /// its settlement date selected. A batch is sealed once per pool
+    /// (RFC-0015), so this is what the tally groups by.
+    fs_epoch: u32,
+}
 
 impl RecordFingerprint {
+    /// A fingerprint the service recorded in the `fs_epoch` pool.
+    pub fn new(bytes: [u8; 32], fs_epoch: u32) -> Self {
+        Self { bytes, fs_epoch }
+    }
+
     /// The raw 32 bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+        &self.bytes
     }
 
     /// Consume into the raw 32 bytes.
     pub fn into_bytes(self) -> [u8; 32] {
-        self.0
+        self.bytes
+    }
+
+    /// The claim pool the service recorded this fingerprint in.
+    pub fn fs_epoch(&self) -> u32 {
+        self.fs_epoch
     }
 }
 
@@ -252,6 +268,9 @@ pub const ATTESTER_ADDRESS_LEN: usize = 20;
 pub struct SealProposal {
     /// The batch cursor being sealed.
     pub ctx: [u8; 32],
+    /// The claim pool being sealed: a cursor whose records settled in two
+    /// epochs is sealed once per pool, and the request names which.
+    pub fs_epoch: u32,
     /// This batch's seal id. Derived from the cursor and the account's
     /// commitment sequence, so a re-run of a failed sync proposes the same
     /// one and the service answers it idempotently.
@@ -469,7 +488,7 @@ impl FingerprintClient {
             outcomes.insert(
                 item.item_id.clone(),
                 FingerprintOutcome {
-                    fingerprint: RecordFingerprint(fingerprint),
+                    fingerprint: RecordFingerprint::new(fingerprint, result.fs_epoch),
                     dedup: DedupVerdict::from_wire(result.dedup_status),
                 },
             );
@@ -502,6 +521,7 @@ impl FingerprintClient {
     ) -> Result<SealAnswer, FingerprintError> {
         let request = SealBatchRequest {
             loader_context: Bytes::copy_from_slice(&proposal.ctx),
+            fs_epoch: proposal.fs_epoch,
             count: proposal.count,
             f_fold: Bytes::copy_from_slice(&proposal.f_fold),
             attester_sig: Bytes::copy_from_slice(&proposal.attester_sig),
@@ -546,9 +566,11 @@ impl FingerprintClient {
     pub async fn get_sealed_batch(
         &self,
         ctx: &[u8; 32],
+        fs_epoch: u32,
     ) -> Result<Option<SealAnswer>, FingerprintError> {
         let request = GetSealedBatchRequest {
             loader_context: Bytes::copy_from_slice(ctx),
+            fs_epoch,
             _unknown_fields: Default::default(),
         };
 
@@ -1033,7 +1055,7 @@ mod tests {
         };
         let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");
         let err = client
-            .get_sealed_batch(&[0u8; 32])
+            .get_sealed_batch(&[0u8; 32], 1)
             .await
             .expect_err("nothing is listening");
         assert!(

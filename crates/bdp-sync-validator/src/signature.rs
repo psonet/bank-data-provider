@@ -873,6 +873,7 @@ mod tests {
         // the batch won.
         let claim = |fingerprint: [u8; 32], units: u64, atto: u64| Claim {
             ctx: [0xC7; 32],
+            fs_epoch: 7,
             fingerprint,
             currency: 826,
             units,

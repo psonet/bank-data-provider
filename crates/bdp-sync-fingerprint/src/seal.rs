@@ -8,7 +8,7 @@
 //! **organisation's attester key**, the identity L2's registry lists.
 //!
 //! ```text
-//! seal_request_message = "pso-fp-seal-request-v1" ‖ ctx(32) ‖ seal_id(32)
+//! seal_request_message = "pso-fp-seal-request-v2" ‖ ctx(32) ‖ seal_id(32)
 //!                        ‖ u64le(count) ‖ f_fold(32)
 //! attester_sig         = secp256k1 recoverable ECDSA over keccak256(message),
 //!                        r(32) ‖ s(32) ‖ v(1), low-s, no EIP-191 prefix
@@ -67,12 +67,12 @@ use bdp_sync_prover::AttesterKey;
 
 /// Domain tag of the bytes an attester signs to ask for a seal, distinct from
 /// the handle's so neither statement can ever be replayed as the other.
-pub const SEAL_REQUEST_DOMAIN: &[u8] = b"pso-fp-seal-request-v1";
+pub const SEAL_REQUEST_DOMAIN: &[u8] = b"pso-fp-seal-request-v2";
 
 /// The canonical bytes an attester signs on a seal proposal.
 ///
 /// ```text
-/// "pso-fp-seal-request-v1" ‖ ctx(32) ‖ seal_id(32) ‖ u64le(count) ‖ f_fold(32)
+/// "pso-fp-seal-request-v2" ‖ ctx(32) ‖ seal_id(32) ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
 /// ```
 ///
 /// **A cross-repo wire contract**: the fingerprint service rebuilds these
@@ -88,13 +88,15 @@ pub fn seal_request_message(
     seal_id: &[u8; 32],
     count: u64,
     f_fold: &[u8; 32],
+    fs_epoch: u32,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(SEAL_REQUEST_DOMAIN.len() + 32 + 32 + 8 + 32);
+    let mut out = Vec::with_capacity(SEAL_REQUEST_DOMAIN.len() + 32 + 32 + 8 + 32 + 4);
     out.extend_from_slice(SEAL_REQUEST_DOMAIN);
     out.extend_from_slice(ctx);
     out.extend_from_slice(seal_id);
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(f_fold);
+    out.extend_from_slice(&fs_epoch.to_le_bytes());
     out
 }
 
@@ -169,7 +171,11 @@ impl FingerprintSealer {
 
     /// One `GetSealedBatch`, the whole of what a timed-out proposal costs.
     async fn recover(&self, request: &SealRequest) -> Result<Option<CommitteeHandle>, SealError> {
-        match self.client.get_sealed_batch(&request.ctx).await {
+        match self
+            .client
+            .get_sealed_batch(&request.ctx, request.fs_epoch)
+            .await
+        {
             // Sealed and certified: the same certificate the lost answer
             // carried, re-signed deterministically over the same message.
             Ok(Some(answer)) => Self::handle_of(request, answer).map(Some).ok_or_else(|| {
@@ -204,6 +210,7 @@ impl CommitteeSealer for FingerprintSealer {
 
             let proposal = SealProposal {
                 ctx: request.ctx,
+                fs_epoch: request.fs_epoch,
                 seal_id: request.seal_id,
                 count: request.count,
                 f_fold: request.f_fold,
@@ -213,6 +220,7 @@ impl CommitteeSealer for FingerprintSealer {
                     &request.seal_id,
                     request.count,
                     &request.f_fold,
+                    request.fs_epoch,
                 )),
             };
 
@@ -247,8 +255,13 @@ mod tests {
     const CTX: [u8; 32] = [0xC7; 32];
     const SEAL_ID_HEX: &str = "10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b";
 
+    /// The vector's seal id, shared with the service's tests as opaque
+    /// bytes (it was `seal_id(CTX, 5)` under the v1 derivation).
     fn seal_id() -> [u8; 32] {
-        bdp_sync_prover::seal_id(&CTX, 5)
+        hex::decode(SEAL_ID_HEX)
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes")
     }
 
     /// **Byte-for-byte pin of what the attester signs.** The verifier is the
@@ -259,20 +272,22 @@ mod tests {
     #[test]
     fn test_the_seal_request_message_matches_the_service_vector() {
         assert_eq!(hex::encode(seal_id()), SEAL_ID_HEX, "the seal id");
-        let msg = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32]);
-        assert_eq!(msg.len(), 22 + 32 + 32 + 8 + 32);
-        assert_eq!(&msg[..22], b"pso-fp-seal-request-v1");
+        let msg = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 7);
+        assert_eq!(msg.len(), 22 + 32 + 32 + 8 + 32 + 4);
+        assert_eq!(&msg[..22], b"pso-fp-seal-request-v2");
         assert_eq!(&msg[22..54], &CTX, "loader_context");
         assert_eq!(&msg[54..86], &seal_id(), "seal_id");
         assert_eq!(&msg[86..94], &42u64.to_le_bytes(), "u64le count");
-        assert_eq!(&msg[94..], &[0xF0; 32], "f_fold");
+        assert_eq!(&msg[94..126], &[0xF0; 32], "f_fold");
+        assert_eq!(&msg[126..], &7u32.to_le_bytes(), "u32le fs_epoch");
         assert_eq!(
             hex::encode(&msg),
-            "70736f2d66702d7365616c2d726571756573742d7631\
+            "70736f2d66702d7365616c2d726571756573742d7632\
              c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\
              10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b\
              2a00000000000000\
-             f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"
+             f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0\
+             07000000"
                 .replace(['\n', ' '], "")
         );
     }
@@ -281,22 +296,26 @@ mod tests {
     fn test_every_field_of_the_request_message_is_bound() {
         // A seal cannot be re-pointed at another cursor, attempt, count or
         // fold under one signature: each of the four moves the bytes signed.
-        let base = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32]);
+        let base = seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 7);
         assert_ne!(
             base,
-            seal_request_message(&[0xC8; 32], &seal_id(), 42, &[0xF0; 32])
+            seal_request_message(&[0xC8; 32], &seal_id(), 42, &[0xF0; 32], 7)
         );
         assert_ne!(
             base,
-            seal_request_message(&CTX, &[0u8; 32], 42, &[0xF0; 32])
+            seal_request_message(&CTX, &[0u8; 32], 42, &[0xF0; 32], 7)
         );
         assert_ne!(
             base,
-            seal_request_message(&CTX, &seal_id(), 43, &[0xF0; 32])
+            seal_request_message(&CTX, &seal_id(), 43, &[0xF0; 32], 7)
         );
         assert_ne!(
             base,
-            seal_request_message(&CTX, &seal_id(), 42, &[0xF1; 32])
+            seal_request_message(&CTX, &seal_id(), 42, &[0xF1; 32], 7)
+        );
+        assert_ne!(
+            base,
+            seal_request_message(&CTX, &seal_id(), 42, &[0xF0; 32], 8)
         );
         // And it is not the handle message: the domain tags differ, so the
         // committee's statement and the proposer's cannot be confused.
@@ -324,7 +343,7 @@ mod tests {
         use sha3::{Digest, Keccak256};
 
         let key = AttesterKey::from_seed([0x11; 32]).expect("a valid secp256k1 scalar");
-        let message = seal_request_message(&CTX, &seal_id(), 7, &[0xAB; 32]);
+        let message = seal_request_message(&CTX, &seal_id(), 7, &[0xAB; 32], 7);
         let sig = key.sign_message(&message);
 
         assert_eq!(sig.len(), 65);
@@ -349,7 +368,7 @@ mod tests {
         );
 
         // A single altered byte of the request recovers somebody else.
-        let tampered = seal_request_message(&CTX, &seal_id(), 8, &[0xAB; 32]);
+        let tampered = seal_request_message(&CTX, &seal_id(), 8, &[0xAB; 32], 7);
         let other = VerifyingKey::recover_from_prehash(
             &Keccak256::digest(&tampered),
             &signature,
@@ -366,6 +385,7 @@ mod tests {
         let request = SealRequest {
             attester: [0xA7; 20],
             ctx: CTX,
+            fs_epoch: 7,
             seal_id: seal_id(),
             count: 3,
             f_fold: [0xF0; 32],
@@ -431,6 +451,7 @@ mod tests {
         let request = SealRequest {
             attester: [0xB0; 20],
             ctx: CTX,
+            fs_epoch: 7,
             seal_id: seal_id(),
             count: 1,
             f_fold: [0xF0; 32],

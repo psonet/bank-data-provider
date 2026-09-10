@@ -78,6 +78,9 @@ impl ProvedChange for CommitmentChange<TransactionChange> {
 pub struct Claim {
     /// The deduplication context the record was claimed under.
     pub ctx: [u8; 32],
+    /// The claim pool the service recorded it in (the key epoch its
+    /// settlement date selected). A batch is sealed once per pool.
+    pub fs_epoch: u32,
     /// The record's fingerprint, as the deduplication network knows it.
     pub fingerprint: [u8; 32],
     /// ISO 4217 numeric code of the amount.
