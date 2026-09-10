@@ -131,7 +131,7 @@ pub struct ReauthProto {
 #[repr(i32)]
 pub enum ProcessingVersionProto {
     Unspecified = 0,
-    Legacy = 1,
+    // 1 reserved: the retired V0 ("legacy") processing version.
     WithBankIdentifierScheme = 2,
 }
 
@@ -335,7 +335,6 @@ fn ms_to_datetime(ms: i64, field: &str) -> Result<DateTime<Utc>, DomainError> {
 
 fn processing_version_to_proto(v: ProcessingVersion) -> ProcessingVersionProto {
     match v {
-        ProcessingVersion::Legacy => ProcessingVersionProto::Legacy,
         ProcessingVersion::WithBankIdentifierScheme => {
             ProcessingVersionProto::WithBankIdentifierScheme
         }
@@ -344,7 +343,6 @@ fn processing_version_to_proto(v: ProcessingVersion) -> ProcessingVersionProto {
 
 fn processing_version_from_proto(i: i32) -> Result<ProcessingVersion, DomainError> {
     match ProcessingVersionProto::try_from(i) {
-        Ok(ProcessingVersionProto::Legacy) => Ok(ProcessingVersion::Legacy),
         Ok(ProcessingVersionProto::WithBankIdentifierScheme) => {
             Ok(ProcessingVersion::WithBankIdentifierScheme)
         }

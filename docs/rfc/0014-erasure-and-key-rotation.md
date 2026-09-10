@@ -52,7 +52,6 @@ kek_id(e) = SHA-256(KEK_e)[..8]
 ```hocon
 tee.store_envelope {
   enabled          = true
-  accept_plaintext = true
   epoch            = 1        # the key new writes are sealed under
   retired_epochs   = []       # epochs the enclave refuses to derive
 }
@@ -90,8 +89,8 @@ it — otherwise the retirement waits for the next boot. A rolling restart
 can leave an instance sealing under the old epoch after another instance's
 sweep completed, and those records are live; erasing them because the
 ledger said "swept" would lose data nobody asked to erase. An epoch that
-never held a record (a fresh deployment configured at a later epoch, or a
-store sealed before the ledger existed) goes down the same path: the sweep
+never held a record (a fresh deployment configured at a later epoch) goes
+down the same path: the sweep
 finds nothing and the retirement is recorded, with the epoch's `kek_id`
 recorded alongside it so later boots recognise its records.
 

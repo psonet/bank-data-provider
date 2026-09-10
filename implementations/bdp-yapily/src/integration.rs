@@ -784,14 +784,11 @@ impl TransactionIntegration for YapilyIntegration {
         consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<DataBatch<YapilyBatchInfo, Self::Summary>, DomainError> {
-        let bank_identifier = match options.processing_version {
-            ProcessingVersion::Legacy => String::new(),
-            ProcessingVersion::WithBankIdentifierScheme => options
-                .bank_identifier
-                .as_ref()
-                .map(|bi| bi.to_wire_string())
-                .unwrap_or_default(),
-        };
+        let bank_identifier = options
+            .bank_identifier
+            .as_ref()
+            .map(|bi| bi.to_wire_string())
+            .unwrap_or_default();
 
         let (batch_info, end_timestamp) = (options.batch_info, options.end_timestamp);
 

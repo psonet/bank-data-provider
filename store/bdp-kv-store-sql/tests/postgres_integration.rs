@@ -301,55 +301,6 @@ async fn test_pg_idempotent_open() {
     assert_eq!(ns2.get(b"key").await.unwrap(), Some(b"value".to_vec()));
 }
 
-/// RFC-0012: a table created before the version column existed gains it in
-/// place on `open`; its rows read back at version 1 and CAS works on them.
-#[tokio::test]
-async fn test_pg_version_column_migration() {
-    let docker = Cli::default();
-    let container = docker.run(Postgres::default());
-    let port = container.get_host_port_ipv4(5432);
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
-    let pool = Arc::new(
-        sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
-            .connect(&url)
-            .await
-            .expect("Failed to connect to PostgreSQL"),
-    );
-
-    // The pre-RFC-0012 schema with one row.
-    sqlx::query(
-        "CREATE TABLE store_legacy (key BYTEA PRIMARY KEY, value BYTEA NOT NULL, \
-         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), ttl_seconds INT DEFAULT NULL)",
-    )
-    .execute(pool.as_ref())
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO store_legacy (key, value) VALUES ($1, $2)")
-        .bind(b"old".as_slice())
-        .bind(b"value".as_slice())
-        .execute(pool.as_ref())
-        .await
-        .unwrap();
-
-    let store = SqlKvStore::open(pool, &[NamespaceConfig::new("legacy")])
-        .await
-        .expect("open migrates the table");
-    let ns = store.namespace("legacy").unwrap();
-    assert_eq!(
-        ns.get_versioned(b"old").await.unwrap(),
-        Some(bdp_kv_store::Versioned {
-            value: b"value".to_vec(),
-            version: 1
-        })
-    );
-    assert_eq!(
-        ns.put_if_version(b"old", Some(1), b"new").await.unwrap(),
-        bdp_kv_store::CasOutcome::Stored { version: 2 }
-    );
-    assert_eq!(ns.get(b"old").await.unwrap(), Some(b"new".to_vec()));
-}
-
 /// RFC-0012: an expired row counts as absent for CAS and restarts at 1.
 #[tokio::test]
 async fn test_pg_rewrite_keeps_the_deadline() {

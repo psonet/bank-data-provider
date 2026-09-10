@@ -153,10 +153,7 @@ are sealed on `put` and opened on `get` / `list_all`. It is applied to
 the three consent namespaces (`consent_records`, `pending_index`,
 `provider_ref_index`) at the composition point in each binary, so the
 consent store is one generic type whichever backend is behind it. A value
-without the magic is treated as **legacy plaintext**: read as is, logged
-once, and re-sealed the next time the record is written. After a
-migration window operators set `accept_plaintext = false` and unsealed
-records become read errors. With `enabled = false` records are written in
+without the magic is a read error. With `enabled = false` records are written in
 plaintext and a sealed record is a read error, so the flag cannot be used
 to silently downgrade a sealed store. Whether the envelope is on is not
 disclosed in the runtime manifest: it protects the operator's own store
@@ -168,7 +165,6 @@ it changes what the enclave key proves).
 tee {
   store_envelope {
     enabled = true             # seal consent_records under the enclave-derived KEK
-    accept_plaintext = true    # read pre-envelope records; set false after migration
   }
 }
 ```
@@ -219,9 +215,8 @@ Two stacked pull requests on RFC-0009's stack (PR #82).
 
 - `EnclaveOperations::derive_key`; `EnvelopeKvStore` in `bdp-store` with
   the format above; `tee.store_envelope` config; wiring for
-  `consent_records` in all four binaries; legacy-plaintext migration path.
+  `consent_records` in all four binaries.
 - **Milestone**: the KV contract tests pass through the envelope; a record
   moved to another key or namespace, a flipped byte, or another
-  deployment's KEK fails to open with distinct errors; plaintext records
-  are read and re-sealed on write, and refused once `accept_plaintext` is
-  off; a database dump of a mock run contains no token bytes.
+  deployment's KEK fails to open with distinct errors; an unsealed record
+  is a read error; a database dump of a mock run contains no token bytes.

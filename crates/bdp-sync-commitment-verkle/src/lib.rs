@@ -51,165 +51,32 @@ pub type VerkleSyncCommitment = BlsTree;
 
 // ── VerkleTreeState ─────────────────────────────────────────────────────
 
-/// Magic prefix of the version-2 (stem tree, RFC-0011) state. A version-1
-/// blob starts with the root's non-zero slot count (at most 256), so the
-/// two cannot be confused.
-const STATE_V2_MAGIC: u64 = 0x5645_524B_4C45_5632; // "VERKLEV2"
-/// Magic prefix of the version-3 state: the same body as version 2, but the
-/// extension commitments carry the offset `H` (RFC-0011 revision 2), so
-/// every commitment differs. A version-2 blob is read and **rebuilt** from
-/// its leaves; its stored commitments are stale.
+/// Magic prefix of the version-3 state (stem tree, RFC-0011 revision 2).
+/// It is the format tag: a future format bumps it and branches on it
+/// while reading. No earlier format is read.
 const STATE_V3_MAGIC: u64 = 0x5645_524B_4C45_5633; // "VERKLEV3"
 
-/// Serializable snapshot of the Verkle tree (version 2, RFC-0011).
+/// Serializable snapshot of the Verkle tree (version 3, RFC-0011).
 ///
 /// Captures the root, every internal node by path, and every leaf by path
 /// with its stem, value vector and extension commitment. Deserialization
 /// restores the tree directly — no commitment recomputation needed.
-///
-/// A version-1 blob (the RFC-0003 fixed four-level layout) still
-/// deserializes: [`SyncCommitmentState::from_state`] migrates it by
-/// re-inserting every leaf entry into a stem tree, including entries the
-/// old layout had unlinked from its root through stem collisions. The
-/// migrated root differs from the last one disclosed.
 ///
 /// ## Serialized size (bincode)
 ///
 /// A leaf costs `31 + 8 + (72 + 40 · nnz) + 56` bytes plus its path; with
 /// SHA-256 keys each leaf has one value, so about 220 bytes per
 /// transaction, plus shared internal nodes.
-#[derive(Clone)]
-pub enum VerkleTreeState {
-    /// The RFC-0003 layout, read for migration only.
-    Legacy(LegacyTreeState),
-    /// The stem tree (version 3).
-    Stem(StemTreeState),
-    /// A version-2 stem tree: same layout, commitments computed without the
-    /// extension offset. Read for migration only; rebuilt from its leaves.
-    StemV2(StemTreeState),
-}
-
-/// Version-2 body.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct StemTreeState {
+pub struct VerkleTreeState {
+    /// Format tag, always [`STATE_V3_MAGIC`]; checked on read.
+    magic: u64,
     root: NodeState,
     /// Internal nodes below the root: `(path, node)`.
     internals: Vec<(Vec<u8>, NodeState)>,
     /// Leaves: `(path, stem, values, ext commitment bytes)`.
     leaves: Vec<(Vec<u8>, [u8; 31], NodeState, Vec<u8>)>,
     live_count: u64,
-}
-
-/// The RFC-0003 fixed four-level layout (version 1).
-#[derive(Clone, Serialize, Deserialize)]
-pub struct LegacyTreeState {
-    root: NodeState,
-    level1: Vec<(u8, NodeState)>,
-    level2: Vec<([u8; 2], NodeState)>,
-    leaves: Vec<([u8; 31], NodeState)>,
-    live_count: usize,
-}
-
-impl Serialize for VerkleTreeState {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeTuple;
-        match self {
-            Self::Stem(body) => {
-                let mut t = serializer.serialize_tuple(2)?;
-                t.serialize_element(&STATE_V3_MAGIC)?;
-                t.serialize_element(body)?;
-                t.end()
-            }
-            Self::StemV2(body) => {
-                let mut t = serializer.serialize_tuple(2)?;
-                t.serialize_element(&STATE_V2_MAGIC)?;
-                t.serialize_element(body)?;
-                t.end()
-            }
-            Self::Legacy(body) => body.serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for VerkleTreeState {
-    /// bincode carries no schema, so the first `u64` decides: the magic
-    /// means a version-2 body follows; anything else is the root's
-    /// `indices` length of a version-1 blob, whose remaining fields are
-    /// read in order.
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = VerkleTreeState;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a Verkle tree state (version 1, 2 or 3)")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                use serde::de::Error;
-                let first: u64 = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("empty state"))?;
-                if first == STATE_V3_MAGIC {
-                    let body: StemTreeState = seq
-                        .next_element()?
-                        .ok_or_else(|| A::Error::custom("missing v3 body"))?;
-                    return Ok(VerkleTreeState::Stem(body));
-                }
-                if first == STATE_V2_MAGIC {
-                    let body: StemTreeState = seq
-                        .next_element()?
-                        .ok_or_else(|| A::Error::custom("missing v2 body"))?;
-                    return Ok(VerkleTreeState::StemV2(body));
-                }
-                // Version 1: `first` was `root.indices.len()`.
-                let n = usize::try_from(first).map_err(A::Error::custom)?;
-                if n > 256 {
-                    return Err(A::Error::custom("not a Verkle tree state"));
-                }
-                let mut indices = Vec::with_capacity(n);
-                for _ in 0..n {
-                    let i: u64 = seq
-                        .next_element()?
-                        .ok_or_else(|| A::Error::custom("truncated v1 root"))?;
-                    indices.push(usize::try_from(i).map_err(A::Error::custom)?);
-                }
-                let values: Vec<[u8; 32]> = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("truncated v1 root"))?;
-                let commitment: Vec<u8> = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("truncated v1 root"))?;
-                let root = NodeState {
-                    indices,
-                    values,
-                    commitment,
-                };
-                let level1 = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("truncated v1 level1"))?;
-                let level2 = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("truncated v1 level2"))?;
-                let leaves = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("truncated v1 leaves"))?;
-                let live_count: u64 = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("truncated v1 live_count"))?;
-                Ok(VerkleTreeState::Legacy(LegacyTreeState {
-                    root,
-                    level1,
-                    level2,
-                    leaves,
-                    live_count: usize::try_from(live_count).map_err(A::Error::custom)?,
-                }))
-            }
-        }
-        // The length is a ceiling on elements read, not a promise.
-        deserializer.deserialize_tuple(usize::MAX, Visitor)
-    }
 }
 
 /// Serializable representation of a single committed vector.
@@ -381,91 +248,40 @@ impl SyncCommitmentState for BlsTree {
         // Deterministic order so equal trees serialize identically.
         internals.sort_by(|a, b| a.0.cmp(&b.0));
         leaves.sort_by(|a, b| a.0.cmp(&b.0));
-        VerkleTreeState::Stem(StemTreeState {
+        VerkleTreeState {
+            magic: STATE_V3_MAGIC,
             root: NodeState::from_node(&self.root),
             internals,
             leaves,
             live_count: self.entry_count() as u64,
-        })
+        }
     }
 
     fn from_state(state: VerkleTreeState) -> Result<Self, SyncCommitmentError> {
-        match state {
-            VerkleTreeState::Stem(body) => {
-                let root = body.root.to_node()?;
-                let mut children = hashbrown::HashMap::new();
-                for (path, ns) in body.internals {
-                    children.insert(path, Child::Internal(ns.to_node()?));
-                }
-                for (path, stem, ns, ext) in body.leaves {
-                    children.insert(
-                        path,
-                        Child::Leaf(Leaf {
-                            stem,
-                            values: ns.to_node()?,
-                            ext: commitment_from_bytes(&ext)?,
-                        }),
-                    );
-                }
-                let live_count = usize::try_from(body.live_count).map_err(|e| {
-                    SyncCommitmentError::DeserializationFailed(format!("live_count: {e}"))
-                })?;
-                Ok(VerkleTree::from_parts(root, children, live_count))
-            }
-            VerkleTreeState::StemV2(body) => {
-                // Same layout, stale commitments (no extension offset):
-                // rebuild every entry so `E`, the parents and the root are
-                // recomputed under the current formula.
-                let mut tree = VerkleTree::new();
-                let mut entries = 0usize;
-                for (_path, stem, ns, _ext) in &body.leaves {
-                    let node = ns.to_node()?;
-                    for (suffix, value) in node.values.iter() {
-                        if value.is_zero() {
-                            continue;
-                        }
-                        let mut key = [0u8; 32];
-                        key[..31].copy_from_slice(stem);
-                        key[31] = u8::try_from(suffix).expect("node index < 256");
-                        tree.append_field(key, *value);
-                        entries += 1;
-                    }
-                }
-                tracing::warn!(
-                    entries,
-                    v2_live_count = body.live_count,
-                    "migrated a version-2 commitment state to version 3 (extension commitments \
-                     carry the domain-separation offset); the root changes"
-                );
-                Ok(tree)
-            }
-            VerkleTreeState::Legacy(body) => {
-                // Rebuild from the leaves: every entry the old layout held,
-                // reachable from its root or not.
-                let mut tree = VerkleTree::new();
-                let mut entries = 0usize;
-                for (stem, ns) in &body.leaves {
-                    let node = ns.to_node()?;
-                    for (suffix, value) in node.values.iter() {
-                        if value.is_zero() {
-                            continue;
-                        }
-                        let mut key = [0u8; 32];
-                        key[..31].copy_from_slice(stem);
-                        key[31] = u8::try_from(suffix).expect("node index < 256");
-                        tree.append_field(key, *value);
-                        entries += 1;
-                    }
-                }
-                tracing::warn!(
-                    entries,
-                    legacy_live_count = body.live_count,
-                    "migrated a version-1 (RFC-0003 layout) commitment state to the stem tree; \
-                     the root changes"
-                );
-                Ok(tree)
-            }
+        if state.magic != STATE_V3_MAGIC {
+            return Err(SyncCommitmentError::DeserializationFailed(format!(
+                "unknown commitment state format: {:#018x}",
+                state.magic
+            )));
         }
+        let root = state.root.to_node()?;
+        let mut children = hashbrown::HashMap::new();
+        for (path, ns) in state.internals {
+            children.insert(path, Child::Internal(ns.to_node()?));
+        }
+        for (path, stem, ns, ext) in state.leaves {
+            children.insert(
+                path,
+                Child::Leaf(Leaf {
+                    stem,
+                    values: ns.to_node()?,
+                    ext: commitment_from_bytes(&ext)?,
+                }),
+            );
+        }
+        let live_count = usize::try_from(state.live_count)
+            .map_err(|e| SyncCommitmentError::DeserializationFailed(format!("live_count: {e}")))?;
+        Ok(VerkleTree::from_parts(root, children, live_count))
     }
 }
 
@@ -593,11 +409,21 @@ mod tests {
         tree.insert(hash_key("tx-2"), make_value(2));
         let original_root = tree.root();
         let state = tree.to_state();
-        let bytes = bincode::serialize(&state).unwrap();
+        let mut bytes = bincode::serialize(&state).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            STATE_V3_MAGIC,
+            "the state carries its format tag"
+        );
         let restored_state: VerkleTreeState = bincode::deserialize(&bytes).unwrap();
         let restored = VerkleSyncCommitment::from_state(restored_state).unwrap();
         assert_eq!(restored.root(), original_root);
         assert_eq!(restored.len(), 2);
+
+        // A different tag is refused, not guessed at.
+        bytes[..8].copy_from_slice(&STATE_V3_MAGIC.wrapping_add(1).to_le_bytes());
+        let other: VerkleTreeState = bincode::deserialize(&bytes).unwrap();
+        assert!(VerkleSyncCommitment::from_state(other).is_err());
     }
 
     #[test]
@@ -632,151 +458,6 @@ mod tests {
             Some(&BlsFr::zero()),
             &proof
         ));
-    }
-
-    /// A version-1 blob (fixed four-level layout) loads with every entry,
-    /// including one the old layout had unlinked through a stem collision.
-    #[test]
-    fn legacy_state_migrates() {
-        // Two stems sharing a 3-byte prefix: the old tree kept both leaves
-        // but linked only the second from level 2.
-        let mut k1 = [0u8; 32];
-        k1[..3].copy_from_slice(&[7, 7, 7]);
-        k1[3] = 1;
-        let mut k2 = k1;
-        k2[3] = 2;
-        let leaf = |key: [u8; 32], v: u8| -> ([u8; 31], NodeState) {
-            let mut node = VerkleTree::<BlsFr, BlsVC>::new();
-            node.append_field(key, make_value(v));
-            // Only the value vector matters for migration.
-            let Some(Child::Leaf(l)) = node.children.values().next() else {
-                panic!("one leaf")
-            };
-            (l.stem, NodeState::from_node(&l.values))
-        };
-        let empty = NodeState::from_node(&VerkleTree::<BlsFr, BlsVC>::new().root);
-        let legacy = VerkleTreeState::Legacy(LegacyTreeState {
-            root: empty.clone(),
-            level1: vec![(7, empty.clone())],
-            level2: vec![([7, 7], empty)],
-            leaves: vec![leaf(k1, 1), leaf(k2, 2)],
-            live_count: 2,
-        });
-        let bytes = bincode::serialize(&legacy).unwrap();
-        // The first u64 of a v1 blob is the root's nnz count.
-        assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()), 0);
-        let decoded: VerkleTreeState = bincode::deserialize(&bytes).unwrap();
-        assert!(matches!(decoded, VerkleTreeState::Legacy(_)));
-        let tree = VerkleSyncCommitment::from_state(decoded).unwrap();
-        assert_eq!(tree.len(), 2);
-        let root = tree.root();
-        for (k, v) in [(k1, 1u8), (k2, 2u8)] {
-            let p = tree.prove(k).unwrap();
-            assert!(VerkleSyncCommitment::verify(
-                &root,
-                &k,
-                Some(&make_value(v)),
-                &p
-            ));
-        }
-        // Round-trips as v3 from now on.
-        let v3 = bincode::serialize(&tree.to_state()).unwrap();
-        assert_eq!(
-            u64::from_le_bytes(v3[..8].try_into().unwrap()),
-            STATE_V3_MAGIC
-        );
-        let again = VerkleSyncCommitment::from_state(bincode::deserialize(&v3).unwrap()).unwrap();
-        assert_eq!(again.root(), root);
-    }
-
-    #[test]
-    fn v2_state_is_rebuilt_under_the_offset() {
-        // A v2 blob: the v3 body under the v2 magic. Its stored commitments
-        // stand in for what the previous formula produced; the migration
-        // must ignore them and rebuild from the entries.
-        let mut tree = VerkleSyncCommitment::new();
-        let keys: Vec<[u8; 32]> = (0..5u8).map(|i| hash_key(&format!("tx-{i}"))).collect();
-        for (i, k) in keys.iter().enumerate() {
-            tree.insert(*k, make_value(i as u8 + 1));
-        }
-        let root = tree.root();
-        let VerkleTreeState::Stem(body) = tree.to_state() else {
-            panic!("stem state");
-        };
-        let v2 = bincode::serialize(&VerkleTreeState::StemV2(body)).unwrap();
-        assert_eq!(
-            u64::from_le_bytes(v2[..8].try_into().unwrap()),
-            STATE_V2_MAGIC
-        );
-        let migrated =
-            VerkleSyncCommitment::from_state(bincode::deserialize(&v2).unwrap()).unwrap();
-        assert_eq!(migrated.len(), 5);
-        assert_eq!(migrated.root(), root, "recomputed from the same entries");
-        for (i, k) in keys.iter().enumerate() {
-            let p = migrated.prove(*k).unwrap();
-            assert!(VerkleSyncCommitment::verify(
-                &migrated.root(),
-                k,
-                Some(&make_value(i as u8 + 1)),
-                &p
-            ));
-        }
-    }
-
-    /// Variant of `v2_state_is_rebuilt_under_the_offset`: the v2 body's
-    /// stored root and every leaf's extension commitment are corrupted
-    /// (as if the store held stale or bit-flipped bytes) before migration.
-    /// The migration reads only the leaves' stem/value pairs, so the
-    /// rebuilt root must be unaffected — stale v2 commitments are ignored,
-    /// not trusted.
-    #[test]
-    fn v2_migration_ignores_a_corrupted_stored_root_and_extension_commitments() {
-        let mut tree = VerkleSyncCommitment::new();
-        let keys: Vec<[u8; 32]> = (0..5u8).map(|i| hash_key(&format!("tx-{i}"))).collect();
-        for (i, k) in keys.iter().enumerate() {
-            tree.insert(*k, make_value(i as u8 + 1));
-        }
-        let root = tree.root();
-        let VerkleTreeState::Stem(mut body) = tree.to_state() else {
-            panic!("stem state");
-        };
-
-        // Corrupt the root commitment: not even a valid curve point, which
-        // is fine because the v2 migration never deserializes it.
-        body.root.commitment = vec![0xAB; body.root.commitment.len()];
-        // Corrupt every internal node's commitment too (usually empty for
-        // five well-spread keys, but covered either way).
-        for (_, node) in &mut body.internals {
-            node.commitment = vec![0xCD; node.commitment.len()];
-        }
-        // Corrupt every leaf's extension commitment. Unlike the leaf's own
-        // value-vector commitment (parsed, though unused, while rebuilding
-        // the node), the extension bytes are never deserialized by the v2
-        // migration, so garbage that isn't a valid curve point is fine.
-        for leaf in &mut body.leaves {
-            leaf.3 = vec![0xEF; leaf.3.len().max(1)];
-        }
-
-        let v2 = bincode::serialize(&VerkleTreeState::StemV2(body)).unwrap();
-        let migrated =
-            VerkleSyncCommitment::from_state(bincode::deserialize(&v2).unwrap()).unwrap();
-
-        assert_eq!(migrated.len(), 5);
-        assert_eq!(
-            migrated.root(),
-            root,
-            "the migration must rebuild from the leaves' own stem/value pairs, ignoring \
-             whatever commitment bytes the v2 body happened to carry for its root or extensions"
-        );
-        for (i, k) in keys.iter().enumerate() {
-            let p = migrated.prove(*k).unwrap();
-            assert!(VerkleSyncCommitment::verify(
-                &migrated.root(),
-                k,
-                Some(&make_value(i as u8 + 1)),
-                &p
-            ));
-        }
     }
 
     #[cfg(feature = "blst")]

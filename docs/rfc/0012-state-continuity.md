@@ -70,8 +70,8 @@ One record per `(consent_id, account_id)` in a new namespace,
 `sync_heads`, is the deployment's authority on where that account's chain
 of commitments stands. Persistent records (`SyncHead`, the heartbeat's
 `Beat`, RFC-0014's epoch ledger) carry a four-byte kind tag and a version
-byte ahead of their bincode body (AR-5); untagged records from the first
-releases are still read, and tagged on their next write.
+byte ahead of their bincode body (AR-5); a record without its tag, or with
+another version, is refused rather than guessed at.
 
 ```rust
 struct SyncHead {

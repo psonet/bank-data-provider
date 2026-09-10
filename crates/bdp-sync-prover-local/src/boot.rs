@@ -394,7 +394,6 @@ async fn install_store_envelope(
         retiring_epochs = ?activation.retiring_epochs,
         previous_epoch = activation.previous_epoch,
         sweeping = activation.sweeping,
-        accept_plaintext = se.accept_plaintext,
         "Consent store envelope enabled (RFC-0010, RFC-0014)",
     );
     Ok(())

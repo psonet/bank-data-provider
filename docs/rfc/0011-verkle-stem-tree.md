@@ -99,16 +99,11 @@ SHA-256 keys *d* is 2 or 3 for any realistic account.
 
 `VerkleTreeState` version 3 stores the root, the internal nodes by path
 and the leaves by path with their stem, values and `E`. The store is
-bincode without a schema, so versions 2 and 3 start with a magic value
-(`VERKLEV2`, `VERKLEV3`) that no version-1 blob can begin with (a
-version-1 blob begins with the root's non-zero slot count, at most 256).
-A version-1 blob is migrated on load by re-inserting every leaf entry into
-a new tree, including the entries the old layout had unlinked from its
-root; a version-2 blob (the same layout, committed before `H` was added)
-is rebuilt from its entries the same way, since every stored commitment
-is stale. Both migrations warn and change the root, so the next sync's
-`prev_commitment_root` is the migrated root rather than the last one
-disclosed. States age out after `commitment.retention_days`.
+bincode without a schema, so the blob starts with a magic value
+(`VERKLEV3`) that tags the format. Version 3 is the only format read: a
+blob carrying any other tag is rejected as unreadable, so a future format
+can bump the tag and branch on it. States age out after
+`commitment.retention_days`.
 
 ### Pipeline
 
@@ -135,13 +130,12 @@ Two stacked pull requests on RFC-0010's stack (PR #84).
 
 - `bdp-sync-commitment-verkle::tree` rewritten as above; both KZG backends
   (arkworks and blst) unchanged behind `VectorCommitment`.
-- `VerkleTreeState` v2 with the magic prefix and the version-1 migration.
+- `VerkleTreeState` with the magic prefix.
 - **Milestone**: two keys sharing a 3-byte prefix both verify against the
   root (a test that fails on the old layout); 2 000 random keys insert,
   verify, and survive a state round trip; a key with a leaf pushed down
   three levels verifies; absence verifies in all three terminal cases and
-  a membership proof presented as absence (or the reverse) fails; a
-  version-1 blob loads with every entry present.
+  a membership proof presented as absence (or the reverse) fails.
 
 ### Stage 2 — Pipeline and verification — *implemented*
 

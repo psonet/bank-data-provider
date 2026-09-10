@@ -41,17 +41,9 @@
 //! nothing behind — so a straggler's records are moved, never erased where
 //! they lie. Rows a straggler writes *after* that sweep are deleted by the
 //! next boot's sweep, which the ledger's `erased_through` schedules.
-//!
-//! # Migration
-//!
-//! A value without the magic prefix is a record written before the
-//! envelope existed. With `accept_plaintext` it is returned as is (logged
-//! once) and re-sealed by the next write of that key; without it, it is a
-//! read error.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -129,9 +121,7 @@ pub enum EnvelopeError {
     KeyAlreadyInstalled,
     /// A sealed record was read while the envelope is disabled.
     Disabled,
-    /// An unsealed record was read and `accept_plaintext` is off.
-    PlaintextRefused,
-    /// The record has the magic prefix but not the layout.
+    /// The record is not a sealed record of this layout.
     Malformed(&'static str),
     /// The record was sealed under another deployment's key.
     WrongKek {
@@ -155,9 +145,6 @@ impl fmt::Display for EnvelopeError {
                 f.write_str("a different store envelope key is already installed")
             }
             Self::Disabled => f.write_str("sealed record but the store envelope is disabled"),
-            Self::PlaintextRefused => {
-                f.write_str("unsealed record and tee.store_envelope.accept_plaintext is off")
-            }
             Self::Malformed(what) => write!(f, "malformed sealed record: {what}"),
             Self::WrongKek { record, ours } => write!(
                 f,
@@ -541,9 +528,9 @@ impl EnvelopeKeyring {
 
 /// The `tee.store_envelope` settings.
 ///
-/// `Default` is the sealed posture (`enabled = true`, pre-envelope
-/// plaintext still readable): a deployment that never configures the
-/// section seals its consent records. Whether the envelope is on is
+/// `Default` is the sealed posture (`enabled = true`): a deployment that
+/// never configures the section seals its consent records. Whether the
+/// envelope is on is
 /// **not** disclosed in the runtime manifest (RFC-0010); verifiers cannot
 /// tell a sealed store from a plaintext one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,16 +538,11 @@ pub struct EnvelopeConfig {
     /// Seal writes and open sealed reads. Off: plaintext writes, and a
     /// sealed record is a read error.
     pub enabled: bool,
-    /// Return pre-envelope plaintext records on read.
-    pub accept_plaintext: bool,
 }
 
 impl Default for EnvelopeConfig {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            accept_plaintext: true,
-        }
+        Self { enabled: true }
     }
 }
 
@@ -576,7 +558,6 @@ pub struct EnvelopeKvStore<S> {
     namespace: Vec<u8>,
     keyring: EnvelopeKeyring,
     config: EnvelopeConfig,
-    legacy_logged: Arc<AtomicBool>,
 }
 
 impl<S> std::fmt::Debug for EnvelopeKvStore<S> {
@@ -602,7 +583,6 @@ impl<S> EnvelopeKvStore<S> {
             namespace: namespace.as_ref().to_vec(),
             keyring,
             config,
-            legacy_logged: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -629,25 +609,17 @@ impl<S> EnvelopeKvStore<S> {
     }
 
     fn decode(&self, key: &[u8], stored: Vec<u8>) -> Result<Vec<u8>, EnvelopeError> {
-        if is_sealed(&stored) {
-            if !self.config.enabled {
-                return Err(EnvelopeError::Disabled);
-            }
-            return self.keyring.open(&self.namespace, key, &stored);
+        if !self.config.enabled {
+            return if is_sealed(&stored) {
+                Err(EnvelopeError::Disabled)
+            } else {
+                Ok(stored)
+            };
         }
-        if self.config.enabled {
-            if !self.config.accept_plaintext {
-                return Err(EnvelopeError::PlaintextRefused);
-            }
-            if !self.legacy_logged.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    namespace = %String::from_utf8_lossy(&self.namespace),
-                    "read a pre-envelope plaintext record; it is re-sealed on its next write \
-                     (set tee.store_envelope.accept_plaintext = false once all are rewritten)"
-                );
-            }
+        if !is_sealed(&stored) {
+            return Err(EnvelopeError::Malformed("missing the BDPENV1 envelope"));
         }
-        Ok(stored)
+        self.keyring.open(&self.namespace, key, &stored)
     }
 }
 
@@ -896,7 +868,8 @@ impl<S: KvStore> EnvelopeKvStore<S> {
                         continue;
                     }
                 },
-                // A pre-envelope plaintext record: seal it.
+                // An unsealed record (written while the envelope was
+                // off): seal it.
                 None => seal(&keys.current, &self.namespace, &key, &value),
             };
             match self
@@ -957,10 +930,7 @@ impl<S: KvStore + 'static> Rewrapper for EnvelopeKvStore<S> {
 /// What the deployment has recorded about its envelope epochs.
 /// Format tag of the stored ledger (AR-5).
 const LEDGER_MAGIC: &[u8; 4] = b"BDPL";
-/// Version 2 adds `erased_through`; version 1 (and the untagged layout
-/// before the tag existed) is still read, with `erased_through = 0`.
 const LEDGER_VERSION: u8 = 2;
-const LEDGER_VERSION_V1: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct EpochLedgerState {
@@ -983,46 +953,15 @@ pub struct EpochLedgerState {
     pub erased_through: u32,
 }
 
-/// The pre-`erased_through` ledger layout, still on disk in deployments
-/// that rotated before this release.
-#[derive(Debug, Clone, serde::Deserialize)]
-struct EpochLedgerStateV1 {
-    current_epoch: u32,
-    retired_epochs: Vec<u32>,
-    rewrapped_through: u32,
-    kek_ids: Vec<(u32, [u8; KEK_ID_LEN])>,
-}
-
-impl From<EpochLedgerStateV1> for EpochLedgerState {
-    fn from(v1: EpochLedgerStateV1) -> Self {
-        Self {
-            current_epoch: v1.current_epoch,
-            retired_epochs: v1.retired_epochs,
-            rewrapped_through: v1.rewrapped_through,
-            kek_ids: v1.kek_ids,
-            erased_through: 0,
-        }
-    }
-}
-
-/// Decode a stored ledger: the current layout, or the one before
-/// `erased_through` (tagged version 1, or untagged from before the tag).
+/// Decode a stored ledger of the current format version.
 fn decode_ledger(bytes: &[u8]) -> Result<EpochLedgerState, EnvelopeError> {
-    let tagged = (bytes.len() >= 5 && &bytes[..4] == LEDGER_MAGIC).then(|| bytes[4]);
-    match tagged {
-        Some(LEDGER_VERSION) => crate::versioned::deserialize(LEDGER_MAGIC, LEDGER_VERSION, bytes)
-            .map_err(|e| EnvelopeError::Epoch(e.to_string())),
-        Some(LEDGER_VERSION_V1) | None => crate::versioned::deserialize::<EpochLedgerStateV1>(
-            LEDGER_MAGIC,
-            LEDGER_VERSION_V1,
-            bytes,
-        )
-        .map(EpochLedgerState::from)
-        .map_err(|e| EnvelopeError::Epoch(e.to_string())),
-        Some(other) => Err(EnvelopeError::Epoch(format!(
+    match (bytes.len() >= 5 && &bytes[..4] == LEDGER_MAGIC).then(|| bytes[4]) {
+        Some(other) if other != LEDGER_VERSION => Err(EnvelopeError::Epoch(format!(
             "the epoch ledger is format version {other}, this build reads version \
              {LEDGER_VERSION}: a newer instance wrote it, run the newer build"
         ))),
+        _ => crate::versioned::deserialize(LEDGER_MAGIC, LEDGER_VERSION, bytes)
+            .map_err(|e| EnvelopeError::Epoch(e.to_string())),
     }
 }
 
@@ -1638,6 +1577,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use bdp_kv_store::test_utils;
     use bdp_kv_store::NamespaceConfig;
@@ -1785,42 +1726,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_legacy_plaintext_is_read_then_resealed_or_refused() {
-        let b = backend();
-        b.namespace("records").put(b"old", b"legacy").await.unwrap();
-        let ring = EnvelopeKeyring::with_key(kek(1));
-
-        let store = sealed(&b, EnvelopeConfig::default(), ring.clone());
-        assert_eq!(store.get(b"old").await.unwrap(), Some(b"legacy".to_vec()));
-        assert_eq!(store.list_all().await.unwrap().len(), 1);
-        store.put(b"old", b"legacy").await.unwrap();
-        assert!(is_sealed(
-            &b.namespace("records").get(b"old").await.unwrap().unwrap()
-        ));
-
-        b.namespace("records")
-            .put(b"old2", b"legacy")
-            .await
-            .unwrap();
-        let strict = sealed(
-            &b,
-            EnvelopeConfig {
-                enabled: true,
-                accept_plaintext: false,
-            },
-            ring,
-        );
-        assert!(strict
-            .get(b"old2")
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("accept_plaintext"));
-        assert!(strict.list_all().await.is_err());
-        assert_eq!(strict.get(b"old").await.unwrap(), Some(b"legacy".to_vec()));
-    }
-
-    #[tokio::test]
     async fn test_disabled_envelope_is_plaintext_and_refuses_sealed_records() {
         let b = backend();
         let ring = EnvelopeKeyring::with_key(kek(1));
@@ -1828,14 +1733,7 @@ mod tests {
             .put(b"sealed", b"v")
             .await
             .unwrap();
-        let off = sealed(
-            &b,
-            EnvelopeConfig {
-                enabled: false,
-                accept_plaintext: true,
-            },
-            ring,
-        );
+        let off = sealed(&b, EnvelopeConfig { enabled: false }, ring);
         off.put(b"plain", b"v").await.unwrap();
         assert_eq!(
             b.namespace("records").get(b"plain").await.unwrap(),
@@ -1956,7 +1854,7 @@ mod tests {
     #[tokio::test]
     async fn test_rotation_opens_old_records_and_rewrap_all_moves_them() {
         let b = backend();
-        // Epoch 1 writes two records; one legacy plaintext record too.
+        // Epoch 1 writes two records; one unsealed record too.
         sealed(
             &b,
             EnvelopeConfig::default(),
@@ -2931,57 +2829,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.kek_ids, vec![(1, kek(1).id())]);
-    }
-
-    /// A ledger written before `erased_through` existed reads back with the
-    /// rest of its fields intact.
-    #[tokio::test]
-    async fn test_a_version_1_ledger_record_still_reads() {
-        #[derive(serde::Serialize)]
-        struct V1 {
-            current_epoch: u32,
-            retired_epochs: Vec<u32>,
-            rewrapped_through: u32,
-            kek_ids: Vec<(u32, [u8; KEK_ID_LEN])>,
-        }
-        let b = InMemoryBackend::open(&[NamespaceConfig::new("store_meta")]);
-        let v1 = V1 {
-            current_epoch: 2,
-            retired_epochs: vec![1],
-            rewrapped_through: 2,
-            kek_ids: vec![(1, kek(1).id()), (2, kek(2).id())],
-        };
-        b.namespace("store_meta")
-            .put(
-                LEDGER_KEY,
-                &crate::versioned::serialize(LEDGER_MAGIC, 1, &v1).unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let ledger = KvEpochLedger::new(b.namespace("store_meta"));
-        let (state, _) = ledger.read().await.unwrap();
-        assert_eq!(state.current_epoch, 2);
-        assert_eq!(state.retired_epochs, vec![1]);
-        assert_eq!(state.rewrapped_through, 2);
-        assert_eq!(state.kek_ids.len(), 2);
-        assert_eq!(
-            state.erased_through, 0,
-            "unknown to the old format: assume the sweep still has to run"
-        );
-        // The next write upgrades it in place.
-        ledger.mark_erased(1).await.unwrap();
-        let (state, _) = ledger.read().await.unwrap();
-        assert_eq!(state.erased_through, 1);
-        assert_eq!(state.retired_epochs, vec![1]);
-        let raw = b
-            .namespace("store_meta")
-            .get(LEDGER_KEY)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&raw[..4], LEDGER_MAGIC);
-        assert_eq!(raw[4], LEDGER_VERSION);
     }
 
     #[tokio::test]
