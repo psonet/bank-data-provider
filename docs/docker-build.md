@@ -99,9 +99,10 @@ The embedded defaults are development settings: the all-zero sealing key
 (allowed only for the mock), no registration, and the embedded
 development KZG SRS. A production override sets `tee.sealing_key` (or
 `tee.platform = "snp"`), `tee.deployment_registration_file`, and
-`commitment.srs` pinned to the Ethereum KZG ceremony file; consent
-records are sealed by default (`tee.store_envelope`, whose `epoch` rotates
-the key), consents that can no longer produce data are deleted by the
+`commitment.srs` pinned to the Ethereum KZG ceremony file; every
+store value is sealed by default (`tee.store_envelope`: the deployment key
+for consents, a daily key kept 60 days for snapshots and tree states),
+consents that can no longer produce data are deleted by the
 retention janitor (`consent.retention`), and the instance heartbeat and
 per-account sync lease run with their defaults. Every key
 is documented in the [TEE Operations Guide](tee-operations.md) and its

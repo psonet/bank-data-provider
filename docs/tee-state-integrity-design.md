@@ -670,7 +670,7 @@ SEV-SNP device paths is still outstanding.
 | Item | Status | Notes |
 |---|---|---|
 | P0-1 Insecure Verkle SRS (OQ-S5.1) | Built (RFC-0010 stage 1) | `commitment.srs` fetches the Ethereum KZG ceremony SRS from a pinned source (SHA-256 checked at startup); its digest is in the runtime manifest (schema 3); the production policy rejects the dev SRS; the CLI verifies every change's proof under `--srs`. |
-| P0-2 Plaintext provider tokens at rest, no TTL (§3.1, §6) | Built (RFC-0010, RFC-0014) | Per-record XChaCha20-Poly1305 envelopes over the consent namespaces; epoch KEKs with rotation and retirement; consent retention with cascading erasure. Still open: threshold OPRF derivation of the epoch keys, index-key blinding (§6.4). |
+| P0-2 Plaintext provider tokens at rest, no TTL (§3.1, §6) | Built (RFC-0010, RFC-0014) | Per-record XChaCha20-Poly1305 envelopes over every namespace: the deployment key for consents and sync heads, a random key per UTC day (kept in the store, dropped after 60 days) for snapshots and tree states; consent retention with cascading erasure. Still open: threshold OPRF derivation of the epoch keys, index-key blinding (§6.4). |
 | P0-3 All-zero sealing key (OQ-K6) | Built | Refused at startup unless explicitly allowed; never logged; disclosed in the manifest. |
 | P0-4 Unbound per-change signature (OQ-S2) | Built | Domain-separated, bound to consent/account; commitment signature over roots, cursor, count, timestamp, manifest. |
 | P0-5 Verkle stem collisions (OQ-S5.3) | Built (RFC-0011) | Variable-depth stem tree; a version-1 state migrates on load. |
