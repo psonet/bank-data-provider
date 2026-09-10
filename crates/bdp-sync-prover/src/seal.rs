@@ -340,8 +340,8 @@ impl fmt::Display for DayMismatch {
 /// The day has to be a date, and its span has to meet the window the batch
 /// could have settled in: from the earliest record's settlement instant to
 /// now plus the clock skew the deployment tolerates. A span entirely before
-/// the first record settled dates another batch; one that starts after now
-/// + skew dates a batch that has not happened. A record a provider
+/// the first record settled dates another batch; one that starts after the
+/// skewed now dates a batch that has not happened. A record a provider
 /// delivered days late passes: its settlement is the window's start, and
 /// any day from then on meets it.
 ///
