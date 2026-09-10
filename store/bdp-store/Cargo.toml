@@ -36,8 +36,7 @@ bincode.workspace = true
 # `provider_data` is self-describing CBOR (PL-403).
 ciborium.workspace = true
 serde.workspace = true
-# Consent records are stored as protobuf (prost); provider_data stays opaque CBOR.
-prost.workspace = true
+# Consent records are one tagged CBOR document (consent_codec).
 url.workspace = true
 
 [dev-dependencies]
