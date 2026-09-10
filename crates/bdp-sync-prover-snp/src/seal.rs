@@ -123,8 +123,14 @@ impl Sealer for DeviceSealer {
         // and TCB 0 so the key does not move with firmware updates.
         let request = DerivedKey::new(false, fields, 0, 0, 0, None);
         let mut firmware = Firmware::open().map_err(|e| SnpError::Device(e.to_string()))?;
+        // MSG_KEY_REQ version 1, explicitly. `sev` 8 defaults to version 2
+        // (firmware 1.58), which insists on a launch mitigation vector; the
+        // mainline `sev-guest` driver still carries the 24-byte version 1
+        // request, so the vector would never reach the firmware anyway.
+        // Bit 6 is clear above, so the vector is not mixed in either way and
+        // the key is the same under both versions.
         firmware
-            .get_derived_key(None, request)
+            .get_derived_key(Some(1), request)
             .map_err(|e| SnpError::Device(e.to_string()))
     }
 }

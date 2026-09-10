@@ -106,6 +106,60 @@ provisions the VCEK certificate table in the extended report (GCP does;
 see "Known gaps"). The binary must be the release build (`devmode` off) so
 the upstream URL is compiled in.
 
+The published images are `FROM scratch` and drop to UID 65534, which
+has two consequences for `/dev/sev-guest`.
+
+**Under a plain container runtime** (Docker, Podman, runc on an SNP guest)
+the node exists on the guest and only has to be passed in:
+
+- The image contains no `/dev`; the container runtime populates it. Pass
+  the node through explicitly (`--device /dev/sev-guest` for Docker and
+  Podman; a `hostPath` volume plus a matching device rule in Kubernetes).
+  Without it the binary reports the device as missing even though the
+  guest kernel created it.
+- The guest kernel creates the node as `0600 root:root`. Either install a
+  udev rule on the guest that opens it to the container's UID or group
+  (e.g. `KERNEL=="sev-guest", MODE="0660", GROUP="sev"` and `--group-add`
+  the matching GID), or run the container as root. The image itself does
+  not need to change.
+
+**Under a confidential runtime that gives each pod its own guest** (Kata
+`kata-qemu-snp`, Confidential Containers) none of that works, because the
+node is inside the pod's VM rather than on the host. Measured on such a
+cluster: the container's `/dev` is a fresh tmpfs carrying only the standard
+nodes; a `hostPath` names the host's `/dev`, not the guest's; a node created
+on a mounted volume is visible but unusable, since volumes are mounted
+`nodev` and opening a device there returns `EACCES`; and `privileged: true`
+changes none of this. What does work is creating the node in the container's
+own `/dev`, which is what the image's entrypoint does when
+`/sys/class/misc/sev-guest/dev` is present. That needs **uid 0 and
+`CAP_MKNOD` together** -- the capability alone is not enough, a non-root
+process receiving no effective capabilities without an ambient set:
+
+```yaml
+securityContext:
+  runAsUser: 0
+  capabilities:
+    drop: ["ALL"]
+    add: ["MKNOD"]
+```
+
+A deployment on the `local` profile needs none of this.
+
+**Container storage may not be persistent there either.** A volume can be
+materialised as a tmpfs copy inside the guest, so its initial contents are
+readable but writes never reach the host -- observed with `kata-qemu-snp`
+and a `local-path` PersistentVolumeClaim, where both mounts appeared as
+`tmpfs` and `identity.seal` was gone once the pod was recreated. Where that
+is so, `identity_cache_path` survives a restart of the process but not of
+the pod, and `peers` is the only thing carrying the deployment identity
+across a rollout. Check the mount type before relying on the cache.
+
+The identity cache (`SNP_GET_DERIVED_KEY`) is requested as `MSG_KEY_REQ`
+version 1: the mainline `sev-guest` driver carries the version 1 request
+layout, and the key is not bound to the launch mitigation vector, so it
+survives host firmware and mitigation updates.
+
 ```hocon
 tee {
   platform = "snp"

@@ -60,8 +60,12 @@ Each image ships with a built-in docker config at `/etc/server/docker.conf`
 (source: `docker/docker.conf`). The ENTRYPOINT loads it automatically:
 
 ```
-ENTRYPOINT ["/usr/local/bin/server", "-vv", "-c", "/etc/server/docker.conf"]
+ENTRYPOINT ["/entrypoint.sh", "-vv", "-c", "/etc/server/docker.conf"]
 ```
+
+`--config` may be repeated and the files are layered in the order given, so a
+caller's `-c` **adds** to this one rather than replacing it: the image's config
+loads first and the override on top, key by key.
 
 This overlay changes three things from the embedded developer defaults:
 
@@ -77,8 +81,9 @@ config (see below).
 
 ## Custom configuration
 
-Override the docker defaults by mounting your own HOCON file and passing
-it as the argument list (replaces the default ENTRYPOINT args):
+Override the docker defaults by mounting your own HOCON file and naming it
+with another `-c`. It is layered on top of `/etc/server/docker.conf`, so it
+needs to carry only the keys that differ:
 
 ```sh
 docker run --rm \
@@ -125,10 +130,18 @@ history of the RocksDB backend (replaced by SQL).
 | Docker config | `/etc/server/docker.conf` (baked in from `docker/docker.conf`) |
 | CA certificates | `/etc/ssl/certs/ca-certificates.crt` (copied from an Alpine staging stage) |
 | Process user | UID 65534 (`nobody`) |
-| Entrypoint | `/usr/local/bin/server -vv -c /etc/server/docker.conf` |
+| Entrypoint | `/entrypoint.sh -vv -c /etc/server/docker.conf` |
 
-The images contain only the server binary, the embedded docker config, and
-a CA bundle for TLS. No shell, no package manager, no OS userland.
+The images contain the server binary, the embedded docker config, a CA bundle
+for TLS, and a static busybox with `docker/entrypoint.sh`. No package manager
+and no OS userland; busybox is there for one job.
+
+`/entrypoint.sh` creates `/dev/sev-guest` when the SEV-SNP guest driver is
+present and hands over to the server with `exec`, so the server is still PID 1
+and still receives the arguments verbatim. Creating the node needs **uid 0 and
+`CAP_MKNOD` together** — the capability alone is not enough for a non-root
+process. Everywhere else the entrypoint does nothing, and a deployment that
+does not use `tee.platform = "snp"` keeps the non-root default.
 
 ## Build architecture
 
