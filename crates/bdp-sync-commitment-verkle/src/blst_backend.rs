@@ -122,8 +122,8 @@ fn g1_is_zero(p: &blst_p1) -> bool {
     unsafe { blst::blst_p1_is_inf(p) }
 }
 
-/// Thread-local scratch buffer for Pippenger MSM.
-/// Sized for up to 256 points (the maximum per node commitment).
+// Thread-local scratch buffer for Pippenger MSM.
+// Sized for up to 256 points (the maximum per node commitment).
 std::thread_local! {
     static MSM_SCRATCH: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
 }
