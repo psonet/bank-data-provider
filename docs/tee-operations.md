@@ -1330,6 +1330,27 @@ Continuing from an older cursor is still allowed (a client may have lost
 a response); the result is a fork the consumer can see (`Sequence: 9`
 with a previous root that is not its last), not a silent overwrite.
 
+A fresh `load` (no cursor) on an account that already has a sequence is
+the same kind of fork: the tree starts again from genesis (`Prev root`
+all-zero) while the sequence advances. That is the designed signal, not
+failover; to check that a surviving instance continued a stopped one's
+state, use `continue` with the last cursor and `--after`.
+
+**What a `REMOVED` change means.** On the snapshot-diff path (the mock,
+Yapily, Teller) the adapter reports a *mutable* record — one still
+pending — that stops appearing in the provider's fetch as removed; an
+immutable one that leaves the window is dropped silently. A provider's
+continuation window must therefore keep returning pending records until
+they settle, and return them once more when they do, so that settlement
+is a `MODIFIED` change rather than a disappearance. Yapily and Teller
+resume from their cursor's `oldest_mutable_tx`; the mock's window is
+`[cursor, now)` on the initiation date **plus every still-pending record
+and every record settled since the cursor**, and a cancelled record is
+excluded outright, which reads as `REMOVED`. A continuation that lists
+an account's pending records as `REMOVED` and a later full load that
+re-adds them unchanged is this contract being broken on the provider
+side, not a store or proof problem.
+
 ### 8.3 A database restored from backup
 
 If the store is rolled back under a running instance, the next sync of
