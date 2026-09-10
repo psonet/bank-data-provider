@@ -24,9 +24,9 @@ pub use commitment::CommitmentStoreKv;
 pub use config::{CommitmentConfig, CommonConsentConfig, SqlStoreConfig, StoreConfig};
 pub use consent::ConsentStoreKv;
 pub use envelope::{
-    store_kek_label, Activation, EnvelopeConfig, EnvelopeError, EnvelopeKeyring, EnvelopeKvStore,
-    EnvelopeRuntime, EpochKeys, EpochLedgerState, EpochPlan, KvEpochLedger, Reconciled,
-    RewrapReport, StoreKek, STORE_KEK_LABEL,
+    today, Activation, EnvelopeConfig, EnvelopeError, EnvelopeKeyring, EnvelopeKvStore,
+    EnvelopeRuntime, MetaStore, SealStrategy, StoreKek, META_NAMESPACE, STORE_EPOCH_WRAP_LABEL,
+    STORE_KEK_LABEL,
 };
 pub use eraser::KvConsentEraser;
 pub use heartbeat::{BeatOutcome, Heartbeat};

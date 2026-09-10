@@ -97,10 +97,9 @@ pub trait KvStore: Send + Sync {
     /// version still advances, and a stale or absent record is a
     /// `Conflict`.
     ///
-    /// For a re-encoding of what is already stored (the RFC-0014 re-wrap
-    /// sweep), where the record's age must not change because its bytes
-    /// did. The default resets the creation time; every shipped backend
-    /// overrides it.
+    /// For a re-encoding of what is already stored, where the record's age
+    /// must not change because its bytes did. The default resets the
+    /// creation time; every shipped backend overrides it.
     fn rewrite_if_version(
         &self,
         key: &[u8],

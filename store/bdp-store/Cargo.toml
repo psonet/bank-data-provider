@@ -43,6 +43,7 @@ url.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 chrono.workspace = true
 bdp-kv-store = { version = "0.1", path = "../bdp-kv-store", features = ["test-utils"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

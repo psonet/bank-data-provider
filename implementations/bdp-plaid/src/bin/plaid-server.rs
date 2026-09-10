@@ -22,7 +22,7 @@ use bdp_plaid::{
     callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
     PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
 };
-use bdp_store::{open_stores_and_run, EnvelopeConfig, RunWithStores, SealedStores};
+use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_prover_local::{boot_prover, upstream_pins, ProviderManifest};
@@ -349,9 +349,7 @@ async fn main() {
     open_stores_and_run(
         config.store.clone(),
         &store_namespaces(retention),
-        EnvelopeConfig {
-            enabled: config.tee.store_envelope.enabled,
-        },
+        config.tee.store_envelope.clone(),
         &quarantine,
         config.tee.heartbeat_secs,
         RunPlaid {

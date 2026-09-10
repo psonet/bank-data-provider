@@ -17,7 +17,7 @@ use bdp_mock::config::{ConfigRoot, MockConfig, StoreConfig};
 use bdp_mock::consent_page::{consent_page_router, ConsentPageState};
 use bdp_mock::data_store::MockBankDataStore;
 use bdp_mock::{MockIntegration, MockProviderData};
-use bdp_store::{open_stores_and_run, EnvelopeConfig, RunWithStores, SealedStores};
+use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
 use bdp_sync_adapter::{TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
@@ -357,9 +357,7 @@ async fn main() {
     open_stores_and_run(
         config.store.clone(),
         &store_namespaces(retention),
-        EnvelopeConfig {
-            enabled: config.tee.store_envelope.enabled,
-        },
+        config.tee.store_envelope.clone(),
         &quarantine,
         config.tee.heartbeat_secs,
         RunMock {

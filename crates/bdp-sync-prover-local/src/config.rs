@@ -25,6 +25,7 @@
 
 use std::fmt;
 
+use bdp_store::EnvelopeConfig;
 use serde::Deserialize;
 
 pub use bdp_sync_prover_snp::SnpConfig;
@@ -163,10 +164,11 @@ pub struct TeeConfig {
     #[serde(default)]
     pub identity_request_file: Option<String>,
 
-    /// Envelope encryption of the consent store under a key derived from
-    /// the enclave secret (RFC-0010 Stage 2).
+    /// Envelope encryption of the store under keys derived from the
+    /// enclave secret (RFC-0010 Stage 2, RFC-0014): the sealing strategy per
+    /// namespace and the epoch retention.
     #[serde(default)]
-    pub store_envelope: StoreEnvelopeConfig,
+    pub store_envelope: EnvelopeConfig,
 
     /// Instance heartbeat interval in seconds (RFC-0012 Stage 3): the
     /// clone / restore check. 0 disables it. Defaults to 15.
@@ -178,45 +180,6 @@ fn default_heartbeat_secs() -> u32 {
     15
 }
 
-/// The `tee.store_envelope` section (RFC-0010): seal consent records at
-/// rest under `HKDF(enclave_seed, "bdp-store-kek-v1")`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StoreEnvelopeConfig {
-    /// Seal every consent-store write and open sealed records on read.
-    /// Off means records are written in plaintext and a sealed record
-    /// cannot be read.
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// The key epoch new writes are sealed under (RFC-0014). Raise it to
-    /// rotate: the deployment records the epoch, re-wraps every record
-    /// under the new key, and refuses to start on a lower value.
-    #[serde(default = "default_epoch")]
-    pub epoch: u32,
-    /// Epochs whose keys this deployment never derives again: every record
-    /// still sealed under one is erased. Must be below `epoch`.
-    #[serde(default)]
-    pub retired_epochs: Vec<u32>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_epoch() -> u32 {
-    1
-}
-
-impl Default for StoreEnvelopeConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            epoch: default_epoch(),
-            retired_epochs: Vec::new(),
-        }
-    }
-}
-
 impl Default for TeeConfig {
     fn default() -> Self {
         Self {
@@ -226,7 +189,7 @@ impl Default for TeeConfig {
             snp: SnpConfig::default(),
             deployment_registration_file: None,
             identity_request_file: None,
-            store_envelope: StoreEnvelopeConfig::default(),
+            store_envelope: EnvelopeConfig::default(),
             heartbeat_secs: default_heartbeat_secs(),
         }
     }

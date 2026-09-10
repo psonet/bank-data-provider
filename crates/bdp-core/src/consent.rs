@@ -739,8 +739,7 @@ where
         info!(consent_id, "Deleting consent");
 
         let Some(record) = self.store.get_by_id(consent_id).await? else {
-            // No record: the consent never existed, was already deleted, or
-            // is sealed under a retired epoch, which reads as absent
+            // No record: the consent never existed or was already deleted
             // (RFC-0014). Its sync state would otherwise outlive it —
             // `sync_heads` has no TTL — so erase what a consent of that id
             // left behind before reporting it missing. Erasure is
@@ -1219,8 +1218,7 @@ mod tests {
     struct InMemoryConsentStore {
         records: tokio::sync::RwLock<Vec<ConsentRecord<TestProviderData>>>,
         /// Ids `get_by_id` reports absent while `list_all` still returns
-        /// them: a record sealed under a retired epoch (RFC-0014), or one
-        /// another instance deleted between the two calls.
+        /// them: a record another instance deleted between the two calls.
         absent: tokio::sync::RwLock<Vec<String>>,
     }
 
@@ -3196,8 +3194,8 @@ mod tests {
                 chrono::Duration::days(1),
             )])
             .await;
-            // Sealed under a retired epoch: the record reads as absent
-            // (RFC-0014) while its sync heads, which have no TTL, remain.
+            // Deleted by another instance between two calls: the record
+            // reads as absent while its sync heads, which have no TTL, remain.
             store.hide("c-gone").await;
 
             let err = ConsentOperations::delete_consent(service.as_ref(), "c-gone")

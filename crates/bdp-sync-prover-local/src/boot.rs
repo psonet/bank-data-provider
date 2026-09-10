@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use bdp_fingerprint::{FingerprintClient, FingerprintConfig};
 use bdp_metrics::Metrics;
-use bdp_store::{store_kek_label, EnvelopeRuntime, EpochPlan, StoreKek};
+use bdp_store::wiring::NS_CONSENT_RECORDS;
+use bdp_store::{EnvelopeRuntime, SealStrategy, StoreKek, STORE_EPOCH_WRAP_LABEL, STORE_KEK_LABEL};
 use bdp_sync_commitment_verkle::{install_srs_from_spec, SrsSpec};
 use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
 use bdp_sync_prover::manifest::{upstream_pins_from_pem, PinError};
@@ -42,11 +43,12 @@ pub enum BootError {
     /// The enclave the `tee` section selects could not be built.
     #[error("failed to create enclave from `tee` config: {0}")]
     Enclave(#[source] LocalEnclaveError),
-    /// The store envelope key for an epoch could not be derived.
-    #[error("failed to derive the store envelope key from the enclave: {0}")]
+    /// A store envelope key could not be derived.
+    #[error("failed to derive the store envelope keys from the enclave: {0}")]
     EnvelopeKey(#[source] bdp_sync_prover::EnclaveError),
-    /// The store envelope epoch could not be activated.
-    #[error("failed to activate the store envelope epoch (tee.store_envelope): {0}")]
+    /// The store envelope could not be activated (keys installed, epoch
+    /// rows loaded).
+    #[error("failed to activate the store envelope (tee.store_envelope): {0}")]
     EnvelopeEpoch(#[source] bdp_store::EnvelopeError),
     /// `tee.identity_request_file` could not be written.
     #[error("failed to write `tee.identity_request_file`: {0}")]
@@ -233,10 +235,10 @@ pub async fn boot_prover<B>(
 /// the enclave `tee.platform` selects with its one IDENTITY report over
 /// `manifest`, the key-distribution listener for a clustered SEV-SNP member,
 /// the store envelope keys derived from the enclave secret and installed
-/// into `envelope` (one per open epoch; the boot that retires an epoch
-/// re-wraps its stragglers first), the identity request for `cli attester
-/// sign`, and the configured registration, which must certify this exact
-/// enclave.
+/// into `envelope` (the deployment key and the epoch wrap key; the epoch
+/// rows are loaded and today's created), the identity request for `cli
+/// attester sign`, and the configured registration, which must certify
+/// this exact enclave.
 pub async fn boot_tee(
     tee: &TeeConfig,
     fingerprint: &FingerprintConfig,
@@ -339,62 +341,43 @@ fn committee_sealer(
     )))
 }
 
-/// RFC-0010 / RFC-0014: the consent store's envelope keys are derived from
-/// the enclave secret, one per epoch, so they exist only where the enclave
-/// key does. Installed before the first request; the stores were built
-/// with an empty keyring. Raising `tee.store_envelope.epoch` rotates: the
-/// ledger records it and a re-wrap sweep moves every record.
+/// RFC-0010 / RFC-0014: the store's envelope keys are derived from the
+/// enclave secret, so they exist only where the enclave key does: the
+/// deployment key that seals the `seed` namespaces for good, and the wrap
+/// key the daily epoch rows are sealed under. Installed before the first
+/// request; the stores were built with an empty keyring.
 async fn install_store_envelope(
     tee: &TeeConfig,
     enclave: &Arc<Box<dyn EnclaveOperations>>,
     envelope: &EnvelopeRuntime,
 ) -> Result<(), BootError> {
     let se = &tee.store_envelope;
-    if !se.enabled {
+    if se.strategy(NS_CONSENT_RECORDS) == SealStrategy::None {
         warn!(
-            "tee.store_envelope.enabled = false: consent records (provider tokens) are \
-             written in PLAINTEXT"
+            "tee.store_envelope.namespaces.consent_records = \"none\": consent records (provider \
+             tokens) are written in PLAINTEXT"
         );
-        return Ok(());
     }
-    let mut keks: Vec<(u32, StoreKek)> = Vec::new();
-    for epoch in (1..=se.epoch).filter(|e| !se.retired_epochs.contains(e)) {
-        let key = enclave
-            .derive_key(&store_kek_label(epoch))
-            .map_err(BootError::EnvelopeKey)?;
-        keks.push((epoch, StoreKek::new(key)));
-    }
-    // RFC-0014 re-wrap-then-retire: the boot that retires an epoch derives
-    // its key once more, so records a straggler left under it are moved to
-    // the current epoch before the retirement is recorded. Every later boot
-    // leaves it alone.
-    let deriver = {
-        let enclave = Arc::clone(enclave);
-        Arc::new(move |epoch: u32| {
-            enclave
-                .derive_key(&store_kek_label(epoch))
-                .ok()
-                .map(StoreKek::new)
-        })
+    let derive = |label: &[u8]| {
+        enclave
+            .derive_key(label)
+            .map(StoreKek::new)
+            .map_err(BootError::EnvelopeKey)
     };
+    let seed = derive(STORE_KEK_LABEL)?;
+    let wrap = derive(STORE_EPOCH_WRAP_LABEL)?;
     let activation = envelope
-        .activate(EpochPlan {
-            current: se.epoch,
-            keks,
-            retired: se.retired_epochs.clone(),
-            deriver: Some(deriver),
-        })
+        .activate(seed, wrap)
         .await
         .map_err(BootError::EnvelopeEpoch)?;
     info!(
         kek_id = %hex::encode(envelope.keyring.kek_id().expect("installed")),
-        epoch = activation.current_epoch,
-        open_epochs = ?activation.open_epochs,
-        retired_epochs = ?activation.retired_epochs,
-        retiring_epochs = ?activation.retiring_epochs,
-        previous_epoch = activation.previous_epoch,
-        sweeping = activation.sweeping,
-        "Consent store envelope enabled (RFC-0010, RFC-0014)",
+        today = activation.today,
+        epochs = ?activation.epochs,
+        pruned = ?activation.pruned,
+        epoch_retention_days = se.epoch_retention_days,
+        namespaces = ?se.namespaces,
+        "Store envelope enabled (RFC-0010, RFC-0014)",
     );
     Ok(())
 }
