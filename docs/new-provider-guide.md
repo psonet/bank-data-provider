@@ -680,6 +680,7 @@ async fn run_server<CS, SS, SSS>(
         credential_id: config.public_client_id.clone(), // never a secret
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
         peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
+        srs_digest, // from install_srs_from_spec(&config.commitment.srs).await
     };
     // `tee.platform` picks the software enclave or the AMD SEV-SNP profile.
     let enclave = Arc::new(build_enclave(&config.tee, runtime_manifest).expect("tee config"));
@@ -782,9 +783,12 @@ async fn main() {
     match config.store_type.as_str() {
         "inmemory" => {
             let backend = InMemoryBackend::open(&store_namespaces(retention));
+            // RFC-0010: seal the consent namespaces under the enclave-derived
+            // key (an `EnvelopeKeyring` filled in after `build_enclave`).
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records"),
-                backend.namespace("pending_index"),
+                EnvelopeKvStore::new(backend.namespace("consent_records"), "consent_records", envelope.clone(), envelope_config),
+                EnvelopeKvStore::new(backend.namespace("pending_index"), "pending_index", envelope.clone(), envelope_config),
+                EnvelopeKvStore::new(backend.namespace("provider_ref_index"), "provider_ref_index", envelope.clone(), envelope_config),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(
                 backend.namespace("snapshots"),

@@ -13,6 +13,11 @@ bdp-sync-prover.workspace = true
 # `cli tee measure`: the SEV-SNP launch-digest calculator
 sev.workspace = true
 
+# `--srs`: load the KZG SRS from a pinned source and verify proofs
+bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
+ark-ff.workspace = true
+ark-bls12-381.workspace = true
+
 # gRPC transport (Volo framework)
 pilota.workspace = true
 volo.workspace = true

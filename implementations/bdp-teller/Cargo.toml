@@ -20,7 +20,7 @@ bdp-metrics.workspace = true
 # Sync pipeline — adapter (snapshot diffing, Path A), commitment, prover
 bdp-sync-adapter.workspace = true
 bdp-sync-commitment.workspace = true
-bdp-sync-commitment-verkle.workspace = true
+bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 bdp-sync-prover.workspace = true
 bdp-sync-prover-local.workspace = true
 

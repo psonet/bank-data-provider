@@ -541,7 +541,7 @@ sequenceDiagram
 | **(as-built) Plaintext bank tokens at rest** | **Open.** No AEAD; no TTL; operator/DB read = live token theft (§3.1, P0-2) |
 | **(as-built) All-zero default sealing key** | **Open.** World-known signing identity unless overridden; not rejected (P0-3) |
 | **(as-built) Cross-session signature replay** | **Open.** Per-change signature omits session/consent binding (§12 OQ-S2, P0-4) |
-| **(as-built) Verkle stem collisions** | **Open.** 4-of-32-byte key indexing ⇒ silent loss at ~1k+ tx/account (§12 OQ-S5, P0-5) |
+| **(as-built) Verkle stem collisions** | **Closed (RFC-0011).** Variable-depth stem tree: every key has its own leaf slot. |
 | **(as-built) No CAS / concurrent-write loss** | **Open.** Last-writer-wins store; no per-consent serialization (§12 OQ-S1) |
 | **(as-built) Self-signed non-TEE attestation** | **Open.** No SEV-SNP; `Local` self-signed COSE is the only path (§12 OQ-A1) |
 
@@ -663,16 +663,16 @@ SEV-SNP device paths is still outstanding.
 
 | Item | Status | Notes |
 |---|---|---|
-| P0-1 Insecure Verkle SRS (OQ-S5.1) | **Open** | Untouched; RFC-0003 proofs remain forgeable. |
-| P0-2 Plaintext provider tokens at rest, no TTL (§3.1, §6) | **Open** | No AEAD envelopes, no epoch KEKs. Operators rely on volume/connection encryption (`tee-operations.md` §6). |
+| P0-1 Insecure Verkle SRS (OQ-S5.1) | Built (RFC-0010 stage 1) | `commitment.srs` fetches the Ethereum KZG ceremony SRS from a pinned source (SHA-256 checked at startup); its digest is in the runtime manifest (schema 3); the production policy rejects the dev SRS; the CLI verifies every change's proof under `--srs`. |
+| P0-2 Plaintext provider tokens at rest, no TTL (§3.1, §6) | Built (RFC-0010 stage 2), partial | Per-record XChaCha20-Poly1305 envelopes (random DEK wrapped under a deployment KEK derived from the enclave seed; AAD = namespace ‖ key) over the consent namespaces; legacy-plaintext migration path. Still open: epoch KEKs via threshold OPRF, TTL on consents, index-key blinding (§6.4). |
 | P0-3 All-zero sealing key (OQ-K6) | Built | Refused at startup unless explicitly allowed; never logged; disclosed in the manifest. |
 | P0-4 Unbound per-change signature (OQ-S2) | Built | Domain-separated, bound to consent/account; commitment signature over roots, cursor, count, timestamp, manifest. |
-| P0-5 Verkle stem collisions (OQ-S5.3) | **Open** | Untouched. |
+| P0-5 Verkle stem collisions (OQ-S5.3) | Built (RFC-0011) | Variable-depth stem tree; a version-1 state migrates on load. |
 | P1-6 CAS / per-consent serialization (OQ-S1, OQ-D1) | **Open** | Store is still last-writer-wins; no cross-instance lock. |
 | P1-7 SNP attestation verifier, policy engine (OQ-A1/A2/A3) | Built | SNP profile, chain to AMD roots, measurement/TCB/policy-bit engine; one IDENTITY report per boot. First boot on hardware not done. |
 | P1-7 Reproducible measurement (OQ-A4, §9.1) | Partial | `cli tee measure` precomputes the launch digest; the CI step that publishes it per release does not exist. |
 | P1-7b Attested runtime manifest (§4.5, A13) | Built | Bound at boot, disclosed in every commitment, source policy in the validator. Yapily prod/sandbox tell remains a credential commitment only. |
-| P1-8 True non-membership proofs (OQ-S5.2) | **Open** | Moot for dedup after R1/R3; still a read-integrity gap. |
+| P1-8 True non-membership proofs (OQ-S5.2) | Built (RFC-0011) | Absence through an empty slot, a foreign stem, or a zero slot; every ADDED change carries one under the previous root, and the CLI rejects an ADDED without it under `--require-production`. |
 | P1-8b BDP → fingerprint committee (§2.1, §7.4) | Built (PR #74) | Claims per page; seals not yet consumed. |
 | §2.2 / OQ-M3 Attester certification | Built | The SRA's secp256k1 attester key signs `(enclave_pk, measurements, TCB, rm_digest)` recoverably over `keccak256`; loaded at boot, disclosed on the wire, verified by recovering the signer's Ethereum address. No L2, no revocation record, no runtime registration endpoint. |
 | §4.4 RA-TLS | Built (intra-deployment) | Mutually attested TLS between instances, used for key distribution. Client-facing TLS terminating in-TEE and RA-TLS to consumers: open. |
@@ -700,7 +700,7 @@ SEV-SNP device paths is still outstanding.
 | Fingerprint + global dedup + committee key mgmt | **`psonet/fingerprint-service-next`** (external, alpha) — threshold VOPRF over BLS12-381, dealerless DKG + proactive resharing, Simplex BFT, consensus-ordered `(epoch,F)` dedup + two-step seal, blind by construction (§2.1). Reference for the DKG/resharing/consensus stack BDP lacks. |
 | AEAD / wrap | `chacha20poly1305` (XChaCha), `aead`; wrap = same construction, wrap-specific AAD |
 | KDF/HMAC | `hkdf`, `hmac`, `sha2` |
-| Verkle | `bdp-sync-commitment-verkle` — KZG/BLS12-381, 256-ary, multiproofs present. **Must fix before reliance:** replace dev SRS (forgeable τ), implement true non-membership, fix 4-of-32-byte stem-collision keying (OQ-S5) |
+| Verkle | `bdp-sync-commitment-verkle` — KZG/BLS12-381, 256-ary variable-depth stem tree, multiproofs, true non-membership (RFC-0011); SRS from a pinned ceremony source (RFC-0010) |
 | RA-TLS | `rustls` custom verifier with SNP report extension |
 | Store client | `sqlx`/`tokio-postgres` (Postgres-as-KV) — swappable |
 | L2 integration | deployment registry + head tracking + seal verification (contract/module per OQ-S7) |

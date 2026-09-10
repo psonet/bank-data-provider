@@ -34,7 +34,7 @@ fn push_u32(out: &mut Vec<u8>, n: usize) {
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Version of the canonical form this verifier understands.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 2;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 3;
 
 /// Provider name of the mock data source.
 pub const MOCK_PROVIDER: &str = "mock";
@@ -62,6 +62,8 @@ pub struct ManifestFields<'a> {
     pub sealing_key_is_zero: bool,
     /// Measurements this instance hands the enclave key to (RFC-0009).
     pub peer_measurements: &'a [Vec<u8>],
+    /// Digest of the KZG SRS the proofs are made under (RFC-0010).
+    pub srs_digest: &'a [u8; 32],
 }
 
 impl ManifestFields<'_> {
@@ -84,6 +86,7 @@ impl ManifestFields<'_> {
         for m in self.peer_measurements {
             push_len_prefixed(&mut out, m);
         }
+        out.extend_from_slice(self.srs_digest);
         out
     }
 
@@ -167,6 +170,10 @@ pub enum SourceViolation {
     ZeroSealingKey,
     /// The provider is not one the policy has rules for.
     UnknownProvider(String),
+    /// Proofs are made under the development SRS (public trapdoor).
+    DevelopmentSrs,
+    /// The SRS digest is not one the policy accepts.
+    UnknownSrs { actual: [u8; 32] },
 }
 
 impl fmt::Display for SourceViolation {
@@ -188,6 +195,12 @@ impl fmt::Display for SourceViolation {
             ),
             Self::ZeroSealingKey => f.write_str("all-zero sealing key (development identity)"),
             Self::UnknownProvider(p) => write!(f, "no policy for provider '{p}'"),
+            Self::DevelopmentSrs => {
+                f.write_str("commitment proofs use the development SRS (public trapdoor)")
+            }
+            Self::UnknownSrs { actual } => {
+                write!(f, "SRS digest {} is not accepted", hex::encode(actual))
+            }
         }
     }
 }
@@ -213,6 +226,10 @@ pub struct SourcePolicy {
     /// Per provider, the acceptable `provider_environment` values. A
     /// provider absent from the map has no environment constraint.
     pub production_environments: BTreeMap<String, Vec<String>>,
+    /// Reject the development SRS (RFC-0010).
+    pub forbid_dev_srs: bool,
+    /// SRS digests accepted. Empty means any (subject to `forbid_dev_srs`).
+    pub accepted_srs_digests: Vec<[u8; 32]>,
 }
 
 impl SourcePolicy {
@@ -225,6 +242,8 @@ impl SourcePolicy {
             require_known_provider: false,
             production_base_urls: BTreeMap::new(),
             production_environments: BTreeMap::new(),
+            forbid_dev_srs: false,
+            accepted_srs_digests: Vec::new(),
         }
     }
 
@@ -260,6 +279,8 @@ impl SourcePolicy {
             require_known_provider: true,
             production_base_urls,
             production_environments,
+            forbid_dev_srs: true,
+            accepted_srs_digests: Vec::new(),
         }
     }
 
@@ -309,6 +330,17 @@ impl SourcePolicy {
             }
         }
 
+        if self.forbid_dev_srs && *m.srs_digest == bdp_sync_commitment_verkle::dev_srs_digest() {
+            violations.push(SourceViolation::DevelopmentSrs);
+        }
+        if !self.accepted_srs_digests.is_empty()
+            && !self.accepted_srs_digests.contains(m.srs_digest)
+        {
+            violations.push(SourceViolation::UnknownSrs {
+                actual: *m.srs_digest,
+            });
+        }
+
         if violations.is_empty() {
             Ok(())
         } else {
@@ -322,10 +354,11 @@ mod tests {
     use super::*;
 
     const PEERS: &[Vec<u8>] = &[];
+    const SRS: &[u8; 32] = &[0xD1; 32];
 
     fn teller_prod() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 2,
+            schema_version: 3,
             provider: "teller",
             build_profile: "release",
             effective_base_url: "https://api.teller.io",
@@ -334,12 +367,13 @@ mod tests {
             credential_id: "app_123",
             sealing_key_is_zero: false,
             peer_measurements: PEERS,
+            srs_digest: SRS,
         }
     }
 
     fn mock() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 2,
+            schema_version: 3,
             provider: "mock",
             build_profile: "release",
             effective_base_url: "",
@@ -348,6 +382,7 @@ mod tests {
             credential_id: "",
             sealing_key_is_zero: true,
             peer_measurements: PEERS,
+            srs_digest: SRS,
         }
     }
 
@@ -364,6 +399,7 @@ mod tests {
             credential_id: "app_123".into(),
             sealing_key_is_zero: false,
             peer_measurements: Vec::new(),
+            srs_digest: [0xD1; 32],
         };
         assert_eq!(teller_prod().canonical_bytes(), theirs.canonical_bytes());
         assert_eq!(teller_prod().digest(), theirs.digest());
@@ -389,12 +425,12 @@ mod tests {
         ));
 
         let future = ManifestFields {
-            schema_version: 3,
+            schema_version: 4,
             ..m.clone()
         };
         assert!(matches!(
             verify_manifest_digest(&future, &future.digest()),
-            Err(ManifestVerificationError::UnsupportedSchema { version: 3 })
+            Err(ManifestVerificationError::UnsupportedSchema { version: 4 })
         ));
     }
 
@@ -500,6 +536,28 @@ mod tests {
             ..plaid
         };
         assert!(policy.evaluate(&sandbox).is_err());
+    }
+
+    #[test]
+    fn test_production_policy_rejects_dev_srs_and_unlisted_srs() {
+        let dev = bdp_sync_commitment_verkle::dev_srs_digest();
+        let policy = SourcePolicy::production();
+        let on_dev = ManifestFields {
+            srs_digest: &dev,
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&on_dev),
+            Err(vec![SourceViolation::DevelopmentSrs])
+        );
+        let mut pinned = SourcePolicy::production();
+        pinned.accepted_srs_digests = vec![[0xEE; 32]];
+        assert!(matches!(
+            pinned.evaluate(&teller_prod()).unwrap_err()[..],
+            [SourceViolation::UnknownSrs { .. }]
+        ));
+        pinned.accepted_srs_digests = vec![*SRS];
+        assert_eq!(pinned.evaluate(&teller_prod()), Ok(()));
     }
 
     #[test]

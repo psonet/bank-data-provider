@@ -47,10 +47,11 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    compute_content_hash, compute_id_hash, manifest_digest, verify_change_signature,
-    verify_commitment_signature, verify_local_attestation, verify_registration,
-    verify_snp_attestation, AttestationPolicy, AttesterAddress, ChangeFields, CommitmentFields,
-    ManifestFields, RegistrationFields, SnpRoots, SourcePolicy,
+    check_srs_digest, compute_content_hash, compute_id_hash, install_srs_from_spec, is_dev_srs,
+    manifest_digest, verify_change_proof, verify_change_signature, verify_commitment_signature,
+    verify_local_attestation, verify_registration, verify_snp_attestation, AttestationPolicy,
+    ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
+    ProofVerificationError, RegistrationFields, SnpRoots, SourcePolicy, SrsFormat, SrsSpec,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -272,6 +273,27 @@ enum TransactionAction {
         /// `snp=21`, `microcode=209`. SEV-SNP only.
         #[arg(long = "tcb-floor", value_name = "NAME=VER")]
         tcb_floor: Vec<String>,
+        /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010): a file
+        /// path, `file://` or `http(s)://` URL of the Ethereum KZG ceremony
+        /// file. Without it the embedded development SRS is used, which a
+        /// production prover does not run.
+        #[arg(long = "srs", value_name = "PATH|URL")]
+        srs: Option<String>,
+        /// Layout of `--srs`: `ethereum-kzg-json` (default) or
+        /// `bdp-srs-bin` — the canonical bytes of
+        /// `bdp-sync-commitment-verkle` (`KzgSrs::canonical_bytes`, i.e.
+        /// `parse_ethereum_kzg_json(..)?.canonical_bytes()`), which no
+        /// shipped tool writes today; the validator's C ABI
+        /// `bdp_install_srs` accepts only that format.
+        #[arg(
+            long = "srs-format",
+            value_name = "FORMAT",
+            default_value = "ethereum-kzg-json"
+        )]
+        srs_format: String,
+        /// SHA-256 (hex) of the `--srs` bytes. Required with `--srs`.
+        #[arg(long = "srs-sha256", value_name = "HEX")]
+        srs_sha256: Option<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -294,7 +316,57 @@ enum TransactionAction {
         /// Minimum TCB component version, `name=version` (repeatable).
         #[arg(long = "tcb-floor", value_name = "NAME=VER")]
         tcb_floor: Vec<String>,
+        /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010).
+        #[arg(long = "srs", value_name = "PATH|URL")]
+        srs: Option<String>,
+        /// Layout of `--srs`: `ethereum-kzg-json` (default) or
+        /// `bdp-srs-bin` — the canonical bytes of
+        /// `bdp-sync-commitment-verkle` (`KzgSrs::canonical_bytes`, i.e.
+        /// `parse_ethereum_kzg_json(..)?.canonical_bytes()`), which no
+        /// shipped tool writes today; the validator's C ABI
+        /// `bdp_install_srs` accepts only that format.
+        #[arg(
+            long = "srs-format",
+            value_name = "FORMAT",
+            default_value = "ethereum-kzg-json"
+        )]
+        srs_format: String,
+        /// SHA-256 (hex) of the `--srs` bytes. Required with `--srs`.
+        #[arg(long = "srs-sha256", value_name = "HEX")]
+        srs_sha256: Option<String>,
     },
+}
+
+/// Build the SRS spec from the CLI flags.
+fn srs_spec(srs: Option<String>, srs_format: &str, srs_sha256: Option<String>) -> SrsSpec {
+    let Some(source) = srs else {
+        if srs_sha256.is_some() {
+            eprintln!("--srs-sha256 given without --srs: nothing to pin");
+            std::process::exit(2);
+        }
+        if srs_format != "ethereum-kzg-json" {
+            eprintln!("--srs-format given without --srs: nothing to parse");
+            std::process::exit(2);
+        }
+        return SrsSpec::default();
+    };
+    let format = match srs_format {
+        "ethereum-kzg-json" => SrsFormat::EthereumKzgJson,
+        "bdp-srs-bin" => SrsFormat::BdpSrsBin,
+        other => {
+            eprintln!("Unknown --srs-format '{other}' (expected ethereum-kzg-json or bdp-srs-bin)");
+            std::process::exit(2);
+        }
+    };
+    if srs_sha256.is_none() {
+        eprintln!("--srs requires --srs-sha256 <hex>: the SRS bytes must be pinned");
+        std::process::exit(2);
+    }
+    SrsSpec {
+        source,
+        format,
+        sha256: srs_sha256,
+    }
 }
 
 /// Build the attestation policy from the CLI flags.
@@ -823,47 +895,76 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             .address(volo::net::Address::from(addr))
             .build();
 
-    let (consent_id, account_id, end, after, require_production, accept_measurement, tcb_floor) =
-        match action {
-            TransactionAction::Load {
-                consent,
-                account,
-                start,
-                end,
-                require_production,
-                accept_measurement,
-                tcb_floor,
-            } => (
-                consent,
-                account,
-                end,
-                After::StartTimestamp(Timestamp {
-                    seconds: start,
-                    nanos: 0,
-                    ..Default::default()
-                }),
-                require_production,
-                accept_measurement,
-                tcb_floor,
-            ),
-            TransactionAction::Continue {
-                consent,
-                account,
-                end,
-                cursor,
-                require_production,
-                accept_measurement,
-                tcb_floor,
-            } => (
-                consent,
-                account,
-                end,
-                After::Cursor(cursor.into()),
-                require_production,
-                accept_measurement,
-                tcb_floor,
-            ),
-        };
+    let (
+        consent_id,
+        account_id,
+        end,
+        after,
+        require_production,
+        accept_measurement,
+        tcb_floor,
+        srs,
+    ) = match action {
+        TransactionAction::Load {
+            consent,
+            account,
+            start,
+            end,
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            srs,
+            srs_format,
+            srs_sha256,
+        } => (
+            consent,
+            account,
+            end,
+            After::StartTimestamp(Timestamp {
+                seconds: start,
+                nanos: 0,
+                ..Default::default()
+            }),
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            srs_spec(srs, &srs_format, srs_sha256),
+        ),
+        TransactionAction::Continue {
+            consent,
+            account,
+            end,
+            cursor,
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            srs,
+            srs_format,
+            srs_sha256,
+        } => (
+            consent,
+            account,
+            end,
+            After::Cursor(cursor.into()),
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            srs_spec(srs, &srs_format, srs_sha256),
+        ),
+    };
+
+    // Load the SRS the proofs will be checked under (RFC-0010) before the
+    // stream so a bad pin fails fast and the digest is known for the
+    // manifest comparison below.
+    let srs_load_start = Instant::now();
+    let loaded_srs_digest = match install_srs_from_spec(&srs).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Failed to load the SRS from --srs: {e}");
+            std::process::exit(2);
+        }
+    };
+    let srs_load_elapsed = srs_load_start.elapsed();
     let policy = match attestation_policy(require_production, &accept_measurement, &tcb_floor) {
         Ok(p) => p,
         Err(e) => {
@@ -930,6 +1031,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         credential_id: String,
         sealing_key_is_zero: bool,
         peer_measurements: Vec<Vec<u8>>,
+        srs_digest: [u8; 32],
     }
     impl DisclosedManifest {
         fn fields(&self) -> ManifestFields<'_> {
@@ -943,6 +1045,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 credential_id: &self.credential_id,
                 sealing_key_is_zero: self.sealing_key_is_zero,
                 peer_measurements: &self.peer_measurements,
+                srs_digest: &self.srs_digest,
             }
         }
     }
@@ -1195,6 +1298,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                     .iter()
                                     .map(|pm| pm.to_vec())
                                     .collect(),
+                                srs_digest: m.srs_digest.as_ref().try_into().unwrap_or([0u8; 32]),
                             });
 
                     // Extract attestation fields.
@@ -1257,10 +1361,40 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     }
     let sig_verify_elapsed = sig_verify_start.elapsed();
 
+    // -- Verify commitment proofs (RFC-0003 under the RFC-0010 SRS) --
+    //
+    // Proofs are only meaningful under the SRS the prover disclosed; when it
+    // differs from the loaded one they are reported as unchecked rather
+    // than as failed.
+    let disclosed_srs_digest = runtime_manifest.as_ref().map(|m| m.srs_digest);
+    let srs_matches = disclosed_srs_digest.as_ref().map(check_srs_digest);
+    let proof_verify_start = Instant::now();
+    let mut proof_results: Vec<Result<PreviousProof, ProofVerificationError>> =
+        Vec::with_capacity(buffered_changes.len());
+    if commitment_root.is_empty() {
+        // No commitment: nothing to verify against.
+    } else if matches!(srs_matches, Some(Ok(()))) {
+        for bc in &buffered_changes {
+            proof_results.push(verify_change_proof(
+                &commitment_root,
+                &prev_commitment_root,
+                &ProofFields {
+                    change_type: bc.change_type,
+                    id_hash: &bc.id_hash,
+                    content_hash: &bc.content_hash,
+                    prev_proof: &bc.prev_proof,
+                    curr_proof: &bc.curr_proof,
+                },
+            ));
+        }
+    }
+    let proofs_checked = !proof_results.is_empty();
+    let proof_verify_elapsed = proof_verify_start.elapsed();
+
     // -- Print table with SIG column --
 
     let mut table =
-        Table::new("{:>}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}");
+        Table::new("{:>}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}");
     table.add_row(
         Row::new()
             .with_cell("#")
@@ -1274,7 +1408,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             .with_cell("CONS")
             .with_cell("PROOF")
             .with_cell("NAME")
-            .with_cell("SIG"),
+            .with_cell("SIG")
+            .with_cell("PRF"),
     );
 
     for (i, row) in display_rows.iter().enumerate() {
@@ -1282,6 +1417,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             "\u{2713}" // ✓
         } else {
             "\u{2717}" // ✗
+        };
+        let proof_icon = match proof_results.get(i) {
+            Some(Ok(_)) => "\u{2713}",  // ✓
+            Some(Err(_)) => "\u{2717}", // ✗
+            None => "-",                // not checked
         };
         let tx_type = if row.is_consumption { "\u{2713}" } else { "" };
 
@@ -1298,26 +1438,96 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 .with_cell(tx_type)
                 .with_cell(&row.proof_str)
                 .with_cell(&row.name)
-                .with_cell(sig_icon),
+                .with_cell(sig_icon)
+                .with_cell(proof_icon),
         );
     }
 
     print!("{table}");
     eprintln!("--- Stream complete: {count} change(s) ---");
 
+    let mut source_policy_failed = false;
+
     if !commitment_root.is_empty() {
         eprintln!();
-        eprintln!("--- Sync Commitment (RFC-0003) ---");
+        eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
         eprintln!("  Root:           {}", hex::encode(&commitment_root));
         eprintln!("  Prev root:      {}", hex::encode(&prev_commitment_root));
         eprintln!("  Transactions:   {commitment_tx_count}");
+
+        // RFC-0010: which SRS the proofs are under, and whether they hold.
+        let srs_label = |d: &[u8; 32]| {
+            if is_dev_srs(d) {
+                format!("{} (DEVELOPMENT SRS, public trapdoor)", hex::encode(d))
+            } else {
+                hex::encode(d)
+            }
+        };
+        eprintln!("  SRS loaded:     {}", srs_label(&loaded_srs_digest));
+        match (disclosed_srs_digest.as_ref(), &srs_matches) {
+            (Some(d), Some(Ok(()))) => {
+                eprintln!("  SRS disclosed:  {} (matches) \u{2713}", srs_label(d));
+                let ok = proof_results.iter().filter(|r| r.is_ok()).count();
+                let absence = proof_results
+                    .iter()
+                    .filter(|r| matches!(r, Ok(PreviousProof::VerifiedAbsence)))
+                    .count();
+                let total = proof_results.len();
+                let mark = if ok == total { "\u{2713}" } else { "\u{2717}" };
+                eprintln!(
+                    "  Proofs:         {ok}/{total} verified against the root {mark}{}",
+                    if absence > 0 {
+                        format!(" ({absence} with previous-state absence proofs)")
+                    } else {
+                        String::new()
+                    }
+                );
+                for (i, r) in proof_results.iter().enumerate() {
+                    if let Err(e) = r {
+                        eprintln!("    - change #{}: {e}", i + 1);
+                    }
+                }
+                if ok != total {
+                    source_policy_failed = true;
+                }
+                // RFC-0011: every ADDED change can prove the key was absent
+                // before; one that does not is hiding whether it was.
+                let added_without_absence = proof_results
+                    .iter()
+                    .zip(&buffered_changes)
+                    .filter(|(r, bc)| bc.change_type == 1 && matches!(r, Ok(PreviousProof::Absent)))
+                    .count();
+                if added_without_absence > 0 {
+                    eprintln!(
+                        "  Absence:        {added_without_absence} ADDED change(s) carry no \
+                         previous-state absence proof \u{2717}"
+                    );
+                    if require_production {
+                        source_policy_failed = true;
+                    }
+                }
+            }
+            (Some(d), Some(Err(_))) => {
+                eprintln!(
+                    "  SRS disclosed:  {} (DIFFERS from the loaded SRS) \u{2717}",
+                    srs_label(d)
+                );
+                eprintln!("  Proofs:         not checked; pass --srs with the prover's SRS");
+                if require_production {
+                    source_policy_failed = true;
+                }
+            }
+            _ => {
+                eprintln!("  SRS disclosed:  none (manifest not disclosed)");
+                eprintln!("  Proofs:         not checked");
+            }
+        }
     }
 
     // -- Verify attestation and print verification summary --
 
     let attestation_start = Instant::now();
     let mut attestation_ok = false;
-    let mut source_policy_failed = false;
 
     if let Some(pk) = enclave_public_key {
         eprintln!();
@@ -1559,6 +1769,10 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     eprintln!("  Stream (all changes): {:>8.2?}", stream_elapsed);
     eprintln!("  Hashing ({count} tx):     {:>8.2?}", hash_duration);
     eprintln!("  Sig verify ({count} tx):  {:>8.2?}", sig_verify_elapsed);
+    eprintln!("  SRS load:             {:>8.2?}", srs_load_elapsed);
+    if proofs_checked {
+        eprintln!("  Proof verify ({count} tx):{:>8.2?}", proof_verify_elapsed);
+    }
     if attestation_ok {
         eprintln!("  Attestation verify:   {:>8.2?}", attestation_elapsed);
     }
@@ -1573,7 +1787,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     if source_policy_failed {
         eprintln!();
-        eprintln!("Rejected: the disclosed data source does not satisfy the requested policy.");
+        eprintln!("Rejected: the stream does not satisfy the requested policy (see the verification summary).");
         std::process::exit(1);
     }
 }

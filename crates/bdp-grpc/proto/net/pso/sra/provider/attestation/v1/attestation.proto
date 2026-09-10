@@ -42,12 +42,13 @@ message TcbComponent {
 //       || u32le(len) || bank_identifier_scheme
 //       || u32le(len) || credential_id
 //       || sealing_key_is_zero (1 byte)
-//       || u32le(n) || [u32le(len) || peer_measurement]*)
+//       || u32le(n) || [u32le(len) || peer_measurement]*
+//       || srs_digest)
 //
 // is bound into the enclave's IDENTITY report (AttestationReport.report_data),
 // so a verifier recomputes it and rejects a manifest that does not match.
 message RuntimeManifest {
-  // Version of the canonical form above. Currently 2.
+  // Version of the canonical form above. Currently 3.
   uint32 schema_version = 1;
   // Provider type: "mock", "plaid", "yapily", "teller". "mock" means
   // fabricated data.
@@ -77,6 +78,12 @@ message RuntimeManifest {
   // profile stamps but never enforces it. Part of the canonical form (schema 2):
   //   ... || sealing_key_is_zero || u32le(n) || [u32le(len) || measurement]*
   repeated bytes peer_measurements = 9;
+  // SHA-256 of the canonical KZG SRS the commitment proofs are made under
+  // (RFC-0010). Verifiers load the same SRS by digest before checking
+  // proofs; the development SRS has a known digest that production
+  // policies reject. Part of the canonical form (schema 3): appended after
+  // the peer measurements.
+  bytes srs_digest = 10;
 }
 
 // The SRA's attester key certifying the enclave key (RFC-0008, design

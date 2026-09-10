@@ -109,8 +109,12 @@ flowchart LR
 **Value**: `content_hash(transaction)` — the same SHA-256 content hash from
 RFC-0002 (`crates/bdp-sync-adapter/src/snapshot.rs:content_hash()`)
 
-**Branching factor**: 256-ary — each internal node has up to 256 children,
-giving a fixed 4-level tree structure supporting ~4.3 billion key-value pairs.
+**Branching factor**: 256-ary — each internal node has up to 256 children.
+The tree is a variable-depth *stem tree* (RFC-0011): a leaf commits its
+31-byte stem (`key[..31]`) and 256 value slots indexed by `key[31]`, and
+sits as high as its stem is unique; a leaf whose prefix another stem shares
+is pushed down under a new internal node. Every key therefore has its own
+slot, and every key has a proof, of membership or of absence.
 
 **Commitment scheme**: KZG polynomial commitments over the BLS12-381 pairing
 curve. Each internal node stores a polynomial whose evaluations represent the
@@ -122,10 +126,11 @@ constant-size proofs regardless of tree depth.
 larger than a 32-byte hash root but carries the algebraic structure needed
 for pairing-based proof verification.
 
-**Empty slot**: the identity element of the group — no special handling needed
+**Empty slot**: zero — an internal slot with no child opens to zero, which
+is one of the three forms of an absence proof.
 
-With the 4-level fixed structure, storage is O(n) where n is the number of
-transactions.
+Storage is O(n) where n is the number of transactions; with SHA-256 keys
+leaves sit at depth 2 or 3 for any realistic account.
 
 ### Immutable Leaf Freezing
 
@@ -198,14 +203,23 @@ new_root = state.root()
 // Each proved change is then signed by the enclave (RFC-0004)
 ```
 
+> **Implementation note (RFC-0010).** The wire carries only the sync's two
+> roots, so the implementation does not interleave proving and mutation as
+> the sketch above does: it holds the inner pages back, takes every
+> `prev_proof` against the previous tree, applies all mutations, then takes
+> every `curr_proof` against the final tree. Every `prev_proof` therefore
+> opens `prev_commitment_root` and every `curr_proof` opens
+> `commitment_root`, which is what the streaming verification below checks.
+> Pages before the last one return no changes.
+
 This separates concerns cleanly: the existing `TransactionSyncIntegration`
 + `TransactionSyncAdapter` layer decides *what* changed, RFC-0003 proves
 *that* it changed, RFC-0004 signs *who* produced it. Adding a new provider
 strategy requires no modifications to this layer.
 
-Each `insert` or `remove` touches at most 4 internal nodes (fixed 4-level
-tree with 256-ary branching). Proof generation is a single polynomial
-opening at each level.
+Each `insert` or `remove` touches the nodes on the key's path (two to four
+for realistic accounts, at most 31). Proof generation is one multiproof
+over an opening at each level plus the leaf's stem and value openings.
 
 Memory: O(n) for n transactions in the tree. The `VerkleSyncCommitment`
 (`bdp-sync-commitment-verkle`) stores a `Vec<([u8; 32], [u8; 32])>` of
@@ -243,9 +257,11 @@ Proves that no leaf with key K exists in the tree with root C.
 
 Structure: the same `CommitmentProof` format, but verified against a zero
 value (`[0u8; 32]`). The Verkle tree implements removal by inserting
-a zero value, so absence is represented as `key → 0` in the tree.
-The verifier calls `verify(root, key, None, proof)` which checks
-against the zero field element.
+a zero value, so a removed key is represented as `key → 0` in the tree.
+A key the tree never held is proven absent by the path ending in an empty
+slot or in a leaf whose committed stem differs from the key's (RFC-0011).
+The verifier calls `verify(root, key, None, proof)` which accepts any of
+the three forms and rejects a membership proof.
 
 ```
 verify(root, key, None, proof) → bool
@@ -260,14 +276,15 @@ proofs — immutable leaves in the tree are untouched:
 
 | ChangeType | Source | Proof against `prev_root` (`prev_proof`) | Proof against `curr_root` (`curr_proof`) |
 |---|---|---|---|
-| `ADDED` | New tx or new in mutable window | Non-membership proof (tx absent), or `None` on initial sync when the key path does not yet exist | Membership proof (tx present with value V) |
+| `ADDED` | New tx or new in mutable window | Non-membership proof (tx absent under `prev_root`, including under the empty root of an initial sync) | Membership proof (tx present with value V) |
 | `MODIFIED` | Previous mutable tx with changed hash | Membership proof (tx present with old value V₁) | Membership proof (tx present with new value V₂ = `content_hash(current)`) |
 | `REMOVED` | Previous mutable tx absent from re-fetch | Membership proof (tx present with value V) | Non-membership proof (tx absent) |
 
-`prev_proof` is `Option<CommitmentProof>` — it is `None` when the key's
-path does not yet exist in the tree. This occurs for `ADDED` changes
-during initial sync (empty tree) and is expected behaviour, not an error.
-The signing payload uses zero-length proof bytes when `prev_proof` is absent.
+`prev_proof` is `Option<CommitmentProof>` on the wire for compatibility
+with provers before RFC-0011, which sent none for an `ADDED` key without a
+leaf. A current prover always sends it; a verifier treats an `ADDED`
+change without one as unable to show the key was new. The signing payload
+uses zero-length proof bytes when `prev_proof` is absent.
 
 For `MODIFIED` changes, only the current transaction is included. The
 `prev_proof` encodes the old leaf value V₁ directly — the verifier

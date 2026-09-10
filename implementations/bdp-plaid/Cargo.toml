@@ -18,7 +18,7 @@ bdp-metrics.workspace = true
 
 # Workspace crates — sync pipeline (Path B: no bdp-sync-adapter)
 bdp-sync-commitment.workspace = true
-bdp-sync-commitment-verkle.workspace = true
+bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 bdp-sync-prover.workspace = true
 bdp-sync-prover-local.workspace = true
 

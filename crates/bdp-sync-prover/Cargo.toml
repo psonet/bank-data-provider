@@ -13,6 +13,7 @@ bdp-sync-commitment.workspace = true
 # Cryptography — hashing, and the attester (wallet) key that signs a
 # deployment registration: secp256k1 recoverable ECDSA over Keccak-256
 sha2.workspace = true
+hkdf.workspace = true
 sha3.workspace = true
 ed25519-dalek.workspace = true
 k256.workspace = true

@@ -30,3 +30,10 @@ runs:
     - name: cargo test (SQL integration, testcontainers)
       shell: bash
       run: cargo test -p bdp-kv-store-sql --features test-integration --no-fail-fast
+
+    # No workspace member enables `blst` by default, so `--workspace` above
+    # never compiles the production-intended BLS12-381 backend nor runs the
+    # ceremony-SRS test under it (RFC-0010).
+    - name: cargo test (blst backend)
+      shell: bash
+      run: cargo test -p bdp-sync-commitment-verkle --features blst --no-fail-fast

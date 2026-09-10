@@ -21,8 +21,9 @@ that applies now.
 | Instance-to-instance channel | RA-TLS: mutually attested TLS, each certificate bound by the peer's own hardware report; peers must run the same runtime manifest | Used for anything beyond key distribution (roster ops, OPRF) |
 | Instances of one deployment | `local`: instances sharing a sealing key share one identity. `snp`: one enclave key per deployment, kept across restarts in a sealed cache and handed to attested joiners over RA-TLS (RFC-0009) | Roster and eviction by resharing (design §5.3) |
 | Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment` | Submission to L2 |
-| Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain and registration; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
-| Storage | **Not encrypted by the enclave.** Content hashes and commitment state only for transactions; provider tokens in plaintext | Epoch-keyed AEAD envelopes over the KV store (design §5–6) |
+| Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain, registration and, under the disclosed SRS, the RFC-0003 proofs; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
+| Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
+| Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under a key derived from the enclave secret (RFC-0010); transactions never persisted; hashes and commitment state only | Epoch KEKs via threshold OPRF, provable erasure, index-key blinding (design §5–6) |
 
 ---
 
@@ -162,9 +163,12 @@ The `--- Verification ---` block prints one line per check: per-change
 signatures, manifest and source policy (including the `peer admission`
 list when the instance distributes its key), commitment signature,
 attestation (with the measurement read out of the verified document),
-registration, enclave key. Add `--require-production` to turn the block into a gate
+registration, enclave key. The `--- Sync Commitment ---` block above it
+names the SRS the prover disclosed and, when it is the one the CLI loaded
+(`--srs`, section 7), whether every change's proof opens the root (the
+`PRF` column). Add `--require-production` to turn both into a gate
 (exit code 1 on any rejection); against the mock provider that gate fails
-by design (`provider is mock`, `all-zero sealing key`).
+by design (`provider is mock`, `all-zero sealing key`, development SRS).
 
 ---
 
@@ -521,21 +525,21 @@ failed read as a failed handshake.
 
 ## 6. How the storage is encrypted
 
-**It is not encrypted by the enclave.** The design (§5–6) specifies
-epoch-keyed AEAD envelopes over an untrusted KV store, with keys derived
-through a threshold OPRF so no single party holds them. None of that is
-implemented; RFC-0008 put it out of scope. This section says what is at
-rest instead, and what protects it.
+The consent store is sealed by the enclave (RFC-0010 Stage 2). Everything
+else at rest is hashes and commitments, and the transaction stream is
+never persisted. The design's full scheme (§5–6: epoch KEKs derived by a
+threshold OPRF, provable erasure) is not built; what is built is the
+per-record envelope with one deployment key.
 
 ### 6.1 What the store holds
 
-| Namespace | Content | Protection today |
+| Namespace | Content | Protection |
 |---|---|---|
-| `consent_records` | Consent metadata and the provider tokens (`provider_data`) | **Plaintext.** These are live bank-access credentials, the highest-value asset at rest (design §3.1). |
-| `pending_index`, `provider_ref_index` | Lookup keys `installation_id:institution_id` and provider references | Plaintext identifiers |
+| `consent_records` | Consent metadata and the provider tokens (`provider_data`) | **Sealed** (6.2): the database, its backups and anyone with SQL access see ciphertext |
+| `pending_index`, `provider_ref_index` | `installation_id:institution_id` / provider reference → consent id | Values sealed; the lookup **keys are plaintext identifiers** (design §6.4 blinding is not built) |
 | `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | One-way hashes; 21-day TTL |
 | `sync_state` | Verkle tree state: KZG commitments and leaf hashes | No PFI; 21-day TTL |
-| `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | **Ciphertext only**: XChaCha20-Poly1305 under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it. The one thing at rest the enclave does encrypt. |
+| `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | Ciphertext under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it |
 
 Transactions, accounts, balances and names are **never persisted**; they
 exist in memory during a gRPC stream only. Confidentiality of financial
@@ -543,14 +547,68 @@ data at rest is therefore a data-flow property, not a cryptographic one
 (design §3.1 point 2), and it regresses silently if a future feature
 caches PFI.
 
-### 6.2 What an operator must do now
+### 6.2 The envelope
 
-Because the enclave does not encrypt, the protections are the store's and
-the host's:
+```text
+store_kek  = HKDF-SHA256(enclave_seed, "bdp-store-kek-v1")          kek_id = SHA-256(store_kek)[..8]
+dek        = random 32 bytes per write
+wrap       = XChaCha20-Poly1305(store_kek, wrap_nonce, dek,   aad = ns ‖ key ‖ "wrap"    ‖ v1)
+ciphertext = XChaCha20-Poly1305(dek,       nonce,      value, aad = ns ‖ key ‖ "payload" ‖ v1)
+record     = "BDPENV1" ‖ kek_id ‖ wrap_nonce ‖ wrap ‖ nonce ‖ ciphertext
+```
+
+- **The key exists only where the enclave key exists.** It is derived from
+  the enclave's Ed25519 seed: on the local profile that seed comes from
+  `sealing_key`, on SEV-SNP it is the seed of RFC-0009 (guest memory,
+  sealed cache, RA-TLS to joiners). Every instance of a deployment derives
+  the same key; it is never written anywhere; a re-genesis (new enclave
+  key) is a new store key.
+- **Records are bound to their place.** The AAD carries the namespace and
+  the key, so a ciphertext copied to another consent id or namespace fails
+  to open. A flipped byte fails authentication; a record from another
+  deployment is reported by `kek_id` as "sealed under key … but this
+  deployment's key is …".
+- **The store is built before the enclave boots**, so each binary hands
+  the wrapped namespaces an empty keyring and installs the derived key
+  right after `build_enclave`; a request that somehow arrived earlier
+  fails closed. Look for `Consent store envelope enabled (RFC-0010)` with
+  the `kek_id` in the startup log.
+
+### 6.3 Migrating an existing store
+
+Records written before RFC-0010 have no envelope. With the default
+`accept_plaintext = true` they are read as plaintext (one warning per
+namespace per process), and re-sealed by their next write. To finish a
+migration: run with the default until every consent has been updated at
+least once (or trigger updates), then set
+
+```hocon
+tee {
+  store_envelope {
+    enabled = true
+    accept_plaintext = false   # an unsealed record is now a read error
+  }
+}
+```
+
+`enabled = false` writes plaintext and refuses to read sealed records; it
+is for development, not a way to fall back on a sealed store.
+
+### 6.4 What losing the key means
+
+The store key follows the enclave key. If a deployment loses its enclave
+identity (every instance lost its sealed cache and no peer is up; see
+section 3), the new enclave derives a different store key and every
+consent record becomes unreadable: users re-consent. The design accepts
+this (OQ-G4: re-fetchable state). Keep at least one member alive during
+host migrations, exactly as for the signing identity.
+
+### 6.5 What an operator must still do
 
 - Encrypt the PostgreSQL volume and connection (`sslmode=require` in the
-  store connection string; disk encryption on the host), and keep the
-  database off shared infrastructure.
+  store connection string; disk encryption on the host). The envelope
+  protects token bytes, not index keys or metadata such as record
+  timestamps and sizes.
 - Treat the consent store as a credential store: restrict who can read it,
   log access, and revoke and delete consents when a host is suspected
   compromised. Revoking at the provider invalidates the token wherever a
@@ -559,20 +617,141 @@ the host's:
   default 21). Note the known leak: deleting a consent does not delete its
   snapshots and tree state; they age out by TTL (design OQ-K5).
 - On SNP, guest memory is encrypted by the platform, so the in-memory
-  transaction stream is protected from the host; on the local profile it
-  is not.
+  transaction stream and the store key are protected from the host; on the
+  local profile they are not.
 
-### 6.3 What the design adds later
+### 6.6 What the design adds later
 
-Epoch-tagged AEAD envelopes (`XChaCha20-Poly1305`, AAD = namespace ‖ key ‖
-version ‖ epoch ‖ schema) wrapping every record under per-record keys,
-themselves wrapped under monthly epoch KEKs derived by a threshold OPRF
-across attested instances; record- and epoch-level erasure become
-provable key destruction (design §5.5, G8). The first target named by the
-design is `provider_data`, since it is the only high-value plaintext.
-That work needs the roster and DKG of §5 and is not part of RFC-0008.
+Monthly epoch KEKs derived by a threshold OPRF across attested instances
+(no single instance holds the key), record- and epoch-level erasure as
+provable key destruction (design §5.5, G8), and blinded index keys (§6.4).
+The record format already carries `kek_id` so a rotation can re-wrap DEKs
+without touching payloads.
 
 ---
+
+## 7. The Verkle SRS (RFC-0010)
+
+Every RFC-0003 proof is a KZG opening under a structured reference string
+(SRS). Until RFC-0010 the SRS was compiled in with a trapdoor derived from
+a public string, so anyone could forge proofs. Now each binary **loads**
+its SRS at startup from a source you pin, and **discloses** which one it
+loaded:
+
+```text
+srs_digest = SHA-256(canonical SRS bytes)   → runtime manifest (schema 3) → every SyncCommitment
+```
+
+The manifest digest is bound into the boot report and into the
+registration, so an operator cannot change the SRS without a new boot
+(and, because `rm_digest` changes, a re-signed registration).
+
+### 7.1 Choosing and pinning the source
+
+The production curve is BLS12-381 and the tree needs 256 monomial powers
+of τ in G₁ plus τ·G₂. The **Ethereum KZG ceremony** (EIP-4844) provides
+exactly this, published by `ethereum/consensus-specs` as
+`presets/mainnet/trusted_setups/trusted_setup_4096.json`. Fetch it once
+from GitHub, verify it, and host the copy where your deployment can reach
+it (an S3 bucket, a config volume, or the GitHub URL itself):
+
+```sh
+curl -fsSLo trusted_setup_4096.json \
+  https://raw.githubusercontent.com/ethereum/consensus-specs/<tag>/presets/mainnet/trusted_setups/trusted_setup_4096.json
+shasum -a 256 trusted_setup_4096.json
+# f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f
+```
+
+Then pin it:
+
+```hocon
+commitment {
+  srs {
+    source = "file:///etc/bdp/trusted_setup_4096.json"   # or a bare path, or an http(s) URL
+    format = "ethereum-kzg-json"
+    sha256 = "f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f"
+  }
+}
+```
+
+At startup the binary fetches the bytes (`file://`, a bare path or
+`http(s)://`; one attempt, no size cap — the pin is checked before
+anything is parsed), checks the pin (`SRS pin mismatch` is a startup
+failure), checks that the setup is built on the standard generators and
+that `e(τ·G₁, G₂) = e(G₁, τ·G₂)`, derives the tree's Lagrange basis and
+logs `KZG SRS installed from pinned source` with the `srs_digest`. The
+generator check matters: the RFC-0011 extension offset `H` is hashed to
+the curve independently of the setup, and its nothing-up-my-sleeve
+property assumes the basis is built on `G₁`; a setup on `s·G₁` for a
+known `s` would pass the pairing check and make `H` a known polynomial.
+Leaving the section out keeps the embedded development SRS and logs a
+warning; the mock provider runs that way.
+
+The `srs_digest` covers the canonical bytes **including the Lagrange
+basis this release derives** from the ceremony's monomial points, so it
+identifies the setup *as this code uses it*: the Ethereum ceremony
+setup's digest is
+
+```text
+21395a905fe4ee9f089b2330d5198e159e436164452f64be195d93f80468ff47
+```
+
+(pinned by `crates/bdp-sync-commitment-verkle/tests/ceremony_srs.rs`,
+which fails if the derivation changes). This is the value to put in
+`accepted_srs_digests` and to compare with `SRS disclosed`. (The Aztec Ignition transcript is over BN254, not the production
+curve; it is not usable here.)
+
+The other non-development format, `bdp-srs-bin`, is those canonical bytes
+themselves (`KzgSrs::canonical_bytes`). **No shipped tool writes them**:
+`generate-srs` only regenerates the development SRS, and neither the CLI
+nor the servers can export. Producing a `bdp-srs-bin` file today means a
+Rust one-liner against `bdp-sync-commitment-verkle`:
+
+```rust
+std::fs::write("srs.bin", parse_ethereum_kzg_json(&json)?.canonical_bytes())?;
+```
+
+Prefer `ethereum-kzg-json` and pin the ceremony file directly. The format
+matters for one consumer: the validator's C ABI `bdp_install_srs` accepts
+**only** `bdp-srs-bin` bytes, so a C caller that wants a production SRS
+must convert the ceremony file first (`bdp_install_dev_srs` is the only
+other install entry point, and it installs the development SRS).
+
+### 7.2 Verifying proofs with the CLI
+
+Give the CLI the same file and pin:
+
+```sh
+cli transaction load … \
+  --srs ./trusted_setup_4096.json \
+  --srs-sha256 f8e44a31ebf0a6d0734dcb301b0716e2c77f3ae18ed0cab0870fbcc2ca55616f
+```
+
+```text
+--- Sync Commitment (RFC-0003 / RFC-0010) ---
+  Root:           8f…
+  Prev root:      a3…
+  Transactions:   42
+  SRS loaded:     2139…
+  SRS disclosed:  2139… (matches) ✓
+  Proofs:         42/42 verified against the root ✓
+```
+
+`SRS disclosed … DIFFERS` means the prover runs a different SRS than the
+one you loaded: the proofs are not checked (they cannot be), and with
+`--require-production` the stream is rejected. A digest labelled
+`DEVELOPMENT SRS, public trapdoor` is the embedded one;
+`--require-production` rejects it through the source policy
+(`forbid_dev_srs`). Consumers using the validator library do the same
+with `install_srs_from_spec` / `check_srs_digest` / `verify_change_proof`.
+
+### 7.3 Rotating the SRS
+
+Change `commitment.srs`, restart every instance of the deployment (they
+must agree, or they will refuse each other's RA-TLS handshakes because
+`rm_digest` differs), and re-sign the registration (section 4.2) since
+it binds `rm_digest`. On SNP the enclave key survives the restart, so the
+`enclave_public_key` does not change.
 
 ## Known gaps to plan around
 
@@ -592,10 +771,9 @@ That work needs the roster and DKG of §5 and is not part of RFC-0008.
 - **Whole-cohort restart of an SNP deployment** whose members all lost
   their caches (for example a simultaneous host migration) is a re-genesis
   that must be re-registered; stagger such operations.
-- **Verkle proofs use a development SRS** with a publicly derivable
-  trapdoor (design OQ-S5); RFC-0003 proofs are not integrity evidence
-  until it is replaced. Independent of the TEE work, but it bounds what
-  the commitment root proves.
+- **Previous-state proofs of MODIFIED and REMOVED changes** cannot be
+  checked by a verifier that does not know the previous content hash; only
+  ADDED changes' absence proofs are verified end to end (RFC-0011).
 
 ---
 
@@ -612,6 +790,12 @@ tee {
   # both profiles
   deployment_registration_file = "/etc/bdp/registration.hex"   # from `cli attester sign`
 
+  # consent store envelope (RFC-0010)
+  store_envelope {
+    enabled          = true                    # seal consent records under HKDF(enclave seed)
+    accept_plaintext = true                    # read pre-envelope records; false once all are re-sealed
+  }
+
   # snp profile (RFC-0009)
   snp {
     identity_cache_path   = "/var/lib/bdp/identity.seal"  # sealed seed; keeps the key across restarts
@@ -621,6 +805,14 @@ tee {
     peer_measurements     = ["8c1e…", "a04f…"]             # who may join; own measurement always allowed;
                                                            # disclosed in the runtime manifest
     join_timeout_secs     = 10                             # per peer
+  }
+}
+
+commitment {
+  srs {                                        # RFC-0010; omit for the embedded development SRS
+    source = "https://…/trusted_setup_4096.json"   # file:///…, a bare path, s3 via any https URL
+    format = "ethereum-kzg-json"               # | "bdp-srs-bin" | "embedded-dev"
+    sha256 = "f8e44a31…616f"                   # of the raw bytes; startup fails on mismatch
   }
 }
 ```
@@ -633,4 +825,8 @@ tee {
 | Registration installed | `Deployment registered under attester 0x…` |
 | Unregistered | `Deployment is unregistered: no tee.deployment_registration_file…` |
 | Serving the key | `Serving the enclave key to attested peers (RFC-0009)` |
+| SRS installed | `KZG SRS installed from pinned source` (a warning names the development SRS) |
+| Store envelope on | `Consent store envelope enabled (RFC-0010)` with `kek_id` |
+| Store envelope off | `tee.store_envelope.enabled = false: consent records (provider tokens) are written in PLAINTEXT` |
+| Legacy record read | `read a pre-envelope plaintext record; it is re-sealed on its next write` |
 | Peer refused a joiner | `key distribution: joiner rejected` (member side), `could not obtain the enclave key from peer` (joiner side) |

@@ -684,6 +684,7 @@ mod tests {
             credential_id: "cred".into(),
             sealing_key_is_zero: false,
             peer_measurements: Vec::new(),
+            srs_digest: [0u8; 32],
         };
         let enclave = LocalEnclave::new([9u8; 32].into(), manifest).expect("enclave");
         let pk = enclave.public_key();

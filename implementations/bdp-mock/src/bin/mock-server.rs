@@ -20,10 +20,14 @@ use bdp_mock::config::{ConfigRoot, MockConfig, StoreConfig};
 use bdp_mock::consent_page::{consent_page_router, ConsentPageState};
 use bdp_mock::data_store::MockBankDataStore;
 use bdp_mock::{MockIntegration, MockProviderData};
-use bdp_store::{CommitmentStoreKv, ConsentStoreKv, SnapshotStoreKv};
+use bdp_store::{
+    CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore,
+    SnapshotStoreKv, StoreKek, STORE_KEK_LABEL,
+};
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
+use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::{
@@ -95,6 +99,7 @@ async fn run_server<CS, SS, SSS>(
     integration: Arc<MockIntegration>,
     bank_data_store: Arc<MockBankDataStore>,
     metrics: Arc<Metrics>,
+    envelope: EnvelopeKeyring,
 ) where
     CS: ConsentStore<MockProviderData> + 'static,
     SS: SnapshotStore + 'static,
@@ -147,6 +152,13 @@ async fn run_server<CS, SS, SSS>(
         Arc::clone(&metrics),
     ));
 
+    // The KZG SRS the commitment proofs are made under (RFC-0010): fetched
+    // from the pinned trusted source and installed process-wide before any
+    // commitment is computed; its digest is bound into the manifest.
+    let srs_digest = install_srs_from_spec(&config.commitment.srs)
+        .await
+        .expect("Failed to install the KZG SRS from `commitment.srs`");
+
     // The runtime manifest (design §4.5) discloses which data source this
     // measured binary is configured against; its digest is bound into the
     // enclave's boot IDENTITY report so a verifier can tell production from
@@ -165,6 +177,7 @@ async fn run_server<CS, SS, SSS>(
             .snp
             .peer_measurement_bytes()
             .expect("tee.snp.peer_measurements must be hex measurements"),
+        srs_digest,
     };
 
     // `tee.platform` selects the software enclave (sealing-key derived, the
@@ -179,6 +192,29 @@ async fn run_server<CS, SS, SSS>(
         tokio::spawn(server.run());
     }
     let enclave = Arc::new(built.enclave);
+    // RFC-0010: the consent store's envelope key is derived from the enclave
+    // secret, so it exists only where the enclave key does. Installed here,
+    // before the first request; the stores were built with an empty keyring.
+    if config.tee.store_envelope.enabled {
+        let kek = StoreKek::new(
+            enclave
+                .derive_key(STORE_KEK_LABEL)
+                .expect("Failed to derive the store envelope key from the enclave"),
+        );
+        info!(
+            kek_id = %hex::encode(kek.id()),
+            accept_plaintext = config.tee.store_envelope.accept_plaintext,
+            "Consent store envelope enabled (RFC-0010)",
+        );
+        envelope
+            .install(kek)
+            .expect("store envelope key installed twice");
+    } else {
+        warn!(
+            "tee.store_envelope.enabled = false: consent records (provider tokens) are \
+             written in PLAINTEXT"
+        );
+    }
     // The identity request an operator signs with `attester sign` (design
     // §10.3 step 3): everything the registration must cover.
     info!(
@@ -331,11 +367,6 @@ async fn main() {
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
     let config = root.mock;
 
-    // Eagerly deserialize the KZG SRS so the first request isn't penalized.
-    info!("Warming up KZG SRS ...");
-    bdp_sync_commitment_verkle::warmup_srs();
-    info!("KZG SRS ready");
-
     info!(
         bank_name = %config.bank_name,
         bank_data_connection = %redact_connection_string(&config.bank_data_connection_string),
@@ -382,14 +413,37 @@ async fn main() {
 
     let retention = Duration::from_secs(u64::from(config.commitment.retention_days) * 86400);
 
+    // RFC-0010: the consent namespaces are sealed under a key the enclave
+    // derives once it has booted (see run_server); the keyring is filled then.
+    let envelope = EnvelopeKeyring::new();
+    let envelope_config = EnvelopeConfig {
+        enabled: config.tee.store_envelope.enabled,
+        accept_plaintext: config.tee.store_envelope.accept_plaintext,
+    };
+
     match config.store {
         StoreConfig::InMemory => {
             info!("Using in-memory stores (data will not persist across restarts)");
             let backend = InMemoryBackend::open(&store_namespaces(retention));
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records"),
-                backend.namespace("pending_index"),
-                backend.namespace("provider_ref_index"),
+                EnvelopeKvStore::new(
+                    backend.namespace("consent_records"),
+                    "consent_records",
+                    envelope.clone(),
+                    envelope_config,
+                ),
+                EnvelopeKvStore::new(
+                    backend.namespace("pending_index"),
+                    "pending_index",
+                    envelope.clone(),
+                    envelope_config,
+                ),
+                EnvelopeKvStore::new(
+                    backend.namespace("provider_ref_index"),
+                    "provider_ref_index",
+                    envelope.clone(),
+                    envelope_config,
+                ),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(backend.namespace("snapshots")));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
@@ -403,6 +457,7 @@ async fn main() {
                 integration,
                 bank_data_store,
                 metrics,
+                envelope.clone(),
             )
             .await;
         }
@@ -427,15 +482,30 @@ async fn main() {
                 .await
                 .expect("failed to initialize SQL KV store");
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend
-                    .namespace("consent_records")
-                    .expect("consent_records namespace"),
-                backend
-                    .namespace("pending_index")
-                    .expect("pending_index namespace"),
-                backend
-                    .namespace("provider_ref_index")
-                    .expect("provider_ref_index namespace"),
+                EnvelopeKvStore::new(
+                    backend
+                        .namespace("consent_records")
+                        .expect("consent_records namespace"),
+                    "consent_records",
+                    envelope.clone(),
+                    envelope_config,
+                ),
+                EnvelopeKvStore::new(
+                    backend
+                        .namespace("pending_index")
+                        .expect("pending_index namespace"),
+                    "pending_index",
+                    envelope.clone(),
+                    envelope_config,
+                ),
+                EnvelopeKvStore::new(
+                    backend
+                        .namespace("provider_ref_index")
+                        .expect("provider_ref_index namespace"),
+                    "provider_ref_index",
+                    envelope.clone(),
+                    envelope_config,
+                ),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(
                 backend.namespace("snapshots").expect("snapshots namespace"),
@@ -453,6 +523,7 @@ async fn main() {
                 integration,
                 bank_data_store,
                 metrics,
+                envelope.clone(),
             )
             .await;
         }

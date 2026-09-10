@@ -56,11 +56,18 @@ fn g1_affine_to_bytes(p: &blst_p1_affine) -> [u8; 48] {
     out
 }
 
+/// Decode a compressed G1 point and check it lies in the prime-order
+/// subgroup. `blst_p1_uncompress` only checks the point is on the curve;
+/// arkworks' `deserialize_compressed` rejects non-subgroup points, and
+/// both backends must accept exactly the same encodings.
 fn g1_affine_from_bytes(bytes: &[u8; 48]) -> Result<blst_p1_affine, BLST_ERROR> {
     let mut out = blst_p1_affine::default();
     let err = unsafe { blst::blst_p1_uncompress(&mut out, bytes.as_ptr()) };
     if err != BLST_ERROR::BLST_SUCCESS {
         return Err(err);
+    }
+    if !unsafe { blst::blst_p1_affine_in_g1(&out) } {
+        return Err(BLST_ERROR::BLST_POINT_NOT_IN_GROUP);
     }
     Ok(out)
 }
@@ -155,11 +162,16 @@ fn g1_msm(bases: &[blst_p1_affine], scalars: &[blst_scalar]) -> blst_p1 {
 
 // ── G2 point helpers ──────────────────────────────────────────────────
 
+/// Decode a compressed G2 point with the subgroup check (see
+/// [`g1_affine_from_bytes`]).
 fn g2_affine_from_bytes(bytes: &[u8; 96]) -> Result<blst_p2_affine, BLST_ERROR> {
     let mut out = blst_p2_affine::default();
     let err = unsafe { blst::blst_p2_uncompress(&mut out, bytes.as_ptr()) };
     if err != BLST_ERROR::BLST_SUCCESS {
         return Err(err);
+    }
+    if !unsafe { blst::blst_p2_affine_in_g2(&out) } {
+        return Err(BLST_ERROR::BLST_POINT_NOT_IN_GROUP);
     }
     Ok(out)
 }
@@ -201,20 +213,15 @@ pub struct BlstSrs {
 pub static BLST_WEIGHTS: LazyLock<Vec<Fr>> =
     LazyLock::new(|| crate::kzg::deserialize_weights::<Fr>(crate::kzg::BLS12_381_WEIGHTS_BYTES));
 
-/// Pre-deserialized SRS in blst format, converted from the same binary data.
-pub static BLST_SRS: LazyLock<BlstSrs> = LazyLock::new(|| {
-    let bytes = crate::kzg::BLS12_381_SRS_BYTES;
-    deserialize_srs_blst(bytes)
-});
+/// The SRS in blst format, converted from the process-wide installed
+/// arkworks SRS (RFC-0010): whatever `install_bls12_381_srs` installed, or
+/// the embedded development SRS if nothing was.
+pub static BLST_SRS: LazyLock<BlstSrs> = LazyLock::new(|| srs_to_blst(crate::kzg::bls12_381_srs()));
 
-/// Deserialize SRS from the arkworks binary data into blst types.
-///
-/// Uses arkworks to deserialize, then converts each point to blst format
-/// via the Zcash-standard compressed representation (shared by both libraries).
-fn deserialize_srs_blst(data: &[u8]) -> BlstSrs {
+/// Convert an arkworks SRS into blst types via the Zcash-standard
+/// compressed representation (shared by both libraries).
+fn srs_to_blst(ark_srs: &crate::kzg::KzgSrs<ark_bls12_381::Bls12_381>) -> BlstSrs {
     use ark_serialize::CanonicalSerialize;
-
-    let ark_srs = crate::kzg::deserialize_srs::<ark_bls12_381::Bls12_381>(data);
 
     let convert_g1 = |p: &ark_bls12_381::G1Affine| -> blst_p1_affine {
         let mut bytes = [0u8; 48];
@@ -539,12 +546,6 @@ impl VectorCommitment<Fr> for BlstVectorCommitment {
     fn verify(queries: &[VerifyQuery<'_, Fr, Self>], proof: &BlstMultiProof) -> bool {
         verify_multi_proof(queries, proof)
     }
-}
-
-/// Eagerly initialize the BLST SRS and weights.
-pub fn warmup() {
-    let _ = &*BLST_SRS;
-    let _ = &*BLST_WEIGHTS;
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────

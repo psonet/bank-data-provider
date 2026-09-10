@@ -1,3 +1,19 @@
+//! Variable-depth Verkle stem tree (RFC-0011).
+//!
+//! ```text
+//! internal node   256 slots, slot b = scalar(commitment of the child at path ‖ b), 0 when empty
+//! leaf (stem s)   C_v = Commit(values[0..256])                 values indexed by key[31]
+//!                 E   = Commit([1, stem_fe(s), scalar(C_v)])     the node's commitment
+//! path            key[0], key[1], … until the first slot that is empty or holds a leaf
+//! ```
+//!
+//! A leaf sits as high as its 31-byte stem is unique; inserting a key whose
+//! path meets a leaf with another stem pushes that leaf down under a new
+//! internal node. Every key therefore has its own leaf slot (no two keys
+//! ever compete for a link, the RFC-0003 layout's stem-collision hazard),
+//! and every key has a proof: membership through its leaf, or absence
+//! through an empty slot, a leaf with another stem, or a zero slot.
+
 use ark_ff::{BigInteger, PrimeField};
 use hashbrown::HashMap;
 use sprs::CsVec;
@@ -5,6 +21,15 @@ use std::io;
 
 use bdp_sync_commitment::CommitmentSupport;
 use sparse::{csvec_get, csvec_set};
+
+/// Slots per node.
+pub const NODE_WIDTH: usize = 256;
+/// Bytes of a key that select the leaf (`key[..31]`); the last byte selects
+/// the slot inside the leaf.
+pub const STEM_LEN: usize = 31;
+/// Deepest internal node: two stems agreeing on 30 bytes still differ in
+/// the 31st, so a leaf is never deeper than `MAX_DEPTH`.
+pub const MAX_DEPTH: usize = STEM_LEN;
 
 /// A single opening query: commitment + sparse evaluation vector + opening index.
 pub struct ProofQuery<'a, F: PrimeField, VC: VectorCommitment<F> + ?Sized> {
@@ -35,10 +60,6 @@ pub trait Serializable: Sized {
 /// All methods are static — the scheme is selected at the type level, not via
 /// an instance. Curve-specific constants (SRS, Lagrange weights) are provided
 /// by the concrete type's associated trait impls.
-///
-/// The public contract exposes only what the Verkle tree needs:
-/// - `commitment` / `update_commitment` / `commitment_to_scalar` for tree state management
-/// - `proof` / `verify` for batched membership proofs
 pub trait VectorCommitment<F: PrimeField> {
     type Commitment: Clone + IntoScalarField<F> + Serializable;
     type MultiProof: Clone + Serializable;
@@ -55,29 +76,15 @@ pub trait VectorCommitment<F: PrimeField> {
     ) -> Self::Commitment;
 
     /// Batch-open multiple queries into a single aggregated proof.
-    ///
-    /// Uses random linear combination (γ-powers from Fiat-Shamir) to collapse
-    /// multiple opening claims into one proof.
     fn proof(queries: &[ProofQuery<'_, F, Self>]) -> Self::MultiProof;
 
     /// Batch-verify a multi-proof against multiple queries.
     fn verify(queries: &[VerifyQuery<'_, F, Self>], proof: &Self::MultiProof) -> bool;
 }
 
-//
-// ============================================================
-// 4-Level Fixed-Depth Verkle Tree
-// ============================================================
-//
-// Level 0 (root):  indexed by key[0]   — 256 slots
-// Level 1:         indexed by key[1]   — 256 slots per L1 node
-// Level 2:         indexed by key[2]   — 256 slots per L2 node
-// Level 3 (leaf):  indexed by key[31]  — 256 slots per leaf node
-//
-// Capacity: 256^4 = ~4.3 billion key-value pairs.
-//
+// ── Nodes ────────────────────────────────────────────────────────────────
 
-/// A committed 256-slot node (used at every level).
+/// A committed 256-slot vector (an internal node, or a leaf's value vector).
 ///
 /// Values are stored sparsely — only non-zero entries consume memory.
 #[derive(Clone)]
@@ -86,68 +93,150 @@ pub struct Node<F: PrimeField, VC: VectorCommitment<F>> {
     pub commitment: VC::Commitment,
 }
 
+/// A leaf: one stem, 256 value slots, and the extension commitment `E`.
+#[derive(Clone)]
+pub struct Leaf<F: PrimeField, VC: VectorCommitment<F>> {
+    pub stem: [u8; STEM_LEN],
+    /// `C_v`: the values, indexed by `key[31]`.
+    pub values: Node<F, VC>,
+    /// `E = Commit([1, stem_fe, scalar(C_v)])`: what the parent slot links to.
+    pub ext: VC::Commitment,
+}
+
+/// What a path prefix resolves to.
+#[derive(Clone)]
+pub enum Child<F: PrimeField, VC: VectorCommitment<F>> {
+    Internal(Node<F, VC>),
+    Leaf(Leaf<F, VC>),
+}
+
 #[derive(Clone)]
 pub struct VerkleTree<F: PrimeField + Copy, VC: VectorCommitment<F>> {
-    /// Root node (level 0). Slots hold commitment_to_scalar(L1 child).
+    /// The internal node at the empty path.
     pub root: Node<F, VC>,
-
-    /// Level 1 inner nodes, keyed by `key[0]`.
-    /// Slots hold `commitment_to_scalar(L2 child)`.
-    pub level1: HashMap<u8, Node<F, VC>>,
-
-    /// Level 2 inner nodes, keyed by `(key[0], key[1])`.
-    /// Slots hold `commitment_to_scalar(leaf child)`.
-    pub level2: HashMap<[u8; 2], Node<F, VC>>,
-
-    /// Leaf nodes, keyed by `stem = key\[0..31\]`.
-    /// Slots hold actual values.
-    pub leaves: HashMap<[u8; 31], Node<F, VC>>,
-
+    /// Every other node, by the path (`key[..=depth]`) that reaches it.
+    pub children: HashMap<Vec<u8>, Child<F, VC>>,
     /// Number of live (non-zero-value) entries in the tree.
     live_count: usize,
 }
 
-//
-// ============================================================
-// Proof Types
-// ============================================================
-//
+/// The 31-byte stem as a field element (injective: 248 bits < the modulus).
+pub fn stem_to_field<F: PrimeField>(stem: &[u8; STEM_LEN]) -> F {
+    F::from_le_bytes_mod_order(stem)
+}
 
+fn stem_of(key: &[u8; 32]) -> [u8; STEM_LEN] {
+    key[..STEM_LEN]
+        .try_into()
+        .expect("key prefix is exactly 31 bytes")
+}
+
+/// `[1, stem_fe, cv_scalar]` as a node vector.
+fn ext_values<F: PrimeField>(stem: &[u8; STEM_LEN], cv_scalar: F) -> CsVec<F> {
+    CsVec::new(
+        NODE_WIDTH,
+        vec![0, 1, 2],
+        vec![F::one(), stem_to_field(stem), cv_scalar],
+    )
+}
+
+// ── Proof ────────────────────────────────────────────────────────────────
+
+/// How the path ends.
+#[derive(Clone)]
+pub enum Terminal<F: PrimeField, VC: VectorCommitment<F>> {
+    /// The last slot is empty (opens to zero).
+    Empty,
+    /// The key's own leaf: `E` and `C_v`.
+    Leaf {
+        ext: VC::Commitment,
+        values: VC::Commitment,
+    },
+    /// A leaf with another stem occupies the end of the path.
+    OtherStem {
+        ext: VC::Commitment,
+        stem: [u8; STEM_LEN],
+    },
+}
+
+const TAG_EMPTY: u8 = 0;
+const TAG_LEAF: u8 = 1;
+const TAG_OTHER_STEM: u8 = 2;
+
+/// A membership or non-membership proof for one key.
 #[derive(Clone)]
 pub struct Proof<F: PrimeField, VC: VectorCommitment<F>> {
-    /// Batched multi-proof covering all 4 levels (leaf + L2 + L1 + root).
+    /// Commitments of the internal nodes below the root along the path
+    /// (`N₁ … N_d`); the verifier holds the root.
+    pub internals: Vec<VC::Commitment>,
+    pub terminal: Terminal<F, VC>,
+    /// Batched multi-proof over every opening on the path.
     pub proof: VC::MultiProof,
-
-    /// Intermediate commitments along the path (leaf, L2, L1).
-    /// These are included so the verifier doesn't need the full tree state —
-    /// only the root commitment is trusted. The multi-proof guarantees
-    /// that these commitments are consistent with the root.
-    pub leaf_commitment: VC::Commitment,
-    pub l2_commitment: VC::Commitment,
-    pub l1_commitment: VC::Commitment,
 }
 
 impl<F: PrimeField, VC: VectorCommitment<F>> Proof<F, VC> {
-    /// Serialize the proof to a writer.
+    /// Serialize: `u8 d ‖ N₁ … N_d ‖ u8 tag ‖ terminal ‖ multiproof`.
     pub fn write<W: io::Write>(&self, mut w: W) -> io::Result<()> {
+        let d = u8::try_from(self.internals.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "path too deep"))?;
+        w.write_all(&[d])?;
+        for c in &self.internals {
+            c.serialize_to(&mut w)?;
+        }
+        match &self.terminal {
+            Terminal::Empty => w.write_all(&[TAG_EMPTY])?,
+            Terminal::Leaf { ext, values } => {
+                w.write_all(&[TAG_LEAF])?;
+                ext.serialize_to(&mut w)?;
+                values.serialize_to(&mut w)?;
+            }
+            Terminal::OtherStem { ext, stem } => {
+                w.write_all(&[TAG_OTHER_STEM])?;
+                ext.serialize_to(&mut w)?;
+                w.write_all(stem)?;
+            }
+        }
         self.proof.serialize_to(&mut w)?;
-        self.leaf_commitment.serialize_to(&mut w)?;
-        self.l2_commitment.serialize_to(&mut w)?;
-        self.l1_commitment.serialize_to(&mut w)?;
         Ok(())
     }
 
-    /// Deserialize a proof from a reader.
+    /// Deserialize a proof written by [`Self::write`].
     pub fn read<R: io::Read>(mut r: R) -> io::Result<Self> {
+        let mut byte = [0u8; 1];
+        r.read_exact(&mut byte)?;
+        let d = byte[0] as usize;
+        if d > MAX_DEPTH {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "path too deep"));
+        }
+        let mut internals = Vec::with_capacity(d);
+        for _ in 0..d {
+            internals.push(VC::Commitment::deserialize_from(&mut r)?);
+        }
+        r.read_exact(&mut byte)?;
+        let terminal = match byte[0] {
+            TAG_EMPTY => Terminal::Empty,
+            TAG_LEAF => Terminal::Leaf {
+                ext: VC::Commitment::deserialize_from(&mut r)?,
+                values: VC::Commitment::deserialize_from(&mut r)?,
+            },
+            TAG_OTHER_STEM => {
+                let ext = VC::Commitment::deserialize_from(&mut r)?;
+                let mut stem = [0u8; STEM_LEN];
+                r.read_exact(&mut stem)?;
+                Terminal::OtherStem { ext, stem }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown proof terminal",
+                ))
+            }
+        };
         let proof = VC::MultiProof::deserialize_from(&mut r)?;
-        let leaf_commitment = VC::Commitment::deserialize_from(&mut r)?;
-        let l2_commitment = VC::Commitment::deserialize_from(&mut r)?;
-        let l1_commitment = VC::Commitment::deserialize_from(&mut r)?;
         Ok(Self {
+            internals,
+            terminal,
             proof,
-            leaf_commitment,
-            l2_commitment,
-            l1_commitment,
         })
     }
 }
@@ -178,25 +267,19 @@ impl<F: PrimeField> CommitmentSupport<F> for BytesElement<F> {
     }
 }
 
-//
-// ============================================================
-// Implementation
-// ============================================================
-//
+// ── Implementation ───────────────────────────────────────────────────────
+
+impl<F: PrimeField + Copy, VC: VectorCommitment<F>> Default for VerkleTree<F, VC> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
     pub fn new() -> Self {
-        let zero_values = CsVec::empty(256);
-        let root_commitment = VC::commitment(&zero_values);
-
         Self {
-            root: Node {
-                values: CsVec::empty(256),
-                commitment: root_commitment,
-            },
-            level1: HashMap::new(),
-            level2: HashMap::new(),
-            leaves: HashMap::new(),
+            root: Self::zero_node(),
+            children: HashMap::new(),
             live_count: 0,
         }
     }
@@ -206,107 +289,64 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
     /// All nodes must have correct commitments — no recomputation is done.
     pub fn from_parts(
         root: Node<F, VC>,
-        level1: HashMap<u8, Node<F, VC>>,
-        level2: HashMap<[u8; 2], Node<F, VC>>,
-        leaves: HashMap<[u8; 31], Node<F, VC>>,
+        children: HashMap<Vec<u8>, Child<F, VC>>,
         live_count: usize,
     ) -> Self {
         Self {
             root,
-            level1,
-            level2,
-            leaves,
+            children,
             live_count,
         }
     }
 
+    fn zero_node() -> Node<F, VC> {
+        let values = CsVec::empty(NODE_WIDTH);
+        let commitment = VC::commitment(&values);
+        Node { values, commitment }
+    }
+
+    fn new_leaf(stem: [u8; STEM_LEN]) -> Leaf<F, VC> {
+        let values = Self::zero_node();
+        let ext = VC::commitment(&ext_values(&stem, values.commitment.as_scalar_field()));
+        Leaf { stem, values, ext }
+    }
+
+    /// The leaf holding `key`'s stem, if any.
+    pub fn leaf(&self, key: &[u8; 32]) -> Option<&Leaf<F, VC>> {
+        let stem = stem_of(key);
+        for depth in 0..MAX_DEPTH {
+            match self.children.get(&key[..=depth]) {
+                None => return None,
+                Some(Child::Internal(_)) => continue,
+                Some(Child::Leaf(leaf)) => return (leaf.stem == stem).then_some(leaf),
+            }
+        }
+        None
+    }
+
+    /// The value at `key` (zero when absent).
+    pub fn get(&self, key: &[u8; 32]) -> F {
+        self.leaf(key)
+            .map(|leaf| csvec_get(&leaf.values.values, key[31] as usize))
+            .unwrap_or_else(F::zero)
+    }
+
     /// Insert a raw `[u8; 32]` key-value pair, updating the live entry count.
     ///
-    /// This is the preferred API when working with byte-level keys and values
-    /// (e.g. `SHA-256(tx_id)` → `content_hash(tx)`). The value bytes are
-    /// converted to a field element internally via `from_le_bytes_mod_order`.
-    ///
-    /// Inserting a zero value (`[0u8; 32]`) is treated as removal — the
-    /// `live_count` is decremented if the slot previously held a non-zero
-    /// value.
-    ///
+    /// Inserting a zero value (`[0u8; 32]`) is treated as removal.
     /// Returns the updated root commitment.
     pub fn append_bytes(&mut self, key: [u8; 32], value: [u8; 32]) -> VC::Commitment {
-        let is_zero_value = value == [0u8; 32];
-
-        // Check current state of this leaf slot before mutation
-        let stem: [u8; 31] = key[..31]
-            .try_into()
-            .expect("key prefix is exactly 31 bytes");
-        let suffix = key[31] as usize;
-        let was_nonzero = self
-            .leaves
-            .get(&stem)
-            .map(|leaf| !csvec_get(&leaf.values, suffix).is_zero())
-            .unwrap_or(false);
-
-        // Perform the tree insertion
-        let elem = BytesElement::new(key, value);
-        self.append(&elem);
-
-        // Update live count based on transition
-        match (was_nonzero, is_zero_value) {
-            (false, false) => self.live_count += 1, // new non-zero entry
-            (true, true) => {
-                self.live_count = self.live_count.saturating_sub(1); // removal
-            }
-            _ => {} // no change in liveness
-        }
-
-        self.root.commitment.clone()
+        self.append(&BytesElement::new(key, value))
     }
 
-    /// Insert a key with a field element value directly, updating the live entry count.
-    ///
-    /// This is the preferred API when working with field elements directly
-    /// (e.g. from `CommitmentSupport::value()`). No byte→field conversion occurs.
-    ///
-    /// Inserting `F::zero()` is treated as removal — the `live_count` is
-    /// decremented if the slot previously held a non-zero value.
-    ///
+    /// Insert a key with a field element value directly, updating the live
+    /// entry count. Inserting `F::zero()` is treated as removal.
     /// Returns the updated root commitment.
     pub fn append_field(&mut self, key: [u8; 32], value: F) -> VC::Commitment {
-        let is_zero_value = value.is_zero();
-
-        // Check current state of this leaf slot before mutation
-        let stem: [u8; 31] = key[..31]
-            .try_into()
-            .expect("key prefix is exactly 31 bytes");
-        let suffix = key[31] as usize;
-        let was_nonzero = self
-            .leaves
-            .get(&stem)
-            .map(|leaf| !csvec_get(&leaf.values, suffix).is_zero())
-            .unwrap_or(false);
-
-        // Perform the tree insertion
-        let elem = BytesElement { key, value };
-        self.append(&elem);
-
-        // Update live count based on transition
-        match (was_nonzero, is_zero_value) {
-            (false, false) => self.live_count += 1, // new non-zero entry
-            (true, true) => {
-                self.live_count = self.live_count.saturating_sub(1); // removal
-            }
-            _ => {} // no change in liveness
-        }
-
-        self.root.commitment.clone()
+        self.append(&BytesElement { key, value })
     }
 
-    /// Update an existing element in the tree.
-    ///
-    /// Semantically identical to [`append`](Self::append) — the tree
-    /// naturally handles overwrites by computing the delta between the
-    /// old and new values. This method makes the update intent explicit.
-    ///
-    /// Returns the updated root commitment.
+    /// Update an existing element in the tree (same as [`Self::append`]).
     pub fn update<E>(&mut self, element: &E) -> VC::Commitment
     where
         E: CommitmentSupport<F>,
@@ -316,12 +356,8 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
 
     /// Remove an element by key, setting its leaf slot to zero.
     ///
-    /// Verkle trees don't support true node deletion — this inserts a
-    /// zero value, which changes the root commitment. A subsequent
-    /// membership proof will show `value = 0`, which the verifier
-    /// treats as absence (non-membership).
-    ///
-    /// Returns the updated root commitment.
+    /// The slot stays in the tree at zero; a proof for the key then opens
+    /// to zero, which verifies as absence.
     pub fn remove_by_key(&mut self, key: [u8; 32]) -> VC::Commitment {
         self.append_bytes(key, [0u8; 32])
     }
@@ -332,43 +368,32 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
     }
 
     /// Iterate all live (non-zero) leaf entries as raw byte pairs.
-    ///
-    /// Reconstructs `[u8; 32]` keys from `stem ++ [suffix]` and converts
-    /// field elements back to bytes via `into_bigint().to_bytes_le()`.
     pub fn raw_entries(&self) -> Vec<([u8; 32], [u8; 32])> {
         let mut entries = Vec::with_capacity(self.live_count);
-        for (stem, leaf) in &self.leaves {
-            for (suffix, &value) in leaf.values.iter() {
-                if !value.is_zero() {
-                    let mut key = [0u8; 32];
-                    key[..31].copy_from_slice(stem);
-                    key[31] = suffix as u8;
-                    let bigint = value.into_bigint();
-                    let le_bytes = bigint.to_bytes_le();
-                    let mut val_bytes = [0u8; 32];
-                    val_bytes[..le_bytes.len().min(32)]
-                        .copy_from_slice(&le_bytes[..le_bytes.len().min(32)]);
-                    entries.push((key, val_bytes));
+        for child in self.children.values() {
+            let Child::Leaf(leaf) = child else {
+                continue;
+            };
+            for (suffix, &value) in leaf.values.values.iter() {
+                if value.is_zero() {
+                    continue;
                 }
+                let mut key = [0u8; 32];
+                key[..STEM_LEN].copy_from_slice(&leaf.stem);
+                key[31] = suffix as u8;
+                let le_bytes = value.into_bigint().to_bytes_le();
+                let mut val_bytes = [0u8; 32];
+                let n = le_bytes.len().min(32);
+                val_bytes[..n].copy_from_slice(&le_bytes[..n]);
+                entries.push((key, val_bytes));
             }
         }
         entries
     }
 
-    /// Create a new zero node (all-zero values, committed).
-    fn zero_node() -> Node<F, VC> {
-        let zero_values = CsVec::empty(256);
-        let commitment = VC::commitment(&zero_values);
-
-        Node {
-            values: CsVec::empty(256),
-            commitment,
-        }
-    }
-
     /// Insert an element, updating the tree state and commitments.
     ///
-    /// Returns the updated root commitment. Use `prove_membership` separately
+    /// Returns the updated root commitment. Use [`Self::prove_key`] separately
     /// to generate a proof.
     pub fn append<E>(&mut self, element: &E) -> VC::Commitment
     where
@@ -376,127 +401,90 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
     {
         let key = element.key();
         let value = element.value();
-
-        let p0 = key[0];
-        let p1 = key[1];
-        let p2 = key[2];
+        let stem = stem_of(&key);
         let suffix = key[31] as usize;
-        let stem: [u8; 31] = key[..31]
-            .try_into()
-            .expect("key prefix is exactly 31 bytes");
-        let l2_key = [p0, p1];
 
-        // === Ensure all nodes on the path exist ===
-
-        // Ensure L1 node exists
-        if !self.level1.contains_key(&p0) {
-            let node = Self::zero_node();
-            let scalar = node.commitment.as_scalar_field();
-            self.level1.insert(p0, node);
-
-            let old = csvec_get(&self.root.values, p0 as usize);
-            self.root.values = csvec_set(&self.root.values, p0 as usize, scalar);
-            self.root.commitment =
-                VC::update_commitment(&self.root.commitment, p0 as usize, old, scalar);
+        // Find or make the key's leaf, pushing a foreign leaf down as needed.
+        let mut depth = 0usize;
+        loop {
+            let path = key[..=depth].to_vec();
+            match self.children.get(&path) {
+                None => {
+                    self.children
+                        .insert(path, Child::Leaf(Self::new_leaf(stem)));
+                    break;
+                }
+                Some(Child::Internal(_)) => depth += 1,
+                Some(Child::Leaf(leaf)) if leaf.stem == stem => break,
+                Some(Child::Leaf(_)) => {
+                    // Replace the slot with an internal node holding the
+                    // foreign leaf one level down, then keep descending.
+                    let Some(Child::Leaf(other)) = self.children.remove(&path) else {
+                        unreachable!("just matched a leaf");
+                    };
+                    let other_byte = other.stem[depth + 1] as usize;
+                    let other_scalar = other.ext.as_scalar_field();
+                    let values = CsVec::new(NODE_WIDTH, vec![other_byte], vec![other_scalar]);
+                    let commitment = VC::commitment(&values);
+                    let mut other_path = path.clone();
+                    other_path.push(other.stem[depth + 1]);
+                    self.children.insert(other_path, Child::Leaf(other));
+                    self.children
+                        .insert(path, Child::Internal(Node { values, commitment }));
+                    depth += 1;
+                }
+            }
+            debug_assert!(depth < MAX_DEPTH, "stems are distinct within 31 bytes");
         }
 
-        // Ensure L2 node exists
-        if !self.level2.contains_key(&l2_key) {
-            let node = Self::zero_node();
-            let scalar = node.commitment.as_scalar_field();
-            self.level2.insert(l2_key, node);
+        // Set the value in the leaf.
+        let leaf_path = key[..=depth].to_vec();
+        let Some(Child::Leaf(leaf)) = self.children.get_mut(&leaf_path) else {
+            unreachable!("leaf ensured above");
+        };
+        let old_value = csvec_get(&leaf.values.values, suffix);
+        leaf.values.values = csvec_set(&leaf.values.values, suffix, value);
+        leaf.values.commitment =
+            VC::update_commitment(&leaf.values.commitment, suffix, old_value, value);
+        // E is a three-term vector; recommitting it is as cheap as a delta.
+        let new_cv_scalar = leaf.values.commitment.as_scalar_field();
+        leaf.ext = VC::commitment(&ext_values(&leaf.stem, new_cv_scalar));
 
-            let l1 = self.level1.get_mut(&p0).expect("L1 node was just inserted");
-            let old = csvec_get(&l1.values, p1 as usize);
-            l1.values = csvec_set(&l1.values, p1 as usize, scalar);
-            l1.commitment = VC::update_commitment(&l1.commitment, p1 as usize, old, scalar);
-
-            // Propagate L1 change → root
-            let new_l1_scalar = l1.commitment.as_scalar_field();
-            let old_root_val = csvec_get(&self.root.values, p0 as usize);
-            self.root.values = csvec_set(&self.root.values, p0 as usize, new_l1_scalar);
-            self.root.commitment = VC::update_commitment(
-                &self.root.commitment,
-                p0 as usize,
-                old_root_val,
-                new_l1_scalar,
-            );
+        match (old_value.is_zero(), value.is_zero()) {
+            (true, false) => self.live_count += 1,
+            (false, true) => self.live_count = self.live_count.saturating_sub(1),
+            _ => {}
         }
 
-        // Ensure leaf node exists
-        if !self.leaves.contains_key(&stem) {
-            let node = Self::zero_node();
-            let scalar = node.commitment.as_scalar_field();
-            self.leaves.insert(stem, node);
-
-            let l2 = self
-                .level2
-                .get_mut(&l2_key)
-                .expect("L2 node was just inserted");
-            let old = csvec_get(&l2.values, p2 as usize);
-            l2.values = csvec_set(&l2.values, p2 as usize, scalar);
-            l2.commitment = VC::update_commitment(&l2.commitment, p2 as usize, old, scalar);
-
-            // Propagate L2 change → L1 → root
-            self.propagate_up(p0, p1);
-        }
-
-        // === Update leaf value ===
-
-        let leaf = self
-            .leaves
-            .get_mut(&stem)
-            .expect("leaf node was just ensured to exist");
-        let old_value = csvec_get(&leaf.values, suffix);
-        leaf.values = csvec_set(&leaf.values, suffix, value);
-        leaf.commitment = VC::update_commitment(&leaf.commitment, suffix, old_value, value);
-
-        // === Propagate leaf change up through L2 → L1 → root ===
-
-        let new_leaf_scalar = leaf.commitment.as_scalar_field();
-
-        let l2 = self
-            .level2
-            .get_mut(&l2_key)
-            .expect("L2 node must exist for this key path");
-        let old_l2_val = csvec_get(&l2.values, p2 as usize);
-        l2.values = csvec_set(&l2.values, p2 as usize, new_leaf_scalar);
-        l2.commitment =
-            VC::update_commitment(&l2.commitment, p2 as usize, old_l2_val, new_leaf_scalar);
-
-        self.propagate_up(p0, p1);
-
+        // Propagate the new child commitments up to the root.
+        self.propagate_up(&key, depth);
         self.root.commitment.clone()
     }
 
-    /// Propagate a change in L2 node `[p0, p1]` upward through L1 → root.
-    fn propagate_up(&mut self, p0: u8, p1: u8) {
-        let l2_key = [p0, p1];
-        let l2 = self
-            .level2
-            .get(&l2_key)
-            .expect("L2 node must exist when propagating up");
-        let new_l2_scalar = l2.commitment.as_scalar_field();
-
-        let l1 = self
-            .level1
-            .get_mut(&p0)
-            .expect("L1 node must exist when propagating up");
-        let old_l1_val = csvec_get(&l1.values, p1 as usize);
-        l1.values = csvec_set(&l1.values, p1 as usize, new_l2_scalar);
-        l1.commitment =
-            VC::update_commitment(&l1.commitment, p1 as usize, old_l1_val, new_l2_scalar);
-
-        let new_l1_scalar = l1.commitment.as_scalar_field();
-
-        let old_root_val = csvec_get(&self.root.values, p0 as usize);
-        self.root.values = csvec_set(&self.root.values, p0 as usize, new_l1_scalar);
-        self.root.commitment = VC::update_commitment(
-            &self.root.commitment,
-            p0 as usize,
-            old_root_val,
-            new_l1_scalar,
-        );
+    /// Re-link every node on `key[..=depth]` into its parent, bottom up.
+    fn propagate_up(&mut self, key: &[u8; 32], depth: usize) {
+        for i in (0..=depth).rev() {
+            let child_scalar = match self.children.get(&key[..=i]).expect("path node exists") {
+                Child::Internal(n) => n.commitment.as_scalar_field(),
+                Child::Leaf(l) => l.ext.as_scalar_field(),
+            };
+            let slot = key[i] as usize;
+            let parent = if i == 0 {
+                &mut self.root
+            } else {
+                match self.children.get_mut(&key[..i]).expect("parent exists") {
+                    Child::Internal(n) => n,
+                    Child::Leaf(_) => unreachable!("a leaf has no children"),
+                }
+            };
+            let old = csvec_get(&parent.values, slot);
+            if old == child_scalar {
+                // Nothing above changes either.
+                return;
+            }
+            parent.values = csvec_set(&parent.values, slot, child_scalar);
+            parent.commitment = VC::update_commitment(&parent.commitment, slot, old, child_scalar);
+        }
     }
 
     /// Insert an element and return (root_commitment, membership_proof).
@@ -506,69 +494,100 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
     {
         let key = element.key();
         self.append(element);
-        let proof = self
-            .prove_membership(key)
-            .expect("proof must exist for just-inserted key");
-        (self.root.commitment.clone(), proof)
+        (self.root.commitment.clone(), self.prove_key(&key))
     }
 
-    //
-    // ========================================================
-    // Membership Proof
-    // ========================================================
-    //
+    // ── Proofs ─────────────────────────────────────────────────────────
 
+    /// Prove `key`'s value, or its absence. Never fails: every key has a
+    /// path that ends in its leaf, an empty slot, or another stem's leaf.
+    pub fn prove_key(&self, key: &[u8; 32]) -> Proof<F, VC> {
+        let stem = stem_of(key);
+        let mut queries: Vec<ProofQuery<'_, F, VC>> = Vec::with_capacity(8);
+        let mut internals = Vec::new();
+        let mut parent: &Node<F, VC> = &self.root;
+        let mut depth = 0usize;
+        let terminal;
+        let leaf_ext_values;
+        loop {
+            queries.push(ProofQuery {
+                commitment: &parent.commitment,
+                values: &parent.values,
+                index: key[depth] as usize,
+            });
+            match self.children.get(&key[..=depth]) {
+                None => {
+                    terminal = Terminal::Empty;
+                    break;
+                }
+                Some(Child::Internal(node)) => {
+                    internals.push(node.commitment.clone());
+                    parent = node;
+                    depth += 1;
+                }
+                Some(Child::Leaf(leaf)) => {
+                    leaf_ext_values =
+                        ext_values(&leaf.stem, leaf.values.commitment.as_scalar_field());
+                    if leaf.stem == stem {
+                        queries.push(ProofQuery {
+                            commitment: &leaf.ext,
+                            values: &leaf_ext_values,
+                            index: 0,
+                        });
+                        queries.push(ProofQuery {
+                            commitment: &leaf.ext,
+                            values: &leaf_ext_values,
+                            index: 1,
+                        });
+                        queries.push(ProofQuery {
+                            commitment: &leaf.ext,
+                            values: &leaf_ext_values,
+                            index: 2,
+                        });
+                        queries.push(ProofQuery {
+                            commitment: &leaf.values.commitment,
+                            values: &leaf.values.values,
+                            index: key[31] as usize,
+                        });
+                        terminal = Terminal::Leaf {
+                            ext: leaf.ext.clone(),
+                            values: leaf.values.commitment.clone(),
+                        };
+                    } else {
+                        queries.push(ProofQuery {
+                            commitment: &leaf.ext,
+                            values: &leaf_ext_values,
+                            index: 0,
+                        });
+                        queries.push(ProofQuery {
+                            commitment: &leaf.ext,
+                            values: &leaf_ext_values,
+                            index: 1,
+                        });
+                        terminal = Terminal::OtherStem {
+                            ext: leaf.ext.clone(),
+                            stem: leaf.stem,
+                        };
+                    }
+                    break;
+                }
+            }
+        }
+        let proof = VC::proof(&queries);
+        Proof {
+            internals,
+            terminal,
+            proof,
+        }
+    }
+
+    /// Membership proof for a key whose leaf exists (compatibility helper;
+    /// prefer [`Self::prove_key`]).
     pub fn prove_membership(&self, key: [u8; 32]) -> Option<Proof<F, VC>> {
-        let p0 = key[0];
-        let p1 = key[1];
-        let p2 = key[2];
-        let suffix = key[31] as usize;
-        let stem: [u8; 31] = key[..31].try_into().ok()?;
-        let l2_key = [p0, p1];
-
-        let leaf = self.leaves.get(&stem)?;
-        let l2 = self.level2.get(&l2_key)?;
-        let l1 = self.level1.get(&p0)?;
-
-        // Pass sparse vector references directly — no conversion needed.
-        let queries = [
-            ProofQuery {
-                commitment: &leaf.commitment,
-                values: &leaf.values,
-                index: suffix,
-            },
-            ProofQuery {
-                commitment: &l2.commitment,
-                values: &l2.values,
-                index: p2 as usize,
-            },
-            ProofQuery {
-                commitment: &l1.commitment,
-                values: &l1.values,
-                index: p1 as usize,
-            },
-            ProofQuery {
-                commitment: &self.root.commitment,
-                values: &self.root.values,
-                index: p0 as usize,
-            },
-        ];
-
-        let multi = VC::proof(&queries);
-
-        Some(Proof {
-            proof: multi,
-            leaf_commitment: leaf.commitment.clone(),
-            l2_commitment: l2.commitment.clone(),
-            l1_commitment: l1.commitment.clone(),
-        })
+        self.leaf(&key).map(|_| self.prove_key(&key))
     }
 
-    /// Verify a membership proof for the given key and value against a root commitment.
-    ///
-    /// This is **stateless** — it uses only the root commitment, the key/value
-    /// claim, and the proof (which carries intermediate commitments). No tree
-    /// state is accessed.
+    /// Verify a membership proof for the given element against a root.
     pub fn verify_membership<E>(
         &self,
         element: &E,
@@ -581,54 +600,93 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
         Self::verify_proof(element, proof, root)
     }
 
-    /// Stateless proof verification — can be called without a tree instance.
-    ///
-    /// Only requires the VC scheme, the key/value claim, the proof
-    /// (containing intermediate commitments), and the trusted root commitment.
+    /// Stateless membership verification for an element.
     pub fn verify_proof<E>(element: &E, proof: &Proof<F, VC>, root: &VC::Commitment) -> bool
     where
         E: CommitmentSupport<F>,
     {
-        let key = element.key();
-        let value = element.value();
+        Self::verify_key(&element.key(), Some(element.value()), proof, root)
+    }
 
-        let p0 = key[0];
-        let p1 = key[1];
-        let p2 = key[2];
-        let suffix = key[31] as usize;
+    /// Stateless verification: `Some(v)` checks that `key` holds `v`;
+    /// `None` checks that `key` is absent (a zero slot, a foreign stem at
+    /// the end of the path, or an empty slot).
+    pub fn verify_key(
+        key: &[u8; 32],
+        value: Option<F>,
+        proof: &Proof<F, VC>,
+        root: &VC::Commitment,
+    ) -> bool {
+        let d = proof.internals.len();
+        if d > MAX_DEPTH {
+            return false;
+        }
+        let stem = stem_of(key);
 
-        // Derive intermediate scalars from the commitments in the proof
-        let leaf_scalar = proof.leaf_commitment.as_scalar_field();
-        let l2_scalar = proof.l2_commitment.as_scalar_field();
-        let l1_scalar = proof.l1_commitment.as_scalar_field();
+        // The chain: root[key[0]] = scalar(N₁), …, N_d[key[d]] = terminal.
+        let terminal_scalar = match &proof.terminal {
+            Terminal::Empty => F::zero(),
+            Terminal::Leaf { ext, .. } | Terminal::OtherStem { ext, .. } => ext.as_scalar_field(),
+        };
+        let mut queries: Vec<VerifyQuery<'_, F, VC>> = Vec::with_capacity(d + 5);
+        let mut commitment: &VC::Commitment = root;
+        for (i, next) in proof.internals.iter().enumerate() {
+            queries.push(VerifyQuery {
+                commitment,
+                index: key[i] as usize,
+                value: next.as_scalar_field(),
+            });
+            commitment = next;
+        }
+        queries.push(VerifyQuery {
+            commitment,
+            index: key[d] as usize,
+            value: terminal_scalar,
+        });
 
-        // Batch-verify all 4 openings:
-        //   leaf[suffix] == value
-        //   l2[p2]       == commitment_to_scalar(leaf)
-        //   l1[p1]       == commitment_to_scalar(l2)
-        //   root[p0]     == commitment_to_scalar(l1)
-        let queries = [
-            VerifyQuery {
-                commitment: &proof.leaf_commitment,
-                index: suffix,
-                value,
-            },
-            VerifyQuery {
-                commitment: &proof.l2_commitment,
-                index: p2 as usize,
-                value: leaf_scalar,
-            },
-            VerifyQuery {
-                commitment: &proof.l1_commitment,
-                index: p1 as usize,
-                value: l2_scalar,
-            },
-            VerifyQuery {
-                commitment: root,
-                index: p0 as usize,
-                value: l1_scalar,
-            },
-        ];
+        // The terminal.
+        match (&proof.terminal, value) {
+            (Terminal::Leaf { ext, values }, v) => {
+                queries.push(VerifyQuery {
+                    commitment: ext,
+                    index: 0,
+                    value: F::one(),
+                });
+                queries.push(VerifyQuery {
+                    commitment: ext,
+                    index: 1,
+                    value: stem_to_field(&stem),
+                });
+                queries.push(VerifyQuery {
+                    commitment: ext,
+                    index: 2,
+                    value: values.as_scalar_field(),
+                });
+                queries.push(VerifyQuery {
+                    commitment: values,
+                    index: key[31] as usize,
+                    value: v.unwrap_or_else(F::zero),
+                });
+            }
+            (Terminal::OtherStem { ext, stem: other }, None) => {
+                if *other == stem {
+                    return false;
+                }
+                queries.push(VerifyQuery {
+                    commitment: ext,
+                    index: 0,
+                    value: F::one(),
+                });
+                queries.push(VerifyQuery {
+                    commitment: ext,
+                    index: 1,
+                    value: stem_to_field(other),
+                });
+            }
+            (Terminal::Empty, None) => {}
+            // A value cannot be proven present by an absence terminal.
+            (Terminal::OtherStem { .. } | Terminal::Empty, Some(_)) => return false,
+        }
 
         VC::verify(&queries, &proof.proof)
     }
@@ -722,14 +780,26 @@ mod tests {
         }
     }
 
+    fn element_with_key<F: PrimeField>(key: [u8; 32], val: u64) -> TestElement<F> {
+        TestElement {
+            key,
+            value: F::from(val),
+        }
+    }
+
     /// Integration tests for VerkleTree, parameterized over VC backend.
-    ///
-    /// Each invocation generates a submodule with 9 tests that exercise
-    /// insert, verify, overwrite, stateless verify, and capacity.
     macro_rules! verkle_tree_tests {
         ($mod_name:ident, $field:ty, $tree_ty:ty) => {
             mod $mod_name {
                 use super::*;
+
+                fn roundtrip(
+                    proof: &Proof<$field, <$tree_ty as TreeVc>::Vc>,
+                ) -> Proof<$field, <$tree_ty as TreeVc>::Vc> {
+                    let mut bytes = Vec::new();
+                    proof.write(&mut bytes).unwrap();
+                    Proof::read(std::io::Cursor::new(&bytes)).unwrap()
+                }
 
                 #[test]
                 fn insert_and_verify_single() {
@@ -737,8 +807,9 @@ mod tests {
                     let elem = make_element::<$field>(1, 0, 0, 0, 42);
 
                     let (root, proof) = tree.insert_with_proof(&elem);
-                    let ok = tree.verify_membership(&elem, &proof, &root);
-                    assert!(ok, "Single insert proof must verify");
+                    assert!(tree.verify_membership(&elem, &proof, &root));
+                    assert_eq!(proof.internals.len(), 0, "a lone stem sits at depth 1");
+                    assert!(tree.verify_membership(&elem, &roundtrip(&proof), &root));
                 }
 
                 #[test]
@@ -759,98 +830,39 @@ mod tests {
                     let proof2 = tree.prove_membership(e2.key()).unwrap();
                     assert!(tree.verify_membership(&e1, &proof1, &root));
                     assert!(tree.verify_membership(&e2, &proof2, &root));
-                }
-
-                #[test]
-                fn insert_different_leaves_same_l2() {
-                    let mut tree = <$tree_ty>::new();
-
-                    let e1 = make_element::<$field>(1, 2, 3, 0, 100);
-                    let e2 = make_element::<$field>(1, 2, 4, 0, 200);
-
-                    let _ = tree.insert_with_proof(&e1);
-                    let (root, proof2) = tree.insert_with_proof(&e2);
-
-                    assert!(tree.verify_membership(&e2, &proof2, &root));
-
-                    let proof1 = tree.prove_membership(e1.key()).unwrap();
-                    assert!(tree.verify_membership(&e1, &proof1, &root));
-                }
-
-                #[test]
-                fn insert_different_l1_nodes() {
-                    let mut tree = <$tree_ty>::new();
-
-                    let e1 = make_element::<$field>(1, 0, 0, 0, 100);
-                    let e2 = make_element::<$field>(2, 0, 0, 0, 200);
-
-                    let _ = tree.insert_with_proof(&e1);
-                    let (root, proof2) = tree.insert_with_proof(&e2);
-
-                    assert!(tree.verify_membership(&e2, &proof2, &root));
-
-                    let proof1 = tree.prove_membership(e1.key()).unwrap();
-                    assert!(tree.verify_membership(&e1, &proof1, &root));
+                    assert_eq!(tree.entry_count(), 3);
                 }
 
                 #[test]
                 fn overwrite_value() {
                     let mut tree = <$tree_ty>::new();
-
-                    let e1 = make_element::<$field>(1, 2, 3, 0, 100);
+                    let e1 = make_element::<$field>(7, 7, 7, 7, 1);
+                    let e2 = make_element::<$field>(7, 7, 7, 7, 2);
                     let (root1, _) = tree.insert_with_proof(&e1);
-
-                    let e2 = make_element::<$field>(1, 2, 3, 0, 999);
-                    let (root2, proof2) = tree.insert_with_proof(&e2);
-
-                    assert_ne!(root1.as_scalar_field(), root2.as_scalar_field(),);
-
-                    assert!(tree.verify_membership(&e2, &proof2, &root2));
-                    assert!(!tree.verify_membership(&e1, &proof2, &root2));
+                    let (root2, proof) = tree.insert_with_proof(&e2);
+                    assert_ne!(root1.as_scalar_field(), root2.as_scalar_field());
+                    assert!(tree.verify_membership(&e2, &proof, &root2));
+                    assert!(!tree.verify_membership(&e1, &proof, &root2));
+                    assert_eq!(tree.entry_count(), 1);
                 }
 
                 #[test]
                 fn wrong_value_fails_verification() {
                     let mut tree = <$tree_ty>::new();
-                    let elem = make_element::<$field>(1, 2, 3, 0, 42);
-                    let elem_1 = make_element::<$field>(1, 2, 3, 0, 43);
-
+                    let elem = make_element::<$field>(3, 3, 3, 3, 10);
+                    let wrong = make_element::<$field>(3, 3, 3, 3, 11);
                     let (root, proof) = tree.insert_with_proof(&elem);
-
-                    assert!(!tree.verify_membership(&elem_1, &proof, &root));
+                    assert!(!tree.verify_membership(&wrong, &proof, &root));
                 }
 
                 #[test]
                 fn root_changes_on_insert() {
                     let mut tree = <$tree_ty>::new();
-                    let root_before = tree.root.commitment.clone();
-
-                    let elem = make_element::<$field>(1, 2, 3, 0, 42);
-                    let (root_after, _) = tree.insert_with_proof(&elem);
-
-                    assert_ne!(root_before.as_scalar_field(), root_after.as_scalar_field());
-                }
-
-                #[test]
-                fn capacity_beyond_256() {
-                    let mut tree = <$tree_ty>::new();
-
-                    for i in 0..300u16 {
-                        let p0 = (i / 256) as u8;
-                        let p2 = (i % 256) as u8;
-                        let elem = make_element::<$field>(p0, 0, p2, 0, i as u64 + 1);
-                        let _ = tree.append(&elem);
-                    }
-
-                    let e_first = make_element::<$field>(0, 0, 0, 0, 1);
-                    let e_last = make_element::<$field>(1, 0, 43, 0, 300);
-
-                    let proof_first = tree.prove_membership(e_first.key()).unwrap();
-                    let proof_last = tree.prove_membership(e_last.key()).unwrap();
-
-                    let root = tree.root.commitment.clone();
-                    assert!(tree.verify_membership(&e_first, &proof_first, &root));
-                    assert!(tree.verify_membership(&e_last, &proof_last, &root));
+                    let r0 = tree.root.commitment.clone();
+                    let (r1, _) = tree.insert_with_proof(&make_element::<$field>(1, 1, 1, 1, 1));
+                    let (r2, _) = tree.insert_with_proof(&make_element::<$field>(2, 2, 2, 2, 2));
+                    assert_ne!(r0.as_scalar_field(), r1.as_scalar_field());
+                    assert_ne!(r1.as_scalar_field(), r2.as_scalar_field());
                 }
 
                 #[test]
@@ -859,15 +871,165 @@ mod tests {
                     let elem = make_element::<$field>(5, 10, 15, 20, 12345);
                     let elem_1 = make_element::<$field>(5, 10, 15, 20, 12346);
                     let (root, proof) = tree.insert_with_proof(&elem);
+                    assert!(<$tree_ty>::verify_proof(&elem, &proof, &root));
+                    assert!(!<$tree_ty>::verify_proof(&elem_1, &proof, &root));
+                }
 
-                    let ok = <$tree_ty>::verify_proof(&elem, &proof, &root);
-                    assert!(ok, "Stateless verification must succeed");
+                /// The RFC-0003 layout lost the first of two keys sharing a
+                /// 3-byte prefix; here both keep verifying.
+                #[test]
+                fn keys_sharing_a_prefix_both_survive() {
+                    let mut tree = <$tree_ty>::new();
+                    let mut k1 = [0u8; 32];
+                    k1[..3].copy_from_slice(&[9, 9, 9]);
+                    k1[3] = 1;
+                    k1[31] = 5;
+                    let mut k2 = k1;
+                    k2[3] = 2;
+                    let e1 = element_with_key::<$field>(k1, 111);
+                    let e2 = element_with_key::<$field>(k2, 222);
+                    tree.append(&e1);
+                    let root = tree.append(&e2);
+                    let p1 = tree.prove_key(&k1);
+                    let p2 = tree.prove_key(&k2);
+                    assert_eq!(p1.internals.len(), 3, "pushed down to depth 4");
+                    assert!(<$tree_ty>::verify_proof(&e1, &p1, &root));
+                    assert!(<$tree_ty>::verify_proof(&e2, &p2, &root));
+                    assert_eq!(tree.entry_count(), 2);
+                    assert_eq!(tree.raw_entries().len(), 2);
+                }
 
-                    let bad = <$tree_ty>::verify_proof(&elem_1, &proof, &root);
-                    assert!(!bad, "Wrong value must fail stateless verification");
+                /// A leaf pushed down several levels, and the values it
+                /// held, still verify; a new key landing on the vacated
+                /// internal path does too.
+                #[test]
+                fn push_down_keeps_values() {
+                    let mut tree = <$tree_ty>::new();
+                    let mut k1 = [1u8; 32];
+                    k1[31] = 0;
+                    let mut k1b = k1;
+                    k1b[31] = 7;
+                    let e1 = element_with_key::<$field>(k1, 1);
+                    let e1b = element_with_key::<$field>(k1b, 2);
+                    tree.append(&e1);
+                    tree.append(&e1b);
+                    // Shares 5 bytes with k1.
+                    let mut k2 = k1;
+                    k2[5] = 0xEE;
+                    let e2 = element_with_key::<$field>(k2, 3);
+                    let root = tree.append(&e2);
+                    for (e, k) in [(&e1, &k1), (&e1b, &k1b), (&e2, &k2)] {
+                        let p = tree.prove_key(k);
+                        assert_eq!(p.internals.len(), 5);
+                        assert!(<$tree_ty>::verify_proof(e, &p, &root));
+                    }
+                    assert_eq!(tree.entry_count(), 3);
+                }
+
+                #[test]
+                fn absence_in_all_three_terminal_forms() {
+                    let mut tree = <$tree_ty>::new();
+                    let present = make_element::<$field>(1, 2, 3, 4, 5);
+                    let root = tree.append(&present);
+
+                    // Empty slot at the root.
+                    let mut empty_key = [0u8; 32];
+                    empty_key[0] = 200;
+                    let p = tree.prove_key(&empty_key);
+                    assert!(matches!(p.terminal, Terminal::Empty));
+                    assert!(<$tree_ty>::verify_key(&empty_key, None, &p, &root));
+                    assert!(!<$tree_ty>::verify_key(
+                        &empty_key,
+                        Some(<$field>::from(1u64)),
+                        &p,
+                        &root
+                    ));
+
+                    // Another stem at the end of the path.
+                    let mut other = present.key();
+                    other[10] = 0xAA;
+                    let p = tree.prove_key(&other);
+                    assert!(matches!(p.terminal, Terminal::OtherStem { .. }));
+                    assert!(<$tree_ty>::verify_key(&other, None, &roundtrip(&p), &root));
+                    assert!(!<$tree_ty>::verify_key(
+                        &other,
+                        Some(<$field>::from(5u64)),
+                        &p,
+                        &root
+                    ));
+                    // The same proof does not prove the present key absent.
+                    assert!(!<$tree_ty>::verify_key(&present.key(), None, &p, &root));
+
+                    // Zero slot in the key's own leaf.
+                    let mut sibling = present.key();
+                    sibling[31] = 9;
+                    let p = tree.prove_key(&sibling);
+                    assert!(matches!(p.terminal, Terminal::Leaf { .. }));
+                    assert!(<$tree_ty>::verify_key(&sibling, None, &p, &root));
+                    assert!(!<$tree_ty>::verify_key(
+                        &sibling,
+                        Some(<$field>::from(5u64)),
+                        &p,
+                        &root
+                    ));
+
+                    // A membership proof is not an absence proof.
+                    let p = tree.prove_key(&present.key());
+                    assert!(<$tree_ty>::verify_key(
+                        &present.key(),
+                        Some(<$field>::from(5u64)),
+                        &p,
+                        &root
+                    ));
+                    assert!(!<$tree_ty>::verify_key(&present.key(), None, &p, &root));
+
+                    // Removal turns membership into a zero-slot absence.
+                    let root2 = tree.remove_by_key(present.key());
+                    let p = tree.prove_key(&present.key());
+                    assert!(<$tree_ty>::verify_key(&present.key(), None, &p, &root2));
+                    assert!(!<$tree_ty>::verify_key(&present.key(), None, &p, &root));
+                    assert_eq!(tree.entry_count(), 0);
+                }
+
+                #[test]
+                fn many_random_keys() {
+                    use sha2::{Digest, Sha256};
+                    let mut tree = <$tree_ty>::new();
+                    let keys: Vec<[u8; 32]> = (0..2000u32)
+                        .map(|i| Sha256::digest(i.to_le_bytes()).into())
+                        .collect();
+                    let mut root = tree.root.commitment.clone();
+                    for (i, k) in keys.iter().enumerate() {
+                        root = tree.append(&element_with_key::<$field>(*k, i as u64 + 1));
+                    }
+                    assert_eq!(tree.entry_count(), keys.len());
+                    assert_eq!(tree.raw_entries().len(), keys.len());
+                    for (i, k) in keys.iter().enumerate().step_by(97) {
+                        let p = tree.prove_key(k);
+                        assert!(<$tree_ty>::verify_proof(
+                            &element_with_key::<$field>(*k, i as u64 + 1),
+                            &p,
+                            &root
+                        ));
+                    }
+                    let absent: [u8; 32] = Sha256::digest(b"absent").into();
+                    assert!(<$tree_ty>::verify_key(
+                        &absent,
+                        None,
+                        &tree.prove_key(&absent),
+                        &root
+                    ));
                 }
             }
         };
+    }
+
+    /// Lets the macro name the backend type of a tree alias.
+    trait TreeVc {
+        type Vc;
+    }
+    impl<F: PrimeField + Copy, VC: VectorCommitment<F>> TreeVc for VerkleTree<F, VC> {
+        type Vc = VC;
     }
 
     #[cfg(feature = "bls12_381")]

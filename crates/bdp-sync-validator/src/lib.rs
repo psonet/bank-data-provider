@@ -35,6 +35,7 @@ pub mod domain;
 pub mod error;
 pub mod manifest;
 pub mod policy;
+pub mod proof;
 pub mod registration;
 pub mod signature;
 pub mod snp;
@@ -52,6 +53,10 @@ pub use manifest::{
     SourcePolicy, SourceViolation, MANIFEST_SCHEMA_VERSION,
 };
 pub use policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts};
+pub use proof::{
+    check_srs_digest, is_dev_srs, verify_change_proof, PreviousProof, ProofFields,
+    ProofVerificationError,
+};
 pub use registration::{
     verify_registration, AttesterAddress, RegistrationFields, RegistrationVerificationError,
     ATTESTER_ADDRESS_LEN, ATTESTER_PUBLIC_KEY_LEN, SIGNATURE_LEN,
@@ -64,6 +69,12 @@ pub use signature::{
 pub use snp::{
     summarise_snp_report, verify_snp_attestation, verify_snp_report, SnpReportSummary, SnpRoots,
     SnpVerificationError,
+};
+// The SRS loader, so a verifier can install the prover's SRS by digest
+// (RFC-0010) without depending on the verkle crate directly.
+pub use bdp_sync_commitment_verkle::{
+    dev_srs_digest, explicit_srs_digest, install_bls12_381_srs, install_embedded_dev_srs,
+    install_srs_from_spec, installed_srs_digest, load_srs, SrsError, SrsFormat, SrsSpec,
 };
 
 // ── Commitment proof verification ───────────────────────────────────────
@@ -82,6 +93,12 @@ pub type Commitment = <VerkleSyncCommitment as SyncCommitment>::Commitment;
 /// Returns `true` if the proof proves that `key` maps to `value` (or
 /// is absent if `value` is `None`) under the given root commitment.
 ///
+/// Returns `false` when no SRS was installed in this process, which is
+/// indistinguishable here from a forged proof: a consumer that forgot
+/// [`install_srs_from_spec`] (or [`install_embedded_dev_srs`] for
+/// development) sees every proof fail. Call [`explicit_srs_digest`] first
+/// to tell the two apart.
+///
 /// # Arguments
 ///
 /// * `root` — serialized root commitment (48-byte compressed BLS12-381 G1).
@@ -94,6 +111,11 @@ pub fn verify(
     value: Option<&BlsFr>,
     proof: &CommitmentProof,
 ) -> bool {
+    // Never verify under a defaulted SRS: the caller must have installed one
+    // (`install_srs_from_spec`, or `install_embedded_dev_srs` for development).
+    if explicit_srs_digest().is_none() {
+        return false;
+    }
     VerkleSyncCommitment::verify(root, key, value, proof)
 }
 
@@ -104,6 +126,39 @@ pub fn verify(
 // crate exports no `#[no_mangle]` symbols, so a Rust dependency graph that
 // links this crate twice (its own tests do, through the local prover and
 // RA-TLS) does not end in duplicate symbols at link time.
+
+/// Install the embedded development SRS for this process (C ABI).
+///
+/// Verification refuses to run until an SRS is installed. Returns 1 on
+/// success and 0 if another SRS is already installed.
+#[cfg(feature = "ffi")]
+#[no_mangle]
+pub extern "C" fn bdp_install_dev_srs() -> i32 {
+    i32::from(install_embedded_dev_srs().is_ok())
+}
+
+/// Install an SRS from its canonical bytes (the `bdp-srs-bin` layout) for
+/// this process (C ABI). The caller pins the bytes; this checks the
+/// setup is genuine (standard generators, shared `τ`) and installs it once.
+///
+/// # Safety
+///
+/// `srs_ptr` must point to `srs_len` readable bytes.
+///
+/// Returns 1 on success, 0 if the bytes do not parse, the setup is
+/// inconsistent, or an SRS is already installed.
+#[cfg(feature = "ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn bdp_install_srs(srs_ptr: *const u8, srs_len: usize) -> i32 {
+    if srs_ptr.is_null() {
+        return 0;
+    }
+    let bytes = std::slice::from_raw_parts(srs_ptr, srs_len);
+    let Ok(srs) = bdp_sync_commitment_verkle::KzgSrs::from_canonical_bytes(bytes) else {
+        return 0;
+    };
+    i32::from(install_bls12_381_srs(srs).is_ok())
+}
 
 /// FFI-compatible proof verification.
 ///

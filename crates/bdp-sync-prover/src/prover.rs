@@ -286,6 +286,7 @@ mod tests {
                 credential_id: String::new(),
                 sealing_key_is_zero: true,
                 peer_measurements: Vec::new(),
+                srs_digest: [0u8; 32],
             }
         }
 
@@ -356,6 +357,10 @@ mod tests {
 
         fn public_key(&self) -> [u8; 32] {
             self.public_key
+        }
+
+        fn derive_key(&self, label: &[u8]) -> Result<[u8; 32], EnclaveError> {
+            crate::enclave::derive_key_from_seed(&[0x5Eu8; 32], label)
         }
     }
 

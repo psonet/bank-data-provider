@@ -768,9 +768,12 @@ dependencies = [
  "bdp-sync-adapter",
  "bdp-sync-commitment",
  "bincode",
+ "chacha20poly1305",
  "chrono",
  "prost",
+ "rand_core 0.6.4",
  "serde",
+ "sha2",
  "tokio",
  "tracing",
  "url",
@@ -824,9 +827,14 @@ dependencies = [
  "blst",
  "criterion",
  "hashbrown 0.16.1",
+ "reqwest 0.13.2",
  "serde",
+ "serde_json",
  "sha2",
  "sprs",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -856,6 +864,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "hex",
+ "hkdf",
  "k256",
  "rand_core 0.6.4",
  "sha2",
@@ -1312,7 +1321,10 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 name = "cli"
 version = "0.1.0"
 dependencies = [
+ "ark-bls12-381",
+ "ark-ff",
  "bdp-grpc",
+ "bdp-sync-commitment-verkle",
  "bdp-sync-prover",
  "bdp-sync-validator",
  "chrono",
