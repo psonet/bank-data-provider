@@ -871,7 +871,11 @@ async fn sealed_sync(
     let sealer = Arc::new(FingerprintSealer::new(client, key, attester));
     let prover =
         TransactionSyncProver::new(fingerprinter, Arc::clone(&enclave), Arc::clone(&metrics))
-            .with_seal_source(Arc::new(CommitteeSealSource::new(sealer, attester)));
+            .with_seal_source(Arc::new(CommitteeSealSource::new(
+                sealer,
+                attester,
+                Window::default().future_skew_secs,
+            )));
 
     let batch = prover
         .load_changes(

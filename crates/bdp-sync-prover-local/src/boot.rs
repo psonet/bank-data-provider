@@ -302,7 +302,11 @@ pub async fn boot_tee(
     Ok(TeeBoot {
         enclave,
         registration,
-        seal_source: Arc::new(CommitteeSealSource::new(sealer, fingerprint.attester)),
+        seal_source: Arc::new(CommitteeSealSource::new(
+            sealer,
+            fingerprint.attester,
+            fingerprint.window().future_skew_secs,
+        )),
     })
 }
 

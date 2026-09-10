@@ -716,7 +716,7 @@ mod tests {
             currency: 826,
             units: 1_234,
             atto: 0,
-            worldwide_day: 20_331,
+            worldwide_day: 20_260_910,
         };
         let signature = signing_key
             .sign(&build_settlement_signing_message(&fields))
@@ -766,7 +766,7 @@ mod tests {
             },
             SettlementFields { atto: 1, ..fields },
             SettlementFields {
-                worldwide_day: 20_332,
+                worldwide_day: 20_260_911,
                 ..fields
             },
             // The batch's contents are signed too: a seal cannot be read as
@@ -794,7 +794,7 @@ mod tests {
             currency: 826,
             units: 1_234,
             atto: 0,
-            worldwide_day: 20_331,
+            worldwide_day: 20_260_910,
         };
         assert_eq!(
             build_settlement_signing_message(&fields),
@@ -865,6 +865,8 @@ mod tests {
         let source = CommitteeSealSource::new(
             std::sync::Arc::<StandInCommittee>::clone(&committee),
             attester,
+            // `bdp_fingerprint::Window`'s default future skew.
+            300,
         );
         // Two records of one batch, each with its own fingerprint: the count
         // and the fold the seal states range over the distinct fingerprints
@@ -875,6 +877,9 @@ mod tests {
             currency: 826,
             units,
             atto,
+            // Yesterday: the stand-in committee dates the batch to today,
+            // and the enclave refuses a day that cannot cover the batch.
+            settlement: chrono::Utc::now() - chrono::Duration::days(1),
         };
         let claimed = tally_claimed([claim([0x11; 32], 42, 5), claim([0x22; 32], 8, 7)]);
         let attempts = source.seals_for(&claimed, 2).await;
@@ -940,7 +945,7 @@ mod tests {
             currency: 826,
             units: 50,
             atto: 12,
-            worldwide_day: 20_331,
+            worldwide_day: input.worldwide_day,
         };
         assert!(verify_settlement_signature(&fields, &settle_sig, &enclave.public_key()).is_ok());
         let other_committee = StandInCommittee::new(12, 3);

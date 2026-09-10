@@ -1624,7 +1624,7 @@ Every claimed batch of every sync ends in exactly one
 | `committee_error` | the service refused the proposal or could not be reached; the log carries its reason |
 | `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify — not sealed until conversion exists |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
-| `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
+| `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with, or dated to a day that cannot belong to the batch — a broken or dishonest service |
 
 Two `committee_error` reasons are worth telling apart in the log, because
 the fixes are different:
@@ -1645,6 +1645,19 @@ the fixes are different:
   that later lost the record, or two deployments claiming under one
   context. The records themselves are unaffected: they were claimed
   before the seal was proposed and stay claimed.
+
+The day a certificate carries (`worldwide_day`) is checked too. It is a
+`YYYYMMDD` calendar date, and day `D` is the ~50 hours during which that
+date exists somewhere on Earth, `[(D−1) 10:00Z, (D+1) 12:00Z)` — from
+UTC+14 to UTC−12. A day that is not a date, or whose span does not meet
+`[the earliest settlement in the batch, now + future_skew_secs]`, dates
+some other batch: the log reads `worldwide day … is not a YYYYMMDD date`
+or `worldwide day … cannot date this batch: span [a, b) does not meet
+[…]`, the outcome is `handle_invalid`, and nothing is signed. It is a
+service or clock fault, not something to retry: check the committee's
+day and this host's clock. The check bites once the fingerprint service
+exports `YYYYMMDD` days (PL-406) — the genesis-relative index it sends
+today is not a date.
 
 A `SealBatch` that times out is not a lost seal. The BDP reads the
 finalized record once (`GetSealedBatch`) and uses the certificate it
@@ -1691,6 +1704,11 @@ counts as not verifiable: `1/2 verified under the enclave key ?
 (1 not verifiable)`. The tick is only for a stream whose every seal
 verified, `✗` means one failed, and with `--require-production` anything
 but the tick is a rejection.
+
+A seal's `worldwide_day` was already refused by the enclave unless it is a
+`YYYYMMDD` date whose ~50-hour span could cover the batch it certifies
+(§9.2), so a verifier reads the day as the enclave's statement about when
+the batch settled rather than as an unchecked echo of the committee's.
 
 What this establishes is exactly: *this measured enclave certified this
 total, over this many distinct fingerprints with this fold, for this

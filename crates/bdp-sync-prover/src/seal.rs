@@ -60,6 +60,7 @@ use ark_ec::AffineRepr;
 use ark_ff::field_hashers::DefaultFieldHasher;
 use ark_serialize::CanonicalDeserialize;
 use bdp_seal_codec::group_key::decode_group_key;
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
@@ -256,6 +257,68 @@ pub fn verify_handle(handle: &CommitteeHandle) -> Result<(), SealError> {
     }
 }
 
+/// The UTC span during which the local calendar date `day` (`YYYYMMDD`)
+/// exists somewhere on Earth: `[(D−1) 10:00Z, (D+1) 12:00Z)`.
+///
+/// A date begins at `D 00:00` in UTC+14 and ends at `D 24:00` in UTC−12, so
+/// the span is about 50 hours wide and consecutive days overlap: an instant
+/// belongs to two days, and either one dates it honestly. That is why the
+/// enclave checks a day against a span rather than against a date.
+///
+/// `None` when `day` is not a calendar date in `YYYYMMDD` form — a
+/// four-digit year from 1970 on, a month and a day of the month that exist
+/// (leap years included).
+pub fn worldwide_day_span(day: u64) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let year = i32::try_from(day / 10_000).ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let month = u32::try_from((day / 100) % 100).ok()?;
+    let dom = u32::try_from(day % 100).ok()?;
+    let date = NaiveDate::from_ymd_opt(year, month, dom)?;
+    let start = date.pred_opt()?.and_hms_opt(10, 0, 0)?.and_utc();
+    let end = date.succ_opt()?.and_hms_opt(12, 0, 0)?.and_utc();
+    Some((start, end))
+}
+
+/// Whether `day` can be the day this batch settled on.
+///
+/// The committee states the day; the enclave signs it into the seal, so it
+/// refuses a day that cannot belong to the batch it tallied itself. The day
+/// has to be a date, and its span has to meet the window the batch could
+/// have settled in: from the earliest record's settlement instant to now
+/// plus the clock skew the deployment tolerates. A span entirely before the
+/// first record settled dates another batch; one that starts after now +
+/// skew dates a batch that has not happened.
+///
+/// Nothing narrower is checkable here: the enclave holds no committee
+/// calendar, and one instant belongs to two days by construction.
+fn check_worldwide_day(
+    day: u64,
+    earliest_settlement: DateTime<Utc>,
+    now: DateTime<Utc>,
+    future_skew_secs: i64,
+) -> Result<(), SealError> {
+    let Some((start, end)) = worldwide_day_span(day) else {
+        return Err(SealError::HandleInvalid(format!(
+            "worldwide day {day} is not a YYYYMMDD date"
+        )));
+    };
+    let latest = Duration::try_seconds(future_skew_secs)
+        .and_then(|skew| now.checked_add_signed(skew))
+        .unwrap_or(now);
+    if start > latest || end <= earliest_settlement {
+        return Err(SealError::HandleInvalid(format!(
+            "worldwide day {day} cannot date this batch: span [{}, {}) does not meet [{}, {}]",
+            start.to_rfc3339(),
+            end.to_rfc3339(),
+            earliest_settlement.to_rfc3339(),
+            latest.to_rfc3339(),
+        )));
+    }
+    Ok(())
+}
+
 /// What the enclave asks the committee to seal.
 ///
 /// `count` and `f_fold` are the two statements about the batch's contents the
@@ -363,6 +426,10 @@ pub struct ClaimedBatch {
     pub units: u64,
     /// The total's fraction, in units of 10^-18.
     pub atto: u64,
+    /// The earliest instant any claimed record settled at. A record that has
+    /// not settled is never claimed, so every batch has one, and no
+    /// worldwide day that ended before it can date this batch.
+    pub earliest_settlement: DateTime<Utc>,
     /// Why the batch cannot be totalled exactly (a malformed amount, an
     /// overflow); such a batch is never sealed.
     pub invalid: Option<String>,
@@ -375,6 +442,7 @@ pub struct ClaimedBatch {
 pub struct CommitteeSealSource {
     sealer: Arc<dyn CommitteeSealer>,
     attester: [u8; 20],
+    future_skew_secs: i64,
 }
 
 impl std::fmt::Debug for CommitteeSealSource {
@@ -388,10 +456,22 @@ impl std::fmt::Debug for CommitteeSealSource {
 impl CommitteeSealSource {
     /// A seal source over `sealer`, proposing as `attester`.
     ///
-    /// There is nothing else to supply: the committee is not configured
-    /// here, it is disclosed per seal (RFC-0015).
-    pub fn new(sealer: Arc<dyn CommitteeSealer>, attester: [u8; 20]) -> Self {
-        Self { sealer, attester }
+    /// The committee is not configured here, it is disclosed per seal
+    /// (RFC-0015). `future_skew_secs` is the eligibility window's
+    /// future-skew tolerance (`bdp_fingerprint::Window::future_skew_secs`,
+    /// 300 seconds by default): the same allowance the fingerprint stage
+    /// makes for a settlement dated slightly ahead of local time, applied
+    /// to the day a committee dates the batch to.
+    pub fn new(
+        sealer: Arc<dyn CommitteeSealer>,
+        attester: [u8; 20],
+        future_skew_secs: i64,
+    ) -> Self {
+        Self {
+            sealer,
+            attester,
+            future_skew_secs,
+        }
     }
 
     async fn seal_one(
@@ -434,6 +514,17 @@ impl CommitteeSealSource {
             ));
         }
         verify_handle(&handle)?;
+        // The day is inside the committee's signature, so it is the
+        // committee's statement and not the host's — but the enclave signs
+        // it into the seal as its own, so it refuses one that cannot date
+        // the batch it tallied (RFC-0015). Takes effect once the service
+        // exports `YYYYMMDD` days (PL-406).
+        check_worldwide_day(
+            handle.worldwide_day,
+            batch.earliest_settlement,
+            Utc::now(),
+            self.future_skew_secs,
+        )?;
         Ok(Some(SealInput {
             context: batch.ctx,
             seal_id: id.to_vec(),
@@ -520,6 +611,7 @@ pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBat
         currency,
         units,
         atto,
+        settlement,
     } in records
     {
         let (entry, fold, seen) = by_ctx.entry(ctx).or_insert_with(|| {
@@ -531,6 +623,7 @@ pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBat
                     currency: Some(currency),
                     units: 0,
                     atto: 0,
+                    earliest_settlement: settlement,
                     invalid: None,
                 },
                 FoldAccumulator::new(),
@@ -541,6 +634,7 @@ pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBat
             continue;
         }
         entry.count += 1;
+        entry.earliest_settlement = entry.earliest_settlement.min(settlement);
         fold.add(&fingerprint, &ctx);
         entry.f_fold = fold.root_bytes();
         if entry.currency != Some(currency) {
@@ -576,7 +670,7 @@ pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBat
 pub mod stand_in {
     use super::{
         handle_message, hash_to_g1, AffineRepr, CommitteeHandle, CommitteeSealer, Digest, Future,
-        G2Affine, HashToCurve, Pin, SealError, SealRequest,
+        G2Affine, HashToCurve, Pin, SealError, SealRequest, Utc,
     };
     use ark_ec::CurveGroup;
     use ark_ff::{PrimeField, UniformRand};
@@ -586,6 +680,19 @@ pub mod stand_in {
     /// committee publishes its own; this one only has to be a well-formed
     /// RFC 9380 tag, since nothing in the BDP compares it to anything.
     pub const STAND_IN_HANDLE_DST: &[u8] = b"BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_";
+
+    /// Today's date as the `YYYYMMDD` worldwide day a real committee sends.
+    ///
+    /// Derived rather than pinned so that a stand-in seal dates the batch
+    /// the caller just made: the enclave refuses a day that cannot belong
+    /// to the batch, and a constant here would expire.
+    pub fn today() -> u64 {
+        use chrono::Datelike;
+        let now = Utc::now().date_naive();
+        u64::try_from(now.year()).unwrap_or(0) * 10_000
+            + u64::from(now.month()) * 100
+            + u64::from(now.day())
+    }
 
     pub struct StandInCommittee {
         sk: ark_bls12_381::Fr,
@@ -601,7 +708,7 @@ pub mod stand_in {
             Self {
                 sk: ark_bls12_381::Fr::from_le_bytes_mod_order(&bytes),
                 epoch,
-                worldwide_day: 20_331,
+                worldwide_day: today(),
                 dst: STAND_IN_HANDLE_DST.to_vec(),
             }
         }
@@ -610,7 +717,7 @@ pub mod stand_in {
             Self {
                 sk: ark_bls12_381::Fr::rand(&mut ark_std::rand::rngs::OsRng),
                 epoch,
-                worldwide_day: 20_331,
+                worldwide_day: today(),
                 dst: STAND_IN_HANDLE_DST.to_vec(),
             }
         }
@@ -748,14 +855,40 @@ mod tests {
         }
     }
 
+    /// The default future skew (`bdp_fingerprint::Window`), which this
+    /// crate cannot depend on.
+    const SKEW: i64 = 300;
+
+    /// When the records of a test batch settled. Fixed rather than
+    /// `Utc::now()`-relative: the day check compares a span against
+    /// `[earliest settlement, now + skew]`, and only a pinned settlement
+    /// makes a pinned day's verdict the same next year as today.
+    fn settled_at() -> DateTime<Utc> {
+        "2026-09-10T09:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("a valid instant")
+    }
+
     /// A claim of one record, with a fingerprint distinct per `n`.
     fn claim(ctx: [u8; 32], n: u8, currency: u16, units: u64, atto: u64) -> Claim {
+        claim_settled(ctx, n, currency, units, atto, settled_at())
+    }
+
+    fn claim_settled(
+        ctx: [u8; 32],
+        n: u8,
+        currency: u16,
+        units: u64,
+        atto: u64,
+        settlement: DateTime<Utc>,
+    ) -> Claim {
         Claim {
             ctx,
             fingerprint: [n; 32],
             currency,
             units,
             atto,
+            settlement,
         }
     }
 
@@ -1026,6 +1159,146 @@ mod tests {
     }
 
     #[test]
+    fn test_a_worldwide_day_spans_from_utc_plus_14_to_utc_minus_12() {
+        // 2026-09-10 exists somewhere on Earth from 2026-09-09 10:00Z (the
+        // date opening in UTC+14) until 2026-09-11 12:00Z (it closing in
+        // UTC−12): 50 hours.
+        let (start, end) = worldwide_day_span(20_260_910).expect("a date");
+        assert_eq!(start.to_rfc3339(), "2026-09-09T10:00:00+00:00");
+        assert_eq!(end.to_rfc3339(), "2026-09-11T12:00:00+00:00");
+        assert_eq!((end - start).num_hours(), 50);
+        // Consecutive days overlap by 26 hours, which is why one instant
+        // belongs to two days.
+        let (next_start, _) = worldwide_day_span(20_260_911).expect("a date");
+        assert!(next_start < end);
+        // Leap days exist, invented dates do not.
+        assert!(worldwide_day_span(20_240_229).is_some());
+        for not_a_date in [
+            20_331, // the genesis-relative index the service used to send
+            0,
+            19_691_231,  // before 1970
+            20_260_931,  // September has 30 days
+            20_261_301,  // no thirteenth month
+            20_260_900,  // no zeroth day
+            20_250_229,  // 2025 is not a leap year
+            202_609_100, // not a four-digit year
+            u64::MAX,
+        ] {
+            assert!(
+                worldwide_day_span(not_a_date).is_none(),
+                "{not_a_date} is not a YYYYMMDD date",
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_day_check_takes_any_day_the_batch_could_have_settled_on() {
+        let settled = settled_at(); // 2026-09-10T09:00:00Z
+        let now = "2026-09-11T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        // The day the batch settled on, and its neighbours whose spans still
+        // cover the batch.
+        for day in [20_260_910, 20_260_911, 20_260_909] {
+            assert_eq!(check_worldwide_day(day, settled, now, SKEW), Ok(()));
+        }
+        // Not a date: refused by name, whatever the batch.
+        let err = check_worldwide_day(20_331, settled, now, SKEW)
+            .expect_err("20331 is an index, not a date");
+        assert!(
+            format!("{err}").contains("worldwide day 20331 is not a YYYYMMDD date"),
+            "{err}",
+        );
+        // Two weeks before the earliest record settled: that span closed
+        // before this batch existed.
+        let err = check_worldwide_day(20_260_827, settled, now, SKEW)
+            .expect_err("a fortnight before the batch");
+        assert!(format!("{err}").contains("cannot date this batch"), "{err}");
+        // A day whose span has not opened yet: the batch has not happened.
+        let err = check_worldwide_day(20_260_913, settled, now, SKEW)
+            .expect_err("a span that starts after now + skew");
+        assert!(format!("{err}").contains("cannot date this batch"), "{err}");
+        // The skew is the only future tolerance: a span opening one second
+        // inside it is taken, one second outside it is not.
+        let opens = worldwide_day_span(20_260_913).expect("a date").0;
+        assert!(
+            check_worldwide_day(20_260_913, settled, opens - Duration::seconds(SKEW), SKEW).is_ok()
+        );
+        assert!(check_worldwide_day(
+            20_260_913,
+            settled,
+            opens - Duration::seconds(SKEW + 1),
+            SKEW
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_an_instant_that_belongs_to_two_days_is_dated_by_either() {
+        // 2026-09-10T11:00Z is 2026-09-10 in UTC−12 and already 2026-09-11
+        // in UTC+14. Both days date it, and the enclave takes both.
+        let settled = "2026-09-10T11:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let now = "2026-09-10T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for day in [20_260_910, 20_260_911] {
+            let (start, end) = worldwide_day_span(day).expect("a date");
+            assert!(start <= settled && settled < end, "{day} spans the instant");
+            assert_eq!(check_worldwide_day(day, settled, now, SKEW), Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_batch_is_not_sealed_under_a_day_it_cannot_belong_to() {
+        // End to end through the seal source: the committee signs the day,
+        // so it is not the host's to edit — but a day that cannot date this
+        // batch is refused before `settle_sig` is made, and reported as
+        // `handle_invalid` like any other unusable handle.
+        async fn day_of(batch: &ClaimedBatch, day: u64) -> Vec<SealAttempt> {
+            let mut committee = StandInCommittee::new(5, 9);
+            committee.worldwide_day = day;
+            CommitteeSealSource::new(Arc::new(committee), ATTESTER, SKEW)
+                .seals_for(std::slice::from_ref(batch), 4)
+                .await
+        }
+
+        let batch = one_batch(); // settled 2026-09-10T09:00:00Z
+                                 // Two days whose spans already opened and still cover the batch.
+        for good in [20_260_910, 20_260_909] {
+            let attempts = day_of(&batch, good).await;
+            assert_eq!(
+                attempts[0].outcome(),
+                "sealed",
+                "day {good} dates the batch"
+            );
+        }
+        for bad in [
+            20_331,                         // the genesis-relative index: not a date
+            20_260_827,                     // a fortnight before the batch settled
+            stand_in::today() + 10_000_000, // a decade from now
+        ] {
+            let attempts = day_of(&batch, bad).await;
+            assert_eq!(attempts[0].outcome(), "handle_invalid", "day {bad}");
+            assert!(matches!(
+                attempts[0].result,
+                Err(SealError::HandleInvalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_the_tally_reports_the_earliest_settlement_of_the_batch() {
+        let early = "2026-09-08T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let late = "2026-09-12T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let batches = tally_claimed([
+            claim_settled([7u8; 32], 1, 826, 1, 0, late),
+            claim_settled([7u8; 32], 2, 826, 1, 0, early),
+            claim_settled([7u8; 32], 2, 826, 1, 0, early - Duration::days(1)),
+        ]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0].earliest_settlement, early,
+            "a re-claimed fingerprint contributes nothing, its settlement included",
+        );
+    }
+
+    #[test]
     fn test_tally_sums_per_context_and_flags_mixed_currencies() {
         const ATTO: u64 = 1_000_000_000_000_000_000;
         let batches = tally_claimed([
@@ -1099,7 +1372,7 @@ mod tests {
         assert!(bad_atto[0].invalid.as_deref().unwrap().contains("10^18"));
         // A bad batch is reported as such by the seal source, not sealed.
         let committee = Arc::new(StandInCommittee::new(3, 9));
-        let source = CommitteeSealSource::new(committee, ATTESTER);
+        let source = CommitteeSealSource::new(committee, ATTESTER, SKEW);
         let attempts = source.seals_for(&over, 1).await;
         assert!(matches!(
             attempts[0].result,
@@ -1111,7 +1384,8 @@ mod tests {
     #[tokio::test]
     async fn test_seal_source_verifies_then_hands_over_the_facts() {
         let committee = Arc::new(StandInCommittee::new(3, 9));
-        let source = CommitteeSealSource::new(Arc::<StandInCommittee>::clone(&committee), ATTESTER);
+        let source =
+            CommitteeSealSource::new(Arc::<StandInCommittee>::clone(&committee), ATTESTER, SKEW);
         let claimed = tally_claimed([
             claim([0xC7; 32], 1, 826, 42, 0),
             claim([0xC8; 32], 2, 826, 1, 0),
@@ -1137,7 +1411,7 @@ mod tests {
         );
         assert_eq!(
             (s.currency, s.units, s.atto, s.worldwide_day),
-            (826, 42, 0, 20_331)
+            (826, 42, 0, committee.worldwide_day)
         );
 
         let sealed = |attempts: Vec<SealAttempt>| {
@@ -1152,12 +1426,13 @@ mod tests {
             committee: StandInCommittee::new(3, 9),
             other: StandInCommittee::new(4, 9),
         });
-        let source = CommitteeSealSource::new(liar, ATTESTER);
+        let source = CommitteeSealSource::new(liar, ATTESTER, SKEW);
         let attempts = source.seals_for(&claimed, 4).await;
         assert!(attempts.iter().any(|a| a.outcome() == "handle_invalid"));
         assert_eq!(sealed(attempts), 0);
         // Not served yet: nothing, no error.
-        let source = CommitteeSealSource::new(Arc::new(NotServedYet::new(ATTESTER)), ATTESTER);
+        let source =
+            CommitteeSealSource::new(Arc::new(NotServedYet::new(ATTESTER)), ATTESTER, SKEW);
         let attempts = source.seals_for(&claimed, 4).await;
         // The single-currency batch is not served; the mixed one is refused
         // before the committee is asked.
@@ -1201,7 +1476,7 @@ mod tests {
         ] {
             let committee = StandInCommittee::new(5, 9);
             let sealer = Arc::new(SealsAnotherRequest { committee, swap });
-            let source = CommitteeSealSource::new(sealer, ATTESTER);
+            let source = CommitteeSealSource::new(sealer, ATTESTER, SKEW);
             // The handle is validly signed — for something else.
             assert!(
                 matches!(
@@ -1219,7 +1494,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_committee_that_refuses_is_a_committee_error() {
-        let source = CommitteeSealSource::new(Arc::new(RefusingCommittee), ATTESTER);
+        let source = CommitteeSealSource::new(Arc::new(RefusingCommittee), ATTESTER, SKEW);
         let batch = one_batch();
         assert!(matches!(
             source.seal_one(&batch, 4).await,
