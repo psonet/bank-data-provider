@@ -61,7 +61,6 @@ chrono = { workspace = true, features = ["serde"] }
 
 # Error handling
 anyhow.workspace = true
-thiserror.workspace = true
 
 # Persistence — PostgreSQL for bank data
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "runtime-tokio-rustls", "chrono", "uuid"] }

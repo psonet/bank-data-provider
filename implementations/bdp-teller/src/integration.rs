@@ -26,8 +26,8 @@ use bdp_core::integration::{
 use bdp_metrics::{Metrics, ProviderOpLabel};
 
 use crate::client::{TellerClient, TellerError, TransactionQuery};
-use crate::cursor::CursorState;
 use crate::{map_account, map_transaction, TellerBatchInfo, PAGE_LIMIT};
+use bdp_sync_adapter::cursor::TellerCursor as CursorState;
 
 // ── Provider data & institution mapping ──────────────────────────────────────
 

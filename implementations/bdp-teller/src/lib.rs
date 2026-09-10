@@ -13,11 +13,10 @@
 pub mod client;
 pub mod config;
 pub mod consent_callback_handler;
-mod cursor;
 pub mod integration;
 pub mod webhook;
 
-use cursor::CursorState;
+use bdp_sync_adapter::cursor::TellerCursor as CursorState;
 
 pub use client::TellerClient;
 pub use consent_callback_handler::{connect_router, TellerConnectHandler};

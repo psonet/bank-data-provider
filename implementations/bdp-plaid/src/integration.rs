@@ -1056,7 +1056,7 @@ pub(crate) fn plaid_transaction_to_domain(
 
     let amount: Money = (tx.amount.abs(), currency_code.to_owned())
         .try_into()
-        .map_err(|e: anyhow::Error| DomainError::Internal {
+        .map_err(|e| DomainError::Internal {
             message: format!("Failed to parse transaction amount: {e}"),
         })?;
 

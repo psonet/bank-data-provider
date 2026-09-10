@@ -1,10 +1,9 @@
 pub mod client;
 pub mod config;
 pub mod consent_callback_handler;
-mod cursor;
 pub mod integration;
 
-use cursor::CursorState;
+use bdp_sync_adapter::cursor::YapilyCursor as CursorState;
 
 pub use client::YapilyClient;
 pub use consent_callback_handler::{callback_router, YapilyCallbackHandler};
@@ -102,13 +101,13 @@ mod tests {
     use std::sync::Arc;
 
     use crate::client::TransactionDirection;
-    use crate::cursor::CursorState;
     use bdp_core::integration::{
         bank_identifier::BankIdentifierScheme, processing_version::ProcessingVersion,
         transaction::After, types::Currency, BatchLoadingState, LoadingOptions,
         TransactionIntegration,
     };
     use bdp_metrics::Metrics;
+    use bdp_sync_adapter::cursor::YapilyCursor as CursorState;
     use chrono::{TimeZone, Utc};
     use serde_json::json;
     use wiremock::matchers::{header, method, path, query_param};

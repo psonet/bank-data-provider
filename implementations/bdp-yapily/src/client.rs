@@ -7,6 +7,7 @@
 
 use base64::Engine;
 use bdp_misc::category;
+use bdp_sync_adapter::http::pin_upstream;
 use chrono::{DateTime, Utc};
 use sha2::Digest;
 
@@ -271,17 +272,6 @@ pub struct InstitutionCountry {
 
 /// A high-level client for the Yapily banking API.
 ///
-
-/// Trust only the CA certificates in `pem` for the upstream (RFC-0016):
-/// the platform root store is not consulted. The server discloses the
-/// digests of the same certificates in the runtime manifest.
-fn pin_upstream(
-    builder: reqwest::ClientBuilder,
-    pem: &[u8],
-) -> Result<reqwest::ClientBuilder, reqwest::Error> {
-    let certs = reqwest::Certificate::from_pem_bundle(pem)?;
-    Ok(builder.tls_certs_only(certs))
-}
 
 /// Wraps the auto-generated `api_client::Client` and handles:
 /// - HTTP Basic Auth credential encoding
