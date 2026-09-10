@@ -20,7 +20,6 @@ use bdp_metrics::{
 
 use crate::client::{self, YapilyClient};
 use crate::config::{MutabilityConfig, MutabilityStrategy};
-use crate::cursor::CursorState;
 use crate::{api_to_domain, YapilyBatchInfo, PAGE_LIMIT};
 use bdp_core::account::Account;
 use bdp_core::consent::{
@@ -33,6 +32,7 @@ use bdp_core::integration::{
     error::DomainError, transaction::After, AccountIntegration, BatchLoadingState,
     ConsentIntegration, DataBatch, LoadingOptions, TransactionIntegration,
 };
+use bdp_sync_adapter::cursor::YapilyCursor as CursorState;
 
 // ── Yapily Provider Data ─────────────────────────────────────────────────────
 

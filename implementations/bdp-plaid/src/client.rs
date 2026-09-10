@@ -11,19 +11,20 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use bdp_sync_adapter::http::{pin_upstream, with_retry, Attempt, RetryPolicy};
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use serde::Deserialize;
-use tracing::{debug, warn};
+use tracing::debug;
 
 const PLAID_VERSION: &str = "2020-09-14";
 
-/// Maximum number of retry attempts for HTTP 429 rate limiting.
-const MAX_RETRIES: u32 = 3;
-/// Initial backoff delay for rate limit retries.
-const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-/// Maximum backoff delay for rate limit retries.
-const MAX_BACKOFF: Duration = Duration::from_secs(16);
+/// Exponential backoff for HTTP 429 rate limiting.
+const RETRY_POLICY: RetryPolicy = RetryPolicy {
+    max_retries: 3,
+    initial_backoff: Duration::from_secs(1),
+    max_backoff: Duration::from_secs(16),
+};
 
 mod api_client {
     include!(concat!(env!("OUT_DIR"), "/codegen.rs"));
@@ -430,17 +431,6 @@ pub struct CreateLinkTokenRequest<'a> {
 /// A high-level client for the Plaid banking API.
 ///
 
-/// Trust only the CA certificates in `pem` for the upstream (RFC-0016):
-/// the platform root store is not consulted. The server discloses the
-/// digests of the same certificates in the runtime manifest.
-fn pin_upstream(
-    builder: reqwest::ClientBuilder,
-    pem: &[u8],
-) -> Result<reqwest::ClientBuilder, reqwest::Error> {
-    let certs = reqwest::Certificate::from_pem_bundle(pem)?;
-    Ok(builder.tls_certs_only(certs))
-}
-
 /// Delegates all HTTP calls to the auto-generated progenitor client
 /// (built from `spec/openapi.json`) and maps generated types to simpler
 /// public response types.
@@ -544,29 +534,23 @@ impl PlaidClient {
             >,
         >,
     {
-        for attempt in 0..=MAX_RETRIES {
-            match f().await {
-                Ok(rv) => return Ok(rv.into_inner()),
-                Err(e) => {
-                    let is_rate_limited = e.status() == Some(StatusCode::TOO_MANY_REQUESTS);
-                    if is_rate_limited && attempt < MAX_RETRIES {
-                        let backoff = INITIAL_BACKOFF * 2u32.pow(attempt);
-                        let backoff = backoff.min(MAX_BACKOFF);
-                        warn!(
-                            attempt = attempt + 1,
-                            max_retries = MAX_RETRIES,
-                            backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
-                            path = %op,
-                            "Plaid API rate limited (HTTP 429), retrying after backoff",
-                        );
-                        tokio::time::sleep(backoff).await;
-                    } else {
-                        return Err(Self::from_progenitor_error(e));
-                    }
+        let f = &f;
+        with_retry(
+            RETRY_POLICY,
+            op,
+            "Plaid API rate limited (HTTP 429), retrying after backoff",
+            move || async move {
+                match f().await {
+                    Ok(rv) => Attempt::Done(Ok(rv.into_inner())),
+                    Err(e) if e.status() == Some(StatusCode::TOO_MANY_REQUESTS) => Attempt::Retry {
+                        after: None,
+                        exhausted: Err(Self::from_progenitor_error(e)),
+                    },
+                    Err(e) => Attempt::Done(Err(Self::from_progenitor_error(e))),
                 }
-            }
-        }
-        Err(PlaidError::RateLimited)
+            },
+        )
+        .await
     }
 
     // ── Link token ────────────────────────────────────────────────────

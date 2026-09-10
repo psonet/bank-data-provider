@@ -55,9 +55,8 @@ reqwest = { version = "0.13", features = ["json", "query", "stream"] }
 regress = "0.10"
 futures = "0.3"
 
-# Cryptography — cursor signing and hashing
+# Cryptography — hashing
 sha2.workspace = true
-hmac.workspace = true
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
