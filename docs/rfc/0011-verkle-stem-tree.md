@@ -39,7 +39,7 @@ Verkle design uses, with our two-commitment leaf:
 ```text
 internal node   256 slots, slot b = scalar(commitment of child at path ‖ b); 0 when empty
 leaf (stem s)   C_v = Commit(values[0..256])            values indexed by key[31]
-                E   = Commit([1, stem_fe(s), scalar(C_v)])   the node's commitment
+                E   = Commit([1, stem_fe(s), scalar(C_v)]) + H   the node's commitment
 path            key[0], key[1], … down to the first slot that is empty or holds a leaf
 ```
 
@@ -55,6 +55,20 @@ compete for a slot.
 smaller than the modulus, so the map is injective). Committing the stem
 into `E` is what makes non-membership provable: the verifier learns which
 stem occupies the end of the path.
+
+`H` is a fixed point with no known discrete log with respect to the SRS
+(`hash_to_curve_G1("bdp-verkle-extension-commitment-v1")` under the DST
+`BDP-VERKLE-EXT-V1_XMD:SHA-256_SSWU_RO_`, RFC 9380; the same point on every
+backend, pinned by test). It separates the two kinds of node a proof path
+can contain. Without it a leaf's `E` could be presented as one more
+internal node: its vector is `[1, stem_fe, scalar(C_v), 0, …]`, so it opens
+to zero at every index ≥ 3, and a prover could "prove" a present key
+absent by ending the path there — the omission RFC-0011 exists to detect.
+With the offset, `E` has no polynomial a prover knows, so it cannot be
+opened at any index; the extension vector opens under `E − H`, which the
+verifier computes, and an internal node presented as a leaf fails the
+same way (`N − H` has no known polynomial). The parent slot still links
+to `scalar(E)`.
 
 ### Proofs
 
@@ -78,20 +92,23 @@ Every key therefore has a proof in every tree, and `prove` no longer fails.
 
 Wire format of `proof_data`: `u8 d ‖ N₁ … N_d ‖ u8 tag ‖ terminal ‖ multiproof`
 (`tag` 0 = Empty, 1 = Leaf followed by `E ‖ C_v`, 2 = OtherStem followed by
-`E ‖ s'`). Proof size is one multiproof plus `(d + 2) × 48` bytes; with
+`E ‖ s'`). Proof size is one multiproof plus `d × 48` bytes for the chain and, per terminal, `2 × 48` (leaf), `48 + 31` (other stem) or nothing (empty), plus two tag bytes; with
 SHA-256 keys *d* is 2 or 3 for any realistic account.
 
 ### State
 
-`VerkleTreeState` version 2 stores the root, the internal nodes by path
+`VerkleTreeState` version 3 stores the root, the internal nodes by path
 and the leaves by path with their stem, values and `E`. The store is
-bincode without a schema, so version 2 starts with a magic value that no
-version-1 blob can begin with (a version-1 blob begins with the root's
-non-zero slot count, at most 256). A version-1 blob is migrated on load by
-re-inserting every leaf entry into a new tree, including the entries the
-old layout had unlinked from its root, with a warning; its root changes,
-so the next sync's `prev_commitment_root` is the migrated root rather than
-the last one disclosed. States age out after `commitment.retention_days`.
+bincode without a schema, so versions 2 and 3 start with a magic value
+(`VERKLEV2`, `VERKLEV3`) that no version-1 blob can begin with (a
+version-1 blob begins with the root's non-zero slot count, at most 256).
+A version-1 blob is migrated on load by re-inserting every leaf entry into
+a new tree, including the entries the old layout had unlinked from its
+root; a version-2 blob (the same layout, committed before `H` was added)
+is rebuilt from its entries the same way, since every stored commitment
+is stale. Both migrations warn and change the root, so the next sync's
+`prev_commitment_root` is the migrated root rather than the last one
+disclosed. States age out after `commitment.retention_days`.
 
 ### Pipeline
 
@@ -120,7 +137,7 @@ Two stacked pull requests on RFC-0010's stack (PR #84).
   (arkworks and blst) unchanged behind `VectorCommitment`.
 - `VerkleTreeState` v2 with the magic prefix and the version-1 migration.
 - **Milestone**: two keys sharing a 3-byte prefix both verify against the
-  root (a test that fails on the old layout); 5 000 random keys insert,
+  root (a test that fails on the old layout); 2 000 random keys insert,
   verify, and survive a state round trip; a key with a leaf pushed down
   three levels verifies; absence verifies in all three terminal cases and
   a membership proof presented as absence (or the reverse) fails; a
@@ -128,10 +145,12 @@ Two stacked pull requests on RFC-0010's stack (PR #84).
 
 ### Stage 2 — Pipeline and verification — *implemented*
 
-- RFC-0003 updated; the validator documents an `ADDED` without a previous
-  proof as unable to show the key was new, and the CLI rejects it under
-  `--require-production`. (`SyncCommitment::get`, the guard and the
-  absence proofs themselves landed with stage 1.)
+- RFC-0003 updated; the validator **fails** an `ADDED` change without a
+  previous-state absence proof (`MissingPreviousProof`): the prover cannot
+  show the key was new, and no policy flag makes that acceptable. (Before
+  the stack review the library reported it and only the CLI rejected it
+  under `--require-production`.) `SyncCommitment::get`, the guard and the
+  absence proofs themselves landed with stage 1.
 - **Milestone**: a mock sync's `ADDED` changes all show
   `previous-state absence proofs` in the CLI; the validator rejects an
   `ADDED` whose previous proof opens to a value.

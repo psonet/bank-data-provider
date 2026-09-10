@@ -119,8 +119,8 @@ pub fn parse_ethereum_kzg_json(bytes: &[u8]) -> Result<KzgSrs<Bls12_381>, SrsErr
 }
 
 fn point<T: CanonicalDeserialize>(hex_text: &str, what: &str) -> Result<T, SrsError> {
-    let bytes = decode_hex(hex_text.trim().trim_start_matches("0x"))
-        .ok_or_else(|| SrsError::Malformed(format!("{what}: not hex")))?;
+    let bytes = hex::decode(hex_text.trim().trim_start_matches("0x"))
+        .map_err(|e| SrsError::Malformed(format!("{what}: not hex: {e}")))?;
     T::deserialize_compressed(&bytes[..])
         .map_err(|e| SrsError::Malformed(format!("{what}: not a valid compressed point: {e}")))
 }
@@ -190,7 +190,7 @@ pub async fn load_srs(spec: &SrsSpec) -> Result<KzgSrs<Bls12_381>, SrsError> {
         reason: "commitment.srs.sha256 is required for a non-embedded SRS".into(),
     })?;
     let bytes = fetch_source_bytes(&spec.source).await?;
-    let actual = hex_lower(&Sha256::digest(&bytes));
+    let actual = hex::encode(Sha256::digest(&bytes));
     if actual
         != expected
             .trim()
@@ -224,7 +224,7 @@ pub async fn install_srs_from_spec(spec: &SrsSpec) -> Result<[u8; 32], SrsError>
     };
     if spec.format == SrsFormat::EmbeddedDev {
         tracing::warn!(
-            srs_digest = %hex_lower(&digest),
+            srs_digest = %hex::encode(digest),
             "commitment.srs is the embedded DEVELOPMENT SRS: proofs are forgeable and verifiers \\
              applying a production source policy will reject this deployment"
         );
@@ -232,7 +232,7 @@ pub async fn install_srs_from_spec(spec: &SrsSpec) -> Result<[u8; 32], SrsError>
         tracing::info!(
             source = %redacted_source(&spec.source),
             format = ?spec.format,
-            srs_digest = %hex_lower(&digest),
+            srs_digest = %hex::encode(digest),
             "KZG SRS installed from pinned source"
         );
     }
@@ -268,20 +268,6 @@ fn redacted_source(source: &str) -> String {
     }
 }
 
-fn decode_hex(t: &str) -> Option<Vec<u8>> {
-    if t.len() % 2 != 0 {
-        return None;
-    }
-    (0..t.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok())
-        .collect()
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +275,18 @@ mod tests {
     /// The first 256 monomial G₁ points and the first two G₂ points of the
     /// Ethereum KZG ceremony's `trusted_setup_4096.json` (consensus-specs).
     const CEREMONY_HEAD: &[u8] = include_bytes!("../data/ethereum_kzg_4096_head.json");
+
+    /// A point given as non-ASCII text is refused, not sliced mid-character.
+    #[test]
+    fn test_non_ascii_point_text_is_refused_without_panicking() {
+        for text in ["a€", "0x€€", "zz"] {
+            let err = point::<G1Affine>(text, "g1_monomial[0]").expect_err(text);
+            assert!(
+                matches!(err, SrsError::Malformed(ref m) if m.contains("not hex")),
+                "{err}"
+            );
+        }
+    }
 
     #[test]
     fn test_ceremony_head_parses_and_is_a_genuine_setup() {
@@ -388,7 +386,7 @@ mod tests {
         let path = dir.join("head.json");
         std::fs::write(&path, CEREMONY_HEAD).expect("write");
         let source = format!("file://{}", path.display());
-        let pin = hex_lower(&Sha256::digest(CEREMONY_HEAD));
+        let pin = hex::encode(Sha256::digest(CEREMONY_HEAD));
 
         let ok = SrsSpec {
             source: source.clone(),

@@ -58,7 +58,7 @@ Explicit non-goals (decided during review):
 | **`cFold` + the leaf layer `Poseidon2(F‖C‖batchId)`** | The FS never holds `C`, so `cFold` could only ever be stored, never validated — a record field whose reader could not tell whether it meant anything. Binding the settled value to the won record set moves to the enclave settlement signature (§4, step 4). Removed from the seal record, from `FsCommand::Seal` and from the `GetSealedBatch` response (proto fields 2/3 reserved); still *accepted* on `SealBatchRequest` for producer compatibility, read by nothing. |
 | **`total_c`** | Same reasoning as `cFold`, same disposition. |
 | **Per-record Pedersen commitments `C_j` in claims and FS state** | Never adopted. See §7 — the FS verifying `Σ C_j` does not verify amounts, and what it did bind (aggregate ↔ record set) is what `f_fold` binds one layer down, for free. |
-| **`msg.sender == attester` as the load-bearing submitter check** | Replaced by an ephemeral one-time submission key (§4, step 3). The sender check may be kept as a policy knob but is no longer required for safety. |
+| **`msg.sender == attester` as the load-bearing submitter check** | Kept, and simplified (RFC-0015): the submission is signed with the organisation's attester key, the same credential the fingerprint service authenticates. The ephemeral one-time submission key of an earlier draft is gone — nothing private travels on the wire. |
 
 ## 3. Actors and trust assumptions
 
@@ -115,12 +115,12 @@ ProposeSeal' {
 ```
 
 `currency` and the batch total never travel to the FS. `worldwide_day` does: it is the epoch
-key, and carrying it under `bdp_sig` supersedes the I0 fallback of requiring the cursor to
+key, and carrying it under `attester_sig` supersedes the I0 fallback of requiring the cursor to
 occupy exactly one live pool (including the rollover overlap I0 conservatively rejects).
 
 FS apply-time checks:
 
-1. `bdp_sig` by an active registry key; ctx→attester binding;
+1. `attester_sig` by an attester registered on L2 (the `AttesterRegistry`; never an enclave key); ctx→attester binding;
 2. ctx not SEALED, `seal_id` fresh;
 3. `count == n_claims(ctx, fs_epoch)` — **nonzero**, bound to a *single* epoch's pool, and
    **never the cross-epoch sum** (summing would let boundary duplicates inflate the count);
@@ -161,14 +161,25 @@ On success, ≥t validators BLS-sign (partials under `PK_att(fs_epoch)`,
 Lagrange-combined):
 
 ```
-handle' = { attester, ctx (batchId), seal_id }
-handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+handle' = { attester, ctx (batchId), seal_id, count, f_fold, fs_epoch, worldwide_day }
+handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+                                    ‖ u64le(count) ‖ f_fold(32)
+                                    ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
 ```
 
-**The handle signs exactly these three fields.** The FS signs only facts
-it *establishes*, and its signature is **authorization**, not
-certification: the party it authenticated (`attester`), the batch and the
-attempt (`ctx`, `seal_id`). `N` is gone: the submission is authenticated
+**The handle signs exactly these seven fields** (the message RFC-0015
+specifies and `bdp-sync-prover`'s `seal.rs` implements), and carries
+beside them the group key and hash-to-curve tag the signature is to be
+verified under, since the BDP configures no committee. The FS signs only facts it *establishes*,
+and its signature is both authorization and a **statement about the batch's
+contents**: the party it authenticated (`attester`), the batch and its seal
+id (`ctx`, `seal_id`), the two aggregates it checked against its own
+finalized claims (`count`, `f_fold` — see the revision under the dropped-field
+table below), and the two facts only the FS can state — the signing epoch
+that certified the batch (`fs_epoch`, which selects the group key) and the
+day it dated the batch to (`worldwide_day`), so the enclave certifies a day
+the committee stated rather than one an untrusted host supplied. `N` is gone:
+the submission is authenticated
 by the organisation's attester key (step 5), which the FS authenticated
 in the first place, so a separate one-time key bound into the handle
 protects nothing the attester key does not.
@@ -189,7 +200,7 @@ Phase 3) has not fixed them yet.
 | Dropped field | Where its duty moves |
 |---|---|
 | `currency`, `worldwideDay` | the enclave's settlement signature (step 4) |
-| `count`, `f_fold` | propose-time FS checks only (checks 3/4); recoverable via `GetSealedBatch` |
+| `count`, `f_fold` | ~~propose-time FS checks only~~ — **revised**: the certificate commits to both (handle message v3), and the seal discloses them |
 | `state` | FS-internal lifecycle |
 | `fs_epoch` | on the closing message as a **selector**: which committee key a verifier rebuilds the settlement payload with (step 4) |
 | `N` | removed; the attester signs the L2 transaction (step 5) |
@@ -288,10 +299,12 @@ that computed the amount.
   floor on every settlement, per the attestation/identity design. Revocation is a
   registry op — attester-signed, governance-signed, or **cascaded automatically when the
   attester is removed from the registry** (all its deployments revoke at once).
-- *Wallet compromise:* the attester's L2 account key alone can no longer touch settlement
-  (ephemeral key required).
-- *Availability:* nothing secret is unrecoverable — `N` is deterministically re-derivable
-  in-enclave; the TP needs no witness custody that can strand a batch.
+- *Wallet compromise:* the attester key is the organisation's credential (RFC-0015); its
+  compromise is handled like any organisational credential (rotate, re-register). It cannot
+  mint value on its own: settlement needs the enclave's `settle_sig` under a registered,
+  live `enclave_pk`, and a registration is only ever signed from a verified attestation.
+- *Availability:* nothing secret is unrecoverable — `seal_id` is derived from `ctx` and
+  the commitment sequence; the TP needs no witness custody that can strand a batch.
 
 **Unchanged:**
 
@@ -325,9 +338,12 @@ that computed the amount.
    and Nitro (COSE/CBOR) support. *(Was "DCAP (TDX) first" — corrected to SNP-first with the
    attestation/identity design.)* Per-settlement L2 does a signature verify + registry
    lookup, no quote.
-3. **`settle_sig` layout** — the enclave signs `DST_SETTLEMENT ‖ handle_hash ‖ amount ‖ currency ‖ worldwideDay`
-   under the registered `enclave_pk`; pin the tag, field encoding, and order as a conformance
-   vector. The open `addKey` layout question is unchanged.
+3. **`settle_sig` layout** — as implemented in RFC-0015: the enclave signs
+   `DST ‖ 0x12 ‖ ctx ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key) ‖ rm_digest ‖
+   lp(commitment_root) ‖ u64le(sequence) ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto) ‖
+   u64le(worldwide_day)` under the registered `enclave_pk`; the tag, field encoding and
+   order are pinned as conformance vectors in both crates. The open `addKey` layout question
+   is unchanged.
 4. **Settled-protocol amendment** — `f_fold` binds `(F, ctx)` pairs, not `F` alone; pin
    the domain tag and wire encoding from §4, step 2.
 5. **`worldwide_day` on `ProposeSeal`** — FS phase 3; supersedes the I0 single-live-pool
@@ -392,6 +408,8 @@ that computed the amount.
   the FS-auth path.)
 - **Fat handle (settled-design shape, with `state`/`count`/`currency`/`wwd`/`fs_epoch`):**
   rejected — the FS should sign only facts it verifies, and only for authorization. Echoed
-  financial fields moved to the enclave's **settlement signature**; `fs_epoch` demoted to an
-  unsigned key-selection hint; posting window derived from the validating key's epoch registration.
-  Handle is exactly `{attester, ctx, seal_id, N}`.
+  financial fields moved to the enclave's **settlement signature**. The handle is
+  `{attester, ctx, seal_id, fs_epoch, worldwide_day}`, all covered by the committee's
+  signature (RFC-0015 as revised by the stack review): the epoch selects the verifying key
+  and the day is the settlement date the committee states; the enclave certifies neither
+  unless the committee signed it.

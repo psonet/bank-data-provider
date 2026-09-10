@@ -123,6 +123,15 @@ impl KvStore for InMemoryNamespace {
         Ok(entries)
     }
 
+    async fn list_keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, KvError> {
+        let data = self.data.read().await;
+        Ok(data
+            .iter()
+            .filter(|(k, (_, stored_at, _))| k.starts_with(prefix) && !self.is_expired(*stored_at))
+            .map(|(k, _)| k.clone())
+            .collect())
+    }
+
     async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
         let data = self.data.read().await;
         Ok(match data.get(key) {
@@ -153,6 +162,32 @@ impl KvStore for InMemoryNamespace {
         }
         let version = expected.map_or(1, |v| v + 1);
         data.insert(key.to_vec(), (value.to_vec(), Instant::now(), version));
+        Ok(CasOutcome::Stored { version })
+    }
+
+    async fn rewrite_if_version(
+        &self,
+        key: &[u8],
+        expected: u64,
+        value: &[u8],
+    ) -> Result<CasOutcome, KvError> {
+        let mut data = self.data.write().await;
+        let (current, stored_at) = match data.get(key) {
+            Some((v, stored_at, version)) if !self.is_expired(*stored_at) => (
+                Some(Versioned {
+                    value: v.clone(),
+                    version: *version,
+                }),
+                *stored_at,
+            ),
+            _ => return Ok(CasOutcome::Conflict { current: None }),
+        };
+        if current.as_ref().map(|c| c.version) != Some(expected) {
+            return Ok(CasOutcome::Conflict { current });
+        }
+        let version = expected + 1;
+        // The write time is the deadline's anchor and stays put.
+        data.insert(key.to_vec(), (value.to_vec(), stored_at, version));
         Ok(CasOutcome::Stored { version })
     }
 }
@@ -218,6 +253,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_rewrite_contract() {
+        let b = make_backend(None);
+        test_utils::test_rewrite_if_version_requires_current_version(&b.namespace("test")).await;
+        let ttl = Duration::from_millis(80);
+        let b = make_backend(Some(ttl));
+        test_utils::test_rewrite_if_version_keeps_the_deadline(&b.namespace("test"), ttl).await;
+    }
+
+    #[tokio::test]
     async fn test_cas_treats_expired_as_absent() {
         let b = InMemoryBackend::open(&[
             NamespaceConfig::new("ttl").with_ttl(std::time::Duration::from_millis(20))
@@ -243,6 +287,16 @@ mod tests {
     async fn test_list_all_empty() {
         let b = make_backend(None);
         test_utils::test_list_all_empty(&b.namespace("test")).await;
+    }
+
+    #[tokio::test]
+    async fn test_list_keys_with_prefix() {
+        // A one-second TTL: the shared contract test sleeps past it to
+        // assert expired rows are excluded.
+        let b = InMemoryBackend::open(&[
+            NamespaceConfig::new("prefix").with_ttl(Duration::from_secs(1))
+        ]);
+        test_utils::test_list_keys_with_prefix(&b.namespace("prefix")).await;
     }
 
     #[tokio::test]

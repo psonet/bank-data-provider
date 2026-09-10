@@ -37,10 +37,10 @@ deployment on SEV-SNP hardware:
 
 - Anchoring policy on an L2 or signing it with `SK_policy` (design §9.2):
   the registry file here is the input such a mechanism would sign.
-  (RFC-0016 since signs the release fragments with the devlab key;
+  (RFC-0016 since signs the release fragments with the release signing key;
   anchoring stays open.)
 - Reproducing the *container* image bit-for-bit: the SNP launch
-  measurement covers the guest firmware, kernel, initrd and command line
+  measurement covers the guest firmware and, when the profile names them, the kernel, initrd and command line (the shipped reference profile is firmware-only)
   of the confidential VM, not the container layers inside it. This RFC
   publishes the launch digests of a declared reference guest profile and
   the digests of the release binaries; the confidential-container policy
@@ -94,8 +94,13 @@ non-zero `CHIP_ID` (see Non-Goals). The fetched chain goes through the
 same verification as a provisioned one (RFC-0008: ARK pinned to AMD's
 roots, VCEK → ASK → ARK, report signature) before the enclave starts, so
 a wrong or hostile KDS answer is a startup failure, not a weaker identity.
-The fetch runs on a plain thread outside the async runtime, with a
-bounded timeout; the client is `https`-only unless
+A host-provisioned table is verified at boot by exactly the same code, on
+the same roots: it is host-controlled material too, and a stale-TCB VCEK,
+another chip's certificate or a chain to a non-AMD root would otherwise
+boot a prover every verifier rejects. Whichever way the chain arrived, a
+failure names which one it was (`SnpError::UnverifiedChain`). The fetch
+runs on a plain thread outside the async runtime, with a bounded timeout
+and bounded retries; the client is `https`-only unless
 `allow_insecure_base_url` is set, follows no redirect (AMD's KDS issues
 none, and one could move the chip id and TCB onto plaintext), reads at
 most 64 KiB per answer, and logs the product and TCB it asked for. TLS
@@ -129,8 +134,9 @@ signed documents once a signer is listed), `amd_crls`, `revoked_chip_ids`
 and `local_attestation_keys`. The CLI takes `--registry <file>` (repeatable);
 flags still work and add to what the registry says. A release's published
 measurement file (Stage 3) is a registry fragment, so a verifier's policy
-for a new release is `--registry my-policy.json --registry
-attestation-registry-v1.4.0.json`.
+for a new release is `--registry my-policy.json --release-fragment
+attestation-registry-1.4.0.json` (RFC-0016 split the two: a fragment
+contributes measurements and binaries only, and only when signed).
 
 #### What the registry does not carry: the attester set
 
@@ -167,12 +173,14 @@ the GitHub release, labelled with the version, vCPU count, CPU type and
 VMM, together with the SHA-256 of every release binary. A verifier that
 trusts the repository's releases can accept exactly those measurements; an
 operator launching the reference profile lands on one of them. Since
-RFC-0016 the fragment is signed by the devlab release key, so "trusts the
+RFC-0016 the fragment is signed by the release signing key, so "trusts the
 repository's releases" is a key a verifier pins rather than a download it
 believes.
 
 What this does and does not prove: the launch digest covers the guest
-firmware, kernel, initrd and command line, so it pins *the confidential VM
+firmware and whatever else the profile names (the reference profile names
+nothing else: it pins the firmware and vCPU shape, and the kernel is pinned
+by the encrypted image the firmware boots), so it pins *the confidential VM
 image*, and the published binary digests pin *what the container runs*;
 the link between the two is the confidential-container policy of the
 deployment (design §9.1, A10). Both halves are now published per release
@@ -186,12 +194,18 @@ Three stacked pull requests on RFC-0012's stack (PR #90).
 
 - `bdp-sync-prover-snp::kds`: URL construction, product inference, PEM
   chain splitting, a report-source wrapper that completes an incomplete
-  chain; `tee.snp.kds` configuration; the device path uses it.
+  chain and **verifies the chain — provisioned or fetched — to AMD's
+  roots before the enclave starts**
+  (`verify_snp_report`, the same check every consumer runs); retries with
+  backoff on 429 / 5xx / connection errors, honouring `Retry-After`;
+  `https://` required unless `allow_insecure_base_url`; `tee.snp.kds`
+  validated at startup; the device path uses it.
 - **Milestone**: against a local stand-in KDS serving the genuine Milan
   VCEK and AMD's ASK/ARK, a report source that returns no certificate
   table boots an enclave whose chain verifies to AMD's roots; a table
-  that is complete never triggers a fetch; a wrong product, a 404 and a
-  VCEK for another chip fail the boot with the reason.
+  that is complete never triggers a fetch and is verified where it lies;
+  a wrong product, a 404, a VCEK for another chip and a provisioned chain
+  that does not verify fail the boot with the reason.
 
 ### Stage 2 — Verifier registry — *implemented*
 

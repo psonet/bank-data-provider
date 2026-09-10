@@ -145,11 +145,19 @@ pub struct FingerprintConfig {
     #[serde(default)]
     pub tls: Option<TlsConfig>,
 
-    /// Path to the organisation's attester key seed (32 bytes, hex; the
-    /// file `cli attester keygen --out` writes). The BDP authenticates to
-    /// the committee with it (RFC-0015); its address must be `attester`.
-    /// Absent: seal proposals cannot be signed once the committee serves
-    /// them.
+    /// Path to the organisation's attester key seed: the SRA's secp256k1
+    /// wallet key as a 32-byte hex scalar (the file `cli attester keygen
+    /// --out` writes). The BDP signs its seal requests to the committee with
+    /// it (RFC-0015; recoverable ECDSA over keccak256, so the service
+    /// recovers the address); its Ethereum address must be `attester`, and a
+    /// file that holds another key is a startup failure.
+    ///
+    /// **This field is the batch-sealing switch.** Set, the deployment
+    /// proposes a seal per claimed batch and the service must list this
+    /// address among its accepted attesters; absent, no proposal is made and
+    /// syncs complete without a settlement certificate. There is no separate
+    /// flag, because there is nothing a deployment could do with a flag on
+    /// and no key.
     #[serde(default)]
     pub attester_key_file: Option<String>,
 }

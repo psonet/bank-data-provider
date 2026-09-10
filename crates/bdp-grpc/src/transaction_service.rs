@@ -375,8 +375,8 @@ where
                         enclave_public_key: summary.enclave_public_key.to_vec().into(),
                         sync_timestamp,
                         // RFC-0015: one certificate per sealed batch; empty
-                        // until the committee serves seals and the batch's
-                        // records share one currency.
+                        // where the deployment proposes no seals, or the
+                        // batch's records do not share one currency.
                         seals: summary
                             .seals
                             .iter()
@@ -397,6 +397,10 @@ where
                                 // fingerprint service delivered them.
                                 fs_group_key: seal.fs_group_key.clone().into(),
                                 handle_dst: seal.handle_dst.clone().into(),
+                                // What the batch claimed, as the committee
+                                // certified it and the enclave signed it.
+                                count: seal.count,
+                                f_fold: seal.f_fold.to_vec().into(),
                                 _unknown_fields: Default::default(),
                             })
                             .collect(),

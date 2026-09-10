@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ark_ff::PrimeField;
+use rayon::prelude::*;
 use tracing::{info, warn};
 
 use bdp_metrics::Metrics;
@@ -41,6 +42,17 @@ use std::time::Duration;
 use rand_core::{OsRng, RngCore};
 
 use crate::store::{HeadHandle, SyncHead, SyncHeadStore};
+
+/// `commitment.sync_lease_secs` as a duration, refusing zero: a zero lease
+/// is already expired when taken and disables the per-account
+/// serialization of syncs (RFC-0012) without anyone noticing (AR-2).
+pub fn lease_from_secs(secs: u32) -> Duration {
+    assert!(
+        secs > 0,
+        "commitment.sync_lease_secs must be at least 1 (RFC-0012: a zero lease serializes nothing)"
+    );
+    Duration::from_secs(u64::from(secs))
+}
 
 // ── CommitmentBatchInfo ─────────────────────────────────────────────────
 
@@ -315,57 +327,62 @@ where
     T: SyncCommitment,
     TransactionChange: CommitmentSupport<T::F>,
 {
-    let changes = coalesce_changes::<T::F>(changes);
-    let mut staged = Vec::with_capacity(changes.len());
-    for change in changes {
-        let tree_key = change.key();
-        if tree.get(&tree_key).is_none()
-            && matches!(
-                &change,
-                TransactionChange::Modified(_) | TransactionChange::Removed { .. }
-            )
-        {
-            warn!(
-                key = %hex::encode(tree_key),
-                change_type = match &change {
-                    TransactionChange::Modified(_) => "Modified",
-                    TransactionChange::Removed { .. } => "Removed",
-                    _ => unreachable!(),
-                },
-                "Change for uncommitted transaction, skipping",
-            );
-            continue;
-        }
-        // Membership (the old value) or, for an ADDED change, absence
-        // under the previous root (RFC-0011).
-        let prev_proof = Some(
-            tree.prove(tree_key)
-                .map_err(|e| DomainError::CommitmentError {
-                    message: e.to_string(),
-                })?,
-        );
-        staged.push((change, prev_proof));
-    }
-
-    for (change, _) in &staged {
-        tree.insert_element(change);
-    }
-
-    staged
+    let changes: Vec<TransactionChange> = coalesce_changes::<T::F>(changes)
         .into_iter()
-        .map(|(change, prev_proof)| {
-            let curr_proof =
+        .filter(|change| {
+            let known = tree.get(&change.key()).is_some();
+            if !known
+                && matches!(
+                    change,
+                    TransactionChange::Modified(_) | TransactionChange::Removed { .. }
+                )
+            {
+                warn!(
+                    key = %hex::encode(change.key()),
+                    change_type = match change {
+                        TransactionChange::Modified(_) => "Modified",
+                        TransactionChange::Removed { .. } => "Removed",
+                        _ => unreachable!(),
+                    },
+                    "Change for uncommitted transaction, skipping",
+                );
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    // Every proof of a batch is against one fixed tree, so they run in
+    // parallel: the whole batch is proved under the previous root first
+    // (membership of the old value or, for an ADDED change, absence —
+    // RFC-0011), then inserted, then proved under the new root.
+    let prove_all = |tree: &T| -> Result<Vec<_>, DomainError> {
+        changes
+            .par_iter()
+            .map(|change| {
                 tree.prove(change.key())
                     .map_err(|e| DomainError::CommitmentError {
                         message: e.to_string(),
-                    })?;
-            Ok(CommitmentChange {
-                change,
-                prev_proof,
-                curr_proof,
+                    })
             })
+            .collect()
+    };
+    let prev_proofs = prove_all(tree)?;
+    for change in &changes {
+        tree.insert_element(change);
+    }
+    let curr_proofs = prove_all(tree)?;
+
+    Ok(changes
+        .into_iter()
+        .zip(prev_proofs)
+        .zip(curr_proofs)
+        .map(|((change, prev_proof), curr_proof)| CommitmentChange {
+            change,
+            prev_proof: Some(prev_proof),
+            curr_proof,
         })
-        .collect()
+        .collect())
 }
 
 impl<B, SS, T, HS> TransactionSyncIntegration for TransactionSyncCommitment<B, SS, T, HS>
@@ -527,6 +544,16 @@ where
 
         match inner_batch.state {
             BatchLoadingState::HasMore(next_inner_bi) => {
+                // RFC-0012: keep the lease alive for the next page. A sync
+                // longer than the lease must not become eligible for
+                // takeover while it is still streaming; and if it already
+                // was taken over, stop here rather than after the last page.
+                if let Some(handle) = commitment_info.head.as_mut() {
+                    let lease_secs = i64::try_from(self.lease.as_secs()).unwrap_or(i64::MAX);
+                    self.head_store
+                        .renew(consent_id, account_id, handle, unix_now(), lease_secs)
+                        .await?;
+                }
                 // Update tree size gauge
                 #[allow(clippy::cast_possible_wrap)]
                 self.metrics.commitment_tree_size.set(tree.len() as i64);
@@ -629,6 +656,20 @@ mod tests {
     use ark_bls12_381::Fr;
     use bdp_core::integration::transaction::{Transaction, TransactionStatus};
     use bdp_core::integration::types::{Currency, Money};
+
+    /// AR-2: an invalid `commitment.sync_lease_secs` stops the boot rather
+    /// than silently disabling the per-account serialization of syncs.
+    #[test]
+    #[should_panic(expected = "sync_lease_secs must be at least 1")]
+    fn test_a_zero_sync_lease_is_refused_at_startup() {
+        let _ = lease_from_secs(0);
+    }
+
+    #[test]
+    fn test_a_nonzero_sync_lease_is_the_configured_duration() {
+        assert_eq!(lease_from_secs(1), Duration::from_secs(1));
+        assert_eq!(lease_from_secs(300), Duration::from_secs(300));
+    }
 
     fn tx(id: &str, content: u8) -> Transaction {
         let mut t = Transaction::new(

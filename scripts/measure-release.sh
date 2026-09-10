@@ -11,9 +11,10 @@
 # SHA-256 is recorded in every label and compared with the pin.
 set -euo pipefail
 
-cli=""; version=""; reference="deploy/snp/reference-guest.json"; ovmf=""; dist=""; out=""
+cli=""; version=""; reference="deploy/snp/reference-guest.json"; ovmf=""; dist=""; out=""; allow_drift=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --allow-ovmf-drift) allow_drift=1; shift ;;
     --cli) cli="$2"; shift 2 ;;
     --version) version="$2"; shift 2 ;;
     --reference) reference="$2"; shift 2 ;;
@@ -24,7 +25,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$cli" ] && [ -n "$version" ] && [ -n "$ovmf" ] && [ -n "$out" ] || {
-  echo "usage: $0 --cli <cli binary> --version <x.y.z> --ovmf <OVMF file> --out <file> [--reference <json>] [--dist <dir>]" >&2
+  echo "usage: $0 --cli <cli binary> --version <x.y.z> --ovmf <OVMF file> --out <file> [--reference <json>] [--dist <dir>] [--allow-ovmf-drift]" >&2
   exit 2
 }
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 2; }
@@ -37,8 +38,10 @@ sha256_of() {
 ovmf_sha=$(sha256_of "$ovmf")
 pinned=$(jq -r '.ovmf.sha256 // empty' "$reference")
 if [ -n "$pinned" ] && [ "$pinned" != "$ovmf_sha" ]; then
-  echo "WARNING: OVMF $ovmf has SHA-256 $ovmf_sha; the reference profile pins $pinned." >&2
-  echo "         The published measurements are for the file measured, not the pinned one." >&2
+  echo "ERROR: OVMF $ovmf has SHA-256 $ovmf_sha; the reference profile pins $pinned." >&2
+  echo "       The measurements would describe a firmware the profile does not name. Update" >&2
+  echo "       deploy/snp/reference-guest.json (a reviewed change) or pass --allow-ovmf-drift." >&2
+  [ "$allow_drift" = 1 ] || exit 3
 fi
 vmm=$(jq -r '.vmm // "qemu"' "$reference")
 # Normalised to 0x<hex> so the label matches the CLI's default label form
@@ -60,17 +63,24 @@ while IFS=$'\t' read -r vcpus cpu_type; do
   [ -n "$kernel" ] && args+=(--kernel "$kernel")
   [ -n "$initrd" ] && args+=(--initrd "$initrd")
   [ -n "$cmdline" ] && args+=(--cmdline "$cmdline")
-  "$cli" "${args[@]}" 2>/dev/null > "$tmpdir/m$i.json"
+  if ! "$cli" "${args[@]}" 2>"$tmpdir/m$i.err" > "$tmpdir/m$i.json"; then
+    echo "ERROR: measuring entry $i (${vcpus} vCPU, ${cpu_type}) failed:" >&2
+    cat "$tmpdir/m$i.err" >&2
+    exit 4
+  fi
   fragments+=("$tmpdir/m$i.json")
 done < <(jq -r '.entries[] | [.vcpus, .cpu_type] | @tsv' "$reference")
+[ "${#fragments[@]}" -gt 0 ] || { echo "ERROR: the reference profile has no entries" >&2; exit 4; }
 
 binaries="[]"
-if [ -n "$dist" ] && [ -d "$dist" ]; then
-  for f in "$dist"/*; do
-    [ -f "$f" ] || continue
+if [ -n "$dist" ]; then
+  [ -d "$dist" ] || { echo "ERROR: --dist $dist is not a directory" >&2; exit 2; }
+  # Every release binary, dev and non-dev, named by its path under dist.
+  while IFS= read -r f; do
     sha=$(sha256_of "$f")
-    binaries=$(jq -c --arg name "$(basename "$f")" --arg sha "$sha" '. + [{name: $name, sha256: $sha}]' <<<"$binaries")
-  done
+    binaries=$(jq -c --arg name "${f#"$dist"/}" --arg sha "$sha" '. + [{name: $name, sha256: $sha}]' <<<"$binaries")
+  done < <(find "$dist" -type f | sort)
+  [ "$binaries" != "[]" ] || { echo "ERROR: --dist $dist holds no files" >&2; exit 2; }
 fi
 
 jq -s --argjson binaries "$binaries" '{

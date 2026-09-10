@@ -65,13 +65,34 @@ impl ProvedChange for CommitmentChange<TransactionChange> {
     }
 }
 
+/// One record this sync claimed, as a batch seal accounts for it (RFC-0015).
+///
+/// The fingerprint travels with the amount because the seal states both: the
+/// count and the fold range over the *distinct* fingerprints the batch won,
+/// and only the fingerprint can tell two claims of one record apart from two
+/// records. Deduplicating on it is [`tally_claimed`](crate::seal::tally_claimed)'s
+/// job, which is why the record carries it rather than a batch flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    /// The deduplication context the record was claimed under.
+    pub ctx: [u8; 32],
+    /// The record's fingerprint, as the deduplication network knows it.
+    pub fingerprint: [u8; 32],
+    /// ISO 4217 numeric code of the amount.
+    pub currency: u16,
+    /// Whole units of the amount.
+    pub units: u64,
+    /// The amount's fraction, in units of 10^-18.
+    pub atto: u64,
+}
+
 /// What a change contributes to a settled batch (RFC-0015): the record's
-/// amount under the deduplication context it was claimed in, or `None` when
-/// it was not claimed (no fingerprint, a removal, or no fingerprinting
-/// stage at all).
+/// fingerprint and amount under the deduplication context it was claimed in,
+/// or `None` when it was not claimed (no fingerprint, a removal, or no
+/// fingerprinting stage at all).
 pub trait ClaimedRecord {
-    /// `(ctx, currency, units, atto)` of a claimed record.
-    fn claimed(&self) -> Option<([u8; 32], u16, u64, u64)> {
+    /// This change's [`Claim`], if it was claimed.
+    fn claimed(&self) -> Option<Claim> {
         None
     }
 }
@@ -103,11 +124,12 @@ pub fn signing_payload(change: &CommitmentChange<TransactionChange>) -> Vec<u8> 
         .prev_proof
         .as_ref()
         .map_or(&[] as &[u8], |p| &p.proof_data);
-    let prev_len = prev_data.len() as u32;
+    let prev_len = u32::try_from(prev_data.len()).expect("proof data longer than u32::MAX");
     payload.extend_from_slice(&prev_len.to_le_bytes());
     payload.extend_from_slice(prev_data);
 
-    let curr_len = change.curr_proof.proof_data.len() as u32;
+    let curr_len =
+        u32::try_from(change.curr_proof.proof_data.len()).expect("proof data longer than u32::MAX");
     payload.extend_from_slice(&curr_len.to_le_bytes());
     payload.extend_from_slice(&change.curr_proof.proof_data);
 

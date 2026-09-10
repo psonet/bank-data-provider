@@ -64,7 +64,7 @@ but nothing in this RFC changes the curve.
 commitment {
   srs {
     source = "https://raw.githubusercontent.com/ethereum/consensus-specs/<commit>/presets/mainnet/trusted_setups/trusted_setup_4096.json"
-    # or "file:///etc/bdp/trusted_setup_4096.json", a bare path, or any http(s) URL
+    # or "file:///etc/bdp/trusted_setup_4096.json", a bare path, or any https:// URL (S3 through its https endpoint)
     format = "ethereum-kzg-json"          # | "bdp-srs-bin" | "embedded-dev"
     sha256 = "f8e44a31…616f"              # of the fetched bytes; mandatory unless embedded-dev
   }

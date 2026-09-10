@@ -155,6 +155,14 @@ pub struct TeeConfig {
     #[serde(default)]
     pub deployment_registration_file: Option<String>,
 
+    /// Where the enclave writes its identity request at boot (JSON: platform,
+    /// enclave key, manifest digest, measurement, the attestation document
+    /// and its certificate chain). The operator signs a registration from
+    /// it with `cli attester sign --identity-request`, which verifies the
+    /// document before signing. Absent: the request is only logged.
+    #[serde(default)]
+    pub identity_request_file: Option<String>,
+
     /// Envelope encryption of the consent store under a key derived from
     /// the enclave secret (RFC-0010 Stage 2).
     #[serde(default)]
@@ -224,6 +232,7 @@ impl Default for TeeConfig {
             allow_insecure_sealing_key: false,
             snp: SnpConfig::default(),
             deployment_registration_file: None,
+            identity_request_file: None,
             store_envelope: StoreEnvelopeConfig::default(),
             heartbeat_secs: default_heartbeat_secs(),
         }
@@ -246,6 +255,7 @@ impl fmt::Debug for TeeConfig {
                 "deployment_registration_file",
                 &self.deployment_registration_file,
             )
+            .field("identity_request_file", &self.identity_request_file)
             .field("store_envelope", &self.store_envelope)
             .field("heartbeat_secs", &self.heartbeat_secs)
             .finish()

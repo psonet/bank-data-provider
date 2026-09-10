@@ -19,6 +19,8 @@ tokio-rustls.workspace = true
 
 # Cryptography — binding hash
 sha2.workspace = true
+# Hex in log lines and error messages
+hex.workspace = true
 
 # Errors / observability
 thiserror.workspace = true
@@ -30,7 +32,6 @@ bdp-sync-prover-local.workspace = true
 bdp-sync-prover-snp.workspace = true
 bdp-sync-validator = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }
-hex.workspace = true
 
 [lints]
 workspace = true

@@ -439,6 +439,19 @@ impl TransactionIntegration for AcmeIntegration {
   not support server-side date filtering.
 - Set `transaction.is_mutable` appropriately -- mutable transactions are
   tracked by the delta sync snapshot system.
+- **A continuation must keep returning mutable records.** The snapshot
+  diff reports a mutable (pending) record that stops appearing in a
+  fetch as `Removed`, and drops an immutable one that leaves the window
+  silently. So a cursor that resumes from the previous window's end and
+  filters on the initiation date alone loses every pending record on the
+  first continuation, and never reports its settlement. Resume from the
+  oldest still-mutable record instead (Yapily and Teller carry
+  `oldest_mutable_tx` in their cursor), or widen the query the way the
+  mock does: the window on the initiation date **plus every still-pending
+  record and every record settled since the window start**, so a record
+  appears while pending, once more when it settles (a `Modified`), and
+  then leaves the window as an immutable record. Exclude cancelled
+  records outright; that reads as `Removed`, which is right.
 
 ### Path B: TransactionSyncIntegration (native sync)
 

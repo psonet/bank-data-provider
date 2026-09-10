@@ -1,6 +1,6 @@
 //! Verifying a peer's attested certificate.
 
-use x509_cert::der::{Decode, Encode};
+use x509_cert::der::Decode;
 use x509_cert::spki::ObjectIdentifier;
 
 use bdp_sync_prover::attestation::EnclaveType;
@@ -27,6 +27,10 @@ pub struct PeerPolicy {
     /// Accept the software-only Local profile. Development only; a
     /// production policy rejects it through the attestation rules anyway.
     pub accept_local: bool,
+    /// AMD CRLs (DER) to consult for a SEV-SNP peer's chain (RFC-0016).
+    /// Empty: revocation is not checked for peers, and the attestation
+    /// policy must not require it.
+    pub crls: Vec<Vec<u8>>,
 }
 
 impl PeerPolicy {
@@ -37,6 +41,7 @@ impl PeerPolicy {
             attestation: AttestationPolicy::permissive(),
             required_rm_digest: None,
             accept_local: true,
+            crls: Vec::new(),
         })
     }
 }
@@ -102,10 +107,21 @@ pub fn verify_peer_certificate(
     let rm_digest = manifest_digest(&fields)?;
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);
 
-    let (report_data, measurement, facts_tcb, facts_bits, chip) = match evidence.platform {
+    let mut revocation = RevocationFacts::NotChecked;
+    let (report_data, measurement, facts_tcb, facts_bits, chip, local_key) = match evidence.platform
+    {
         TeePlatform::AmdSevSnp => {
             let summary =
                 verify_snp_report(&evidence.report, &evidence.cert_chain, &policy.snp_roots)?;
+            if !policy.crls.is_empty() {
+                let check = bdp_sync_validator::check_revocation(
+                    &evidence.cert_chain,
+                    &policy.crls,
+                    std::time::SystemTime::now(),
+                )
+                .map_err(|e| RaTlsError::Evidence(format!("revocation check: {e}")))?;
+                revocation = check.facts;
+            }
             (
                 summary.report_data,
                 summary.measurement,
@@ -116,6 +132,7 @@ pub fn verify_peer_certificate(
                     cert_chip_id: summary.cert_chip_id,
                     signing_key: Some(summary.signing_key),
                 },
+                None,
             )
         }
         TeePlatform::Local => {
@@ -135,6 +152,7 @@ pub fn verify_peer_certificate(
                 },
                 // A software enclave has no chip and no platform key.
                 ChipEvidence::default(),
+                Some(summary.signing_key),
             )
         }
         other => return Err(RaTlsError::PlatformRejected(other)),
@@ -152,20 +170,19 @@ pub fn verify_peer_certificate(
             chip_id: chip.chip_id.as_ref().map(|c| &c[..]),
             cert_chip_id: chip.cert_chip_id.as_ref().map(|c| &c[..]),
             signing_key: chip.signing_key,
-            // Peers hold no CRL; the peer policy does not require one.
-            revocation: RevocationFacts::NotChecked,
+            revocation,
+            local_signing_key: local_key.as_deref(),
         })
         .map_err(RaTlsError::Policy)?;
     if let Some(required) = policy.required_rm_digest {
         if required != rm_digest {
             return Err(RaTlsError::ManifestMismatch {
-                required: hex_lower(&required),
-                actual: hex_lower(&rm_digest),
+                required: hex::encode(required),
+                actual: hex::encode(rm_digest),
             });
         }
     }
 
-    let _ = Encode::to_der(&cert.tbs_certificate); // keeps the Encode import meaningful for parsers
     Ok(PeerIdentity {
         platform: evidence.platform,
         enclave_type: evidence.enclave_type,
@@ -181,8 +198,4 @@ struct ChipEvidence {
     chip_id: Option<[u8; 64]>,
     cert_chip_id: Option<[u8; 64]>,
     signing_key: Option<ReportSigningKey>,
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -1,8 +1,15 @@
-//! Fingerprinting pipeline stage.
+//! Fingerprinting pipeline stage, and the batch seal that closes it.
 //!
 //! Enriches each pulled record with its cross-SRA deduplication fingerprint
 //! (`F`), computed where the record data already is rather than by a downstream
 //! consumer re-deriving it from the fields on the wire.
+//!
+//! When the sync finishes, [`seal`] asks the same service to certify what the
+//! whole batch won — the distinct fingerprints and their fold, signed with the
+//! organisation's attester key (RFC-0015). The claim and the seal live in one
+//! crate because they are one conversation, with one service, about one batch:
+//! the seal's `count` and `f_fold` are meaningful only over the records this
+//! stage was told it claimed.
 //!
 //! # Placement
 //!
@@ -90,12 +97,24 @@
 //! single byte of disagreement is a silently split claim pool — and is pinned,
 //! with the reason for each departure from the protocol's two-field form, in
 //! `derive_ctx` in this crate's `stage` module.
+//!
+//! # Sealing
+//!
+//! [`FingerprintSealer`] is the production
+//! [`CommitteeSealer`](bdp_sync_prover::CommitteeSealer): it proposes a seal
+//! per claimed batch and is installed when the deployment holds an attester key
+//! (`fingerprint.attester_key_file`). Without one, nothing can be signed, so
+//! `NotServedYet` stays and syncs complete without a settlement certificate.
+//! See [`seal`] for the canonical bytes, what a refusal means, and why a
+//! timeout costs one read rather than a second proposal.
 
 pub mod claim;
+pub mod seal;
 
 mod stage;
 
 pub use claim::NotFingerprinted;
+pub use seal::{seal_request_message, FingerprintSealer, SEAL_REQUEST_DOMAIN};
 pub use stage::{
     FingerprintBatchInfo, FingerprintedChange, HasRecord, TransactionSyncFingerprinter,
 };

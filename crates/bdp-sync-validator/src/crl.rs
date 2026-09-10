@@ -11,12 +11,14 @@
 //! CRL that names another issuer is ignored; one that names this ARK but
 //! does not verify is an error, never a pass.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use rsa::pkcs8::DecodePublicKey as _;
 use rsa::signature::Verifier as _;
-use sha2::{Sha256, Sha384};
+use sha2::{Digest as _, Sha256, Sha384};
 use x509_cert::crl::CertificateList;
 use x509_cert::der::{Decode as _, Encode as _};
 use x509_cert::Certificate;
@@ -73,26 +75,90 @@ pub struct RevocationCheck {
     pub next_update: Option<SystemTime>,
 }
 
-/// Normalize a CRL given as PEM (`-----BEGIN X509 CRL-----`) or DER to DER.
-pub fn crl_der(bytes: &[u8]) -> Result<Vec<u8>, CrlError> {
-    let text = String::from_utf8_lossy(bytes);
-    if text.contains("-----BEGIN") {
-        let body: String = text
-            .lines()
-            .map(str::trim)
-            .skip_while(|l| !l.starts_with("-----BEGIN"))
-            .skip(1)
-            .take_while(|l| !l.starts_with("-----END"))
-            .collect();
-        use base64::Engine as _;
-        return base64::engine::general_purpose::STANDARD
-            .decode(body.as_bytes())
-            .map_err(|e| CrlError::InvalidCrl(format!("PEM body is not base64: {e}")));
+/// The only PEM block type a revocation list is carried in (RFC 5280).
+const CRL_PEM_LABEL: &str = "X509 CRL";
+
+/// Normalize a file holding one DER CRL, or one or more PEM CRL blocks
+/// (`-----BEGIN X509 CRL-----`), to a list of DER CRLs.
+///
+/// Every result parses as a `CertificateList`, so a file that is not a
+/// revocation list — a certificate, an empty body, anything else — is an
+/// error here rather than a check that quietly finds nothing later. A PEM
+/// input must carry `X509 CRL` blocks; another block type is refused
+/// naming what was found.
+pub fn crl_ders(bytes: &[u8]) -> Result<Vec<Vec<u8>>, CrlError> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(CrlError::InvalidCrl("input is empty".into()));
     }
-    Ok(bytes.to_vec())
+    let text = String::from_utf8_lossy(bytes);
+    let out = if text.contains("-----BEGIN") {
+        pem_crl_ders(&text)?
+    } else {
+        vec![bytes.to_vec()]
+    };
+    for der in &out {
+        CertificateList::from_der(der)
+            .map_err(|e| CrlError::InvalidCrl(format!("not a certificate revocation list: {e}")))?;
+    }
+    Ok(out)
+}
+
+/// The `X509 CRL` blocks of a PEM input, as DER.
+///
+/// Each block is decoded by the `der` crate's RFC 7468 decoder (the one
+/// `x509_cert` parses certificates with); only the block boundaries are
+/// found here, since that decoder takes one document at a time.
+fn pem_crl_ders(text: &str) -> Result<Vec<Vec<u8>>, CrlError> {
+    use x509_cert::der::pem;
+
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "-----END ";
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(BEGIN) {
+        let block = &rest[start..];
+        let end_tag = block
+            .find(END)
+            .ok_or_else(|| CrlError::InvalidCrl("PEM block has no END line".into()))?;
+        let close = block[end_tag + END.len()..]
+            .find("-----")
+            .ok_or_else(|| CrlError::InvalidCrl("PEM END line is not terminated".into()))?;
+        let block_end = end_tag + END.len() + close + "-----".len();
+        let (label, der) = pem::Decoder::new_wrapped(&block.as_bytes()[..block_end], usize::MAX)
+            .and_then(|mut d| {
+                let label = d.type_label().to_string();
+                let mut der = vec![0u8; d.remaining_len()];
+                d.decode(&mut der)?;
+                Ok((label, der))
+            })
+            .map_err(|e| CrlError::InvalidCrl(format!("PEM block: {e}")))?;
+        if label != CRL_PEM_LABEL {
+            return Err(CrlError::InvalidCrl(format!(
+                "expected -----BEGIN {CRL_PEM_LABEL}----- blocks, found '{label}'"
+            )));
+        }
+        out.push(der);
+        rest = &block[block_end..];
+    }
+    if out.is_empty() {
+        return Err(CrlError::InvalidCrl("no CRL block in PEM input".into()));
+    }
+    Ok(out)
+}
+
+/// The first CRL of [`crl_ders`]; for inputs known to hold one.
+pub fn crl_der(bytes: &[u8]) -> Result<Vec<u8>, CrlError> {
+    crl_ders(bytes).map(|mut v| v.swap_remove(0))
 }
 
 /// Check the chain `[VEK, ASK, ARK]` (DER) against `crls` (DER).
+///
+/// Every CRL whose issuer is the chain's ARK is verified under the ARK and
+/// consulted: the chain is revoked if **any** of them names its ASK or ARK
+/// (a stale list kept next to a fresh one cannot shadow it). `current` is
+/// true only if at least one consulted list is not past its `nextUpdate`
+/// at `now`. Returns `RevocationFacts::NotChecked` when no CRL names this
+/// ARK, so the policy decides whether that is acceptable.
 ///
 /// The chain must already be verified to a trusted root — this function
 /// only asks whether its issuer revoked it, and it authenticates the CRL
@@ -104,6 +170,7 @@ pub fn crl_der(bytes: &[u8]) -> Result<Vec<u8>, CrlError> {
 pub fn check_revocation(
     chain_der: &[Vec<u8>],
     crls: &[Vec<u8>],
+    now: SystemTime,
 ) -> Result<RevocationCheck, CrlError> {
     let [_, ask_der, ark_der] = chain_der else {
         return Err(CrlError::InvalidCertificate(format!(
@@ -128,52 +195,118 @@ pub fn check_revocation(
     let ark_key = rsa::RsaPublicKey::from_public_key_der(&ark_spki)
         .map_err(|e| CrlError::InvalidCertificate(format!("ARK key is not RSA: {e}")))?;
 
+    let mut consulted = 0usize;
+    let mut any_current = false;
+    let mut latest_next_update: Option<SystemTime> = None;
+    let mut revoked_hit: Option<RevocationFacts> = None;
     for der in crls {
-        let crl =
-            CertificateList::from_der(der).map_err(|e| CrlError::InvalidCrl(e.to_string()))?;
-        let issuer = crl
-            .tbs_cert_list
-            .issuer
-            .to_der()
-            .map_err(|e| CrlError::InvalidCrl(e.to_string()))?;
-        if issuer != ark_subject {
+        let Some(verified) = verified_crl(der, &ark_subject, &ark_spki, &ark_key)? else {
             continue;
-        }
-        verify_crl_signature(&crl, &ark_key)?;
-        check_crl_extensions(&crl)?;
+        };
+        consulted += 1;
 
-        let next_update = crl
-            .tbs_cert_list
-            .next_update
-            .map(|t| SystemTime::UNIX_EPOCH + Duration::from_secs(t.to_unix_duration().as_secs()));
-        let revoked: Vec<Vec<u8>> = crl
-            .tbs_cert_list
-            .revoked_certificates
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| r.serial_number.as_bytes().to_vec())
-            .collect();
+        match verified.next_update {
+            // A list without a next update never expires by its own terms.
+            None => any_current = true,
+            Some(t) => {
+                if t > now {
+                    any_current = true;
+                }
+                if latest_next_update.is_none_or(|l| t > l) {
+                    latest_next_update = Some(t);
+                }
+            }
+        }
         for (which, cert) in [("ASK", &ask), ("ARK", &ark)] {
             let serial = cert.tbs_certificate.serial_number.as_bytes();
-            if revoked.iter().any(|r| r == serial) {
-                return Ok(RevocationCheck {
-                    facts: RevocationFacts::Revoked {
-                        which: which.to_string(),
-                        serial: hex::encode(serial),
-                    },
-                    next_update,
+            if verified.revoked.iter().any(|r| r == serial) && revoked_hit.is_none() {
+                revoked_hit = Some(RevocationFacts::Revoked {
+                    which: which.to_string(),
+                    serial: hex::encode(serial),
                 });
             }
         }
+    }
+    if consulted == 0 {
         return Ok(RevocationCheck {
-            facts: RevocationFacts::Checked,
-            next_update,
+            facts: RevocationFacts::NotChecked,
+            next_update: None,
         });
     }
     Ok(RevocationCheck {
-        facts: RevocationFacts::NotChecked,
-        next_update: None,
+        facts: revoked_hit.unwrap_or(RevocationFacts::Checked {
+            current: any_current,
+        }),
+        next_update: latest_next_update,
     })
+}
+
+/// What a CRL says once its signature has been checked: the serials it
+/// revokes and when it asks to be refreshed.
+struct VerifiedCrl {
+    revoked: Vec<Vec<u8>>,
+    next_update: Option<SystemTime>,
+}
+
+/// CRLs already verified in this process, keyed by
+/// `SHA-256(ARK public key ‖ CRL DER)`: a list's signature is checked once
+/// per issuer key, not once per handshake. Only successful checks are kept,
+/// so a failing list is reported (and re-checked) every time it is offered.
+static VERIFIED_CRLS: LazyLock<Mutex<HashMap<[u8; 32], Arc<VerifiedCrl>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The CRL `der` if it is issued by the ARK named by `ark_subject`, verified
+/// under `ark_key` (from the cache when it was verified before); `None` for
+/// a CRL by another issuer.
+fn verified_crl(
+    der: &[u8],
+    ark_subject: &[u8],
+    ark_spki: &[u8],
+    ark_key: &rsa::RsaPublicKey,
+) -> Result<Option<Arc<VerifiedCrl>>, CrlError> {
+    let key: [u8; 32] = Sha256::new()
+        .chain_update(ark_spki)
+        .chain_update(der)
+        .finalize()
+        .into();
+    if let Some(hit) = VERIFIED_CRLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(Some(Arc::clone(hit)));
+    }
+    let crl = CertificateList::from_der(der).map_err(|e| CrlError::InvalidCrl(e.to_string()))?;
+    let issuer = crl
+        .tbs_cert_list
+        .issuer
+        .to_der()
+        .map_err(|e| CrlError::InvalidCrl(e.to_string()))?;
+    if issuer != ark_subject {
+        return Ok(None);
+    }
+    verify_crl_signature(&crl, ark_key)?;
+    check_crl_extensions(&crl)?;
+    let next_update = crl
+        .tbs_cert_list
+        .next_update
+        .map(|t| SystemTime::UNIX_EPOCH + Duration::from_secs(t.to_unix_duration().as_secs()));
+    let revoked = crl
+        .tbs_cert_list
+        .revoked_certificates
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.serial_number.as_bytes().to_vec())
+        .collect();
+    let verified = Arc::new(VerifiedCrl {
+        revoked,
+        next_update,
+    });
+    VERIFIED_CRLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, Arc::clone(&verified));
+    Ok(Some(verified))
 }
 
 // AMD signs with RSASSA-PSS/SHA-384; the PKCS#1 v1.5 forms are accepted
@@ -265,7 +398,7 @@ mod tests {
     #[test]
     fn test_crl_naming_the_ask_revokes_the_chain() {
         let crl = pki().crl(&[2]);
-        let check = check_revocation(&pki().chain, &[crl]).unwrap();
+        let check = check_revocation(&pki().chain, &[crl], SystemTime::now()).unwrap();
         assert_eq!(
             check.facts,
             RevocationFacts::Revoked {
@@ -279,20 +412,28 @@ mod tests {
     #[test]
     fn test_crl_without_the_chain_passes_and_a_foreign_crl_is_ignored() {
         let crl = pki().crl(&[77, 78]);
-        let check = check_revocation(&pki().chain, std::slice::from_ref(&crl)).unwrap();
-        assert_eq!(check.facts, RevocationFacts::Checked);
+        let check =
+            check_revocation(&pki().chain, std::slice::from_ref(&crl), SystemTime::now()).unwrap();
+        assert_eq!(check.facts, RevocationFacts::Checked { current: true });
 
         // A CRL by an unrelated issuer says nothing about this chain.
         let foreign = pki().crl_by_other_root(&[2]);
-        let check = check_revocation(&pki().chain, std::slice::from_ref(&foreign)).unwrap();
+        let check = check_revocation(
+            &pki().chain,
+            std::slice::from_ref(&foreign),
+            SystemTime::now(),
+        )
+        .unwrap();
         assert_eq!(check.facts, RevocationFacts::NotChecked);
 
         // Order does not matter: the matching one is found.
-        let check = check_revocation(&pki().chain, &[foreign, crl]).unwrap();
-        assert_eq!(check.facts, RevocationFacts::Checked);
+        let check = check_revocation(&pki().chain, &[foreign, crl], SystemTime::now()).unwrap();
+        assert_eq!(check.facts, RevocationFacts::Checked { current: true });
 
         assert_eq!(
-            check_revocation(&pki().chain, &[]).unwrap().facts,
+            check_revocation(&pki().chain, &[], SystemTime::now())
+                .unwrap()
+                .facts,
             RevocationFacts::NotChecked
         );
     }
@@ -301,11 +442,11 @@ mod tests {
     fn test_crl_that_names_the_ark_but_is_not_signed_by_it_is_refused() {
         let forged = pki().forged_crl(&[]);
         assert_eq!(
-            check_revocation(&pki().chain, &[forged]),
+            check_revocation(&pki().chain, &[forged], SystemTime::now()),
             Err(CrlError::BadSignature)
         );
         assert!(matches!(
-            check_revocation(&pki().chain, &[b"garbage".to_vec()]),
+            check_revocation(&pki().chain, &[b"garbage".to_vec()], SystemTime::now()),
             Err(CrlError::InvalidCrl(_))
         ));
     }
@@ -316,7 +457,7 @@ mod tests {
     fn test_a_crl_with_a_critical_extension_is_refused() {
         let partitioned = pki().crl_with_critical_extension(&[]);
         assert_eq!(
-            check_revocation(&pki().chain, &[partitioned]),
+            check_revocation(&pki().chain, &[partitioned], SystemTime::now()),
             Err(CrlError::UnsupportedCriticalExtension(
                 "2.5.29.28 (issuing distribution point)".into()
             ))
@@ -325,11 +466,33 @@ mod tests {
         // The non-critical extensions a real list carries are fine.
         let numbered = pki().crl_with_crl_number(&[]);
         assert_eq!(
-            check_revocation(&pki().chain, &[numbered])
+            check_revocation(&pki().chain, &[numbered], SystemTime::now())
                 .expect("a non-critical extension is accepted")
                 .facts,
-            RevocationFacts::Checked
+            RevocationFacts::Checked { current: true }
         );
+    }
+
+    #[test]
+    fn test_every_matching_crl_is_consulted_and_staleness_is_reported() {
+        // A stale, clean list next to a fresh one naming the ASK: revoked,
+        // whatever the order.
+        let clean = pki().crl(&[]);
+        let revoking = pki().crl(&[2]);
+        for order in [
+            vec![clean.clone(), revoking.clone()],
+            vec![revoking.clone(), clean.clone()],
+        ] {
+            let check = check_revocation(&pki().chain, &order, SystemTime::now()).unwrap();
+            assert!(
+                matches!(check.facts, RevocationFacts::Revoked { .. }),
+                "{order:?}"
+            );
+        }
+        // Past every list's nextUpdate: consulted but not current.
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(400 * 86_400);
+        let check = check_revocation(&pki().chain, &[clean], far_future).unwrap();
+        assert_eq!(check.facts, RevocationFacts::Checked { current: false });
     }
 
     #[test]
@@ -342,5 +505,46 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&der)
         );
         assert_eq!(crl_der(pem.as_bytes()).unwrap(), der);
+        // Several blocks in one file all come through.
+        let two = format!("{pem}{pem}");
+        assert_eq!(crl_ders(two.as_bytes()).unwrap(), vec![der.clone(), der]);
+    }
+
+    /// Only revocation lists get through: not a certificate, not an empty
+    /// body, not another PEM block type, not an empty file (AR-2 — the
+    /// prover reads its `amd_crl_file` through this).
+    #[test]
+    fn test_only_crls_are_accepted() {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let certificate = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            engine.encode(&pki().chain[2])
+        );
+        let err = crl_ders(certificate.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, CrlError::InvalidCrl(ref m) if m.contains("X509 CRL")),
+            "{err}"
+        );
+        // The same certificate as bare DER is not a CRL either.
+        assert!(matches!(
+            crl_ders(&pki().chain[2]),
+            Err(CrlError::InvalidCrl(_))
+        ));
+        for empty in [
+            b"-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n".as_slice(),
+            b"".as_slice(),
+            b"  \n".as_slice(),
+        ] {
+            assert!(
+                matches!(crl_ders(empty), Err(CrlError::InvalidCrl(_))),
+                "{}",
+                String::from_utf8_lossy(empty)
+            );
+        }
+        assert!(matches!(
+            crl_ders(b"-----BEGIN NOTHING\n"),
+            Err(CrlError::InvalidCrl(_))
+        ));
     }
 }

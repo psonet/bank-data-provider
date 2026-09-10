@@ -18,17 +18,23 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use pilota::pb::well_known_types::any::Any;
+use pilota::pb::{Message, PbMessage};
+use pilota::Bytes;
 use tracing::debug;
 use volo::net::tls::{ClientTlsConfig, TlsConnector};
 
 use crate::config::{FingerprintConfig, TlsConfig};
 use crate::eligibility::{self, Ineligible, Window};
 use crate::error::FingerprintError;
+use crate::net::pso::transaction_fingerprinting::common::v1::{
+    AttesterRejectedError, DedupRejectedError,
+};
 use crate::net::pso::transaction_fingerprinting::common::v1::{Currency, Money};
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_request::Item, ComputeBatchFingerprintRequest, DedupStatus,
-    Direction, FingerprintServiceClient, FingerprintServiceClientBuilder,
-    TransactionFingerprintData,
+    Direction, FingerprintServiceClient, FingerprintServiceClientBuilder, GetSealedBatchRequest,
+    SealBatchRequest, TransactionFingerprintData,
 };
 
 /// A record's fingerprint: the 32-byte field element the service returned.
@@ -229,6 +235,71 @@ impl DedupVerdict {
     }
 }
 
+/// Length of a recoverable secp256k1 attester signature: `r(32) ‖ s(32) ‖ v(1)`.
+pub const ATTESTER_SIG_LEN: usize = 65;
+
+/// Length of an attester's Ethereum address.
+pub const ATTESTER_ADDRESS_LEN: usize = 20;
+
+/// A seal the caller proposes for one batch (RFC-0015).
+///
+/// Every field is the caller's own statement about a batch it claimed, and all
+/// but `attester` are covered by `attester_sig`, so nothing here can be
+/// altered in flight without the service recovering another signer and
+/// refusing the seal. The signature is produced where the attester key is —
+/// this client holds none — which is why the proposal arrives already signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealProposal {
+    /// The batch cursor being sealed.
+    pub ctx: [u8; 32],
+    /// This batch's seal id. Derived from the cursor and the account's
+    /// commitment sequence, so a re-run of a failed sync proposes the same
+    /// one and the service answers it idempotently.
+    pub seal_id: [u8; 32],
+    /// Distinct fingerprints the batch won under `ctx`.
+    pub count: u64,
+    /// The fold of those fingerprints, which the service recomputes from its
+    /// own finalized claims.
+    pub f_fold: [u8; 32],
+    /// The Ethereum address of the attester the request claims to be.
+    pub attester: [u8; ATTESTER_ADDRESS_LEN],
+    /// The attester's recoverable signature over the request's canonical
+    /// bytes.
+    pub attester_sig: [u8; ATTESTER_SIG_LEN],
+}
+
+/// What the service returns about a sealed batch: the committee's certificate,
+/// plus the height the seal applied at.
+///
+/// The certificate travels with the key and the tag it verifies under, because
+/// the caller pins no committee. Nothing here is checked by this client: the
+/// bytes are handed on to the enclave, which verifies the handle under exactly
+/// these two values and discloses both with the seal it signs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealAnswer {
+    /// The finalized height the seal was applied at.
+    pub applied_height: u64,
+    /// The committee **signing epoch** that produced `handle_sig`: the epoch
+    /// of the key the certificate is verified under, as it stood when the
+    /// batch was certified. It is not the epoch of the claim pool the batch
+    /// accumulated in, and a caller must not read it as one.
+    pub fs_epoch: u32,
+    /// The settlement day the committee dates the batch to.
+    pub worldwide_day: u64,
+    /// The committee's threshold public key: BLS12-381 G2, compressed.
+    pub group_key: Vec<u8>,
+    /// The RFC 9380 hash-to-curve tag `handle_sig` verifies under.
+    pub dst: String,
+    /// The committee's threshold signature over the handle message:
+    /// BLS12-381 G1, compressed. **Empty means not yet certified** — the batch
+    /// is sealed, but the committee could not sign for its epoch — which is an
+    /// answer, not an error. It is not a final answer either: the batch stays
+    /// sealed, and a later recovery read
+    /// ([`get_sealed_batch`](FingerprintClient::get_sealed_batch)) may return
+    /// a certificate for it. The sync that proposed it completes without one.
+    pub handle_sig: Vec<u8>,
+}
+
 /// A client of the fingerprint service's v2 surface.
 #[derive(Clone)]
 pub struct FingerprintClient {
@@ -338,9 +409,14 @@ impl FingerprintClient {
         let request = ComputeBatchFingerprintRequest {
             transaction_batch: items.iter().map(build_item).collect(),
             loader_context: ctx.to_vec().into(),
-            // Identity fields: the wire carries them, the service does not verify
-            // them yet, and this client has no signing identity to put there.
-            bdp_sig: Default::default(),
+            // Identity fields: the wire carries them and the service does not
+            // verify them yet. `attester_sig`/`attester` are the organisation's
+            // attester-key signature over the page and its address (checked by
+            // the service against the L2 AttesterRegistry, never an enclave key);
+            // this client holds no attester key, so they stay empty until the
+            // page canonicalisation is pinned with the service.
+            attester_sig: Default::default(),
+            attester: Default::default(),
             page_sig: Default::default(),
             _unknown_fields: Default::default(),
         };
@@ -400,6 +476,162 @@ impl FingerprintClient {
         }
 
         Ok(outcomes)
+    }
+
+    /// Propose a seal for one batch (RFC-0015 `SealBatch`).
+    ///
+    /// The service verifies `attester_sig` before anything is submitted: it
+    /// recovers the signer's address from the signature over the request's
+    /// canonical bytes and requires it to equal `attester` and to be an active
+    /// attester in its registry. Only then is the batch's `count` and `f_fold`
+    /// checked against the claims it finalized for the context, and the
+    /// committee asked to certify the result.
+    ///
+    /// # Errors
+    ///
+    /// [`FingerprintError::AttesterRejected`] when the request did not
+    /// authenticate, [`FingerprintError::SealRejected`] when the service
+    /// refused the batch on its merits, and [`FingerprintError::Timeout`] when
+    /// the deadline elapsed — which says nothing about whether the seal
+    /// happened, so a caller recovers with
+    /// [`get_sealed_batch`](Self::get_sealed_batch) rather than proposing
+    /// again.
+    pub async fn seal_batch(
+        &self,
+        proposal: &SealProposal,
+    ) -> Result<SealAnswer, FingerprintError> {
+        let request = SealBatchRequest {
+            loader_context: Bytes::copy_from_slice(&proposal.ctx),
+            count: proposal.count,
+            f_fold: Bytes::copy_from_slice(&proposal.f_fold),
+            attester_sig: Bytes::copy_from_slice(&proposal.attester_sig),
+            attester: Bytes::copy_from_slice(&proposal.attester),
+            seal_id: Bytes::copy_from_slice(&proposal.seal_id),
+            // The enclave quote the identity milestone will carry. The service
+            // does not verify it yet and this client does not hold one.
+            attestation: Bytes::new(),
+            _unknown_fields: Default::default(),
+        };
+
+        let response = self.call(self.inner.seal_batch(request)).await?;
+        if !response.sealed {
+            // The service answers a refusal with an error status, so this is
+            // reachable only from a service that reports a batch it did not
+            // seal. Treated as the refusal it says it is rather than read as a
+            // certificate over nothing.
+            return Err(FingerprintError::SealRejected {
+                reason: "the service answered that the batch was not sealed".to_string(),
+            });
+        }
+        Ok(SealAnswer {
+            applied_height: response.applied_height,
+            fs_epoch: response.fs_epoch,
+            worldwide_day: response.worldwide_day,
+            group_key: response.group_key.to_vec(),
+            dst: response.dst.to_string(),
+            handle_sig: response.handle_sig.to_vec(),
+        })
+    }
+
+    /// Read a batch's finalized seal record by cursor (RFC-0015
+    /// `GetSealedBatch`), certificate included.
+    ///
+    /// A pure read of finalized state: nothing is submitted, and the answer is
+    /// the same certificate `seal_batch` returned — the committee re-signs a
+    /// message it rebuilds from the record's own facts, and threshold BLS is
+    /// deterministic, so the bytes are identical. That is what makes a lost
+    /// `SealBatch` response recoverable rather than a batch to propose again.
+    ///
+    /// `Ok(None)` means the cursor is not sealed.
+    pub async fn get_sealed_batch(
+        &self,
+        ctx: &[u8; 32],
+    ) -> Result<Option<SealAnswer>, FingerprintError> {
+        let request = GetSealedBatchRequest {
+            loader_context: Bytes::copy_from_slice(ctx),
+            _unknown_fields: Default::default(),
+        };
+
+        let response = self.call(self.inner.get_sealed_batch(request)).await?;
+        if !response.sealed {
+            return Ok(None);
+        }
+        Ok(Some(SealAnswer {
+            applied_height: response.applied_height,
+            fs_epoch: response.fs_epoch,
+            worldwide_day: response.worldwide_day,
+            group_key: response.group_key.to_vec(),
+            dst: response.dst.to_string(),
+            handle_sig: response.handle_sig.to_vec(),
+        }))
+    }
+
+    /// Run one call under the configured deadline, mapping a status — typed
+    /// detail included — onto a [`FingerprintError`].
+    async fn call<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<volo_grpc::Response<T>, volo_grpc::Status>>,
+    ) -> Result<T, FingerprintError> {
+        match tokio::time::timeout(self.timeout, call).await {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => Err(status_error(&status)),
+            Err(_elapsed) => Err(FingerprintError::Timeout {
+                timeout_secs: self.timeout_secs,
+            }),
+        }
+    }
+}
+
+/// Map a status onto an error, reading the typed detail the service packs into
+/// the `grpc-status-details-bin` trailer where there is one this caller acts
+/// on.
+///
+/// Branching on the detail rather than on the code is what separates "this
+/// deployment's attester is not one the service accepts" from "the batch you
+/// described is not the batch the service holds" — two operator-facing faults
+/// with entirely different fixes, and both `PERMISSION_DENIED`/`ABORTED` on
+/// the code alone.
+fn status_error(status: &volo_grpc::Status) -> FingerprintError {
+    match typed_reason(status) {
+        Some(TypedReason::AttesterRejected(reason)) => {
+            FingerprintError::AttesterRejected { reason }
+        }
+        Some(TypedReason::SealRejected(reason)) => FingerprintError::SealRejected { reason },
+        None => FingerprintError::Status {
+            code: status_label(status),
+            message: status.message().to_string(),
+        },
+    }
+}
+
+/// A typed error detail this client acts on.
+enum TypedReason {
+    AttesterRejected(String),
+    SealRejected(String),
+}
+
+/// Decode the `google.protobuf.Any` in the status trailer, if it holds one of
+/// the two seal-path details.
+///
+/// Anything else — no trailer, a detail this build does not know, bytes that
+/// do not parse — is `None`, and the caller falls back to the status code. A
+/// malformed trailer must not turn a refusal into a decode failure.
+fn typed_reason(status: &volo_grpc::Status) -> Option<TypedReason> {
+    let details = status.details();
+    if details.is_empty() {
+        return None;
+    }
+    let any = Any::parse_from_bytes(details).ok()?;
+    let value = Bytes::from(any.value);
+    // `type.googleapis.com/net.pso.transaction_fingerprinting.common.v1.<Name>`
+    match any.type_url.rsplit('.').next()? {
+        "AttesterRejectedError" => AttesterRejectedError::decode(value)
+            .ok()
+            .map(|e| TypedReason::AttesterRejected(e.reason.to_string())),
+        "DedupRejectedError" => DedupRejectedError::decode(value)
+            .ok()
+            .map(|e| TypedReason::SealRejected(e.message.to_string())),
+        _ => None,
     }
 }
 
@@ -706,6 +938,110 @@ mod tests {
         assert!(
             !err.is_retryable(),
             "a misconfiguration does not fix itself"
+        );
+    }
+
+    /// Pack a typed detail the way the service does: a bare
+    /// `google.protobuf.Any` in the `grpc-status-details-bin` trailer.
+    fn with_detail(code: volo_grpc::Code, name: &str, detail: &impl Message) -> volo_grpc::Status {
+        let any = Any {
+            type_url: format!(
+                "type.googleapis.com/net.pso.transaction_fingerprinting.common.v1.{name}"
+            ),
+            value: detail.encode_to_vec(&mut Default::default()),
+            ..Default::default()
+        };
+        volo_grpc::Status::with_details(
+            code,
+            "refused",
+            Bytes::from(any.write_to_bytes().expect("Any serializes")),
+        )
+    }
+
+    #[test]
+    fn a_rejected_attester_is_named_by_the_services_own_reason() {
+        // The reason is what tells a wrong key from an unregistered
+        // organisation from an encoder bug, and no status code carries it.
+        let status = with_detail(
+            volo_grpc::Code::PermissionDenied,
+            "AttesterRejectedError",
+            &AttesterRejectedError {
+                reason: "recovered address is not an active attester".into(),
+                ..Default::default()
+            },
+        );
+        let err = status_error(&status);
+        assert_eq!(err.label(), "attester_rejected");
+        assert!(!err.is_retryable(), "the same request is refused again");
+        assert!(err.to_string().contains("not an active attester"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_seal_is_named_by_the_services_own_reason() {
+        let status = with_detail(
+            volo_grpc::Code::Aborted,
+            "DedupRejectedError",
+            &DedupRejectedError {
+                message: "declared fold does not match the finalized claims".into(),
+                ..Default::default()
+            },
+        );
+        let err = status_error(&status);
+        assert_eq!(err.label(), "seal_rejected");
+        assert!(!err.is_retryable());
+        assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn a_status_without_a_detail_this_build_reads_keeps_its_code() {
+        // A detail from a newer service, and no detail at all: neither may
+        // turn a refusal into a decode failure or into the wrong fault.
+        let unknown = with_detail(
+            volo_grpc::Code::Aborted,
+            "SomeLaterError",
+            &DedupRejectedError {
+                message: "not this build's business".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(status_error(&unknown).label(), "aborted");
+
+        let bare = volo_grpc::Status::new(volo_grpc::Code::Unavailable, "no committee");
+        let err = status_error(&bare);
+        assert_eq!(err.label(), "unavailable");
+        assert!(
+            err.is_retryable(),
+            "an unreachable committee is worth a retry"
+        );
+
+        // Bytes in the trailer that are not an `Any`.
+        let garbage = volo_grpc::Status::with_details(
+            volo_grpc::Code::Aborted,
+            "refused",
+            Bytes::from_static(&[0xFF, 0xFF, 0xFF]),
+        );
+        assert_eq!(status_error(&garbage).label(), "aborted");
+    }
+
+    #[tokio::test]
+    async fn a_seal_call_that_cannot_connect_times_out_rather_than_hanging() {
+        // The seal runs inside the sync's lease, so an unanswered call must
+        // end at the deadline the rest of the client uses.
+        let config = FingerprintConfig {
+            timeout_secs: 1,
+            ..FingerprintConfig::new("127.0.0.1:9091")
+        };
+        let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");
+        let err = client
+            .get_sealed_batch(&[0u8; 32])
+            .await
+            .expect_err("nothing is listening");
+        assert!(
+            matches!(
+                err,
+                FingerprintError::Timeout { .. } | FingerprintError::Status { .. }
+            ),
+            "{err}",
         );
     }
 

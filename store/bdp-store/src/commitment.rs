@@ -23,6 +23,14 @@ pub struct CommitmentStoreKv<S, State> {
     _state: PhantomData<State>,
 }
 
+impl<S: std::fmt::Debug, State> std::fmt::Debug for CommitmentStoreKv<S, State> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitmentStoreKv")
+            .field("store", &self.store)
+            .finish()
+    }
+}
+
 impl<S: KvStore, State> CommitmentStoreKv<S, State> {
     pub fn new(store: S) -> Self {
         Self {

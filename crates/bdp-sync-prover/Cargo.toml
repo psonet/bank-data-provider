@@ -9,6 +9,9 @@ license.workspace = true
 bdp-integration.workspace = true
 bdp-metrics.workspace = true
 bdp-sync-commitment.workspace = true
+# The byte layouts shared with every verifier (RFC-0008 tags, the wire
+# cursor, the settlement statement, the committee handle and key)
+bdp-seal-codec.workspace = true
 
 # Cryptography — hashing, and the attester (wallet) key that signs a
 # deployment registration: secp256k1 recoverable ECDSA over Keccak-256
@@ -20,10 +23,15 @@ ark-ec.workspace = true
 ark-ff.workspace = true
 ark-serialize.workspace = true
 ark-std = "0.5"
+# RFC-0015: the BN254 Poseidon2 fold over the batch's claimed fingerprints,
+# confined to `fold` — see the workspace manifest for why ark appears twice.
+ark-bn254.workspace = true
+ark-ff-bn254.workspace = true
+pso-poseidon.workspace = true
 sha3.workspace = true
-ed25519-dalek.workspace = true
 k256.workspace = true
 rand_core.workspace = true
+zeroize.workspace = true
 
 # Date/time
 chrono.workspace = true
@@ -31,6 +39,9 @@ chrono.workspace = true
 # Serialization
 hex.workspace = true
 base64 = "0.22"
+# RFC-0016 review: the identity request file an operator signs from
+serde.workspace = true
+serde_json.workspace = true
 
 # Observability
 tracing.workspace = true

@@ -1,6 +1,6 @@
 # RFC-0015: The Batch Seal — One Enclave Signature per Settled Batch
 
-- **Status**: Implemented, BDP side (three stacked PRs; see "Stages"); the committee's two-step seal and the L2 contract are external
+- **Status**: Implemented, BDP side (see "Stages"); the committee's two-step seal is implemented on the service and the L2 contract is external
 - **Created**: 2026-09-03
 - **Depends on**: RFC-0008 (enclave identity, tag space, registration),
   RFC-0013 (verifier registry)
@@ -42,7 +42,14 @@ Two keys, two roles:
   like any other system of the organisation, for authenticating to the
   fingerprint service; compromising it is compromising the organisation's
   identity and is handled like any organisational credential. It does not
-  make an enclave: the enclave key does.
+  make an enclave: the enclave key does. Because the same key signs
+  deployment registrations, a registration is only ever signed **from a
+  verified attestation**: `cli attester sign` takes the enclave's identity
+  request (`tee.identity_request_file`, the attestation document and its
+  chain), verifies the document binds the enclave key and manifest digest,
+  and signs the measurement and TCB read out of it. Whoever holds the key
+  can therefore certify enclaves that measured code produced, not keys of
+  their own making.
 - **The enclave key is the hardware-rooted statement.** `enclave_pk` is
   generated in the TEE, bound into the boot report with the runtime
   manifest, certified by the attester. A signature under it says: this
@@ -65,7 +72,7 @@ beneficiary follows from the attester.
 ```protobuf
 message BatchSeal {
   reserved 1, 3, 4;                              // deployment_id, handle_signature, submission_private_key
-  bytes seal_id = 2;                             // this sealing attempt (enclave-derived)
+  bytes seal_id = 2;                             // this batch (enclave-derived; stable across retries)
   Money certified_total = 5;                     // the sum of the claimed records, in the settlement currency
   uint64 worldwide_day = 6;                      // the settlement day the enclave certified
   bytes settle_sig = 7;                          // Ed25519 under SyncCommitment.enclave_public_key, tag 0x12
@@ -73,6 +80,8 @@ message BatchSeal {
   bytes context = 9;                             // the deduplication context the seal covers
   bytes fs_group_key = 10;                       // the committee key the enclave verified the handle under (G2, compressed)
   string handle_dst = 11;                        // the RFC 9380 tag that key was used with
+  uint64 count = 12;                             // the distinct fingerprints the batch claimed
+  bytes f_fold = 13;                             // their fold under the context (32 bytes)
 }
 ```
 
@@ -80,8 +89,42 @@ message BatchSeal {
 settle_sig = Ed25519( "bdp-enclave-v1" ‖ 0x12
                       ‖ ctx(32) ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key) ‖ rm_digest(32)
                       ‖ lp(commitment_root) ‖ u64le(sequence)
-                      ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day) )
+                      ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day)
+                      ‖ u64le(count) ‖ f_fold(32) )
 ```
+
+### The seal discloses what the batch contained
+
+`count` and `f_fold` are on the wire and inside `settle_sig`. They are the
+two statements about the batch's contents — how many **distinct
+fingerprints** the sync won under `ctx`, and their fold under that same
+context — which the BDP tallies in the enclave, the fingerprint service
+checks against the claims it finalized for the cursor, and the committee
+now signs (handle message v3, below). Three things follow, and none of
+them held while the two values were only a propose-time check:
+
+- **The certificate is about this batch.** A threshold signature over
+  `{attester, ctx, seal_id, epoch, day}` alone says "a batch under this
+  cursor was sealed"; the same signature would authorize a seal over any
+  contents at all. With the two aggregates inside the message, a
+  certificate cannot be re-used over a batch of another size or another
+  set of fingerprints, and the enclave refuses one that tries.
+- **A consumer can check the disclosure against the stream.** The claimed
+  records travel in the same `ListTransactions` response, so anyone can
+  recount the distinct fingerprints and recompute the fold, and compare
+  both with what the seal states.
+- **The provider is not trusted for them.** `settle_sig` covers them, so
+  they are the enclave's statement; the handle covers them, so they are
+  also the committee's.
+
+A seal produced before this contract carries neither field. Its
+settlement message is not rebuildable — the missing values were never in
+the bytes anyone signed — so a verifier **refuses** it by name
+(`bdp_sync_validator::decode_seal_fold`) rather than guessing a layout.
+The signed encoding carries no version number of its own to bump: it is
+versioned by the RFC-0008 domain separator and tag, and it is *rebuilt*
+by verifiers rather than parsed, so the disclosure on the wire is what
+tells the two encodings apart.
 
 `lp` is the RFC-0008 length prefix. `commitment_root` and `sequence` are
 the enclosing `SyncCommitment`'s: the seal names the committed state its
@@ -189,17 +232,26 @@ whose seals mean something else.
 - `ctx` is the deduplication context the fingerprint stage already derives
   (`SHA-256(CTX_DOMAIN ‖ attester ‖ prev_cursor)`, bound to consent and
   account).
-- `seal_id` is derived in the enclave from `ctx` and the account's
-  commitment sequence (`sync_heads`), so retries are distinct. Both inputs
-  are known to the transaction processor, so the id is not a secret; what
-  binds it is the committee's signature over it and the enclave's over the
-  seal.
-- `certified_total` is the sum over exactly the records this sync claimed
-  (delivered with a fingerprint), stated in one currency, computed in the
-  enclave from the same records the commitment covers. A batch whose
-  claimed records span currencies has no total until they are converted;
-  until conversion exists such a batch is **not sealed**, and the
-  commitment says so.
+- `seal_id` is the **batch's** id, not an attempt counter: it is derived
+  in the enclave from `ctx` and the account's commitment sequence
+  (`sync_heads`). Both inputs are known to the transaction processor, so
+  the id is not a secret; what binds it is the committee's signature over
+  it and the enclave's over the seal. See "Retrying a seal" below for what
+  the derivation buys.
+- `count` and `f_fold` are what the batch **won**: the distinct
+  fingerprints the deduplication service recorded as this context's. The
+  tally deduplicates on the fingerprint, because the service's pool does —
+  a record delivered twice in one sync is one claim there (`Idempotent`),
+  and a proposal that counted, folded or totalled it twice describes a
+  batch the service does not hold and is refused. The fold is defined
+  under "What the fingerprint service must provide" below. Both are signed
+  by the committee's handle and disclosed in the seal ("The seal discloses
+  what the batch contained", above).
+- `certified_total` is the sum over exactly those records, stated in one
+  currency, computed in the enclave from the same records the commitment
+  covers. A batch whose claimed records span currencies has no total until
+  they are converted; until conversion exists such a batch is **not
+  sealed**, and the commitment says so.
 - A `Modified` record contributes its **full amount**, exactly as an added
   one does: the enclave sums amounts, it never computes deltas. A
   modification that changes the amount is a different record to the
@@ -208,13 +260,121 @@ whose seals mean something else.
   the old fingerprint, not arithmetic here, is what stands between the two
   amounts. A `Removed` record carries no fingerprint and contributes
   nothing.
-- `worldwide_day` and `fs_epoch` come from the committee's seal response.
+- `worldwide_day` and `fs_epoch` come from the committee's seal response
+  **and are covered by the committee's signature** (`handle_message`, v3,
+  below): the enclave certifies a day the committee stated, never one the
+  host put in the response. A response whose day or epoch was edited fails
+  the pairing check. `fs_epoch` is the committee's **signing epoch at
+  certification time** — the epoch of the key `handle_sig` was made under,
+  which is what a verifier needs to look the key up. It is *not* the epoch
+  of the claim pool the batch accumulated in, and no verification step
+  reads it as one: key legitimacy is settled against L2's epoch directory
+  and nowhere else.
+- A batch is sealed only if its total is exact: a record whose `atto` is
+  not below 10^18, or a total that does not fit a `u64`, marks the batch
+  unsealable (`invalid_amount`) rather than wrapping. Each claimed batch's
+  outcome is counted in `prover_seals_total{outcome}` (`sealed`,
+  `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`,
+  `committee_error`).
+- The tally is per `ctx`, and a `ctx` is a fingerprint batch: records
+  claimed under one context in one sync. The committee's pool is per
+  `(ctx, fs_epoch)`; a sync whose claimed records straddle an epoch
+  boundary proposes one count for two pools and the committee refuses
+  it. Such a batch is not sealed. Returning the epoch per record from the
+  claim response, and keying the tally by `(ctx, epoch)`, is the
+  follow-up.
 
-### What the fingerprint service must provide
+### What the BDP sends, and what the service must provide
 
-The service's two-step seal (`ProposeSeal` → handle) is not served yet.
-This RFC states what the BDP will consume. The sealing response
-(`SealBatchResponse`) carries:
+The proposal is `SealBatch` on the service's v2 surface, sent once per
+claimed batch at the end of a sync, from the same client the fingerprint
+stage claimed the records with:
+
+| Field | What it is |
+|---|---|
+| `loader_context` | the 32-byte deduplication context the batch claimed under |
+| `seal_id` | `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`, the enclave's id for the batch — stable until the batch commits |
+| `count` | the distinct fingerprints this batch won under the context |
+| `f_fold` | the fold of those fingerprints (below) |
+| `attester` | the organisation's 20-byte Ethereum address |
+| `attester_sig` | the attester's recoverable signature over the canonical bytes |
+
+```text
+seal_request_message = "pso-fp-seal-request-v1" ‖ ctx(32) ‖ seal_id(32)
+                       ‖ u64le(count) ‖ f_fold(32)
+attester_sig         = secp256k1 recoverable ECDSA over keccak256(seal_request_message):
+                       r(32) ‖ s(32) ‖ v(1), v ∈ {27, 28}, low-s, no EIP-191 prefix
+```
+
+The service holds no public key for anyone: it **recovers** the signer's
+address from `attester_sig` and requires it to equal `attester` and to be
+an attester it accepts. All four values that decide what the seal is —
+the cursor, the attempt, the count and the fold — are inside the
+signature, so a request altered in flight authenticates as nobody. The
+key is the organisation's attester key, never an enclave key: an enclave
+quote authenticates the enclave's *statement*, not this request, and
+reaches the service only through `attestation` (carried, not yet
+verified).
+
+`f_fold` is the one aggregate on the request the service can **recompute
+and refute**, because it holds every finalized `F`:
+
+```text
+f_fold = Σ Poseidon2( domain, F[0..16], F[16..32], ctx[0..16], ctx[16..32] )   (BN254 Fr)
+domain = Fr( SHA-256("PSO-FP-v1-DEDUP-LEAF")[0..31] )
+```
+
+serialised as 32 bytes big-endian, over the batch's won fingerprints.
+Each 32-byte value is absorbed as two 16-byte limbs so every limb is
+below the field modulus whatever the bytes are; the sum is commutative,
+so both sides compute the same value from a set without agreeing on an
+order. `(F, ctx)` pairs are folded rather than `F` alone: the cursor is
+inside every leaf, so the fold states not merely which fingerprints the
+batch claims but that they were claimed under *this* cursor. It is the
+service's own per-`(ctx, fs_epoch)` pool accumulator, reused rather than
+a second structure; the BDP reproduces it bit-exactly
+(`bdp_sync_prover::fold`, pinned against vectors from the service's
+accumulator). A fold or a count that is not the service's is
+`ABORTED`/`DedupRejectedError` and the batch is not sealed — which says
+the BDP's view of the batch differs from the service's finalized claims,
+not that the seal may be retried into agreement.
+
+A refusal on identity is `PERMISSION_DENIED`/`AttesterRejectedError`,
+whose `reason` names which of the three it was (no signer recovered, a
+different address recovered, an address not accepted). Both details are
+read out of the status trailer and surface as
+`prover_seals_total{outcome="committee_error"}` with the service's own
+wording.
+
+### Retrying a seal
+
+**The seal id is the batch's, and it is stable until the batch commits.**
+`ctx` is derived from the previous cursor and `seal_id` from `ctx` and the
+account's commitment sequence; the sequence advances only when the
+commitment commits (RFC-0012, `sync_heads`) and the cursor moves only with
+it. So a sync that fails and is run again re-derives the identical
+`(ctx, seal_id, count, f_fold)` tuple over the same records, and the
+service answers it **idempotently** with the certificate it already made.
+That is the whole retry rule, and it is why nothing here needs a
+retry-counter, a nonce or a backoff schedule.
+
+The other side of the same rule: a proposal whose tuple **differs** over a
+cursor already sealed is not a retry but **equivocation** — two
+incompatible statements about one batch — and the service refuses it. Such
+a batch completes **uncertified**; it is not retried into agreement, and
+the next sync of the account proceeds under a new context. A count or fold
+that is not the service's is the same situation reached from the other
+direction and has the same outcome.
+
+A `SealBatch` that **times out** costs exactly one `GetSealedBatch(ctx)`.
+The answer may have been lost rather than the seal, and the read returns
+the identical certificate — the committee re-signs a message rebuilt from
+the record's own facts and threshold BLS is deterministic. Re-proposing
+instead would be one round-trip spent to learn what the read tells us, and
+the sealer's whole budget is the client deadline plus that one read,
+because the call happens inside the sync's RFC-0012 lease.
+
+The sealing response (`SealBatchResponse`) carries:
 
 | Field | What it is |
 |---|---|
@@ -225,15 +385,39 @@ This RFC states what the BDP will consume. The sealing response
 | `handle_sig` | the threshold signature over the handle message below: BLS12-381 **G1, compressed, 48 bytes** |
 
 ```text
-handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+                 ‖ u64le(count) ‖ f_fold(32)
+                 ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
 verify:  e(handle_sig, G2) == e(H2C(handle_message, dst), group_key)
 ```
 
-`{attester, ctx, seal_id}` are the enclave's own proposal, echo-checked
-against the response before anything is signed: a valid signature over a
-different tuple unlocks nothing. The ephemeral key `N` the plan bound into
-the handle is no longer needed. Requests are authenticated with the
-attester key.
+`{attester, ctx, seal_id, count, f_fold}` are the enclave's own proposal,
+echo-checked against the response before anything is signed: a valid
+signature over a different tuple unlocks nothing. `count` and `f_fold` are
+in the message (v3) so the certificate **commits to the batch's contents**
+and not merely to the fact that a batch under this cursor was sealed;
+`fs_epoch` and `worldwide_day` are the two facts only the committee can
+state, and signing them is what lets the enclave certify a day the
+committee dated rather than one the host put in the response. The
+ephemeral key `N` the plan bound into the handle is no longer needed.
+
+The message is a **cross-repo wire contract**: both sides pin its bytes,
+and both pin the hash-to-curve point they derive from one fixed vector —
+attester `0xA7`×20, ctx `0xC7`×32, `seal_id(ctx, 5)`, `count = 42`,
+`f_fold = 0xF0`×32, `fs_epoch = 9`, `worldwide_day = 20331`, under
+`PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_` — computed with arkworks
+here and blst there, so an implementation difference shows up as a failing
+test rather than as a certificate nobody can verify.
+
+An **empty `handle_sig` is an answer, not an error**: the batch is
+sealed, the committee could not sign for its epoch (no key, no quorum,
+or a retired epoch on the recovery path), and the sync completes with no
+certificate — `prover_seals_total{outcome="not_served"}`, the same place
+a deployment that proposes nothing at all ends up. It is not a permanent
+answer either: the batch stays sealed on the service, and a later
+`GetSealedBatch` may return a certificate for it. What is fixed is that
+*this sync* completes uncertified — seals are attached by the sync that
+claimed the batch, or not at all.
 
 `group_key` and `dst` travel **with every seal** rather than being
 configured once, for the reason above: the BDP is not a place where a
@@ -241,22 +425,22 @@ committee's key set can be kept current, and the enclave's statement is
 about the key it actually verified against, which is what a verifier needs
 and what L2 can check.
 
-This is the **BDP's proposal**, not a settled interface: the real service
+Both halves of this are now **vendored and implemented on both sides**:
+the IDL under `crates/bdp-fingerprint/proto` is the service's own
 (`pso-transaction-fingerprinting-research`, image
-`fingerprint-service-next`) does not sign seals yet, and its sealing plan
-(`docs/sealing-implementation-plan.md`, Phase 3) has not fixed the handle
-fields. The fields above are what this crate accepts today; a difference
-found when the service implements them is settled there and here together.
+`fingerprint-service-next`), the request and handle layouts are pinned by
+byte-exact tests in each repo against the other's vector, and the plan's
+step 2 (`blind-batch-sealing-plan.md` §4) is superseded by this RFC. The
+plan's `worldwide_day` on the request is gone: the pool selector is the
+service's to establish, and it states the day it dated the batch to in
+the signed handle instead.
 
-What the BDP holds today is narrower than the plan's `ProposeSeal'`
-(`blind-batch-sealing-plan.md` §4 step 2). `SealRequest` is
-`{attester, ctx, seal_id, count}`: the plan's `f_fold`, its
-`worldwide_day` (the per-`(ctx, fs_epoch)` pool selector) and the
-attester signature over the proposal are **not carried**, because nothing
-sends a proposal yet — `NotServedYet` is the production sealer and seals
-nothing. The plan's step 2 is superseded by this RFC until the committee
-serves seals; the missing fields return with the code that sends the
-request, signed with the attester credential the BDP already loads.
+**`NotServedYet` is now the no-key fallback only.** A deployment without
+`fingerprint.attester_key_file` cannot sign a proposal, so it sends
+none, logs so once and completes syncs without a certificate; a
+deployment with the key installs `FingerprintSealer` and proposes a seal
+per claimed batch. Nothing else selects between them — see
+`docs/tee-operations.md` §9.
 
 ## Stages
 
@@ -281,15 +465,43 @@ Three stacked pull requests on RFC-0014's stack (PR #97).
   tag the handle carries, the attester key as a BDP credential
   (`fingerprint.attester_key_file`), `seal_id` derivation, the certified
   total over claimed records, and `CommitteeSealSource` behind a
-  `CommitteeSealer` interface whose production implementation
-  (`NotServedYet`) seals nothing until the committee serves its two-step
-  seal. The runtime manifest's `fs_committee` (schema 4) is reserved zero
-  and a non-zero value is refused by every source policy.
+  `CommitteeSealer` interface. The runtime manifest's `fs_committee`
+  (schema 4) is reserved zero and a non-zero value is refused by every
+  source policy.
 - **Milestone**: against a stand-in committee with a generated BLS key, a
   sync produces a seal whose handle verified and whose `settle_sig` the CLI
   accepts under the key the seal discloses; a handle whose key did not sign
   it, whose key is not a G2 point, or whose tag is empty, produces no seal
   and says why.
+
+### Stage 2b — The proposal — *implemented*
+
+- The fold and the deduplicated tally (`bdp_sync_prover::fold`,
+  `tally_claimed`), `seal_batch`/`get_sealed_batch` on the v2 client with
+  the typed refusals decoded, and `FingerprintSealer` — the production
+  `CommitteeSealer` — signing the canonical request bytes with the
+  attester key and installed by every binary that holds one.
+- **Milestone**: against a stand-in service that recovers the signer the
+  way the real one does, checks the count and the fold against the claims
+  it recorded, and certifies with a stand-in committee, a full sync
+  produces a `BatchSeal` the standalone verifier accepts under the
+  enclave key; an attester the service does not accept, a batch it holds
+  differently, a committee that cannot certify, and a lost answer each
+  end where they should, and the fold matches vectors taken from the
+  service's own accumulator.
+
+### Stage 2c — The certificate commits to the batch — *implemented*
+
+- Handle message **v3** (`count` and `f_fold` inside the committee's
+  signature), `count`/`f_fold` on `BatchSeal` and inside `settle_sig`,
+  `fs_epoch` documented as the signing epoch at certification time, and
+  the retry rule pinned where the id is derived. A seal that discloses no
+  fold is refused by the verifier rather than checked under a guessed
+  message.
+- **Milestone**: a full sync's seal states the tally its own records
+  produce, the standalone verifier accepts `settle_sig` over the v3
+  fields, a certificate over another count or fold seals nothing, and the
+  handle point is pinned against the fingerprint service's vector.
 
 ### Stage 3 — Documents — *implemented*
 

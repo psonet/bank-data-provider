@@ -112,6 +112,12 @@ impl Sealer for DeviceSealer {
 
         let mut fields = GuestFieldSelect(0);
         fields.set_guest_policy(true);
+        // The operator's ID block (FAMILY_ID, IMAGE_ID) binds the key to
+        // this operator's image family rather than to every guest on the
+        // chip with the same policy byte; a guest launched without an ID
+        // block mixes in zeros, which is no worse than before.
+        fields.set_family_id(true);
+        fields.set_image_id(true);
         fields.set_measurement(flags.with_measurement);
         // Root the derivation in the VCEK (chip-bound); VMPL 0, guest SVN 0
         // and TCB 0 so the key does not move with firmware updates.
@@ -170,7 +176,7 @@ impl IdentityCache {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(SnpError::Seal(format!("read {}: {e}", self.path.display()))),
         };
-        Ok(Some(unseal(sealer, enclave_type_id, &blob)?))
+        Ok(Some(unseal(sealer, enclave_type_id, &blob, self.flags)?))
     }
 
     /// Seal `seed` and write the blob (atomically: temp file + rename).
@@ -182,9 +188,19 @@ impl IdentityCache {
     ) -> Result<(), SnpError> {
         let blob = seal(sealer, self.flags, enclave_type_id, seed)?;
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &blob)
-            .and_then(|()| std::fs::rename(&tmp, &self.path))
-            .map_err(|e| SnpError::Seal(format!("write {}: {e}", self.path.display())))
+        let write = || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options.open(&tmp)?.write_all(&blob)?;
+            std::fs::rename(&tmp, &self.path)
+        };
+        write().map_err(|e| SnpError::Seal(format!("write {}: {e}", self.path.display())))
     }
 }
 
@@ -217,12 +233,16 @@ pub fn seal(
     Ok(blob)
 }
 
-/// Open a blob produced by [`seal`]. The flags come from the blob itself,
-/// so a caller cannot accidentally derive under the wrong selection.
+/// Open a blob produced by [`seal`]. The blob names the flags it was
+/// sealed under, but they must equal `expected` — the flags this guest is
+/// configured with: a blob sealed under a weaker selection (policy only)
+/// must not be accepted by a guest that seals under the measurement, or
+/// whoever can derive the weaker key could hand this guest a seed.
 pub fn unseal(
     sealer: &dyn Sealer,
     enclave_type_id: &str,
     blob: &[u8],
+    expected: SealFlags,
 ) -> Result<[u8; SEED_LEN], SnpError> {
     if blob.len() != BLOB_LEN {
         return Err(SnpError::Seal(format!(
@@ -235,6 +255,12 @@ pub fn unseal(
         return Err(SnpError::Seal("bad magic".into()));
     }
     let flags = SealFlags::from_byte(rest[0])?;
+    if flags != expected {
+        return Err(SnpError::Seal(format!(
+            "blob was sealed under other flags ({flags:?}) than this guest is configured with \
+             ({expected:?}); refusing to open it"
+        )));
+    }
     let (nonce, ciphertext) = rest[1..].split_at(NONCE_LEN);
 
     let cipher = cipher_for(sealer, flags)?;
@@ -330,7 +356,10 @@ mod tests {
         assert_eq!(blob.len(), BLOB_LEN);
         assert_eq!(&blob[..8], SEAL_MAGIC);
         assert_eq!(blob[8], 0x01);
-        assert_eq!(unseal(&sealer, ID, &blob).expect("unseal"), seed);
+        assert_eq!(
+            unseal(&sealer, ID, &blob, SealFlags::default()).expect("unseal"),
+            seed
+        );
 
         // Fresh nonce every time: two seals of the same seed differ.
         let again = seal(&sealer, SealFlags::default(), ID, &seed).expect("seal");
@@ -345,28 +374,34 @@ mod tests {
 
         // Another chip.
         assert!(matches!(
-            unseal(&FakeSealer::new(2, 7), ID, &blob),
+            unseal(&FakeSealer::new(2, 7), ID, &blob, SealFlags::default()),
             Err(SnpError::Seal(_))
         ));
         // Same chip, different measurement (an upgraded binary).
-        assert!(unseal(&FakeSealer::new(1, 8), ID, &blob).is_err());
+        assert!(unseal(&FakeSealer::new(1, 8), ID, &blob, SealFlags::default()).is_err());
         // Another enclave type (AAD).
-        assert!(unseal(&sealer, "bdp-sync-prover-local", &blob).is_err());
+        assert!(unseal(
+            &sealer,
+            "bdp-sync-prover-local",
+            &blob,
+            SealFlags::default()
+        )
+        .is_err());
         // Tampered ciphertext / flags / magic / length.
         let mut t = blob.clone();
         t[40] ^= 1;
-        assert!(unseal(&sealer, ID, &t).is_err());
+        assert!(unseal(&sealer, ID, &t, SealFlags::default()).is_err());
         let mut f = blob.clone();
         f[8] = 0x00;
-        assert!(unseal(&sealer, ID, &f).is_err());
+        assert!(unseal(&sealer, ID, &f, SealFlags::default()).is_err());
         let mut m = blob.clone();
         m[0] = b'X';
-        assert!(unseal(&sealer, ID, &m).is_err());
-        assert!(unseal(&sealer, ID, &blob[..BLOB_LEN - 1]).is_err());
+        assert!(unseal(&sealer, ID, &m, SealFlags::default()).is_err());
+        assert!(unseal(&sealer, ID, &blob[..BLOB_LEN - 1], SealFlags::default()).is_err());
         let mut unknown = blob.clone();
         unknown[8] = 0x80;
         assert!(matches!(
-            unseal(&sealer, ID, &unknown),
+            unseal(&sealer, ID, &unknown, SealFlags::default()),
             Err(SnpError::Seal(_))
         ));
     }
@@ -381,10 +416,16 @@ mod tests {
         let seed = [0x11; 32];
         let blob = seal(&FakeSealer::new(1, 7), flags, ID, &seed).expect("seal");
         assert_eq!(
-            unseal(&FakeSealer::new(1, 8), ID, &blob).expect("same chip, new binary"),
+            unseal(&FakeSealer::new(1, 8), ID, &blob, flags).expect("same chip, new binary"),
             seed
         );
-        assert!(unseal(&FakeSealer::new(2, 7), ID, &blob).is_err());
+        assert!(unseal(&FakeSealer::new(2, 7), ID, &blob, flags).is_err());
+        // A guest configured to seal under the measurement refuses a
+        // policy-only blob, whoever produced it.
+        assert!(matches!(
+            unseal(&FakeSealer::new(1, 7), ID, &blob, SealFlags::default()),
+            Err(SnpError::Seal(ref m)) if m.contains("other flags")
+        ));
     }
 
     #[test]

@@ -313,8 +313,9 @@ Each `TransactionChange` is independently verifiable. The client can:
    signers, AMD CRLs and revoked chip ids live in a verifier registry
    file (RFC-0013, RFC-0016; `--registry`, `VerifierRegistry::load`).
    Each release publishes its measurements as a fragment of that format,
-   signed by the release signing key; a verifier that lists the key counts
-   measurements only from signed fragments.
+   signed by the release signing key; a verifier lists the key in its own
+   policy and passes the fragment with `--release-fragment`, which
+   contributes measurements and binaries only, and only when signed.
 7. **Know what the manifest says about the source** -- the runtime
    manifest discloses the deployment's jurisdiction and the digests of
    the CA bundle its upstream client trusts exclusively (RFC-0016); the
@@ -434,6 +435,7 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-sync-commitment`](crates/bdp-sync-commitment/) | Abstract commitment traits (`SyncCommitment`, `SyncCommitmentState`, `CommitmentSupport`, `SyncHeadStore`) and the commitment pipeline stage: per-account lease, proofs against the sync's roots, commitment sequence (RFC-0012) |
 | [`bdp-sync-commitment-verkle`](crates/bdp-sync-commitment-verkle/) | Verkle stem tree over KZG/BLS12-381 with membership and absence proofs (RFC-0011); SRS loading from a pinned source with `srs_digest` (RFC-0010) |
 | [`bdp-sync-fingerprint`](crates/bdp-sync-fingerprint/) | Fingerprinting pipeline stage: enriches each claimed record with its cross-provider deduplication fingerprint |
+| [`bdp-seal-codec`](crates/bdp-seal-codec/) | Byte layouts the enclave and every verifier must agree on, in one leaf crate: RFC-0008 domain tags, the length-prefixed wire cursor, the settlement statement, the committee handle message and the committee key decoder (RFC-0015); `bdp-sync-prover` and `bdp-sync-validator` both depend on it and on nothing of each other |
 | [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs under the disclosed SRS, Ed25519 change and commitment signatures (with sequence), runtime manifest and source policy, TEE attestation reports, deployment registrations (Rust + C FFI) |
 | [`bdp-sync-prover`](crates/bdp-sync-prover/) | TEE attestation pipeline stage: per-change Ed25519 signing, attestation generation, enclave abstraction trait, verification registry (RFC-0004) |
 | [`bdp-sync-prover-local`](crates/bdp-sync-prover-local/) | Local/development `EnclaveOperations` implementation using HKDF-derived Ed25519 keys and COSE_Sign1 attestation format |
@@ -511,7 +513,7 @@ cargo run -p cli -- transaction load \
 cargo run -p cli -- transaction load \
     --consent <CONSENT_ID> --account <ACCOUNT_ID> --start -90d --end now \
     --registry deploy/verifier/registry.example.json \
-    --registry attestation-registry-<version>.json \
+    --release-fragment attestation-registry-<version>.json \
     --amd-crl milan.crl --require-production
 
 # For Yapily UK consents, extend the reconfirmation deadline:
@@ -576,8 +578,8 @@ Design documents for the protocol and trust model:
 | [RFC-0012: State Continuity](docs/rfc/0012-state-continuity.md) | Implemented | Versioned compare-and-swap in the KV layer; one sync per account at a time across a deployment (lease), a per-account commitment sequence on the wire so forks and equivocation are visible, refusal of a store that went backwards, and quarantine of a cloned or restored instance. Three stacked stages. |
 | [RFC-0013: Hardware and Verifier Readiness](docs/rfc/0013-hardware-and-verifier-readiness.md) | Implemented | Fetches the SEV-SNP certificate chain from AMD's KDS when the host provisions none; a verifier registry file for trusted attesters, measurements, TCB floors and SRS digests; release-published launch measurements of a reference guest profile. Three stacked stages. |
 | [RFC-0014: Erasure and Key Rotation](docs/rfc/0014-erasure-and-key-rotation.md) | Implemented | Epoch keys for the consent store envelope with in-place re-wrap and epoch retirement, cascading erasure of a deleted consent's snapshots, tree states and sync heads, and a retention janitor for consents that can no longer produce data. Two stacked stages. |
-| [RFC-0016: Verifier Trust Conditions](docs/rfc/0016-verifier-trust-conditions.md) | Implemented | The conditions under which a verifier trusts an enclave signature: the deployment's jurisdiction and exclusively-trusted upstream CA disclosed in the manifest and checked by the production policy; devlab-signed release measurements; the AMD CRL verified and consulted, chip ids revocable by the verifier, and pinned local-profile signing keys. Three stacked stages. |
-| [RFC-0015: The Batch Seal](docs/rfc/0015-batch-seal.md) | Implemented (BDP side) | One enclave signature per settled batch: the `BatchSeal` aligned with the commitment (no duplicate identity, no private key on the wire), the committee's handle verified in the enclave under the key and hash-to-curve tag the fingerprint service delivers with each seal — nothing about the committee is configured — with that key disclosed on the wire and bound into the signature, the attester key as the organisation's credential. Three stacked stages. |
+| [RFC-0016: Verifier Trust Conditions](docs/rfc/0016-verifier-trust-conditions.md) | Implemented | The conditions under which a verifier trusts an enclave signature: the deployment's jurisdiction and exclusively-trusted upstream CA disclosed in the manifest and checked by the production policy; release-signed release measurements; the AMD CRL verified and consulted, chip ids revocable by the verifier, and pinned local-profile signing keys. Three stacked stages. |
+| [RFC-0015: The Batch Seal](docs/rfc/0015-batch-seal.md) | Implemented (BDP side) | One enclave signature per settled batch: the `BatchSeal` aligned with the commitment (no duplicate identity, no private key on the wire), the committee's handle verified in the enclave under the key and hash-to-curve tag the fingerprint service delivers with each seal — nothing about the committee is configured — with that key disclosed on the wire and bound into the signature, and the batch's contents (`count`, `f_fold`) certified by the committee and disclosed with the seal; the attester key as the organisation's credential. |
 | [RFC-0005: Orderable Cursor](docs/rfc/0005-orderable-cursor.md) | Draft (Partially Implemented) | Replaces opaque `type Cursor = String` with a structured cursor whose serialized form is lexicographically ordered by sync time (big-endian timestamp + sequence). Enables range-scanned GC for snapshot and commitment stores, `load_latest` for tree state, and domain-level HMAC integrity. Already implemented: cursor-keyed storage in `SyncCommitmentStore` and `SnapshotStore`, `NO_CURSOR` sentinel, TTL-based retention. Pending: structured `Cursor` type with big-endian encoding, `load_latest` / `gc` store methods, domain-level HMAC. |
 
 ### Consent Extension

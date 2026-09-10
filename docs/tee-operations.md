@@ -25,8 +25,8 @@ that applies now.
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
-| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the devlab key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
-| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal; the attester key as the organisation's credential (RFC-0015) | The committee's two-step seal (not served yet), currency conversion for mixed batches, the L2 contract |
+| What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the release signing key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
+| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; a seal proposed per claimed batch, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | Currency conversion for mixed batches, an epoch-keyed tally for batches straddling an epoch boundary, the L2 contract |
 
 ---
 
@@ -45,6 +45,7 @@ plaid {                      # or yapily / teller / mock
     platform = "local"       # "local" | "snp"
     sealing_key = "4f1c...e9"            # 32 random bytes as 64 hex chars; local only
     allow_insecure_sealing_key = false   # true only for development
+    # identity_request_file        = "/var/lib/bdp/identity-request.json"   # what `cli attester sign` verifies and signs
     # deployment_registration_file = "/etc/bdp/registration.hex"
   }
 }
@@ -55,6 +56,7 @@ plaid {                      # or yapily / teller / mock
 | `platform` | `local`: software enclave, keys HKDF-derived from `sealing_key`. `snp`: AMD SEV-SNP guest, key generated in the guest, `sealing_key` ignored. |
 | `sealing_key` | Root secret of the local profile. Generate with `openssl rand -hex 32`. The all-zero placeholder in every `default.conf` is **refused at startup** unless the next flag is set. |
 | `allow_insecure_sealing_key` | Accept the all-zero key. Only the mock provider ships with this on. A deployment with it set announces a world-known identity, and the runtime manifest tells every verifier so (`sealing_key_is_zero = true`). |
+| `identity_request_file` | Where the enclave writes its identity request at boot (JSON with the attestation document); `cli attester sign --identity-request` verifies and signs it (section 4.2). Absent: the request is only logged. |
 | `deployment_registration_file` | Hex file from `cli attester sign` (section 4). If present it must certify **this** enclave's key, measurement and manifest, or startup fails. |
 | `snp { … }` | SEV-SNP only (RFC-0009). `identity_cache_path` keeps the key across restarts; `peers`, `peer_listen_address`, `peer_measurements` share one key across instances; see section 1.3 and the appendix. |
 
@@ -84,7 +86,10 @@ INFO Enclave ready — identity request platform=Local enclave_type=bdp-sync-pro
      enclave_public_key=3f9a…  measurement=8c1e…  rm_digest=b02d…  runtime_manifest=RuntimeManifest { … }
 ```
 
-Keep these three hex values; the attester signs them in section 4.
+Set `tee.identity_request_file` and the same boot writes those values,
+with the attestation document behind them, to a file; that file is what
+the attester signs in section 4. The hex in the log is for eyeballing, not
+for typing into a registration.
 
 5. If `deployment_registration_file` is set it is installed (or startup
    fails); otherwise a warning says the deployment is unregistered.
@@ -124,16 +129,32 @@ What happens at boot (RFC-0009 boot order: cache → peers → genesis):
    file cannot open it; any such failure is logged and boot continues.
 2. **Peers.** Otherwise, if `peers` are configured, the instance issues
    an RA-TLS certificate bound by its own hardware report and asks each
-   member in turn for the deployment's key. Both sides must prove a
-   measurement in the allow-list and the **same runtime manifest**.
-3. **Genesis.** Otherwise a fresh Ed25519 key is generated **inside the
-   guest** — a new identity that must be registered. The log says so
-   loudly.
+   member in turn for the deployment's key, over `join_rounds` rounds
+   with backoff (peers are often still booting during a rolling restart).
+   Both sides must prove a measurement in the allow-list and the **same
+   runtime manifest**; with `peer_tcb_floors` and `amd_crl_file` set,
+   also the floors and a chain not on the revocation list. If no peer
+   answers, the boot **fails**: a new identity here would fork the
+   deployment and could not read a single existing consent (the store key
+   derives from the seed). Set `allow_genesis = true` for the one boot
+   that is meant to start a new deployment.
+3. **Genesis.** With no peers configured (or `allow_genesis`), a fresh
+   Ed25519 key is generated **inside the guest** — a new identity that
+   must be registered. The log says so loudly.
 
 Then one `SNP_GET_EXT_REPORT` binds the key and manifest digest
 (section 5), the report and the VCEK → ASK → ARK table are kept for the
 life of the process, the key is sealed to the cache, and, if
 `peer_listen_address` is set, the key-distribution listener starts.
+
+The certificate table is verified before the enclave starts, whether the
+host provisioned it or the KDS served it (RFC-0013): the same check a
+consumer runs — chain to AMD's roots, report signed by the VCEK. A table
+of exactly three certificates is taken as host-provisioned and verified;
+anything else is discarded and re-fetched, then verified. A table that
+does not verify stops the boot (`the host-provisioned chain does not
+verify for this report`) instead of producing a stream every verifier
+rejects.
 
 Consequences:
 
@@ -156,6 +177,28 @@ Consequences:
 If `platform = "snp"` is set on a host without the device, startup fails
 with `tee.platform = "snp" requires a Linux SEV-SNP guest`.
 
+**Upgrading to this release invalidates every sealed identity cache.**
+The sealing key now mixes the guest's `FAMILY_ID` and `IMAGE_ID` in
+addition to what it mixed before, so a cache written by an earlier build
+cannot be opened by this one on any host: every instance logs the failed
+unseal and falls through to the next source. Plan the upgrade so it
+falls through to **peers**, not to genesis:
+
+1. Upgrade the instances one at a time, leaving at least one member of
+   the old build running and reachable on `peer_listen_address`, with the
+   new build's measurement already in the members' `peer_measurements`.
+2. Each upgraded instance fails to open its cache, receives the key from
+   a peer (`enclave identity received from a deployment member`), and
+   seals a fresh cache under the new key.
+3. If the whole cohort is down and no peer can serve the key, the only
+   way forward is `allow_genesis = true` for one boot — a **new
+   deployment identity**: a new registration, and every existing consent
+   record unreadable because the store key derives from the seed. Do that
+   only for a store you are prepared to lose.
+
+There is no way to open an old cache with this build; `seal_with_measurement
+= false` does not help, the change is in the key derivation itself.
+
 ### 1.4 First check with the CLI
 
 ```sh
@@ -176,10 +219,24 @@ column) and how many `ADDED` changes proved their key absent before.
 Pass `--after <sequence>:<root>` from the previous run to check
 `Continuity`, `--registry <file>` (section 5.1) instead of repeating the
 policy flags, and `--amd-crl <file>` (section 10) for a SEV-SNP stream.
-Add `--require-production` to turn all of it into a gate (exit code 1 on
-any rejection); against the mock provider that gate fails by design
+
+**After upgrading to this release every `--after` check fails once.** The
+Verkle state moved from v2 to v3 (the extension offset changed, RFC-0011),
+so the stored tree of every account is rebuilt on its first read and its
+commitment root changes. The first sync after the upgrade therefore
+reports `does NOT follow` for every account whose `--after SEQ:ROOT` was
+taken before it, once, without anything being wrong. Record the new root
+from that run and continue from it; a `does NOT follow` on any later run
+means what it always meant.
+The exit code is 1 whenever a signature, a proof or the commitment
+signature fails to verify, whatever the flags. Add `--require-production`
+to also gate on the policies (attestation, source, registration, an
+unattested stream); against the mock provider that gate fails by design
 (`provider is mock`, `all-zero sealing key`, development SRS, no
-jurisdiction rule for `mock`, no upstream pinned).
+jurisdiction rule for `mock`, no upstream pinned). A production registry
+must carry `measurements`, `tcb_floors`, `srs_digests` and `upstream_pins`
+for the provider: the production policies refuse to run on an empty list
+rather than accept anything.
 
 ---
 
@@ -247,9 +304,24 @@ member over RA-TLS (RFC-0009). To add an instance:
    re-sign.
 
 A joiner whose measurement is not in the allow-list, or whose manifest
-differs, is refused by every member and falls back to a genesis of its
-own: the log says `generating a NEW deployment identity` and the key is
-not the deployment's. The store is shared exactly as in 2.1.
+differs, is refused by every member and **does not start** (`none of the
+N configured peers provided the enclave key … refusing to start a new
+deployment identity`); it would otherwise have minted an identity that is
+not the deployment's and cannot read the shared store. Fix the allow-list
+or the manifest and restart it. The store is shared exactly as in 2.1.
+The joiner's log names the reason (`peer manifest digest … differs from
+the required …`, or the measurement); the member only sees the joiner
+abort the handshake and logs `a joiner aborted the handshake … (see the
+joiner's log)` at INFO. A WARN `joiner rejected` on the member is the
+other direction: the member's policy refused the joiner.
+
+On Kata (`kata-qemu-snp`) and similar guests, a volume inside the guest
+is a tmpfs copy, so `identity_cache_path` does not survive pod
+recreation; every recreated pod starts as a joiner and `peers` is what
+keeps the identity. The cache is a convenience there, not the source.
+The launch measurement is the Kata guest's, not a release-profile one,
+so record it from the boot log and pin it (`--accept-measurement`, the
+registration's measurement set); the released fragment cannot certify it.
 
 ### 2.3 Where a measurement comes from
 
@@ -264,7 +336,8 @@ image on another host of the same CPU family has the same one. It is
 peers read it from there and only from there.
 
 Three ways to obtain the value for `peer_measurements` (and for the
-CLI's `--accept-measurement` and the registration's `--measurement`):
+CLI's `--accept-measurement` and `attester sign`'s
+`--also-measurement`):
 
 1. **From a running instance.** The identity request log line prints
    `measurement=<hex>`, and the CLI prints `Measurement:` after verifying
@@ -295,11 +368,19 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    # Reuse a published OVMF hash instead of hashing the file's pages:
    cli tee measure --ovmf ./OVMF.fd --ovmf-hash 3a9f… --vcpus 4
 
-   # Feed it straight into a registration or the allow-list:
+   # Feed it into a registration next to the measurement the instance
+   # reports itself (a rolling upgrade under two images, design §9.2):
    M=$(cli tee measure --ovmf ./OVMF.fd --kernel ./vmlinuz --initrd ./initrd.img \
         --cmdline "$CMDLINE" --vcpus 4 2>/dev/null)
-   cli attester sign --key attester.seed --enclave-pk … --rm-digest … --measurement "$M" --out registration.hex
+   cli attester sign --key attester.seed \
+     --identity-request /var/lib/bdp/identity-request.json \
+     --also-measurement "$M" --out registration.hex
    ```
+
+   A registration is always signed from an instance's identity request
+   (section 4.2): the measurement and TCB it certifies are read out of the
+   verified attestation document, never typed. A precomputed digest can
+   only be *added* to that set, with `--also-measurement`.
 
    The result is only as good as the inputs: a different vCPU count, CPU
    model, VMM, OVMF build, command line or guest feature set
@@ -333,9 +414,9 @@ and the SHA-256 of every release binary. It is a verifier-registry
 fragment (section 5.1): a verifier passes it next to its own policy, an
 operator launching the reference profile lands on one of its
 measurements, and `scripts/measure-release.sh` reproduces it from the
-same inputs. A deployment that uses another firmware, kernel or vCPU
+same inputs. The reference profile measures the firmware only (no kernel, initrd or command line: the CVM boots its encrypted image through the firmware's embedded loader), so the published number pins the firmware and the vCPU shape; the kernel is pinned by the image. A deployment that uses another firmware, kernel or vCPU
 count computes its own with `cli tee measure --json` and publishes that.
-The release fragment is signed by the devlab release key (RFC-0016;
+The release fragment is signed by the release signing key (RFC-0016;
 section 10): a verifier that lists the key under `release_signers` counts
 measurements only from fragments it signed, so a self-computed fragment
 has to be signed by an accepted key too before it counts there.
@@ -394,6 +475,11 @@ cli attester keygen --out /secure/attester.seed
 #   Attester address: 0x5e4A…                                (EIP-55 checksummed)
 ```
 
+`keygen` refuses to overwrite an existing file (`cli release keygen` too):
+generating over a seed that is still in use would silently retire an
+operator identity. Move the old file away first if that is really what
+you want.
+
 The attester key is the organisation's **secp256k1 wallet key**, and the
 printed address is its ordinary **Ethereum address** — the same address
 L2's `AttesterRegistry` records, derived the standard way
@@ -403,8 +489,10 @@ is a typo check on the same 20 bytes, so tools that lower-case it are
 talking about the same attester.
 
 The seed file holds the 32-byte scalar as hex. Losing it means a new SRA
-identity; leaking it lets someone certify enclaves in your name and speak
-for you wherever the SRA is recognised, so treat it as a production secret
+identity; leaking it lets someone speak for you wherever the SRA is
+recognised — though not certify an enclave of their own making, since a
+registration is only ever signed from a verified attestation document
+(4.2) — so treat it as a production secret
 (`chmod 600`, custody, backup) rather than a file on a laptop.
 
 L2 lists an Ed25519 *consensus* key next to each attester. That key is the
@@ -412,21 +500,36 @@ attester node's own L2 identity; the BDP never holds or uses it.
 
 ### 4.2 Sign a registration
 
-Take `enclave_public_key`, `measurement` and `rm_digest` from the identity
-request line of a running instance (section 1.2, step 4):
+Set `tee.identity_request_file` and the instance writes its identity
+request at boot: platform, enclave key, manifest digest, measurement, and
+the attestation document with its certificate chain. Sign from that file:
 
 ```sh
 cli attester sign \
   --key /secure/attester.seed \
-  --enclave-pk 3f9a… \
-  --measurement 8c1e… \
-  --rm-digest b02d… \
-  --tcb snp=21 --tcb microcode=209 \      # SNP only; record what the report says
+  --identity-request /var/lib/bdp/identity-request.json \
+  --amd-crl milan.crl \                    # SNP: also refuse a revoked chain
   --out registration.hex
 ```
 
-`--measurement` may be repeated to accept two measurements during a
-rolling upgrade (design §9.2). Inspect the result with
+The CLI **verifies the document before signing**: on SEV-SNP the chain to
+AMD's roots, the report signature, the identity binding of the enclave key
+and manifest digest, debug and migration off, and the CRL when passed; the
+measurement and TCB that go into the registration are read out of the
+verified report, never typed. A local-profile request is self-signed and
+certifies configuration, not hardware: signing it needs `--allow-local`
+and is for development.
+
+What signing deliberately does **not** check, so that a registration is
+not read as a policy decision: it does not require SMT to be off, does
+not apply TCB floors, does not compare the measurement with any
+allow-list or published release fragment, and does not refuse a CRL that
+is past its `nextUpdate` — only debugging and migration must be off (plus
+the CRL, when passed, must not revoke the chain). Certifying "this key
+came out of this measured enclave" is the attester's job; deciding which
+measurements and TCB levels are acceptable is the verifier's, through its
+registry (section 5.1). Pass `--also-measurement <hex>` to accept a second
+measurement during a rolling upgrade (design §9.2). Inspect the result with
 `cli attester show --registration registration.hex`; it decodes the
 payload, checks the signature and prints the address the signature
 recovers to.
@@ -457,9 +560,9 @@ are not in the manifest and change nothing here.
 
 With RFC-0009 the SNP enclave key is stable (sealed cache, peers), so the
 same file-based flow applies: boot the first member, sign its identity
-request, install the registration on every member. List every member
-measurement in `--measurement` (repeatable) so one registration covers the
-whole deployment. Only a genesis (no cache, no reachable peer) produces a
+request, install the registration on every member. Add the other members'
+measurements with `--also-measurement` (repeatable) so one registration
+covers the whole deployment. Only a genesis (no cache, no reachable peer) produces a
 key the registration does not certify; the log then says so and the
 process starts unregistered until re-signed. The runtime registration
 endpoint (`GET /tee/identity`, `PUT /tee/registration`) remains a
@@ -515,8 +618,9 @@ Verification order, as the CLI does it and as a consumer should:
    and the chip id — taken from the VCEK's `hwID`, not from the report
    (RFC-0016, section 10) — is checked against the verifier's
    `revoked_chip_ids`; the production policy refuses a chain it could not
-   check, a masked or unbound chip id, and a VLEK-signed report. Pass
-   `&[]` for `crls` when the caller holds none. Both return the
+   check, a stale list, an empty measurement list, empty TCB floors, a
+   masked or unbound chip id, and a VLEK-signed report. Pass `&[]` for
+   `crls` when the caller holds none. Both return the
    **measurement read from the verified document**; never trust a
    measurement from anywhere else. A local document's summary also names
    the P-384 key that signed it, which `local_attestation_keys` pins.
@@ -540,7 +644,8 @@ Verification order, as the CLI does it and as a consumer should:
    open `commitment_root` (to the content hash, or to absence for
    `REMOVED`), and an `ADDED` change's pre-mutation proof must open
    `prev_commitment_root` to absence (RFC-0010, RFC-0011). An `ADDED`
-   change without one cannot show the key was new.
+   change without one fails (`MissingPreviousProof`): it cannot show the
+   key was new.
 5. **Registration.** `verify_registration(RegistrationFields {
    enclave_public_key: <the commitment's>, measurements, platform_tcb,
    rm_digest: <recomputed>, attester_public_key, signature }, enclave_pk,
@@ -553,10 +658,11 @@ Verification order, as the CLI does it and as a consumer should:
 6. **Source policy.** `SourcePolicy::production().evaluate(manifest)`:
    provider is not `mock`, release build, production host and environment
    for the provider, non-zero sealing key, not the development SRS
-   (`forbid_dev_srs`; `accepted_srs_digests` pins the SRS further), a
-   committee pinned, the bank-identifier scheme fits the disclosed
-   `jurisdiction`, and the upstream pinned to a CA
-   (`accepted_upstream_pins` lists which, per provider; RFC-0016).
+   (`forbid_dev_srs`; `accepted_srs_digests` must be non-empty and pins
+   the SRS), a committee pinned, the bank-identifier scheme fits the
+   disclosed `jurisdiction`, and the upstream pinned to a CA the policy
+   lists for the provider (`accepted_upstream_pins`; a provider with no
+   list is refused; RFC-0016).
 7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
    for the account and require the next commitment to carry
    `sequence + 1` with that root as its `prev_commitment_root`
@@ -569,7 +675,9 @@ Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
 be cached per `(enclave_public_key, rm_digest)`, for as long as the CRL
 consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload.
 The measurements step 2 accepts should come from a release fragment the
-devlab key signed (section 10), not from a file someone handed you. The library is `bdp-sync-validator`; the C FFI exposes
+release signing key signed (section 10), not from a file someone handed
+you. The library is `bdp-sync-validator`; the C FFI (built with
+`cargo build -p bdp-sync-validator --features ffi`) exposes
 `bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
 `bdp_verify_proof` for non-Rust consumers.
 
@@ -590,11 +698,12 @@ document rather than a set of flags (RFC-0013):
   "schema_version": 1,
   "require_production": true,
   "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
+  "revoked_measurements": [ "3f77…" ],
   "tcb_floors":   { "snp": 21, "microcode": 209 },
   "srs_digests":  [ "61c0…" ],
   "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
   "upstream_pins": { "teller": [ "4f8b…" ] },
-  "release_signers": [ { "public_key": "5f9c…", "label": "devlab release key" } ],
+  "release_signers": [ { "public_key": "5f9c…", "label": "release signing key" } ],
   "amd_crls": [ "-----BEGIN X509 CRL-----…" ],
   "revoked_chip_ids": [],
   "local_attestation_keys": []
@@ -610,20 +719,37 @@ document rather than a set of flags (RFC-0013):
 | `srs_digests` | Which KZG SRS the proofs may be made under (section 7). |
 | `binaries` | Release binary digests; informational (section 2.4). |
 | `upstream_pins` | Per provider, the SHA-256 of the DER CA certificates a deployment may pin its upstream to (section 10). |
-| `release_signers` | Ed25519 keys whose signature a release fragment must carry for its measurements and binaries to count. |
+| `release_signers` | Ed25519 keys whose signature a release fragment must carry for its measurements and binaries to count. psonet's key is `6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad` (`deploy/verifier/registry.example.json` ships it); pin it from a channel you trust, not from a fragment. |
 | `amd_crls` | AMD certificate revocation lists consulted under the chain's ARK (section 10). |
 | `revoked_chip_ids` | Chip ids this verifier no longer trusts (section 10). |
+| `revoked_measurements` | Launch measurements withdrawn by this verifier; removed from the merge whoever signed them (section 10). |
 | `local_attestation_keys` | Local-profile signing keys accepted (section 10). |
 
-
-`amd_crls`, `revoked_chip_ids` and `local_attestation_keys` are the
-revocation and trust-root inputs of section 10 (RFC-0016).
+`amd_crls`, `revoked_chip_ids`, `revoked_measurements` and
+`local_attestation_keys` are the revocation and trust-root inputs of
+section 10 (RFC-0016). `revoked_measurements` names launch measurements
+this verifier has withdrawn: every entry is removed from the merged
+`measurements` whichever document carried it and whoever signed it, and
+the derived policy never accepts one.
 
 `release_signers` (RFC-0016) names the Ed25519 keys whose signature a
-release fragment must carry: with any listed, `measurements` and
-`binaries` count only from a file one of those keys signed (its
-`signatures` field), and the CLI says which files it ignored and why.
-Anything else in an unsigned file (floors, attesters, pins) still merges.
+release fragment must carry. Two flags, two kinds of file: `--registry`
+is **your policy** and the only place `release_signers`, attesters, pins,
+digests, keys and floors are read from; `--release-fragment` is a file a
+release published, which contributes `measurements` and `binaries` only,
+and only when a listed signer signed it (its `signatures` field). The CLI
+says which fragments it ignored and why, and which carried policy fields
+it dropped. A fragment can never name its own signer.
+
+The two flags are not interchangeable, and the CLI refuses to confuse
+them. A `--registry` file carrying `signatures` is a release fragment, not
+a policy, and is refused with "pass it as `--release-fragment`" (exit 2) —
+as policy its attesters, signers and pins would be taken at face value.
+Under production — `--require-production` or any policy file's
+`require_production`; the two are OR-ed — passing `--release-fragment`
+with no `release_signers` in the policy is refused too (exit 2), because
+nothing could check the fragment. Without production such a fragment still
+counts and the CLI warns that its measurements were not checked.
 
 `upstream_pins` (RFC-0016) lists, per provider, the SHA-256 of the DER CA
 certificates a deployment may pin its upstream to; a provider absent from
@@ -636,12 +762,12 @@ reject every production stream until they are replaced.
 There is nothing here about the deduplication committee. Since RFC-0015 a
 deployment configures none and every seal carries the committee key it was
 made under, so a verifier checks `settle_sig` under the key the stream
-discloses (section 9.2).
+discloses (section 9.3).
 
-`cli transaction load … --registry policy.json --registry
-attestation-registry-v1.4.0.json` merges the files (lists union, floors
-take the maximum, `require_production` if any says so) and the flags add
-to the result. Library consumers load the same file with
+`cli transaction load … --registry policy.json --release-fragment
+attestation-registry-1.4.0.json` merges the policy files (lists union,
+floors take the maximum, `require_production` if any says so), adds the
+fragment's signed measurements, and the flags add to the result. Library consumers load the same file with
 `VerifierRegistry::load` and derive `attestation_policy()` and
 `source_policy()`. A malformed file is refused
 naming the field. `deploy/verifier/registry.example.json` is a template.
@@ -698,7 +824,7 @@ per-record envelope with one deployment key.
 | `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | One-way hashes; 21-day TTL; erased with the consent on delete (RFC-0014) |
 | `sync_state` | Verkle tree state: KZG commitments and leaf hashes | No PFI; 21-day TTL; erased with the consent on delete (RFC-0014) |
 | `sync_heads`, `instances` | Per-account commitment sequence, cursor, root and lease; instance heartbeats (RFC-0012) | Metadata; the sync head is erased with the consent |
-| `store_meta` | The envelope epoch ledger: current and retired epochs, the re-wrap progress, the key id of every epoch ever open (RFC-0014) | Metadata; written with compare-and-swap |
+| `store_meta` | The envelope epoch ledger: current and retired epochs, the re-wrap and erasure progress, the key id of every epoch ever open (RFC-0014) | Metadata; written with compare-and-swap |
 | `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | Ciphertext under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it |
 
 Transactions, accounts, balances and names are **never persisted**; they
@@ -773,24 +899,86 @@ wrapped under the new one, in place, conditioned on the record's version;
 the payload bytes never change. Look for
 
 ```text
-store envelope re-wrap sweep report=RewrapReport { namespace: "consent_records", scanned: 1204, rewrapped: 1204, conflicts: 0, retired: 0, unreadable: 0 }
+store envelope re-wrap sweep report=RewrapReport { namespace: "consent_records", scanned: 1204, rewrapped: 1204, conflicts: 0, retired: 0, unreadable: 0, foreign: 0, blocked_epochs: [] }
 every consent record is sealed under the current epoch; earlier epochs may be retired epoch=2
 ```
 
 A sweep that reports `conflicts` or `unreadable` runs again at the next
-boot. Once the ledger has recorded the sweep, **retire** the old epoch:
+boot. `foreign` counts records under a key id this deployment has never
+derived (another deployment's rows in a shared namespace): they are logged
+and left alone, and they hold nothing up. `blocked_epochs` names the
+epochs whose records the sweep could not move — the only thing that defers
+a retirement.
+
+**Restart order.** The rotation is safe only when every instance runs the
+new epoch:
+
+1. Raise `epoch` and restart **every** instance, one at a time.
+2. Confirm each one reports the new epoch on the
+   `Consent store envelope enabled` line (`epoch=2 open_epochs=[1, 2]`).
+   An instance still on epoch 1 keeps sealing new writes under epoch 1,
+   whatever the others have recorded.
+3. Only then add the epoch to `retired_epochs` and restart every instance
+   again.
 
 ```hocon
 tee.store_envelope { epoch = 2, retired_epochs = [1] }
 ```
 
-From then on no instance derives epoch 1's key; a record still sealed under
-it fails with `record sealed under retired epoch 1: erased by key
-retirement`. Retiring an epoch whose sweep never completed is allowed and
-logged as a warning, because that is how a whole epoch's records are
-erased on purpose (design G8). The ledger recognises retired epochs by the
-key ids it recorded while they were open, so retirement never derives the
-key it retires.
+The boot that retires an epoch does **not** erase it on the spot. It
+derives epoch 1's key one last time, keeps the epoch open for its own
+process, sweeps once more — moving every record still sealed under it to
+epoch 2, whoever wrote it and whenever — and records the retirement in the
+ledger only when that sweep left nothing under it
+(`epochs retired after re-wrapping the records still sealed under them
+epochs=[1]`). From the next boot on no instance derives epoch 1's key; a
+record still sealed under it fails with `record sealed under retired epoch
+1: erased by key retirement` and a sweep deletes it.
+
+This is the only path. An epoch that never held a record — a fresh store
+configured as `epoch = 2, retired_epochs = [1]`, or a store sealed by a
+build from before the ledger existed — goes through it too: the key is
+derived, its id recorded, the sweep finds nothing (or re-wraps what it
+finds), and the retirement is recorded. There is no "erase where it lies"
+shortcut, and the boot never records a retirement it did not carry out:
+
+- **Deferred retirement.** If the sweep leaves records under the retiring
+  epoch, or the enclave cannot derive that epoch's key on this boot, the
+  retirement is not recorded (`retirement deferred: the sweep left records
+  sealed under these epochs …`, `cannot derive the key of the epoch this
+  boot retires …`). The epoch stays open, nothing is erased, and the next
+  boot tries again. Leave `retired_epochs` as it is and restart; if it
+  repeats, see the recovery below.
+- **Refused retirement.** A build with no way to derive the store keys
+  refuses the retirement outright (`cannot retire epoch 1 without a key
+  deriver`) instead of recording an erasure it cannot perform.
+
+**The straggler residual.** An instance still running the old epoch after
+the sweep keeps sealing under it. Records it wrote before the retiring
+boot's sweep are re-wrapped by that sweep; anything it writes *after* that
+sweep is under a retired epoch. The ledger's `erased_through` records the
+highest retired epoch whose leftovers a sweep has deleted, so every boot
+keeps sweeping until one comes back clean (`the rows left under the
+retired epochs are deleted; boots stop sweeping for them`) — that is what
+deletes those rows. The window is why step 2 exists: retire only once
+every instance reports the new epoch.
+
+Apart from the one boot that performs the retirement, the ledger
+recognises retired epochs by the key ids it recorded while they were open
+(the retiring boot records one for an epoch the ledger did not know), so
+no later boot derives the key it retired.
+
+**When a sweep never comes back clean.** A record the sweep cannot move —
+a tampered ciphertext, a row whose CAS keeps losing — is counted
+`unreadable` or `conflicts` and its epoch appears in `blocked_epochs`,
+which defers that epoch's retirement on every boot. Find the row by the
+key in the warning that precedes the report (`record cannot be re-wrapped
+namespace=consent_records key=… epoch=1 error=…`) and remove it: delete
+the consent (`DeleteConsent`, which cascades), or delete the row in the
+backend with every instance stopped. Restart; the next sweep is clean and
+the retirement is recorded. A record under a key id this deployment has
+never derived is *not* a reason to defer — it is counted `foreign`,
+logged, and left where it is.
 
 What this does and does not prove: the KEK is derived from the enclave
 seed and the epoch, so the material to re-derive it exists as long as the
@@ -799,12 +987,57 @@ on every instance of the deployment, not by destroying key material; the
 setting is not in the runtime manifest, so a verifier cannot see it on the
 wire. The design's threshold variant would make it a destruction.
 
-A record sealed under a retired epoch **reads as absent**: `GetConsent`
-answers `NOT_FOUND` and the store logs
-`record sealed under a retired epoch: reading it as absent` with the
-epoch. That is what retirement means (the data is erased by derivation
-refusal); a consent that was still in use when its epoch was retired must
-be re-initialized.
+Retirement is **one-way**: an epoch the ledger records as retired is never
+derived again, whatever a later configuration says (`epoch 1 is recorded
+as retired and cannot be reopened`); editing the file back does not
+un-erase. Records still sealed under a retired epoch are erased by
+definition; the re-wrap sweep **deletes** them so they stop occupying the
+namespace, and full scans (`find_by`, the retention janitor) skip any it
+has not reached yet instead of failing. When several instances sweep at
+once, a record another instance already moved to the current epoch counts
+as re-wrapped and one deleted under the sweep counts as done, so the sweep
+still completes and the ledger records it. The sweep only runs while the
+ledger's `rewrapped_through` is below the current epoch, a retirement is
+pending, or `erased_through` lags the highest retired epoch; a deployment
+that has finished all three does not scan its namespaces at boot.
+
+**Recovering a wedged `store_meta` ledger.** The ledger is one record,
+key `envelope` in the `store_meta` namespace, holding `current_epoch`,
+`retired_epochs`, `rewrapped_through`, `erased_through` and one `kek_id`
+per epoch that was ever open. It is the only state that outranks the
+configuration, so a boot refused with `store envelope epoch: …` is
+answered here:
+
+| Boot refusal | What it means | What to do |
+|---|---|---|
+| `configured epoch N is below the recorded epoch M: a rollback` | the config was rolled back, or the store is from a later deployment | set `epoch = M`; only edit the ledger if the store really is the older one |
+| `epoch N is recorded as retired and cannot be reopened` | `epoch`/`retired_epochs` name a retired epoch as open | keep N in `retired_epochs`; its records are erased and will not come back |
+| `epoch N derives a different key than recorded` | this enclave identity is not the one that wrote the store | restore the enclave identity (section 3); do **not** edit the ledger, the records would still be unreadable |
+| `cannot retire epoch N: not below the current epoch M` | `retired_epochs` names the current epoch or a later one | raise `epoch` first, confirm every instance runs it, then retire N |
+| `cannot retire epoch N without a key deriver` | the retirement was asked of a build or profile that does not derive store keys | retire from an instance whose enclave derives them (`tee.store_envelope.enabled`), or drop N from `retired_epochs` |
+| `retiring an epoch needs the epoch ledger (store_meta)` | `retired_epochs` is set but the binary has no `store_meta` namespace | add the namespace (all four servers ship it) and restart |
+| `the epoch ledger changed concurrently; another instance is rotating, retry (gave up after 3 attempts)` | three instances reconciled at once, or one is stuck rotating | restart the instance; if it repeats, restart them one at a time |
+
+Editing the ledger is a last resort and only with every instance stopped:
+read the record, change the one field, write it back, restart one instance
+and check the `Consent store envelope enabled` line before starting the
+rest. Removing an epoch from `retired_epochs` does not un-erase anything
+unless that epoch's key is still derivable and its records were never
+deleted by a sweep.
+
+**A consent that is still in use reads as absent** (`GetConsent` answers
+`NOT_FOUND`; the store logs `record sealed under a retired epoch: reading
+it as absent` with the epoch). The record was written under an epoch that
+has since been retired: a straggler write, made under the old epoch after
+the retiring boot's sweep had passed (the residual above). The
+ciphertext cannot be opened: no instance derives that key, and a sweep
+deletes the row (every boot sweeps until one comes back clean, see
+`erased_through` above). The consent is gone as far as the store is
+concerned; delete it (`DeleteConsent`, which cascades to its snapshots,
+tree states and sync heads even though the record itself reads as absent)
+and have the user re-consent. Do not put the epoch back in the open set to
+"rescue" it: that would reopen an erased epoch for the whole deployment,
+and RFC-0014's erasure guarantee with it.
 
 `DeleteConsent` is the remedy for such a consent, and it is worth running
 before the re-initialization: it answers `NOT_FOUND` too, but only
@@ -817,7 +1050,7 @@ refuses with `ABORTED` while a sync holds one of the accounts (6.5).
 
 ### 6.5 Retention
 
-Consents that can no longer produce data are deleted by a janitor
+Consents that can no longer produce data can be deleted by a janitor
 (`consent.retention`, RFC-0014): `Revoked`, `Expired` and `Error` consents
 `terminal_days` (default 30) after their last update, and consents still
 awaiting authorization `pending_hours` (default 24) after their last
@@ -825,10 +1058,17 @@ update. The pending window restarts when `RecoverConsent` moves a consent
 back into the pending state, so a user re-authorizing an old consent is
 not swept mid-flow. Deletion goes through the same path as
 `DeleteConsent`: the provider is told, and the consent's snapshots, tree
-states and sync heads are erased with the record
+states, sync heads and pending-index entry are erased with the record
 (`Consent sync state erased snapshots=… sync_states=… sync_heads=…`).
-Authorized consents are never touched. `enabled = false` turns the janitor
-off; `DeleteConsent` still cascades.
+Authorized consents are never touched.
+
+The janitor is **off by default** (`enabled = false`): consent-service
+owns the consent lifecycle today, and a BDP that deletes on its own clock
+changes what other services see. Turn it on deliberately, per deployment.
+Zero horizons are refused. The first sweep runs 30–90 s after boot (so the
+store keys are installed and instances do not sweep in lockstep); a consent
+another instance's sweep already deleted is not an error. `DeleteConsent`
+always cascades, janitor or not.
 
 Erasure refuses while a sync holds one of the consent's account leases
 (section 8.1): `DeleteConsent` answers `ABORTED … retry in Ns`, and the
@@ -867,8 +1107,9 @@ host migrations, exactly as for the signing identity.
   compromised. Revoking at the provider invalidates the token wherever a
   copy of it went; deleting removes the record from the store.
 - Keep the TTLs on `snapshots` and `sync_state` (`commitment.retention_days`,
-  default 21). Note the known leak: deleting a consent does not delete its
-  snapshots and tree state; they age out by TTL (design OQ-K5).
+  default 21). They are the backstop, not the deletion path: since
+  RFC-0014 `DeleteConsent` and the retention janitor erase a consent's
+  snapshots, tree states and sync heads with the record (section 6.5).
 - On SNP, guest memory is encrypted by the platform, so the in-memory
   transaction stream and the store key are protected from the host; on the
   local profile they are not.
@@ -1025,12 +1266,14 @@ the same account at once. A client that hits a live lease gets
 ABORTED: a sync of consent … account … is in progress; retry in 118s
 ```
 
-and retries. A sync that ends early — the instance crashed, or the client
-abandoned the stream — leaves its lease behind; it is taken over after
-`commitment.sync_lease_secs` (default 120). While a sync streams, it
-renews the lease page by page, so a slow reader holds its account for the
-whole stream. Distinct accounts never wait for each other, and nothing
-serializes across consents.
+and retries. The lease is **renewed on every page**, so a long initial
+sync holds its account for as long as it runs; a sync that ends early —
+the instance crashed, or the client abandoned the stream — leaves its
+lease behind, and it is taken over `commitment.sync_lease_secs` (default
+120, at least 1) after its last page. A sync whose lease was nevertheless
+taken over learns it at its next page and stops there rather than after
+streaming everything. Distinct accounts never wait for each other, and
+nothing serializes across consents.
 
 A lease whose `expires_at` lies more than **twice** `sync_lease_secs`
 ahead of the reader's clock is treated as stale: no instance grants a
@@ -1087,6 +1330,27 @@ Continuing from an older cursor is still allowed (a client may have lost
 a response); the result is a fork the consumer can see (`Sequence: 9`
 with a previous root that is not its last), not a silent overwrite.
 
+A fresh `load` (no cursor) on an account that already has a sequence is
+the same kind of fork: the tree starts again from genesis (`Prev root`
+all-zero) while the sequence advances. That is the designed signal, not
+failover; to check that a surviving instance continued a stopped one's
+state, use `continue` with the last cursor and `--after`.
+
+**What a `REMOVED` change means.** On the snapshot-diff path (the mock,
+Yapily, Teller) the adapter reports a *mutable* record — one still
+pending — that stops appearing in the provider's fetch as removed; an
+immutable one that leaves the window is dropped silently. A provider's
+continuation window must therefore keep returning pending records until
+they settle, and return them once more when they do, so that settlement
+is a `MODIFIED` change rather than a disappearance. Yapily and Teller
+resume from their cursor's `oldest_mutable_tx`; the mock's window is
+`[cursor, now)` on the initiation date **plus every still-pending record
+and every record settled since the cursor**, and a cancelled record is
+excluded outright, which reads as `REMOVED`. A continuation that lists
+an account's pending records as `REMOVED` and a later full load that
+re-adds them unchanged is this contract being broken on the provider
+side, not a store or proof problem.
+
 ### 8.3 A database restored from backup
 
 If the store is rolled back under a running instance, the next sync of
@@ -1110,7 +1374,7 @@ is the intended signal that a rollback happened.
 ### 8.4 Clones and restored snapshots
 
 Each instance draws a random instance id at boot and rewrites
-`instances/<id>` every `tee.heartbeat_secs` (default 15) with a
+`instance:<id>` in the `instances` namespace every `tee.heartbeat_secs` (default 15) with a
 compare-and-swap on the version it wrote last. Two guests running from
 one snapshot share the id and the expectation; the second one to beat
 loses and quarantines itself:
@@ -1119,14 +1383,28 @@ loses and quarantines itself:
 ERROR instance record written by another holder of this instance id: a clone or a restored snapshot is running; QUARANTINED (restart one of the two)
 ```
 
+A store restored from a backup taken *after* this instance booted shows a
+different message (`instance record is older than this instance last
+wrote it: the store was restored from a backup; QUARANTINED`); a store
+that no longer has the record at all, `instance record gone`.
+
 A quarantined instance refuses syncs with `UNAVAILABLE: instance
-quarantined …`, keeps its identity, and keeps serving its key to peers.
-Only syncs are refused: the consent RPCs (initialize, revoke, extend,
-delete) still run and still mutate consent state, so a quarantined
-instance left in a load balancer keeps changing the deployment's data.
-Stop one of the two (the older one, if you can tell) and restart the
-other; a restart draws a new instance id. `tee.heartbeat_secs = 0`
-disables the check for a single-instance development setup.
+quarantined …`, reports the transaction service `NOT_SERVING` on the gRPC
+health service (so a load balancer stops routing syncs to it), answers
+`503 {"status":"quarantined"}` on the management `/health` (so a
+Kubernetes readiness probe takes the pod out of rotation), keeps its
+identity, and keeps serving its key to peers. Only syncs are refused: the
+consent RPCs (initialize, revoke, extend, delete) still run and still
+mutate consent state, so a quarantined instance left in a load balancer
+keeps changing the deployment's data. Stop one of the two (the older one,
+if you can tell) and restart the other; a restart draws a new instance
+id. `tee.heartbeat_secs = 0` disables the check for a single-instance
+development setup.
+
+A store that is merely **unreachable** does not quarantine anything: the
+heartbeat retries with backoff and the next successful compare-and-swap
+decides — it succeeds (nothing happened) or conflicts (a real clone or
+rollback). A fleet-wide database blip therefore costs nothing.
 
 ### 8.5 What the mechanism relies on
 
@@ -1164,13 +1442,13 @@ disables the check for a single-instance development setup.
 ## 9. Settlement seals (RFC-0015)
 
 A sync's `SyncCommitment` carries one `BatchSeal` per deduplication
-context the sync claimed, once the deduplication committee serves its
-two-step seal. Each seal is one enclave signature over the settlement
-facts:
+context the sync claimed and the committee certified. Each seal is one
+enclave signature over the settlement facts:
 
 ```text
 settle_sig = Ed25519( DST ‖ 0x12 ‖ ctx ‖ seal_id ‖ fs_epoch ‖ fs_group_key ‖ rm_digest
-                      ‖ commitment_root ‖ sequence ‖ currency ‖ units ‖ atto ‖ worldwide_day )
+                      ‖ commitment_root ‖ sequence ‖ currency ‖ units ‖ atto ‖ worldwide_day
+                      ‖ count ‖ f_fold )
 ```
 
 `fs_group_key` is the committee key the enclave verified the committee's
@@ -1182,7 +1460,46 @@ wire: every verifier supplies its own, so a seal by the same enclave key
 booted under another manifest fails. `commitment_root` and `sequence` name
 the committed state the total came from.
 
-### 9.1 What to configure
+`fs_epoch` is the committee's **signing epoch at certification time** — it
+selects the key the certificate is verified under. It is not the epoch of
+the claim pool the batch accumulated in, and nothing you operate reads it
+as one.
+
+### 9.0 What `count` and `f_fold` say about a batch
+
+Every seal states two things about the batch's contents, beside the money:
+
+| Field | What it means to you |
+|---|---|
+| `count` | how many **distinct fingerprints** the sync won under this context. Not the number of transactions delivered: a record delivered twice in one sync is one claim to the deduplication network and one here, and a record another SRA claimed first is not counted at all |
+| `f_fold` | the 32-byte fold of exactly those fingerprints under the same context — the one aggregate anyone can recompute from the records and compare |
+
+They are the two aggregates the fingerprint service checked against the
+claims it finalized for the cursor, and since the v3 handle
+(`"bdp-fs-handle-v3"`) the committee **signs them**. So a certificate is a
+statement about *this* batch and cannot be re-used over a batch of another
+size or another set of fingerprints; a certificate that arrives naming
+different ones is refused as `handle_invalid` and nothing is sealed. The
+enclave signs them into `settle_sig` too, so they are also the enclave's
+statement, not the host's.
+
+What to do with them in practice:
+
+- **Reconciling a settlement with a sync.** `count` is what to compare
+  with the records of that context in the stream (the ones delivered with
+  a fingerprint), not with the transaction count of the commitment, which
+  counts the whole account.
+- **A count lower than the records delivered is normal.** Records another
+  SRA claimed first arrive without a fingerprint and are not part of the
+  batch; so are repeat deliveries of one record.
+- **`f_fold` is for a verifier, not for an eye.** Comparing the first
+  bytes tells you two seals are not the same batch; agreeing on the full
+  value is what the standalone verifier and the service do.
+- **A seal without them is a seal from an older provider.** Nothing
+  current produces one; a verifier refuses it rather than checking it
+  under a guessed message (see §9.3).
+
+### 9.1 Turning sealing on
 
 Nothing about the deduplication committee. There is no committee key, id
 or hash-to-curve tag in the configuration and no pin in the runtime
@@ -1192,7 +1509,8 @@ enclave verifies the handle under exactly those, and the seal discloses
 both. A committee key rotation therefore touches no BDP configuration, no
 manifest digest and no registration.
 
-What the deployment does hold is the organisation's attester credential:
+One setting decides whether this deployment seals at all — the
+organisation's attester credential:
 
 ```hocon
 fingerprint {
@@ -1201,10 +1519,90 @@ fingerprint {
 ```
 
 The file must hold the key of `fingerprint.attester`; a mismatch is a
-startup failure. The boot log prints `batch sealing: waiting for the
-committee to serve seals (RFC-0015)`.
+startup failure. There is no separate flag: the request is authenticated
+by a signature this key makes, so a deployment without the key has
+nothing to send.
 
-### 9.2 What a verifier does
+**The fingerprint service must accept the address.** It holds no public
+keys — it recovers the signer of each proposal and asks whether that
+address is one it accepts — so the deployment's `fingerprint.attester`
+has to appear in the service's `attesters { addresses = [...] }`. Adding
+the key here without adding the address there produces syncs that
+complete with no seal and a `permission denied` reason in the log; it
+costs nothing else, because the records are claimed before a seal is ever
+proposed.
+
+**Restarting the committee on Kubernetes.** The fingerprint service
+refuses to start when its persisted DKG share files are readable beyond
+their owner (`the DKG share file … is readable beyond its owner (mode
+0660)`), and a pod with `securityContext.fsGroup` set gets exactly that:
+kubelet re-applies group read/write to the whole volume on every mount.
+The refusal is correct; keep the deployment from provoking it with
+`fsGroupChangePolicy: OnRootMismatch` next to `fsGroup`, so ownership is
+only rewritten when the volume root does not already match. The first
+committee restart after the initial DKG is where this shows up.
+
+The boot log says which of the two is in force, once, at startup:
+
+```text
+INFO batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=0x9f2c…
+INFO batch sealing: no fingerprint.attester_key_file, so no seal is proposed and syncs
+     complete without a settlement certificate (RFC-0015) attester=9f2c…
+```
+
+### 9.2 What to expect per batch
+
+Every claimed batch of every sync ends in exactly one
+`prover_seals_total{outcome}`:
+
+| `outcome` | What happened |
+|---|---|
+| `sealed` | the committee certified the batch; the `SyncCommitment` carries its `BatchSeal` |
+| `not_served` | no proposal was made (no attester key), or the batch is sealed and the committee could not sign for its epoch — the batch stays sealed on the service and may be certified later, but this sync completes without one. Not an error |
+| `committee_error` | the service refused the proposal or could not be reached; the log carries its reason |
+| `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify — not sealed until conversion exists |
+| `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
+| `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
+
+Two `committee_error` reasons are worth telling apart in the log, because
+the fixes are different:
+
+- `attester rejected: …` — the service did not authenticate the request.
+  Its reason names which: no signer recovered (a producer bug), an
+  address other than the declared one (the key file is not
+  `fingerprint.attester`'s), or an address it does not accept (the
+  address is missing from the service's `attesters`).
+- `the declared count or fold is not this cursor's finalized claims` —
+  the two views of the batch differ. The BDP proposed the fingerprints it
+  was told it won; the service recomputed the fold over the claims it
+  finalized for that cursor and got something else. **This is a
+  disagreement about the batch's contents, not a transient fault**: the
+  same proposal will be refused again, and retrying cannot resolve it.
+  Investigate with the cursor (`context` in the log) on both sides —
+  claims finalized after the page was answered, a page answered by a node
+  that later lost the record, or two deployments claiming under one
+  context. The records themselves are unaffected: they were claimed
+  before the seal was proposed and stay claimed.
+
+A `SealBatch` that times out is not a lost seal. The BDP reads the
+finalized record once (`GetSealedBatch`) and uses the certificate it
+returns, which is byte-identical; it does not propose the batch a second
+time within the call. If the read finds nothing sealed, the outcome is
+`committee_error` and the next sync of that account proposes afresh under
+the same context.
+
+**A re-run of a failed sync is safe by construction.** The seal id is the
+batch's, derived from the context and the account's commitment sequence,
+and both are stable until the batch commits — so the re-run sends the
+identical `(context, seal_id, count, f_fold)` tuple and the service answers
+it idempotently with the certificate it already made. There is nothing to
+tune here and no backoff to configure. The failure mode this rules out is
+the opposite one: a *different* tuple over a cursor already sealed is
+equivocation, the service refuses it, and that batch stays uncertified. If
+you ever see that, the two views of the batch have diverged (see the
+`count or fold` reason above) — it is not something to retry.
+
+### 9.3 What a verifier does
 
 Nothing to configure either. Every seal is verified under the stream's
 enclave key with the committee key **the seal itself discloses**, the
@@ -1213,13 +1611,19 @@ sequence. Each seal prints the key it names and the tag it was used with:
 
 ```text
   Seal #1:        committee key 8f2c1a04… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_ (epoch 7)
+  Seal #1:        2 claimed record(s), fold 4d1b9c07…
   Seals:          2/2 verified under the enclave key ✓
 ```
 
 A seal whose key is not a compressed BLS12-381 G2 point verified no
 handle, so it certifies nothing: it prints
 `committee key is not a compressed BLS12-381 G2 point: …` and counts as a
-failure, `✗`, not as a seal this verifier cannot judge. A stream that
+failure, `✗`, not as a seal this verifier cannot judge. A seal that
+discloses no fold is refused the same way — `seal discloses no f_fold: it
+predates the v3 batch seal (RFC-0015) and its settlement message cannot be
+rebuilt` — because the batch's contents are part of what the enclave
+signed, so there is no message to check such a seal against and guessing
+one would verify bytes nobody certified. A stream that
 disclosed no runtime manifest has no digest to check the signature
 against, so each of its seals reads `no manifest, seal not checked` and
 counts as not verifiable: `1/2 verified under the enclave key ?
@@ -1228,7 +1632,8 @@ verified, `✗` means one failed, and with `--require-production` anything
 but the tick is a rejection.
 
 What this establishes is exactly: *this measured enclave certified this
-total for this context against this committee key*. Whether that key is
+total, over this many distinct fingerprints with this fold, for this
+context against this committee key*. Whether that key is
 the deduplication committee's key for the seal's `fs_epoch` is not a
 question the stream answers, and not one a registry file at each consumer
 could keep current. L2 answers it, against the committee's on-chain epoch
@@ -1236,7 +1641,7 @@ directory, and additionally spends `context` and `seal_id` once and checks
 the posting window; the transaction itself is signed with the attester
 key.
 
-### 9.3 Rotating or retiring a committee key
+### 9.4 Rotating or retiring a committee key
 
 A rotation is the committee's business and reaches the BDP only through
 the seals it signs: the next handle simply comes back under the new key
@@ -1249,12 +1654,15 @@ the key it was made under, and there is no way to invalidate a signature
 the enclave already made. Whether a settlement against a retired key is
 still *accepted* is L2's decision, taken against the epoch directory.
 
-### 9.4 Until the committee serves seals
+### 9.5 A deployment that does not seal
 
-Every sync logs once `the deduplication committee does not serve seals
-yet: syncs complete without a settlement certificate`, and `seals` is
-empty. A batch whose claimed records span currencies is not sealed either
-(`claimed records span currencies; no total`) until conversion exists.
+Without `fingerprint.attester_key_file` every sync logs once `no attester
+key configured: this deployment proposes no batch seals, so syncs
+complete without a settlement certificate`, `seals` is empty and every
+claimed batch counts as `not_served`. Nothing else changes: records are still claimed,
+still delivered with their fingerprints, and a later boot that gains the
+key seals the batches it claims from then on. Seals are not retroactive —
+a batch is sealed by the sync that claimed it, or not at all.
 
 ## 10. What a verifier trusts (RFC-0016)
 
@@ -1278,16 +1686,80 @@ the deployments first and the verifiers last.
   pair outside it (`scheme 'dbc' does not fit jurisdiction 'US'`) or a
   jurisdiction it has no rule for.
 - **Signed releases.** The release workflow signs
-  `attestation-registry-<version>.json` with the devlab release key
+  `attestation-registry-<version>.json` with the release signing key
   (`cli release sign`, seed from the `RELEASE_SIGNING_SEED` secret) over its
   measurements and binaries; labels stay editable. `cli release verify
   --registry <file> --signer <key>` checks a fragment; a fragment whose
   signature does not verify is refused outright, wherever it is passed.
-  List the key under `release_signers` in your policy file and a
-  measurement counts only when a signed fragment carries it, whether it
-  came from a release page or from someone's `cli tee measure --json`.
-  Generate a key with `cli release keygen --out release.seed`; the public
-  key it prints is what verifiers pin, from a channel they trust.
+  List the key under `release_signers` in your policy file, pass the
+  release's file with `--release-fragment`, and a measurement counts only
+  when a signed fragment carries it, whether it came from a release page
+  or from someone's `cli tee measure --json`. A fragment contributes
+  nothing but measurements and binaries: it cannot add a signer, an
+  attester or a pin.
+  Generate a key with `cli release keygen --out release.seed` (it refuses
+  to overwrite an existing file); the public key it prints is what
+  verifiers pin, from a channel they trust.
+- **Custody of the release signing key.** The seed exists in exactly one
+  place in CI: the `RELEASE_SIGNING_SEED` secret of the GitHub
+  **`release` environment**. The release workflow is split so that only
+  one job can read it (`sign-fragment`): that job runs in the environment,
+  holds `contents: read` and nothing else, builds nothing, and passes the
+  signed fragment on as an artifact. A separate job with `contents: write`
+  downloads it, re-verifies it with `cli release verify --signer
+  <RELEASE_SIGNING_PUBLIC_KEY>` and publishes it; it never sees the seed.
+  The workflow's default permission is `contents: read`, and
+  `packages: write` is granted only to the image job.
+
+  The rest is repository settings the workflow cannot enforce; configure
+  them once, and treat them as part of the release:
+
+  - [ ] Environment `release` exists and holds `RELEASE_SIGNING_SEED`.
+  - [ ] It has **required reviewers** (someone other than the person
+        pushing the tag must approve the deployment).
+  - [ ] Its **deployment branches and tags** rule allows `v*` tags only,
+        so no branch build can reach the seed.
+  - [ ] A repository **tag protection / ruleset for `v*`**, so pushing a
+        release tag is not the same right as pushing a commit.
+  - [ ] The repository variable `RELEASE_SIGNING_PUBLIC_KEY` holds the
+        public key (`6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad` for psonet's releases). Both jobs **fail** when it
+        is unset — there is no fallback to verifying a signature against
+        the key that made it — so a wrong seed fails the run instead of
+        shipping a fragment nobody's policy accepts.
+  - [ ] The seed's copy of record is in the organisation's secret store,
+        not on a laptop; `cli release keygen` refuses to overwrite one.
+
+  Without the environment gate, condition 3 is only as strong as anyone's
+  push rights: a `workflow_dispatch` or a throwaway workflow could sign
+  measurements of its choosing.
+- **Rotating the release key.** Planned rotation, no compromise:
+  1. `cli release keygen --out release-2.seed`; publish the new public
+     key on the same channel as the old one.
+  2. Add it to `release_signers` in the verifier registries **next to**
+     the old key (both count during the overlap).
+  3. Replace `RELEASE_SIGNING_SEED` in the `release` environment and
+     re-sign the releases still in use (`cli release sign --registry
+     attestation-registry-<version>.json --key release-2.seed --label
+     "release <version> (key 2)"`); a fragment may carry several
+     signatures, so re-signing does not invalidate the old one.
+  4. Once every verifier has the new key, remove the old one from
+     `release_signers`.
+
+  On **compromise** the order is the opposite: remove the compromised key
+  from `release_signers` first and tell verifiers to do the same, then
+  list every measurement that key signed and that you did not intend to
+  publish under `revoked_measurements` (section 5.1), then rotate as
+  above. A fragment signed by a key nobody lists counts for nothing, and a
+  revoked measurement is refused even in a fragment signed by a key that
+  is still listed.
+- **Withdrawing a release.** A signed fragment cannot be unsigned: it is
+  published, and anyone holding a copy can still hand it to a verifier.
+  Withdrawal is therefore the verifier's, not the release's — list the
+  measurement under `revoked_measurements` in your policy file. The merge
+  removes it from `measurements` whichever document carried it and
+  whichever signer signed it, and the derived policy never accepts it, so
+  a stream from that build is rejected like an unknown one. Keep the entry
+  after the fragment stops being distributed: old copies do not expire.
 - **`upstream_pins`** — set `<provider>.upstream_ca_file` to a PEM bundle
   of the CA certificate(s) the provider's API is served under. The HTTP
   client then trusts **only** those certificates for the upstream (the
@@ -1335,19 +1807,24 @@ puts real digests there.
   ARK that lists revoked ASK and ARK certificates
   (`https://kdsintf.amd.com/vcek/v1/<product>/crl`, DER). Keep it in the
   registry (`amd_crls`, PEM or base64 DER) or pass `--amd-crl <file>`. The
-  CLI verifies the CRL that names the chain's ARK under the ARK's key,
-  consults it for the ASK and ARK serials, and prints `Revocation: CRL by
-  the chain's ARK consulted ✓`, adding `past its next update: refresh it`
-  when the list is stale. The production policy rejects a chain it could
-  not check (`no revocation list for the chain's root was available`),
-  any policy rejects a revoked certificate, and a CRL that names the ARK
-  but does not verify makes the stream fail rather than pass. The list is
-  matched by issuer, so a CRL for another product line — a Milan list
-  handed to a verifier of Genoa reports — names no ARK in the chain, is
-  silently not consulted, and leaves the chain unchecked: under the
+  CLI verifies every CRL that names the chain's ARK under the ARK's key,
+  consults them all for the ASK and ARK serials (a stale list next to a
+  fresh one cannot hide a revocation), and prints `Revocation: CRL by the
+  chain's ARK consulted ✓`, adding `past its next update: refresh it`
+  when no consulted list is current. The production policy rejects a
+  chain it could not check (`no revocation list for the chain's root was
+  available`) and one whose lists are all stale; any policy rejects a
+  revoked certificate; a CRL that names the ARK but does not verify makes
+  the stream fail rather than pass. A PEM file may hold several lists.
+  Lists are matched by issuer, so a CRL for another product line — a
+  Milan list handed to a verifier of Genoa reports — names no ARK in the
+  chain, is not consulted, and leaves the chain unchecked: under the
   production policy that is a refusal (`no revocation list for the
   chain's root was available`), so keep one CRL per product you verify.
-  Refresh the list on the cadence AMD states in `nextUpdate`.
+  Refresh on the cadence AMD states in `nextUpdate`. An instance reads
+  `tee.snp.amd_crl_file` **once, at boot**: a refreshed file reaches the
+  peer path only after a restart, and a list that goes stale while the
+  process runs refuses every joiner until then.
 - **Chip revocation.** The CLI prints the `Chip id:` line; an
   organisation that stops trusting a machine lists it under
   `revoked_chip_ids` and its reports are rejected (`chip … is revoked by
@@ -1382,10 +1859,12 @@ puts real digests there.
   `Local key:`, the P-384 key that signed the document. With
   `local_attestation_keys` empty any key is accepted (the development
   setting, marked as such in the output); with keys listed, a document
-  under any other key is rejected. This makes a local deployment's
-  statement attributable to a party the verifier chose, but not a
-  hardware statement: `--require-production` still rejects the local
-  profile.
+  under any other key is rejected by the policy engine itself
+  (`LocalKeyNotTrusted`), in the CLI, in RA-TLS and in any library
+  consumer. The local profile runs through the same `evaluate` as
+  hardware, with honest flags (debug, migration and SMT all "enabled"),
+  so it is attributable to a party the verifier chose but never a
+  hardware statement: `--require-production` still rejects it.
 
 ## Known gaps to plan around
 
@@ -1409,11 +1888,13 @@ puts real digests there.
 - **First SNP boot on hardware** has not been done; the report, derived-key
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
-- **Seals wait on the committee.** The BDP side of settlement is built
-  (RFC-0015): the enclave verifies the committee's handle under the key
-  and tag delivered with it and signs `settle_sig`. The committee's two-step seal is not served yet, so no
-  stream carries a seal; and a batch whose claimed records span currencies
-  has no total until conversion exists.
+- **Seals need the service to accept the attester.** The BDP side of
+  settlement is built (RFC-0015): a seal is proposed per claimed batch,
+  signed with the organisation's attester key, and the enclave verifies the
+  committee's handle under the key and tag delivered with it before signing
+  `settle_sig`. A deployment whose address the fingerprint service does not
+  accept produces no seals, and neither does a batch whose claimed records
+  span currencies or straddle a committee epoch boundary.
 - **Continuity is deployment-local.** Syncs of one account are serialized
   and a rolled-back or cloned instance quarantines itself (section 8), but
   nothing outside the deployment anchors the heads: a store restored from
@@ -1466,11 +1947,23 @@ tee {
     peer_measurements     = ["8c1e…", "a04f…"]             # who may join; own measurement always allowed;
                                                            # disclosed in the runtime manifest
     join_timeout_secs     = 10                             # per peer
+    join_rounds           = 6                              # rounds over the peer list, with backoff
+    allow_genesis         = false                          # peers configured but none answered: refuse (default)
+                                                           # or start a NEW deployment identity (true, one boot)
+    peer_tcb_floors       { snp = 21, microcode = 209 }    # optional: floors a peer must report
+    amd_crl_file          = "/etc/bdp/amd-milan.crl"       # optional: revocation checked for peers' chains.
+                                                           # The peer policy is the production one, so a list
+                                                           # past its nextUpdate refuses EVERY joiner: refresh
+                                                           # it on AMD's cadence or leave it unset.
+                                                           # A file that is not a CRL fails at startup.
     kds {                                                  # RFC-0013: when the host provisions no certificate table
-      enabled      = true                                  # fetch VCEK → ASK → ARK from AMD's KDS
-      base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy
-      product      = "auto"                                # auto | Milan | Genoa | Turin (set for report version < 3)
+      enabled      = true                                  # fetch VCEK → ASK → ARK from AMD's KDS; verified to
+                                                           # AMD's roots before the enclave starts
+      base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy (https unless
+                                                           # allow_insecure_base_url = true, lab only)
+      product      = "auto"                                # auto | Milan | Genoa | Turin | Venice (set for report version < 3)
       timeout_secs = 10
+      retries      = 4                                     # on 429 / 5xx / connection errors, with backoff
       # allow_insecure_base_url = false                    # permit http:// for a loopback stand-in or proxy; never in production
     }
   }
@@ -1478,7 +1971,7 @@ tee {
 
 consent {
   retention {                                  # RFC-0014: consents that can no longer produce data
-    enabled             = true
+    enabled             = false                # off by default: consent-service owns the lifecycle
     terminal_days       = 30                   # revoked / expired / errored, after their last update
     pending_hours       = 24                   # still awaiting authorization, after the last update
     sweep_interval_secs = 3600
@@ -1492,7 +1985,9 @@ teller {                                       # likewise plaid { … } / yapily
 
 fingerprint {                                  # RFC-0015: no committee is configured — it is
                                                # disclosed with each seal (section 9.1)
-  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential; address must be `attester`
+  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential and the sealing
+                                               # switch; address must be `attester`, and the
+                                               # service must accept it (section 9.1)
 }
 
 commitment {
@@ -1517,16 +2012,30 @@ commitment {
 | Store envelope on | `Consent store envelope enabled (RFC-0010)` with `kek_id` |
 | Store envelope off | `tee.store_envelope.enabled = false: consent records (provider tokens) are written in PLAINTEXT` |
 | Legacy record read | `read a pre-envelope plaintext record; it is re-sealed on its next write` |
-| Envelope epochs | `Consent store envelope enabled (RFC-0010, RFC-0014) … epoch=2 open_epochs=[1, 2] retired_epochs=[] previous_epoch=1 sweeping=true` |
+| Envelope epochs | `Consent store envelope enabled (RFC-0010, RFC-0014) … epoch=2 open_epochs=[1, 2] retired_epochs=[] retiring_epochs=[] previous_epoch=1 sweeping=true` |
 | Re-wrap sweep | `store envelope re-wrap sweep report=RewrapReport { … }`, then `every consent record is sealed under the current epoch; earlier epochs may be retired` |
+| Epoch retired | `epochs retired after re-wrapping the records still sealed under them epochs=[1]` |
+| Retirement deferred (sweep) | `retirement deferred: the sweep left records sealed under these epochs, so they stay open and the next boot tries again epochs=[1]` |
+| Retirement deferred (no key) | `cannot derive the key of the epoch this boot retires; the retirement is deferred to the next boot and nothing is erased epoch=1` |
+| Record the sweep cannot move | `record cannot be re-wrapped namespace=… key=… epoch=… error=…` (defers that epoch's retirement; section 6.4) |
+| Foreign record | `record sealed under a key id this deployment has never derived; leaving it in place`, then `records sealed under a key id this deployment has never derived; they are left in place and hold nothing up foreign=…` |
+| Retired rows swept | `the rows left under the retired epochs are deleted; boots stop sweeping for them epoch=1` |
+| Retired records skipped | `skipped records sealed under a retired epoch (erased; the sweep deletes them) retired=…` (a scan; the sweep deletes them) |
+| Retired record read | `record sealed under a retired epoch: reading it as absent namespace=… key=… epoch=…` (the consent answers `NOT_FOUND`; section 6.4) |
 | Epoch rollback (startup failure) | `configured epoch 1 is below the recorded epoch 2: a rollback; restore tee.store_envelope.epoch` |
 | Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
 | Retired record read | `record sealed under a retired epoch: reading it as absent` with the namespace, key and epoch |
 | Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
-| Batch sealing | `batch sealing: waiting for the committee to serve seals (RFC-0015) attester=…` |
+| Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
+| Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
+| Batch sealing | `batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=…`, or `batch sealing: no fingerprint.attester_key_file, so no seal is proposed … attester=…` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
-| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; until served: `the deduplication committee does not serve seals yet` |
+| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; with no key: `no attester key configured: this deployment proposes no batch seals …`; refused: `batch not sealed … error=committee: …` |
+| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `committee_error` (RFC-0015) |
+| Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
-| Quarantined | `… QUARANTINED …` (clone, lost record, or store unreachable 10 times) |
+| Quarantined (clone) | `instance record written by another holder of this instance id: a clone or a restored snapshot is running; QUARANTINED (restart one of the two)` |
+| Quarantined (store rolled back) | `instance record is older than this instance last wrote it: the store was restored from a backup; QUARANTINED (restart on the restored store)`; a store that lost the record altogether: `instance record gone: the store was rolled back or replaced; QUARANTINED` |
+| Store unreachable | `instance heartbeat write failed; retrying` (a warning): the heartbeat retries with backoff and quarantines nothing; the next successful compare-and-swap decides |
 | Peer refused a joiner | `key distribution: joiner rejected` (member side), `could not obtain the enclave key from peer` (joiner side) |

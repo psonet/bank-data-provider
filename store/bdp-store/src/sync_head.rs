@@ -9,7 +9,19 @@ use bdp_integration::error::DomainError;
 use bdp_kv_store::{CasOutcome, KvStore, Versioned};
 use bdp_sync_commitment::{HeadHandle, Lease, SyncHead, SyncHeadStore};
 
-use crate::{deserialize, kv_to_domain, serialize};
+use crate::{kv_to_domain, versioned};
+
+/// Format tag of a stored `SyncHead` (AR-5).
+const HEAD_MAGIC: &[u8; 4] = b"BDPH";
+const HEAD_VERSION: u8 = 1;
+
+fn serialize(head: &SyncHead) -> Result<Vec<u8>, DomainError> {
+    versioned::serialize(HEAD_MAGIC, HEAD_VERSION, head)
+}
+
+fn deserialize(bytes: &[u8]) -> Result<SyncHead, DomainError> {
+    versioned::deserialize(HEAD_MAGIC, HEAD_VERSION, bytes)
+}
 
 /// Clock skew tolerated on another holder's lease, in multiples of
 /// `lease_secs`.
@@ -21,6 +33,7 @@ use crate::{deserialize, kv_to_domain, serialize};
 const LEASE_SKEW_TOLERANCE_LEASES: i64 = 1;
 
 /// [`SyncHeadStore`] over one KV namespace (`sync_heads`, no TTL).
+#[derive(Debug)]
 pub struct SyncHeadStoreKv<S> {
     store: S,
 }
@@ -154,6 +167,40 @@ impl<S: KvStore> SyncHeadStore for SyncHeadStoreKv<S> {
         }
     }
 
+    async fn renew(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &mut HeadHandle,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<(), DomainError> {
+        let key = Self::key(consent_id, account_id);
+        let mut leased = handle.head.clone();
+        leased.lease = Some(Lease {
+            holder: handle.holder,
+            expires_at: now.saturating_add(lease_secs),
+        });
+        let bytes = serialize(&leased)?;
+        match self
+            .store
+            .put_if_version(&key, Some(handle.version), &bytes)
+            .await
+            .map_err(kv_to_domain)?
+        {
+            CasOutcome::Stored { version } => {
+                handle.version = version;
+                Ok(())
+            }
+            CasOutcome::Conflict { .. } => Err(DomainError::TemporarilyUnavailable {
+                message: format!(
+                    "sync lease of consent {consent_id} account {account_id} was taken over \
+                     while the sync was running; retry the sync"
+                ),
+            }),
+        }
+    }
+
     async fn release(
         &self,
         consent_id: &str,
@@ -260,6 +307,50 @@ mod tests {
         let _live = store.acquire("c", "b", [1; 16], 100, 60).await.unwrap();
         let err = store.acquire("c", "b", [2; 16], 120, 60).await.unwrap_err();
         assert!(matches!(err, DomainError::SyncInProgress { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_renew_moves_expiry_forward_and_bumps_version() {
+        let store = make_store();
+        let mut h = store.acquire("c", "a", [1; 16], 100, 60).await.unwrap();
+        let version_after_acquire = h.version;
+        store.renew("c", "a", &mut h, 130, 60).await.unwrap();
+        assert_ne!(
+            h.version, version_after_acquire,
+            "renew must bump the stored version"
+        );
+        let (current, _) = store.current(b"c:a").await.unwrap();
+        let lease = current.lease.expect("lease still held after renew");
+        assert_eq!(lease.holder, [1; 16]);
+        assert_eq!(
+            lease.expires_at, 190,
+            "renew must move expires_at forward from the renew time, not the acquire time"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_renew_after_takeover_fails_and_does_not_touch_head() {
+        let store = make_store();
+        let mut stale = store.acquire("c", "a", [1; 16], 100, 60).await.unwrap();
+        // The lease expires at 160; a new holder takes it over at 200.
+        let fresh = store.acquire("c", "a", [2; 16], 200, 60).await.unwrap();
+        let (before, _) = store.current(b"c:a").await.unwrap();
+
+        let err = store
+            .renew("c", "a", &mut stale, 210, 60)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::TemporarilyUnavailable { .. }),
+            "{err:?}"
+        );
+
+        let (after, _) = store.current(b"c:a").await.unwrap();
+        assert_eq!(
+            after, before,
+            "a failed renew from the superseded holder must not touch the head"
+        );
+        assert_eq!(after.lease.map(|l| l.holder), Some(fresh.holder));
     }
 
     #[tokio::test]

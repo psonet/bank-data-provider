@@ -9,36 +9,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bdp_core::account::AccountServiceOrchestrator;
-use bdp_core::consent::{ConsentServiceOrchestrator, ConsentStateEraser, RetentionPolicy};
+use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::integration::instance::Quarantine;
-use bdp_core::ConsentStore;
 use bdp_fingerprint::FingerprintClient;
 use bdp_grpc::grpc::health::v1::HealthServer;
 use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
 use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
 use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer;
 use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, HealthRegistry, TransactionGrpcApi};
-use bdp_kv_store::NamespaceConfig;
+use bdp_kv_store::{KvStore, NamespaceConfig};
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_sql::SqlKvStore;
 use bdp_metrics::{start_management_server, Metrics};
-use bdp_store::{
-    store_kek_label, CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring,
-    EnvelopeKvStore, EnvelopeRuntime, EpochPlan, Heartbeat, KvConsentEraser, KvEpochLedger,
-    SnapshotStoreKv, StoreKek, SyncHeadStoreKv,
-};
-use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
-use bdp_sync_commitment::{SyncCommitmentStore, SyncHeadStore};
+use bdp_store::{wire_sealed_stores, EnvelopeConfig, EnvelopeKeyring, SealedStores};
+use bdp_sync_adapter::{TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
-use bdp_sync_prover::manifest::upstream_pins_from_pem;
-use bdp_sync_prover::{
-    AttesterKey, BuildProfile, CommitteeSealSource, EnclaveOperations, NotServedYet,
-    RegistrationSlot, RuntimeManifest, TransactionSyncProver,
-};
-use bdp_sync_prover_local::{build_enclave, install_configured_registration};
+use bdp_sync_prover::{BuildProfile, RuntimeManifest};
+use bdp_sync_prover_local::{boot_tee, upstream_pins};
 use bdp_teller::config::{ConfigRoot, StoreConfig, TellerConfig};
 use bdp_teller::{
     connect_router, webhook_router, TellerClient, TellerConnectHandler, TellerIntegration,
@@ -109,65 +99,65 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
     ]
 }
 
-/// Start the gRPC and HTTP servers with the given store backends.
-#[allow(clippy::too_many_arguments)]
-async fn run_server<CS, SS, SSS, HS>(
+/// Start the gRPC and HTTP servers over the wired stores.
+async fn run_server<S>(
     config: TellerConfig,
-    consent_store: Arc<CS>,
-    snapshot_store: Arc<SS>,
-    sync_state_store: Arc<SSS>,
-    head_store: Arc<HS>,
+    mut stores: SealedStores<S, VerkleTreeState>,
     integration: Arc<TellerIntegration>,
     client: Arc<TellerClient>,
     metrics: Arc<Metrics>,
-    envelope: EnvelopeRuntime,
+    upstream_ca_pem: Option<Vec<u8>>,
     quarantine: Quarantine,
-    eraser: Arc<dyn ConsentStateEraser>,
 ) where
-    CS: ConsentStore<TellerProviderData> + 'static,
-    SS: SnapshotStore + 'static,
-    SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
-    HS: SyncHeadStore + 'static,
+    S: KvStore + Clone + 'static,
 {
+    // RFC-0012: the instance heartbeat quarantines a clone or a restored
+    // instance; the transaction service refuses syncs while it is set.
+    if let Some((heartbeat, every)) = stores.heartbeat.take() {
+        tokio::spawn(heartbeat.run(every));
+    }
+
     // ── Management HTTP server (metrics + health) ─────────────────────────
-    let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
+    let management_handle = start_management_server(&config.management, Arc::clone(&metrics), {
+        let quarantine = quarantine.clone();
+        move || quarantine.is_quarantined()
+    });
 
     let consent_service = Arc::new(
         ConsentServiceOrchestrator::new(
             Arc::clone(&integration),
-            Arc::clone(&consent_store),
+            Arc::clone(&stores.consent_store),
             config.consent.max_confirmation_age_secs,
             Arc::clone(&metrics),
         )
         // RFC-0014: deleting a consent erases its snapshots, tree states and
         // sync heads too.
-        .with_eraser(eraser),
+        .with_eraser(Arc::clone(&stores.eraser)),
     );
     // RFC-0014: consents that can no longer produce data are deleted after
     // their retention, through the same path.
     if config.consent.retention.enabled {
-        let r = &config.consent.retention;
-        tokio::spawn(
-            Arc::clone(&consent_service).run_retention_janitor(RetentionPolicy {
-                terminal_days: r.terminal_days,
-                pending_hours: r.pending_hours,
-                sweep_interval_secs: r.sweep_interval_secs,
-            }),
-        );
+        let retention = config.consent.retention.policy();
+        // AR-2: a horizon that would delete on the first sweep stops the
+        // process here rather than disabling retention at runtime.
+        retention
+            .validate()
+            .expect("Invalid `consent.retention` config (RFC-0014)");
+        tokio::spawn(Arc::clone(&consent_service).run_retention_janitor(retention));
     }
 
     // Composable Path A pipeline: raw batches → snapshot diff → commitment → prover.
     let tracked_integration = Arc::new(TransactionSyncAdapter::new(
         Arc::clone(&integration),
-        snapshot_store,
+        Arc::clone(&stores.snapshot_store),
         Arc::clone(&metrics),
     ));
     let commitment = Arc::new(
         TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
             tracked_integration,
-            sync_state_store,
-            head_store,
-            Duration::from_secs(u64::from(config.commitment.sync_lease_secs)),
+            Arc::clone(&stores.commitment_store),
+            Arc::clone(&stores.head_store),
+            bdp_sync_commitment::lease_from_secs(config.commitment.sync_lease_secs),
             Arc::clone(&metrics),
         ),
     );
@@ -189,7 +179,7 @@ async fn run_server<CS, SS, SSS, HS>(
     }
     let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
         commitment,
-        fingerprint_client,
+        Arc::clone(&fingerprint_client),
         config.fingerprint.attester,
         config.fingerprint.window(),
         Arc::clone(&metrics),
@@ -213,44 +203,8 @@ async fn run_server<CS, SS, SSS, HS>(
     // What the deployment does hold is the organisation's attester
     // credential, which must be the configured attester.
     let fs_committee = [0u8; 32];
-    if let Some(path) = &config.fingerprint.attester_key_file {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("cannot read fingerprint.attester_key_file {path}: {e}"));
-        let seed: [u8; 32] = hex::decode(text.trim())
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .expect("fingerprint.attester_key_file must hold 32 hex bytes");
-        let key = AttesterKey::from_seed(seed)
-            .unwrap_or_else(|e| panic!("fingerprint.attester_key_file: {e}"));
-        assert_eq!(
-            *key.address().as_bytes(),
-            config.fingerprint.attester,
-            "fingerprint.attester_key_file is not the key of fingerprint.attester"
-        );
-        info!(attester = %key.address(), "Attester credential loaded (RFC-0015)");
-    }
-    info!(
-        attester = %hex::encode(config.fingerprint.attester),
-        "batch sealing: waiting for the committee to serve seals (RFC-0015)"
-    );
-
-    let upstream_ca_pem = config
-        .load_upstream_ca_pem()
-        .expect("failed to load teller.upstream_ca_file");
-    let upstream_pins = upstream_ca_pem.as_deref().map_or_else(Vec::new, |pem| {
-        upstream_pins_from_pem(pem).unwrap_or_else(|e| panic!("teller.upstream_ca_file: {e}"))
-    });
-    match upstream_pins.len() {
-        0 => warn!(
-            "no teller.upstream_ca_file configured: the upstream is reached through the platform \
-             root store and the production source policy rejects this stream (RFC-0016)"
-        ),
-        n => info!(
-            pins = n,
-            jurisdiction = %config.jurisdiction,
-            "Upstream CA pinned (RFC-0016)"
-        ),
-    }
+    let upstream_pins = upstream_pins("teller", &config.jurisdiction, upstream_ca_pem.as_deref())
+        .unwrap_or_else(|e| panic!("teller.upstream_ca_file: {e}"));
 
     let runtime_manifest = RuntimeManifest {
         provider: "teller".to_string(),
@@ -272,93 +226,19 @@ async fn run_server<CS, SS, SSS, HS>(
         upstream_pins,
     };
 
-    // `tee.platform` selects the software enclave (sealing-key derived, the
-    // all-zero placeholder refused unless explicitly allowed) or the AMD
-    // SEV-SNP profile (in-guest key, one hardware report). Either way the
-    // enclave takes its one IDENTITY report here, at boot.
-    let built = build_enclave(&config.tee, runtime_manifest)
-        .await
-        .expect("Failed to create enclave from `tee` config");
-    if let Some(server) = built.key_distribution {
-        info!(addr = ?server.local_addr(), "Serving the enclave key to attested peers (RFC-0009)");
-        tokio::spawn(server.run());
-    }
-    let enclave = Arc::new(built.enclave);
-    // RFC-0010 / RFC-0014: the consent store's envelope keys are derived
-    // from the enclave secret, one per epoch, so they exist only where the
-    // enclave key does. Installed here, before the first request; the stores
-    // were built with an empty keyring. Raising `tee.store_envelope.epoch`
-    // rotates: the ledger records it and a re-wrap sweep moves every record.
-    if config.tee.store_envelope.enabled {
-        let se = &config.tee.store_envelope;
-        let derive = |epoch: u32| -> StoreKek {
-            StoreKek::new(
-                enclave
-                    .derive_key(&store_kek_label(epoch))
-                    .expect("Failed to derive the store envelope key from the enclave"),
-            )
-        };
-        let keks: Vec<(u32, StoreKek)> = (1..=se.epoch)
-            .filter(|e| !se.retired_epochs.contains(e))
-            .map(|e| (e, derive(e)))
-            .collect();
-        let activation = envelope
-            .activate(EpochPlan {
-                current: se.epoch,
-                keks,
-                retired: se.retired_epochs.clone(),
-            })
-            .await
-            .expect("Failed to activate the store envelope epoch (tee.store_envelope)");
-        info!(
-            kek_id = %hex::encode(envelope.keyring.kek_id().expect("installed")),
-            epoch = activation.current_epoch,
-            open_epochs = ?activation.open_epochs,
-            retired_epochs = ?activation.retired_epochs,
-            previous_epoch = activation.previous_epoch,
-            sweeping = activation.sweeping,
-            accept_plaintext = se.accept_plaintext,
-            "Consent store envelope enabled (RFC-0010, RFC-0014)",
-        );
-    } else {
-        warn!(
-            "tee.store_envelope.enabled = false: consent records (provider tokens) are \
-             written in PLAINTEXT"
-        );
-    }
-    // The identity request an operator signs with `attester sign` (design
-    // §10.3 step 3): everything the registration must cover.
-    info!(
-        platform = ?enclave.identity_report().platform,
-        enclave_type = %enclave.enclave_type(),
-        enclave_public_key = %hex::encode(enclave.public_key()),
-        measurement = %hex::encode(&enclave.identity_report().measurement),
-        rm_digest = %hex::encode(enclave.rm_digest()),
-        runtime_manifest = ?enclave.runtime_manifest(),
-        "Enclave ready — identity request",
-    );
-
-    // The attester's certification of this enclave key, if the operator has
-    // issued one. A registration that does not certify this exact enclave
-    // stops the process (design threat A7).
-    let registration = RegistrationSlot::empty();
-    match install_configured_registration(&config.tee, enclave.as_ref(), &registration)
-        .expect("Failed to install `tee.deployment_registration_file`")
-    {
-        Some(attester) => info!(%attester, "Deployment registered under attester"),
-        None => warn!(
-            "Deployment is unregistered: no tee.deployment_registration_file; \
-             consumers that require a known operator will reject this stream"
-        ),
-    }
-    let prover = Arc::new(
-        TransactionSyncProver::new(fingerprinter, enclave, Arc::clone(&metrics))
-            .with_registration(registration)
-            .with_seal_source(Arc::new(CommitteeSealSource::new(
-                Arc::new(NotServedYet::new(config.fingerprint.attester)),
-                config.fingerprint.attester,
-            ))),
-    );
+    // RFC-0008/0009/0010/0014/0015: the enclave, its envelope keys, the
+    // identity request, the registration and the seal source, in one place
+    // for every provider binary.
+    let boot = boot_tee(
+        &config.tee,
+        &config.fingerprint,
+        fingerprint_client,
+        runtime_manifest,
+        &stores.envelope,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("TEE boot failed: {e}"));
+    let prover = Arc::new(boot.prover(fingerprinter, Arc::clone(&metrics)));
     let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
         Arc::clone(&consent_service),
         prover,
@@ -371,7 +251,8 @@ async fn run_server<CS, SS, SSS, HS>(
     ));
 
     // ── gRPC API ──────────────────────────────────────────────────────────
-    let transaction_grpc = TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine);
+    let transaction_grpc =
+        TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine.clone());
     let account_grpc = AccountServiceGrpcApi::new(account_service);
     let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
 
@@ -386,7 +267,7 @@ async fn run_server<CS, SS, SSS, HS>(
     let consent_grpc =
         volo_grpc::server::ServiceBuilder::new(ConsentServiceServer::new(consent_grpc)).build();
     let health_grpc = volo_grpc::server::ServiceBuilder::new(HealthServer::new(
-        HealthRegistry::with_provider_services(),
+        HealthRegistry::with_provider_services().with_quarantine(quarantine.clone()),
     ))
     .build();
 
@@ -414,7 +295,7 @@ async fn run_server<CS, SS, SSS, HS>(
         .parse_token_signing_key()
         .expect("invalid teller.token_signing_key");
     let connect_handler = Arc::new(TellerConnectHandler::new(
-        Arc::clone(&consent_store),
+        Arc::clone(&stores.consent_store),
         client,
         config.application_id.clone(),
         config.environment.clone(),
@@ -423,7 +304,7 @@ async fn run_server<CS, SS, SSS, HS>(
         config.consent.default_expiry_secs,
     ));
     let webhook_handler = Arc::new(TellerWebhookHandler::new(
-        consent_store,
+        Arc::clone(&stores.consent_store),
         config.webhook_signing_secret.clone(),
     ));
     let app = connect_router(connect_handler).merge(webhook_router(webhook_handler));
@@ -495,6 +376,7 @@ async fn main() {
 
     info!(
         commitment_retention_days = config.commitment.retention_days,
+        tee_allow_insecure_sealing_key = config.tee.allow_insecure_sealing_key,
         environment = %config.environment,
         "Teller provider configured",
     );
@@ -516,65 +398,22 @@ async fn main() {
         StoreConfig::InMemory => {
             info!("Using in-memory stores (data will not persist across restarts)");
             let backend = InMemoryBackend::open(&store_namespaces(retention));
-            if config.tee.heartbeat_secs > 0 {
-                tokio::spawn(
-                    Heartbeat::new(backend.namespace("instances"), quarantine.clone())
-                        .run(Duration::from_secs(u64::from(config.tee.heartbeat_secs))),
-                );
-            }
-            let records = EnvelopeKvStore::new(
-                backend.namespace("consent_records"),
-                "consent_records",
-                envelope.clone(),
+            let stores = wire_sealed_stores(
+                |name| Ok(backend.namespace(name)),
+                &envelope,
                 envelope_config,
-            );
-            let pending = EnvelopeKvStore::new(
-                backend.namespace("pending_index"),
-                "pending_index",
-                envelope.clone(),
-                envelope_config,
-            );
-            let provider_ref = EnvelopeKvStore::new(
-                backend.namespace("provider_ref_index"),
-                "provider_ref_index",
-                envelope.clone(),
-                envelope_config,
-            );
-            let consent_store = Arc::new(ConsentStoreKv::new(
-                records.clone(),
-                pending.clone(),
-                provider_ref.clone(),
-            ));
-            // RFC-0014: the sealed namespaces to re-wrap on rotation, and the epoch ledger.
-            let envelope_runtime = EnvelopeRuntime::new(envelope.clone())
-                .with_target(Arc::new(records))
-                .with_target(Arc::new(pending))
-                .with_target(Arc::new(provider_ref))
-                .with_ledger(Arc::new(KvEpochLedger::new(
-                    backend.namespace("store_meta"),
-                )));
-            let snapshot_store = Arc::new(SnapshotStoreKv::new(backend.namespace("snapshots")));
-            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
-                backend.namespace("sync_state"),
-            ));
-            let head_store = Arc::new(SyncHeadStoreKv::new(backend.namespace("sync_heads")));
-            let eraser: Arc<dyn ConsentStateEraser> = Arc::new(KvConsentEraser::new(
-                backend.namespace("snapshots"),
-                backend.namespace("sync_state"),
-                backend.namespace("sync_heads"),
-            ));
+                &quarantine,
+                config.tee.heartbeat_secs,
+            )
+            .expect("failed to open the in-memory store namespaces");
             run_server(
                 config,
-                consent_store,
-                snapshot_store,
-                commitment_store,
-                head_store,
+                stores,
                 integration,
                 client,
                 metrics,
-                envelope_runtime,
-                quarantine.clone(),
-                eraser,
+                upstream_ca_pem,
+                quarantine,
             )
             .await;
         }
@@ -592,86 +431,22 @@ async fn main() {
             let backend = SqlKvStore::open(Arc::new(pool), &store_namespaces(retention))
                 .await
                 .expect("failed to initialize SQL store");
-            if config.tee.heartbeat_secs > 0 {
-                tokio::spawn(
-                    Heartbeat::new(
-                        backend.namespace("instances").expect("instances namespace"),
-                        quarantine.clone(),
-                    )
-                    .run(Duration::from_secs(u64::from(config.tee.heartbeat_secs))),
-                );
-            }
-            let records = EnvelopeKvStore::new(
-                backend
-                    .namespace("consent_records")
-                    .expect("invalid namespace"),
-                "consent_records",
-                envelope.clone(),
+            let stores = wire_sealed_stores(
+                |name| backend.namespace(name),
+                &envelope,
                 envelope_config,
-            );
-            let pending = EnvelopeKvStore::new(
-                backend
-                    .namespace("pending_index")
-                    .expect("invalid namespace"),
-                "pending_index",
-                envelope.clone(),
-                envelope_config,
-            );
-            let provider_ref = EnvelopeKvStore::new(
-                backend
-                    .namespace("provider_ref_index")
-                    .expect("invalid namespace"),
-                "provider_ref_index",
-                envelope.clone(),
-                envelope_config,
-            );
-            let consent_store = Arc::new(ConsentStoreKv::new(
-                records.clone(),
-                pending.clone(),
-                provider_ref.clone(),
-            ));
-            // RFC-0014: the sealed namespaces to re-wrap on rotation, and the epoch ledger.
-            let envelope_runtime = EnvelopeRuntime::new(envelope.clone())
-                .with_target(Arc::new(records))
-                .with_target(Arc::new(pending))
-                .with_target(Arc::new(provider_ref))
-                .with_ledger(Arc::new(KvEpochLedger::new(
-                    backend
-                        .namespace("store_meta")
-                        .expect("store_meta namespace"),
-                )));
-            let snapshot_store = Arc::new(SnapshotStoreKv::new(
-                backend.namespace("snapshots").expect("invalid namespace"),
-            ));
-            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
-                backend.namespace("sync_state").expect("invalid namespace"),
-            ));
-            let head_store = Arc::new(SyncHeadStoreKv::new(
-                backend
-                    .namespace("sync_heads")
-                    .expect("sync_heads namespace"),
-            ));
-            let eraser: Arc<dyn ConsentStateEraser> = Arc::new(KvConsentEraser::new(
-                backend.namespace("snapshots").expect("snapshots namespace"),
-                backend
-                    .namespace("sync_state")
-                    .expect("sync_state namespace"),
-                backend
-                    .namespace("sync_heads")
-                    .expect("sync_heads namespace"),
-            ));
+                &quarantine,
+                config.tee.heartbeat_secs,
+            )
+            .expect("failed to open the SQL store namespaces");
             run_server(
                 config,
-                consent_store,
-                snapshot_store,
-                commitment_store,
-                head_store,
+                stores,
                 integration,
                 client,
                 metrics,
-                envelope_runtime,
-                quarantine.clone(),
-                eraser,
+                upstream_ca_pem,
+                quarantine,
             )
             .await;
         }

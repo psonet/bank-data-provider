@@ -25,7 +25,7 @@ Not yet implemented:
 - ✅ Certificate pinning — `<provider>.upstream_ca_file` makes the client trust only that CA bundle and the manifest discloses its digests (`upstream_pins`, RFC-0016); the CA is configured, not embedded
 - ✅ AMD SEV-SNP backend (RFC-0008, RFC-0009, RFC-0013); ⬜ Intel TDX, AWS Nitro
 - ✅ Client-side attestation verification library (`bdp-sync-validator`)
-- ⬜ Reproducible build pipeline — measurements are published and devlab-signed per release (RFC-0013, RFC-0016); the build is not yet reproducible by others
+- ⬜ Reproducible build pipeline — measurements are published and release-signed per release (RFC-0013, RFC-0016); the build is not yet reproducible by others
 
 > **Superseded in part by [RFC-0008](0008-tee-attestation-plane.md)**,
 > which hardens the enclave identity (zero-key refusal), replaces the

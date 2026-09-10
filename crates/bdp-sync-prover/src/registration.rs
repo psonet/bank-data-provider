@@ -51,10 +51,12 @@ use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use k256::elliptic_curve::zeroize::Zeroizing;
 use rand_core::OsRng;
 use sha3::{Digest, Keccak256};
+use zeroize::Zeroize as _;
 
 use crate::attestation::TcbComponent;
 use crate::enclave::EnclaveOperations;
 use crate::identity::{tagged_message, SigningTag};
+use bdp_seal_codec::wire::{push_len_prefixed, push_u32, Reader, WireError};
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -236,7 +238,7 @@ impl RegistrationPayload {
 
     /// Parse canonical bytes; returns the payload and the bytes consumed.
     pub fn from_bytes(bytes: &[u8]) -> Result<(Self, usize), RegistrationError> {
-        let mut r = Reader { bytes, pos: 0 };
+        let mut r = Reader::new(bytes);
         let version = r.u8()?;
         if version != REGISTRATION_VERSION {
             return Err(RegistrationError::Malformed(format!(
@@ -267,7 +269,7 @@ impl RegistrationPayload {
                 rm_digest,
                 attester_public_key,
             },
-            r.pos,
+            r.position(),
         ))
     }
 
@@ -459,6 +461,11 @@ fn verify_recoverable(
 /// speaks for the SRA holds it — it signs deployment registrations here and
 /// the provider's requests to the fingerprint service — so it is a
 /// deployment secret, not an offline-only root.
+///
+/// A registration is only as good as the attestation behind it:
+/// `cli attester sign` verifies the enclave's identity report before
+/// signing, so holding this key does not let a host certify an enclave key
+/// that no measured enclave produced.
 pub struct AttesterKey(SigningKey);
 
 impl fmt::Debug for AttesterKey {
@@ -599,59 +606,16 @@ impl RegistrationSlot {
     }
 }
 
-// ── Byte helpers ─────────────────────────────────────────────────────────
-
-fn push_u32(out: &mut Vec<u8>, n: usize) {
-    let n = u32::try_from(n).expect("registration field count exceeds u32");
-    out.extend_from_slice(&n.to_le_bytes());
-}
-
-fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-    push_u32(out, bytes.len());
-    out.extend_from_slice(bytes);
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Result<&[u8], RegistrationError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| RegistrationError::Malformed("truncated".into()))?;
-        let out = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(out)
-    }
-
-    fn u8(&mut self) -> Result<u8, RegistrationError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> Result<usize, RegistrationError> {
-        let b = self.array::<4>()?;
-        usize::try_from(u32::from_le_bytes(b))
-            .map_err(|_| RegistrationError::Malformed("count".into()))
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], RegistrationError> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.take(N)?);
-        Ok(out)
-    }
-
-    fn len_prefixed(&mut self) -> Result<&[u8], RegistrationError> {
-        let len = self.u32()?;
-        self.take(len)
+impl From<WireError> for RegistrationError {
+    fn from(e: WireError) -> Self {
+        Self::Malformed(e.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
 
     /// The secp256k1 scalar 1 — the canonical known-answer key.
@@ -833,6 +797,44 @@ mod tests {
             .verify_signature()
             .expect("other attester's own signature");
         assert_ne!(forged.attester_address(), Some(key.address()));
+    }
+
+    /// The seed file is the operator's credential: it loads to the same key
+    /// as the seed, and a file that is not one is refused without echoing
+    /// what it held.
+    #[test]
+    fn test_attester_key_from_seed_file() {
+        let dir = std::env::temp_dir().join(format!("bdp-attester-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let seed = [7u8; 32];
+        let good = dir.join("attester.seed");
+        std::fs::write(&good, format!("{}\n", hex::encode(seed))).expect("write");
+        assert_eq!(
+            AttesterKey::from_seed_file(&good).expect("loads").address(),
+            AttesterKey::from_seed(seed).expect("seed").address()
+        );
+
+        let short = dir.join("short.seed");
+        std::fs::write(&short, hex::encode([7u8; 16])).expect("write");
+        let err = AttesterKey::from_seed_file(&short).unwrap_err().to_string();
+        assert!(err.contains("got 16"), "{err}");
+
+        let not_hex = dir.join("not-hex.seed");
+        std::fs::write(&not_hex, "not a seed at all").expect("write");
+        let err = AttesterKey::from_seed_file(&not_hex)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("32-byte hex seed"), "{err}");
+        assert!(
+            !err.contains("not a seed"),
+            "the error echoes the file: {err}"
+        );
+
+        let err = AttesterKey::from_seed_file(dir.join("missing.seed"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing.seed"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

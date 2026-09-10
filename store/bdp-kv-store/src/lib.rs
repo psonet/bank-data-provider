@@ -43,16 +43,6 @@ pub enum CasOutcome {
     Conflict { current: Option<Versioned> },
 }
 
-impl CasOutcome {
-    /// `Some(version)` when the write applied.
-    pub fn stored(&self) -> Option<u64> {
-        match self {
-            Self::Stored { version } => Some(*version),
-            Self::Conflict { .. } => None,
-        }
-    }
-}
-
 /// A single key-value namespace.
 ///
 /// Maps to a column family in RocksDB, a key prefix in Redis,
@@ -99,6 +89,83 @@ pub trait KvStore: Send + Sync {
         expected: Option<u64>,
         value: &[u8],
     ) -> impl Future<Output = Result<CasOutcome, KvError>> + Send;
+
+    /// Replace the value of the record at version `expected` **without
+    /// renewing its creation time**: a rewrite in place, so a row in a TTL
+    /// namespace keeps the deadline it already had. Otherwise exactly
+    /// [`put_if_version`](Self::put_if_version) with `Some(expected)`: the
+    /// version still advances, and a stale or absent record is a
+    /// `Conflict`.
+    ///
+    /// For a re-encoding of what is already stored (the RFC-0014 re-wrap
+    /// sweep), where the record's age must not change because its bytes
+    /// did. The default resets the creation time; every shipped backend
+    /// overrides it.
+    fn rewrite_if_version(
+        &self,
+        key: &[u8],
+        expected: u64,
+        value: &[u8],
+    ) -> impl Future<Output = Result<CasOutcome, KvError>> + Send {
+        async move { self.put_if_version(key, Some(expected), value).await }
+    }
+
+    /// The live keys starting with `prefix`, without their values. The
+    /// default lists everything and filters; backends with a range scan
+    /// override it. Callers that only need to find or delete records use
+    /// this instead of `list_all` so a namespace is never loaded into
+    /// memory for a key match (RFC-0014 erasure).
+    fn list_keys_with_prefix(
+        &self,
+        prefix: &[u8],
+    ) -> impl Future<Output = Result<Vec<Vec<u8>>, KvError>> + Send {
+        async move {
+            Ok(self
+                .list_all()
+                .await?
+                .into_iter()
+                .filter_map(|(k, _)| k.starts_with(prefix).then_some(k))
+                .collect())
+        }
+    }
+}
+
+/// The smallest byte string greater than every string with `prefix`, or
+/// `None` when the prefix is all `0xFF` (then there is no upper bound).
+pub fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.pop() {
+        if last < 0xFF {
+            upper.push(last + 1);
+            return Some(upper);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod prefix_upper_bound_tests {
+    use super::prefix_upper_bound;
+
+    #[test]
+    fn test_prefix_upper_bound_increments_the_last_byte() {
+        assert_eq!(prefix_upper_bound(b"ab"), Some(b"ac".to_vec()));
+    }
+
+    #[test]
+    fn test_prefix_upper_bound_carries_the_increment_over_trailing_0xff_bytes() {
+        assert_eq!(prefix_upper_bound(&[b'a', 0xFF, 0xFF]), Some(vec![b'b']));
+    }
+
+    #[test]
+    fn test_prefix_upper_bound_all_0xff_bytes_has_no_upper_bound() {
+        assert_eq!(prefix_upper_bound(&[0xFF, 0xFF, 0xFF]), None);
+    }
+
+    #[test]
+    fn test_prefix_upper_bound_empty_prefix_has_no_upper_bound() {
+        assert_eq!(prefix_upper_bound(&[]), None);
+    }
 }
 
 /// Configuration for a namespace within a KV backend.
@@ -181,6 +248,79 @@ pub mod test_utils {
         assert!(entries.is_empty());
     }
 
+    /// Contract for `list_keys_with_prefix`: exact-match and sibling
+    /// prefixes, the all-`0xFF` prefix (no upper bound in
+    /// `prefix_upper_bound`), and TTL-expired rows.
+    ///
+    /// The store passed in must have a TTL configured of at least one
+    /// second (SQL backends only track TTL at whole-second granularity),
+    /// since the last case sleeps past it and expects the row gone.
+    pub async fn test_list_keys_with_prefix(store: &impl KvStore) {
+        // Sibling prefixes: "ab" is a strict prefix of "abc" — "ab" must
+        // return both keys, "abc" only the longer one.
+        store.put(b"ab", b"1").await.unwrap();
+        store.put(b"abc", b"2").await.unwrap();
+        store.put(b"unrelated", b"3").await.unwrap();
+
+        let mut ab = store.list_keys_with_prefix(b"ab").await.unwrap();
+        ab.sort();
+        assert_eq!(
+            ab,
+            vec![b"ab".to_vec(), b"abc".to_vec()],
+            "the shorter prefix must return every key that extends it"
+        );
+
+        let abc = store.list_keys_with_prefix(b"abc").await.unwrap();
+        assert_eq!(
+            abc,
+            vec![b"abc".to_vec()],
+            "the longer prefix must exclude the shorter sibling key"
+        );
+
+        // A prefix of all 0xFF bytes has no upper bound: a range-scan
+        // backend must fall back to an open-ended `key >= prefix` scan
+        // rather than miss every match.
+        let ff_prefix = vec![0xFF, 0xFF];
+        let mut ff_extended = ff_prefix.clone();
+        ff_extended.push(0x00);
+        let non_matching = vec![0xFE, 0xFF];
+        store.put(&ff_prefix, b"ff-exact").await.unwrap();
+        store.put(&ff_extended, b"ff-extended").await.unwrap();
+        store.put(&non_matching, b"not-ff-prefixed").await.unwrap();
+
+        let mut ff_matches = store.list_keys_with_prefix(&ff_prefix).await.unwrap();
+        ff_matches.sort();
+        assert_eq!(
+            ff_matches,
+            vec![ff_prefix.clone(), ff_extended.clone()],
+            "an all-0xFF prefix must still match every key it prefixes"
+        );
+        assert!(
+            !ff_matches.contains(&non_matching),
+            "a key sharing only a shorter prefix must not match"
+        );
+
+        // Expired rows are excluded, the same as `list_all`.
+        store.put(b"expiring-key", b"soon-gone").await.unwrap();
+        assert!(
+            !store
+                .list_keys_with_prefix(b"expiring-key")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the row must be visible before it expires"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(
+            store
+                .list_keys_with_prefix(b"expiring-key")
+                .await
+                .unwrap()
+                .is_empty(),
+            "an expired row must not be returned by list_keys_with_prefix"
+        );
+    }
+
     // ── CAS (RFC-0012) ─────────────────────────────────────────────────
 
     pub async fn test_cas_insert_only_when_absent(store: &impl KvStore) {
@@ -233,6 +373,72 @@ pub mod test_utils {
             })
         );
         assert_eq!(store.get_versioned(b"missing").await.unwrap(), None);
+    }
+
+    /// `rewrite_if_version` behaves as `put_if_version` on versions.
+    pub async fn test_rewrite_if_version_requires_current_version(store: &impl KvStore) {
+        assert_eq!(
+            store.rewrite_if_version(b"k", 1, b"v").await.unwrap(),
+            CasOutcome::Conflict { current: None }
+        );
+        store.put_if_version(b"k", None, b"v1").await.unwrap();
+        assert_eq!(
+            store.rewrite_if_version(b"k", 1, b"v2").await.unwrap(),
+            CasOutcome::Stored { version: 2 }
+        );
+        assert_eq!(
+            store.rewrite_if_version(b"k", 1, b"v3").await.unwrap(),
+            CasOutcome::Conflict {
+                current: Some(Versioned {
+                    value: b"v2".to_vec(),
+                    version: 2
+                })
+            }
+        );
+        assert_eq!(
+            store.get_versioned(b"k").await.unwrap(),
+            Some(Versioned {
+                value: b"v2".to_vec(),
+                version: 2
+            })
+        );
+    }
+
+    /// On a namespace configured with `ttl`: a rewrite keeps the record's
+    /// deadline where a conditional put renews it.
+    pub async fn test_rewrite_if_version_keeps_the_deadline(store: &impl KvStore, ttl: Duration) {
+        store
+            .put_if_version(b"rewritten", None, b"v1")
+            .await
+            .unwrap();
+        store.put_if_version(b"renewed", None, b"v1").await.unwrap();
+        tokio::time::sleep(ttl / 2).await;
+        assert_eq!(
+            store
+                .rewrite_if_version(b"rewritten", 1, b"v2")
+                .await
+                .unwrap(),
+            CasOutcome::Stored { version: 2 }
+        );
+        assert_eq!(
+            store
+                .put_if_version(b"renewed", Some(1), b"v2")
+                .await
+                .unwrap(),
+            CasOutcome::Stored { version: 2 }
+        );
+        // Past the original deadline, short of the renewed one.
+        tokio::time::sleep(ttl / 2 + ttl / 4).await;
+        assert_eq!(
+            store.get(b"rewritten").await.unwrap(),
+            None,
+            "a rewrite must not extend the record's life"
+        );
+        assert_eq!(
+            store.get(b"renewed").await.unwrap(),
+            Some(b"v2".to_vec()),
+            "a conditional put renews the deadline"
+        );
     }
 
     pub async fn test_plain_put_bumps_version(store: &impl KvStore) {

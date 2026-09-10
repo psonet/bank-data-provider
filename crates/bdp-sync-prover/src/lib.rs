@@ -27,9 +27,8 @@
 //! - [`enclave`] — `EnclaveOperations` trait and `EnclaveError`.
 //! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`,
 //!   and the `ProvedChange` seam that lets a stage sit under the prover).
-//! - [`prover`] — `TransactionSyncProver` pipeline stage.
-//! - [`verification`] — `EnclaveVerifier` trait and
-//!   `EnclaveVerifierRegistry` for multi-enclave attestation dispatch.
+//! - [`prover`] — `TransactionSyncProver` pipeline stage. Verification
+//!   lives in `bdp-sync-validator`, the one verifier library.
 //!
 //! The local development enclave (`LocalEnclave`) lives in the separate
 //! `bdp-sync-prover-local` crate to keep heavy crypto dependencies
@@ -37,18 +36,22 @@
 
 pub mod attestation;
 pub mod enclave;
+pub mod fold;
 pub mod identity;
 pub mod manifest;
 pub mod prover;
 pub mod registration;
 pub mod seal;
 pub mod signing;
-pub mod verification;
+
+/// The wire cursor every canonical encoding is written and read with
+/// (shared with every verifier through `bdp-seal-codec`).
+pub use bdp_seal_codec::wire;
 
 // Re-export the main types at crate root.
 pub use attestation::{
-    AttestationReport, AttestedBatchCommitment, BatchSeal, EnclaveType, PolicyFlags, TcbComponent,
-    TeePlatform,
+    AttestationReport, AttestedBatchCommitment, BatchSeal, EnclaveType, IdentityRequest,
+    PolicyFlags, TcbComponent, TeePlatform,
 };
 pub use enclave::{EnclaveError, EnclaveOperations};
 pub use identity::{
@@ -65,7 +68,4 @@ pub use seal::{
     seal_id, tally_claimed, verify_handle, ClaimedBatch, CommitteeHandle, CommitteeSealSource,
     CommitteeSealer, NotServedYet, SealError, SealRequest,
 };
-pub use signing::{ProvedChange, SignedChange};
-pub use verification::{
-    EnclaveVerificationError, EnclaveVerificationPolicy, EnclaveVerifier, EnclaveVerifierRegistry,
-};
+pub use signing::{Claim, ClaimedRecord, ProvedChange, SignedChange};

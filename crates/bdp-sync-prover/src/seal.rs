@@ -2,43 +2,56 @@
 //!
 //! A sealed batch needs three things the enclave establishes before it
 //! signs `settle_sig`: the deduplication committee's **handle** over the
-//! batch, verified here against the committee key for the handle's epoch;
-//! the **certified total**, the sum of the records this sync claimed, in one
-//! currency; and a **seal id** distinct per attempt. The id is not a
-//! secret — it is derived from the context and the account's commitment
-//! sequence, both of which whoever holds the stream can compute — what
-//! binds it is the committee's signature over it and the enclave's over the
-//! seal.
+//! batch, verified here against the committee key the handle carries; the
+//! **certified total**, the sum of the records this sync claimed, in one
+//! currency; and a **seal id** for the batch. The id is not a secret — it is
+//! derived from the context and the account's commitment sequence, both of
+//! which whoever holds the stream can compute — what binds it is the
+//! committee's signature over it and the enclave's over the seal.
 //!
 //! **The BDP holds no committee configuration**: no group key, no committee
 //! id, no hash-to-curve tag, no pin. The fingerprint service returns, with
 //! every seal it signs, the group key it signed under and the tag the
 //! signature verifies under; the enclave verifies the handle under exactly
-//! those two values and discloses both on the wire, bound into
-//! `settle_sig`, so a verifier re-checks the enclave signature under the
-//! same key. Whether that key is the committee's real key is L2's question,
+//! those two values and discloses both on the wire — the key bound into
+//! `settle_sig`, the tag beside it — so a verifier re-checks the enclave
+//! signature under the same key. Whether that key is the committee's real key is L2's question,
 //! answered against the committee's on-chain epoch directory — not the
 //! BDP's, and not a consumer's registry file.
 //!
-//! The committee's two-step seal is not served yet; [`NotServedYet`] is the
-//! production sealer until it is, and [`CommitteeSealSource`] is what will
-//! consume it. The handle format is what this crate will accept:
+//! [`CommitteeSealSource`] consumes the committee's two-step seal through a
+//! [`CommitteeSealer`]; the production one lives in `bdp-sync-fingerprint`,
+//! which holds the client and the attester key a proposal needs.
+//! [`NotServedYet`] is what a deployment without that key installs: it can
+//! sign no proposal, so it sends none. The handle format this crate accepts:
 //!
 //! ```text
-//! handle_message = "bdp-fs-handle-v1" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+//! handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+//!                                     ‖ u64le(count) ‖ f_fold(32)
+//!                                     ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+//! lp(x)            = u32le(len x) ‖ x
 //! handle.signature = BLS12-381 threshold signature over handle_message (G1, 48 bytes compressed)
 //! handle.group_key = the key the committee signed under (G2, 96 bytes compressed)
 //! handle.dst       = the RFC 9380 domain separation tag the signature verifies under
 //! verify:  e(signature, G2) == e(H2C(handle_message, dst), group_key)
 //! ```
+//!
+//! **The certificate commits to the batch's contents** (v3, RFC-0015):
+//! `count` and `f_fold` are the two statements about the batch this side
+//! sent and the service checked against its own finalized claims, and the
+//! committee now signs them, so a certificate cannot be moved onto a batch
+//! of another size or another set of fingerprints. The epoch and the day
+//! are in the message for the same reason: the enclave certifies a day the
+//! committee stated rather than one the host put in the response, and a
+//! handle cannot be replayed under another epoch's key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use ark_bls12_381::{Bls12_381, Fq, G1Affine, G1Projective, G2Affine};
+use ark_bls12_381::{Bls12_381, G1Affine, G1Projective, G2Affine};
 use ark_ec::hashing::curve_maps::wb::WBMap;
 use ark_ec::hashing::map_to_curve_hasher::MapToCurveBasedHasher;
 use ark_ec::hashing::HashToCurve;
@@ -46,13 +59,14 @@ use ark_ec::pairing::Pairing;
 use ark_ec::AffineRepr;
 use ark_ff::field_hashers::DefaultFieldHasher;
 use ark_serialize::CanonicalDeserialize;
+use bdp_seal_codec::group_key::decode_group_key;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
+use crate::fold::FoldAccumulator;
 use crate::prover::{SealInput, SealSource};
+use crate::signing::Claim;
 
-/// Domain of the handle message.
-pub const HANDLE_DOMAIN: &[u8] = b"bdp-fs-handle-v1";
 /// Domain of the seal id derivation.
 const SEAL_ID_DOMAIN: &[u8] = b"bdp-seal-id-v1";
 
@@ -66,6 +80,10 @@ pub enum SealError {
     Committee(String),
     /// The batch spans currencies; no total until they are converted.
     MixedCurrencies,
+    /// A record's amount is malformed (`atto` not below 10^18) or the
+    /// batch total does not fit a u64; the enclave signs no total it did
+    /// not compute exactly.
+    InvalidAmount(String),
 }
 
 impl fmt::Display for SealError {
@@ -74,14 +92,27 @@ impl fmt::Display for SealError {
             Self::HandleInvalid(why) => write!(f, "committee handle does not verify: {why}"),
             Self::Committee(why) => write!(f, "committee: {why}"),
             Self::MixedCurrencies => f.write_str("claimed records span currencies; no total"),
+            Self::InvalidAmount(why) => write!(f, "amount: {why}"),
         }
     }
 }
 
 impl std::error::Error for SealError {}
 
-/// `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`: distinct per attempt
-/// of a batch.
+/// `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`: the id of a batch,
+/// not of an attempt at one.
+///
+/// **This is what makes a retry safe.** Both inputs are stable until the
+/// batch commits — the context is derived from the previous cursor and
+/// `sequence` is the account's commitment sequence, which advances only
+/// when the batch commits (RFC-0012) — so a sync that fails and is run
+/// again re-derives the identical `(ctx, seal_id, count, f_fold)` tuple and
+/// the service answers it idempotently, with the certificate it already
+/// made. A *different* tuple over a cursor already sealed is not a retry
+/// but equivocation: the service refuses it, and that batch completes
+/// uncertified. Nothing here retries on its own; see
+/// [`CommitteeSealer`]'s contract for the one recovery read a timeout is
+/// allowed.
 ///
 /// Both inputs are known outside the enclave — the context is rederivable
 /// and `sequence` is on the wire in the commitment — so the id is not a
@@ -95,20 +126,10 @@ pub fn seal_id(ctx: &[u8; 32], sequence: u64) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The bytes the committee signs for a handle.
-pub fn handle_message(attester: &[u8; 20], ctx: &[u8; 32], seal_id: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HANDLE_DOMAIN.len() + 20 + 32 + 4 + seal_id.len());
-    out.extend_from_slice(HANDLE_DOMAIN);
-    out.extend_from_slice(attester);
-    out.extend_from_slice(ctx);
-    out.extend_from_slice(
-        &u32::try_from(seal_id.len())
-            .expect("length fits")
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(seal_id);
-    out
-}
+/// The bytes the committee signs for a handle (v3, RFC-0015), and their
+/// domain: the layout lives in `bdp-seal-codec`, where a verifier that
+/// holds the committee's signature rebuilds it from.
+pub use bdp_seal_codec::handle::{handle_message, HANDLE_DOMAIN};
 
 /// The committee's answer to a seal proposal, as the fingerprint service
 /// delivers it.
@@ -124,7 +145,15 @@ pub struct CommitteeHandle {
     pub attester: [u8; 20],
     pub ctx: [u8; 32],
     pub seal_id: Vec<u8>,
-    /// The committee signing epoch that produced `signature`.
+    /// The distinct fingerprints the batch claimed, as the proposal stated
+    /// them: the certificate commits to the batch's contents (v3), so this
+    /// is a signed field and not an echo the enclave has to trust.
+    pub count: u64,
+    /// The fold of those fingerprints under `ctx`, likewise signed.
+    pub f_fold: [u8; 32],
+    /// The committee signing epoch that certified the batch — the epoch of
+    /// the key `signature` was made under, not the epoch of the claim pool
+    /// the batch was accumulated in.
     pub fs_epoch: u32,
     /// The key `signature` was made under: BLS12-381 G2, compressed
     /// (96 bytes).
@@ -162,8 +191,9 @@ fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
 /// Both are the handle's own (see [`CommitteeHandle`]): this deployment
 /// pins no committee, so what is checked here is that the signature is the
 /// one the named key makes over this handle. The key and tag then travel on
-/// the wire with the seal and are bound into `settle_sig`, so the statement
-/// a verifier reads is "the enclave verified this handle under *this* key",
+/// the wire with the seal, the key bound into `settle_sig` and the tag
+/// beside it (unsigned: it says how the handle was checked, not what the
+/// enclave certified), so the statement a verifier reads is "the enclave verified this handle under *this* key",
 /// and the key's legitimacy is settled against the committee's epoch
 /// directory at L2.
 ///
@@ -192,14 +222,27 @@ pub fn verify_handle(handle: &CommitteeHandle) -> Result<(), SealError> {
             "handle DST is not ASCII; no committee publishes such a tag".into(),
         ));
     }
-    let pk = G2Affine::deserialize_compressed(handle.group_key.as_slice())
-        .map_err(|e| SealError::HandleInvalid(format!("group key: {e}")))?;
+    let pk = decode_group_key(&handle.group_key).map_err(SealError::HandleInvalid)?;
+    if handle.signature.len() != 48 {
+        return Err(SealError::HandleInvalid(format!(
+            "signature is {} bytes, a compressed G1 point is 48",
+            handle.signature.len()
+        )));
+    }
     let sig = G1Affine::deserialize_compressed(handle.signature.as_slice())
         .map_err(|e| SealError::HandleInvalid(format!("signature: {e}")))?;
-    if sig.is_zero() || pk.is_zero() {
+    if sig.is_zero() {
         return Err(SealError::HandleInvalid("identity element".into()));
     }
-    let msg = handle_message(&handle.attester, &handle.ctx, &handle.seal_id);
+    let msg = handle_message(
+        &handle.attester,
+        &handle.ctx,
+        &handle.seal_id,
+        handle.count,
+        &handle.f_fold,
+        handle.fs_epoch,
+        handle.worldwide_day,
+    );
     let h = hash_to_g1(&msg, &handle.dst)?;
     // e(sig, G2) == e(H(msg), pk)
     let lhs = Bls12_381::pairing(sig, G2Affine::generator());
@@ -214,13 +257,22 @@ pub fn verify_handle(handle: &CommitteeHandle) -> Result<(), SealError> {
 }
 
 /// What the enclave asks the committee to seal.
+///
+/// `count` and `f_fold` are the two statements about the batch's contents the
+/// service can check against the claims it finalized for `ctx`, and both range
+/// over the same set: the **distinct fingerprints** this sync won. They are
+/// also, with the context and the attempt, the whole of what the attester
+/// signs, so a request altered in flight authenticates as nobody.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealRequest {
     pub attester: [u8; 20],
     pub ctx: [u8; 32],
     pub seal_id: [u8; 32],
-    /// Records this sync claimed under `ctx`.
+    /// Distinct fingerprints this sync claimed under `ctx`.
     pub count: u64,
+    /// The fold of those fingerprints under `ctx` (RFC-0015, see
+    /// [`crate::fold`]).
+    pub f_fold: [u8; 32],
 }
 
 /// The committee's two-step seal, as the enclave consumes it.
@@ -241,9 +293,15 @@ pub trait CommitteeSealer: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>;
 }
 
-/// The production sealer until the committee serves its two-step seal:
-/// holds the organisation's attester address (the identity whose key will
-/// sign proposals), seals nothing, and says so once.
+/// The sealer of a deployment that holds no attester key: it can sign no
+/// proposal, so it sends none, seals nothing, and says so once.
+///
+/// A seal request is authenticated by a signature the organisation's
+/// attester key makes over it, and this deployment has no such key
+/// (`fingerprint.attester_key_file` is unset). It still holds the attester
+/// *address*, so a request for another attester is a bug worth naming
+/// rather than a silent no-op.
+#[derive(Debug)]
 pub struct NotServedYet {
     attester: [u8; 20],
     logged: std::sync::atomic::AtomicBool,
@@ -271,8 +329,8 @@ impl CommitteeSealer for NotServedYet {
             }
             if !self.logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 info!(
-                    "the deduplication committee does not serve seals yet: syncs complete \
-                     without a settlement certificate"
+                    "no attester key configured: this deployment proposes no batch seals, \
+                     so syncs complete without a settlement certificate"
                 );
             }
             Ok(None)
@@ -291,14 +349,23 @@ impl CommitteeSealer for NotServedYet {
 pub struct ClaimedBatch {
     /// The deduplication context the records were claimed under.
     pub ctx: [u8; 32],
-    /// How many records this sync claimed under `ctx`.
+    /// How many **distinct fingerprints** this sync claimed under `ctx`. Two
+    /// deliveries of one record are one claim to the deduplication network
+    /// and one here.
     pub count: u64,
+    /// The fold of those fingerprints under `ctx`: what the committee
+    /// recomputes from its own finalized claims to decide whether this batch
+    /// is the batch it holds (see [`crate::fold`]).
+    pub f_fold: [u8; 32],
     /// ISO 4217 numeric code, or `None` when the records span currencies.
     pub currency: Option<u16>,
     /// Whole units of the batch total.
     pub units: u64,
     /// The total's fraction, in units of 10^-18.
     pub atto: u64,
+    /// Why the batch cannot be totalled exactly (a malformed amount, an
+    /// overflow); such a batch is never sealed.
+    pub invalid: Option<String>,
 }
 
 /// [`SealSource`] over the committee: derives the seal id, proposes,
@@ -308,6 +375,14 @@ pub struct ClaimedBatch {
 pub struct CommitteeSealSource {
     sealer: Arc<dyn CommitteeSealer>,
     attester: [u8; 20],
+}
+
+impl std::fmt::Debug for CommitteeSealSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitteeSealSource")
+            .field("attester", &hex::encode(self.attester))
+            .finish_non_exhaustive()
+    }
 }
 
 impl CommitteeSealSource {
@@ -324,6 +399,11 @@ impl CommitteeSealSource {
         batch: &ClaimedBatch,
         sequence: u64,
     ) -> Result<Option<SealInput>, SealError> {
+        // The enclave certifies a total only over records whose amounts it
+        // could add exactly.
+        if let Some(reason) = &batch.invalid {
+            return Err(SealError::InvalidAmount(reason.clone()));
+        }
         let Some(currency) = batch.currency else {
             return Err(SealError::MixedCurrencies);
         };
@@ -333,6 +413,7 @@ impl CommitteeSealSource {
             ctx: batch.ctx,
             seal_id: id,
             count: batch.count,
+            f_fold: batch.f_fold,
         };
         let Some(handle) = self.sealer.seal(&request).await? else {
             return Ok(None);
@@ -342,10 +423,22 @@ impl CommitteeSealSource {
                 "handle is for another attester, context or attempt".into(),
             ));
         }
+        // The certificate commits to the batch's contents, so a handle over
+        // another count or fold is a certificate for another batch — caught
+        // here by name rather than as a pairing failure, and never signed
+        // into a seal that would disclose numbers the committee did not
+        // certify.
+        if handle.count != batch.count || handle.f_fold != batch.f_fold {
+            return Err(SealError::HandleInvalid(
+                "handle certifies another count or fold than this batch".into(),
+            ));
+        }
         verify_handle(&handle)?;
         Ok(Some(SealInput {
             context: batch.ctx,
             seal_id: id.to_vec(),
+            count: batch.count,
+            f_fold: batch.f_fold,
             fs_epoch: handle.fs_epoch,
             fs_group_key: handle.group_key,
             handle_dst: handle.dst,
@@ -362,59 +455,129 @@ impl SealSource for CommitteeSealSource {
         &'a self,
         claimed: &'a [ClaimedBatch],
         sequence: u64,
-    ) -> Pin<Box<dyn Future<Output = Vec<SealInput>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Vec<SealAttempt>> + Send + 'a>> {
         Box::pin(async move {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(claimed.len());
             for batch in claimed {
-                match self.seal_one(batch, sequence).await {
-                    Ok(Some(input)) => out.push(input),
-                    Ok(None) => {}
-                    Err(e) => warn!(
-                        ctx = %hex_short(&batch.ctx),
+                let result = self.seal_one(batch, sequence).await;
+                if let Err(e) = &result {
+                    warn!(
+                        ctx = %hex::encode(&batch.ctx[..8]),
                         count = batch.count,
                         error = %e,
                         "batch not sealed"
-                    ),
+                    );
                 }
+                out.push(SealAttempt {
+                    ctx: batch.ctx,
+                    result,
+                });
             }
             out
         })
     }
 }
 
-fn hex_short(bytes: &[u8]) -> String {
-    bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
+/// One claimed batch's seal outcome: the facts to sign, nothing (no
+/// proposal was made, or the committee could not certify the batch), or why
+/// not.
+#[derive(Debug)]
+pub struct SealAttempt {
+    pub ctx: [u8; 32],
+    pub result: Result<Option<SealInput>, SealError>,
+}
+
+impl SealAttempt {
+    /// A label for the `prover_seals` metric.
+    pub fn outcome(&self) -> &'static str {
+        match &self.result {
+            Ok(Some(_)) => "sealed",
+            Ok(None) => "not_served",
+            Err(SealError::MixedCurrencies) => "mixed_currencies",
+            Err(SealError::InvalidAmount(_)) => "invalid_amount",
+            Err(SealError::HandleInvalid(_)) => "handle_invalid",
+            Err(SealError::Committee(_)) => "committee_error",
+        }
+    }
 }
 
 /// Tally claimed records into one [`ClaimedBatch`] per context.
-pub fn tally_claimed(
-    records: impl IntoIterator<Item = ([u8; 32], u16, u64, u64)>,
-) -> Vec<ClaimedBatch> {
+///
+/// **Deduplicated by fingerprint within a context**, because that is what the
+/// committee's pool counts: a record delivered twice in one sync — the same
+/// fingerprint re-claimed under the same context — is one claim there
+/// (`Idempotent`), and a batch that counted it twice, folded it twice or
+/// totalled it twice would state a batch the service does not hold and be
+/// refused. So the second sighting contributes nothing at all, amount
+/// included: the sync won one record, and the seal certifies what it won.
+pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBatch> {
     const ATTO: u64 = 1_000_000_000_000_000_000;
-    let mut by_ctx: BTreeMap<[u8; 32], ClaimedBatch> = BTreeMap::new();
-    for (ctx, currency, units, atto) in records {
-        let entry = by_ctx.entry(ctx).or_insert(ClaimedBatch {
-            ctx,
-            count: 0,
-            currency: Some(currency),
-            units: 0,
-            atto: 0,
+    let mut by_ctx: BTreeMap<[u8; 32], (ClaimedBatch, FoldAccumulator, BTreeSet<[u8; 32]>)> =
+        BTreeMap::new();
+    for Claim {
+        ctx,
+        fingerprint,
+        currency,
+        units,
+        atto,
+    } in records
+    {
+        let (entry, fold, seen) = by_ctx.entry(ctx).or_insert_with(|| {
+            (
+                ClaimedBatch {
+                    ctx,
+                    count: 0,
+                    f_fold: FoldAccumulator::new().root_bytes(),
+                    currency: Some(currency),
+                    units: 0,
+                    atto: 0,
+                    invalid: None,
+                },
+                FoldAccumulator::new(),
+                BTreeSet::new(),
+            )
         });
+        if !seen.insert(fingerprint) {
+            continue;
+        }
         entry.count += 1;
+        fold.add(&fingerprint, &ctx);
+        entry.f_fold = fold.root_bytes();
         if entry.currency != Some(currency) {
             entry.currency = None;
         }
-        let atto_sum = entry.atto + atto;
-        entry.units = entry.units + units + atto_sum / ATTO;
-        entry.atto = atto_sum % ATTO;
+        if entry.invalid.is_some() {
+            continue;
+        }
+        // Exact or not at all: an amount field out of range, or a total that
+        // does not fit, marks the batch unsealable rather than wrapping.
+        if atto >= ATTO {
+            entry.invalid = Some(format!("record atto {atto} is not below 10^18"));
+            continue;
+        }
+        let atto_sum = entry.atto + atto; // both below 10^18: no overflow
+        let total = entry
+            .units
+            .checked_add(units)
+            .and_then(|u| u.checked_add(atto_sum / ATTO));
+        match total {
+            Some(units) => {
+                entry.units = units;
+                entry.atto = atto_sum % ATTO;
+            }
+            None => entry.invalid = Some("batch total exceeds u64 units".to_string()),
+        }
     }
-    by_ctx.into_values().collect()
+    by_ctx.into_values().map(|(batch, _, _)| batch).collect()
 }
 
 /// A stand-in committee for tests: one BLS12-381 key signs every handle.
 #[cfg(any(test, feature = "test-util"))]
 pub mod stand_in {
-    use super::*;
+    use super::{
+        handle_message, hash_to_g1, AffineRepr, CommitteeHandle, CommitteeSealer, Digest, Future,
+        G2Affine, HashToCurve, Pin, SealError, SealRequest,
+    };
     use ark_ec::CurveGroup;
     use ark_ff::{PrimeField, UniformRand};
     use ark_serialize::CanonicalSerialize;
@@ -456,15 +619,17 @@ pub mod stand_in {
         pub fn group_key(&self) -> Vec<u8> {
             let pk = (G2Affine::generator() * self.sk).into_affine();
             let mut out = Vec::new();
-            pk.serialize_compressed(&mut out).unwrap();
+            pk.serialize_compressed(&mut out)
+                .expect("a G2 point serialises into a Vec");
             out
         }
 
         pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
-            let h = hash_to_g1(msg, &self.dst).unwrap();
+            let h = hash_to_g1(msg, &self.dst).expect("the stand-in tag is a well-formed DST");
             let sig = (h * self.sk).into_affine();
             let mut out = Vec::new();
-            sig.serialize_compressed(&mut out).unwrap();
+            sig.serialize_compressed(&mut out)
+                .expect("a G1 point serialises into a Vec");
             out
         }
 
@@ -475,6 +640,8 @@ pub mod stand_in {
                 attester: request.attester,
                 ctx: request.ctx,
                 seal_id: request.seal_id.to_vec(),
+                count: request.count,
+                f_fold: request.f_fold,
                 fs_epoch: self.epoch,
                 group_key: self.group_key(),
                 dst: self.dst.clone(),
@@ -482,6 +649,10 @@ pub mod stand_in {
                     &request.attester,
                     &request.ctx,
                     &request.seal_id,
+                    request.count,
+                    &request.f_fold,
+                    self.epoch,
+                    self.worldwide_day,
                 )),
                 worldwide_day: self.worldwide_day,
             }
@@ -499,12 +670,10 @@ pub mod stand_in {
     }
 }
 
-// Keep Fq in scope for the field hasher's base field type.
-#[allow(dead_code)]
-type BaseField = Fq;
-
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::stand_in::{StandInCommittee, STAND_IN_HANDLE_DST};
     use super::*;
 
@@ -515,6 +684,8 @@ mod tests {
         Attester,
         Ctx,
         SealId,
+        Count,
+        Fold,
     }
 
     /// A committee that signs a valid handle — for another request than the
@@ -535,6 +706,8 @@ mod tests {
                 Swap::Attester => other.attester = [0xB0; 20],
                 Swap::Ctx => other.ctx[0] ^= 0xFF,
                 Swap::SealId => other.seal_id = seal_id(&other.ctx, u64::MAX),
+                Swap::Count => other.count += 1,
+                Swap::Fold => other.f_fold[0] ^= 0xFF,
             }
             Box::pin(async move { Ok(Some(self.committee.handle(&other))) })
         }
@@ -575,16 +748,27 @@ mod tests {
         }
     }
 
-    fn one_batch() -> ClaimedBatch {
-        ClaimedBatch {
-            ctx: [0xC7; 32],
-            count: 1,
-            currency: Some(826),
-            units: 42,
-            atto: 0,
+    /// A claim of one record, with a fingerprint distinct per `n`.
+    fn claim(ctx: [u8; 32], n: u8, currency: u16, units: u64, atto: u64) -> Claim {
+        Claim {
+            ctx,
+            fingerprint: [n; 32],
+            currency,
+            units,
+            atto,
         }
     }
 
+    fn one_batch() -> ClaimedBatch {
+        tally_claimed([claim([0xC7; 32], 1, 826, 42, 0)])
+            .pop()
+            .expect("one context")
+    }
+
+    /// **Byte-for-byte pin of the handle message (v3).** The fingerprint
+    /// service builds the same bytes from its own finalized claims and signs
+    /// them; a byte of drift refuses every certificate, so the layout is
+    /// pinned field by field and as a whole.
     #[test]
     fn test_seal_id_and_handle_message_are_pinned() {
         let ctx = [0xC7; 32];
@@ -595,12 +779,91 @@ mod tests {
         h.update(5u64.to_le_bytes());
         assert_eq!(id, <[u8; 32]>::from(h.finalize()));
         assert_ne!(id, seal_id(&ctx, 6));
-        let msg = handle_message(&ATTESTER, &ctx, &id);
-        assert_eq!(&msg[..16], b"bdp-fs-handle-v1");
+        let msg = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
+        assert_eq!(msg.len(), 16 + 20 + 32 + 4 + 32 + 8 + 32 + 4 + 8);
+        assert_eq!(&msg[..16], b"bdp-fs-handle-v3");
         assert_eq!(&msg[16..36], &ATTESTER);
         assert_eq!(&msg[36..68], &ctx);
         assert_eq!(&msg[68..72], &32u32.to_le_bytes());
-        assert_eq!(&msg[72..], &id);
+        assert_eq!(&msg[72..104], &id);
+        assert_eq!(&msg[104..112], &42u64.to_le_bytes(), "u64le count");
+        assert_eq!(&msg[112..144], &[0xF0; 32], "f_fold");
+        assert_eq!(&msg[144..148], &9u32.to_le_bytes());
+        assert_eq!(&msg[148..], &20_331u64.to_le_bytes());
+        assert_eq!(
+            hex::encode(&msg),
+            "6264702d66732d68616e646c652d7633\
+             a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
+             c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\
+             20000000\
+             10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b\
+             2a00000000000000\
+             f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0\
+             09000000\
+             6b4f000000000000"
+                .replace(['\n', ' '], "")
+        );
+    }
+
+    #[test]
+    fn test_every_field_of_the_handle_message_moves_the_bytes() {
+        // Nothing the committee certifies rides outside the signature: the
+        // batch's contents move the message exactly as the cursor and the
+        // attempt do.
+        let ctx = [0xC7; 32];
+        let id = seal_id(&ctx, 5);
+        let base = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
+        for other in [
+            handle_message(&[0xA8; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331),
+            handle_message(&ATTESTER, &[0xC8; 32], &id, 42, &[0xF0; 32], 9, 20_331),
+            handle_message(
+                &ATTESTER,
+                &ctx,
+                &seal_id(&ctx, 6),
+                42,
+                &[0xF0; 32],
+                9,
+                20_331,
+            ),
+            handle_message(&ATTESTER, &ctx, &id, 43, &[0xF0; 32], 9, 20_331),
+            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF1; 32], 9, 20_331),
+            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 10, 20_331),
+            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_332),
+        ] {
+            assert_ne!(base, other);
+        }
+    }
+
+    /// The hash-to-curve point the fingerprint service signs: pinned so the two
+    /// implementations cannot drift apart. The service (`fingerprint-service-next`,
+    /// `fp-core/tests/seal_handle.rs`) computes this same vector with blst
+    /// (`blst_hash_to_g1`, RFC 9380 `BLS12381G1_XMD:SHA-256_SSWU_RO_`) under its
+    /// `DST_SEAL`; this side computes it with arkworks. Message (v3): attester
+    /// `0xA7`×20, ctx `0xC7`×32, `seal_id(ctx, 5)`, count 42, fold `0xF0`×32,
+    /// epoch 9, day 20331.
+    #[test]
+    fn test_handle_point_matches_the_fingerprint_service_vector() {
+        use ark_serialize::CanonicalSerialize;
+        const DST_SEAL: &[u8] = b"PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_";
+        let ctx = [0xC7; 32];
+        let id = seal_id(&ctx, 5);
+        assert_eq!(
+            hex::encode(id),
+            "10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b"
+        );
+        let msg = handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
+        assert_eq!(msg.len(), 156);
+        let point = hash_to_g1(&msg, DST_SEAL).expect("hash-to-curve");
+        let mut compressed = Vec::new();
+        point
+            .serialize_compressed(&mut compressed)
+            .expect("serialize");
+        assert_eq!(
+            hex::encode(compressed),
+            "b2a65457b260a50c91dc8a9ce8e224b6a922bb9f4d8503d4464ba6304b79a9b1\
+             084ef6c22fb0702f20455b4bd7ce9e0e"
+                .replace(['\n', ' '], "")
+        );
     }
 
     #[test]
@@ -612,6 +875,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 3,
+            f_fold: [0xF0; 32],
         };
         let handle = committee.handle(&request);
         assert_eq!(handle.group_key, committee.group_key());
@@ -633,11 +897,81 @@ mod tests {
         let mut tampered = handle.clone();
         tampered.ctx[0] ^= 1;
         assert!(verify_handle(&tampered).is_err());
+        // The day and the epoch are covered: a host that edits the response
+        // breaks the committee's signature.
+        let mut other_day = handle.clone();
+        other_day.worldwide_day += 1;
+        assert!(verify_handle(&other_day).is_err());
+        let mut other_epoch = handle.clone();
+        other_epoch.fs_epoch += 1;
+        assert!(verify_handle(&other_epoch).is_err());
+        // The batch's contents are certified, not echoed: a certificate read
+        // as covering another count or another set of fingerprints does not
+        // verify.
+        let mut other_count = handle.clone();
+        other_count.count += 1;
+        assert!(verify_handle(&other_count).is_err());
+        let mut other_fold = handle.clone();
+        other_fold.f_fold[0] ^= 1;
+        assert!(verify_handle(&other_fold).is_err());
+        let mut other_attester = handle.clone();
+        other_attester.attester[0] ^= 1;
+        assert!(verify_handle(&other_attester).is_err());
+        let mut other_id = handle.clone();
+        other_id.seal_id[0] ^= 1;
+        assert!(verify_handle(&other_id).is_err());
+        let mut bad_sig = handle.clone();
+        bad_sig.signature[5] ^= 1;
+        assert!(verify_handle(&bad_sig).is_err());
+        let mut short_sig = handle.clone();
+        short_sig.signature.pop();
+        assert!(verify_handle(&short_sig).is_err());
+        assert!(verify_handle(&tampered).is_err());
         assert!(verify_handle(&CommitteeHandle {
             dst: b"other-dst".to_vec(),
             ..handle.clone()
         })
         .is_err());
+    }
+
+    /// A certificate the committee really made — over a batch of another
+    /// size, or another set of fingerprints — verifies as what it is: a
+    /// statement about something else. Since the v3 handle message the
+    /// batch's contents are inside the signature, so this is a pairing
+    /// failure and not a matter of trusting an echoed field.
+    #[test]
+    fn test_a_certificate_over_another_count_or_fold_does_not_verify() {
+        let committee = StandInCommittee::new(1, 7);
+        let request = SealRequest {
+            attester: ATTESTER,
+            ctx: [0xC7; 32],
+            seal_id: seal_id(&[0xC7; 32], 1),
+            count: 3,
+            f_fold: [0xF0; 32],
+        };
+        assert!(verify_handle(&committee.handle(&request)).is_ok());
+
+        // The committee signed another batch; the handle reports this one's
+        // count and fold beside that signature.
+        for other in [
+            SealRequest {
+                count: 4,
+                ..request.clone()
+            },
+            SealRequest {
+                f_fold: [0xF1; 32],
+                ..request.clone()
+            },
+        ] {
+            let handle = CommitteeHandle {
+                count: request.count,
+                f_fold: request.f_fold,
+                ..committee.handle(&other)
+            };
+            let err = verify_handle(&handle)
+                .expect_err("a certificate for another batch certifies this one of nothing");
+            assert!(matches!(err, SealError::HandleInvalid(_)), "{err}");
+        }
     }
 
     #[test]
@@ -651,6 +985,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 3,
+            f_fold: [0xF0; 32],
         });
         for key in [
             Vec::new(),
@@ -678,6 +1013,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 3,
+            f_fold: [0xF0; 32],
         });
         for dst in [Vec::new(), "BDP-FS-HANDLE-Vé".as_bytes().to_vec()] {
             let err = verify_handle(&CommitteeHandle {
@@ -693,10 +1029,10 @@ mod tests {
     fn test_tally_sums_per_context_and_flags_mixed_currencies() {
         const ATTO: u64 = 1_000_000_000_000_000_000;
         let batches = tally_claimed([
-            ([1u8; 32], 826, 10, ATTO - 1),
-            ([1u8; 32], 826, 5, 2),
-            ([2u8; 32], 826, 1, 0),
-            ([2u8; 32], 978, 1, 0),
+            claim([1u8; 32], 1, 826, 10, ATTO - 1),
+            claim([1u8; 32], 2, 826, 5, 2),
+            claim([2u8; 32], 3, 826, 1, 0),
+            claim([2u8; 32], 4, 978, 1, 0),
         ]);
         assert_eq!(batches.len(), 2);
         let one = &batches[0];
@@ -706,21 +1042,91 @@ mod tests {
         );
         let two = &batches[1];
         assert_eq!((two.count, two.currency), (2, None));
+        assert_ne!(
+            one.f_fold, two.f_fold,
+            "the context is inside every leaf, so two batches never share a fold",
+        );
+    }
+
+    #[test]
+    fn test_a_record_claimed_twice_counts_folds_and_totals_once() {
+        // The same fingerprint under one context is one claim to the
+        // committee (`Idempotent`), so a seal that counted, folded or
+        // totalled it twice would describe a batch the service does not hold.
+        let twice = tally_claimed([
+            claim([5u8; 32], 1, 826, 7, 0),
+            claim([5u8; 32], 1, 826, 7, 0),
+        ]);
+        let once = tally_claimed([claim([5u8; 32], 1, 826, 7, 0)]);
+        assert_eq!(twice.len(), 1);
+        assert_eq!(twice[0].count, 1);
+        assert_eq!(twice[0].units, 7);
+        assert_eq!(twice[0], once[0]);
+
+        // Two records that really are two still count and fold as two.
+        let two = tally_claimed([
+            claim([5u8; 32], 1, 826, 7, 0),
+            claim([5u8; 32], 2, 826, 7, 0),
+        ]);
+        assert_eq!((two[0].count, two[0].units), (2, 14));
+        assert_ne!(two[0].f_fold, once[0].f_fold);
+    }
+
+    #[test]
+    fn test_the_tally_folds_what_the_service_folds() {
+        // The fold a batch declares is the fold of its own won fingerprints
+        // under its own context — the value the committee recomputes from its
+        // pool. Checked against the module that owns the layout so the tally
+        // cannot quietly fold something else (a different order, the amounts,
+        // no context).
+        let ctx = [0xC7u8; 32];
+        let batches = tally_claimed([claim(ctx, 0x22, 826, 1, 0), claim(ctx, 0x11, 826, 2, 0)]);
+        let mut expected = crate::fold::FoldAccumulator::new();
+        expected.add(&[0x11; 32], &ctx);
+        expected.add(&[0x22; 32], &ctx);
+        assert_eq!(batches[0].f_fold, expected.root_bytes());
+    }
+
+    #[tokio::test]
+    async fn test_tally_refuses_to_wrap_or_accept_malformed_amounts() {
+        const ATTO: u64 = 1_000_000_000_000_000_000;
+        let over = tally_claimed([
+            claim([3u8; 32], 1, 826, u64::MAX, 0),
+            claim([3u8; 32], 2, 826, 1, 0),
+        ]);
+        assert!(over[0].invalid.as_deref().unwrap().contains("exceeds"));
+        let bad_atto = tally_claimed([claim([4u8; 32], 1, 826, 1, ATTO)]);
+        assert!(bad_atto[0].invalid.as_deref().unwrap().contains("10^18"));
+        // A bad batch is reported as such by the seal source, not sealed.
+        let committee = Arc::new(StandInCommittee::new(3, 9));
+        let source = CommitteeSealSource::new(committee, ATTESTER);
+        let attempts = source.seals_for(&over, 1).await;
+        assert!(matches!(
+            attempts[0].result,
+            Err(SealError::InvalidAmount(_))
+        ));
+        assert_eq!(attempts[0].outcome(), "invalid_amount");
     }
 
     #[tokio::test]
     async fn test_seal_source_verifies_then_hands_over_the_facts() {
         let committee = Arc::new(StandInCommittee::new(3, 9));
-        let source = CommitteeSealSource::new(committee.clone(), ATTESTER);
+        let source = CommitteeSealSource::new(Arc::<StandInCommittee>::clone(&committee), ATTESTER);
         let claimed = tally_claimed([
-            ([0xC7; 32], 826, 42, 0),
-            ([0xC8; 32], 826, 1, 0),
-            ([0xC8; 32], 978, 1, 0),
+            claim([0xC7; 32], 1, 826, 42, 0),
+            claim([0xC8; 32], 2, 826, 1, 0),
+            claim([0xC8; 32], 3, 978, 1, 0),
         ]);
-        let seals = source.seals_for(&claimed, 4).await;
-        // The mixed-currency batch is not sealed; the other is.
+        let attempts = source.seals_for(&claimed, 4).await;
+        // The mixed-currency batch is not sealed, and says so; the other is.
+        assert_eq!(attempts.len(), 2);
+        let seals: Vec<&SealInput> = attempts
+            .iter()
+            .filter_map(|a| a.result.as_ref().ok().and_then(|o| o.as_ref()))
+            .collect();
         assert_eq!(seals.len(), 1);
-        let s = &seals[0];
+        assert!(attempts.iter().any(|a| a.outcome() == "mixed_currencies"));
+        let s = seals[0];
         assert_eq!(s.context, [0xC7; 32]);
         assert_eq!(s.seal_id, seal_id(&[0xC7; 32], 4).to_vec());
         assert_eq!(s.fs_epoch, 9);
@@ -734,6 +1140,12 @@ mod tests {
             (826, 42, 0, 20_331)
         );
 
+        let sealed = |attempts: Vec<SealAttempt>| {
+            attempts
+                .iter()
+                .filter(|a| matches!(a.result, Ok(Some(_))))
+                .count()
+        };
         // A committee whose signature does not match the key it delivered
         // seals nothing.
         let liar = Arc::new(SignsUnderAnotherKey {
@@ -741,11 +1153,19 @@ mod tests {
             other: StandInCommittee::new(4, 9),
         });
         let source = CommitteeSealSource::new(liar, ATTESTER);
-        assert!(source.seals_for(&claimed, 4).await.is_empty());
-
+        let attempts = source.seals_for(&claimed, 4).await;
+        assert!(attempts.iter().any(|a| a.outcome() == "handle_invalid"));
+        assert_eq!(sealed(attempts), 0);
         // Not served yet: nothing, no error.
         let source = CommitteeSealSource::new(Arc::new(NotServedYet::new(ATTESTER)), ATTESTER);
-        assert!(source.seals_for(&claimed, 4).await.is_empty());
+        let attempts = source.seals_for(&claimed, 4).await;
+        // The single-currency batch is not served; the mixed one is refused
+        // before the committee is asked.
+        assert!(attempts
+            .iter()
+            .all(|a| matches!(a.outcome(), "not_served" | "mixed_currencies")));
+        assert!(attempts.iter().any(|a| a.outcome() == "not_served"));
+        assert_eq!(sealed(attempts), 0);
     }
 
     #[tokio::test]
@@ -756,6 +1176,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 1,
+            f_fold: [0xF0; 32],
         };
         assert_eq!(sealer.seal(&request).await, Ok(None));
         let other = SealRequest {
@@ -771,7 +1192,13 @@ mod tests {
     #[tokio::test]
     async fn test_handle_for_another_request_is_rejected() {
         let batch = one_batch();
-        for swap in [Swap::Attester, Swap::Ctx, Swap::SealId] {
+        for swap in [
+            Swap::Attester,
+            Swap::Ctx,
+            Swap::SealId,
+            Swap::Count,
+            Swap::Fold,
+        ] {
             let committee = StandInCommittee::new(5, 9);
             let sealer = Arc::new(SealsAnotherRequest { committee, swap });
             let source = CommitteeSealSource::new(sealer, ATTESTER);
@@ -783,10 +1210,10 @@ mod tests {
                 ),
                 "a handle over another request must not seal this one"
             );
-            assert!(source
-                .seals_for(std::slice::from_ref(&batch), 4)
-                .await
-                .is_empty());
+            let attempts = source.seals_for(std::slice::from_ref(&batch), 4).await;
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].outcome(), "handle_invalid");
+            assert!(attempts[0].result.is_err());
         }
     }
 
@@ -798,10 +1225,9 @@ mod tests {
             source.seal_one(&batch, 4).await,
             Err(SealError::Committee(_))
         ));
-        assert!(source
-            .seals_for(std::slice::from_ref(&batch), 4)
-            .await
-            .is_empty());
+        let attempts = source.seals_for(std::slice::from_ref(&batch), 4).await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome(), "committee_error");
     }
 
     #[test]
@@ -814,6 +1240,7 @@ mod tests {
             ctx: [0xC7; 32],
             seal_id: seal_id(&[0xC7; 32], 1),
             count: 1,
+            f_fold: [0xF0; 32],
         };
         let handle = committee.handle(&request);
         assert!(verify_handle(&handle).is_ok());

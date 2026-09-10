@@ -45,8 +45,9 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 /// under `fs_group_key` with `handle_dst`, and the total is the sum of the
 /// claimed records in one currency.
 ///
-/// Who supplies what: `context`, `seal_id`, `currency`, `units` and `atto`
-/// are the enclave's own, computed from the records the commitment covers.
+/// Who supplies what: `context`, `seal_id`, `count`, `f_fold`, `currency`,
+/// `units` and `atto` are the enclave's own, computed from the records the
+/// commitment covers.
 /// `fs_epoch`, `worldwide_day`, `fs_group_key` and `handle_dst` come from
 /// the committee's response, and the last two are the very values the
 /// handle verified under — the deployment configures no committee, so a
@@ -57,9 +58,14 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 pub struct SealInput {
     /// The deduplication context this seal covers.
     pub context: [u8; 32],
-    /// This sealing attempt, derived in the enclave (not a secret).
+    /// This batch's seal id, derived in the enclave (not a secret).
     pub seal_id: Vec<u8>,
-    /// The committee signing epoch that produced the handle.
+    /// Distinct fingerprints this sync claimed under `context`, as tallied
+    /// in the enclave and certified by the committee's handle.
+    pub count: u64,
+    /// The fold of those fingerprints under `context`, likewise.
+    pub f_fold: [u8; 32],
+    /// The committee signing epoch that certified the batch.
     pub fs_epoch: u32,
     /// The committee key the handle verified under, as the committee
     /// delivered it: bound into the signature and disclosed with the seal.
@@ -100,7 +106,9 @@ pub trait SealSource: Send + Sync {
         &'a self,
         claimed: &'a [crate::seal::ClaimedBatch],
         sequence: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SealInput>> + Send + 'a>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Vec<crate::seal::SealAttempt>> + Send + 'a>,
+    >;
 }
 
 /// TEE prover pipeline stage.
@@ -124,6 +132,14 @@ pub struct TransactionSyncProver<B, E> {
     registration: RegistrationSlot,
     /// RFC-0015: sealed batches to sign at the end of a session.
     seal_source: Option<Arc<dyn SealSource>>,
+}
+
+impl<B, E> std::fmt::Debug for TransactionSyncProver<B, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionSyncProver")
+            .field("seal_source", &self.seal_source.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<B, E> TransactionSyncProver<B, E> {
@@ -259,16 +275,33 @@ where
                 );
 
                 // RFC-0015: sign a seal for every batch the seal source
-                // hands back (none until the committee serves seals).
+                // hands back (none if this deployment proposes no seals).
+                //
+                // `signed_changes` is every change of this sync, not of this
+                // page: the commitment stage below this one holds inner pages
+                // back and releases them all with `Finished` (RFC-0010's
+                // three-pass proving), so the tally covers the whole sync.
                 let mut seals = Vec::new();
                 if let Some(source) = &self.seal_source {
                     let claimed = crate::seal::tally_claimed(
                         signed_changes.iter().filter_map(|c| c.change.claimed()),
                     );
-                    for input in source.seals_for(&claimed, summary.sequence).await {
+                    let attempts = source.seals_for(&claimed, summary.sequence).await;
+                    for attempt in &attempts {
+                        self.metrics
+                            .prover_seals_total
+                            .get_or_create(&OutcomeLabel {
+                                outcome: attempt.outcome().to_string(),
+                            })
+                            .inc();
+                    }
+                    let inputs = attempts.into_iter().filter_map(|a| a.result.ok().flatten());
+                    for input in inputs {
                         let payload = SettlementPayload {
                             context: &input.context,
                             seal_id: &input.seal_id,
+                            count: input.count,
+                            f_fold: &input.f_fold,
                             fs_epoch: input.fs_epoch,
                             fs_group_key: &input.fs_group_key,
                             rm_digest: &rm_digest,
@@ -296,6 +329,11 @@ where
                         seals.push(BatchSeal {
                             context: input.context,
                             seal_id: input.seal_id,
+                            // The batch's contents, disclosed so a reader
+                            // can compare them with the records the stream
+                            // carries (RFC-0015).
+                            count: input.count,
+                            f_fold: input.f_fold,
                             fs_epoch: input.fs_epoch,
                             // The seal discloses the committee key and tag
                             // the enclave verified the handle under
@@ -564,19 +602,25 @@ mod tests {
                 &'a self,
                 _claimed: &'a [crate::seal::ClaimedBatch],
                 _sequence: u64,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SealInput>> + Send + 'a>>
-            {
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Vec<crate::seal::SealAttempt>> + Send + 'a>,
+            > {
                 Box::pin(async {
-                    vec![SealInput {
-                        context: [0xC7; 32],
-                        seal_id: vec![1, 2, 3],
-                        fs_epoch: 7,
-                        fs_group_key: vec![0xAA; 96],
-                        handle_dst: b"BDP-FS-HANDLE-V1".to_vec(),
-                        currency: 826,
-                        units: 42,
-                        atto: 0,
-                        worldwide_day: 20_331,
+                    vec![crate::seal::SealAttempt {
+                        ctx: [0xC7; 32],
+                        result: Ok(Some(SealInput {
+                            context: [0xC7; 32],
+                            seal_id: vec![1, 2, 3],
+                            count: 2,
+                            f_fold: [0xF0; 32],
+                            fs_epoch: 7,
+                            fs_group_key: vec![0xAA; 96],
+                            handle_dst: b"BDP-FS-HANDLE-V1".to_vec(),
+                            currency: 826,
+                            units: 42,
+                            atto: 0,
+                            worldwide_day: 20_331,
+                        })),
                     }]
                 })
             }
@@ -599,12 +643,16 @@ mod tests {
         let seal = &summary.seals[0];
         assert_eq!(seal.fs_epoch, 7);
         assert_eq!(seal.units, 42);
+        // The seal discloses the batch's contents as the source stated them.
+        assert_eq!((seal.count, seal.f_fold), (2, [0xF0; 32]));
         // The seal discloses the committee key and tag it was made under.
         assert_eq!(seal.fs_group_key, vec![0xAA; 96]);
         assert_eq!(seal.handle_dst, "BDP-FS-HANDLE-V1");
         let expected = settlement_signing_message(&SettlementPayload {
             context: &[0xC7; 32],
             seal_id: &[1, 2, 3],
+            count: 2,
+            f_fold: &[0xF0; 32],
             fs_epoch: 7,
             fs_group_key: &[0xAA; 96],
             rm_digest: enclave.rm_digest(),

@@ -66,7 +66,7 @@ impl std::fmt::Display for EnclaveType {
 /// Profile-neutral: SEV-SNP reports `bootloader`, `tee`, `snp`, `microcode`;
 /// TDX would report its module and SEAM SVNs. Verifier policies set a
 /// floor per named component (design §4.3).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TcbComponent {
     /// Component name, e.g. `"microcode"`.
     pub name: String,
@@ -148,9 +148,20 @@ pub struct AttestationReport {
 pub struct BatchSeal {
     /// The deduplication context the seal covers.
     pub context: [u8; 32],
-    /// This sealing attempt.
+    /// This batch's seal id.
     pub seal_id: Vec<u8>,
-    /// The committee signing epoch that verified the batch.
+    /// How many **distinct fingerprints** the batch claimed under
+    /// `context`: what the enclave tallied, what the fingerprint service
+    /// checked against its finalized claims, and what the committee's
+    /// handle certified. Signed into `settle_sig`.
+    pub count: u64,
+    /// The fold of those fingerprints under `context` (RFC-0015): the one
+    /// aggregate a reader can recompute from the claimed records and
+    /// compare with what the committee certified. Signed into `settle_sig`.
+    pub f_fold: [u8; 32],
+    /// The committee signing epoch that certified the batch: the epoch of
+    /// the key the handle verified under, not of the claim pool the batch
+    /// was accumulated in.
     pub fs_epoch: u32,
     /// The committee key the enclave verified the handle under, as the
     /// fingerprint service delivered it with the seal (BLS12-381 G2,
@@ -180,7 +191,8 @@ pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync>
     /// Inner batch commitment (cursor, roots, transaction count).
     pub batch: BatchCommitment<R>,
     /// Settlement certificates for the batches this sync claimed
-    /// (RFC-0015); empty until the committee serves seals.
+    /// (RFC-0015); empty when the deployment proposes no seals or the
+    /// committee certified none of them.
     pub seals: Vec<BatchSeal>,
     /// The boot IDENTITY report binding `enclave_public_key` and
     /// `rm_digest` to the measured binary. Identical for every sync of a
@@ -202,4 +214,127 @@ pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync>
     /// deployment is registered (design §2.2). `None` for an unregistered
     /// deployment; verifiers decide whether that is acceptable.
     pub deployment_registration: Option<DeploymentRegistration>,
+}
+
+// ── IdentityRequest ──────────────────────────────────────────────────────
+
+/// What an enclave writes at boot for the operator to sign a registration
+/// from (`tee.identity_request_file`; `cli attester sign --identity-request`).
+///
+/// It carries the whole attestation document, not just the values the
+/// registration covers: the signer verifies the report binds this
+/// `enclave_public_key` and `rm_digest` and reads the measurement out of
+/// the verified document before it signs anything (stack review, decision
+/// 3: a registration is backed by a verified attestation, not by the
+/// attester's word alone).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IdentityRequest {
+    /// `local` or `snp`.
+    pub platform: String,
+    pub enclave_type_id: String,
+    pub enclave_type_version: String,
+    /// Hex.
+    pub enclave_public_key: String,
+    /// Hex.
+    pub rm_digest: String,
+    /// Hex, as the enclave read it; the signer re-derives it.
+    pub measurement: String,
+    /// The attestation document, hex.
+    pub report: String,
+    /// DER certificates, hex, leaf first (SNP only).
+    pub cert_chain: Vec<String>,
+    /// TCB components as the report states them (SNP only).
+    pub platform_tcb: Vec<TcbComponent>,
+}
+
+impl IdentityRequest {
+    pub fn from_enclave(enclave: &dyn crate::enclave::EnclaveOperations) -> Self {
+        let report = enclave.identity_report();
+        Self {
+            platform: match report.platform {
+                TeePlatform::Local => "local".to_string(),
+                TeePlatform::AmdSevSnp => "snp".to_string(),
+                other => format!("{other:?}").to_lowercase(),
+            },
+            enclave_type_id: report.enclave_type.id.clone(),
+            enclave_type_version: report.enclave_type.version.clone(),
+            enclave_public_key: hex::encode(enclave.public_key()),
+            rm_digest: hex::encode(enclave.rm_digest()),
+            measurement: hex::encode(&report.measurement),
+            report: hex::encode(&report.report),
+            cert_chain: report.cert_chain.iter().map(hex::encode).collect(),
+            platform_tcb: report.platform_tcb.clone(),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("identity request serializes")
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> IdentityRequest {
+        IdentityRequest {
+            platform: "snp".to_string(),
+            enclave_type_id: "bdp-sync-prover-snp".to_string(),
+            enclave_type_version: "0.1.0".to_string(),
+            enclave_public_key: hex::encode([1u8; 32]),
+            rm_digest: hex::encode([2u8; 32]),
+            measurement: hex::encode([3u8; 48]),
+            report: hex::encode([4u8; 16]),
+            cert_chain: vec![hex::encode([5u8; 8]), hex::encode([6u8; 8])],
+            platform_tcb: vec![
+                TcbComponent {
+                    name: "microcode".to_string(),
+                    version: 213,
+                },
+                TcbComponent {
+                    name: "snp".to_string(),
+                    version: 8,
+                },
+            ],
+        }
+    }
+
+    /// `to_json`/`from_json` round trip every field, including the
+    /// repeated `cert_chain` and `platform_tcb` lists.
+    #[test]
+    fn test_identity_request_json_round_trip() {
+        let original = sample();
+        let json = original.to_json();
+        let parsed = IdentityRequest::from_json(&json).expect("round trip parses");
+        assert_eq!(parsed, original);
+    }
+
+    /// `from_enclave` fills the same shape `from_json` expects: a Local
+    /// enclave's request has an empty `cert_chain`/`platform_tcb` and a
+    /// `"local"` platform tag, and still round-trips.
+    #[test]
+    fn test_identity_request_local_platform_round_trips_with_empty_lists() {
+        let mut local = sample();
+        local.platform = "local".to_string();
+        local.cert_chain = Vec::new();
+        local.platform_tcb = Vec::new();
+        let json = local.to_json();
+        let parsed = IdentityRequest::from_json(&json).expect("round trip parses");
+        assert_eq!(parsed, local);
+        assert!(parsed.cert_chain.is_empty());
+        assert!(parsed.platform_tcb.is_empty());
+    }
+
+    /// A malformed document (missing a required field) is a parse error,
+    /// not a panic or a silently defaulted request.
+    #[test]
+    fn test_identity_request_from_json_rejects_malformed_input() {
+        let err = IdentityRequest::from_json("{\"platform\": \"snp\"}")
+            .expect_err("missing fields must fail to parse");
+        assert!(err.is_data());
+    }
 }

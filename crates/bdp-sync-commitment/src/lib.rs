@@ -15,6 +15,7 @@ use bdp_core::integration::transaction::{Transaction, TransactionChange};
 pub mod commitment;
 pub mod store;
 
+pub use commitment::lease_from_secs;
 pub use store::{HeadHandle, Lease, SyncCommitmentStore, SyncHead, SyncHeadStore};
 
 // ── CommitmentProof ──────────────────────────────────────────────────────

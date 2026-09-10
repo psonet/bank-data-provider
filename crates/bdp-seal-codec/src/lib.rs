@@ -1,0 +1,24 @@
+//! Byte layouts the enclave and every verifier must agree on.
+//!
+//! The enclave (`bdp-sync-prover`) signs statements and verifiers
+//! (`bdp-sync-validator`, the CLI, L2) rebuild the exact bytes to check the
+//! signatures. Each layout lives here once, so the two sides cannot drift:
+//!
+//! - [`domain`]: the RFC-0008 domain separator and purpose tags, and the
+//!   `DST ‖ tag ‖ body` framing;
+//! - [`wire`]: the little-endian, length-prefixed cursor every canonical
+//!   encoding is written and read with;
+//! - [`settlement`]: the settlement statement a `BatchSeal` carries
+//!   (RFC-0015);
+//! - [`handle`]: the message the deduplication committee signs for a seal;
+//! - [`group_key`]: decoding of the committee key a seal discloses.
+//!
+//! This crate is a leaf: it depends on the BLS12-381 arithmetic the
+//! committee key needs and on nothing else in the workspace, so a verifier
+//! built from `bdp-sync-validator` still does not link the enclave code.
+
+pub mod domain;
+pub mod group_key;
+pub mod handle;
+pub mod settlement;
+pub mod wire;

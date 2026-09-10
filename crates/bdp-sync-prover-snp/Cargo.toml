@@ -9,6 +9,9 @@ license.workspace = true
 # attester trait
 bdp-sync-prover.workspace = true
 bdp-ra-tls.workspace = true
+# RFC-0013: a KDS-fetched chain is verified to AMD's roots before the enclave
+# starts (the same verifier every consumer runs)
+bdp-sync-validator.workspace = true
 
 # AMD SEV-SNP report retrieval and parsing
 sev.workspace = true
@@ -25,11 +28,16 @@ sha2.workspace = true
 
 # `tee.snp` configuration section
 serde.workspace = true
+# Hex in logs, URLs and operator-supplied measurements
+hex.workspace = true
 
-# Async boot sequence (peer path) and the key-distribution listener
-tokio = { workspace = true, features = ["rt", "net", "time"] }
-# RFC-0013: fetch the VCEK chain from AMD\'s KDS when the host provisions none
+# Async boot sequence (peer path) and the key-distribution listener;
+# `rt-multi-thread` for `block_in_place` around the synchronous boot steps
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time"] }
+# RFC-0013: fetch the VCEK chain from AMD's KDS when the host provisions none
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "blocking"] }
+# The KDS `cert_chain` bundle is PEM; parsed with the same crate the verifier uses
+x509-cert.workspace = true
 
 
 # Observability / errors

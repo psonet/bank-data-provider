@@ -130,7 +130,7 @@ reviewer can run to see the stage working.
 - `EnclaveOperations` becomes: `identity_report()` (the boot report),
   `sign_tagged(tag, body)` (domain-separated), `public_key()`,
   `enclave_type()`. `generate_attestation(report_data)` is removed.
-- `LocalEnclave::new(key, rm_digest)` takes the boot report at
+- `LocalEnclave::new(key, manifest)` (the whole `RuntimeManifest`; its digest is derived inside) takes the boot report at
   construction with `report_data = SHA-512(DST ‖ 0x01 ‖ pk ‖ rm_digest)`.
 - The prover signs each change under `SYNC_CHANGE` with `ctx` and, on
   `Finished`, signs the commitment under `SYNC_COMMITMENT`.
@@ -160,7 +160,7 @@ reviewer can run to see the stage working.
 - Each provider binary assembles its manifest at boot from its resolved
   config (provider, build profile, effective base URL, provider
   environment, bank identifier scheme, credential id, zero-key flag) and
-  hands `rm_digest` to the enclave.
+  hands the manifest to the enclave, which derives `rm_digest`.
 - Wire: `SyncCommitment.runtime_manifest` (cleartext, no secrets); the
   digest is not sent separately, verifiers recompute it.
 - `bdp-sync-validator`: recompute `rm_digest` from the disclosed manifest,
@@ -221,9 +221,15 @@ reviewer can run to see the stage working.
     does.
 - CLI subcommands `attester keygen` and `attester sign` produce the
   registration (`keygen` prints the compressed public key and the EIP-55
-  checksummed address); `tee.deployment_registration` loads it at boot and
-  the enclave refuses to start if it does not certify its own `enclave_pk`
-  and `rm_digest`.
+  checksummed address). `attester sign` takes the identity request the enclave
+  wrote at boot (`tee.identity_request_file`: platform, enclave key,
+  manifest digest, the attestation document and its chain), **verifies the
+  document** (SEV-SNP: chain to AMD's roots, identity binding, debug and
+  migration off, optionally the CRL; local: the self-signed document, and
+  only with `--allow-local`) and signs the measurement and TCB it read out
+  of it — never values typed on the command line. `tee.deployment_registration_file`
+  loads the result at boot and the enclave refuses to start if it does not
+  certify its own `enclave_pk` and `rm_digest`.
 - Wire: `SyncCommitment.deployment_registration`, carrying only what the
   commitment does not already state (measurement set, TCB, attester key,
   signature); the certified enclave key and manifest digest are the

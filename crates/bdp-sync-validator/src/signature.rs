@@ -38,8 +38,7 @@
 //!   ‖ rm_digest (32 bytes)
 //! ```
 
-use ark_bls12_381::G2Affine;
-use ark_serialize::CanonicalDeserialize;
+use bdp_seal_codec::group_key::decode_group_key;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
@@ -148,54 +147,92 @@ pub struct CommitmentFields<'a> {
     pub sequence: u64,
 }
 
-/// The facts of one `BatchSeal` (RFC-0015). `fs_group_key` is the
-/// committee key the seal itself discloses: the enclave verified the
-/// committee's handle under it and bound it into the signature, so it is
-/// the only key this signature can be checked with.
-///
-/// A verifier holds no committee configuration to compare it against, and
-/// the check here does not need one: what it establishes is that the
-/// enclave certified this batch *against this key*. Whether the key is the
-/// committee's key for `fs_epoch` is settled where the committee's epoch
-/// directory lives — on L2 — and a consumer that cares reads it there.
-/// The caller must first check the key is a valid point
-/// ([`decode_committee_key`]); a seal whose key is not one is a failed
-/// seal, not an unverifiable one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SettlementFields<'a> {
-    pub context: &'a [u8; 32],
-    pub seal_id: &'a [u8],
-    pub fs_epoch: u32,
-    pub fs_group_key: &'a [u8],
-    /// The digest of the enclave's runtime manifest, as registered (L2) or
-    /// recomputed from the disclosed manifest (consumers).
-    pub rm_digest: &'a [u8; 32],
-    /// The enclosing commitment's root and per-account sequence.
-    pub commitment_root: &'a [u8],
-    pub sequence: u64,
-    /// ISO 4217 numeric currency code.
-    pub currency: u16,
-    pub units: u64,
-    pub atto: u64,
-    pub worldwide_day: u64,
-}
+/// Domain of the committee's handle message (RFC-0015, v3). Not part of
+/// the RFC-0008 tag space: it is the deduplication committee's own domain,
+/// shared with the enclave through `bdp-seal-codec` so a verifier rebuilds
+/// the statement the committee made about a seal without depending on the
+/// prover crate.
+pub use bdp_seal_codec::handle::HANDLE_DOMAIN;
+
+/// The facts of one `BatchSeal` (RFC-0015), as the seal discloses them
+/// and the enclosing commitment and registration supply the rest. The
+/// layout is `bdp-seal-codec`'s, the one the enclave signs; a verifier
+/// holds no committee configuration, and `fs_group_key` is the key the
+/// seal itself names. The caller must first check that key decodes
+/// ([`decode_committee_key`]); a seal whose key does not is a failed seal,
+/// not an unverifiable one.
+pub use bdp_seal_codec::settlement::SettlementFields;
 
 /// Build the exact bytes the enclave signed for a batch seal (RFC-0015).
 pub fn build_settlement_signing_message(fields: &SettlementFields<'_>) -> Vec<u8> {
-    let mut body =
-        Vec::with_capacity(32 + 8 + fields.seal_id.len() + fields.fs_group_key.len() + 30);
-    body.extend_from_slice(fields.context);
-    push_len_prefixed(&mut body, fields.seal_id);
-    body.extend_from_slice(&fields.fs_epoch.to_le_bytes());
-    push_len_prefixed(&mut body, fields.fs_group_key);
-    body.extend_from_slice(fields.rm_digest);
-    push_len_prefixed(&mut body, fields.commitment_root);
-    body.extend_from_slice(&fields.sequence.to_le_bytes());
-    body.extend_from_slice(&fields.currency.to_le_bytes());
-    body.extend_from_slice(&fields.units.to_le_bytes());
-    body.extend_from_slice(&fields.atto.to_le_bytes());
-    body.extend_from_slice(&fields.worldwide_day.to_le_bytes());
-    tagged_message(TAG_SETTLEMENT, &body)
+    fields.signing_message()
+}
+
+/// The bytes the deduplication committee signed for the handle behind a
+/// seal (RFC-0015, handle message v3):
+///
+/// ```text
+/// "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+///                    ‖ u64le(count) ‖ f_fold(32)
+///                    ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+/// ```
+///
+/// Every value but `attester` is on the wire in the seal itself, and
+/// `attester` is the address the stream's deployment registration recovers
+/// to ([`verify_registration`](crate::verify_registration)) — so a verifier
+/// can rebuild, from the seal alone, the exact statement the committee
+/// made. Nothing here checks the committee's signature: it does not travel
+/// with the seal, because the enclave verified it before it signed
+/// (RFC-0015). What this is for is the party that holds the committee's
+/// signature — L2, against its epoch directory, or an operator comparing
+/// with the fingerprint service — and for pinning the layout against the
+/// producing side.
+pub fn build_handle_message(
+    attester: &[u8; 20],
+    context: &[u8; 32],
+    seal_id: &[u8],
+    count: u64,
+    f_fold: &[u8; 32],
+    fs_epoch: u32,
+    worldwide_day: u64,
+) -> Vec<u8> {
+    bdp_seal_codec::handle::handle_message(
+        attester,
+        context,
+        seal_id,
+        count,
+        f_fold,
+        fs_epoch,
+        worldwide_day,
+    )
+}
+
+/// The fold a seal discloses, as the 32 bytes the settlement message needs.
+///
+/// A seal made before RFC-0015's v3 contract discloses none: the field is
+/// absent on the wire and the batch's contents were never part of what the
+/// enclave signed. Such a seal cannot be verified here — rebuilding the
+/// message with a guessed fold would either fail for the wrong reason or,
+/// worse, succeed against bytes nobody certified — so it is refused with a
+/// reason that names what is missing.
+///
+/// # Errors
+///
+/// A message naming the length found, suitable for display next to the
+/// seal.
+pub fn decode_seal_fold(f_fold: &[u8]) -> Result<[u8; 32], String> {
+    <[u8; 32]>::try_from(f_fold).map_err(|_| {
+        if f_fold.is_empty() {
+            "seal discloses no f_fold: it predates the v3 batch seal (RFC-0015) and its \
+             settlement message cannot be rebuilt"
+                .to_string()
+        } else {
+            format!(
+                "seal f_fold is {} bytes, not the 32 of a fold",
+                f_fold.len()
+            )
+        }
+    })
 }
 
 /// Verify a `BatchSeal.settle_sig` under the stream's enclave key, with the
@@ -221,9 +258,11 @@ pub fn verify_settlement_signature(
 }
 
 /// Check that a seal's disclosed committee key is a usable public key:
-/// a compressed BLS12-381 G2 point of the prime-order subgroup.
+/// a compressed BLS12-381 G2 point of the prime-order subgroup, and not
+/// the identity.
 ///
-/// The enclave refused the handle unless its key decoded here too, so a
+/// The enclave decodes the key with the very same function
+/// (`bdp-seal-codec`), so a key it refused is one no verifier accepts, and a
 /// seal whose key does not is not a seal any enclave of this code made.
 /// A verifier checks this before [`verify_settlement_signature`], because
 /// a signature over an unusable key would otherwise verify happily and say
@@ -235,18 +274,7 @@ pub fn verify_settlement_signature(
 /// A message naming what is wrong with the key — its length, its encoding,
 /// or its subgroup — suitable for display next to the seal.
 pub fn decode_committee_key(key: &[u8]) -> Result<(), String> {
-    /// A committee key is a compressed BLS12-381 G2 point.
-    const GROUP_KEY_LEN: usize = 96;
-
-    if key.len() != GROUP_KEY_LEN {
-        return Err(format!(
-            "committee key is {} bytes, not the {GROUP_KEY_LEN} of a compressed BLS12-381 G2 point",
-            key.len()
-        ));
-    }
-    G2Affine::deserialize_compressed(key)
-        .map(|_| ())
-        .map_err(|e| format!("committee key is not a compressed BLS12-381 G2 point: {e}"))
+    decode_group_key(key).map(|_| ())
 }
 
 /// Build the exact bytes the enclave signed for a commitment (RFC-0008,
@@ -513,6 +541,8 @@ pub unsafe extern "C" fn bdp_verify_commitment_signature(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -681,9 +711,12 @@ mod tests {
         let (signing_key, public_key) = keypair();
         let ctx = [0xC7; 32];
         let rm = [0x5A; 32];
+        let fold = [0xF0; 32];
         let fields = SettlementFields {
             context: &ctx,
             seal_id: &[1, 2, 3],
+            count: 2,
+            f_fold: &fold,
             fs_epoch: 7,
             fs_group_key: &[0xAA; 96],
             rm_digest: &rm,
@@ -745,6 +778,14 @@ mod tests {
                 worldwide_day: 20_332,
                 ..fields
             },
+            // The batch's contents are signed too: a seal cannot be read as
+            // covering a different number of records or a different set of
+            // fingerprints than the one the committee certified.
+            SettlementFields { count: 3, ..fields },
+            SettlementFields {
+                f_fold: &[0xF1; 32],
+                ..fields
+            },
         ] {
             assert!(verify_settlement_signature(&variant, &signature, &public_key).is_err());
         }
@@ -752,6 +793,8 @@ mod tests {
         let payload = bdp_sync_prover::SettlementPayload {
             context: &ctx,
             seal_id: &[1, 2, 3],
+            count: 2,
+            f_fold: &fold,
             fs_epoch: 7,
             fs_group_key: &[0xAA; 96],
             rm_digest: &rm,
@@ -770,6 +813,7 @@ mod tests {
 
     #[test]
     fn test_a_committee_key_that_is_not_a_g2_point_is_refused() {
+        use ark_bls12_381::G2Affine;
         use ark_ec::{AffineRepr, CurveGroup};
         use ark_serialize::CanonicalSerialize;
 
@@ -793,6 +837,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_the_identity_committee_key_is_refused_like_the_enclave_refuses_it() {
+        use ark_bls12_381::G2Affine;
+        use ark_ec::AffineRepr;
+        use ark_serialize::CanonicalSerialize;
+
+        // Compressed G2 infinity decodes and passes the subgroup check
+        // trivially; the enclave refuses it as a group key, and so must a
+        // verifier reading the seal, or a seal under a key that verifies
+        // every signature would print as well-formed.
+        let mut identity = Vec::new();
+        G2Affine::zero()
+            .serialize_compressed(&mut identity)
+            .expect("the identity serializes");
+        let err = decode_committee_key(&identity).expect_err("the identity is not a key");
+        assert!(err.contains("identity"), "{err}");
+    }
+
     /// RFC-0015 end to end: a stand-in committee signs a handle and
     /// delivers the key and tag it signed under, the seal source verifies
     /// it under exactly those and hands the facts over, the local enclave
@@ -802,18 +864,36 @@ mod tests {
     async fn test_seal_round_trip_with_the_local_enclave_and_a_stand_in_committee() {
         use bdp_sync_prover::seal::stand_in::StandInCommittee;
         use bdp_sync_prover::{
-            settlement_signing_message, tally_claimed, CommitteeSealSource, EnclaveOperations,
-            SealSource, SettlementPayload,
+            settlement_signing_message, tally_claimed, Claim, CommitteeSealSource,
+            EnclaveOperations, SealSource, SettlementPayload,
         };
         use bdp_sync_prover_local::{LocalEnclave, SealingKey};
 
         let committee = std::sync::Arc::new(StandInCommittee::new(11, 3));
         let attester = [0xA7; 20];
-        let source = CommitteeSealSource::new(committee.clone(), attester);
-        let claimed = tally_claimed([([0xC7; 32], 826, 42, 5), ([0xC7; 32], 826, 8, 7)]);
-        let seals = source.seals_for(&claimed, 2).await;
-        assert_eq!(seals.len(), 1);
-        let input = &seals[0];
+        let source = CommitteeSealSource::new(
+            std::sync::Arc::<StandInCommittee>::clone(&committee),
+            attester,
+        );
+        // Two records of one batch, each with its own fingerprint: the count
+        // and the fold the seal states range over the distinct fingerprints
+        // the batch won.
+        let claim = |fingerprint: [u8; 32], units: u64, atto: u64| Claim {
+            ctx: [0xC7; 32],
+            fingerprint,
+            currency: 826,
+            units,
+            atto,
+        };
+        let claimed = tally_claimed([claim([0x11; 32], 42, 5), claim([0x22; 32], 8, 7)]);
+        let attempts = source.seals_for(&claimed, 2).await;
+        assert_eq!(attempts.len(), 1);
+        let input = attempts[0]
+            .result
+            .as_ref()
+            .expect("sealed")
+            .as_ref()
+            .expect("served");
 
         let manifest = bdp_sync_prover::RuntimeManifest {
             provider: "teller".into(),
@@ -835,6 +915,8 @@ mod tests {
         let payload = SettlementPayload {
             context: &input.context,
             seal_id: &input.seal_id,
+            count: input.count,
+            f_fold: &input.f_fold,
             fs_epoch: input.fs_epoch,
             fs_group_key: &input.fs_group_key,
             rm_digest: &rm,
@@ -854,9 +936,12 @@ mod tests {
         // The verifier: the committee key the seal disclosed, its own
         // manifest digest.
         assert_eq!(input.fs_group_key, committee.group_key());
+        assert_eq!(input.count, 2, "two distinct fingerprints were claimed");
         let fields = SettlementFields {
             context: &input.context,
             seal_id: &input.seal_id,
+            count: 2,
+            f_fold: &input.f_fold,
             fs_epoch: 3,
             fs_group_key: &input.fs_group_key,
             rm_digest: &rm,
@@ -878,6 +963,82 @@ mod tests {
             &enclave.public_key()
         )
         .is_err());
+        // Nor under another statement about what the batch contained.
+        for variant in [
+            SettlementFields { count: 3, ..fields },
+            SettlementFields {
+                f_fold: &[0x00; 32],
+                ..fields
+            },
+        ] {
+            assert!(
+                verify_settlement_signature(&variant, &settle_sig, &enclave.public_key()).is_err()
+            );
+        }
+
+        // And the handle the committee signed is rebuildable from the seal's
+        // own fields plus the attester the registration names — the same
+        // bytes the enclave verified the certificate over.
+        assert_eq!(
+            build_handle_message(
+                &attester,
+                &input.context,
+                &input.seal_id,
+                input.count,
+                &input.f_fold,
+                input.fs_epoch,
+                input.worldwide_day,
+            ),
+            bdp_sync_prover::seal::handle_message(
+                &attester,
+                &input.context,
+                &input.seal_id,
+                input.count,
+                &input.f_fold,
+                input.fs_epoch,
+                input.worldwide_day,
+            ),
+            "the verifier rebuilds the handle message the prover verified",
+        );
+    }
+
+    /// The handle message a verifier rebuilds is the v3 layout, field for
+    /// field, and every field moves it.
+    #[test]
+    fn test_handle_message_layout_is_pinned() {
+        let ctx = [0xC7; 32];
+        let id = [0x10; 32];
+        let msg = build_handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
+        assert_eq!(msg.len(), 16 + 20 + 32 + 4 + 32 + 8 + 32 + 4 + 8);
+        assert_eq!(&msg[..16], b"bdp-fs-handle-v3");
+        assert_eq!(&msg[16..36], &[0xA7; 20]);
+        assert_eq!(&msg[36..68], &ctx);
+        assert_eq!(&msg[68..72], &32u32.to_le_bytes());
+        assert_eq!(&msg[72..104], &id);
+        assert_eq!(&msg[104..112], &42u64.to_le_bytes());
+        assert_eq!(&msg[112..144], &[0xF0; 32]);
+        assert_eq!(&msg[144..148], &9u32.to_le_bytes());
+        assert_eq!(&msg[148..], &20_331u64.to_le_bytes());
+        assert_ne!(
+            msg,
+            build_handle_message(&[0xA7; 20], &ctx, &id, 43, &[0xF0; 32], 9, 20_331)
+        );
+        assert_ne!(
+            msg,
+            build_handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF1; 32], 9, 20_331)
+        );
+    }
+
+    /// A seal older than the v3 contract discloses no fold, so its
+    /// settlement message cannot be rebuilt: it is refused by name rather
+    /// than verified under a message nobody signed.
+    #[test]
+    fn test_a_seal_without_a_disclosed_fold_is_refused() {
+        assert_eq!(decode_seal_fold(&[0xF0; 32]), Ok([0xF0; 32]));
+        let err = decode_seal_fold(&[]).expect_err("no fold, no verification");
+        assert!(err.contains("predates the v3 batch seal"), "{err}");
+        let err = decode_seal_fold(&[0xF0; 31]).expect_err("a truncated fold is no fold");
+        assert!(err.contains("31 bytes"), "{err}");
     }
 
     #[test]

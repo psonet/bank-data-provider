@@ -29,13 +29,15 @@
 //! rebuilds them from raw wire fields without depending on this crate, and
 //! its tests cross-check against these functions.
 
+use bdp_seal_codec::domain as codec_domain;
+use bdp_seal_codec::wire::push_len_prefixed;
 use sha2::{Digest, Sha256, Sha512};
 
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Domain-separation prefix for every enclave-bound or enclave-signed byte
-/// string.
-pub const DOMAIN_SEPARATOR: &[u8] = b"bdp-enclave-v1";
+/// string (shared with every verifier through `bdp-seal-codec`).
+pub use bdp_seal_codec::domain::DOMAIN_SEPARATOR;
 
 /// Digest of "no runtime manifest": the placeholder a binary binds until it
 /// assembles the manifest of design §4.5 (RFC-0008 Stage 3).
@@ -56,23 +58,23 @@ pub const SESSION_CONTEXT_LEN: usize = 64;
 #[repr(u8)]
 pub enum SigningTag {
     /// The one hardware binding taken per boot: `enclave_pk ‖ rm_digest`.
-    Identity = 0x01,
+    Identity = codec_domain::TAG_IDENTITY,
     /// A per-change signature within a sync session.
-    SyncChange = 0x11,
+    SyncChange = codec_domain::TAG_SYNC_CHANGE,
     /// The settlement statement of a `BatchSeal` (RFC-0015):
     /// `Ed25519(DST ‖ 0x12 ‖ settlement_payload)`.
-    Settlement = 0x12,
+    Settlement = codec_domain::TAG_SETTLEMENT,
     /// The session-level signature over the `SyncCommitment`.
-    SyncCommitment = 0x13,
+    SyncCommitment = codec_domain::TAG_SYNC_COMMITMENT,
     /// Binding of an RA-TLS certificate key to an enclave (RFC-0009):
     /// `report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_public_key) ‖ rm_digest)`.
-    RaTls = 0x14,
+    RaTls = codec_domain::TAG_RA_TLS,
     /// The attester key's certification of an enclave key (design §2.2).
     /// Signed by the SRA's **attester** (secp256k1 wallet) key, not the
     /// enclave key, and over `keccak256` of the tagged message rather than
     /// the message itself; it shares the tag space so no artefact of one
     /// key can be mistaken for the other's.
-    DeploymentRegistration = 0x21,
+    DeploymentRegistration = codec_domain::TAG_DEPLOYMENT_REGISTRATION,
 }
 
 impl SigningTag {
@@ -87,11 +89,7 @@ impl SigningTag {
 /// Frame `body` as `DST ‖ tag ‖ body` — the exact bytes handed to the
 /// signer or hasher.
 pub fn tagged_message(tag: SigningTag, body: &[u8]) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(DOMAIN_SEPARATOR.len() + 1 + body.len());
-    msg.extend_from_slice(DOMAIN_SEPARATOR);
-    msg.push(tag.as_byte());
-    msg.extend_from_slice(body);
-    msg
+    codec_domain::tagged_message(tag.as_byte(), body)
 }
 
 /// The 64-byte IDENTITY `report_data` (design §4.0):
@@ -187,80 +185,15 @@ impl CommitmentPayload<'_> {
     }
 }
 
-/// The settlement facts of one `BatchSeal` (RFC-0015). Two of them never
-/// travel on the wire and are supplied by each verifier: `fs_group_key`
-/// (the deduplication committee's threshold public key for `fs_epoch`) and
-/// the enclave identity (the `SyncCommitment`'s).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SettlementPayload<'a> {
-    /// The deduplication context the seal covers.
-    pub context: &'a [u8; 32],
-    /// This sealing attempt.
-    pub seal_id: &'a [u8],
-    /// The committee signing epoch that verified the batch.
-    pub fs_epoch: u32,
-    /// The committee's public key for that epoch, as the enclave verified
-    /// the handle against it.
-    pub fs_group_key: &'a [u8],
-    /// Digest of the runtime manifest the enclave booted with: L2 rebuilds
-    /// it from the registration, so a seal by this key under another
-    /// manifest (another data source) fails.
-    pub rm_digest: &'a [u8; 32],
-    /// The enclosing commitment's root: the committed state the total was
-    /// computed from.
-    pub commitment_root: &'a [u8],
-    /// The enclosing commitment's per-account sequence (RFC-0012).
-    pub sequence: u64,
-    /// ISO 4217 numeric currency code of the certified total.
-    pub currency: u16,
-    /// Whole units of the certified total.
-    pub units: u64,
-    /// Atto (10⁻¹⁸) units of the certified total.
-    pub atto: u64,
-    /// The settlement day the batch is dated to.
-    pub worldwide_day: u64,
-}
-
-impl SettlementPayload<'_> {
-    /// Serialize as `ctx ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key)
-    /// ‖ rm_digest ‖ lp(commitment_root) ‖ u64le(sequence) ‖ u16le(currency)
-    /// ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day)`.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            32 + 4
-                + self.seal_id.len()
-                + 4
-                + 4
-                + self.fs_group_key.len()
-                + 32
-                + 4
-                + self.commitment_root.len()
-                + 8
-                + 2
-                + 8
-                + 8
-                + 8,
-        );
-        out.extend_from_slice(self.context);
-        push_len_prefixed(&mut out, self.seal_id);
-        out.extend_from_slice(&self.fs_epoch.to_le_bytes());
-        push_len_prefixed(&mut out, self.fs_group_key);
-        out.extend_from_slice(self.rm_digest);
-        push_len_prefixed(&mut out, self.commitment_root);
-        out.extend_from_slice(&self.sequence.to_le_bytes());
-        out.extend_from_slice(&self.currency.to_le_bytes());
-        out.extend_from_slice(&self.units.to_le_bytes());
-        out.extend_from_slice(&self.atto.to_le_bytes());
-        out.extend_from_slice(&self.worldwide_day.to_le_bytes());
-        out
-    }
-}
+/// The settlement facts of one `BatchSeal` (RFC-0015): the layout lives in
+/// `bdp-seal-codec`, where every verifier rebuilds it from.
+pub use bdp_seal_codec::settlement::SettlementFields as SettlementPayload;
 
 /// Message signed under [`SigningTag::Settlement`]: `DST ‖ 0x12 ‖
 /// settlement_payload`. No session context: L2 knows no consent or account,
 /// and the payload's `context` already binds the attester and the cursor.
 pub fn settlement_signing_message(payload: &SettlementPayload<'_>) -> Vec<u8> {
-    tagged_message(SigningTag::Settlement, &payload.to_bytes())
+    payload.signing_message()
 }
 
 /// Message signed under [`SigningTag::SyncCommitment`]:
@@ -284,14 +217,6 @@ pub fn change_signing_message(ctx: &SessionContext, change_payload: &[u8]) -> Ve
     body.extend_from_slice(ctx.as_bytes());
     body.extend_from_slice(change_payload);
     tagged_message(SigningTag::SyncChange, &body)
-}
-
-fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-    // The wire carries proofs and roots of a few KiB at most; a length that
-    // does not fit u32 is a programming error, not a data condition.
-    let len = u32::try_from(bytes.len()).expect("length-prefixed field exceeds u32");
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(bytes);
 }
 
 #[cfg(test)]
@@ -395,6 +320,8 @@ mod tests {
             units: 1_234,
             atto: 500_000_000_000_000_000,
             worldwide_day: 20_331,
+            count: 42,
+            f_fold: &[0xF0; 32],
         };
         let mut expected = Vec::new();
         expected.extend_from_slice(&[0xC7; 32]);
@@ -411,6 +338,8 @@ mod tests {
         expected.extend_from_slice(&1_234u64.to_le_bytes());
         expected.extend_from_slice(&500_000_000_000_000_000u64.to_le_bytes());
         expected.extend_from_slice(&20_331u64.to_le_bytes());
+        expected.extend_from_slice(&42u64.to_le_bytes());
+        expected.extend_from_slice(&[0xF0; 32]);
         assert_eq!(payload.to_bytes(), expected);
         let msg = settlement_signing_message(&payload);
         assert_eq!(&msg[..14], DOMAIN_SEPARATOR);

@@ -18,16 +18,38 @@ chrono.workspace = true
 # Hashing — batch-context derivation
 sha2.workspace = true
 
+# Hex — context and attester addresses in logs and diagnostics
+hex.workspace = true
+
 # Observability
 tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
 
+# The stand-in committee that signs handles in the integration tests.
+bdp-sync-prover = { workspace = true, features = ["test-util"] }
+
+# The attester-signature recovery the fingerprint service performs, run here
+# against what this crate produces.
+k256.workspace = true
+sha3.workspace = true
+
+# A whole sealed sync: the local enclave that signs the seal, and the
+# standalone verifier a consumer would check it with.
+bdp-sync-prover-local.workspace = true
+bdp-sync-validator.workspace = true
+
+# Typed error details in the stand-in service's refusals.
+pilota.workspace = true
+
 # A stand-in fingerprint service for the integration tests: the generated server
 # half of the same vendored IDL the client is built from.
 volo.workspace = true
 volo-grpc.workspace = true
+
+# The stand-in service example logs what it accepts and refuses.
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

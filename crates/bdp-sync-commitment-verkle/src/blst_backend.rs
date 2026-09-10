@@ -218,6 +218,10 @@ pub static BLST_WEIGHTS: LazyLock<Vec<Fr>> =
 /// the embedded development SRS if nothing was.
 pub static BLST_SRS: LazyLock<BlstSrs> = LazyLock::new(|| srs_to_blst(crate::kzg::bls12_381_srs()));
 
+/// Per-query opening cache (see [`crate::kzg::OpeningCache`]).
+static BLST_OPENINGS: LazyLock<crate::kzg::OpeningCache<blst_p1>> =
+    LazyLock::new(crate::kzg::OpeningCache::new);
+
 /// Convert an arkworks SRS into blst types via the Zcash-standard
 /// compressed representation (shared by both libraries).
 fn srs_to_blst(ark_srs: &crate::kzg::KzgSrs<ark_bls12_381::Bls12_381>) -> BlstSrs {
@@ -421,8 +425,12 @@ fn create_multi_proof(queries: &[ProofQuery<'_, Fr, BlstVectorCommitment>]) -> B
     let weights = &*BLST_WEIGHTS;
     let mut transcript = BlstTranscript::new(b"vt-kzg-multi");
 
-    for q in queries {
-        transcript.append_g1(&g1_to_affine(q.commitment.inner()));
+    let affines: Vec<blst_p1_affine> = queries
+        .iter()
+        .map(|q| g1_to_affine(q.commitment.inner()))
+        .collect();
+    for (q, affine) in queries.iter().zip(&affines) {
+        transcript.append_g1(affine);
         transcript.append_scalar(&Fr::from(q.index as u64));
         transcript.append_scalar(&crate::tree::sparse::csvec_get(q.values, q.index));
     }
@@ -433,11 +441,13 @@ fn create_multi_proof(queries: &[ProofQuery<'_, Fr, BlstVectorCommitment>]) -> B
     let mut w_prime_agg = g1_zero();
     let mut gamma_power = Fr::one();
 
-    for q in queries {
-        let y = crate::tree::sparse::csvec_get(q.values, q.index);
-        let q_evals = quotient_evals_sparse(q.values, NODE_WIDTH, q.index, y, weights);
-        let q_csv = dense_to_csvec(&q_evals);
-        let pi = blst_sparse_msm(&srs.g1_powers, &q_csv);
+    for (q, affine) in queries.iter().zip(&affines) {
+        let pi = BLST_OPENINGS.get_or_compute(g1_affine_to_bytes(affine).to_vec(), q.index, || {
+            let y = crate::tree::sparse::csvec_get(q.values, q.index);
+            let q_evals = quotient_evals_sparse(q.values, NODE_WIDTH, q.index, y, weights);
+            let q_csv = dense_to_csvec(&q_evals);
+            blst_sparse_msm(&srs.g1_powers, &q_csv)
+        });
 
         let gp_scalar = fr_to_blst_scalar(&gamma_power);
         let z = Fr::from(q.index as u64);
@@ -515,6 +525,29 @@ pub struct BlstVectorCommitment;
 
 impl VectorCommitment<Fr> for BlstVectorCommitment {
     type Commitment = BlstCommitment;
+
+    /// The same point as the arkworks backend's, taken from its bytes so the
+    /// two backends can never disagree on a root.
+    fn extension_offset() -> Self::Commitment {
+        static OFFSET: LazyLock<blst_p1> = LazyLock::new(|| {
+            use ark_serialize::CanonicalSerialize;
+            let mut bytes = [0u8; 48];
+            crate::kzg::BLS12_381_EXTENSION_OFFSET
+                .serialize_compressed(&mut bytes[..])
+                .expect("48-byte compressed G1");
+            let affine = g1_affine_from_bytes(&bytes).expect("offset is a valid G1 point");
+            g1_from_affine(&affine)
+        });
+        BlstCommitment(*OFFSET)
+    }
+
+    fn add(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment {
+        BlstCommitment(g1_add(&a.0, &b.0))
+    }
+
+    fn sub(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment {
+        BlstCommitment(g1_add(&a.0, &g1_neg(&b.0)))
+    }
     type MultiProof = BlstMultiProof;
 
     fn commitment(values: &CsVec<Fr>) -> BlstCommitment {

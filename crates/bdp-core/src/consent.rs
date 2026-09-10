@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 // Re-export all consent types from bdp-integration so that
 // `use bdp_core::consent::*` keeps working.
@@ -141,6 +141,22 @@ pub struct RetentionPolicy {
     pub sweep_interval_secs: u64,
 }
 
+impl RetentionPolicy {
+    /// Refuse horizons that would delete on the first sweep (AR-2).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.terminal_days == 0 {
+            return Err("consent.retention.terminal_days must be at least 1".into());
+        }
+        if self.pending_hours == 0 {
+            return Err("consent.retention.pending_hours must be at least 1".into());
+        }
+        if self.sweep_interval_secs < 60 {
+            return Err("consent.retention.sweep_interval_secs must be at least 60".into());
+        }
+        Ok(())
+    }
+}
+
 impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
@@ -148,6 +164,81 @@ impl Default for RetentionPolicy {
             pending_hours: 24,
             sweep_interval_secs: 3600,
         }
+    }
+}
+
+/// The `consent.retention { … }` configuration section (RFC-0014), shared
+/// by every provider binary: the switch, and the [`RetentionPolicy`] it
+/// enables. The horizons default to the policy's own defaults, so the
+/// numbers live in one place.
+///
+/// The fields are spelled out rather than flattening a [`RetentionPolicy`]
+/// because serde's `flatten` cannot be combined with `deny_unknown_fields`,
+/// and a misspelt horizon must be a startup error, not a silent default.
+#[cfg(feature = "serde")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Run the retention janitor. Off by default: consent-service owns the
+    /// consent lifecycle today, and a BDP that deletes on its own clock
+    /// changes what other services see. Turn on deliberately.
+    pub enabled: bool,
+    /// Delete revoked, expired and errored consents this many days after
+    /// their last update.
+    pub terminal_days: u32,
+    /// Delete consents never authorized this many hours after creation.
+    pub pending_hours: u32,
+    /// Sweep interval, in seconds.
+    pub sweep_interval_secs: u64,
+}
+
+#[cfg(feature = "serde")]
+impl RetentionConfig {
+    /// The policy this section configures.
+    pub fn policy(&self) -> RetentionPolicy {
+        RetentionPolicy {
+            terminal_days: self.terminal_days,
+            pending_hours: self.pending_hours,
+            sweep_interval_secs: self.sweep_interval_secs,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        let policy = RetentionPolicy::default();
+        Self {
+            enabled: false,
+            terminal_days: policy.terminal_days,
+            pending_hours: policy.pending_hours,
+            sweep_interval_secs: policy.sweep_interval_secs,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod retention_config_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_follow_the_policy_and_are_off() {
+        let c: RetentionConfig = serde_json::from_str("{}").expect("empty section");
+        assert!(!c.enabled);
+        assert_eq!(c.policy(), RetentionPolicy::default());
+    }
+
+    #[test]
+    fn partial_sections_keep_the_other_defaults_and_typos_are_refused() {
+        let c: RetentionConfig =
+            serde_json::from_str(r#"{"enabled": true, "terminal_days": 7}"#).expect("partial");
+        assert!(c.enabled);
+        assert_eq!(c.policy().terminal_days, 7);
+        assert_eq!(
+            c.policy().pending_hours,
+            RetentionPolicy::default().pending_hours
+        );
+        assert!(serde_json::from_str::<RetentionConfig>(r#"{"terminal_day": 7}"#).is_err());
     }
 }
 
@@ -323,13 +414,29 @@ where
 
     /// Sweep every `policy.sweep_interval_secs` until the process ends.
     /// Spawn with `tokio::spawn`.
+    ///
+    /// The policy is validated again here as a backstop; every binary
+    /// validates it at startup (AR-2), so an invalid policy never reaches
+    /// this point.
     pub async fn run_retention_janitor(self: Arc<Self>, policy: RetentionPolicy) {
+        if let Err(e) = policy.validate() {
+            error!(error = %e, "consent retention janitor not started: invalid policy");
+            return;
+        }
         info!(
             terminal_days = policy.terminal_days,
             pending_hours = policy.pending_hours,
             sweep_interval_secs = policy.sweep_interval_secs,
             "consent retention janitor started (RFC-0014)"
         );
+        // Let the boot finish (the store envelope's keys are installed after
+        // the services are built) and spread the instances' sweeps out.
+        let jitter = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos() % 60))
+            .unwrap_or(0);
+        let first_delay = 30 + jitter;
+        tokio::time::sleep(std::time::Duration::from_secs(first_delay)).await;
         loop {
             match self.sweep_retention(&policy, Utc::now()).await {
                 Ok(sweep) if sweep.deleted.is_empty() && sweep.failed.is_empty() => {
@@ -346,10 +453,7 @@ where
                 ),
                 Err(e) => warn!(error = %e, "retention sweep failed"),
             }
-            tokio::time::sleep(std::time::Duration::from_secs(
-                policy.sweep_interval_secs.max(1),
-            ))
-            .await;
+            tokio::time::sleep(std::time::Duration::from_secs(policy.sweep_interval_secs)).await;
         }
     }
 }
@@ -3041,6 +3145,51 @@ mod tests {
                 .unwrap();
             assert_eq!(eraser.seen(), ["c-revoked"]);
             assert!(store.get_by_id("c-revoked").await.unwrap().is_none());
+        }
+
+        /// AR-2: every binary validates the policy at startup, so the
+        /// horizons that would delete on the first sweep are refused there.
+        #[test]
+        fn test_retention_policy_validate_refuses_deleting_horizons() {
+            let default = RetentionPolicy::default();
+            assert_eq!(default.validate(), Ok(()));
+
+            let zero_horizon = RetentionPolicy {
+                terminal_days: 0,
+                ..default
+            };
+            assert!(zero_horizon
+                .validate()
+                .unwrap_err()
+                .contains("terminal_days"));
+
+            let zero_pending = RetentionPolicy {
+                pending_hours: 0,
+                ..default
+            };
+            assert!(zero_pending
+                .validate()
+                .unwrap_err()
+                .contains("pending_hours"));
+
+            for interval in [0, 1, 59] {
+                let too_often = RetentionPolicy {
+                    sweep_interval_secs: interval,
+                    ..default
+                };
+                assert!(
+                    too_often.validate().unwrap_err().contains("at least 60"),
+                    "sweep_interval_secs {interval} must be refused"
+                );
+            }
+            assert_eq!(
+                RetentionPolicy {
+                    sweep_interval_secs: 60,
+                    ..default
+                }
+                .validate(),
+                Ok(())
+            );
         }
 
         #[tokio::test]

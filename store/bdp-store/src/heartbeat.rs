@@ -15,7 +15,11 @@ use bdp_integration::instance::Quarantine;
 use bdp_kv_store::{CasOutcome, KvStore};
 use rand_core::{OsRng, RngCore};
 
-use crate::{kv_to_domain, serialize};
+use crate::{kv_to_domain, versioned};
+
+/// Format tag of a stored `Beat` (AR-5).
+const BEAT_MAGIC: &[u8; 4] = b"BDPB";
+const BEAT_VERSION: u8 = 1;
 
 /// What one heartbeat writes.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -27,6 +31,7 @@ struct Beat {
 }
 
 /// One instance's heartbeat state.
+#[derive(Debug)]
 pub struct Heartbeat<S> {
     store: S,
     instance_id: [u8; 16],
@@ -43,6 +48,9 @@ pub enum BeatOutcome {
     Alive,
     /// Another writer holds our instance id: a clone or restored snapshot.
     Cloned { their_version: u64 },
+    /// Our record is at an older version than we wrote: the store was
+    /// restored from a backup taken after this instance booted.
+    StoreRolledBack { their_version: u64 },
     /// Our record is gone: the store was rolled back or replaced.
     RecordLost,
 }
@@ -105,10 +113,14 @@ impl<S: KvStore> Heartbeat<S> {
         if self.quarantine.is_quarantined() {
             return Ok(BeatOutcome::RecordLost);
         }
-        let value = serialize(&Beat {
-            at: now,
-            count: self.count + 1,
-        })?;
+        let value = versioned::serialize(
+            BEAT_MAGIC,
+            BEAT_VERSION,
+            &Beat {
+                at: now,
+                count: self.count + 1,
+            },
+        )?;
         let outcome = self
             .store
             .put_if_version(&self.key(), self.expected, &value)
@@ -119,6 +131,21 @@ impl<S: KvStore> Heartbeat<S> {
                 self.expected = Some(version);
                 self.count += 1;
                 Ok(BeatOutcome::Alive)
+            }
+            CasOutcome::Conflict { current: Some(cur) }
+                if self.expected.is_some_and(|e| cur.version < e) =>
+            {
+                tracing::error!(
+                    instance_id = %hex_id(&self.instance_id),
+                    expected = ?self.expected,
+                    found = cur.version,
+                    "instance record is older than this instance last wrote it: the store was \
+                     restored from a backup; QUARANTINED (restart on the restored store)"
+                );
+                self.quarantine.quarantine();
+                Ok(BeatOutcome::StoreRolledBack {
+                    their_version: cur.version,
+                })
             }
             CasOutcome::Conflict { current: Some(cur) } => {
                 tracing::error!(
@@ -145,8 +172,13 @@ impl<S: KvStore> Heartbeat<S> {
         }
     }
 
-    /// Beat every `interval` until quarantined or the store fails
-    /// repeatedly. Spawn with `tokio::spawn`.
+    /// Beat every `interval` until quarantined. Spawn with `tokio::spawn`.
+    ///
+    /// A store that cannot be reached is not a clone: the beat is retried
+    /// (with backoff, capped at the interval) and the next successful CAS
+    /// decides — it either succeeds, in which case nothing happened, or
+    /// conflicts, in which case the quarantine fires with the real reason.
+    /// A fleet-wide database blip must not quarantine the fleet.
     pub async fn run(mut self, interval: Duration) {
         tracing::info!(
             instance_id = %hex_id(&self.instance_id),
@@ -155,29 +187,25 @@ impl<S: KvStore> Heartbeat<S> {
         );
         let mut failures = 0u32;
         loop {
-            match self.beat(unix_now()).await {
-                Ok(BeatOutcome::Alive) => failures = 0,
+            let wait = match self.beat(unix_now()).await {
+                Ok(BeatOutcome::Alive) => {
+                    failures = 0;
+                    interval
+                }
                 Ok(_) => return,
                 Err(e) => {
                     failures += 1;
-                    tracing::warn!(error = %e, failures, "instance heartbeat write failed");
-                    if failures >= 10 {
-                        tracing::error!(
-                            "instance heartbeat failed 10 times in a row: the store is unreachable; \
-                             QUARANTINED"
-                        );
-                        self.quarantine.quarantine();
-                        return;
-                    }
+                    tracing::warn!(error = %e, failures, "instance heartbeat write failed; retrying");
+                    Duration::from_secs(1u64 << failures.min(6)).min(interval)
                 }
-            }
-            tokio::time::sleep(interval).await;
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 }
 
 fn hex_id(id: &[u8; 16]) -> String {
-    id.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(id)
 }
 
 fn unix_now() -> i64 {
@@ -267,5 +295,137 @@ mod tests {
             a.beat(3).await.unwrap(),
             BeatOutcome::Cloned { .. }
         ));
+    }
+
+    /// A record that comes back at an OLDER version than this instance
+    /// last wrote (a restore of a backup taken before the last beat)
+    /// quarantines with `StoreRolledBack`, not `Cloned`.
+    #[tokio::test]
+    async fn test_store_rolled_back_quarantines() {
+        let (b, n) = ns();
+        let q = Quarantine::new();
+        let mut hb = Heartbeat::new(n, q.clone());
+        hb.beat(1).await.unwrap();
+        hb.beat(2).await.unwrap();
+        hb.beat(3).await.unwrap();
+        assert_eq!(hb.expected_version(), Some(3));
+
+        // Simulate a restore to a backup taken before the third beat: wipe
+        // the record and rewrite it once, landing back at version 1.
+        let raw = b.namespace("instances");
+        raw.delete(&hb.key()).await.unwrap();
+        raw.put(&hb.key(), b"restored-from-backup").await.unwrap();
+
+        let outcome = hb.beat(4).await.unwrap();
+        assert_eq!(outcome, BeatOutcome::StoreRolledBack { their_version: 1 });
+        assert!(
+            q.is_quarantined(),
+            "a record older than this instance's own last write must quarantine"
+        );
+    }
+
+    /// A store whose `put_if_version` fails with a transient I/O error a
+    /// few times must be retried with backoff by `run`, never quarantining
+    /// — only a successful CAS that conflicts decides the instance is a
+    /// clone or rolled back.
+    #[derive(Clone)]
+    struct FlakyStore {
+        inner: InMemoryNamespace,
+        remaining_failures: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl bdp_kv_store::KvStore for FlakyStore {
+        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, bdp_kv_store::KvError> {
+            self.inner.get(key).await
+        }
+
+        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), bdp_kv_store::KvError> {
+            self.inner.put(key, value).await
+        }
+
+        async fn delete(&self, key: &[u8]) -> Result<(), bdp_kv_store::KvError> {
+            self.inner.delete(key).await
+        }
+
+        async fn list_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, bdp_kv_store::KvError> {
+            self.inner.list_all().await
+        }
+
+        async fn get_versioned(
+            &self,
+            key: &[u8],
+        ) -> Result<Option<bdp_kv_store::Versioned>, bdp_kv_store::KvError> {
+            self.inner.get_versioned(key).await
+        }
+
+        async fn put_if_version(
+            &self,
+            key: &[u8],
+            expected: Option<u64>,
+            value: &[u8],
+        ) -> Result<bdp_kv_store::CasOutcome, bdp_kv_store::KvError> {
+            let remaining = self
+                .remaining_failures
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if remaining > 0 {
+                self.remaining_failures
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(bdp_kv_store::KvError::Backend(
+                    "simulated transient I/O failure".to_string(),
+                ));
+            }
+            self.inner.put_if_version(key, expected, value).await
+        }
+    }
+
+    /// The loop must never quarantine on a store error, however many come
+    /// in a row: quarantine is for a conflicting write (a clone, a rolled
+    /// back store), not for an unreachable store. The count is deliberately
+    /// far above any threshold a "give up eventually" loop would use — an
+    /// implementation that quarantines after N consecutive errors fails
+    /// here for every N below the injected count.
+    #[tokio::test(start_paused = true)]
+    async fn test_run_retries_transient_errors_without_quarantining() {
+        let backend = InMemoryBackend::open(&[NamespaceConfig::new("instances")]);
+        let failures = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(12));
+        let store = FlakyStore {
+            inner: backend.namespace("instances"),
+            remaining_failures: std::sync::Arc::clone(&failures),
+        };
+        let q = Quarantine::new();
+        let hb = Heartbeat::new(store, q.clone());
+        let interval = Duration::from_secs(30);
+
+        let handle = tokio::spawn(hb.run(interval));
+
+        // With time paused, tokio auto-advances the clock to the next
+        // timer deadline once every task is parked on one — this walks
+        // through the exponential backoff (2s, 4s, 8s, 16s, then the
+        // 30 s interval) across the twelve injected failures almost
+        // instantly.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+
+        assert_eq!(
+            failures.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the flaky store must have exhausted its injected failures by now"
+        );
+        assert!(
+            !q.is_quarantined(),
+            "retried transient I/O failures must not quarantine the instance, however many \
+             come in a row"
+        );
+        // And the loop is beating again on the other side of them.
+        let beats = backend
+            .namespace("instances")
+            .list_all()
+            .await
+            .expect("list")
+            .len();
+        assert_eq!(
+            beats, 1,
+            "the heartbeat wrote its record once the store came back"
+        );
+        handle.abort();
     }
 }

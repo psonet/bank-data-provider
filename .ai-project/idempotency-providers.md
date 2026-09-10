@@ -134,7 +134,12 @@ Snapshot and commitment tree state use RocksDB native per-column-family
 TTL (default: 21 days, configurable via `commitment.retention_days`).
 Expired entries are removed automatically during compaction.
 
-Consent records have no TTL — they persist until explicit revocation.
+Consent records have no TTL — they persist until explicit deletion
+(`DeleteConsent`), or, when the optional retention janitor is enabled
+(`consent.retention.enabled`, off by default; RFC-0014), until they can no
+longer produce data (terminal states after `terminal_days`, never
+authorized after `pending_hours`). Deleting a consent erases its
+snapshots, tree states, sync head and pending-index entry with it.
 
 New column families storing ephemeral data must specify a TTL.
 
@@ -175,8 +180,12 @@ family names and TTL policies. Current standard namespaces:
 |-----------|-----|---------|
 | `consent_records` | None (persistent) | All |
 | `pending_index` | None (persistent) | All |
+| `provider_ref_index` | None (persistent) | All |
 | `snapshots` | `retention_days` | Path A (Yapily, Fake) |
 | `sync_state` | `retention_days` | All |
+| `sync_heads` | None (persistent; erased with the consent) | All (RFC-0012) |
+| `instances` | None | All (RFC-0012 heartbeat) |
+| `store_meta` | None (persistent) | All (RFC-0014 epoch ledger) |
 
 New namespaces must be documented here and in the provider guide.
 

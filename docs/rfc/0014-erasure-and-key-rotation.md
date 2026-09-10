@@ -78,10 +78,47 @@ epoch.
 
 **Retiring** an epoch (listing it in `retired_epochs`) makes the enclave
 refuse to derive its KEK. Every record still wrapped under it becomes
-unreadable, with a distinct error naming the epoch. The ledger refuses a
-retirement of the current epoch, and warns when the retired epoch's sweep
-never completed (records will be lost, which is the point only if it was
-meant).
+unreadable, with a distinct error naming the epoch; the re-wrap sweep
+deletes such records, and a full scan skips any it has not reached rather
+than failing.
+
+Retirement is **re-wrap-then-retire**, with no exception: the one boot
+that retires an epoch derives its key once more, keeps the epoch open for
+its own process, sweeps the records still sealed under it to the current
+epoch, and records the retirement only when that sweep left nothing under
+it — otherwise the retirement waits for the next boot. A rolling restart
+can leave an instance sealing under the old epoch after another instance's
+sweep completed, and those records are live; erasing them because the
+ledger said "swept" would lose data nobody asked to erase. An epoch that
+never held a record (a fresh deployment configured at a later epoch, or a
+store sealed before the ledger existed) goes down the same path: the sweep
+finds nothing and the retirement is recorded, with the epoch's `kek_id`
+recorded alongside it so later boots recognise its records.
+
+The key must be derivable for that boot. If the deriver cannot produce it
+the retirement is **deferred** with a warning and the ledger is left
+alone; a plan with no deriver at all is refused by name
+(`cannot retire epoch N without a key deriver`). Recording a retirement
+the boot cannot carry out would leave records in the namespace that no
+instance can read, re-wrap or attribute — erasure in name only.
+
+What an old-epoch instance writes *after* the retiring boot's sweep is the
+residual: it is under a retired epoch, and the ledger's `erased_through`
+(the highest retired epoch whose leftovers a sweep has deleted) keeps
+every boot sweeping until one comes back clean, which is what deletes it.
+
+Retirement is one-way: the ledger refuses to reopen an epoch it records as
+retired, whatever the configuration says later, and refuses a retirement
+of the current epoch. Sweeps on several instances cooperate: a record
+another instance already moved counts as re-wrapped and one deleted under
+the sweep counts as done, so the ledger still records the completed sweep.
+A sweep that leaves something behind defers only the retirements it can
+attribute to: a record under a key id this deployment has never derived
+(another deployment's row) is counted apart, warned about and left alone,
+because one such row must not defer every retirement for ever. The sweep
+runs only while the ledger's `rewrapped_through` is below the current
+epoch, a retirement is pending, or `erased_through` lags the highest
+retired epoch; otherwise a boot scans nothing.
 
 **What retiring an epoch does and does not prove.** The KEK is a function
 of the enclave seed and the epoch; the material to re-derive it exists as
@@ -116,7 +153,9 @@ costs a scan on an ordinary "unknown id" call. The retention janitor
 treats a `ConsentNotFound` from its own delete as success — another
 instance's sweep got there first.
 
-A **retention janitor** runs in every binary: every
+A **retention janitor** is available in every binary, **off by default**
+(consent-service owns the consent lifecycle today; a deployment turns it
+on deliberately): every
 `consent.retention.sweep_interval_secs` it deletes, through the same
 `delete_consent` path (so the provider is told and everything cascades),
 consents that are `Revoked`, `Expired` or `Error` for longer than

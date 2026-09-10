@@ -16,20 +16,17 @@
 //! would not hash-match.
 //!
 //! The canonical encoding is re-implemented here from wire fields, without
-//! depending on `bdp-sync-prover`; tests cross-check the two byte for byte.
+//! depending on `bdp-sync-prover` (the cursor itself is `bdp-seal-codec`'s,
+//! shared with it); tests cross-check the two byte for byte.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use sha2::{Digest, Sha256};
 
-use crate::domain::push_len_prefixed;
+use bdp_seal_codec::wire::push_u32;
 
-fn push_u32(out: &mut Vec<u8>, n: usize) {
-    #[allow(clippy::cast_possible_truncation)] // a handful of measurements
-    let n = n as u32;
-    out.extend_from_slice(&n.to_le_bytes());
-}
+use crate::domain::push_len_prefixed;
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -207,6 +204,14 @@ pub enum SourceViolation {
     /// The upstream is pinned to a CA the policy does not list for the
     /// provider (RFC-0016).
     UnknownUpstreamPin { actual: [u8; 32] },
+    /// The policy requires an accepted SRS list and has none: without one
+    /// any non-development SRS, including one the prover made itself,
+    /// would pass.
+    NoAcceptedSrs,
+    /// The policy requires an accepted upstream-pin list for the provider
+    /// and has none: without one any pinned CA, including the operator's
+    /// own, would pass (RFC-0016).
+    NoAcceptedUpstreamPins { provider: String },
     /// The manifest pins a deduplication committee. Since RFC-0015 the
     /// field is reserved zero — the committee is disclosed with each seal,
     /// not configured — so a non-zero value is a manifest written under
@@ -256,6 +261,13 @@ impl fmt::Display for SourceViolation {
             Self::UnknownUpstreamPin { actual } => {
                 write!(f, "upstream CA pin {} is not accepted", hex::encode(actual))
             }
+            Self::NoAcceptedSrs => f.write_str(
+                "the policy lists no accepted SRS digest (a production policy must pin the ceremony)",
+            ),
+            Self::NoAcceptedUpstreamPins { provider } => write!(
+                f,
+                "the policy lists no accepted upstream CA for provider '{provider}' (upstream_pins)"
+            ),
             Self::UnexpectedCommitteePin { actual } => write!(
                 f,
                 "runtime manifest pins committee {}; the field is reserved zero since the \
@@ -304,9 +316,15 @@ pub struct SourcePolicy {
     /// the platform root store (RFC-0016).
     pub require_upstream_pins: bool,
     /// Per provider, the CA digests the upstream may be pinned to
-    /// (RFC-0016). A provider absent from the map accepts any pinned set;
-    /// one present accepts only pins in its list.
+    /// (RFC-0016). A provider present accepts only pins in its list; one
+    /// absent accepts any pinned set unless `require_accepted_upstream_pins`.
     pub accepted_upstream_pins: BTreeMap<String, Vec<[u8; 32]>>,
+    /// Refuse to evaluate with an empty `accepted_srs_digests`: a
+    /// production verifier must say which ceremony it trusts.
+    pub require_accepted_srs: bool,
+    /// Refuse a provider with no `accepted_upstream_pins` entry: a
+    /// production verifier must say which CAs it accepts for the upstream.
+    pub require_accepted_upstream_pins: bool,
 }
 
 /// The production jurisdiction → scheme table (RFC-0016): which
@@ -358,6 +376,8 @@ impl SourcePolicy {
             jurisdiction_schemes: BTreeMap::new(),
             require_upstream_pins: false,
             accepted_upstream_pins: BTreeMap::new(),
+            require_accepted_srs: false,
+            require_accepted_upstream_pins: false,
         }
     }
 
@@ -398,6 +418,10 @@ impl SourcePolicy {
             jurisdiction_schemes: production_jurisdiction_schemes(),
             require_upstream_pins: true,
             accepted_upstream_pins: BTreeMap::new(),
+            // The lists come from the verifier's registry; a production
+            // policy without them refuses rather than accepts anything.
+            require_accepted_srs: true,
+            require_accepted_upstream_pins: true,
         }
     }
 
@@ -450,6 +474,9 @@ impl SourcePolicy {
         if self.forbid_dev_srs && *m.srs_digest == bdp_sync_commitment_verkle::dev_srs_digest() {
             violations.push(SourceViolation::DevelopmentSrs);
         }
+        if self.require_accepted_srs && self.accepted_srs_digests.is_empty() {
+            violations.push(SourceViolation::NoAcceptedSrs);
+        }
         if !self.accepted_srs_digests.is_empty()
             && !self.accepted_srs_digests.contains(m.srs_digest)
         {
@@ -486,12 +513,20 @@ impl SourcePolicy {
         if self.require_upstream_pins && m.upstream_pins.is_empty() {
             violations.push(SourceViolation::UpstreamNotPinned);
         }
-        if let Some(accepted) = self.accepted_upstream_pins.get(m.provider) {
-            for pin in m.upstream_pins {
-                if !accepted.contains(pin) {
-                    violations.push(SourceViolation::UnknownUpstreamPin { actual: *pin });
+        match self.accepted_upstream_pins.get(m.provider) {
+            Some(accepted) => {
+                for pin in m.upstream_pins {
+                    if !accepted.contains(pin) {
+                        violations.push(SourceViolation::UnknownUpstreamPin { actual: *pin });
+                    }
                 }
             }
+            None if self.require_accepted_upstream_pins => {
+                violations.push(SourceViolation::NoAcceptedUpstreamPins {
+                    provider: m.provider.to_string(),
+                });
+            }
+            None => {}
         }
 
         if violations.is_empty() {
@@ -504,6 +539,8 @@ impl SourcePolicy {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
 
     const PEERS: &[Vec<u8>] = &[];
@@ -515,8 +552,30 @@ mod tests {
     const PINS: &[[u8; 32]] = &[[0xCA; 32]];
     const NO_PINS: &[[u8; 32]] = &[];
 
+    /// The production policy as a verifier's registry would fill it: the
+    /// ceremony digest and the providers' CA pins; `SourcePolicy::production`
+    /// on its own trusts none of them.
     fn production() -> SourcePolicy {
-        SourcePolicy::production()
+        let mut p = SourcePolicy::production();
+        p.accepted_srs_digests = vec![*SRS];
+        for provider in ["teller", "plaid", "yapily"] {
+            p.accepted_upstream_pins
+                .insert(provider.into(), vec![[0xCA; 32]]);
+        }
+        p
+    }
+
+    #[test]
+    fn test_production_policy_refuses_to_run_without_its_lists() {
+        let bare = SourcePolicy::production();
+        let violations = bare.evaluate(&teller_prod()).unwrap_err();
+        assert!(violations.contains(&SourceViolation::NoAcceptedSrs));
+        assert!(
+            violations.contains(&SourceViolation::NoAcceptedUpstreamPins {
+                provider: "teller".into()
+            })
+        );
+        assert_eq!(production().evaluate(&teller_prod()), Ok(()));
     }
 
     fn teller_prod() -> ManifestFields<'static> {
@@ -671,9 +730,12 @@ mod tests {
             provider: "acme",
             ..teller_prod()
         };
-        assert_eq!(
-            policy.evaluate(&unknown),
-            Err(vec![SourceViolation::UnknownProvider("acme".into())])
+        let violations = policy.evaluate(&unknown).unwrap_err();
+        assert!(violations.contains(&SourceViolation::UnknownProvider("acme".into())));
+        assert!(
+            violations.contains(&SourceViolation::NoAcceptedUpstreamPins {
+                provider: "acme".into()
+            })
         );
     }
 
@@ -723,10 +785,8 @@ mod tests {
             srs_digest: &dev,
             ..teller_prod()
         };
-        assert_eq!(
-            policy.evaluate(&on_dev),
-            Err(vec![SourceViolation::DevelopmentSrs])
-        );
+        let violations = policy.evaluate(&on_dev).unwrap_err();
+        assert!(violations.contains(&SourceViolation::DevelopmentSrs));
         let mut pinned = production();
         pinned.accepted_srs_digests = vec![[0xEE; 32]];
         assert!(matches!(
@@ -816,8 +876,16 @@ mod tests {
             .accepted_upstream_pins
             .insert("teller".into(), vec![[0xCB; 32], [0xCA; 32]]);
         assert_eq!(listed.evaluate(&teller_prod()), Ok(()));
-        // A provider the verifier lists no pins for accepts any pinned set.
+        // A provider the verifier lists no pins for is refused under the
+        // production policy, and accepted under one that does not insist.
         listed.accepted_upstream_pins.remove("teller");
+        assert_eq!(
+            listed.evaluate(&teller_prod()),
+            Err(vec![SourceViolation::NoAcceptedUpstreamPins {
+                provider: "teller".into()
+            }])
+        );
+        listed.require_accepted_upstream_pins = false;
         assert_eq!(listed.evaluate(&teller_prod()), Ok(()));
     }
 

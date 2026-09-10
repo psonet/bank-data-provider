@@ -43,6 +43,14 @@ pub struct ClusterConfig {
     pub listen_address: Option<String>,
     /// Per-peer timeout for the join exchange.
     pub join_timeout: Duration,
+    /// Rounds over the peer list before giving up.
+    pub join_rounds: u32,
+    /// Start a new identity when peers are configured but none answered.
+    pub allow_genesis: bool,
+    /// TCB floors applied to peers (empty: none).
+    pub peer_tcb_floors: std::collections::BTreeMap<String, u32>,
+    /// AMD CRLs (DER) consulted for peers' chains (empty: not checked).
+    pub crls: Vec<Vec<u8>>,
 }
 
 impl ClusterConfig {
@@ -62,6 +70,16 @@ pub struct SnpCluster {
     pub key_distribution: Option<KeyDistributionServer>,
 }
 
+impl std::fmt::Debug for SnpCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnpCluster")
+            .field("enclave", &self.enclave)
+            .field("origin", &self.origin)
+            .field("key_distribution", &self.key_distribution.is_some())
+            .finish()
+    }
+}
+
 struct SeedHolder([u8; 32]);
 
 impl SeedProvider for SeedHolder {
@@ -76,6 +94,24 @@ impl SeedProvider for SeedHolder {
 /// injected in tests). The seed a joiner receives is the same secret the
 /// member protects in its cache; it exists only in guest memory and inside
 /// the RA-TLS session.
+/// Run a synchronous boot step — taking a report, which may fetch the
+/// VCEK chain from the KDS — without holding a runtime worker.
+///
+/// On a multi-thread runtime `block_in_place` hands the worker's queue to
+/// another thread for the duration; on a current-thread runtime there is
+/// no other worker to free, so the step simply runs (boot is sequential
+/// and nothing else is scheduled behind it).
+fn blocking_boot_step<T>(step: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(step)
+        }
+        _ => step(),
+    }
+}
+
 pub async fn boot_cluster<S>(
     source: S,
     sealer: &dyn Sealer,
@@ -105,7 +141,10 @@ where
     // The RA-TLS identity is needed both to join and to serve; issue it once.
     let tls_identity = if cluster.is_clustered() {
         let attester = SnpAttester::new(source.clone(), manifest.clone());
-        Some(issue_identity(&attester).map_err(|e| SnpError::Peer(e.to_string()))?)
+        Some(
+            blocking_boot_step(|| issue_identity(&attester))
+                .map_err(|e| SnpError::Peer(e.to_string()))?,
+        )
     } else {
         None
     };
@@ -114,20 +153,42 @@ where
         None => None,
     };
 
-    // 2. Peers.
+    // 2. Peers: several rounds with backoff, since during a rolling restart
+    //    the peers are often still booting themselves.
     if seed.is_none() && !cluster.peers.is_empty() {
         let (identity, policy) = (
             tls_identity.as_ref().expect("issued when clustered"),
             policy.as_ref().expect("built when clustered"),
         );
-        for peer in &cluster.peers {
-            match fetch_seed(peer, identity, policy, cluster.join_timeout).await {
-                Ok(s) => {
-                    seed = Some((s, IdentityOrigin::ReceivedFromPeer));
-                    break;
+        'rounds: for round in 0..cluster.join_rounds.max(1) {
+            for peer in &cluster.peers {
+                match fetch_seed(peer, identity, policy, cluster.join_timeout).await {
+                    Ok(s) => {
+                        seed = Some((s, IdentityOrigin::ReceivedFromPeer));
+                        break 'rounds;
+                    }
+                    Err(e) => {
+                        warn!(peer, round = round + 1, error = %e, "could not obtain the enclave key from peer")
+                    }
                 }
-                Err(e) => warn!(peer, error = %e, "could not obtain the enclave key from peer"),
             }
+            if round + 1 < cluster.join_rounds {
+                let wait = Duration::from_millis(500u64 << round.min(5));
+                tokio::time::sleep(wait).await;
+            }
+        }
+        // 3a. Peers configured, none answered: a new identity here would fork
+        //     the deployment (and, with the store key derived from the seed,
+        //     leave this node unable to read any existing consent). Refuse
+        //     unless the operator said otherwise.
+        if seed.is_none() && !cluster.allow_genesis {
+            return Err(SnpError::Peer(format!(
+                "none of the {} configured peers provided the enclave key after {} rounds; \
+                 refusing to start a new deployment identity (set tee.snp.allow_genesis = true \
+                 to create one deliberately)",
+                cluster.peers.len(),
+                cluster.join_rounds.max(1)
+            )));
         }
     }
 
@@ -140,7 +201,9 @@ where
         )
     });
 
-    let enclave = SnpEnclave::with_signing_key(&source, manifest, SigningKey::from_bytes(&seed))?;
+    let enclave = blocking_boot_step(|| {
+        SnpEnclave::with_signing_key(&source, manifest, SigningKey::from_bytes(&seed))
+    })?;
     if let Some(cache) = cache {
         if origin != IdentityOrigin::RestoredFromCache {
             cache.store(sealer, ENCLAVE_TYPE_ID, &seed)?;
@@ -189,14 +252,18 @@ fn peer_policy(
     Ok(PeerPolicy {
         snp_roots: roots,
         attestation: {
-            // Peers hold no AMD CRL; revocation is the consumer's check
-            // (RFC-0016), the peer policy is measurement and policy bits.
-            let mut policy = AttestationPolicy::production(allowed, Default::default());
-            policy.require_revocation_check = false;
+            let mut policy =
+                AttestationPolicy::production(allowed, cluster.peer_tcb_floors.clone());
+            // Floors and CRLs apply to peers when the operator configured
+            // them (`peer_tcb_floors`, `amd_crl_file`); the measurement list
+            // is never empty (it holds at least our own).
+            policy.require_tcb_floors = !cluster.peer_tcb_floors.is_empty();
+            policy.require_revocation_check = !cluster.crls.is_empty();
             policy
         },
         required_rm_digest: Some(manifest.digest()),
         accept_local: false,
+        crls: cluster.crls.clone(),
     })
 }
 
@@ -253,6 +320,10 @@ mod tests {
             peer_measurements: allowed.iter().map(|m| m.to_vec()).collect(),
             listen_address: listen.then(|| "127.0.0.1:0".to_string()),
             join_timeout: Duration::from_secs(5),
+            join_rounds: 1,
+            allow_genesis: true,
+            peer_tcb_floors: Default::default(),
+            crls: Vec::new(),
         }
     }
 
@@ -332,6 +403,46 @@ mod tests {
         .expect("boot D");
         assert_eq!(d.origin, IdentityOrigin::Generated);
         assert_ne!(d.enclave.public_key(), a.enclave.public_key());
+    }
+
+    /// Peers configured, none reachable: the boot refuses to mint a new
+    /// identity unless told to (stack review, RFC-0009).
+    #[tokio::test]
+    async fn test_unreachable_peers_do_not_fall_through_to_genesis() {
+        let roots = TestPki::get().roots();
+        let allowed = [M_A];
+        let m = manifest(allowed.iter().map(|x| x.to_vec()).collect());
+        let mut cfg = member_config(false, &allowed, vec!["127.0.0.1:1".to_string()]);
+        cfg.join_timeout = Duration::from_millis(500);
+        cfg.allow_genesis = false;
+        let err = boot_cluster(
+            PkiSource { measurement: M_A },
+            &FakeSealer::new(1, 1),
+            None,
+            m.clone(),
+            &cfg,
+            roots.clone(),
+        )
+        .await
+        .err()
+        .expect("no peer answered: refuse");
+        assert!(
+            matches!(err, SnpError::Peer(ref msg) if msg.contains("refusing to start a new deployment identity")),
+            "{err}"
+        );
+        // The operator's explicit choice.
+        cfg.allow_genesis = true;
+        let booted = boot_cluster(
+            PkiSource { measurement: M_A },
+            &FakeSealer::new(1, 1),
+            None,
+            m,
+            &cfg,
+            roots,
+        )
+        .await
+        .expect("genesis allowed");
+        assert_eq!(booted.origin, IdentityOrigin::Generated);
     }
 
     #[tokio::test]

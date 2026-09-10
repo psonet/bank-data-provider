@@ -28,7 +28,9 @@ pub const NODE_WIDTH: usize = 256;
 /// the slot inside the leaf.
 pub const STEM_LEN: usize = 31;
 /// Deepest internal node: two stems agreeing on 30 bytes still differ in
-/// the 31st, so a leaf is never deeper than `MAX_DEPTH`.
+/// the 31st, so a leaf is never deeper than `MAX_DEPTH`, and a proof never
+/// carries more than `MAX_DEPTH - 1` internal nodes below the root (the
+/// deepest internal node is at path length 30).
 pub const MAX_DEPTH: usize = STEM_LEN;
 
 /// A single opening query: commitment + sparse evaluation vector + opening index.
@@ -80,6 +82,31 @@ pub trait VectorCommitment<F: PrimeField> {
 
     /// Batch-verify a multi-proof against multiple queries.
     fn verify(queries: &[VerifyQuery<'_, F, Self>], proof: &Self::MultiProof) -> bool;
+
+    /// The fixed nothing-up-my-sleeve point `H` that separates extension
+    /// commitments from internal nodes (RFC-0011 revision 2): a leaf's
+    /// `E = Commit([1, stem_fe, scalar(C_v)]) + H`. Because `H` has no known
+    /// discrete log with respect to the SRS, `E` has no known polynomial and
+    /// cannot be opened at any index, so a prover cannot present a leaf as
+    /// one more internal node (or an internal node as a leaf) on a proof
+    /// path. Must be the same point on every backend.
+    fn extension_offset() -> Self::Commitment;
+
+    /// Group addition of two commitments.
+    fn add(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment;
+
+    /// Group subtraction `a - b`.
+    fn sub(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment;
+}
+
+/// `E = C_E + H`: what the parent slot links to.
+fn mark_extension<F: PrimeField, VC: VectorCommitment<F>>(c_e: &VC::Commitment) -> VC::Commitment {
+    VC::add(c_e, &VC::extension_offset())
+}
+
+/// `C_E = E - H`: the commitment the extension vector actually opens.
+fn unmark_extension<F: PrimeField, VC: VectorCommitment<F>>(e: &VC::Commitment) -> VC::Commitment {
+    VC::sub(e, &VC::extension_offset())
 }
 
 // ── Nodes ────────────────────────────────────────────────────────────────
@@ -99,7 +126,9 @@ pub struct Leaf<F: PrimeField, VC: VectorCommitment<F>> {
     pub stem: [u8; STEM_LEN],
     /// `C_v`: the values, indexed by `key[31]`.
     pub values: Node<F, VC>,
-    /// `E = Commit([1, stem_fe, scalar(C_v)])`: what the parent slot links to.
+    /// `E = Commit([1, stem_fe, scalar(C_v)]) + H`: what the parent slot
+    /// links to. `H` is [`VectorCommitment::extension_offset`]; the vector
+    /// itself opens under `E - H`.
     pub ext: VC::Commitment,
 }
 
@@ -205,7 +234,7 @@ impl<F: PrimeField, VC: VectorCommitment<F>> Proof<F, VC> {
         let mut byte = [0u8; 1];
         r.read_exact(&mut byte)?;
         let d = byte[0] as usize;
-        if d > MAX_DEPTH {
+        if d >= MAX_DEPTH {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "path too deep"));
         }
         let mut internals = Vec::with_capacity(d);
@@ -307,7 +336,10 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
 
     fn new_leaf(stem: [u8; STEM_LEN]) -> Leaf<F, VC> {
         let values = Self::zero_node();
-        let ext = VC::commitment(&ext_values(&stem, values.commitment.as_scalar_field()));
+        let ext = mark_extension::<F, VC>(&VC::commitment(&ext_values(
+            &stem,
+            values.commitment.as_scalar_field(),
+        )));
         Leaf { stem, values, ext }
     }
 
@@ -448,7 +480,7 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
             VC::update_commitment(&leaf.values.commitment, suffix, old_value, value);
         // E is a three-term vector; recommitting it is as cheap as a delta.
         let new_cv_scalar = leaf.values.commitment.as_scalar_field();
-        leaf.ext = VC::commitment(&ext_values(&leaf.stem, new_cv_scalar));
+        leaf.ext = mark_extension::<F, VC>(&VC::commitment(&ext_values(&leaf.stem, new_cv_scalar)));
 
         match (old_value.is_zero(), value.is_zero()) {
             (true, false) => self.live_count += 1,
@@ -509,6 +541,7 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
         let mut depth = 0usize;
         let terminal;
         let leaf_ext_values;
+        let leaf_ext_c;
         loop {
             queries.push(ProofQuery {
                 commitment: &parent.commitment,
@@ -528,19 +561,21 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
                 Some(Child::Leaf(leaf)) => {
                     leaf_ext_values =
                         ext_values(&leaf.stem, leaf.values.commitment.as_scalar_field());
+                    // The extension vector opens under `E - H`.
+                    leaf_ext_c = unmark_extension::<F, VC>(&leaf.ext);
                     if leaf.stem == stem {
                         queries.push(ProofQuery {
-                            commitment: &leaf.ext,
+                            commitment: &leaf_ext_c,
                             values: &leaf_ext_values,
                             index: 0,
                         });
                         queries.push(ProofQuery {
-                            commitment: &leaf.ext,
+                            commitment: &leaf_ext_c,
                             values: &leaf_ext_values,
                             index: 1,
                         });
                         queries.push(ProofQuery {
-                            commitment: &leaf.ext,
+                            commitment: &leaf_ext_c,
                             values: &leaf_ext_values,
                             index: 2,
                         });
@@ -555,12 +590,12 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
                         };
                     } else {
                         queries.push(ProofQuery {
-                            commitment: &leaf.ext,
+                            commitment: &leaf_ext_c,
                             values: &leaf_ext_values,
                             index: 0,
                         });
                         queries.push(ProofQuery {
-                            commitment: &leaf.ext,
+                            commitment: &leaf_ext_c,
                             values: &leaf_ext_values,
                             index: 1,
                         });
@@ -618,7 +653,7 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
         root: &VC::Commitment,
     ) -> bool {
         let d = proof.internals.len();
-        if d > MAX_DEPTH {
+        if d >= MAX_DEPTH {
             return false;
         }
         let stem = stem_of(key);
@@ -644,21 +679,25 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
             value: terminal_scalar,
         });
 
-        // The terminal.
+        // The terminal. The chain links to `E` (the parent slot holds
+        // `scalar(E)`), but the extension vector opens under `E - H`: a
+        // commitment that is really an internal node has no polynomial there.
+        let ext_c;
         match (&proof.terminal, value) {
             (Terminal::Leaf { ext, values }, v) => {
+                ext_c = unmark_extension::<F, VC>(ext);
                 queries.push(VerifyQuery {
-                    commitment: ext,
+                    commitment: &ext_c,
                     index: 0,
                     value: F::one(),
                 });
                 queries.push(VerifyQuery {
-                    commitment: ext,
+                    commitment: &ext_c,
                     index: 1,
                     value: stem_to_field(&stem),
                 });
                 queries.push(VerifyQuery {
-                    commitment: ext,
+                    commitment: &ext_c,
                     index: 2,
                     value: values.as_scalar_field(),
                 });
@@ -672,13 +711,14 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
                 if *other == stem {
                     return false;
                 }
+                ext_c = unmark_extension::<F, VC>(ext);
                 queries.push(VerifyQuery {
-                    commitment: ext,
+                    commitment: &ext_c,
                     index: 0,
                     value: F::one(),
                 });
                 queries.push(VerifyQuery {
-                    commitment: ext,
+                    commitment: &ext_c,
                     index: 1,
                     value: stem_to_field(other),
                 });
@@ -855,6 +895,92 @@ mod tests {
                     assert!(!tree.verify_membership(&wrong, &proof, &root));
                 }
 
+                /// Regression for the absence-proof forgery (review of
+                /// RFC-0011): without the extension offset, a leaf's
+                /// `E = Commit([1, stem, scalar(C_v)])` could be appended to
+                /// the chain as one more internal node and opened to zero at
+                /// any index >= 3, proving a present key absent. With `E =
+                /// C_E + H` the forger has no polynomial for `E` and the
+                /// multiproof over it fails.
+                #[test]
+                fn a_leaf_extension_cannot_pose_as_an_internal_node() {
+                    type Vc = <$tree_ty as TreeVc>::Vc;
+                    let mut tree = <$tree_ty>::new();
+                    let mut key = [0u8; 32];
+                    key[0] = 0x11;
+                    key[1] = 0x22; // >= 3: a slot the extension vector leaves at zero
+                    key[31] = 5;
+                    let elem = element_with_key::<$field>(key, 42);
+                    let (root, honest) = tree.insert_with_proof(&elem);
+                    assert!(tree.verify_membership(&elem, &honest, &root));
+                    let leaf = tree.leaf(&key).expect("present");
+                    let d = honest.internals.len();
+                    assert_eq!(d, 0, "a lone stem sits at depth 1");
+
+                    // The forger knows every polynomial an honest prover
+                    // knows, including the extension vector.
+                    let ext_vals = ext_values(&leaf.stem, leaf.values.commitment.as_scalar_field());
+                    let mut queries: Vec<ProofQuery<'_, $field, Vc>> = vec![ProofQuery {
+                        commitment: &tree.root.commitment,
+                        values: &tree.root.values,
+                        index: key[0] as usize,
+                    }];
+                    queries.push(ProofQuery {
+                        commitment: &leaf.ext,
+                        values: &ext_vals,
+                        index: key[1] as usize,
+                    });
+                    let forged = Proof {
+                        internals: vec![leaf.ext.clone()],
+                        terminal: Terminal::Empty,
+                        proof: Vc::proof(&queries),
+                    };
+                    assert!(
+                        !<$tree_ty>::verify_key(&key, None, &forged, &root),
+                        "a present key was proven absent through its own extension"
+                    );
+
+                    // Through C_v: E[2] = scalar(C_v), then an empty value slot.
+                    let mut key2 = [0u8; 32];
+                    key2[0] = 0x33;
+                    key2[1] = 2;
+                    key2[2] = 9;
+                    key2[31] = 5;
+                    let elem2 = element_with_key::<$field>(key2, 7);
+                    let (root2, honest2) = tree.insert_with_proof(&elem2);
+                    assert_eq!(honest2.internals.len(), 0);
+                    let leaf2 = tree.leaf(&key2).expect("present");
+                    let ext_vals2 =
+                        ext_values(&leaf2.stem, leaf2.values.commitment.as_scalar_field());
+                    let queries2: Vec<ProofQuery<'_, $field, Vc>> = vec![
+                        ProofQuery {
+                            commitment: &tree.root.commitment,
+                            values: &tree.root.values,
+                            index: key2[0] as usize,
+                        },
+                        ProofQuery {
+                            commitment: &leaf2.ext,
+                            values: &ext_vals2,
+                            index: 2,
+                        },
+                        ProofQuery {
+                            commitment: &leaf2.values.commitment,
+                            values: &leaf2.values.values,
+                            index: key2[2] as usize,
+                        },
+                    ];
+                    let forged2 = Proof {
+                        internals: vec![leaf2.ext.clone(), leaf2.values.commitment.clone()],
+                        terminal: Terminal::Empty,
+                        proof: Vc::proof(&queries2),
+                    };
+                    assert!(
+                        !<$tree_ty>::verify_key(&key2, None, &forged2, &root2),
+                        "a present key was proven absent through its value vector"
+                    );
+                    assert!(tree.verify_membership(&elem2, &honest2, &root2));
+                }
+
                 #[test]
                 fn root_changes_on_insert() {
                     let mut tree = <$tree_ty>::new();
@@ -989,6 +1115,67 @@ mod tests {
                     assert!(<$tree_ty>::verify_key(&present.key(), None, &p, &root2));
                     assert!(!<$tree_ty>::verify_key(&present.key(), None, &p, &root));
                     assert_eq!(tree.entry_count(), 0);
+                }
+
+                /// F3: a proof carrying `MAX_DEPTH` (or more) internal-node
+                /// commitments claims a path deeper than any real 31-byte
+                /// stem can produce (the deepest internal node sits at path
+                /// length `MAX_DEPTH - 1`; see `MAX_DEPTH`'s doc comment).
+                /// Both `Proof::read` and `verify_key` must refuse it, not
+                /// just one of the two.
+                #[test]
+                fn proof_with_max_depth_internals_is_rejected() {
+                    let mut tree = <$tree_ty>::new();
+                    let elem = make_element::<$field>(1, 0, 0, 0, 42);
+                    let (root, honest) = tree.insert_with_proof(&elem);
+                    let filler = root.clone();
+
+                    let over_deep = Proof {
+                        internals: vec![filler; MAX_DEPTH],
+                        terminal: honest.terminal.clone(),
+                        proof: honest.proof.clone(),
+                    };
+                    assert!(
+                        !<$tree_ty>::verify_key(&elem.key(), Some(elem.value()), &over_deep, &root),
+                        "verify_key must reject a proof with MAX_DEPTH internal nodes"
+                    );
+
+                    let mut bytes = Vec::new();
+                    over_deep.write(&mut bytes).unwrap();
+                    let read_result = Proof::<$field, <$tree_ty as TreeVc>::Vc>::read(
+                        std::io::Cursor::new(&bytes),
+                    );
+                    match read_result {
+                        Ok(_) => panic!(
+                            "Proof::read must reject MAX_DEPTH internal nodes, not just verify_key"
+                        ),
+                        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+                    }
+                }
+
+                /// The one-shallower proof, `MAX_DEPTH - 1` internal nodes,
+                /// is the deepest a real path can produce and must still
+                /// parse (whether it verifies depends on the terminal and
+                /// multiproof matching that depth, not exercised here).
+                #[test]
+                fn proof_at_max_depth_minus_one_still_parses() {
+                    let mut tree = <$tree_ty>::new();
+                    let elem = make_element::<$field>(1, 0, 0, 0, 42);
+                    let (root, honest) = tree.insert_with_proof(&elem);
+                    let filler = root.clone();
+
+                    let deep = Proof {
+                        internals: vec![filler; MAX_DEPTH - 1],
+                        terminal: honest.terminal.clone(),
+                        proof: honest.proof.clone(),
+                    };
+                    let mut bytes = Vec::new();
+                    deep.write(&mut bytes).unwrap();
+                    let parsed = Proof::<$field, <$tree_ty as TreeVc>::Vc>::read(
+                        std::io::Cursor::new(&bytes),
+                    )
+                    .expect("a MAX_DEPTH - 1 internals proof must still parse");
+                    assert_eq!(parsed.internals.len(), MAX_DEPTH - 1);
                 }
 
                 #[test]

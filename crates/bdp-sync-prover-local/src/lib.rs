@@ -63,9 +63,11 @@ use bdp_sync_prover::registration::{
     AttesterAddress, DeploymentRegistration, RegistrationError, RegistrationSlot,
 };
 
+pub mod boot;
 pub mod config;
 
 pub use bdp_ra_tls::KeyDistributionServer;
+pub use boot::{boot_tee, upstream_pins, BootError, TeeBoot};
 pub use config::{
     SealingKey, SnpConfig, StoreEnvelopeConfig, TeeConfig, TeeConfigError, TeePlatformKind,
     SEALING_KEY_LEN,
@@ -112,6 +114,26 @@ pub enum LocalEnclaveError {
     /// The configured registration does not certify this enclave.
     #[error("tee.deployment_registration_file: {0}")]
     Registration(#[from] RegistrationError),
+}
+
+/// Write the enclave's identity request to `tee.identity_request_file`, if
+/// configured, for `cli attester sign --identity-request` (RFC-0008 stage 5
+/// as revised by the stack review: the signer verifies the document).
+///
+/// Returns the path it wrote, or `None` when no file is configured.
+pub fn write_identity_request(
+    config: &TeeConfig,
+    enclave: &dyn EnclaveOperations,
+) -> Result<Option<String>, LocalEnclaveError> {
+    let Some(path) = &config.identity_request_file else {
+        return Ok(None);
+    };
+    let request = bdp_sync_prover::IdentityRequest::from_enclave(enclave);
+    std::fs::write(path, request.to_json()).map_err(|e| LocalEnclaveError::RegistrationFile {
+        path: path.clone(),
+        reason: format!("writing the identity request: {e}"),
+    })?;
+    Ok(Some(path.clone()))
 }
 
 /// Load the registration named by `tee.deployment_registration_file`, if

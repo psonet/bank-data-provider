@@ -50,7 +50,7 @@ pub mod kds;
 pub mod seal;
 
 pub use cluster::{boot_cluster, ClusterConfig, SnpCluster};
-pub use kds::{KdsClient, KdsConfig, KdsReportSource, KdsRequest, Product};
+pub use kds::{KdsClient, KdsConfig, KdsReportSource, KdsRequest};
 pub use seal::{IdentityCache, SealFlags, Sealer};
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -68,6 +68,8 @@ pub const TCB_BOOTLOADER: &str = "bootloader";
 pub const TCB_TEE: &str = "tee";
 pub const TCB_SNP: &str = "snp";
 pub const TCB_MICROCODE: &str = "microcode";
+/// All of them, in report order: the names a TCB floor may be keyed on.
+pub const TCB_COMPONENTS: [&str; 5] = [TCB_FMC, TCB_BOOTLOADER, TCB_TEE, TCB_SNP, TCB_MICROCODE];
 
 /// Number of certificates in a complete chain: VCEK/VLEK, ASK, ARK.
 pub const CERT_CHAIN_LEN: usize = 3;
@@ -107,6 +109,12 @@ pub enum SnpError {
     /// The KDS fallback (RFC-0013) could not obtain the chain.
     #[error("KDS: {0}")]
     Kds(String),
+    /// The certificate chain this instance would present does not verify
+    /// for its own report (RFC-0013): it reaches no trusted root, or it
+    /// belongs to another chip or TCB. Host-provisioned and KDS-fetched
+    /// chains are checked alike at boot.
+    #[error("certificate chain does not verify: {0}")]
+    UnverifiedChain(String),
 }
 
 // ── SnpConfig ────────────────────────────────────────────────────────────
@@ -157,6 +165,37 @@ pub struct SnpConfig {
     #[serde(default = "default_join_timeout_secs")]
     pub join_timeout_secs: u64,
 
+    /// Rounds over the peer list before giving up (with backoff between
+    /// rounds). Peers are often still booting during a rolling restart.
+    #[serde(default = "default_join_rounds")]
+    pub join_rounds: u32,
+
+    /// When `peers` are configured and none answers, start a NEW deployment
+    /// identity anyway. Off by default: a transient outage must not fork
+    /// the deployment (and, with the store key derived from the seed, cut
+    /// this node off from every existing consent). Genesis with no peers
+    /// configured needs no flag.
+    #[serde(default)]
+    pub allow_genesis: bool,
+
+    /// Minimum TCB security versions a peer must report (`bootloader`,
+    /// `tee`, `snp`, `microcode`). Empty means no floor is applied to
+    /// peers.
+    #[serde(default)]
+    pub peer_tcb_floors: std::collections::BTreeMap<String, u32>,
+
+    /// AMD certificate revocation list(s), PEM or DER, consulted for a
+    /// joiner's or member's chain (RFC-0016). Absent: peers' chains are not
+    /// checked for revocation.
+    ///
+    /// The peer policy is the production one, so a list past its
+    /// `nextUpdate` refuses **every** joiner (`RevocationListStale`):
+    /// refresh it on AMD's cadence or leave the setting unset. The file is
+    /// read once, at boot ([`SnpConfig::peer_crls`]), so a refreshed file
+    /// takes effect at the next restart.
+    #[serde(default)]
+    pub amd_crl_file: Option<String>,
+
     /// Fetch the VCEK chain from AMD's KDS when the host provisions no
     /// certificate table (RFC-0013).
     #[serde(default)]
@@ -172,6 +211,10 @@ impl Default for SnpConfig {
             peers: Vec::new(),
             peer_measurements: Vec::new(),
             join_timeout_secs: default_join_timeout_secs(),
+            join_rounds: default_join_rounds(),
+            allow_genesis: false,
+            peer_tcb_floors: std::collections::BTreeMap::new(),
+            amd_crl_file: None,
             kds: kds::KdsConfig::default(),
         }
     }
@@ -180,19 +223,73 @@ impl Default for SnpConfig {
 fn default_join_timeout_secs() -> u64 {
     10
 }
+fn default_join_rounds() -> u32 {
+    6
+}
 
 impl SnpConfig {
-    /// The peer settings as the boot sequence consumes them.
+    /// Fail fast on a configuration that would only be found wanting later
+    /// (AR-2): measurements of the wrong length, a zero timeout, a bad KDS
+    /// section, a CRL file that is unreadable or is not a revocation list.
+    ///
+    /// This is [`Self::cluster`] with its result dropped; the boot path
+    /// calls `cluster()` directly so the CRL file is read once.
+    pub fn validate(&self) -> Result<(), SnpError> {
+        self.cluster().map(|_| ())
+    }
+
+    /// The CRLs named by `amd_crl_file`, as DER. Every entry parses as a
+    /// revocation list, so a file that is not one fails at startup rather
+    /// than at the first join.
+    ///
+    /// Called once during the boot sequence; the lists then live for the
+    /// life of the process. Refreshing the file needs a restart, and a
+    /// list that goes past its `nextUpdate` while the process runs refuses
+    /// every joiner until then.
+    pub fn peer_crls(&self) -> Result<Vec<Vec<u8>>, SnpError> {
+        let Some(path) = &self.amd_crl_file else {
+            return Ok(Vec::new());
+        };
+        let bytes = std::fs::read(path)
+            .map_err(|e| SnpError::Config(format!("amd_crl_file '{path}': {e}")))?;
+        bdp_sync_validator::crl_ders(&bytes)
+            .map_err(|e| SnpError::Config(format!("amd_crl_file '{path}': {e}")))
+    }
+
+    /// The peer settings as the boot sequence consumes them, validating
+    /// the section on the way (AR-2).
     pub fn cluster(&self) -> Result<ClusterConfig, SnpError> {
+        if self.join_timeout_secs == 0 {
+            return Err(SnpError::Config(
+                "join_timeout_secs must be at least 1".into(),
+            ));
+        }
+        if self.join_rounds == 0 {
+            return Err(SnpError::Config("join_rounds must be at least 1".into()));
+        }
+        for name in self.peer_tcb_floors.keys() {
+            if !TCB_COMPONENTS.contains(&name.as_str()) {
+                return Err(SnpError::Config(format!(
+                    "peer_tcb_floors: unknown TCB component '{name}'"
+                )));
+            }
+        }
+        self.kds.validate()?;
         Ok(ClusterConfig {
             peers: self.peers.clone(),
             peer_measurements: self.peer_measurement_bytes()?,
             listen_address: self.peer_listen_address.clone(),
             join_timeout: std::time::Duration::from_secs(self.join_timeout_secs),
+            join_rounds: self.join_rounds,
+            allow_genesis: self.allow_genesis,
+            peer_tcb_floors: self.peer_tcb_floors.clone(),
+            crls: self.peer_crls()?,
         })
     }
 
-    /// `peer_measurements` decoded from hex.
+    /// `peer_measurements` decoded from hex: 48-byte SEV-SNP launch
+    /// measurements, nothing else (a truncated value would silently never
+    /// match and be baked into the manifest).
     pub fn peer_measurement_bytes(&self) -> Result<Vec<Vec<u8>>, SnpError> {
         self.peer_measurements
             .iter()
@@ -200,8 +297,11 @@ impl SnpConfig {
                 let bytes = hex_decode(m).ok_or_else(|| {
                     SnpError::Config(format!("peer measurement '{m}' is not hex"))
                 })?;
-                if bytes.is_empty() {
-                    return Err(SnpError::Config("empty peer measurement".into()));
+                if bytes.len() != 48 {
+                    return Err(SnpError::Config(format!(
+                        "peer measurement '{m}' is {} bytes, a SEV-SNP measurement is 48",
+                        bytes.len()
+                    )));
                 }
                 Ok(bytes)
             })
@@ -276,11 +376,13 @@ impl ReportSource for DeviceReportSource {
             .map_err(|e| SnpError::Device(e.to_string()))?;
         // An incomplete table is not fatal here: the KDS fallback
         // (RFC-0013) may complete it, and `abstract_report` refuses an
-        // incomplete chain otherwise.
+        // incomplete chain otherwise. Whether it is a problem is decided
+        // there, so this is not a warning: a host that provisions nothing
+        // (Kata, most clouds) is the normal case under the fallback.
         let cert_chain = match cert_chain_from_table(certs.unwrap_or_default()) {
             Ok(chain) => chain,
             Err(SnpError::IncompleteChain(what)) => {
-                tracing::warn!(%what, "certificate table incomplete");
+                tracing::debug!(%what, "certificate table incomplete");
                 Vec::new()
             }
             Err(e) => return Err(e),
@@ -298,29 +400,37 @@ impl ReportSource for DeviceReportSource {
 pub fn cert_chain_from_table(
     table: Vec<sev::firmware::host::CertTableEntry>,
 ) -> Result<Vec<Vec<u8>>, SnpError> {
+    use sev::certs::snp::Chain;
     use sev::firmware::host::CertType;
 
-    let mut vek = None;
-    let mut ask = None;
-    let mut ark = None;
-    for entry in table {
-        let der = normalise_der(&entry.data)?;
-        match entry.cert_type {
-            CertType::VCEK | CertType::VLEK => vek = Some(der),
-            CertType::ASK => ask = Some(der),
-            CertType::ARK => ark = Some(der),
-            _ => {}
-        }
+    // An incomplete table is a different outcome from a malformed one (the
+    // KDS may complete the former), and `sev` reports both as one error
+    // kind, so check presence first.
+    let has = |wanted: fn(&CertType) -> bool| table.iter().any(|e| wanted(&e.cert_type));
+    let vek = has(|t| matches!(t, CertType::VCEK | CertType::VLEK));
+    let ask = has(|t| matches!(t, CertType::ASK));
+    let ark = has(|t| matches!(t, CertType::ARK));
+    if !(vek && ask && ark) {
+        return Err(SnpError::IncompleteChain(format!(
+            "vek={vek} ask={ask} ark={ark}"
+        )));
     }
-    match (vek, ask, ark) {
-        (Some(vek), Some(ask), Some(ark)) => Ok(vec![vek, ask, ark]),
-        (vek, ask, ark) => Err(SnpError::IncompleteChain(format!(
-            "vek={} ask={} ark={}",
-            vek.is_some(),
-            ask.is_some(),
-            ark.is_some()
-        ))),
+    // `sev` refuses a table that names a certificate twice and prefers the
+    // VLEK when both endorsement keys are present.
+    let pem = table.iter().any(|e| e.data.starts_with(b"-----BEGIN"));
+    let chain = if pem {
+        Chain::from_cert_table_pem(table)
+    } else {
+        Chain::from_cert_table_der(table)
     }
+    .map_err(|e| SnpError::MalformedCertificate(e.to_string()))?;
+    [&chain.vek, &chain.ca.ask, &chain.ca.ark]
+        .into_iter()
+        .map(|cert| {
+            cert.to_der()
+                .map_err(|e| SnpError::MalformedCertificate(e.to_string()))
+        })
+        .collect()
 }
 
 fn normalise_der(data: &[u8]) -> Result<Vec<u8>, SnpError> {
@@ -410,6 +520,7 @@ fn enclave_type() -> EnclaveType {
 
 /// RA-TLS attester for the SEV-SNP profile: a fresh hardware report per
 /// binding (RFC-0009 Stage 2).
+#[derive(Debug)]
 pub struct SnpAttester<S: ReportSource> {
     source: S,
     manifest: RuntimeManifest,
@@ -462,6 +573,16 @@ pub struct SnpEnclave {
     identity: AttestationReport,
 }
 
+impl std::fmt::Debug for SnpEnclave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The signing key stays out of every log line.
+        f.debug_struct("SnpEnclave")
+            .field("rm_digest", &hex::encode(self.rm_digest))
+            .field("manifest", &self.manifest)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SnpEnclave {
     /// Boot: generate the enclave key in-guest and take the identity
     /// report from `source`.
@@ -475,9 +596,15 @@ impl SnpEnclave {
     /// key. The key still has to be bound by the report `source` returns.
     pub fn with_signing_key(
         source: &dyn ReportSource,
-        manifest: RuntimeManifest,
+        mut manifest: RuntimeManifest,
         signing_key: SigningKey,
     ) -> Result<Self, SnpError> {
+        // The SNP profile has no sealing key: its identity is generated in
+        // the guest and sealed under the platform's derived key. The
+        // configuration's `sealing_key` (and the shipped all-zero default)
+        // plays no part, so the manifest must not say the identity is the
+        // world-known development one (stack review, RFC-0008).
+        manifest.sealing_key_is_zero = false;
         let rm_digest = manifest.digest();
         let public_key = signing_key.verifying_key().to_bytes();
         let report_data = identity_report_data(&public_key, &rm_digest);
@@ -485,7 +612,7 @@ impl SnpEnclave {
         let identity = abstract_report(&raw, &report_data)?;
         info!(
             enclave_type = ENCLAVE_TYPE_ID,
-            measurement = %hex(&identity.measurement),
+            measurement = %hex::encode(&identity.measurement),
             debug_enabled = identity.policy_bits.debug_enabled,
             "SEV-SNP identity report taken",
         );
@@ -554,13 +681,16 @@ impl SnpEnclave {
         manifest: RuntimeManifest,
         config: &SnpConfig,
     ) -> Result<SnpCluster, SnpError> {
+        // Validates the section on the way (AR-2) and reads the CRL file
+        // once.
+        let cluster = config.cluster()?;
         let roots = bdp_ra_tls::SnpRoots::amd().map_err(|e| SnpError::Peer(e.to_string()))?;
         boot_cluster(
             kds::KdsReportSource::new(DeviceReportSource, config.kds.clone()),
             &seal::DeviceSealer,
             config.identity_cache().as_ref(),
             manifest,
-            &config.cluster()?,
+            &cluster,
             roots,
         )
         .await
@@ -597,28 +727,16 @@ impl EnclaveOperations for SnpEnclave {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
+/// An operator-supplied hex string (`0x` prefix and surrounding whitespace
+/// tolerated); `None` for odd length, non-hex or non-ASCII input.
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    // Byte-wise so a non-ASCII operator input yields `None` instead of a
-    // char-boundary panic from slicing a `&str`.
-    let t = text.trim().trim_start_matches("0x").as_bytes();
-    if t.len() % 2 != 0 || !t.is_ascii() {
-        return None;
-    }
-    t.chunks(2)
-        .map(|pair| {
-            let hi = (pair[0] as char).to_digit(16)?;
-            let lo = (pair[1] as char).to_digit(16)?;
-            Some(((hi << 4) | lo) as u8)
-        })
-        .collect()
+    hex::decode(text.trim().trim_start_matches("0x")).ok()
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
 
     #[test]
@@ -716,19 +834,19 @@ mod tests {
             report.platform_tcb,
             vec![
                 TcbComponent {
-                    name: "bootloader".into(),
+                    name: TCB_BOOTLOADER.into(),
                     version: 3
                 },
                 TcbComponent {
-                    name: "tee".into(),
+                    name: TCB_TEE.into(),
                     version: 0
                 },
                 TcbComponent {
-                    name: "snp".into(),
+                    name: TCB_SNP.into(),
                     version: 21
                 },
                 TcbComponent {
-                    name: "microcode".into(),
+                    name: TCB_MICROCODE.into(),
                     version: 209
                 },
             ]
@@ -857,15 +975,28 @@ mod tests {
         let cfg = SnpConfig {
             identity_cache_path: Some("/tmp/x.seal".into()),
             seal_with_measurement: false,
-            peer_measurements: vec!["8c1e".into(), "0xA04F".into()],
+            peer_measurements: vec!["8c".repeat(48), format!("0x{}", "A0".repeat(48))],
             ..SnpConfig::default()
         };
         let cache = cfg.identity_cache().expect("cache");
         assert_eq!(cache.path(), std::path::Path::new("/tmp/x.seal"));
         assert_eq!(
             cfg.peer_measurement_bytes().expect("hex"),
-            vec![vec![0x8c, 0x1e], vec![0xa0, 0x4f]]
+            vec![vec![0x8c; 48], vec![0xa0; 48]]
         );
+        // A measurement of the wrong length is refused at startup (AR-2):
+        // it would silently never match and be baked into the manifest.
+        let short = SnpConfig {
+            peer_measurements: vec!["8c1e".into()],
+            ..SnpConfig::default()
+        };
+        assert!(short.validate().unwrap_err().to_string().contains("48"));
+        let zero_timeout = SnpConfig {
+            join_timeout_secs: 0,
+            ..SnpConfig::default()
+        };
+        assert!(zero_timeout.validate().is_err());
+        assert!(SnpConfig::default().validate().is_ok());
         let bad = SnpConfig {
             peer_measurements: vec!["zz".into()],
             ..SnpConfig::default()

@@ -12,6 +12,9 @@ bdp-core.workspace = true
 # Cryptography — finite fields
 ark-ff = { workspace = true }
 
+# The proofs of one batch are independent (RFC-0011); rayon fans them out.
+rayon.workspace = true
+
 # Serialization
 hex = "0.4"
 
