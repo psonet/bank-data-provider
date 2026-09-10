@@ -164,32 +164,6 @@ impl KvStore for InMemoryNamespace {
         data.insert(key.to_vec(), (value.to_vec(), Instant::now(), version));
         Ok(CasOutcome::Stored { version })
     }
-
-    async fn rewrite_if_version(
-        &self,
-        key: &[u8],
-        expected: u64,
-        value: &[u8],
-    ) -> Result<CasOutcome, KvError> {
-        let mut data = self.data.write().await;
-        let (current, stored_at) = match data.get(key) {
-            Some((v, stored_at, version)) if !self.is_expired(*stored_at) => (
-                Some(Versioned {
-                    value: v.clone(),
-                    version: *version,
-                }),
-                *stored_at,
-            ),
-            _ => return Ok(CasOutcome::Conflict { current: None }),
-        };
-        if current.as_ref().map(|c| c.version) != Some(expected) {
-            return Ok(CasOutcome::Conflict { current });
-        }
-        let version = expected + 1;
-        // The write time is the deadline's anchor and stays put.
-        data.insert(key.to_vec(), (value.to_vec(), stored_at, version));
-        Ok(CasOutcome::Stored { version })
-    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
@@ -250,15 +224,6 @@ mod tests {
         test_utils::test_cas_update_requires_current_version(&b.namespace("test")).await;
         let b = make_backend(None);
         test_utils::test_plain_put_bumps_version(&b.namespace("test")).await;
-    }
-
-    #[tokio::test]
-    async fn test_rewrite_contract() {
-        let b = make_backend(None);
-        test_utils::test_rewrite_if_version_requires_current_version(&b.namespace("test")).await;
-        let ttl = Duration::from_millis(80);
-        let b = make_backend(Some(ttl));
-        test_utils::test_rewrite_if_version_keeps_the_deadline(&b.namespace("test"), ttl).await;
     }
 
     #[tokio::test]

@@ -285,41 +285,6 @@ impl KvStore for SqlNamespace {
         }
     }
 
-    async fn rewrite_if_version(
-        &self,
-        key: &[u8],
-        expected: u64,
-        value: &[u8],
-    ) -> Result<CasOutcome, KvError> {
-        // `created_at` and `ttl_seconds` are left alone: the row keeps the
-        // deadline it had.
-        let sql = format!(
-            "UPDATE {t} SET value = $2, version = version + 1 \
-             WHERE key = $1 AND version = $3 AND {live} \
-             RETURNING version",
-            t = self.table_name,
-            live = live_row(&self.table_name),
-        );
-        let stored = sqlx::query_scalar::<_, i64>(&sql)
-            .bind(key)
-            .bind(value)
-            .bind(i64::try_from(expected).unwrap_or(i64::MAX))
-            .fetch_optional(self.pool.as_ref())
-            .await
-            .map_err(|e| {
-                error!("rewrite_if_version failed on {}: {}", self.table_name, e);
-                KvError::Backend(format!("Query error: {}", e))
-            })?;
-        match stored {
-            Some(version) => Ok(CasOutcome::Stored {
-                version: u64::try_from(version).unwrap_or(0),
-            }),
-            None => Ok(CasOutcome::Conflict {
-                current: self.get_versioned(key).await?,
-            }),
-        }
-    }
-
     async fn list_keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, KvError> {
         // A range scan on the primary key: `key >= prefix AND key < upper`.
         let live = live_row(&self.table_name);

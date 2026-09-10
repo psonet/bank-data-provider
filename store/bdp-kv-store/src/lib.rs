@@ -90,25 +90,6 @@ pub trait KvStore: Send + Sync {
         value: &[u8],
     ) -> impl Future<Output = Result<CasOutcome, KvError>> + Send;
 
-    /// Replace the value of the record at version `expected` **without
-    /// renewing its creation time**: a rewrite in place, so a row in a TTL
-    /// namespace keeps the deadline it already had. Otherwise exactly
-    /// [`put_if_version`](Self::put_if_version) with `Some(expected)`: the
-    /// version still advances, and a stale or absent record is a
-    /// `Conflict`.
-    ///
-    /// For a re-encoding of what is already stored, where the record's age
-    /// must not change because its bytes did. The default resets the
-    /// creation time; every shipped backend overrides it.
-    fn rewrite_if_version(
-        &self,
-        key: &[u8],
-        expected: u64,
-        value: &[u8],
-    ) -> impl Future<Output = Result<CasOutcome, KvError>> + Send {
-        async move { self.put_if_version(key, Some(expected), value).await }
-    }
-
     /// The live keys starting with `prefix`, without their values. The
     /// default lists everything and filters; backends with a range scan
     /// override it. Callers that only need to find or delete records use
@@ -372,72 +353,6 @@ pub mod test_utils {
             })
         );
         assert_eq!(store.get_versioned(b"missing").await.unwrap(), None);
-    }
-
-    /// `rewrite_if_version` behaves as `put_if_version` on versions.
-    pub async fn test_rewrite_if_version_requires_current_version(store: &impl KvStore) {
-        assert_eq!(
-            store.rewrite_if_version(b"k", 1, b"v").await.unwrap(),
-            CasOutcome::Conflict { current: None }
-        );
-        store.put_if_version(b"k", None, b"v1").await.unwrap();
-        assert_eq!(
-            store.rewrite_if_version(b"k", 1, b"v2").await.unwrap(),
-            CasOutcome::Stored { version: 2 }
-        );
-        assert_eq!(
-            store.rewrite_if_version(b"k", 1, b"v3").await.unwrap(),
-            CasOutcome::Conflict {
-                current: Some(Versioned {
-                    value: b"v2".to_vec(),
-                    version: 2
-                })
-            }
-        );
-        assert_eq!(
-            store.get_versioned(b"k").await.unwrap(),
-            Some(Versioned {
-                value: b"v2".to_vec(),
-                version: 2
-            })
-        );
-    }
-
-    /// On a namespace configured with `ttl`: a rewrite keeps the record's
-    /// deadline where a conditional put renews it.
-    pub async fn test_rewrite_if_version_keeps_the_deadline(store: &impl KvStore, ttl: Duration) {
-        store
-            .put_if_version(b"rewritten", None, b"v1")
-            .await
-            .unwrap();
-        store.put_if_version(b"renewed", None, b"v1").await.unwrap();
-        tokio::time::sleep(ttl / 2).await;
-        assert_eq!(
-            store
-                .rewrite_if_version(b"rewritten", 1, b"v2")
-                .await
-                .unwrap(),
-            CasOutcome::Stored { version: 2 }
-        );
-        assert_eq!(
-            store
-                .put_if_version(b"renewed", Some(1), b"v2")
-                .await
-                .unwrap(),
-            CasOutcome::Stored { version: 2 }
-        );
-        // Past the original deadline, short of the renewed one.
-        tokio::time::sleep(ttl / 2 + ttl / 4).await;
-        assert_eq!(
-            store.get(b"rewritten").await.unwrap(),
-            None,
-            "a rewrite must not extend the record's life"
-        );
-        assert_eq!(
-            store.get(b"renewed").await.unwrap(),
-            Some(b"v2".to_vec()),
-            "a conditional put renews the deadline"
-        );
     }
 
     pub async fn test_plain_put_bumps_version(store: &impl KvStore) {
