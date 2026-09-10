@@ -198,6 +198,16 @@ the link between the two is the confidential-container policy of the
 deployment (design §9.1, A10). Both halves are now published per release
 instead of computed by hand.
 
+A release page holds one fragment and needs access to the repository, so
+the fragments are also mirrored to a public release registry: the
+`registry` branch, served by GitHub Pages and committed to by the release
+workflow after each release (`scripts/build-release-registry.sh`). It
+holds every fragment byte for byte, verified under the release key before
+it is copied, and an unsigned `releases.json` that lists the releases and
+maps each measurement to the versions that published it; each publish is
+a commit a consumer can pin. The index is a directory; the fragment's
+signature remains the only thing a verifier trusts (operations §2.4).
+
 ## Stages
 
 Three stacked pull requests on RFC-0012's stack (PR #90).
@@ -232,6 +242,10 @@ Three stacked pull requests on RFC-0012's stack (PR #90).
 - `cli tee measure --json`; `deploy/snp/reference-guest.json` and
   `deploy/snp/kata-guest.json`; the release workflow's `measurements` job
   and release asset; documentation.
+- The public release registry: `scripts/build-release-registry.sh`, the
+  `release-registry.yml` workflow and the `registry` branch Pages serves.
 - **Milestone**: the workflow produces a registry fragment the CLI accepts
   as `--registry`; the fragment lists one measurement per profile entry
-  (reference and Kata) and the digest of every release binary.
+  (reference and Kata) and the digest of every release binary; every
+  release's fragment is reachable at the public registry together with
+  the index.

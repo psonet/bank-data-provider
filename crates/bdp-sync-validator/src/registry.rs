@@ -266,6 +266,22 @@ impl fmt::Display for RegistryError {
 
 impl std::error::Error for RegistryError {}
 
+impl RegistryError {
+    /// Whether the document was read as a registry of this schema and a
+    /// field or signature in it failed, rather than not being readable at all.
+    pub fn is_content_failure(&self) -> bool {
+        match self {
+            Self::InvalidHex { .. }
+            | Self::InvalidAttester { .. }
+            | Self::BadReleaseSignature { .. } => true,
+            Self::Io { .. }
+            | Self::Json(_)
+            | Self::UnsupportedSchema(_)
+            | Self::UnsignedFragmentsUnderProduction { .. } => false,
+        }
+    }
+}
+
 fn decode_hex(
     field: &'static str,
     value: &str,
@@ -836,6 +852,32 @@ mod tests {
         assert!(err.to_string().contains("srs_digests"), "{err}");
         let err = VerifierRegistry::from_json(r#"{ "unknown": 1 }"#).unwrap_err();
         assert!(matches!(err, RegistryError::Json(_)));
+    }
+
+    #[test]
+    fn test_content_failures_are_told_from_unreadable_documents() {
+        for unreadable in [
+            r#"{ "schema_version": 2 }"#,
+            r#"{ "unknown": 1 }"#,
+            "",
+            "{ \"schema_version\": 1, \"meas",
+        ] {
+            let err = VerifierRegistry::from_json(unreadable).unwrap_err();
+            assert!(!err.is_content_failure(), "{err}");
+        }
+        let err = VerifierRegistry::from_json(r#"{ "srs_digests": [ "zz" ] }"#).unwrap_err();
+        assert!(err.is_content_failure(), "{err}");
+        let mut signed = VerifierRegistry::from_json(SAMPLE).unwrap();
+        signed.sign_release(&release_key(7), "").unwrap();
+        let tampered = signed.to_json().replace("8c8c8c8c", "8c8c8c8d");
+        let err = VerifierRegistry::from_json(&tampered).unwrap_err();
+        assert!(
+            matches!(err, RegistryError::BadReleaseSignature { .. }),
+            "{err}"
+        );
+        assert!(err.is_content_failure());
+        let err = VerifierRegistry::load("/nonexistent/registry.json").unwrap_err();
+        assert!(!err.is_content_failure(), "{err}");
     }
 
     #[test]
