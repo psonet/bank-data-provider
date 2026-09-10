@@ -19,7 +19,8 @@
 //! - [`attestation`] — domain types (`AttestationReport`, `EnclaveType`,
 //!   `TeePlatform`, `AttestedBatchCommitment`).
 //! - [`enclave`] — `EnclaveOperations` trait and `EnclaveError`.
-//! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`).
+//! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`,
+//!   and the `ProvedChange` seam that lets a stage sit under the prover).
 //! - [`prover`] — `TransactionSyncProver` pipeline stage.
 //! - [`verification`] — `EnclaveVerifier` trait and
 //!   `EnclaveVerifierRegistry` for multi-enclave attestation dispatch.
@@ -38,7 +39,7 @@ pub mod verification;
 pub use attestation::{AttestationReport, AttestedBatchCommitment, EnclaveType, TeePlatform};
 pub use enclave::{EnclaveError, EnclaveOperations};
 pub use prover::TransactionSyncProver;
-pub use signing::SignedChange;
+pub use signing::{ProvedChange, SignedChange};
 pub use verification::{
     EnclaveVerificationError, EnclaveVerificationPolicy, EnclaveVerifier, EnclaveVerifierRegistry,
 };

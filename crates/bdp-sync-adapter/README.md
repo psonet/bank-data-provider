@@ -37,9 +37,11 @@ graph TD
 ### Pipeline stages
 
 ```
-TransactionSyncAdapter          (raw bank API -> TransactionChange)
-  -> TransactionSyncCommitment  (enriches with commitment proofs -> ProvedChange<TransactionChange>)
-    -> TransactionSyncOrchestrator  (consent + pagination + streaming -> gRPC)
+TransactionSyncAdapter               (raw bank API -> TransactionChange)
+  -> TransactionSyncCommitment       (enriches with commitment proofs -> CommitmentChange)
+    -> TransactionSyncFingerprinter  (deduplication fingerprint per claimed record)
+      -> TransactionSyncProver       (Ed25519 signature + TEE attestation)
+        -> TransactionSyncOrchestrator  (consent + pagination + streaming -> gRPC)
 ```
 
 ## Primary Types

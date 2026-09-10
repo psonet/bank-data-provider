@@ -36,6 +36,30 @@ pub struct SignedChange<C> {
     pub signature: Vec<u8>,
 }
 
+// ── ProvedChange ─────────────────────────────────────────────────────────
+
+/// A pipeline item the prover can sign.
+///
+/// The prover signs the commitment-proved change and nothing else, however many
+/// stages have wrapped it since the commitment stage ran.  A stage that sits
+/// between the two implements this by delegating to its inner change, which is
+/// what keeps the signing payload byte-identical no matter how many such stages
+/// exist: [`signing_payload`] is built from the commitment change alone.
+///
+/// That property is load-bearing.  The payload is a cross-repo contract
+/// (RFC-0004) — every consumer verifying a `SignedChange` rebuilds these exact
+/// bytes from the wire — so inserting a stage must not perturb it.
+pub trait ProvedChange {
+    /// The commitment-proved change this item carries.
+    fn commitment_change(&self) -> &CommitmentChange<TransactionChange>;
+}
+
+impl ProvedChange for CommitmentChange<TransactionChange> {
+    fn commitment_change(&self) -> &Self {
+        self
+    }
+}
+
 // ── signing_payload ─────────────────────────────────────────────────────
 
 /// Build the canonical signing payload for a proved transaction change.
@@ -119,6 +143,59 @@ mod tests {
         }
     }
 
+    /// A stand-in for any stage that wraps a proved change on its way to the
+    /// prover — the fingerprint stage is the first one.
+    struct Wrapper(CommitmentChange<TransactionChange>);
+
+    impl ProvedChange for Wrapper {
+        fn commitment_change(&self) -> &CommitmentChange<TransactionChange> {
+            &self.0
+        }
+    }
+
+    /// The payload is a cross-repo contract (RFC-0004): consumers rebuild these
+    /// exact bytes from the wire to verify a signature.  Pinned here so that
+    /// changing the layout has to be a deliberate act with a matching change on
+    /// the verifying side, not a side effect of touching this crate.
+    #[test]
+    fn the_payload_layout_is_pinned() {
+        let change = CommitmentChange {
+            change: TransactionChange::Removed {
+                id: "tx-001".to_string(),
+                id_hash: [0x11; 32],
+            },
+            prev_proof: Some(CommitmentProof {
+                proof_data: vec![0xAA; 16],
+            }),
+            curr_proof: CommitmentProof {
+                proof_data: vec![0xBB; 16],
+            },
+        };
+
+        let mut expected = Vec::new();
+        expected.push(3u8); // REMOVED
+        expected.extend_from_slice(&[0x11; 32]); // id_hash
+        expected.extend_from_slice(&[0x00; 32]); // content_hash — zeros for REMOVED
+        expected.extend_from_slice(&16u32.to_le_bytes());
+        expected.extend_from_slice(&[0xAA; 16]);
+        expected.extend_from_slice(&16u32.to_le_bytes());
+        expected.extend_from_slice(&[0xBB; 16]);
+
+        assert_eq!(signing_payload(&change), expected);
+    }
+
+    /// The reason [`ProvedChange`] exists: a stage between the commitment stage
+    /// and the prover must not be able to move a signature.
+    #[test]
+    fn wrapping_a_change_leaves_the_payload_untouched() {
+        for change_type in [1u8, 2, 3] {
+            let change = make_proved_change(change_type);
+            let bare = signing_payload(&change);
+            let wrapped = signing_payload(Wrapper(change).commitment_change());
+            assert_eq!(bare, wrapped, "change type {change_type}");
+        }
+    }
+
     #[test]
     fn payload_is_deterministic() {
         let change = make_proved_change(1);
@@ -171,7 +248,6 @@ mod tests {
     #[test]
     fn test_signing_payload_removed_uses_precomputed_id_hash() {
         use bdp_integration::transaction::{Transaction, TransactionStatus};
-        use bdp_integration::types::{Currency, Money};
         use bdp_sync_commitment::CommitmentProof;
 
         let tx_id = "removed-tx-456";

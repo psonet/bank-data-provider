@@ -2,8 +2,8 @@
 
 Teller (<https://teller.io>) bank data provider for the Bank Data Provider
 service. US bank accounts reachable through Teller flow through the same
-consent → account → transaction-sync → commitment → attestation pipeline as the
-other providers.
+consent → account → transaction-sync → commitment → fingerprint → attestation
+pipeline as the other providers.
 
 ## Design
 

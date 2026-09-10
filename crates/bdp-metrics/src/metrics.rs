@@ -110,6 +110,31 @@ pub struct Metrics {
     /// Attestation report generation time (seconds)
     pub prover_attestation_duration_seconds: Histogram,
 
+    // ── Fingerprint Stage ───────────────────────────────────────────────
+    /// Page-level fingerprinting outcomes: `ok`, or the failure's label.
+    ///
+    /// A failure costs the page its fingerprints but never the sync, so a
+    /// non-zero rate here is a coverage signal rather than an availability one.
+    pub fingerprint_pages_total: Family<OutcomeLabel, Counter>,
+    /// Per-record fingerprinting outcomes: `delivered`, or why not.
+    ///
+    /// The `delivered` share against the total is the fingerprint-coverage
+    /// ratio. It is expected to be *low* during a first historical sync, where
+    /// most records are older than the fingerprint window.
+    ///
+    /// This is also where the reasons a record carried no fingerprint stay
+    /// distinguishable — the wire does not distinguish them. `duplicate` in
+    /// particular means another party claimed the record first, which is a
+    /// business signal rather than a fault.
+    pub fingerprint_records_total: Family<OutcomeLabel, Counter>,
+    /// Per-page fingerprint-service call time (seconds)
+    pub fingerprint_call_duration_seconds: Histogram,
+    /// Deduplication verdicts the service reported (first/duplicate/idempotent).
+    ///
+    /// Observed only — the deduplication plane is not authoritative yet, so
+    /// nothing branches on these.
+    pub fingerprint_dedup_verdicts_total: Family<OutcomeLabel, Counter>,
+
     // ── Orchestrator Stage ──────────────────────────────────────────────
     /// Total sync sessions initiated
     pub orchestrator_syncs_total: Counter,
@@ -251,6 +276,35 @@ impl Metrics {
             "prover_attestation_duration_seconds",
             "Attestation report generation time",
             prover_attestation_duration_seconds.clone(),
+        );
+
+        // Fingerprint stage
+        let fingerprint_pages_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "fingerprint_pages",
+            "Page-level fingerprinting outcomes",
+            fingerprint_pages_total.clone(),
+        );
+
+        let fingerprint_records_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "fingerprint_records",
+            "Per-record fingerprinting outcomes",
+            fingerprint_records_total.clone(),
+        );
+
+        let fingerprint_call_duration_seconds = Histogram::new(exponential_buckets(0.01, 2.0, 12));
+        registry.register(
+            "fingerprint_call_duration_seconds",
+            "Per-page fingerprint service call time",
+            fingerprint_call_duration_seconds.clone(),
+        );
+
+        let fingerprint_dedup_verdicts_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "fingerprint_dedup_verdicts",
+            "Deduplication verdicts reported by the fingerprint service",
+            fingerprint_dedup_verdicts_total.clone(),
         );
 
         // Orchestrator stage
@@ -415,6 +469,10 @@ impl Metrics {
             prover_signature_duration_seconds,
             prover_attestations_total,
             prover_attestation_duration_seconds,
+            fingerprint_pages_total,
+            fingerprint_records_total,
+            fingerprint_call_duration_seconds,
+            fingerprint_dedup_verdicts_total,
             orchestrator_syncs_total,
             orchestrator_transactions_total,
             orchestrator_auth_total,

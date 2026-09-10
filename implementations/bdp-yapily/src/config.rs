@@ -5,7 +5,7 @@
 //! settings, consent store backend, callback server address, and
 //! institution mappings.
 
-use std::collections::HashMap;
+use bdp_fingerprint::FingerprintConfig;
 
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
 use bdp_grpc::config::GrpcServerConfig;
@@ -147,6 +147,12 @@ pub struct YapilyConfig {
     /// ```
     #[serde(default)]
     pub tee: TeeConfig,
+
+    /// Fingerprint-service client configuration.
+    ///
+    /// Required — there is no default endpoint, and no on/off switch. See
+    /// `bdp_fingerprint::FingerprintConfig`.
+    pub fingerprint: FingerprintConfig,
 
     /// Address for the HTTP callback server (consent redirect handler).
     ///
@@ -518,6 +524,7 @@ mod tests {
             commitment: CommitmentConfig::default(),
             consent: ConsentConfig::default(),
             tee: TeeConfig::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
             management: ManagementConfig::default(),
             callback_listen_address: default_callback_address(),
             callback_url: "https://example.com/callback".to_string(),
@@ -621,6 +628,11 @@ mod tests {
                     sealing_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 }
 
+                fingerprint {
+                    endpoint = "127.0.0.1:9090"
+                    attester = "0x0000000000000000000000000000000000000000"
+                }
+
                 callback_listen_address = "0.0.0.0:8082"
 
                 mutability {
@@ -666,6 +678,11 @@ mod tests {
                 callback_url = "https://example.com/callback"
                 bank_identifier_scheme = "bic"
 
+                fingerprint {
+                    endpoint = "127.0.0.1:9090"
+                    attester = "0x0000000000000000000000000000000000000000"
+                }
+
                 accounts {
                     unsupported_types = ["LOAN", "SAVINGS"]
                 }
@@ -682,5 +699,42 @@ mod tests {
             root.yapily.accounts.unsupported_types,
             vec!["LOAN".to_string(), "SAVINGS".to_string()]
         );
+    }
+
+    /// The embedded `default.conf` deliberately supplies no fingerprint
+    /// endpoint, so it does not deserialize on its own: a deployment must name
+    /// the service it claims against, and the process refuses to start until it
+    /// does. Everything else in the file is still valid, which the next test
+    /// shows by supplying only the missing section.
+    #[test]
+    fn the_embedded_default_config_has_no_fingerprint_endpoint() {
+        let err = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .resolve::<ConfigRoot>()
+            .expect_err("no endpoint is supplied, and none is invented");
+        assert!(
+            err.to_string().contains("fingerprint"),
+            "the error must name the missing section: {err}"
+        );
+    }
+
+    #[test]
+    fn the_embedded_default_config_deserializes_once_an_endpoint_is_supplied() {
+        // What a deployment does: its own file layered over the embedded one.
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .load_str(
+                r#"yapily { fingerprint {
+                    endpoint = "fingerprint.example:8443"
+                    tls_enabled = true
+                    attester = "0x00112233445566778899aabbccddeeff00112233"
+                } }"#,
+            )
+            .expect("the overlay is valid HOCON")
+            .resolve()
+            .expect("default.conf matches this schema");
+        assert_eq!(root.yapily.fingerprint.endpoint, "fingerprint.example:8443");
     }
 }

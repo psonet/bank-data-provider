@@ -70,6 +70,7 @@ cargo run -p bdp-yapily --bin yapily-server -- -c my-config.conf -vvv
 
 The server binary composes the full pipeline: `YapilyIntegration` ->
 `TransactionSyncAdapter` -> `TransactionSyncCommitment` ->
+`TransactionSyncFingerprinter` -> `TransactionSyncProver` ->
 `TransactionSyncOrchestrator` -> gRPC, backed by `KvStore`-based
 persistence (`InMemoryBackend` or `SqlKvStore`).
 

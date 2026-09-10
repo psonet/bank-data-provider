@@ -5,7 +5,7 @@
 //! the hosted Teller Connect page, the webhook signing secret, gRPC/HTTP server
 //! settings, the consent/commitment stores, and the bank-id → institution map.
 
-use std::collections::HashMap;
+use bdp_fingerprint::FingerprintConfig;
 
 use base64::Engine;
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
@@ -135,6 +135,12 @@ pub struct TellerConfig {
     /// TEE sealing key configuration.
     #[serde(default)]
     pub tee: TeeConfig,
+
+    /// Fingerprint-service client configuration.
+    ///
+    /// Required — there is no default endpoint, and no on/off switch. See
+    /// `bdp_fingerprint::FingerprintConfig`.
+    pub fingerprint: FingerprintConfig,
 
     /// Bind address for the HTTP server hosting the Teller Connect page,
     /// callback, and webhook endpoints. Defaults to `[::1]:8081`.
@@ -461,6 +467,7 @@ mod tests {
                 application_id = "app_test"
                 environment = "sandbox"
                 connect_base_url = "https://example.com"
+                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
             }
         "#
     }
@@ -498,6 +505,7 @@ mod tests {
                 application_id = "app_test"
                 environment = "production"
                 connect_base_url = "https://example.com"
+                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
             }
         "#;
         let root: ConfigRoot = HoconLoader::new()
@@ -520,6 +528,7 @@ mod tests {
                 key_pem_path = "/etc/teller/key.pem"
                 webhook_signing_secret = "{webhook_secret}"
                 connect_base_url = "{connect_base_url}"
+                fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }}
             }}
         "#
         )
@@ -555,6 +564,7 @@ mod tests {
                 application_id = "app_test"
                 connect_base_url = "https://x.example"
                 webhook_signing_secret = "whsec"
+                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
             }
         "#;
         let cfg = resolve(hocon);
@@ -648,5 +658,42 @@ mod tests {
         let mut cfg = sandbox_config();
         cfg.products = vec!["transactions".to_string(), "verify.instant".to_string()];
         assert!(cfg.validate().is_ok());
+    }
+
+    /// The embedded `default.conf` deliberately supplies no fingerprint
+    /// endpoint, so it does not deserialize on its own: a deployment must name
+    /// the service it claims against, and the process refuses to start until it
+    /// does. Everything else in the file is still valid, which the next test
+    /// shows by supplying only the missing section.
+    #[test]
+    fn the_embedded_default_config_has_no_fingerprint_endpoint() {
+        let err = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .resolve::<ConfigRoot>()
+            .expect_err("no endpoint is supplied, and none is invented");
+        assert!(
+            err.to_string().contains("fingerprint"),
+            "the error must name the missing section: {err}"
+        );
+    }
+
+    #[test]
+    fn the_embedded_default_config_deserializes_once_an_endpoint_is_supplied() {
+        // What a deployment does: its own file layered over the embedded one.
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .load_str(
+                r#"teller { fingerprint {
+                    endpoint = "fingerprint.example:8443"
+                    tls_enabled = true
+                    attester = "0x00112233445566778899aabbccddeeff00112233"
+                } }"#,
+            )
+            .expect("the overlay is valid HOCON")
+            .resolve()
+            .expect("default.conf matches this schema");
+        assert_eq!(root.teller.fingerprint.endpoint, "fingerprint.example:8443");
     }
 }

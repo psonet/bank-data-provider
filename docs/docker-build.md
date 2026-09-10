@@ -27,8 +27,16 @@ Pull and run:
 ```sh
 docker pull ghcr.io/psonet/bank-data-provider:vX.Y.Z-mock-server
 docker run --rm -p 8080:8080 -p 8081:8081 \
-  ghcr.io/psonet/bank-data-provider:vX.Y.Z-mock-server
+  -v ./my.conf:/config/override.conf \
+  ghcr.io/psonet/bank-data-provider:vX.Y.Z-mock-server \
+  -vv -c /config/override.conf
 ```
+
+A mounted config is **required**: the `fingerprint` section has no defaults
+anywhere, so a container started without one exits at boot naming the missing
+key. That is deliberate — a placeholder endpoint would start cleanly and
+fingerprint nothing. See the comment at the top of `docker/docker.conf` for the
+shape of the section.
 
 ## Docker Compose
 
