@@ -184,6 +184,15 @@ impl KeyDistributionServer {
                 .await
                 {
                     Ok(Ok(())) => {}
+                    // A fatal alert from the client means the *joiner* did
+                    // not accept this member's certificate (its own policy:
+                    // measurement or manifest) and walked away; anything
+                    // else is this member refusing the joiner.
+                    Ok(Err(e)) if e.to_string().contains("received fatal alert") => info!(
+                        %from,
+                        error = %e,
+                        "key distribution: a joiner aborted the handshake; it did not accept this member's attestation or manifest (see the joiner's log)"
+                    ),
                     Ok(Err(e)) => warn!(%from, error = %e, "key distribution: joiner rejected"),
                     Err(_) => warn!(%from, "key distribution: joiner timed out"),
                 }

@@ -429,7 +429,7 @@ impl KdsClient {
             snp = request.snp,
             microcode = request.microcode,
             base_url = %self.config.base_url,
-            "certificate table incomplete: fetching the VCEK chain from the KDS"
+            "the host provisioned no complete certificate table: fetching the VCEK chain from the KDS (RFC-0013)"
         );
         let vcek_url = request.vcek_url(&self.config.base_url);
         let chain_url = request.cert_chain_url(&self.config.base_url);
@@ -510,10 +510,8 @@ impl<S: ReportSource> ReportSource for KdsReportSource<S> {
                     raw.cert_chain.len()
                 )));
             }
-            warn!(
-                provided = raw.cert_chain.len(),
-                "the host did not provision a complete certificate table"
-            );
+            // Not a warning: `fetch_chain` logs that it is completing the
+            // table, and a wrong chain fails the boot below by name.
             (self.client.fetch_chain(&raw.report)?, "fetched")
         };
         // The RFC's promise: a wrong or hostile chain is a startup failure,

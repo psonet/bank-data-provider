@@ -309,6 +309,19 @@ N configured peers provided the enclave key … refusing to start a new
 deployment identity`); it would otherwise have minted an identity that is
 not the deployment's and cannot read the shared store. Fix the allow-list
 or the manifest and restart it. The store is shared exactly as in 2.1.
+The joiner's log names the reason (`peer manifest digest … differs from
+the required …`, or the measurement); the member only sees the joiner
+abort the handshake and logs `a joiner aborted the handshake … (see the
+joiner's log)` at INFO. A WARN `joiner rejected` on the member is the
+other direction: the member's policy refused the joiner.
+
+On Kata (`kata-qemu-snp`) and similar guests, a volume inside the guest
+is a tmpfs copy, so `identity_cache_path` does not survive pod
+recreation; every recreated pod starts as a joiner and `peers` is what
+keeps the identity. The cache is a convenience there, not the source.
+The launch measurement is the Kata guest's, not a release-profile one,
+so record it from the boot log and pin it (`--accept-measurement`, the
+registration's measurement set); the released fragment cannot certify it.
 
 ### 2.3 Where a measurement comes from
 
@@ -1356,7 +1369,9 @@ that no longer has the record at all, `instance record gone`.
 
 A quarantined instance refuses syncs with `UNAVAILABLE: instance
 quarantined …`, reports the transaction service `NOT_SERVING` on the gRPC
-health service (so a load balancer stops routing syncs to it), keeps its
+health service (so a load balancer stops routing syncs to it), answers
+`503 {"status":"quarantined"}` on the management `/health` (so a
+Kubernetes readiness probe takes the pod out of rotation), keeps its
 identity, and keeps serving its key to peers. Only syncs are refused: the
 consent RPCs (initialize, revoke, extend, delete) still run and still
 mutate consent state, so a quarantined instance left in a load balancer
@@ -1495,6 +1510,16 @@ the key here without adding the address there produces syncs that
 complete with no seal and a `permission denied` reason in the log; it
 costs nothing else, because the records are claimed before a seal is ever
 proposed.
+
+**Restarting the committee on Kubernetes.** The fingerprint service
+refuses to start when its persisted DKG share files are readable beyond
+their owner (`the DKG share file … is readable beyond its owner (mode
+0660)`), and a pod with `securityContext.fsGroup` set gets exactly that:
+kubelet re-applies group read/write to the whole volume on every mount.
+The refusal is correct; keep the deployment from provoking it with
+`fsGroupChangePolicy: OnRootMismatch` next to `fsGroup`, so ownership is
+only rewritten when the volume root does not already match. The first
+committee restart after the initial DKG is where this shows up.
 
 The boot log says which of the two is in force, once, at startup:
 

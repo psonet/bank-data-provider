@@ -118,7 +118,10 @@ async fn run_server<S>(
     }
 
     // ── Management HTTP server (metrics + health) ─────────────────────────
-    let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
+    let management_handle = start_management_server(&config.management, Arc::clone(&metrics), {
+        let quarantine = quarantine.clone();
+        move || quarantine.is_quarantined()
+    });
 
     let consent_service = Arc::new(
         ConsentServiceOrchestrator::new(

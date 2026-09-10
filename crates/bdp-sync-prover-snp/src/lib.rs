@@ -376,11 +376,13 @@ impl ReportSource for DeviceReportSource {
             .map_err(|e| SnpError::Device(e.to_string()))?;
         // An incomplete table is not fatal here: the KDS fallback
         // (RFC-0013) may complete it, and `abstract_report` refuses an
-        // incomplete chain otherwise.
+        // incomplete chain otherwise. Whether it is a problem is decided
+        // there, so this is not a warning: a host that provisions nothing
+        // (Kata, most clouds) is the normal case under the fallback.
         let cert_chain = match cert_chain_from_table(certs.unwrap_or_default()) {
             Ok(chain) => chain,
             Err(SnpError::IncompleteChain(what)) => {
-                tracing::warn!(%what, "certificate table incomplete");
+                tracing::debug!(%what, "certificate table incomplete");
                 Vec::new()
             }
             Err(e) => return Err(e),

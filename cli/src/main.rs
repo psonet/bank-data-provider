@@ -2640,10 +2640,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     }
                 };
                 eprintln!(
-                    "  Seal #{}:        {} claimed record(s), fold {}",
+                    "  Seal #{}:        {} claimed record(s), fold {}, ctx {}",
                     i + 1,
                     seal.count,
                     hex::encode(&f_fold[..8]),
+                    hex::encode(&seal.context[..]),
                 );
                 let fields = SettlementFields {
                     context: &seal.context,
