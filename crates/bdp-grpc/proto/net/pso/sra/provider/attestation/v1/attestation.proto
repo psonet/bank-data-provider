@@ -188,7 +188,7 @@ message AttestationReport {
 
   // Enclave software implementation identifier.
   // Together with `platform`, uniquely identifies the attestation source.
-  // Convention: crate name, e.g. "bdp-sync-prover-local".
+  // Convention: crate name, e.g. "bdp-tee-local".
   string enclave_type_id = 5;
 
   // Semantic version of the enclave implementation (e.g. "0.1.0").

@@ -106,7 +106,7 @@ reviewer can run to see the stage working.
 
 ### Stage 1 — Enclave identity hygiene (P0-3, OQ-K6, OQ-A3 version drift) — *implemented*
 
-- One shared `TeeConfig` in `bdp-sync-prover-local` replaces the four
+- One shared `TeeConfig` in `bdp-tee-boot` replaces the four
   per-provider copies; it parses to a `SealingKey` newtype with redacted
   `Debug`.
 - An all-zero sealing key is **rejected at startup** unless
@@ -177,7 +177,7 @@ reviewer can run to see the stage working.
 
 ### Stage 4 — AMD SEV-SNP profile and verifier policy engine (§4.1–4.3, OQ-A1) — *implemented*
 
-- New crate `bdp-sync-prover-snp`: obtains the IDENTITY report from
+- New crate `bdp-tee-snp`: obtains the IDENTITY report from
   `/dev/sev-guest` (via the `sev` crate) at boot, with the extended
   report's VCEK/ASK/ARK chain, and maps it onto the abstract contract.
   `tee.platform = local | snp` selects the profile at startup.

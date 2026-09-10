@@ -80,7 +80,7 @@ ark-ec.workspace = true
 ark-serialize.workspace = true
 # The test PKI's dependencies, so `cargo test` gets them without the feature
 rand_core.workspace = true
-bdp-sync-prover-local.workspace = true
+bdp-tee-local.workspace = true
 # RFC-0015: `test-util` brings the stand-in committee for the seal round trip
 bdp-sync-prover = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt"] }

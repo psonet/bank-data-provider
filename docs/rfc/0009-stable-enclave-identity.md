@@ -186,7 +186,7 @@ Three stacked pull requests on RFC-0008's stack (PR #79).
 
 ### Stage 1 — Sealed identity cache — *implemented*
 
-- `bdp-sync-prover-snp`: a `Sealer` trait over `SNP_GET_DERIVED_KEY` with
+- `bdp-tee-snp`: a `Sealer` trait over `SNP_GET_DERIVED_KEY` with
   the device implementation on Linux; `IdentityCache` (seal / unseal /
   tamper detection); `SnpEnclave::boot` that restores from the cache or
   generates and seals; `SnpConfig` (`identity_cache_path`,
@@ -210,7 +210,7 @@ Three stacked pull requests on RFC-0008's stack (PR #79).
 
 ### Stage 3 — Key distribution and boot order — *implemented*
 
-- `bdp-ra-tls::join`: the JOIN exchange; `bdp-sync-prover-local::build_enclave`
+- `bdp-ra-tls::join`: the JOIN exchange; `bdp-tee-boot::build_enclave`
   becomes the cache → peers → genesis sequence and returns the
   key-distribution listener for the binary to run; `peer_measurements`
   joins the runtime manifest (schema version 2) and the wire.

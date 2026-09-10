@@ -30,9 +30,10 @@
 //! - [`prover`] — `TransactionSyncProver` pipeline stage. Verification
 //!   lives in `bdp-sync-validator`, the one verifier library.
 //!
-//! The local development enclave (`LocalEnclave`) lives in the separate
-//! `bdp-sync-prover-local` crate to keep heavy crypto dependencies
-//! (P-384, CBOR, HKDF) out of this crate.
+//! The enclave implementations live in their own crates over the traits
+//! here: `bdp-tee-local` (development, software keys), `bdp-tee-snp` (AMD
+//! SEV-SNP); `bdp-tee-boot` selects one from the `tee` section and runs the
+//! boot sequence the provider binaries share.
 
 pub mod attestation;
 pub mod enclave;

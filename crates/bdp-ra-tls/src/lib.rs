@@ -24,8 +24,8 @@
 //! - [`tls`] — rustls verifiers and client/server configuration builders.
 //! - [`join`] — the key-distribution exchange between a joiner and a member.
 //!
-//! Enclave profiles implement [`Attester`]: `bdp-sync-prover-snp` over its
-//! report source, `bdp-sync-prover-local` over its self-signed document.
+//! Enclave profiles implement [`Attester`]: `bdp-tee-snp` over its
+//! report source, `bdp-tee-local` over its self-signed document.
 
 use sha2::{Digest, Sha256, Sha512};
 

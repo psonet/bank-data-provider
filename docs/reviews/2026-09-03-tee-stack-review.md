@@ -45,16 +45,16 @@ A second, independent review of the same stack was cross-checked; its confirmed 
 - RFC-0011 BLOCKER — **confirmed** by reading `crates/bdp-sync-commitment-verkle/src/tree.rs` `verify_key` (working tree lines 614–690): chain nodes are not checked to be internal nodes; `E` opens to zero at indices ≥ 3.
 - RFC-0016 BLOCKER — **confirmed**: `merge_all` (`crates/bdp-sync-validator/src/registry.rs`) collects `release_signer_keys()` from every input document before applying the signer rule.
 - RFC-0009 BLOCKER — **confirmed**: `crates/bdp-ra-tls/src/evidence.rs:110` and `:135` pre-allocate from the wire count; only `:146` (`upstream_pins`) is capped.
-- RFC-0009 MAJOR "unseal trusts the blob's flags" — **confirmed**: `crates/bdp-sync-prover-snp/src/seal.rs` `unseal` reads `flags` from the blob and derives under them.
+- RFC-0009 MAJOR "unseal trusts the blob's flags" — **confirmed**: `crates/bdp-tee-snp/src/seal.rs` `unseal` reads `flags` from the blob and derives under them.
 - RFC-0008 MAJOR "CLI exit status fail-open" — **confirmed at the top of the stack**: per-change failures only change the icon, `Commitment sig: FAILED` does not set the failure flag, and the verification block is `if let Some(pk) = enclave_public_key { … }` with no `else`.
-- RFC-0008 MAJOR "SNP manifest stamped `sealing_key_is_zero = true`" — **confirmed still open**: only `bdp-sync-prover-local` overwrites the field from the key; the SNP profile never touches it.
+- RFC-0008 MAJOR "SNP manifest stamped `sealing_key_is_zero = true`" — **confirmed still open**: only `bdp-tee-local` overwrites the field from the key; the SNP profile never touches it.
 - RFC-0015 BLOCKER "certified total covers only the last page" — **downgraded to MINOR**. The fingerprinter wraps the commitment stage, which since the RFC-0010 three-pass fix returns no changes on `HasMore` and every change of the sync on `Finished`; the prover's `signed_changes` at `Finished` therefore covers the whole sync. It is an implicit dependency on the commitment stage's buffering, worth a comment and a two-page test, not a bug today.
 
 ---
 
 ## RFC-0008 — PRs #75–#79
 
-**Scope reviewed:** 10 commits, 61 files, +8,665 / −1,236 — `bdp-sync-prover`, `bdp-sync-prover-local`, new `bdp-sync-prover-snp`, `bdp-sync-validator`, protos + `bdp-grpc` mapping, `cli`, four provider binaries, RFC/ops docs.
+**Scope reviewed:** 10 commits, 61 files, +8,665 / −1,236 — `bdp-sync-prover`, `bdp-tee-local`, new `bdp-tee-snp`, `bdp-sync-validator`, protos + `bdp-grpc` mapping, `cli`, four provider binaries, RFC/ops docs.
 
 **Overall:** Every stage the RFC describes is implemented: shared `TeeConfig` with zero-key refusal, one IDENTITY report per boot with `SHA-512(DST‖0x01‖pk‖rm_digest)`, session-bound SYNC_CHANGE/SYNC_COMMITMENT signatures, canonical versioned manifest with a source policy, a real SEV-SNP chain verifier (tested against a genuine Milan report), attester registration. Byte contracts are pinned on both sides with cross-crate tests and the "no derivable value travels twice" rule is applied consistently. The weak spot is the CLI reference consumer, whose exit status does not reflect signature failures, and two fail-open defaults.
 
@@ -66,7 +66,7 @@ A second, independent review of the same stack was cross-checked; its confirmed 
 - **[MAJOR] `--require-production` with no accepted measurement accepts any SNP measurement** — `crates/bdp-sync-validator/src/policy.rs` (`accepted_measurements.is_empty()` short-circuit) (PR #78)
   `AttestationPolicy::production(vec![], floor)` skips the measurement rule and prints "verified ✓" for any code in any SNP guest; §4.3's "measurement in policy" is silently dropped. Fix: `production()` refuses (or `evaluate` fails) on an empty set; the CLI requires at least one measurement under `--require-production`. Status: partially addressed — RFC-0013's registry feeds measurements, but `production()` itself still accepts an empty set.
 
-- **[MAJOR] SNP deployments get `sealing_key_is_zero = true` in the manifest and fail the production source policy** — `implementations/bdp-*/src/bin/*-server.rs` (manifest literal), `crates/bdp-sync-prover-snp/src/lib.rs` (never sets the field), `crates/bdp-sync-prover-local/src/lib.rs:291` (only the local profile overwrites it) (PR #78)
+- **[MAJOR] SNP deployments get `sealing_key_is_zero = true` in the manifest and fail the production source policy** — `implementations/bdp-*/src/bin/*-server.rs` (manifest literal), `crates/bdp-tee-snp/src/lib.rs` (never sets the field), `crates/bdp-tee-local/src/lib.rs:291` (only the local profile overwrites it) (PR #78)
   Binaries set `sealing_key_is_zero: config.tee.sealing_key_is_zero()`, which is `true` for the shipped default key that every `default.conf` says the SNP profile ignores. A doc-following SNP deployment is rejected with `ZeroSealingKey`. Fix: stamp `false` in `SnpEnclave::with_signing_key`, or reject `sealing_key`/`allow_insecure_sealing_key` when `platform = snp`. Status: open (lead-verified).
 
 - **[MINOR] Registration signatures use non-strict `verify`; enclave signatures use `verify_strict`** — `crates/bdp-sync-validator/src/registration.rs:183`, `crates/bdp-sync-prover/src/registration.rs:226` vs `signature.rs:185` (PR #79). Use `verify_strict` in both. Status: open.
@@ -102,7 +102,7 @@ Nothing found in: protobuf evolution (removals reserved, additions appended), do
 
 ## RFC-0009 — PRs #80–#82
 
-**Scope reviewed:** 7 commits, 44 files, +3,988 / −291 — new crate `bdp-ra-tls`, `bdp-sync-prover-snp/{seal,cluster}.rs`, manifest schema 2, proto field 9, `cli tee measure`, ops docs.
+**Scope reviewed:** 7 commits, 44 files, +3,988 / −291 — new crate `bdp-ra-tls`, `bdp-tee-snp/{seal,cluster}.rs`, manifest schema 2, proto field 9, `cli tee measure`, ops docs.
 
 **Overall:** The three stages are implemented as described and the cryptographic core is sound: the sealing construction, the RA-TLS binding (`0x14`, raw SPKI → SHA-256, rm_digest), mutual client-cert auth and the transplant test check out. The problems are at the edges: an unauthenticated peer can abort the serving process through the evidence decoder, the peer path degrades to genesis and overwrites the cache on a transient outage, the sealed cache trusts flags from the blob, and admission is bound to image and config only, not to the operator.
 
@@ -111,21 +111,21 @@ Nothing found in: protobuf evolution (removals reserved, additions appended), do
 - **[BLOCKER] Evidence decoder pre-allocates from attacker-controlled counts** — `crates/bdp-ra-tls/src/evidence.rs:110, 135` (working tree) (PR #81)
   `Vec::with_capacity(n)` with `n` read straight off the wire (u32) for `cert_chain` and `peer_measurements`, inside the rustls verifier callback, pre-handshake, on the key-distribution port and on any joiner connecting to a hostile member. `n = 0xFFFF_FFFF` aborts the process. Drop the pre-allocation or cap by remaining bytes. Status: partially addressed — only the later `upstream_pins` field is capped (`:146`, `.min(64)`). Lead-verified.
 
-- **[MAJOR] Unreachable peers silently become a genesis and overwrite the cache** — `crates/bdp-sync-prover-snp/src/cluster.rs:117-149` (PR #82)
+- **[MAJOR] Unreachable peers silently become a genesis and overwrite the cache** — `crates/bdp-tee-snp/src/cluster.rs:117-149` (PR #82)
   Every `fetch_seed` failure is `warn!`ed and boot falls through to `SigningKey::generate`, then seals the new seed. A transient outage during a restart forks the deployment identity permanently; the next boot restores the fork and never asks peers again. One attempt per peer, no retry (AR-4). Fail fast when `peers` is non-empty and none answers (or retry with backoff and require an explicit `allow_genesis`); never seal a genesis seed when peers were configured. Status: open.
 
-- **[MAJOR] `unseal` trusts the flags byte from the blob** — `crates/bdp-sync-prover-snp/src/seal.rs` `unseal` (PR #80)
+- **[MAJOR] `unseal` trusts the flags byte from the blob** — `crates/bdp-tee-snp/src/seal.rs` `unseal` (PR #80)
   Configured `SealFlags` are used only when sealing; `unseal` derives under whatever the blob claims. Whoever can write the cache file and derive the policy-only key can forge a `flags = 0x00` blob a `seal_with_measurement = true` guest accepts, starting it on an attacker-known `enclave_sk`. Reject blobs whose flags differ from the configured ones. Status: open (lead-verified).
 
-- **[MAJOR] Policy-only sealing is not bound to the operator's guest at all** — `crates/bdp-sync-prover-snp/src/seal.rs:110-123`, RFC "Sealed identity cache" (PR #80)
+- **[MAJOR] Policy-only sealing is not bound to the operator's guest at all** — `crates/bdp-tee-snp/src/seal.rs:110-123`, RFC "Sealed identity cache" (PR #80)
   With `GuestFieldSelect = {guest_policy}` only, `SNP_GET_DERIVED_KEY` yields the same key for every SNP guest on that chip with the same policy byte; the AAD is public. A co-resident CVM handed the blob decrypts `enclave_sk`. Mix in `FAMILY_ID`/`IMAGE_ID` from the operator-signed ID block (the `sev` crate exposes them). Status: open.
 
-- **[MAJOR] Admission is by measurement + manifest only; nothing ties a joiner to the operator** — `crates/bdp-sync-prover-snp/src/cluster.rs:176-195`, `crates/bdp-ra-tls/src/verify.rs` (PR #82)
+- **[MAJOR] Admission is by measurement + manifest only; nothing ties a joiner to the operator** — `crates/bdp-tee-snp/src/cluster.rs:176-195`, `crates/bdp-ra-tls/src/verify.rs` (PR #82)
   The manifest holds no secret. Anyone who launches the approved image with the same config on any SNP host and reaches `peer_listen_address` obtains `enclave_sk`. Enforce `ID_KEY_DIGEST`/`AUTHOR_KEY_DIGEST` in `AttestationPolicy`, or a provisioned join secret; at minimum record the residual in the RFC. Status: open.
 
 - **[MINOR] Peer policy applies no TCB floors, contradicting the RFC and ops doc** — `cluster.rs` (`AttestationPolicy::production(allowed, Default::default())`) (PR #82). Add a `tcb_floor` config or drop the claim. Status: open.
 - **[MINOR] Key-distribution listener has no per-connection timeout or concurrency bound** — `crates/bdp-ra-tls/src/join.rs` `run`/`serve_one` (PR #82). Unbounded tasks, `read_exact` forever, full chain verification for unauthenticated clients, busy-loop on `accept` errors. Add timeout, semaphore, sleep on error. Status: open.
-- **[MINOR] `peer_measurements` not validated to 48 bytes at startup** — `crates/bdp-sync-prover-snp/src/lib.rs:182-195` (PR #82). Status: open.
+- **[MINOR] `peer_measurements` not validated to 48 bytes at startup** — `crates/bdp-tee-snp/src/lib.rs:182-195` (PR #82). Status: open.
 - **[MINOR] Enforced and disclosed allow-lists are two copies kept equal by convention** — `cluster.rs:184` vs each binary's `manifest.peer_measurements`. Derive `allowed` from the manifest. Status: open.
 - **[MINOR] Seed copies are never zeroized** — `cluster.rs`, `lib.rs` (`SnpEnclave::seed()`), `join.rs` response buffer. Wrap in `Zeroizing`. Status: open.
 - **[MINOR] Duplicate boot path and stale docs** — `SnpEnclave::boot` has no production caller after `boot_cluster`; module docs and `with_signing_key` comment describe the old path. Status: open.
@@ -161,7 +161,7 @@ Nothing found in: protobuf evolution (removals reserved, additions appended), do
 - **[MINOR] Whole sync buffered in memory; client receives nothing until the last page** — `crates/bdp-sync-commitment/src/commitment.rs` `pending`. Necessary for the two-root contract; document the memory profile. Status: open (design trade-off).
 - **[MINOR] SRS fetch has no timeout or retry, accepts `http://`** — `srs_source.rs:141-153`. Status: open.
 - **[MINOR] SRS `source` URL logged and embedded in errors verbatim** — pre-signed S3 URLs carry credentials (DH-2/DH-6). Log scheme+host+path; redact in `Debug`. Status: open.
-- **[MINOR] All-zero sealing key makes the envelope decorative and nothing says so** — `bdp-sync-prover-local/src/lib.rs`, mock log line. Extend the zero-key warning and §6.2; consider refusing envelope + zero key outside mock. Status: open.
+- **[MINOR] All-zero sealing key makes the envelope decorative and nothing says so** — `bdp-tee-local/src/lib.rs`, mock log line. Extend the zero-key warning and §6.2; consider refusing envelope + zero key outside mock. Status: open.
 - **[MINOR] Migration depends on incidental rewrites** — Status: fixed later in RFC-0014's `rewrap_all` (seals plaintext records).
 - **[MINOR] `list_all` fails the whole listing on one undecryptable record** — `envelope.rs` (working tree `:594-611`). One tampered row is a namespace-wide outage. Status: open (see also RFC-0014).
 - **[MINOR] RA-TLS evidence extended without bumping `EVIDENCE_VERSION`** — `crates/bdp-ra-tls/src/evidence.rs` (AR-5). Status: open.
@@ -256,13 +256,13 @@ Nothing found in: protobuf evolution (removals reserved, additions appended), do
 
 ## RFC-0013 — PRs #91–#94
 
-**Scope reviewed:** `bdp-sync-prover-snp::kds` and `SnpConfig.kds` (#91), `bdp-sync-validator::registry` and CLI `--registry` (#92), `cli tee measure --json`, `scripts/measure-release.sh`, `deploy/snp/reference-guest.json`, the release `measurements` job (#93), docs (#94).
+**Scope reviewed:** `bdp-tee-snp::kds` and `SnpConfig.kds` (#91), `bdp-sync-validator::registry` and CLI `--registry` (#92), `cli tee measure --json`, `scripts/measure-release.sh`, `deploy/snp/reference-guest.json`, the release `measurements` job (#93), docs (#94).
 
 **Overall:** Cleanly scoped with sensible defaults. The main gap is that the RFC's central stage-1 claim — a wrong or hostile KDS answer is a startup failure — is not implemented: the prover never verifies the fetched chain to AMD's roots; only its length is checked. Stage 3's reference-profile pin is advisory and the workflow measures whatever `ovmf` apt ships, so published measurements drift silently. None of these were fixed later; RFC-0016 partially mitigates the registry-merge concern.
 
 ### Findings
 
-- **[MAJOR] Fetched KDS chain is never verified before the enclave starts** — `crates/bdp-sync-prover-snp/src/kds.rs:307-326`, `lib.rs:340-356` (PR #91)
+- **[MAJOR] Fetched KDS chain is never verified before the enclave starts** — `crates/bdp-tee-snp/src/kds.rs:307-326`, `lib.rs:340-356` (PR #91)
   `KdsReportSource::identity_report` returns the fetched chain; `abstract_report` checks only `cert_chain.len()`. No chain-to-ARK check exists in the prover outside `#[cfg(test)]`; the RFC and module doc promise one. A stale-TCB VCEK, a certificate for another chip or parsable garbage boots a prover every verifier then rejects — a runtime outage instead of a fail-fast boot error. Verify with `verify_snp_report(..., SnpRoots::amd())` and map failure to `SnpError::Kds`. Status: open.
 
 - **[MAJOR] KDS client has no retry/backoff** — `kds.rs:223-262` (PR #91). AMD's KDS rate-limits (429/503); one attempt per URL turns a transient failure into a boot failure (AR-4). Status: open.
@@ -314,7 +314,7 @@ Nothing found in: protobuf evolution (removals reserved, additions appended), do
 - **[MAJOR] `KvConsentEraser` loads whole namespaces into memory per deleted consent; the janitor makes this routine** — `store/bdp-store/src/eraser.rs:30-39`, `crates/bdp-core/src/consent.rs:296-317` (PR #96)
   `erase_prefix` calls `list_all()` on `snapshots` and `sync_state` three times per consent. Add `list_keys`/`scan_prefix` to `KvStore`, or scan once per sweep. Status: open.
 
-- **[MINOR] `store_kek_label(0)` aliases epoch 1; `epoch = 0` and `retired_epochs` not validated** — `envelope.rs:62-70`, `bdp-sync-prover-local/src/config.rs:189-197`. AR-2. Status: open.
+- **[MINOR] `store_kek_label(0)` aliases epoch 1; `epoch = 0` and `retired_epochs` not validated** — `envelope.rs:62-70`, `bdp-tee-local/src/config.rs:189-197`. AR-2. Status: open.
 - **[MINOR] Ledger `reconcile` CAS conflict aborts startup with no retry** — N instances booting together on a fresh store. Status: open.
 - **[MINOR] `EpochLedgerState` is a persistent record with no version tag and no MAC** — REQ-S1; a store-writer can lower `current_epoch` (availability only). Status: open.
 - **[MINOR] Janitor first sweep races the key install; every instance sweeps, so deletes collide** — spawned before `activate`; `ConsentNotFound` logged as failure. Status: open.
@@ -394,7 +394,7 @@ Nothing found in: protobuf evolution (removals reserved, additions appended), do
 - **[MAJOR] `accepted_upstream_pins` absent = any pinned set, so an operator's own CA satisfies condition 1** — `crates/bdp-sync-validator/src/manifest.rs`, `deploy/verifier/registry.example.json` (`"upstream_pins": {}`) (PR #101)
   A malicious operator pins to a MITM CA it controls and `--require-production` passes. Under `require_production`, a provider with no accepted-pin list should be a violation or a loud warning; ship the real provider CA digests. Status: open.
 
-- **[MAJOR] RA-TLS peer admission never checks revocation; the enclave key is handed to a possibly revoked chain** — `crates/bdp-sync-prover-snp/src/cluster.rs`, `crates/bdp-ra-tls/src/verify.rs` (PR #103)
+- **[MAJOR] RA-TLS peer admission never checks revocation; the enclave key is handed to a possibly revoked chain** — `crates/bdp-tee-snp/src/cluster.rs`, `crates/bdp-ra-tls/src/verify.rs` (PR #103)
   Key distribution is the most consequential place to trust a chain. Add `tee.snp.amd_crl_file` feeding `PeerPolicy`, keep the exemption only when none is configured, record the gap in the RFC. Status: open.
 
 - **[MAJOR] `local_attestation_keys` is enforced only by the CLI, not by the policy engine** — `policy.rs` `evaluate` never reads the field; `verify_local_attestation` takes no policy; RA-TLS Local branch never calls `accepts_local_key` (PR #103)
@@ -432,14 +432,14 @@ A second review of the same stack (design read plus per-stage code review) was r
 ### Confirmed additions (not in the sections above)
 
 - **[BLOCKER-level process] No CI has ever run on the stack** — `.github/workflows/pr.yml:5` (`branches: [main]`). None of #75–#104 targets `main`, so no PR in the chain has run in GitHub Actions; only local runs exist. Fix: add `"feat/**", "docs/**"` to the trigger, or rebase the chain onto one integration branch that targets `main`. Verified.
-- **[MAJOR, design] The identity seed is also the store root key, and genesis is the fallback** — `crates/bdp-sync-prover-snp/src/lib.rs:590-592` (`derive_key` from `self.seed()`), `cluster.rs` genesis fall-through (our RFC-0009 MAJOR). Combined: an SNP restart with no reachable peer mints a new identity whose store KEK cannot open a single existing consent record, and writes new ones the other node cannot read. RFC-0010 accepts "users re-consent" for seed loss; RFC-0009 makes seed loss reachable from a transient outage. The fix for the fall-through (explicit gate when peers are configured) is the immediate mitigation; deriving the store KEK from a data secret sealed separately from the signing identity is the longer-term one. Verified.
+- **[MAJOR, design] The identity seed is also the store root key, and genesis is the fallback** — `crates/bdp-tee-snp/src/lib.rs:590-592` (`derive_key` from `self.seed()`), `cluster.rs` genesis fall-through (our RFC-0009 MAJOR). Combined: an SNP restart with no reachable peer mints a new identity whose store KEK cannot open a single existing consent record, and writes new ones the other node cannot read. RFC-0010 accepts "users re-consent" for seed loss; RFC-0009 makes seed loss reachable from a transient outage. The fix for the fall-through (explicit gate when peers are configured) is the immediate mitigation; deriving the store KEK from a data secret sealed separately from the signing identity is the longer-term one. Verified.
 - **[MAJOR, design] The attester key on the BDP host can sign registrations** — the loaded type is `AttesterKey`, whose `sign()` produces a `DeploymentRegistration`; a compromised BDP process (or anything that reads `fingerprint.attester_key_file`) can certify its own enclave key, which is the re-genesis-invisibility problem RFC-0008 stage 5 closes. The product owner chose this custody model deliberately (RFC-0015); the residual should be stated and mitigated: a per-deployment fingerprint-service credential registered under the attester, or a key type that cannot sign registrations. The design document still says the opposite at `docs/tee-state-integrity-design.md:245` ("off enclave, off hot path") and `:684` ("Offline attester key"). Verified.
-- **[MAJOR, operational] Two defaults change behaviour for other services** — `tee.store_envelope.enabled` defaults to `true` (`crates/bdp-sync-prover-local/src/config.rs:181-182`) and `consent.retention.enabled` defaults to `true` (`implementations/*/src/config.rs`, `default_retention_enabled`). The external review states that `e2e-tests` reads `store_consent_records.value` directly from PostgreSQL and that `consent-service` keeps its own consent state and would see `NOT_FOUND` after the janitor deletes. The defaults are verified; the effect on the other repositories could not be checked from this one. Recommendation adopted as stated: retention default off until the lifecycle owner is settled; envelope on, with a decrypting reader for `e2e-tests` first.
+- **[MAJOR, operational] Two defaults change behaviour for other services** — `tee.store_envelope.enabled` defaults to `true` (`crates/bdp-tee-local/src/config.rs:181-182`) and `consent.retention.enabled` defaults to `true` (`implementations/*/src/config.rs`, `default_retention_enabled`). The external review states that `e2e-tests` reads `store_consent_records.value` directly from PostgreSQL and that `consent-service` keeps its own consent state and would see `NOT_FOUND` after the janitor deletes. The defaults are verified; the effect on the other repositories could not be checked from this one. Recommendation adopted as stated: retention default off until the lifecycle owner is settled; envelope on, with a decrypting reader for `e2e-tests` first.
 - **[MINOR] `pending_index` is not erased on delete** — `store/bdp-store/src/consent.rs:195-200` deletes the record only; the `{installation_id}:{institution_id}` index entry is cleaned lazily on the next lookup (`:137-146`). With the janitor deleting pending consents hourly, orphaned index rows accumulate. Add the index delete to `delete`. Verified.
 - **[MINOR] `acquire()` reports `SyncInProgress` after two CAS conflicts even when no lease is held** — `store/bdp-store/src/sync_head.rs:89-93`. Two concurrent non-lease writers (release/advance) can push a legitimate acquire into a spurious ABORTED with `retry_after 1`. Verified; low impact.
 - **[MINOR] Release fragment hashes only `dist/nondev`; a missing `--dist` yields `binaries: []` silently** — `.github/workflows/release.yml` (`--dist dist/nondev`), `scripts/measure-release.sh:65-72`. Docs say "every release binary". Verified.
 - **[MINOR] RFC-0015 claims the submitter "cannot reconstruct" `seal_id`** — `docs/rfc/0015-batch-seal.md:153-155`. `seal_id = SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))` and both inputs are known to the transaction processor. Derivability is harmless (the seal is bound by signatures, not by secrecy of the id) but the sentence is wrong. Verified.
-- **[MINOR] Identity cache file written with the default umask** — `crates/bdp-sync-prover-snp/src/seal.rs:185` (`std::fs::write(&tmp, …)`). Same fix as the seed files: `mode(0o600)`. Verified.
+- **[MINOR] Identity cache file written with the default umask** — `crates/bdp-tee-snp/src/seal.rs:185` (`std::fs::write(&tmp, …)`). Same fix as the seed files: `mode(0o600)`. Verified.
 - **[MINOR] The seen-sequence map grows one entry per (consent, account) for the life of the process** — `crates/bdp-sync-commitment/src/commitment.rs:144`. Bounded in practice; note it or evict. Verified.
 - **[MINOR] The design document's epoch-retirement note** — retirement is configuration, not attestation; putting the highest retired epoch into the runtime manifest would make a downgrade a manifest change that breaks the registration. Reasonable follow-up to our RFC-0014 finding on un-retirement.
 - **[NIT] `install_configured_registration(...).expect(...)` panics at boot** in all four binaries where the rest of the boot path prints and exits. Verified (the binaries also `expect` elsewhere, so this is a consistency point).

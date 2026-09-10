@@ -326,8 +326,8 @@ fn default_consent_expiry_secs() -> u64 {
 
 // The `tee { ... }` section is shared by every provider, and the sealing-key
 // policy (the all-zero key is refused unless explicitly allowed) lives with
-// the local enclave. See `bdp_sync_prover_local::TeeConfig`.
-pub use bdp_sync_prover_local::TeeConfig;
+// the boot. See `bdp_tee_boot::TeeConfig`.
+pub use bdp_tee_boot::TeeConfig;
 
 // ── Defaults ──────────────────────────────────────────────────────────────────
 

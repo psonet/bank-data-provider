@@ -4,7 +4,7 @@
 //! tree state is kept and the consent keys the shared orchestrator reads.
 //! Those three sections say the same thing for every provider, so they are
 //! defined here and re-exported from each provider's `config` module (the
-//! way `tee { … }` is already re-exported from `bdp_sync_prover_local`).
+//! way `tee { … }` is already re-exported from `bdp_tee_boot`).
 //! Provider-specific consent keys stay in the provider's own
 //! `ConsentConfig`, which flattens [`CommonConsentConfig`] into itself.
 

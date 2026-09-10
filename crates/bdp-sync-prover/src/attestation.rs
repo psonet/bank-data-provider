@@ -40,7 +40,7 @@ pub enum TeePlatform {
 ///
 /// # Convention
 ///
-/// - `id` — the crate name, e.g. `"bdp-sync-prover-local"`.
+/// - `id` — the crate name, e.g. `"bdp-tee-local"`.
 ///   Must be stable across releases (rename = new type).
 /// - `version` — semantic version of the enclave crate, e.g. `"0.1.0"`.
 ///   The verifier can use this to select the expected measurement,
@@ -283,7 +283,7 @@ mod tests {
     fn sample() -> IdentityRequest {
         IdentityRequest {
             platform: "snp".to_string(),
-            enclave_type_id: "bdp-sync-prover-snp".to_string(),
+            enclave_type_id: "bdp-tee-snp".to_string(),
             enclave_type_version: "0.1.0".to_string(),
             enclave_public_key: hex::encode([1u8; 32]),
             rm_digest: hex::encode([2u8; 32]),

@@ -56,7 +56,7 @@ pub use seal::{IdentityCache, SealFlags, Sealer};
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Stable enclave type identifier (the crate name; rename = new type).
-pub const ENCLAVE_TYPE_ID: &str = "bdp-sync-prover-snp";
+pub const ENCLAVE_TYPE_ID: &str = "bdp-tee-snp";
 
 /// Enclave version reported in [`EnclaveType`].
 pub const ENCLAVE_VERSION: &str = env!("CARGO_PKG_VERSION");

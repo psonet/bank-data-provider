@@ -80,7 +80,7 @@ verify_report_data_binding(&commitment_root, &enclave_public_key, &report_data)?
 // Full Local TEE verification (COSE_Sign1 + measurement + binding)
 verify_local_attestation(
     &report_bytes, &measurement, &report_data,
-    "bdp-sync-prover-local", &commitment_root, &enclave_public_key,
+    "bdp-tee-local", &commitment_root, &enclave_public_key,
 )?;
 ```
 

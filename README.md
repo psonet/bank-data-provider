@@ -438,8 +438,9 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-seal-codec`](crates/bdp-seal-codec/) | Byte layouts the enclave and every verifier must agree on, in one leaf crate: RFC-0008 domain tags, the length-prefixed wire cursor, the settlement statement, the committee handle message and the committee key decoder (RFC-0015); `bdp-sync-prover` and `bdp-sync-validator` both depend on it and on nothing of each other |
 | [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs under the disclosed SRS, Ed25519 change and commitment signatures (with sequence), runtime manifest and source policy, TEE attestation reports, deployment registrations (Rust + C FFI) |
 | [`bdp-sync-prover`](crates/bdp-sync-prover/) | TEE attestation pipeline stage: per-change Ed25519 signing, attestation generation, enclave abstraction trait, verification registry (RFC-0004) |
-| [`bdp-sync-prover-local`](crates/bdp-sync-prover-local/) | Local/development `EnclaveOperations` implementation using HKDF-derived Ed25519 keys and COSE_Sign1 attestation format |
-| [`bdp-sync-prover-snp`](crates/bdp-sync-prover-snp/) | AMD SEV-SNP `EnclaveOperations` profile: in-guest Ed25519 key, one extended attestation report per boot from `/dev/sev-guest`, VCEK→ASK→ARK chain carried to verifiers (RFC-0008) |
+| [`bdp-tee-boot`](crates/bdp-tee-boot/) | The `tee` configuration section, the enclave profile it selects (`build_enclave`) and the boot sequence the four provider binaries share (`boot_prover`) |
+| [`bdp-tee-local`](crates/bdp-tee-local/) | Local/development `EnclaveOperations` implementation using HKDF-derived Ed25519 keys and COSE_Sign1 attestation format |
+| [`bdp-tee-snp`](crates/bdp-tee-snp/) | AMD SEV-SNP `EnclaveOperations` profile: in-guest Ed25519 key, one extended attestation report per boot from `/dev/sev-guest`, VCEK→ASK→ARK chain carried to verifiers (RFC-0008) |
 
 ### Persistence Crates
 

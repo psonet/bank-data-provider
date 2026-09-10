@@ -33,7 +33,8 @@ All crate names use the `bdp-` prefix.
 | `bdp-sync-commitment-verkle` | Sync | `VerkleSyncCommitment` | Verkle tree implementation with KZG polynomial commitments over BLS12-381. |
 | `bdp-sync-validator` | Sync | Standalone verifier + C FFI (`cdylib`) | Sync verification library: commitment proofs (Verkle KZG), Ed25519 change signatures, TEE attestation reports. Rust + C bindings. |
 | `bdp-sync-prover` | Sync | `TransactionSyncProver`, `EnclaveOperations`, `EnclaveVerifier`, `EnclaveVerifierRegistry`, `ProverSummary` | TEE prover pipeline stage: per-change Ed25519 signing + attestation. |
-| `bdp-sync-prover-local` | Sync | `LocalEnclave` | Dev/test enclave: HKDF-derived Ed25519 + P-384 keys. |
+| `bdp-tee-boot` | Sync | `TeeConfig`, `build_enclave`, `boot_prover` | The `tee` section, profile selection and the shared boot sequence. |
+| `bdp-tee-local` | Sync | `LocalEnclave` | Dev/test enclave: HKDF-derived Ed25519 + P-384 keys. |
 | `bdp-kv-store` | Store | `KvStore` trait, `test_utils` | Backend-agnostic key-value store interface. |
 | `bdp-kv-store-inmemory` | Store | `InMemoryBackend` | In-memory KvStore for dev/tests. |
 | `bdp-kv-store-rocksdb` | Store | `RocksDbBackend` | RocksDB KvStore with native per-CF TTL. |

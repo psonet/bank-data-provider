@@ -68,7 +68,7 @@ bdp-store.workspace = true
 bdp-fingerprint.workspace = true
 bdp-sync-fingerprint.workspace = true
 bdp-sync-prover.workspace = true
-bdp-sync-prover-local.workspace = true
+bdp-tee-boot.workspace = true
 
 tokio.workspace = true
 anyhow.workspace = true
@@ -622,7 +622,7 @@ use bdp_store::{ConsentStoreKv, SnapshotStoreKv, CommitmentStoreKv};
 use bdp_fingerprint::FingerprintClient;
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::TransactionSyncProver;
-use bdp_sync_prover_local::LocalEnclave;
+use bdp_tee_local::LocalEnclave;
 
 /// Default configuration embedded at compile time.
 const DEFAULT_CONFIG: &str = include_str!("../../resources/default.conf");
@@ -736,7 +736,7 @@ async fn run_server<CS, SS, SSS>(
 use bdp_fingerprint::FingerprintClient;
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_sync_prover::TransactionSyncProver;
-use bdp_sync_prover_local::LocalEnclave;
+use bdp_tee_local::LocalEnclave;
 
 async fn run_server<CS, SSS>(
     config: AcmeConfig,
@@ -789,7 +789,7 @@ async fn run_server<CS, SSS>(
         jurisdiction: config.jurisdiction.clone(), // RFC-0016
         upstream_pins,                             // RFC-0016
     };
-    let enclave = Arc::new(LocalEnclave::from_config(&config.tee, runtime_manifest).expect("tee config"));
+    let enclave = Arc::new(bdp_tee_boot::local_enclave(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
         TransactionSyncProver::new(fingerprint_pipeline, enclave)
     );

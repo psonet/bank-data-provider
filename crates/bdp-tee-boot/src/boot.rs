@@ -25,38 +25,8 @@ use bdp_sync_prover::{
 use tracing::{info, warn};
 
 use crate::{
-    build_enclave, install_configured_registration, write_identity_request, LocalEnclaveError,
-    TeeConfig,
+    build_enclave, install_configured_registration, write_identity_request, BootError, TeeConfig,
 };
-
-/// Why the TEE did not boot. Every variant is a startup failure: the
-/// binary stops rather than serving under a state it did not ask for.
-#[derive(Debug, thiserror::Error)]
-pub enum BootError {
-    /// `fingerprint.attester_key_file` could not be read or decoded.
-    #[error("fingerprint.attester_key_file: {0}")]
-    AttesterKey(#[from] AttesterKeyError),
-    /// The key in `fingerprint.attester_key_file` is not the configured
-    /// attester's.
-    #[error("fingerprint.attester_key_file is not the key of fingerprint.attester (key address {key}, configured {configured})")]
-    AttesterMismatch { key: String, configured: String },
-    /// The enclave the `tee` section selects could not be built.
-    #[error("failed to create enclave from `tee` config: {0}")]
-    Enclave(#[source] LocalEnclaveError),
-    /// A store envelope key could not be derived.
-    #[error("failed to derive the store envelope keys from the enclave: {0}")]
-    EnvelopeKey(#[source] bdp_sync_prover::EnclaveError),
-    /// The store envelope could not be activated (keys installed, epoch
-    /// rows loaded).
-    #[error("failed to activate the store envelope (tee.store_envelope): {0}")]
-    EnvelopeEpoch(#[source] bdp_store::EnvelopeError),
-    /// `tee.identity_request_file` could not be written.
-    #[error("failed to write `tee.identity_request_file`: {0}")]
-    IdentityRequest(#[source] LocalEnclaveError),
-    /// `tee.deployment_registration_file` could not be installed.
-    #[error("failed to install `tee.deployment_registration_file`: {0}")]
-    Registration(#[source] LocalEnclaveError),
-}
 
 /// What [`boot_tee`] produced.
 pub struct TeeBoot {
@@ -252,9 +222,7 @@ pub async fn boot_tee(
     // all-zero placeholder refused unless explicitly allowed) or the AMD
     // SEV-SNP profile (in-guest key, one hardware report). Either way the
     // enclave takes its one IDENTITY report here, at boot.
-    let built = build_enclave(tee, manifest)
-        .await
-        .map_err(BootError::Enclave)?;
+    let built = build_enclave(tee, manifest).await?;
     if let Some(server) = built.key_distribution {
         info!(addr = ?server.local_addr(), "Serving the enclave key to attested peers (RFC-0009)");
         tokio::spawn(server.run());
@@ -275,7 +243,7 @@ pub async fn boot_tee(
         runtime_manifest = ?enclave.runtime_manifest(),
         "Enclave ready — identity request",
     );
-    if let Some(path) = write_identity_request(tee, ops).map_err(BootError::IdentityRequest)? {
+    if let Some(path) = write_identity_request(tee, ops)? {
         info!(
             path,
             "identity request written; sign it with `cli attester sign --identity-request`"
@@ -290,9 +258,7 @@ pub async fn boot_tee(
     // issued one. A registration that does not certify this exact enclave
     // stops the process (design threat A7).
     let registration = RegistrationSlot::empty();
-    if let Some(attester) =
-        install_configured_registration(tee, ops, &registration).map_err(BootError::Registration)?
-    {
+    if let Some(attester) = install_configured_registration(tee, ops, &registration)? {
         info!(%attester, "Deployment registered under attester");
     } else {
         warn!(

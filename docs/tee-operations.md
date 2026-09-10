@@ -82,7 +82,7 @@ What happens at boot:
 4. The **identity request** is logged once:
 
 ```text
-INFO Enclave ready — identity request platform=Local enclave_type=bdp-sync-prover-local@0.1.0
+INFO Enclave ready — identity request platform=Local enclave_type=bdp-tee-local@0.1.0
      enclave_public_key=3f9a…  measurement=8c1e…  rm_digest=b02d…  runtime_manifest=RuntimeManifest { … }
 ```
 
@@ -445,7 +445,7 @@ CLI's `--accept-measurement` and `attester sign`'s
 Two consequences worth remembering: a **homogeneous deployment needs no
 `peer_measurements` at all**, because an instance's own measurement is
 always allowed and every member boots the same image; and the local
-profile's measurement is synthetic (`SHA-256("bdp-sync-prover-local-v{version}")`),
+profile's measurement is synthetic (`SHA-256("bdp-tee-local-v{version}")`),
 derived from the crate version rather than from any image, so it changes
 only when the crate version does.
 

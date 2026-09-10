@@ -51,18 +51,18 @@ Every MAJOR was checked against the working tree at `stack/8-review-fixes`.
 
 ## #111 — feat(tee): attestation plane and stable enclave identity (RFC-0008, RFC-0009)
 
-**Scope:** new `bdp-ra-tls`, `bdp-sync-prover-snp`; prover identity, manifest, registration; validator attestation, manifest, policy, registration, snp; protos and gRPC mapping; CLI `attester`/`tee` and verification flags; four provider binaries; RFC-0008/0009 and the ops guide.
+**Scope:** new `bdp-ra-tls`, `bdp-tee-snp`; prover identity, manifest, registration; validator attestation, manifest, policy, registration, snp; protos and gRPC mapping; CLI `attester`/`tee` and verification flags; four provider binaries; RFC-0008/0009 and the ops guide.
 
 **Verdict:** mergeable with the #118 fixes already on the stack. The crypto and byte contracts are sound on both sides. What remains is the accuracy of what the manifest claims about peer admission, a signed-but-never-checked registration field, and lenient paths the tests do not pin.
 
 ### New findings
 
-- **[MINOR][security] Disclosed `peer_measurements` is not the enforced admission policy, in either direction** — `crates/bdp-sync-prover-snp/src/cluster.rs` (`peer_policy`), `crates/bdp-sync-prover/src/manifest.rs`, the four server binaries. `peer_policy` silently adds the instance's own measurement to the enforced list, so an SNP member with a listener and an empty `peer_measurements` hands the key to any same-measurement guest while its manifest says "distributes no key". Every Local binary copies `tee.snp.peer_measurements` into its manifest although Local never enforces it. Fix: derive the disclosed list from the enforced one, add a `distributes_key` flag, stamp an empty list for Local.
+- **[MINOR][security] Disclosed `peer_measurements` is not the enforced admission policy, in either direction** — `crates/bdp-tee-snp/src/cluster.rs` (`peer_policy`), `crates/bdp-sync-prover/src/manifest.rs`, the four server binaries. `peer_policy` silently adds the instance's own measurement to the enforced list, so an SNP member with a listener and an empty `peer_measurements` hands the key to any same-measurement guest while its manifest says "distributes no key". Every Local binary copies `tee.snp.peer_measurements` into its manifest although Local never enforces it. Fix: derive the disclosed list from the enforced one, add a `distributes_key` flag, stamp an empty list for Local.
 - **[MINOR][simplicity] Registration `platform_tcb` is signed, carried on the wire, and checked by nobody** — `crates/bdp-sync-validator/src/registration.rs`, `crates/bdp-sync-prover/src/registration.rs` (`certifies` ignores it). Either verify report TCB ≥ registered TCB or drop it with a `REGISTRATION_VERSION` bump.
 - **[MINOR][simplicity] Every RA-TLS connection verifies the peer certificate twice** — `crates/bdp-ra-tls/src/tls.rs` (`check` discards `PeerIdentity`), `join.rs` re-runs the full chain verification via `peer_identity()` for a log line. Doubles the per-connection cost the #118 semaphore bounds. Keep the identity from `check`.
 - **[MINOR][testability] CLI reports a malformed registration as "none (unregistered deployment)"** — `cli/src/main.rs` maps a wrong-length attester key to `None` and exits 0 without `--trusted-attester`. Let `verify_registration` return `InvalidAttesterKey`.
 - **[MINOR][testability] `SourcePolicy::permissive()` still rejects unknown `build_profile`, undocumented and untested** — `crates/bdp-sync-validator/src/manifest.rs`. Gate on `require_release_build` or document the vocabulary check.
-- **[MINOR][docs] `TeeConfig` accepts the other profile's keys silently (AR-2)** — `crates/bdp-sync-prover-local/src/lib.rs` `build_enclave`: `platform = local` with `snp { peers }` boots without a peer path or warning; `platform = snp` with a real `sealing_key` is ignored silently. Warn or refuse.
+- **[MINOR][docs] `TeeConfig` accepts the other profile's keys silently (AR-2)** — `crates/bdp-tee-local/src/lib.rs` `build_enclave`: `platform = local` with `snp { peers }` boots without a peer path or warning; `platform = snp` with a real `sealing_key` is ignored silently. Warn or refuse.
 - **[NIT][docs] Proto and RFC say fields 7 and 8 were "removed from the wire"** — they never shipped; say "reserved, never shipped".
 - **[NIT][simplicity] Three private `push_u32`/`push_len_prefixed` copies in the validator** — `domain.rs`, `manifest.rs`, `registration.rs`. One `pub(crate)` pair.
 
@@ -183,13 +183,13 @@ Every MAJOR was checked against the working tree at `stack/8-review-fixes`.
 
 ## #114 — feat(tee): KDS fallback, verifier registry, published measurements (RFC-0013)
 
-**Scope:** `bdp-sync-prover-snp::kds` and `tee.snp.kds`; `bdp-sync-validator::registry` and CLI `--registry`; `cli tee measure --json`, `scripts/measure-release.sh`, `deploy/snp/reference-guest.json`, `deploy/verifier/registry.example.json`, the release `measurements` job; RFC-0013 and ops guide 2.3/2.4/5.1.
+**Scope:** `bdp-tee-snp::kds` and `tee.snp.kds`; `bdp-sync-validator::registry` and CLI `--registry`; `cli tee measure --json`, `scripts/measure-release.sh`, `deploy/snp/reference-guest.json`, `deploy/verifier/registry.example.json`, the release `measurements` job; RFC-0013 and ops guide 2.3/2.4/5.1.
 
 **Verdict:** well-shaped, and #118 closed the headline gaps. What remains is at the edges of the KDS path: the fix made the fetched chain better-verified than a provisioned one, the fallback cannot work on the VLEK/masked-chip hosts the ops guide names as covered, and the HTTP client is unbounded and redirect-permissive.
 
 ### New findings
 
-- **[MAJOR][security] Boot verifies a KDS-fetched chain but never a host-provisioned one** — `crates/bdp-sync-prover-snp/src/kds.rs` (`identity_report` returns early on a complete table), `lib.rs` (`abstract_report` checks length only). A host that provisions a stale-TCB VCEK, another chip's certificate or a chain to a non-AMD root boots a prover every verifier rejects. RFC-0013's parity claim is inverted. Fix: verify whatever chain `identity_report` returns; drop the early return.
+- **[MAJOR][security] Boot verifies a KDS-fetched chain but never a host-provisioned one** — `crates/bdp-tee-snp/src/kds.rs` (`identity_report` returns early on a complete table), `lib.rs` (`abstract_report` checks length only). A host that provisions a stale-TCB VCEK, another chip's certificate or a chain to a non-AMD root boots a prover every verifier rejects. RFC-0013's parity claim is inverted. Fix: verify whatever chain `identity_report` returns; drop the early return.
 - **[MAJOR][docs] The fallback cannot serve VLEK-signed reports or masked chip ids, and the ops guide names AWS as covered** — `kds.rs` (`KdsRequest::from_report` reads neither `key_info.signing_key()` nor an all-zero `chip_id`). Both fail closed but with misleading errors. Fix: detect both before fetching and fail with a named reason; add the `/vlek/` path or state VLEK hosts out of scope in RFC-0013 and ops.
 - **[MINOR][security] KDS response bodies are read without a size bound** — `kds.rs` `response.bytes()`. Cap `Content-Length` and read through `.take(64 KiB)`.
 - **[MINOR][security] `https` is enforced on the configured URL only; the client follows scheme-downgrading redirects** — `kds.rs` builder never sets `https_only` or a redirect policy. `.https_only(!allow_insecure_base_url)` and `Policy::none()`.
@@ -377,11 +377,11 @@ Every MAJOR was checked against the working tree at `stack/8-review-fixes`.
 - **[MINOR][security] `RetentionPolicy::validate` is not a startup failure** — same as #115 MINOR; the four binaries should call `validate()` next to `lease_from_secs`, which does panic.
 - **[MINOR][simplicity] Yapily's jurisdiction check is an inline `assert!` in the binary, after the manifest is built, duplicating Teller's `is_jurisdiction`** — `implementations/bdp-yapily/src/bin/yapily-server.rs`. Move into `YapilyConfig::validate`; share the predicate.
 - **[MINOR][docs] Ops guide still says the store being "unreachable 10 times" quarantines** — `docs/tee-operations.md` ~1290; add `StoreRolledBack` as its own log line.
-- **[MINOR][docs] Stale CRL on the prover now blocks joins, undocumented** — `crates/bdp-sync-prover-snp/src/cluster.rs` uses `AttestationPolicy::production`, which sets `reject_stale_revocation_list`; with `amd_crl_file` set, a list past `nextUpdate` refuses every joiner. The config comment says only "optional".
-- **[MINOR][docs] Misplaced rustdoc: `install_configured_registration`'s doc comment now documents `write_identity_request`** — `crates/bdp-sync-prover-local/src/lib.rs`.
+- **[MINOR][docs] Stale CRL on the prover now blocks joins, undocumented** — `crates/bdp-tee-snp/src/cluster.rs` uses `AttestationPolicy::production`, which sets `reject_stale_revocation_list`; with `amd_crl_file` set, a list past `nextUpdate` refuses every joiner. The config comment says only "optional".
+- **[MINOR][docs] Misplaced rustdoc: `install_configured_registration`'s doc comment now documents `write_identity_request`** — `crates/bdp-tee-local/src/lib.rs`.
 - **[NIT][simplicity] `release_fragment` threaded through the match tuple only to be discarded** — `cli/src/main.rs` `let _ = release_fragment;`.
 - **[NIT][security] `versioned::deserialize` falls back to untagged bincode for any non-matching prefix, forever** — `store/bdp-store/src/lib.rs`. Practically safe; add a metric on fallback reads or a retirement note, and a test that a legacy blob starting with the magic bytes is handled deterministically.
-- **[NIT][simplicity] `SnpConfig::validate` parses `amd_crl_file` twice; `crl_ders` accepts any `-----BEGIN` block type and an empty body** — `crates/bdp-sync-prover-snp/src/lib.rs`, `crates/bdp-sync-validator/src/crl.rs`. A non-CRL file passes startup validation and fails at the first join (AR-2). Parse with `CertificateList::from_der` in `peer_crls`.
+- **[NIT][simplicity] `SnpConfig::validate` parses `amd_crl_file` twice; `crl_ders` accepts any `-----BEGIN` block type and an empty body** — `crates/bdp-tee-snp/src/lib.rs`, `crates/bdp-sync-validator/src/crl.rs`. A non-CRL file passes startup validation and fails at the first join (AR-2). Parse with `CertificateList::from_der` in `peer_crls`.
 
 ### Fixes without a test that would fail without them
 - F4 lease renewal (`renew`, the `HasMore` renewal call).
@@ -399,7 +399,7 @@ Every MAJOR was checked against the working tree at `stack/8-review-fixes`.
 - F6 `write_secret_file` (0600, `create_new`).
 
 ### Simplicity notes
-- Committee-keys block, attester-seed loading/wiping, `write_identity_request` logging and `with_optional_seal_source` wiring are copy-pasted across four server binaries (~40 lines each); a `bdp-sync-prover-local::startup` helper would remove the drift this PR already shows.
+- Committee-keys block, attester-seed loading/wiping, `write_identity_request` logging and `with_optional_seal_source` wiring are copy-pasted across four server binaries (~40 lines each); a `bdp-tee-local::startup` helper would remove the drift this PR already shows.
 - `AttestationPolicy` has six independent `require_*`/`reject_*` booleans and `SourcePolicy` two more; a `Strictness` enum or builder would keep the matrix coherent.
 - `KdsClient::get` spawns a thread and sleeps in the retry loop; the `Transient/Permanent` enum plus `Retry-After` parsing is 60 lines for one endpoint.
 - `join_rounds.max(1)` in `boot_cluster` is redundant with `validate()`.
@@ -421,7 +421,7 @@ Every MAJOR was checked against the working tree at `stack/8-review-fixes`.
 2. **One config omission from fail-open.** Unsigned fragments under `require_production` (#118), `--after` without a commitment (#113), a `--registry` file that is really a fragment (#117), `RetentionPolicy::validate` inside the janitor (#115/#118), the lazy dev-SRS install (#112). Each is "works unless the operator forgot X"; the production policy should refuse the omission rather than warn.
 3. **Disclosed is not enforced.** `peer_measurements` (#111), the committee pin (#116), `store_envelope.enabled` (#112), `platform_tcb` (#111): the manifest and registration carry values a verifier either cannot check or that the prover does not enforce. Either verify them or say in the RFC that they are informational.
 4. **Host-controlled inputs to verifier checks.** `MASK_CHIP_ID` (#117), a host-provisioned chain (#114), `SEV_FEATURES` in the launch digest (#114), the writer's clock in lease expiry (#113). The revocation bypass is the one that defeats a stated trust condition.
-5. **Four-binary copy-paste.** Envelope wiring, heartbeat/head-store wiring, attester seed handling, committee keys, identity request writing, retention config: each is duplicated four to eight times, and #118 already shows drift (Yapily's jurisdiction check vs Teller's). One `bdp-sync-prover-local` or `bdp-store` startup helper per concern.
+5. **Four-binary copy-paste.** Envelope wiring, heartbeat/head-store wiring, attester seed handling, committee keys, identity request writing, retention config: each is duplicated four to eight times, and #118 already shows drift (Yapily's jurisdiction check vs Teller's). One `bdp-tee-local` or `bdp-store` startup helper per concern.
 6. **Docs drift behind #118.** `attester sign` flags, the heartbeat quarantine row, the `seal_id` "cannot reconstruct" promise in the proto, `reference-guest.json`'s "warns" comment, RFC-0013's parity claim. Every one is a place where the fix changed behaviour and the text that operators or implementers read did not follow.
 
 ## Suggested follow-up grouping

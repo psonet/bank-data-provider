@@ -771,7 +771,7 @@ dependencies = [
  "bdp-sync-commitment-verkle",
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
- "bdp-sync-prover-local",
+ "bdp-tee-boot",
  "chrono",
  "clap",
  "fake",
@@ -818,7 +818,7 @@ dependencies = [
  "bdp-sync-commitment-verkle",
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
- "bdp-sync-prover-local",
+ "bdp-tee-boot",
  "chrono",
  "clap",
  "csv",
@@ -858,9 +858,9 @@ name = "bdp-ra-tls"
 version = "0.1.0"
 dependencies = [
  "bdp-sync-prover",
- "bdp-sync-prover-local",
- "bdp-sync-prover-snp",
  "bdp-sync-validator",
+ "bdp-tee-local",
+ "bdp-tee-snp",
  "hex",
  "rcgen",
  "rustls 0.23.37",
@@ -987,8 +987,8 @@ dependencies = [
  "bdp-misc",
  "bdp-sync-commitment",
  "bdp-sync-prover",
- "bdp-sync-prover-local",
  "bdp-sync-validator",
+ "bdp-tee-local",
  "chrono",
  "hex",
  "k256",
@@ -1035,7 +1035,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "bdp-sync-prover-local"
+name = "bdp-sync-validator"
+version = "0.1.0"
+dependencies = [
+ "ark-bls12-381",
+ "ark-ec 0.5.0",
+ "ark-ff 0.5.0",
+ "ark-serialize 0.5.0",
+ "base64 0.22.1",
+ "bdp-integration",
+ "bdp-misc",
+ "bdp-seal-codec",
+ "bdp-sync-commitment",
+ "bdp-sync-commitment-verkle",
+ "bdp-sync-prover",
+ "bdp-tee-local",
+ "chrono",
+ "ciborium",
+ "ed25519-dalek",
+ "hex",
+ "k256",
+ "p384",
+ "rand_core 0.6.4",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sev",
+ "sha2",
+ "sha3",
+ "thiserror 2.0.18",
+ "tokio",
+ "x509-cert",
+]
+
+[[package]]
+name = "bdp-tee-boot"
 version = "0.1.0"
 dependencies = [
  "bdp-fingerprint",
@@ -1045,22 +1079,32 @@ dependencies = [
  "bdp-sync-commitment-verkle",
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
- "bdp-sync-prover-snp",
- "ciborium",
- "ed25519-dalek",
+ "bdp-tee-local",
+ "bdp-tee-snp",
  "hex",
- "hkdf",
  "hocon",
- "p384",
  "serde",
- "sha2",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
 ]
 
 [[package]]
-name = "bdp-sync-prover-snp"
+name = "bdp-tee-local"
+version = "0.1.0"
+dependencies = [
+ "bdp-ra-tls",
+ "bdp-sync-prover",
+ "ciborium",
+ "ed25519-dalek",
+ "hkdf",
+ "p384",
+ "sha2",
+ "tracing",
+]
+
+[[package]]
+name = "bdp-tee-snp"
 version = "0.1.0"
 dependencies = [
  "bdp-misc",
@@ -1083,40 +1127,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bdp-sync-validator"
-version = "0.1.0"
-dependencies = [
- "ark-bls12-381",
- "ark-ec 0.5.0",
- "ark-ff 0.5.0",
- "ark-serialize 0.5.0",
- "base64 0.22.1",
- "bdp-integration",
- "bdp-misc",
- "bdp-seal-codec",
- "bdp-sync-commitment",
- "bdp-sync-commitment-verkle",
- "bdp-sync-prover",
- "bdp-sync-prover-local",
- "chrono",
- "ciborium",
- "ed25519-dalek",
- "hex",
- "k256",
- "p384",
- "rand_core 0.6.4",
- "rsa",
- "serde",
- "serde_json",
- "sev",
- "sha2",
- "sha3",
- "thiserror 2.0.18",
- "tokio",
- "x509-cert",
-]
-
-[[package]]
 name = "bdp-teller"
 version = "0.1.0"
 dependencies = [
@@ -1135,7 +1145,7 @@ dependencies = [
  "bdp-sync-commitment-verkle",
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
- "bdp-sync-prover-local",
+ "bdp-tee-boot",
  "chrono",
  "clap",
  "ed25519-dalek",
@@ -1183,7 +1193,7 @@ dependencies = [
  "bdp-sync-commitment-verkle",
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
- "bdp-sync-prover-local",
+ "bdp-tee-boot",
  "chrono",
  "clap",
  "futures",

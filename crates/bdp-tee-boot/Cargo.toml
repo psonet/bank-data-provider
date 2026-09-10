@@ -1,14 +1,16 @@
 [package]
-name = "bdp-sync-prover-local"
+name = "bdp-tee-boot"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
 
 [dependencies]
-# Workspace crates — sync prover trait and the SEV-SNP profile this crate
-# selects between at startup
+# Workspace crates — the enclave trait, the two enclave profiles `tee.platform`
+# selects between, and the RA-TLS key-distribution listener of a clustered
+# SEV-SNP member
 bdp-sync-prover.workspace = true
-bdp-sync-prover-snp.workspace = true
+bdp-tee-local.workspace = true
+bdp-tee-snp.workspace = true
 bdp-ra-tls.workspace = true
 
 # The boot sequence the provider binaries share (`boot_tee`): the committee
@@ -22,16 +24,7 @@ bdp-store.workspace = true
 bdp-metrics.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
-# Crypto — Ed25519 per-change signing + HKDF key derivation
-ed25519-dalek.workspace = true
-hkdf.workspace = true
-sha2.workspace = true
-
-# Nitro attestation format — CBOR encoding + ECDSA P-384
-ciborium.workspace = true
-p384.workspace = true
-
-# Shared `tee` config section — HOCON/serde deserialization + hex key
+# The `tee` config section — HOCON/serde deserialization + hex key
 serde.workspace = true
 hex.workspace = true
 thiserror.workspace = true

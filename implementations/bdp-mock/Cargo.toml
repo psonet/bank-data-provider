@@ -28,7 +28,7 @@ bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 
 # Sync pipeline — prover (TEE attestation)
 bdp-sync-prover.workspace = true
-bdp-sync-prover-local.workspace = true
+bdp-tee-boot.workspace = true
 
 # Store abstraction (for consent/snapshot stores)
 bdp-kv-store.workspace = true

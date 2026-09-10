@@ -37,7 +37,7 @@ each independently buildable with its own verifiable milestone.
    credential identity/commitment and the zero-key flag, canonically
    encoded, digest bound at boot and disclosed in every commitment; a
    `SourcePolicy` tells production from sandbox/mock.
-4. **AMD SEV-SNP profile.** `bdp-sync-prover-snp` generates the enclave
+4. **AMD SEV-SNP profile.** `bdp-tee-snp` generates the enclave
    key in the guest and takes one extended report; the validator pins the
    VCEK→ASK→ARK chain to trusted roots, verifies the report signature and
    applies a platform-neutral `AttestationPolicy` (measurements, TCB
