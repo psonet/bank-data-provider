@@ -179,10 +179,14 @@ trait. No domain crate depends on a concrete storage backend.
 | `CommitmentStoreKv` | Serialized Verkle tree state | `{consent}:{account}:{cursor}` | `sync_state` |
 | `SyncHeadStoreKv` | Per-account sync head: commitment sequence, last cursor and root, lease (RFC-0012) | `{consent}:{account}` | `sync_heads` |
 | `Heartbeat` | One record per running instance, rewritten with compare-and-swap; a clone or a rolled-back store quarantines the instance (RFC-0012) | `instance:{id}` | `instances` |
+| `KvEpochLedger` | The store envelope's epoch ledger: current and retired key epochs, re-wrap progress, the key id of every epoch ever open (RFC-0014) | `envelope` | `store_meta` |
 
 Every record is versioned and the `KvStore` trait offers
-`put_if_version` (RFC-0012), which the sync head and the heartbeat use to
-serialize writers across instances. Backends are swappable at startup:
+`put_if_version` (RFC-0012), which the sync head, the heartbeat and the
+epoch ledger use to serialize writers across instances. Deleting a consent
+erases its snapshots, tree states and sync head (`KvConsentEraser`), and a
+retention janitor deletes consents that can no longer produce data
+(RFC-0014). Backends are swappable at startup:
 `InMemoryBackend` for development and tests, `SqlKvStore`
 (Postgres-backed, with per-namespace TTL) for production.
 
@@ -434,7 +438,7 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-kv-store`](store/bdp-kv-store/) | Backend-agnostic `KvStore` trait with namespace + TTL support and versioned compare-and-swap (`put_if_version`, RFC-0012) |
 | [`bdp-kv-store-inmemory`](store/bdp-kv-store-inmemory/) | In-memory `KvStore` backend for testing and development |
 | [`bdp-kv-store-sql`](store/bdp-kv-store-sql/) | Postgres-backed `KvStore` backend with per-namespace TTL |
-| [`bdp-store`](store/bdp-store/) | Domain store adapters: `ConsentStoreKv`, `SnapshotStoreKv`, `CommitmentStoreKv`, `SyncHeadStoreKv`; the `EnvelopeKvStore` sealing consent records under the enclave key (RFC-0010); the instance `Heartbeat` (RFC-0012) |
+| [`bdp-store`](store/bdp-store/) | Domain store adapters: `ConsentStoreKv`, `SnapshotStoreKv`, `CommitmentStoreKv`, `SyncHeadStoreKv`; the `EnvelopeKvStore` sealing consent records under epoch keys with re-wrap and the `KvEpochLedger` (RFC-0010, RFC-0014); the `KvConsentEraser`; the instance `Heartbeat` (RFC-0012) |
 
 ### Provider Implementations
 
@@ -555,6 +559,7 @@ Design documents for the protocol and trust model:
 | [RFC-0011: Verkle Stem Tree](docs/rfc/0011-verkle-stem-tree.md) | Implemented | Replaces the fixed four-level tree with a variable-depth stem tree so no two keys share a slot, adds true non-membership proofs (empty slot, foreign stem, zero slot), migrates version-1 state, and has every ADDED change prove the key was absent before. Two stacked stages. |
 | [RFC-0012: State Continuity](docs/rfc/0012-state-continuity.md) | Implemented | Versioned compare-and-swap in the KV layer; one sync per account at a time across a deployment (lease), a per-account commitment sequence on the wire so forks and equivocation are visible, refusal of a store that went backwards, and quarantine of a cloned or restored instance. Three stacked stages. |
 | [RFC-0013: Hardware and Verifier Readiness](docs/rfc/0013-hardware-and-verifier-readiness.md) | Implemented | Fetches the SEV-SNP certificate chain from AMD's KDS when the host provisions none; a verifier registry file for trusted attesters, measurements, TCB floors and SRS digests; release-published launch measurements of a reference guest profile. Three stacked stages. |
+| [RFC-0014: Erasure and Key Rotation](docs/rfc/0014-erasure-and-key-rotation.md) | Implemented | Epoch keys for the consent store envelope with in-place re-wrap and epoch retirement, cascading erasure of a deleted consent's snapshots, tree states and sync heads, and a retention janitor for consents that can no longer produce data. Two stacked stages. |
 | [RFC-0005: Orderable Cursor](docs/rfc/0005-orderable-cursor.md) | Draft (Partially Implemented) | Replaces opaque `type Cursor = String` with a structured cursor whose serialized form is lexicographically ordered by sync time (big-endian timestamp + sequence). Enables range-scanned GC for snapshot and commitment stores, `load_latest` for tree state, and domain-level HMAC integrity. Already implemented: cursor-keyed storage in `SyncCommitmentStore` and `SnapshotStore`, `NO_CURSOR` sentinel, TTL-based retention. Pending: structured `Cursor` type with big-endian encoding, `load_latest` / `gc` store methods, domain-level HMAC. |
 
 ### Consent Extension

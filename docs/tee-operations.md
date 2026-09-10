@@ -23,7 +23,7 @@ that applies now.
 | Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment` | Submission to L2 |
 | Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain, registration and, under the disclosed SRS, the RFC-0003 proofs; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
-| Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under a key derived from the enclave secret (RFC-0010); transactions never persisted; hashes and commitment state only | Epoch KEKs via threshold OPRF, provable erasure, index-key blinding (design §5–6) |
+| Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under an epoch key derived from the enclave secret; the key rotates by epoch with in-place re-wrap and retired epochs are unreadable (RFC-0010, RFC-0014); deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
 
 ---
@@ -614,8 +614,10 @@ per-record envelope with one deployment key.
 |---|---|---|
 | `consent_records` | Consent metadata and the provider tokens (`provider_data`) | **Sealed** (6.2): the database, its backups and anyone with SQL access see ciphertext |
 | `pending_index`, `provider_ref_index` | `installation_id:institution_id` / provider reference → consent id | Values sealed; the lookup **keys are plaintext identifiers** (design §6.4 blinding is not built) |
-| `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | One-way hashes; 21-day TTL |
-| `sync_state` | Verkle tree state: KZG commitments and leaf hashes | No PFI; 21-day TTL |
+| `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | One-way hashes; 21-day TTL; erased with the consent on delete (RFC-0014) |
+| `sync_state` | Verkle tree state: KZG commitments and leaf hashes | No PFI; 21-day TTL; erased with the consent on delete (RFC-0014) |
+| `sync_heads`, `instances` | Per-account commitment sequence, cursor, root and lease; instance heartbeats (RFC-0012) | Metadata; the sync head is erased with the consent |
+| `store_meta` | The envelope epoch ledger: current and retired epochs, the re-wrap progress, the key id of every epoch ever open (RFC-0014) | Metadata; written with compare-and-swap |
 | `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | Ciphertext under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it |
 
 Transactions, accounts, balances and names are **never persisted**; they
@@ -627,7 +629,8 @@ caches PFI.
 ### 6.2 The envelope
 
 ```text
-store_kek  = HKDF-SHA256(enclave_seed, "bdp-store-kek-v1")          kek_id = SHA-256(store_kek)[..8]
+store_kek  = HKDF-SHA256(enclave_seed, "bdp-store-kek-v1")          kek_id = SHA-256(store_kek)[..8]   (epoch 1)
+           = HKDF-SHA256(enclave_seed, "bdp-store-kek-v1/<e>")      epoch e ≥ 2, see 6.4
 dek        = random 32 bytes per write
 wrap       = XChaCha20-Poly1305(store_kek, wrap_nonce, dek,   aad = ns ‖ key ‖ "wrap"    ‖ v1)
 ciphertext = XChaCha20-Poly1305(dek,       nonce,      value, aad = ns ‖ key ‖ "payload" ‖ v1)
@@ -671,7 +674,99 @@ tee {
 `enabled = false` writes plaintext and refuses to read sealed records; it
 is for development, not a way to fall back on a sealed store.
 
-### 6.4 What losing the key means
+### 6.4 Rotating and retiring the key (RFC-0014)
+
+The KEK is one of a series of **epochs**. Raise `tee.store_envelope.epoch`
+and restart every instance:
+
+```hocon
+tee.store_envelope { epoch = 2 }
+```
+
+The deployment records the new epoch in `store_meta` (a lower value than
+recorded refuses to start: `configured epoch 1 is below the recorded epoch
+2: a rollback`), seals new writes under epoch 2, keeps opening records under
+epoch 1, and runs a **re-wrap sweep** over the consent namespaces in the
+background: each record's data key is unwrapped under the old KEK and
+wrapped under the new one, in place, conditioned on the record's version;
+the payload bytes never change. Look for
+
+```text
+store envelope re-wrap sweep report=RewrapReport { namespace: "consent_records", scanned: 1204, rewrapped: 1204, conflicts: 0, retired: 0, unreadable: 0 }
+every consent record is sealed under the current epoch; earlier epochs may be retired epoch=2
+```
+
+A sweep that reports `conflicts` or `unreadable` runs again at the next
+boot. Once the ledger has recorded the sweep, **retire** the old epoch:
+
+```hocon
+tee.store_envelope { epoch = 2, retired_epochs = [1] }
+```
+
+From then on no instance derives epoch 1's key; a record still sealed under
+it fails with `record sealed under retired epoch 1: erased by key
+retirement`. Retiring an epoch whose sweep never completed is allowed and
+logged as a warning, because that is how a whole epoch's records are
+erased on purpose (design G8). The ledger recognises retired epochs by the
+key ids it recorded while they were open, so retirement never derives the
+key it retires.
+
+What this does and does not prove: the KEK is derived from the enclave
+seed and the epoch, so the material to re-derive it exists as long as the
+seed does. Retirement is enforced by the attested code refusing to derive,
+on every instance of the deployment, not by destroying key material; the
+setting is not in the runtime manifest, so a verifier cannot see it on the
+wire. The design's threshold variant would make it a destruction.
+
+A record sealed under a retired epoch **reads as absent**: `GetConsent`
+answers `NOT_FOUND` and the store logs
+`record sealed under a retired epoch: reading it as absent` with the
+epoch. That is what retirement means (the data is erased by derivation
+refusal); a consent that was still in use when its epoch was retired must
+be re-initialized.
+
+`DeleteConsent` is the remedy for such a consent, and it is worth running
+before the re-initialization: it answers `NOT_FOUND` too, but only
+**after** erasing what the consent left in the sync stores — its
+snapshots, tree states and sync heads (`sync_heads` carries no TTL, so
+those rows would otherwise stay for good). The provider is not called and
+no record is removed, since there is none to read; the call is a no-op for
+a consent id that never synced, so it is safe to run for any id. It still
+refuses with `ABORTED` while a sync holds one of the accounts (6.5).
+
+### 6.5 Retention
+
+Consents that can no longer produce data are deleted by a janitor
+(`consent.retention`, RFC-0014): `Revoked`, `Expired` and `Error` consents
+`terminal_days` (default 30) after their last update, and consents still
+awaiting authorization `pending_hours` (default 24) after their last
+update. The pending window restarts when `RecoverConsent` moves a consent
+back into the pending state, so a user re-authorizing an old consent is
+not swept mid-flow. Deletion goes through the same path as
+`DeleteConsent`: the provider is told, and the consent's snapshots, tree
+states and sync heads are erased with the record
+(`Consent sync state erased snapshots=… sync_states=… sync_heads=…`).
+Authorized consents are never touched. `enabled = false` turns the janitor
+off; `DeleteConsent` still cascades.
+
+Erasure refuses while a sync holds one of the consent's account leases
+(section 8.1): `DeleteConsent` answers `ABORTED … retry in Ns`, and the
+janitor logs `Retention could not delete consent` and retries on its next
+sweep. Nothing is deleted on that path — the erasure runs before the
+provider is told, so a refusal leaves the consent whole and the retry
+repeats the whole operation.
+
+The refusal lasts as long as the sync does. The lease is renewed page by
+page (section 8.1), so a long stream keeps `DeleteConsent` failing for
+its whole duration, and for up to `commitment.sync_lease_secs`
+(default 120) after it stops, which is when an abandoned lease expires.
+Only a consent revoked or expired mid-sync can be in that state: a sync
+starts on an authorized consent, and `DeleteConsent` refuses an
+authorized consent with `FAILED_PRECONDITION` long before it reaches the
+lease. To delete such a consent, wait out the stream (or let the janitor
+pick it up on its next sweep).
+
+### 6.6 What losing the key means
 
 The store key follows the enclave key. If a deployment loses its enclave
 identity (every instance lost its sealed cache and no peer is up; see
@@ -680,7 +775,7 @@ consent record becomes unreadable: users re-consent. The design accepts
 this (OQ-G4: re-fetchable state). Keep at least one member alive during
 host migrations, exactly as for the signing identity.
 
-### 6.5 What an operator must still do
+### 6.7 What an operator must still do
 
 - Encrypt the PostgreSQL volume and connection (`sslmode=require` in the
   store connection string; disk encryption on the host). The envelope
@@ -697,7 +792,7 @@ host migrations, exactly as for the signing identity.
   transaction stream and the store key are protected from the host; on the
   local profile they are not.
 
-### 6.6 What the design adds later
+### 6.8 What the design adds later
 
 Monthly epoch KEKs derived by a threshold OPRF across attested instances
 (no single instance holds the key), record- and epoch-level erasure as
@@ -1042,6 +1137,8 @@ tee {
   store_envelope {
     enabled          = true                    # seal consent records under HKDF(enclave seed)
     accept_plaintext = true                    # read pre-envelope records; false once all are re-sealed
+    epoch            = 1                       # RFC-0014: raise to rotate the key (records re-wrapped in place)
+    retired_epochs   = []                      # RFC-0014: epochs never derived again; their records are erased
   }
 
   heartbeat_secs = 15                          # RFC-0012 clone / restore check; 0 disables
@@ -1062,6 +1159,15 @@ tee {
       timeout_secs = 10
       # allow_insecure_base_url = false                    # permit http:// for a loopback stand-in or proxy; never in production
     }
+  }
+}
+
+consent {
+  retention {                                  # RFC-0014: consents that can no longer produce data
+    enabled             = true
+    terminal_days       = 30                   # revoked / expired / errored, after their last update
+    pending_hours       = 24                   # still awaiting authorization, after the last update
+    sweep_interval_secs = 3600
   }
 }
 
@@ -1087,6 +1193,13 @@ commitment {
 | Store envelope on | `Consent store envelope enabled (RFC-0010)` with `kek_id` |
 | Store envelope off | `tee.store_envelope.enabled = false: consent records (provider tokens) are written in PLAINTEXT` |
 | Legacy record read | `read a pre-envelope plaintext record; it is re-sealed on its next write` |
+| Envelope epochs | `Consent store envelope enabled (RFC-0010, RFC-0014) … epoch=2 open_epochs=[1, 2] retired_epochs=[] previous_epoch=1 sweeping=true` |
+| Re-wrap sweep | `store envelope re-wrap sweep report=RewrapReport { … }`, then `every consent record is sealed under the current epoch; earlier epochs may be retired` |
+| Epoch rollback (startup failure) | `configured epoch 1 is below the recorded epoch 2: a rollback; restore tee.store_envelope.epoch` |
+| Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
+| Retired record read | `record sealed under a retired epoch: reading it as absent` with the namespace, key and epoch |
+| Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=…` |
+| Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
 | Quarantined | `… QUARANTINED …` (clone, lost record, or store unreachable 10 times) |
 | Peer refused a joiner | `key distribution: joiner rejected` (member side), `could not obtain the enclave key from peer` (joiner side) |

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bdp_core::account::AccountServiceOrchestrator;
-use bdp_core::consent::ConsentServiceOrchestrator;
+use bdp_core::consent::{ConsentServiceOrchestrator, ConsentStateEraser, RetentionPolicy};
 use bdp_core::integration::instance::Quarantine;
 use bdp_core::ConsentStore;
 use bdp_fingerprint::FingerprintClient;
@@ -27,8 +27,9 @@ use bdp_plaid::{
     PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
 };
 use bdp_store::{
-    CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, Heartbeat,
-    StoreKek, SyncHeadStoreKv, STORE_KEK_LABEL,
+    store_kek_label, CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring,
+    EnvelopeKvStore, EnvelopeRuntime, EpochPlan, Heartbeat, KvConsentEraser, KvEpochLedger,
+    StoreKek, SyncHeadStoreKv,
 };
 use bdp_sync_commitment::{SyncCommitmentStore, SyncHeadStore};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
@@ -92,6 +93,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("sync_state").with_ttl(retention),
         NamespaceConfig::new("sync_heads"),
         NamespaceConfig::new("instances"),
+        NamespaceConfig::new("store_meta"),
     ]
 }
 
@@ -109,8 +111,9 @@ async fn run_server<CS, SSS, HS>(
     integration: Arc<PlaidIntegration>,
     client: Arc<PlaidClient>,
     metrics: Arc<Metrics>,
-    envelope: EnvelopeKeyring,
+    envelope: EnvelopeRuntime,
     quarantine: Quarantine,
+    eraser: Arc<dyn ConsentStateEraser>,
 ) where
     CS: ConsentStore<PlaidProviderData> + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
@@ -119,12 +122,29 @@ async fn run_server<CS, SSS, HS>(
     // ── Management HTTP server (metrics + health) ────────────────────────
     let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
 
-    let consent_service = Arc::new(ConsentServiceOrchestrator::new(
-        Arc::clone(&integration),
-        Arc::clone(&consent_store),
-        config.consent.max_confirmation_age_secs,
-        Arc::clone(&metrics),
-    ));
+    let consent_service = Arc::new(
+        ConsentServiceOrchestrator::new(
+            Arc::clone(&integration),
+            Arc::clone(&consent_store),
+            config.consent.max_confirmation_age_secs,
+            Arc::clone(&metrics),
+        )
+        // RFC-0014: deleting a consent erases its snapshots, tree states and
+        // sync heads too.
+        .with_eraser(eraser),
+    );
+    // RFC-0014: consents that can no longer produce data are deleted after
+    // their retention, through the same path.
+    if config.consent.retention.enabled {
+        let r = &config.consent.retention;
+        tokio::spawn(
+            Arc::clone(&consent_service).run_retention_janitor(RetentionPolicy {
+                terminal_days: r.terminal_days,
+                pending_hours: r.pending_hours,
+                sweep_interval_secs: r.sweep_interval_secs,
+            }),
+        );
+    }
 
     // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator
     // PlaidDateRangeFilter wraps PlaidIntegration with date-range enforcement
@@ -205,23 +225,42 @@ async fn run_server<CS, SSS, HS>(
         tokio::spawn(server.run());
     }
     let enclave = Arc::new(built.enclave);
-    // RFC-0010: the consent store's envelope key is derived from the enclave
-    // secret, so it exists only where the enclave key does. Installed here,
-    // before the first request; the stores were built with an empty keyring.
+    // RFC-0010 / RFC-0014: the consent store's envelope keys are derived
+    // from the enclave secret, one per epoch, so they exist only where the
+    // enclave key does. Installed here, before the first request; the stores
+    // were built with an empty keyring. Raising `tee.store_envelope.epoch`
+    // rotates: the ledger records it and a re-wrap sweep moves every record.
     if config.tee.store_envelope.enabled {
-        let kek = StoreKek::new(
-            enclave
-                .derive_key(STORE_KEK_LABEL)
-                .expect("Failed to derive the store envelope key from the enclave"),
-        );
+        let se = &config.tee.store_envelope;
+        let derive = |epoch: u32| -> StoreKek {
+            StoreKek::new(
+                enclave
+                    .derive_key(&store_kek_label(epoch))
+                    .expect("Failed to derive the store envelope key from the enclave"),
+            )
+        };
+        let keks: Vec<(u32, StoreKek)> = (1..=se.epoch)
+            .filter(|e| !se.retired_epochs.contains(e))
+            .map(|e| (e, derive(e)))
+            .collect();
+        let activation = envelope
+            .activate(EpochPlan {
+                current: se.epoch,
+                keks,
+                retired: se.retired_epochs.clone(),
+            })
+            .await
+            .expect("Failed to activate the store envelope epoch (tee.store_envelope)");
         info!(
-            kek_id = %hex::encode(kek.id()),
-            accept_plaintext = config.tee.store_envelope.accept_plaintext,
-            "Consent store envelope enabled (RFC-0010)",
+            kek_id = %hex::encode(envelope.keyring.kek_id().expect("installed")),
+            epoch = activation.current_epoch,
+            open_epochs = ?activation.open_epochs,
+            retired_epochs = ?activation.retired_epochs,
+            previous_epoch = activation.previous_epoch,
+            sweeping = activation.sweeping,
+            accept_plaintext = se.accept_plaintext,
+            "Consent store envelope enabled (RFC-0010, RFC-0014)",
         );
-        envelope
-            .install(kek)
-            .expect("store envelope key installed twice");
     } else {
         warn!(
             "tee.store_envelope.enabled = false: consent records (provider tokens) are \
@@ -420,30 +459,46 @@ async fn main() {
                         .run(Duration::from_secs(u64::from(config.tee.heartbeat_secs))),
                 );
             }
+            let records = EnvelopeKvStore::new(
+                backend.namespace("consent_records"),
+                "consent_records",
+                envelope.clone(),
+                envelope_config,
+            );
+            let pending = EnvelopeKvStore::new(
+                backend.namespace("pending_index"),
+                "pending_index",
+                envelope.clone(),
+                envelope_config,
+            );
+            let provider_ref = EnvelopeKvStore::new(
+                backend.namespace("provider_ref_index"),
+                "provider_ref_index",
+                envelope.clone(),
+                envelope_config,
+            );
             let consent_store = Arc::new(ConsentStoreKv::new(
-                EnvelopeKvStore::new(
-                    backend.namespace("consent_records"),
-                    "consent_records",
-                    envelope.clone(),
-                    envelope_config,
-                ),
-                EnvelopeKvStore::new(
-                    backend.namespace("pending_index"),
-                    "pending_index",
-                    envelope.clone(),
-                    envelope_config,
-                ),
-                EnvelopeKvStore::new(
-                    backend.namespace("provider_ref_index"),
-                    "provider_ref_index",
-                    envelope.clone(),
-                    envelope_config,
-                ),
+                records.clone(),
+                pending.clone(),
+                provider_ref.clone(),
             ));
+            // RFC-0014: the sealed namespaces to re-wrap on rotation, and the epoch ledger.
+            let envelope_runtime = EnvelopeRuntime::new(envelope.clone())
+                .with_target(Arc::new(records))
+                .with_target(Arc::new(pending))
+                .with_target(Arc::new(provider_ref))
+                .with_ledger(Arc::new(KvEpochLedger::new(
+                    backend.namespace("store_meta"),
+                )));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state"),
             ));
             let head_store = Arc::new(SyncHeadStoreKv::new(backend.namespace("sync_heads")));
+            let eraser: Arc<dyn ConsentStateEraser> = Arc::new(KvConsentEraser::new(
+                backend.namespace("snapshots"),
+                backend.namespace("sync_state"),
+                backend.namespace("sync_heads"),
+            ));
             run_server(
                 config,
                 consent_store,
@@ -452,8 +507,9 @@ async fn main() {
                 integration,
                 client,
                 metrics,
-                envelope.clone(),
+                envelope_runtime,
                 quarantine.clone(),
+                eraser,
             )
             .await;
         }
@@ -480,36 +536,58 @@ async fn main() {
                     .run(Duration::from_secs(u64::from(config.tee.heartbeat_secs))),
                 );
             }
+            let records = EnvelopeKvStore::new(
+                backend
+                    .namespace("consent_records")
+                    .expect("invalid namespace"),
+                "consent_records",
+                envelope.clone(),
+                envelope_config,
+            );
+            let pending = EnvelopeKvStore::new(
+                backend
+                    .namespace("pending_index")
+                    .expect("invalid namespace"),
+                "pending_index",
+                envelope.clone(),
+                envelope_config,
+            );
+            let provider_ref = EnvelopeKvStore::new(
+                backend
+                    .namespace("provider_ref_index")
+                    .expect("invalid namespace"),
+                "provider_ref_index",
+                envelope.clone(),
+                envelope_config,
+            );
             let consent_store = Arc::new(ConsentStoreKv::new(
-                EnvelopeKvStore::new(
-                    backend
-                        .namespace("consent_records")
-                        .expect("invalid namespace"),
-                    "consent_records",
-                    envelope.clone(),
-                    envelope_config,
-                ),
-                EnvelopeKvStore::new(
-                    backend
-                        .namespace("pending_index")
-                        .expect("invalid namespace"),
-                    "pending_index",
-                    envelope.clone(),
-                    envelope_config,
-                ),
-                EnvelopeKvStore::new(
-                    backend
-                        .namespace("provider_ref_index")
-                        .expect("invalid namespace"),
-                    "provider_ref_index",
-                    envelope.clone(),
-                    envelope_config,
-                ),
+                records.clone(),
+                pending.clone(),
+                provider_ref.clone(),
             ));
+            // RFC-0014: the sealed namespaces to re-wrap on rotation, and the epoch ledger.
+            let envelope_runtime = EnvelopeRuntime::new(envelope.clone())
+                .with_target(Arc::new(records))
+                .with_target(Arc::new(pending))
+                .with_target(Arc::new(provider_ref))
+                .with_ledger(Arc::new(KvEpochLedger::new(
+                    backend
+                        .namespace("store_meta")
+                        .expect("store_meta namespace"),
+                )));
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state").expect("invalid namespace"),
             ));
             let head_store = Arc::new(SyncHeadStoreKv::new(
+                backend
+                    .namespace("sync_heads")
+                    .expect("sync_heads namespace"),
+            ));
+            let eraser: Arc<dyn ConsentStateEraser> = Arc::new(KvConsentEraser::new(
+                backend.namespace("snapshots").expect("snapshots namespace"),
+                backend
+                    .namespace("sync_state")
+                    .expect("sync_state namespace"),
                 backend
                     .namespace("sync_heads")
                     .expect("sync_heads namespace"),
@@ -522,8 +600,9 @@ async fn main() {
                 integration,
                 client,
                 metrics,
-                envelope.clone(),
+                envelope_runtime,
                 quarantine.clone(),
+                eraser,
             )
             .await;
         }

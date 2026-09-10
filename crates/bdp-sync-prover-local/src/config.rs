@@ -172,7 +172,7 @@ fn default_heartbeat_secs() -> u32 {
 
 /// The `tee.store_envelope` section (RFC-0010): seal consent records at
 /// rest under `HKDF(enclave_seed, "bdp-store-kek-v1")`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreEnvelopeConfig {
     /// Seal every consent-store write and open sealed records on read.
@@ -186,10 +186,23 @@ pub struct StoreEnvelopeConfig {
     /// unsealed record is a read error.
     #[serde(default = "default_true")]
     pub accept_plaintext: bool,
+    /// The key epoch new writes are sealed under (RFC-0014). Raise it to
+    /// rotate: the deployment records the epoch, re-wraps every record
+    /// under the new key, and refuses to start on a lower value.
+    #[serde(default = "default_epoch")]
+    pub epoch: u32,
+    /// Epochs whose keys this deployment never derives again: every record
+    /// still sealed under one is erased. Must be below `epoch`.
+    #[serde(default)]
+    pub retired_epochs: Vec<u32>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_epoch() -> u32 {
+    1
 }
 
 impl Default for StoreEnvelopeConfig {
@@ -197,6 +210,8 @@ impl Default for StoreEnvelopeConfig {
         Self {
             enabled: true,
             accept_plaintext: true,
+            epoch: default_epoch(),
+            retired_epochs: Vec::new(),
         }
     }
 }
