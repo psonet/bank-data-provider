@@ -36,7 +36,6 @@ and `SyncCommitmentState`.
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `bls12_381` | yes | KZG commitments over BLS12-381 (production curve) |
-| `bn254` | no | KZG commitments over BN254 (for benchmarking comparisons) |
 
 ## Modules
 
@@ -83,11 +82,7 @@ With 21-day retention at ~1 tx/day (year-end): **~2.3 MB per account**.
 ## Benchmarks
 
 ```bash
-# BLS12-381 benchmarks (default)
 cargo bench -p bdp-sync-commitment-verkle
-
-# BN254 benchmarks
-cargo bench -p bdp-sync-commitment-verkle --features bn254
 ```
 
 ## Dependencies

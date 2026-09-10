@@ -786,11 +786,6 @@ mod tests {
     use crate::kzg::KzgVectorCommitment;
     #[cfg(feature = "bls12_381")]
     use ark_bls12_381::{Bls12_381, Fr};
-    #[cfg(feature = "bn254")]
-    use ark_bn254::Bn254;
-
-    #[cfg(feature = "bn254")]
-    type Bn254Fr = ark_bn254::Fr;
 
     /// Generic test element, parameterized over field type.
     struct TestElement<F: PrimeField> {
@@ -1221,6 +1216,4 @@ mod tests {
 
     #[cfg(feature = "bls12_381")]
     verkle_tree_tests!(kzg_bls12_381, Fr, VerkleTree<Fr, KzgVectorCommitment<Bls12_381>>);
-    #[cfg(feature = "bn254")]
-    verkle_tree_tests!(kzg_bn254, Bn254Fr, VerkleTree<Bn254Fr, KzgVectorCommitment<Bn254>>);
 }

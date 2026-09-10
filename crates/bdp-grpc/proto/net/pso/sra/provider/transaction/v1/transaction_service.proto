@@ -31,19 +31,6 @@ service TransactionService {
       ]
     };
   }
-
-  // Triggers a refresh of transactions for all accounts of a consent.
-  // This is an asynchronous operation that initiates transaction sync
-  // from the financial institution.
-  rpc RefreshTransactions(RefreshTransactionsRequest) returns (RefreshTransactionsResponse) {
-    option (net.pso.sra.provider.common.v1.method_errors) = {
-      errors: [
-        { grpc_code: GRPC_STATUS_CODE_NOT_FOUND, error_type: "net.pso.sra.provider.common.v1.ConsentNotFoundError" },
-        { grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION, error_type: "net.pso.sra.provider.common.v1.InvalidConsentStatus" },
-        { grpc_code: GRPC_STATUS_CODE_UNAUTHENTICATED, error_type: "net.pso.sra.provider.common.v1.ReauthorizationRequired" }
-      ]
-    };
-  }
 }
 
 message ListTransactionsRequest {
@@ -274,10 +261,3 @@ message ListTransactionsResponseItem {
     SyncCommitment commitment = 2;
   }
 }
-
-message RefreshTransactionsRequest {
-  // Internal provider-specific consent ID
-  string consent_id = 1;
-}
-
-message RefreshTransactionsResponse { }

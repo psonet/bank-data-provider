@@ -24,8 +24,8 @@ use sev::parser::ByteParser;
 use tracing::{info, warn};
 
 use bdp_ra_tls::{
-    fetch_seed, issue_identity, AttestationPolicy, KeyDistributionServer, PeerPolicy, SeedProvider,
-    SnpRoots, TlsIdentity,
+    fetch_seed, issue_identity, AttestationPolicy, KeyDistributionServer, PeerPolicy, SnpRoots,
+    TlsIdentity,
 };
 use bdp_sync_prover::manifest::RuntimeManifest;
 
@@ -77,14 +77,6 @@ impl std::fmt::Debug for SnpCluster {
             .field("origin", &self.origin)
             .field("key_distribution", &self.key_distribution.is_some())
             .finish()
-    }
-}
-
-struct SeedHolder([u8; 32]);
-
-impl SeedProvider for SeedHolder {
-    fn seed(&self) -> [u8; 32] {
-        self.0
     }
 }
 
@@ -213,14 +205,9 @@ where
 
     let key_distribution = match (&cluster.listen_address, &tls_identity, &policy) {
         (Some(addr), Some(identity), Some(policy)) => {
-            let server = KeyDistributionServer::bind(
-                addr,
-                identity,
-                policy.clone(),
-                Arc::new(SeedHolder(seed)),
-            )
-            .await
-            .map_err(|e| SnpError::Peer(e.to_string()))?;
+            let server = KeyDistributionServer::bind(addr, identity, policy.clone(), seed)
+                .await
+                .map_err(|e| SnpError::Peer(e.to_string()))?;
             info!(addr = ?server.local_addr(), "key distribution listener ready");
             Some(server)
         }

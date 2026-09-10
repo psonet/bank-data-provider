@@ -119,7 +119,7 @@ pub fn parse_ethereum_kzg_json(bytes: &[u8]) -> Result<KzgSrs<Bls12_381>, SrsErr
 }
 
 fn point<T: CanonicalDeserialize>(hex_text: &str, what: &str) -> Result<T, SrsError> {
-    let bytes = hex::decode(hex_text.trim().trim_start_matches("0x"))
+    let bytes = bdp_misc::decode_hex0x(hex_text)
         .map_err(|e| SrsError::Malformed(format!("{what}: not hex: {e}")))?;
     T::deserialize_compressed(&bytes[..])
         .map_err(|e| SrsError::Malformed(format!("{what}: not a valid compressed point: {e}")))

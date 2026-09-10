@@ -64,7 +64,7 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::fold::FoldAccumulator;
-use crate::prover::{SealInput, SealSource};
+use crate::prover::SealInput;
 use crate::signing::Claim;
 
 /// Domain of the seal id derivation.
@@ -368,7 +368,7 @@ pub struct ClaimedBatch {
     pub invalid: Option<String>,
 }
 
-/// [`SealSource`] over the committee: derives the seal id, proposes,
+/// The seal source over the committee: derives the seal id, proposes,
 /// verifies the handle under the key and tag the committee delivered with
 /// it, and hands the prover the facts to sign — the key and tag included,
 /// since the seal discloses them.
@@ -450,31 +450,31 @@ impl CommitteeSealSource {
     }
 }
 
-impl SealSource for CommitteeSealSource {
-    fn seals_for<'a>(
-        &'a self,
-        claimed: &'a [ClaimedBatch],
-        sequence: u64,
-    ) -> Pin<Box<dyn Future<Output = Vec<SealAttempt>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut out = Vec::with_capacity(claimed.len());
-            for batch in claimed {
-                let result = self.seal_one(batch, sequence).await;
-                if let Err(e) = &result {
-                    warn!(
-                        ctx = %hex::encode(&batch.ctx[..8]),
-                        count = batch.count,
-                        error = %e,
-                        "batch not sealed"
-                    );
-                }
-                out.push(SealAttempt {
-                    ctx: batch.ctx,
-                    result,
-                });
+impl CommitteeSealSource {
+    /// The batches of this session that are sealed and ready to sign, given
+    /// what the session claimed per context and the commitment's sequence.
+    ///
+    /// Called inside the sync's RFC-0012 lease, so it returns promptly: a
+    /// batch the committee does not seal comes back as a failed attempt,
+    /// never as a wait.
+    pub async fn seals_for(&self, claimed: &[ClaimedBatch], sequence: u64) -> Vec<SealAttempt> {
+        let mut out = Vec::with_capacity(claimed.len());
+        for batch in claimed {
+            let result = self.seal_one(batch, sequence).await;
+            if let Err(e) = &result {
+                warn!(
+                    ctx = %hex::encode(&batch.ctx[..8]),
+                    count = batch.count,
+                    error = %e,
+                    "batch not sealed"
+                );
             }
-            out
-        })
+            out.push(SealAttempt {
+                ctx: batch.ctx,
+                result,
+            });
+        }
+        out
     }
 }
 

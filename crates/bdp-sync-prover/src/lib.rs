@@ -59,7 +59,7 @@ pub use identity::{
     SettlementPayload, SigningTag, DOMAIN_SEPARATOR, NO_RUNTIME_MANIFEST,
 };
 pub use manifest::{BuildProfile, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
-pub use prover::{SealInput, SealSource, TransactionSyncProver};
+pub use prover::{SealInput, TransactionSyncProver};
 pub use registration::{
     AttesterAddress, AttesterKey, AttesterKeyError, DeploymentRegistration, RegistrationError,
     RegistrationPayload, RegistrationSlot,

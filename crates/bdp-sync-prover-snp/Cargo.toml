@@ -5,6 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+bdp-misc.workspace = true
 # Workspace crates — enclave trait, abstract attestation contract, RA-TLS
 # attester trait
 bdp-sync-prover.workspace = true

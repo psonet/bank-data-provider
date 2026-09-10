@@ -330,7 +330,7 @@ fn parse_attesters(list: &str) -> HashSet<[u8; 20]> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            let bytes = hex::decode(s.trim_start_matches("0x").trim_start_matches("0X"))
+            let bytes = bdp_misc::decode_hex0x(s)
                 .expect("FS_STANDIN_ATTESTERS: comma-separated hex addresses");
             <[u8; 20]>::try_from(bytes.as_slice())
                 .expect("FS_STANDIN_ATTESTERS: each address is 20 bytes")

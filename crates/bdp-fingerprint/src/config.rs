@@ -251,20 +251,14 @@ fn de_attester<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 20], D
     use serde::de::Error as _;
 
     let raw = String::deserialize(deserializer)?;
-    let hex = raw.strip_prefix("0x").unwrap_or(&raw);
-    if hex.len() != 40 {
-        return Err(D::Error::custom(format!(
-            "attester must be a 20-byte hex address, got {} hex digits",
-            hex.len()
-        )));
-    }
-
-    let mut out = [0u8; 20];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-            .map_err(|e| D::Error::custom(format!("attester is not valid hex: {e}")))?;
-    }
-    Ok(out)
+    let bytes = bdp_misc::decode_hex0x(&raw)
+        .map_err(|e| D::Error::custom(format!("attester is not valid hex: {e}")))?;
+    <[u8; 20]>::try_from(bytes).map_err(|b| {
+        D::Error::custom(format!(
+            "attester must be a 20-byte hex address, got {} bytes",
+            b.len()
+        ))
+    })
 }
 
 fn default_timeout_secs() -> u64 {

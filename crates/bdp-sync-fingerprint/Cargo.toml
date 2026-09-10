@@ -25,6 +25,7 @@ hex.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+bdp-misc.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
 
 # The stand-in committee that signs handles in the integration tests.

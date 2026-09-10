@@ -5,8 +5,7 @@
 //! over any pairing-friendly elliptic curve that implements arkworks' [`Pairing`]
 //! trait, with concrete instantiations gated by feature flags:
 //!
-//! - **`bn254`** (default): enables KZG over the BN254 curve
-//! - **`bls12_381`**: enables KZG over the BLS12-381 curve
+//! - **`bls12_381`** (default): enables KZG over the BLS12-381 curve
 //!
 //! ## What is KZG?
 //!
@@ -198,8 +197,6 @@ use crate::tree::{
 };
 #[cfg(feature = "bls12_381")]
 use ark_bls12_381::Bls12_381;
-#[cfg(feature = "bn254")]
-use ark_bn254::Bn254;
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, PrimeGroup, VariableBaseMSM};
 use ark_ff::{Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
@@ -337,26 +334,6 @@ pub static BLS12_381_EXTENSION_OFFSET: LazyLock<ark_bls12_381::G1Affine> = LazyL
     hasher
         .hash(EXTENSION_OFFSET_MESSAGE)
         .expect("hash-to-curve of a fixed message")
-});
-
-/// `H` on BN254 (test curve): try-and-increment from SHA-256 of the message
-/// and a counter, with the cofactor cleared. Deterministic and independent
-/// of the SRS.
-#[cfg(feature = "bn254")]
-pub static BN254_EXTENSION_OFFSET: LazyLock<ark_bn254::G1Affine> = LazyLock::new(|| {
-    use ark_ec::AffineRepr;
-    for counter in 0u32..1000 {
-        let mut hasher = Sha256::new();
-        hasher.update(EXTENSION_OFFSET_MESSAGE);
-        hasher.update(counter.to_le_bytes());
-        if let Some(p) = ark_bn254::G1Affine::from_random_bytes(&hasher.finalize()) {
-            let p = p.clear_cofactor();
-            if !p.is_zero() {
-                return p;
-            }
-        }
-    }
-    unreachable!("no curve point in 1000 attempts")
 });
 
 /// KZG Structured Reference String (SRS) for width-256 Verkle tree.
@@ -567,12 +544,8 @@ pub enum SrsError {
 
 #[cfg(feature = "bls12_381")]
 pub(crate) static BLS12_381_SRS_BYTES: &[u8] = include_bytes!("../data/bls12_381_srs.bin");
-#[cfg(feature = "bn254")]
-static BN254_SRS_BYTES: &[u8] = include_bytes!("../data/bn254_srs.bin");
 #[cfg(feature = "bls12_381")]
 pub(crate) static BLS12_381_WEIGHTS_BYTES: &[u8] = include_bytes!("../data/bls12_381_weights.bin");
-#[cfg(feature = "bn254")]
-static BN254_WEIGHTS_BYTES: &[u8] = include_bytes!("../data/bn254_weights.bin");
 
 // ── Per-curve SRS statics ────────────────────────────────────────────────
 
@@ -679,22 +652,12 @@ pub fn dev_srs_digest() -> [u8; 32] {
     *DIGEST.get_or_init(|| embedded_dev_srs().digest())
 }
 
-/// Global BN254 SRS, deserialized from pre-generated binary data.
-#[cfg(feature = "bn254")]
-pub static BN254_SRS: LazyLock<KzgSrs<Bn254>> =
-    LazyLock::new(|| deserialize_srs::<Bn254>(BN254_SRS_BYTES));
-
 // ── Per-curve Lagrange weight statics ────────────────────────────────────
 
 /// Precomputed barycentric Lagrange weights for BLS12-381.
 #[cfg(feature = "bls12_381")]
 pub static BLS12_381_WEIGHTS: LazyLock<Vec<ark_bls12_381::Fr>> =
     LazyLock::new(|| deserialize_weights::<ark_bls12_381::Fr>(BLS12_381_WEIGHTS_BYTES));
-
-/// Precomputed barycentric Lagrange weights for BN254.
-#[cfg(feature = "bn254")]
-pub static BN254_WEIGHTS: LazyLock<Vec<ark_bn254::Fr>> =
-    LazyLock::new(|| deserialize_weights::<ark_bn254::Fr>(BN254_WEIGHTS_BYTES));
 
 /// Compute barycentric Lagrange weights for the domain `{0, 1, ..., 255}`.
 ///
@@ -1446,9 +1409,6 @@ where
 #[cfg(feature = "bls12_381")]
 static BLS12_381_OPENINGS: LazyLock<OpeningCache<ark_bls12_381::G1Projective>> =
     LazyLock::new(OpeningCache::new);
-#[cfg(feature = "bn254")]
-static BN254_OPENINGS: LazyLock<OpeningCache<ark_bn254::G1Projective>> =
-    LazyLock::new(OpeningCache::new);
 
 impl KzgCurveConfig<Bls12_381> for KzgVectorCommitment<Bls12_381> {
     fn srs() -> &'static KzgSrs<Bls12_381> {
@@ -1462,22 +1422,6 @@ impl KzgCurveConfig<Bls12_381> for KzgVectorCommitment<Bls12_381> {
     }
     fn extension_offset() -> &'static ark_bls12_381::G1Affine {
         &BLS12_381_EXTENSION_OFFSET
-    }
-}
-
-#[cfg(feature = "bn254")]
-impl KzgCurveConfig<Bn254> for KzgVectorCommitment<Bn254> {
-    fn srs() -> &'static KzgSrs<Bn254> {
-        &BN254_SRS
-    }
-    fn openings() -> &'static OpeningCache<ark_bn254::G1Projective> {
-        &BN254_OPENINGS
-    }
-    fn weights() -> &'static [ark_bn254::Fr] {
-        &BN254_WEIGHTS
-    }
-    fn extension_offset() -> &'static ark_bn254::G1Affine {
-        &BN254_EXTENSION_OFFSET
     }
 }
 
@@ -1775,8 +1719,6 @@ mod tests {
         bls12_381_srs(),
         BLS12_381_WEIGHTS
     );
-    #[cfg(feature = "bn254")]
-    kzg_unit_tests!(bn254, Bn254, ark_bn254::Fr, &*BN254_SRS, BN254_WEIGHTS);
 
     // ── Regression: embedded data matches freshly generated data ──────────
 
@@ -1825,14 +1767,6 @@ mod tests {
         ark_bls12_381::Fr,
         bls12_381_srs(),
         BLS12_381_WEIGHTS
-    );
-    #[cfg(feature = "bn254")]
-    srs_regression_test!(
-        embedded_srs_matches_generated_bn254,
-        Bn254,
-        ark_bn254::Fr,
-        &*BN254_SRS,
-        BN254_WEIGHTS
     );
 }
 

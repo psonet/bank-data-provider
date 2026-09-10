@@ -19,6 +19,7 @@ ffi = []
 test-util = ["dep:rand_core"]
 
 [dependencies]
+bdp-misc.workspace = true
 # Workspace crates — commitment tree traits and verkle implementation
 bdp-sync-commitment.workspace = true
 bdp-sync-commitment-verkle.workspace = true

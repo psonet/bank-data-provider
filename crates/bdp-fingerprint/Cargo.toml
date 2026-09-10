@@ -5,6 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+bdp-misc.workspace = true
 # gRPC transport (Volo framework)
 pilota.workspace = true
 volo.workspace = true
