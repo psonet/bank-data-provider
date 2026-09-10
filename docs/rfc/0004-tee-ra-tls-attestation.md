@@ -10,7 +10,7 @@ The following parts of this RFC are implemented:
 
 - ✅ Attestation domain types (`TeePlatform`, `EnclaveType`, `AttestationReport`) — in `bdp-sync-prover`
 - ✅ `EnclaveOperations` trait (sync, not async; no seal/unseal)
-- ✅ `LocalEnclave` (development enclave in `bdp-sync-prover-local`)
+- ✅ `LocalEnclave` (development enclave in `bdp-tee-local`)
 - ✅ Ed25519 signing key derivation via HKDF-SHA256
 - ✅ Per-change Ed25519 signing (`SignedChange`, `signing_payload`) — session-bound and domain-separated since RFC-0008
 - ✅ One IDENTITY report per boot + commitment signature (RFC-0008 Stage 2)
@@ -37,7 +37,7 @@ Not yet implemented:
 > **Note:** Some code examples below still reflect the RFC's original
 > design. Where the implementation diverges, a callout box notes the
 > actual code. See the source files in `crates/bdp-sync-prover/` and
-> `crates/bdp-sync-prover-local/` for the canonical implementation.
+> `crates/bdp-tee-local/` for the canonical implementation.
 
 ## Problem Statement
 
@@ -379,7 +379,7 @@ pub enum TeePlatform {
 /// enables a verifier to dispatch to the correct verification logic.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnclaveType {
-    /// Crate name, e.g. `"bdp-sync-prover-local"`.
+    /// Crate name, e.g. `"bdp-tee-local"`.
     pub id: String,
     /// Semantic version, e.g. `"0.1.0"`.
     pub version: String,
@@ -431,7 +431,7 @@ message AttestationReport {
   // [0..32) = SHA-256(commitment_root)
   // [32..64) = Ed25519 verifying key
   bytes report_data = 4;
-  // Enclave software implementation identifier (e.g. "bdp-sync-prover-local").
+  // Enclave software implementation identifier (e.g. "bdp-tee-local").
   string enclave_type_id = 5;
   // Semantic version of the enclave implementation (e.g. "0.1.0").
   string enclave_type_version = 6;
@@ -1222,7 +1222,7 @@ transactions.
 ### Development: Local Enclave
 
 > **Implemented.** The `LocalEnclave` lives in the separate
-> `bdp-sync-prover-local` crate (keeps heavy crypto deps out of
+> `bdp-tee-local` crate (keeps heavy crypto deps out of
 > `bdp-sync-prover`). It uses `TeePlatform::Local` instead of a
 > `Mock` variant.
 
@@ -1235,7 +1235,7 @@ For local development and CI, the `LocalEnclave` provides a software-only
   (same structure as AWS Nitro) signed with the P-384 key.
   `TeePlatform::Local` signals to verifiers that there is no
   hardware root of trust.
-- **Enclave type**: Returns `EnclaveType { id: "bdp-sync-prover-local",
+- **Enclave type**: Returns `EnclaveType { id: "bdp-tee-local",
   version: env!("CARGO_PKG_VERSION") }`.
 
 ```rust
@@ -1252,7 +1252,7 @@ impl LocalEnclave {
 impl EnclaveOperations for LocalEnclave {
     fn enclave_type(&self) -> EnclaveType {
         EnclaveType {
-            id: "bdp-sync-prover-local".to_string(),
+            id: "bdp-tee-local".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
@@ -1301,7 +1301,7 @@ cadence.
 2. ~~**Attestation types**~~ — ✅ `TeePlatform`, `EnclaveType`, `AttestationReport` in `bdp-sync-prover`.
 3. ~~**Proto definitions**~~ — ✅ `attestation.proto` with `enclave_type_id`/`enclave_type_version`, `SyncCommitment` extended.
 4. ~~**`EnclaveOperations` trait**~~ — ✅ Synchronous trait with `enclave_type()`, attestation, signing, public key.
-5. ~~**Signing key derivation**~~ — ✅ `derive_signing_key()` via HKDF-SHA256 in `bdp-sync-prover-local`.
+5. ~~**Signing key derivation**~~ — ✅ `derive_signing_key()` via HKDF-SHA256 in `bdp-tee-local`.
 6. ~~**`LocalEnclave`**~~ — ✅ Development implementation with Ed25519 signing, P-384 COSE_Sign1 attestation, HKDF key derivation.
 7. ~~**Per-change signing**~~ — ✅ `SignedChange`, `signing_payload()` in `bdp-sync-prover`.
 8. ~~**`TransactionSyncProver` pipeline stage**~~ — ✅ Signs changes + generates attestation at sync completion.

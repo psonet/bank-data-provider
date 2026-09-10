@@ -858,7 +858,7 @@ mod tests {
             settlement_signing_message, tally_claimed, Claim, CommitteeSealSource,
             EnclaveOperations, SettlementPayload,
         };
-        use bdp_sync_prover_local::{LocalEnclave, SealingKey};
+        use bdp_tee_local::{LocalEnclave, SealingKey};
 
         let committee = std::sync::Arc::new(StandInCommittee::new(11, 3));
         let attester = [0xA7; 20];
@@ -1150,7 +1150,7 @@ mod tests {
     fn test_local_enclave_signatures_verify() {
         use bdp_sync_prover::enclave::EnclaveOperations;
         use bdp_sync_prover::identity::SigningTag;
-        use bdp_sync_prover_local::LocalEnclave;
+        use bdp_tee_local::LocalEnclave;
 
         let manifest = bdp_sync_prover::manifest::RuntimeManifest {
             provider: "test".into(),

@@ -92,7 +92,7 @@ pub struct LocalAttestationSummary {
 /// 3. Reconstruct the COSE `Sig_structure` and verify the ECDSA-P384
 ///    signature.
 /// 4. Check the document's `pcrs[0]` equals
-///    `SHA-384("bdp-sync-prover-local-v{version}")` — the measured image
+///    `SHA-384("bdp-tee-local-v{version}")` — the measured image
 ///    identifier for the enclave version the report claims.
 /// 5. Read the 64-byte `user_data` and verify it is the identity binding
 ///    of `enclave_public_key` and `rm_digest`.
@@ -161,7 +161,7 @@ pub fn verify_local_document(
 
     // 4. The measured image identifier: pcrs[0] must be the SHA-384 of the
     //    identifier the claimed enclave version implies.
-    let image_identifier = format!("bdp-sync-prover-local-v{enclave_type_version}");
+    let image_identifier = format!("bdp-tee-local-v{enclave_type_version}");
     let expected_pcr0: [u8; 48] = Sha384::digest(image_identifier.as_bytes()).into();
     let pcr0 = pcr_field(&doc, 0)?;
     if pcr0.as_slice() != expected_pcr0.as_slice() {
@@ -323,7 +323,7 @@ mod tests {
     use super::*;
     use bdp_sync_prover::enclave::EnclaveOperations;
     use bdp_sync_prover::manifest::{BuildProfile, RuntimeManifest};
-    use bdp_sync_prover_local::LocalEnclave;
+    use bdp_tee_local::LocalEnclave;
 
     fn manifest() -> RuntimeManifest {
         RuntimeManifest {

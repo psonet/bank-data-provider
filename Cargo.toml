@@ -18,8 +18,9 @@ members = [
     "crates/bdp-sync-adapter",
     "crates/bdp-sync-fingerprint",
     "crates/bdp-sync-prover",
-    "crates/bdp-sync-prover-local",
-    "crates/bdp-sync-prover-snp",
+    "crates/bdp-tee-local",
+    "crates/bdp-tee-snp",
+    "crates/bdp-tee-boot",
     "crates/bdp-ra-tls",
     "store/bdp-kv-store",
     "store/bdp-kv-store-inmemory",
@@ -51,8 +52,9 @@ bdp-sync-commitment-verkle = { version = "0.1", path = "crates/bdp-sync-commitme
 bdp-sync-validator = { version = "0.1", path = "crates/bdp-sync-validator" }
 bdp-sync-fingerprint = { version = "0.1", path = "crates/bdp-sync-fingerprint" }
 bdp-sync-prover = { version = "0.1", path = "crates/bdp-sync-prover" }
-bdp-sync-prover-local = { version = "0.1", path = "crates/bdp-sync-prover-local" }
-bdp-sync-prover-snp = { version = "0.1", path = "crates/bdp-sync-prover-snp" }
+bdp-tee-local = { version = "0.1", path = "crates/bdp-tee-local" }
+bdp-tee-snp = { version = "0.1", path = "crates/bdp-tee-snp" }
+bdp-tee-boot = { version = "0.1", path = "crates/bdp-tee-boot" }
 bdp-ra-tls = { version = "0.1", path = "crates/bdp-ra-tls" }
 
 # Workspace crates — persistence

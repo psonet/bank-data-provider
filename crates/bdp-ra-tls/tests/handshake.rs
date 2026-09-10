@@ -12,10 +12,10 @@ use bdp_ra_tls::{
 };
 use bdp_sync_prover::manifest::{BuildProfile, RuntimeManifest};
 use bdp_sync_prover::{EnclaveOperations, TeePlatform};
-use bdp_sync_prover_local::LocalEnclave;
-use bdp_sync_prover_snp::{RawSnpReport, ReportSource, SnpAttester, SnpError};
 use bdp_sync_validator::test_pki::{unsigned_report, TestPki};
 use bdp_sync_validator::{AttestationPolicy, PolicyViolation};
+use bdp_tee_local::LocalEnclave;
+use bdp_tee_snp::{RawSnpReport, ReportSource, SnpAttester, SnpError};
 use rustls_pki_types::ServerName;
 
 fn manifest(env: &str) -> RuntimeManifest {

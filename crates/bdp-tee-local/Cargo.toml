@@ -1,0 +1,26 @@
+[package]
+name = "bdp-tee-local"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Workspace crates — the enclave trait and the attestation contract; the
+# RA-TLS attester the profile implements for the identity-sharing handshake
+bdp-sync-prover.workspace = true
+bdp-ra-tls.workspace = true
+
+# Crypto — Ed25519 per-change signing + HKDF key derivation
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+
+# Nitro attestation format — CBOR encoding + ECDSA P-384
+ciborium.workspace = true
+p384.workspace = true
+
+# Observability
+tracing.workspace = true
+
+[lints]
+workspace = true

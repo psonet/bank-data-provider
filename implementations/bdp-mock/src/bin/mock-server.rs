@@ -21,7 +21,7 @@ use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
 use bdp_sync_adapter::{TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
-use bdp_sync_prover_local::{boot_prover, ProviderManifest};
+use bdp_tee_boot::{boot_prover, ProviderManifest};
 use clap::Parser;
 use hocon::HoconLoader;
 use sqlx::postgres::PgPoolOptions;

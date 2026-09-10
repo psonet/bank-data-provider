@@ -178,7 +178,7 @@ mod tests {
         Evidence {
             platform: TeePlatform::AmdSevSnp,
             enclave_type: EnclaveType {
-                id: "bdp-sync-prover-snp".into(),
+                id: "bdp-tee-snp".into(),
                 version: "0.1.0".into(),
             },
             report: vec![0xAB; 1184],

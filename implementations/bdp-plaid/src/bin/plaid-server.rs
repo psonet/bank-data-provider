@@ -25,7 +25,7 @@ use bdp_plaid::{
 use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
-use bdp_sync_prover_local::{boot_prover, upstream_pins, ProviderManifest};
+use bdp_tee_boot::{boot_prover, upstream_pins, ProviderManifest};
 use clap::Parser;
 use hocon::HoconLoader;
 use tracing::info;

@@ -22,7 +22,7 @@ bdp-sync-adapter.workspace = true
 bdp-sync-commitment.workspace = true
 bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 bdp-sync-prover.workspace = true
-bdp-sync-prover-local.workspace = true
+bdp-tee-boot.workspace = true
 
 # Workspace crates — store layer
 bdp-kv-store.workspace = true

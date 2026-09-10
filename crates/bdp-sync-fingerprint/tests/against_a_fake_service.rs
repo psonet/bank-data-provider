@@ -47,8 +47,8 @@ use bdp_sync_prover::{
     AttesterKey, BuildProfile, CommitteeSealSource, EnclaveOperations, RuntimeManifest,
     TransactionSyncProver,
 };
-use bdp_sync_prover_local::LocalEnclave;
 use bdp_sync_validator::signature::{verify_settlement_signature, SettlementFields};
+use bdp_tee_local::LocalEnclave;
 use chrono::{Duration, Utc};
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
@@ -892,11 +892,8 @@ async fn sealed_sync(
         Arc::clone(&metrics),
     ));
     let enclave = Arc::new(
-        LocalEnclave::new(
-            bdp_sync_prover_local::SealingKey::new([0x5E; 32]),
-            manifest(),
-        )
-        .expect("a non-zero sealing key"),
+        LocalEnclave::new(bdp_tee_local::SealingKey::new([0x5E; 32]), manifest())
+            .expect("a non-zero sealing key"),
     );
     // What the binary installs when the deployment holds an attester key.
     let sealer = Arc::new(FingerprintSealer::new(client, key, attester));

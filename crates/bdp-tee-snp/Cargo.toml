@@ -1,5 +1,5 @@
 [package]
-name = "bdp-sync-prover-snp"
+name = "bdp-tee-snp"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true

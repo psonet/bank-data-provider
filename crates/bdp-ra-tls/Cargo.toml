@@ -28,8 +28,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 # Loopback handshakes between real enclave profiles
-bdp-sync-prover-local.workspace = true
-bdp-sync-prover-snp.workspace = true
+bdp-tee-local.workspace = true
+bdp-tee-snp.workspace = true
 bdp-sync-validator = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }
 

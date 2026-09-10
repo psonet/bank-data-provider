@@ -346,7 +346,7 @@ mod tests {
     use super::test_support::FakeSealer;
     use super::*;
 
-    const ID: &str = "bdp-sync-prover-snp";
+    const ID: &str = "bdp-tee-snp";
 
     fn tmp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("bdp-seal-{}", std::process::id()));
@@ -386,13 +386,7 @@ mod tests {
         // Same chip, different measurement (an upgraded binary).
         assert!(unseal(&FakeSealer::new(1, 8), ID, &blob, SealFlags::default()).is_err());
         // Another enclave type (AAD).
-        assert!(unseal(
-            &sealer,
-            "bdp-sync-prover-local",
-            &blob,
-            SealFlags::default()
-        )
-        .is_err());
+        assert!(unseal(&sealer, "bdp-tee-local", &blob, SealFlags::default()).is_err());
         // Tampered ciphertext / flags / magic / length.
         let mut t = blob.clone();
         t[40] ^= 1;

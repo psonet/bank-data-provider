@@ -1,4 +1,4 @@
-//! TEE configuration shared by every provider binary (RFC-0008 Stage 1).
+//! The `tee { … }` configuration section every provider binary shares (RFC-0008 Stage 1).
 //!
 //! One `tee { ... }` HOCON section, one parser, one policy for the sealing
 //! key. Before this module each provider carried its own copy of the
@@ -26,9 +26,10 @@
 use std::fmt;
 
 use bdp_store::EnvelopeConfig;
+use bdp_tee_local::{SealingKey, SEALING_KEY_LEN};
 use serde::Deserialize;
 
-pub use bdp_sync_prover_snp::SnpConfig;
+pub use bdp_tee_snp::SnpConfig;
 
 // ── TeePlatformKind ──────────────────────────────────────────────────────
 
@@ -45,56 +46,8 @@ pub enum TeePlatformKind {
 
 // ── Constants ────────────────────────────────────────────────────────────
 
-/// Byte length of the sealing key.
-pub const SEALING_KEY_LEN: usize = 32;
-
 /// Hex length of the sealing key as written in config.
 const SEALING_KEY_HEX_LEN: usize = SEALING_KEY_LEN * 2;
-
-// ── SealingKey ───────────────────────────────────────────────────────────
-
-/// 32-byte root secret of the local enclave's key hierarchy.
-///
-/// Every enclave key (Ed25519 signing, P-384 attestation) is HKDF-derived
-/// from it, so it is treated as secret material: `Debug` prints only a
-/// redaction marker and the raw bytes are reachable solely through
-/// [`SealingKey::as_bytes`] / [`SealingKey::into_bytes`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct SealingKey([u8; SEALING_KEY_LEN]);
-
-impl SealingKey {
-    /// Wrap raw key bytes.
-    pub fn new(bytes: [u8; SEALING_KEY_LEN]) -> Self {
-        Self(bytes)
-    }
-
-    /// Whether this is the all-zero placeholder key.
-    pub fn is_zero(&self) -> bool {
-        self.0.iter().all(|b| *b == 0)
-    }
-
-    /// Borrow the raw key bytes.
-    pub fn as_bytes(&self) -> &[u8; SEALING_KEY_LEN] {
-        &self.0
-    }
-
-    /// Consume the wrapper and return the raw key bytes.
-    pub fn into_bytes(self) -> [u8; SEALING_KEY_LEN] {
-        self.0
-    }
-}
-
-impl From<[u8; SEALING_KEY_LEN]> for SealingKey {
-    fn from(bytes: [u8; SEALING_KEY_LEN]) -> Self {
-        Self(bytes)
-    }
-}
-
-impl fmt::Debug for SealingKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SealingKey([REDACTED])")
-    }
-}
 
 // ── TeeConfigError ───────────────────────────────────────────────────────
 
@@ -230,7 +183,7 @@ impl TeeConfig {
         let key: [u8; SEALING_KEY_LEN] = bytes
             .try_into()
             .map_err(|v: Vec<u8>| TeeConfigError::InvalidLength { len: v.len() })?;
-        let key = SealingKey(key);
+        let key = SealingKey::new(key);
         if key.is_zero() && !self.allow_insecure_sealing_key {
             return Err(TeeConfigError::InsecureZeroKey);
         }

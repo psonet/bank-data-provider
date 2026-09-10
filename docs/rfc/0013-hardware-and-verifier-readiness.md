@@ -192,7 +192,7 @@ Three stacked pull requests on RFC-0012's stack (PR #90).
 
 ### Stage 1 — KDS fallback — *implemented*
 
-- `bdp-sync-prover-snp::kds`: URL construction, product inference, PEM
+- `bdp-tee-snp::kds`: URL construction, product inference, PEM
   chain splitting, a report-source wrapper that completes an incomplete
   chain and **verifies the chain — provisioned or fetched — to AMD's
   roots before the enclave starts**

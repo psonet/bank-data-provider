@@ -3,7 +3,7 @@
 //! Defines the abstract interface for TEE operations: the boot-time
 //! identity report, domain-separated Ed25519 signing, and public key
 //! access. Concrete implementations include `LocalEnclave` from the
-//! `bdp-sync-prover-local` crate (development) and the SEV-SNP profile
+//! `bdp-tee-local` crate (development) and the SEV-SNP profile
 //! (RFC-0008 Stage 4).
 //!
 //! # One report per boot

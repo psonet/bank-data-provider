@@ -38,7 +38,7 @@ sha3.workspace = true
 
 # A whole sealed sync: the local enclave that signs the seal, and the
 # standalone verifier a consumer would check it with.
-bdp-sync-prover-local.workspace = true
+bdp-tee-local.workspace = true
 bdp-sync-validator.workspace = true
 
 # Typed error details in the stand-in service's refusals.
