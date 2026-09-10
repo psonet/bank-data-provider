@@ -31,7 +31,7 @@ use crate::domain::push_len_prefixed;
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Version of the canonical form this verifier understands.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 5;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 6;
 
 /// Provider name of the mock data source.
 pub const MOCK_PROVIDER: &str = "mock";
@@ -61,11 +61,6 @@ pub struct ManifestFields<'a> {
     pub peer_measurements: &'a [Vec<u8>],
     /// Digest of the KZG SRS the proofs are made under (RFC-0010).
     pub srs_digest: &'a [u8; 32],
-    /// Reserved, always all zeros (RFC-0015): a deployment configures no
-    /// deduplication committee, it discloses the key and tag it verified
-    /// each seal's handle under with the seal itself. Part of the canonical
-    /// form, so it is still hashed; a non-zero value is a violation.
-    pub fs_committee: &'a [u8; 32],
     /// The deployment's configured jurisdiction (RFC-0016): `US`, `GB`,
     /// `EU`, an ISO 3166-1 alpha-2 code, or `mock`.
     pub jurisdiction: &'a str,
@@ -95,7 +90,6 @@ impl ManifestFields<'_> {
             push_len_prefixed(&mut out, m);
         }
         out.extend_from_slice(self.srs_digest);
-        out.extend_from_slice(self.fs_committee);
         push_len_prefixed(&mut out, self.jurisdiction.as_bytes());
         push_u32(&mut out, self.upstream_pins.len());
         for pin in self.upstream_pins {
@@ -212,12 +206,6 @@ pub enum SourceViolation {
     /// and has none: without one any pinned CA, including the operator's
     /// own, would pass (RFC-0016).
     NoAcceptedUpstreamPins { provider: String },
-    /// The manifest pins a deduplication committee. Since RFC-0015 the
-    /// field is reserved zero — the committee is disclosed with each seal,
-    /// not configured — so a non-zero value is a manifest written under
-    /// rules this verifier does not apply, and reading it as if it were
-    /// current would be the misreading. Refused under every policy.
-    UnexpectedCommitteePin { actual: [u8; 32] },
 }
 
 impl fmt::Display for SourceViolation {
@@ -267,12 +255,6 @@ impl fmt::Display for SourceViolation {
             Self::NoAcceptedUpstreamPins { provider } => write!(
                 f,
                 "the policy lists no accepted upstream CA for provider '{provider}' (upstream_pins)"
-            ),
-            Self::UnexpectedCommitteePin { actual } => write!(
-                f,
-                "runtime manifest pins committee {}; the field is reserved zero since the \
-                 committee is disclosed with each seal, not configured",
-                hex::encode(actual)
             ),
         }
     }
@@ -485,15 +467,6 @@ impl SourcePolicy {
             });
         }
 
-        // Not a policy setting: a manifest that pins a committee was
-        // written under rules this verifier does not apply (RFC-0015), so
-        // it is refused rather than read as if it were current.
-        if *m.fs_committee != [0u8; 32] {
-            violations.push(SourceViolation::UnexpectedCommitteePin {
-                actual: *m.fs_committee,
-            });
-        }
-
         if !self.jurisdiction_schemes.is_empty() {
             match self.jurisdiction_schemes.get(m.jurisdiction) {
                 None => violations.push(SourceViolation::UnknownJurisdiction(
@@ -545,10 +518,6 @@ mod tests {
 
     const PEERS: &[Vec<u8>] = &[];
     const SRS: &[u8; 32] = &[0xD1; 32];
-    /// `fs_committee` is reserved zero since RFC-0015.
-    const NO_COMMITTEE: &[u8; 32] = &[0u8; 32];
-    /// What a manifest written before RFC-0015 carries there.
-    const LEGACY_PIN: &[u8; 32] = &[0xF1; 32];
     const PINS: &[[u8; 32]] = &[[0xCA; 32]];
     const NO_PINS: &[[u8; 32]] = &[];
 
@@ -580,7 +549,7 @@ mod tests {
 
     fn teller_prod() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 5,
+            schema_version: 6,
             provider: "teller",
             build_profile: "release",
             effective_base_url: "https://api.teller.io",
@@ -590,7 +559,6 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: PEERS,
             srs_digest: SRS,
-            fs_committee: NO_COMMITTEE,
             jurisdiction: "US",
             upstream_pins: PINS,
         }
@@ -598,7 +566,7 @@ mod tests {
 
     fn mock() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 5,
+            schema_version: 6,
             provider: "mock",
             build_profile: "release",
             effective_base_url: "",
@@ -608,7 +576,6 @@ mod tests {
             sealing_key_is_zero: true,
             peer_measurements: PEERS,
             srs_digest: SRS,
-            fs_committee: NO_COMMITTEE,
             jurisdiction: "mock",
             upstream_pins: NO_PINS,
         }
@@ -628,18 +595,12 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: Vec::new(),
             srs_digest: [0xD1; 32],
-            fs_committee: [0xF1; 32],
             jurisdiction: "US".into(),
             upstream_pins: vec![[0xCA; 32]],
         };
-        // The reserved field is still part of the canonical form on both
-        // sides, whatever it holds.
-        let legacy = ManifestFields {
-            fs_committee: LEGACY_PIN,
-            ..teller_prod()
-        };
-        assert_eq!(legacy.canonical_bytes(), theirs.canonical_bytes());
-        assert_eq!(legacy.digest(), theirs.digest());
+        let ours = teller_prod();
+        assert_eq!(ours.canonical_bytes(), theirs.canonical_bytes());
+        assert_eq!(ours.digest(), theirs.digest());
         assert_eq!(
             MANIFEST_SCHEMA_VERSION,
             bdp_sync_prover::MANIFEST_SCHEMA_VERSION
@@ -662,12 +623,12 @@ mod tests {
         ));
 
         let future = ManifestFields {
-            schema_version: 6,
+            schema_version: 7,
             ..m.clone()
         };
         assert!(matches!(
             verify_manifest_digest(&future, &future.digest()),
-            Err(ManifestVerificationError::UnsupportedSchema { version: 6 })
+            Err(ManifestVerificationError::UnsupportedSchema { version: 7 })
         ));
     }
 
@@ -795,26 +756,6 @@ mod tests {
         ));
         pinned.accepted_srs_digests = vec![*SRS];
         assert_eq!(pinned.evaluate(&teller_prod()), Ok(()));
-    }
-
-    #[test]
-    fn test_every_policy_refuses_a_manifest_that_pins_a_committee() {
-        // Since RFC-0015 the committee is disclosed with each seal and
-        // `fs_committee` is reserved zero. A manifest that carries a pin
-        // comes from a build whose seals mean something else, so it is
-        // refused under every policy rather than read as current.
-        let pinned = ManifestFields {
-            fs_committee: LEGACY_PIN,
-            ..teller_prod()
-        };
-        let expected = vec![SourceViolation::UnexpectedCommitteePin {
-            actual: *LEGACY_PIN,
-        }];
-        assert_eq!(production().evaluate(&pinned), Err(expected.clone()));
-        assert_eq!(SourcePolicy::permissive().evaluate(&pinned), Err(expected));
-        // The reserved zero is what a current deployment discloses.
-        assert_eq!(production().evaluate(&teller_prod()), Ok(()));
-        assert_eq!(SourcePolicy::permissive().evaluate(&teller_prod()), Ok(()));
     }
 
     #[test]

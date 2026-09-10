@@ -100,7 +100,6 @@ pub fn verify_peer_certificate(
         sealing_key_is_zero: m.sealing_key_is_zero,
         peer_measurements: &m.peer_measurements,
         srs_digest: &m.srs_digest,
-        fs_committee: &m.fs_committee,
         jurisdiction: &m.jurisdiction,
         upstream_pins: &m.upstream_pins,
     };

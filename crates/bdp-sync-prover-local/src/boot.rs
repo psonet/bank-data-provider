@@ -157,9 +157,8 @@ pub struct ProviderManifest {
 /// RFC-0015: no committee is configured here. The fingerprint service
 /// discloses the group key and the hash-to-curve tag with every seal it
 /// signs, the enclave verifies the handle under exactly those, and the seal
-/// carries both. The manifest's `fs_committee` is reserved zero. What the
-/// deployment does hold is the organisation's attester credential, which
-/// must be the configured attester.
+/// carries both. What the deployment does hold is the organisation's
+/// attester credential, which must be the configured attester.
 ///
 /// Startup boundary: every failure here stops the process with an
 /// operator-facing message rather than serving under a state the operator
@@ -212,7 +211,6 @@ pub async fn boot_prover<B>(
             .peer_measurement_bytes()
             .expect("tee.snp.peer_measurements must be hex measurements"),
         srs_digest,
-        fs_committee: [0u8; 32],
     };
 
     let boot = boot_tee(

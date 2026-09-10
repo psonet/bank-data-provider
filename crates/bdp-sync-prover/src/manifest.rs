@@ -27,7 +27,6 @@
 //! ‖ sealing_key_is_zero (1 byte)
 //! ‖ u32le(n) ‖ [ u32le(len) ‖ peer_measurement ]*      (schema 2, RFC-0009)
 //! ‖ srs_digest (32 bytes)                                (schema 3, RFC-0010)
-//! ‖ fs_committee (32 bytes)                              (schema 4, reserved zero)
 //! ‖ u32le(len) ‖ jurisdiction                            (schema 5, RFC-0016)
 //! ‖ u32le(n) ‖ [ upstream_pin (32 bytes) ]*             (schema 5, RFC-0016)
 //!
@@ -49,7 +48,7 @@ use crate::identity::DOMAIN_SEPARATOR;
 
 /// Version of the canonical form. Bump on any change to the field set or
 /// encoding.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 5;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 6;
 
 /// Domain label for [`RuntimeManifest::credential_commitment`].
 const CREDENTIAL_COMMITMENT_LABEL: &[u8] = b"credential-id-v1";
@@ -145,18 +144,6 @@ pub struct RuntimeManifest {
     /// under (RFC-0010). A verifier loads the same SRS by digest; the
     /// development SRS has a known digest that production policies reject.
     pub srs_digest: [u8; 32],
-    /// Reserved, always all zeros (RFC-0015).
-    ///
-    /// It once pinned the deduplication committee a deployment sealed
-    /// against. A deployment configures no committee any more: the
-    /// fingerprint service discloses the group key and hash-to-curve tag
-    /// with every seal it signs, the enclave verifies the handle under
-    /// exactly those and puts both on the wire bound into `settle_sig`, and
-    /// whether the key is the committee's is L2's check against the
-    /// committee's epoch directory. The field stays in the canonical form
-    /// so the schema does not move; a verifier treats a non-zero value as a
-    /// manifest it must refuse rather than misread.
-    pub fs_committee: [u8; 32],
     /// The deployment's jurisdiction as configured for the provider
     /// (RFC-0016): `US`, `GB`, `EU` or an ISO 3166-1 alpha-2 code; `mock`
     /// for the mock provider. A verifier's policy pairs it with
@@ -250,7 +237,6 @@ impl RuntimeManifest {
             out.extend_from_slice(m);
         }
         out.extend_from_slice(&self.srs_digest);
-        out.extend_from_slice(&self.fs_committee);
         let len = u32::try_from(self.jurisdiction.len()).expect("jurisdiction exceeds u32");
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(self.jurisdiction.as_bytes());
@@ -298,7 +284,6 @@ mod tests {
             sealing_key_is_zero: false,
             peer_measurements: vec![vec![0x8C; 48]],
             srs_digest: [0xD1; 32],
-            fs_committee: [0xF1; 32],
             jurisdiction: "US".into(),
             upstream_pins: vec![[0xCA; 32]],
         }
@@ -308,7 +293,7 @@ mod tests {
     fn test_canonical_layout_is_pinned() {
         let m = sample();
         let mut expected = Vec::new();
-        expected.extend_from_slice(&5u16.to_le_bytes());
+        expected.extend_from_slice(&6u16.to_le_bytes());
         for f in [
             "teller",
             "release",
@@ -325,7 +310,6 @@ mod tests {
         expected.extend_from_slice(&48u32.to_le_bytes());
         expected.extend_from_slice(&[0x8C; 48]);
         expected.extend_from_slice(&[0xD1; 32]);
-        expected.extend_from_slice(&[0xF1; 32]);
         expected.extend_from_slice(&2u32.to_le_bytes());
         expected.extend_from_slice(b"US");
         expected.extend_from_slice(&1u32.to_le_bytes());
@@ -377,7 +361,6 @@ mod tests {
             },
             RuntimeManifest {
                 srs_digest: [0xD2; 32],
-                fs_committee: [0xF2; 32],
                 ..base.clone()
             },
             RuntimeManifest {

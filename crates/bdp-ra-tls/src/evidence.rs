@@ -14,7 +14,6 @@
 //! u8   sealing_key_is_zero
 //! u32  n ‖ lp peer_measurement*
 //! 32   srs_digest
-//! 32   fs_committee
 //! lp   jurisdiction
 //! u32  n ‖ 32 upstream_pin*
 //! ```
@@ -27,8 +26,8 @@ use bdp_sync_prover::TeePlatform;
 use crate::RaTlsError;
 
 /// Version of the evidence encoding.
-/// Bumped whenever the body changes (2: manifest schema 5 fields).
-pub const EVIDENCE_VERSION: u8 = 2;
+/// Bumped whenever the body changes (3: manifest schema 6, no `fs_committee`).
+pub const EVIDENCE_VERSION: u8 = 3;
 
 /// Attestation evidence carried in a certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +76,6 @@ impl Evidence {
             push_lp(&mut out, pm);
         }
         out.extend_from_slice(&m.srs_digest);
-        out.extend_from_slice(&m.fs_committee);
         push_lp(&mut out, m.jurisdiction.as_bytes());
         push_u32(&mut out, m.upstream_pins.len());
         for pin in &m.upstream_pins {
@@ -143,7 +141,6 @@ impl Evidence {
                 v
             },
             srs_digest: r.array::<32>()?,
-            fs_committee: r.array::<32>()?,
             jurisdiction: r.string()?,
             upstream_pins: {
                 let n = r.u32()?;
@@ -196,7 +193,6 @@ mod tests {
                 sealing_key_is_zero: false,
                 peer_measurements: vec![vec![0x8C; 48]],
                 srs_digest: [0u8; 32],
-                fs_committee: [0u8; 32],
                 jurisdiction: String::new(),
                 upstream_pins: Vec::new(),
             },
@@ -212,7 +208,7 @@ mod tests {
         let mut v = bytes.clone();
         v[0] = EVIDENCE_VERSION + 1;
         assert!(Evidence::from_bytes(&v).is_err());
-        v[0] = 1; // the schema-4 body under the old version byte
+        v[0] = 2; // the schema-5 body under the old version byte
         assert!(Evidence::from_bytes(&v).is_err());
         let mut p = bytes.clone();
         p[1] = 7;

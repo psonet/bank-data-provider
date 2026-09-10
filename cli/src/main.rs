@@ -1701,7 +1701,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         sealing_key_is_zero: bool,
         peer_measurements: Vec<Vec<u8>>,
         srs_digest: [u8; 32],
-        fs_committee: [u8; 32],
         jurisdiction: String,
         upstream_pins: Vec<[u8; 32]>,
     }
@@ -1718,7 +1717,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 sealing_key_is_zero: self.sealing_key_is_zero,
                 peer_measurements: &self.peer_measurements,
                 srs_digest: &self.srs_digest,
-                fs_committee: &self.fs_committee,
                 jurisdiction: &self.jurisdiction,
                 upstream_pins: &self.upstream_pins,
             }
@@ -1998,11 +1996,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                     .map(|pm| pm.to_vec())
                                     .collect(),
                                 srs_digest: m.srs_digest.as_ref().try_into().unwrap_or([0u8; 32]),
-                                fs_committee: m
-                                    .fs_committee
-                                    .as_ref()
-                                    .try_into()
-                                    .unwrap_or([0u8; 32]),
                                 jurisdiction: m.jurisdiction.to_string(),
                                 upstream_pins: disclosed_upstream_pins(&m.upstream_pins),
                             });

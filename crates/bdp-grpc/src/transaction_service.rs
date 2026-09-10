@@ -426,7 +426,6 @@ where
                                 .map(Bytes::from)
                                 .collect(),
                             srs_digest: summary.runtime_manifest.srs_digest.to_vec().into(),
-                            fs_committee: summary.runtime_manifest.fs_committee.to_vec().into(),
                             jurisdiction: summary.runtime_manifest.jurisdiction.into(),
                             upstream_pins: summary
                                 .runtime_manifest

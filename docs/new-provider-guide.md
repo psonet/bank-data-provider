@@ -697,7 +697,7 @@ async fn run_server<CS, SS, SSS>(
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
         peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
         srs_digest, // from install_srs_from_spec(&config.commitment.srs).await
-        fs_committee: [0u8; 32], // reserved zero: the committee is disclosed per seal (RFC-0015)
+        // No committee field: the committee is disclosed per seal (RFC-0015).
         // RFC-0016: the jurisdiction the provider serves (the production
         // policy requires bank_identifier_scheme to fit it) and the digests
         // of the CA bundle in `upstream_ca_file`; build the HTTP client with
@@ -786,7 +786,6 @@ async fn run_server<CS, SSS>(
         sealing_key_is_zero: config.tee.sealing_key_is_zero(),
         peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
         srs_digest,
-        fs_committee,
         jurisdiction: config.jurisdiction.clone(), // RFC-0016
         upstream_pins,                             // RFC-0016
     };

@@ -223,9 +223,10 @@ Both said which committee a deployment *intended* to seal against; neither
 could say whether the key behind that intention was the committee's, and
 both had to be re-issued — a new manifest digest, a new registration, a new
 registry file at every consumer — whenever the committee rotated a key.
-The manifest field stays as reserved zero so the canonical form (schema 4)
-does not move; a non-zero value is refused, since it comes from a build
-whose seals mean something else.
+The manifest field is gone as of schema 6: it was reserved zero from this
+RFC on, nothing reads it, and with no deployment to keep the old canonical
+form for there is nothing to preserve. Field 11 of the proto message is
+reserved.
 
 ### Where the numbers come from
 
@@ -465,9 +466,9 @@ Three stacked pull requests on RFC-0014's stack (PR #97).
   tag the handle carries, the attester key as a BDP credential
   (`fingerprint.attester_key_file`), `seal_id` derivation, the certified
   total over claimed records, and `CommitteeSealSource` behind a
-  `CommitteeSealer` interface. The runtime manifest's `fs_committee`
-  (schema 4) is reserved zero and a non-zero value is refused by every
-  source policy.
+  `CommitteeSealer` interface. The runtime manifest carries no committee
+  field: `fs_committee` was reserved zero from this RFC on and dropped
+  outright in schema 6.
 - **Milestone**: against a stand-in committee with a generated BLS key, a
   sync produces a seal whose handle verified and whose `settle_sig` the CLI
   accepts under the key the seal discloses; a handle whose key did not sign
