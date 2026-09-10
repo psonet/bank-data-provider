@@ -15,7 +15,13 @@ use std::time::Duration;
 
 use bdp_core::consent::ConsentStateEraser;
 use bdp_core::integration::instance::Quarantine;
-use bdp_kv_store::{KvError, KvStore};
+use bdp_kv_store::{KvError, KvStore, NamespaceConfig};
+use bdp_kv_store_inmemory::InMemoryBackend;
+use bdp_kv_store_sql::sqlx::postgres::PgPoolOptions;
+use bdp_kv_store_sql::SqlKvStore;
+use tracing::info;
+
+use crate::config::StoreConfig;
 
 use crate::envelope::{EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, EnvelopeRuntime};
 use crate::{
@@ -151,11 +157,94 @@ where
     })
 }
 
+/// What a provider binary does once its stores are open.
+///
+/// [`open_stores_and_run`] opens whichever backend `store` selects, and the
+/// namespace handle type differs between the two — so the binary's "now run
+/// the server" step has to be generic over it. This trait is that step:
+/// implement it on a struct holding whatever else `run_server` needs, and
+/// its `run` is called with the wired stores.
+pub trait RunWithStores {
+    /// The commitment tree state type the commitment store holds.
+    type State;
+
+    /// Run the server over `stores`. Returns when the server does.
+    fn run<S: KvStore + Clone + 'static>(
+        self,
+        stores: SealedStores<S, Self::State>,
+    ) -> impl std::future::Future<Output = ()>;
+}
+
+/// Open the store backend `store` selects, wire the domain stores over it
+/// and hand them to `run` — the boot step every provider binary performs.
+///
+/// `namespaces` is the backend's namespace set (a provider that never
+/// diffs snapshots leaves that one out); it must cover what
+/// [`wire_sealed_stores`] opens. The envelope keyring is created here and
+/// travels inside [`SealedStores::envelope`], for the enclave to fill once
+/// it has booted (RFC-0010).
+///
+/// Startup boundary: a backend that will not open is a startup failure, so
+/// this panics with the operator-facing message rather than returning.
+pub async fn open_stores_and_run<R: RunWithStores>(
+    store: StoreConfig,
+    namespaces: &[NamespaceConfig],
+    envelope_config: EnvelopeConfig,
+    quarantine: &Quarantine,
+    heartbeat_secs: u32,
+    run: R,
+) {
+    // RFC-0010: the consent namespaces are sealed under a key the enclave
+    // derives once it has booted; the keyring is filled then.
+    let keyring = EnvelopeKeyring::new();
+    match store {
+        StoreConfig::InMemory => {
+            info!("Using in-memory stores (data will not persist across restarts)");
+            let backend = InMemoryBackend::open(namespaces);
+            let stores = wire_sealed_stores(
+                |name| Ok(backend.namespace(name)),
+                &keyring,
+                envelope_config,
+                quarantine,
+                heartbeat_secs,
+            )
+            .expect("failed to open the in-memory store namespaces");
+            run.run(stores).await;
+        }
+        StoreConfig::Sql {
+            connection_string,
+            sql,
+        } => {
+            info!(
+                connection_string = %redact_connection_string(&connection_string),
+                pool_size = sql.pool_size,
+                "Using PostgreSQL stores"
+            );
+            let pool = PgPoolOptions::new()
+                .max_connections(sql.pool_size)
+                .idle_timeout(Duration::from_secs(sql.pool_idle_timeout))
+                .connect(&connection_string)
+                .await
+                .expect("failed to connect to PostgreSQL");
+            let backend = SqlKvStore::open(Arc::new(pool), namespaces)
+                .await
+                .expect("failed to initialize SQL store");
+            let stores = wire_sealed_stores(
+                |name| backend.namespace(name),
+                &keyring,
+                envelope_config,
+                quarantine,
+                heartbeat_secs,
+            )
+            .expect("failed to open the SQL store namespaces");
+            run.run(stores).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bdp_kv_store::NamespaceConfig;
-    use bdp_kv_store_inmemory::InMemoryBackend;
 
     #[test]
     fn wires_every_namespace_and_the_heartbeat_only_when_asked() {
@@ -191,5 +280,33 @@ mod tests {
         )
         .expect("wired");
         assert!(without.heartbeat.is_none());
+    }
+}
+
+/// A database connection string with the credentials between `://` and `@`
+/// replaced, for logging.
+pub fn redact_connection_string(s: &str) -> String {
+    match (s.find("://"), s.rfind('@')) {
+        (Some(scheme), Some(at)) if scheme + 3 < at => {
+            format!("{}[REDACTED]@{}", &s[..scheme + 3], &s[at + 1..])
+        }
+        _ => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_connection_string;
+
+    #[test]
+    fn credentials_are_redacted_and_the_rest_kept() {
+        assert_eq!(
+            redact_connection_string("postgresql://bdp:s3cret@postgres:5432/bdp"),
+            "postgresql://[REDACTED]@postgres:5432/bdp"
+        );
+        assert_eq!(
+            redact_connection_string("postgresql://postgres:5432/bdp"),
+            "postgresql://postgres:5432/bdp"
+        );
     }
 }

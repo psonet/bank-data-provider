@@ -14,11 +14,12 @@ use std::sync::Arc;
 use bdp_fingerprint::{FingerprintClient, FingerprintConfig};
 use bdp_metrics::Metrics;
 use bdp_store::{store_kek_label, EnvelopeRuntime, EpochPlan, StoreKek};
-use bdp_sync_fingerprint::FingerprintSealer;
+use bdp_sync_commitment_verkle::{install_srs_from_spec, SrsSpec};
+use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
 use bdp_sync_prover::manifest::{upstream_pins_from_pem, PinError};
 use bdp_sync_prover::{
-    AttesterKey, AttesterKeyError, CommitteeSealSource, CommitteeSealer, EnclaveOperations,
-    NotServedYet, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
+    AttesterKey, AttesterKeyError, BuildProfile, CommitteeSealSource, CommitteeSealer,
+    EnclaveOperations, NotServedYet, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
 };
 use tracing::{info, warn};
 
@@ -111,6 +112,119 @@ pub fn upstream_pins(
         n => info!(pins = n, jurisdiction, "Upstream CA pinned (RFC-0016)"),
     }
     Ok(pins)
+}
+
+/// The runtime-manifest values only the provider knows (design §4.5).
+///
+/// Everything else the manifest carries — the sealing-key disclosure, the
+/// peer measurements, the SRS digest and the reserved committee — is the
+/// same for every provider and is filled in by [`boot_prover`].
+#[derive(Debug, Clone)]
+pub struct ProviderManifest {
+    /// The provider name the source policy matches on ("plaid", "mock", …).
+    pub provider: String,
+    /// Whether this binary was built with its crate's `devmode` feature: the
+    /// build profile a verifier reads. Evaluated in the provider crate,
+    /// where the feature lives.
+    pub devmode: bool,
+    /// The upstream host this deployment is configured against.
+    pub effective_base_url: String,
+    /// The provider's own environment selector (sandbox/production, or
+    /// whatever plaintext tell the provider has).
+    pub provider_environment: String,
+    /// The jurisdiction whose semantics this binary applies.
+    pub jurisdiction: String,
+    /// The bank identifier scheme the jurisdiction fixes.
+    pub bank_identifier_scheme: String,
+    /// The public half of the upstream credential — never the secret.
+    pub credential_id: String,
+    /// The pins of `<provider>.upstream_ca_file` (RFC-0016), from
+    /// [`upstream_pins`].
+    pub upstream_pins: Vec<[u8; 32]>,
+}
+
+/// Boot the TEE and assemble the prover, the way every provider binary
+/// does it (RFC-0008/0009/0010/0014/0015).
+///
+/// In order: the fingerprint-service client and the fingerprinting stage
+/// over `inner` (the provider's commitment stage — `F` is derived, so it
+/// has no place in the commitment root and the prover signs straight
+/// through this stage), the KZG SRS the proofs are made under, installed
+/// process-wide before any commitment is computed and its digest bound
+/// into the runtime manifest, then [`boot_tee`] over that manifest and the
+/// prover it produces.
+///
+/// RFC-0015: no committee is configured here. The fingerprint service
+/// discloses the group key and the hash-to-curve tag with every seal it
+/// signs, the enclave verifies the handle under exactly those, and the seal
+/// carries both. The manifest's `fs_committee` is reserved zero. What the
+/// deployment does hold is the organisation's attester credential, which
+/// must be the configured attester.
+///
+/// Startup boundary: every failure here stops the process with an
+/// operator-facing message rather than serving under a state the operator
+/// did not ask for.
+#[allow(clippy::panic)] // startup boundary: a TEE that will not boot must stop the process
+pub async fn boot_prover<B>(
+    manifest: ProviderManifest,
+    tee: &TeeConfig,
+    fingerprint: &FingerprintConfig,
+    srs: &SrsSpec,
+    envelope: &EnvelopeRuntime,
+    inner: Arc<B>,
+    metrics: Arc<Metrics>,
+) -> Arc<TransactionSyncProver<TransactionSyncFingerprinter<B>, Box<dyn EnclaveOperations>>> {
+    let fingerprint_client = Arc::new(
+        FingerprintClient::new(fingerprint)
+            .expect("Failed to build fingerprint client from `fingerprint` config"),
+    );
+    if fingerprint.exceeds_safe_age_window() {
+        warn!(
+            max_settlement_age_days = fingerprint.max_settlement_age_days,
+            "fingerprint.max_settlement_age_days exceeds the service's guaranteed window; \
+             pages containing a record settled late in an epoch will be rejected whole",
+        );
+    }
+    let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
+        inner,
+        Arc::clone(&fingerprint_client),
+        fingerprint.attester,
+        fingerprint.window(),
+        Arc::clone(&metrics),
+    ));
+
+    let srs_digest = install_srs_from_spec(srs)
+        .await
+        .expect("Failed to install the KZG SRS from `commitment.srs`");
+
+    let runtime_manifest = RuntimeManifest {
+        provider: manifest.provider,
+        build_profile: BuildProfile::from_devmode(manifest.devmode),
+        effective_base_url: manifest.effective_base_url,
+        provider_environment: manifest.provider_environment,
+        jurisdiction: manifest.jurisdiction,
+        bank_identifier_scheme: manifest.bank_identifier_scheme,
+        credential_id: manifest.credential_id,
+        upstream_pins: manifest.upstream_pins,
+        sealing_key_is_zero: tee.sealing_key_is_zero(),
+        peer_measurements: tee
+            .snp
+            .peer_measurement_bytes()
+            .expect("tee.snp.peer_measurements must be hex measurements"),
+        srs_digest,
+        fs_committee: [0u8; 32],
+    };
+
+    let boot = boot_tee(
+        tee,
+        fingerprint,
+        fingerprint_client,
+        runtime_manifest,
+        envelope,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("TEE boot failed: {e}"));
+    Arc::new(boot.prover(fingerprinter, metrics))
 }
 
 /// Boot the TEE for a provider binary.

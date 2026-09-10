@@ -57,3 +57,24 @@ pub use metrics::{
     ProviderOpLabel, ProviderReasonLabel, ReasonLabel,
 };
 pub use server::start_management_server;
+
+/// Map a `-v` repeat count to a `tracing` filter directive.
+///
+/// The verbosity ladder every provider binary offers: no flag is errors
+/// only, `-v` warnings, `-vv` info, `-vvv` debug, and anything beyond that
+/// trace. `RUST_LOG` always wins when it is set, so an operator can ask for
+/// a per-target filter the count cannot express.
+pub fn verbosity_to_filter(level: u8) -> tracing_subscriber::EnvFilter {
+    // RUST_LOG always wins when set.
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        return filter;
+    }
+    let directive = match level {
+        0 => "error",
+        1 => "warn",
+        2 => "info",
+        3 => "debug",
+        _ => "trace",
+    };
+    tracing_subscriber::EnvFilter::new(directive)
+}

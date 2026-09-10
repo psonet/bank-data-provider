@@ -7,10 +7,16 @@ license.workspace = true
 [dependencies]
 # Workspace crates — domain types and store traits
 bdp-kv-store = { version = "0.1", path = "../bdp-kv-store" }
-bdp-core.workspace = true
+# The two backends a provider binary picks between at boot.
+bdp-kv-store-inmemory.workspace = true
+bdp-kv-store-sql.workspace = true
+# `serde` for the shared config sections (`consent.retention`).
+bdp-core = { workspace = true, features = ["serde"] }
 bdp-integration.workspace = true
 bdp-sync-adapter.workspace = true
 bdp-sync-commitment.workspace = true
+# The `commitment { srs = … }` section names a KZG SRS (RFC-0010).
+bdp-sync-commitment-verkle.workspace = true
 
 # Date/time (needed for legacy consent deserialization fallback)
 chrono.workspace = true
@@ -36,7 +42,6 @@ url.workspace = true
 # Testing — async runtime, date/time, and in-memory store
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 chrono.workspace = true
-bdp-kv-store-inmemory = { version = "0.1", path = "../bdp-kv-store-inmemory" }
 bdp-kv-store = { version = "0.1", path = "../bdp-kv-store", features = ["test-utils"] }
 
 [lints]
