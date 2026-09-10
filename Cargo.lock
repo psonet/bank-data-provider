@@ -940,6 +940,7 @@ dependencies = [
  "chrono",
  "hex",
  "rand_core 0.6.4",
+ "rayon",
  "serde",
  "sha2",
  "thiserror 2.0.18",

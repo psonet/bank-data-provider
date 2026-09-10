@@ -828,3 +828,61 @@ mod tests {
         assert_eq!(entries[0].0, k2);
     }
 }
+
+#[cfg(test)]
+mod opening_cache_tests {
+    use super::*;
+    use bdp_sync_commitment::SyncCommitment;
+    use sha2::{Digest, Sha256};
+
+    /// Two keys with the same first byte open the root at the same index:
+    /// the second proof reuses the first's root opening, and both proofs
+    /// still verify. A repeated proof is byte-identical (the cache changes
+    /// nothing about the proof).
+    #[test]
+    fn root_opening_is_shared_and_proofs_stay_valid() {
+        let mut tree = VerkleSyncCommitment::new();
+        let mut a: [u8; 32] = Sha256::digest(b"a").into();
+        let mut b: [u8; 32] = Sha256::digest(b"b").into();
+        a[0] = 7;
+        b[0] = 7;
+        tree.insert(a, BlsFr::from(1u64));
+        tree.insert(b, BlsFr::from(2u64));
+        let root = tree.root();
+
+        let pa = tree.prove(a).unwrap();
+        let pb = tree.prove(b).unwrap();
+        assert!(VerkleSyncCommitment::verify(
+            &root,
+            &a,
+            Some(&BlsFr::from(1u64)),
+            &pa
+        ));
+        assert!(VerkleSyncCommitment::verify(
+            &root,
+            &b,
+            Some(&BlsFr::from(2u64)),
+            &pb
+        ));
+        assert_eq!(tree.prove(a).unwrap().proof_data, pa.proof_data);
+    }
+
+    #[test]
+    fn cache_computes_once_per_key_and_clears_when_full() {
+        let cache = crate::kzg::OpeningCache::<u32>::new();
+        let mut calls = 0;
+        for _ in 0..3 {
+            let v = cache.get_or_compute(vec![1, 2, 3], 5, || {
+                calls += 1;
+                42
+            });
+            assert_eq!(v, 42);
+        }
+        assert_eq!(calls, 1);
+        assert_eq!(cache.len(), 1);
+        for i in 0..10_000u32 {
+            cache.get_or_compute(i.to_le_bytes().to_vec(), 0, || i);
+        }
+        assert!(cache.len() <= 8192, "the cache is bounded");
+    }
+}

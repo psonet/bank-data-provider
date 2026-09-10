@@ -64,6 +64,7 @@ bdp-store = { version = "0.1", path = "store/bdp-store" }
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
+rayon = "1"
 
 # Cryptography — KZG polynomial commitments over BLS12-381
 ark-bls12-381 = "0.5"

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ark_ff::PrimeField;
+use rayon::prelude::*;
 use tracing::{info, warn};
 
 use bdp_metrics::Metrics;
@@ -326,57 +327,62 @@ where
     T: SyncCommitment,
     TransactionChange: CommitmentSupport<T::F>,
 {
-    let changes = coalesce_changes::<T::F>(changes);
-    let mut staged = Vec::with_capacity(changes.len());
-    for change in changes {
-        let tree_key = change.key();
-        if tree.get(&tree_key).is_none()
-            && matches!(
-                &change,
-                TransactionChange::Modified(_) | TransactionChange::Removed { .. }
-            )
-        {
-            warn!(
-                key = %hex::encode(tree_key),
-                change_type = match &change {
-                    TransactionChange::Modified(_) => "Modified",
-                    TransactionChange::Removed { .. } => "Removed",
-                    _ => unreachable!(),
-                },
-                "Change for uncommitted transaction, skipping",
-            );
-            continue;
-        }
-        // Membership (the old value) or, for an ADDED change, absence
-        // under the previous root (RFC-0011).
-        let prev_proof = Some(
-            tree.prove(tree_key)
-                .map_err(|e| DomainError::CommitmentError {
-                    message: e.to_string(),
-                })?,
-        );
-        staged.push((change, prev_proof));
-    }
-
-    for (change, _) in &staged {
-        tree.insert_element(change);
-    }
-
-    staged
+    let changes: Vec<TransactionChange> = coalesce_changes::<T::F>(changes)
         .into_iter()
-        .map(|(change, prev_proof)| {
-            let curr_proof =
+        .filter(|change| {
+            let known = tree.get(&change.key()).is_some();
+            if !known
+                && matches!(
+                    change,
+                    TransactionChange::Modified(_) | TransactionChange::Removed { .. }
+                )
+            {
+                warn!(
+                    key = %hex::encode(change.key()),
+                    change_type = match change {
+                        TransactionChange::Modified(_) => "Modified",
+                        TransactionChange::Removed { .. } => "Removed",
+                        _ => unreachable!(),
+                    },
+                    "Change for uncommitted transaction, skipping",
+                );
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    // Every proof of a batch is against one fixed tree, so they run in
+    // parallel: the whole batch is proved under the previous root first
+    // (membership of the old value or, for an ADDED change, absence —
+    // RFC-0011), then inserted, then proved under the new root.
+    let prove_all = |tree: &T| -> Result<Vec<_>, DomainError> {
+        changes
+            .par_iter()
+            .map(|change| {
                 tree.prove(change.key())
                     .map_err(|e| DomainError::CommitmentError {
                         message: e.to_string(),
-                    })?;
-            Ok(CommitmentChange {
-                change,
-                prev_proof,
-                curr_proof,
+                    })
             })
+            .collect()
+    };
+    let prev_proofs = prove_all(tree)?;
+    for change in &changes {
+        tree.insert_element(change);
+    }
+    let curr_proofs = prove_all(tree)?;
+
+    Ok(changes
+        .into_iter()
+        .zip(prev_proofs)
+        .zip(curr_proofs)
+        .map(|((change, prev_proof), curr_proof)| CommitmentChange {
+            change,
+            prev_proof: Some(prev_proof),
+            curr_proof,
         })
-        .collect()
+        .collect())
 }
 
 impl<B, SS, T, HS> TransactionSyncIntegration for TransactionSyncCommitment<B, SS, T, HS>

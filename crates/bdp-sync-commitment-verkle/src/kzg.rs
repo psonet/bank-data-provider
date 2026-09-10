@@ -205,9 +205,10 @@ use ark_ff::{Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use sha2::{Digest, Sha256};
 use sprs::CsVec;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 /// Width of each node (number of slots per commitment).
 pub(crate) const NODE_WIDTH: usize = 256;
@@ -233,12 +234,84 @@ const SPARSE_THRESHOLD: usize = 8;
 pub trait KzgCurveConfig<P: Pairing> {
     /// Return the Structured Reference String for this curve.
     fn srs() -> &'static KzgSrs<P>;
+    /// The per-query opening cache shared by every proof on this curve.
+    fn openings() -> &'static OpeningCache<P::G1>;
     /// Return the precomputed barycentric Lagrange weights `wᵢ = 1/Π_{j≠i}(i-j)`.
     fn weights() -> &'static [P::ScalarField];
     /// The extension-commitment offset `H` (see
     /// [`VectorCommitment::extension_offset`]): a point derived from a fixed
     /// string with no known discrete log with respect to the SRS.
     fn extension_offset() -> &'static P::G1Affine;
+}
+
+/// Cache of per-query quotient commitments `πᵢ` (see
+/// [`create_kzg_multi_proof`]).
+///
+/// `πᵢ` depends on the opened node's values and the index only — not on the
+/// Fiat-Shamir challenge — so proofs that open the same node at the same
+/// index share it: every key of a batch with the same first byte opens the
+/// root there. The key is the commitment's bytes, which bind the values, so
+/// a node that changed has a new key and nothing needs invalidating; the
+/// cache is bounded by clearing it once it is full.
+pub struct OpeningCache<Pt> {
+    inner: Mutex<HashMap<(Vec<u8>, usize), Pt>>,
+}
+
+/// Entries kept before the cache is cleared (a few megabytes at most).
+const OPENING_CACHE_MAX: usize = 8192;
+
+impl<Pt: Clone> OpeningCache<Pt> {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `πᵢ` for `(commitment, index)`, computed by `compute` on a miss.
+    pub fn get_or_compute(
+        &self,
+        commitment: Vec<u8>,
+        index: usize,
+        compute: impl FnOnce() -> Pt,
+    ) -> Pt {
+        let key = (commitment, index);
+        if let Some(pi) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
+            return pi.clone();
+        }
+        let pi = compute();
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= OPENING_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(key, pi.clone());
+        pi
+    }
+
+    /// Entries held.
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<Pt: Clone> Default for OpeningCache<Pt> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The string the extension offset is derived from, on every curve.
@@ -1118,11 +1191,16 @@ fn create_kzg_multi_proof<
 ) -> KzgMultiProof<P> {
     let srs = K::srs();
     let weights = K::weights();
+    let openings = K::openings();
     let mut transcript = KzgTranscript::new(b"vt-kzg-multi");
 
     // Absorb all query metadata for Fiat-Shamir
-    for q in queries {
-        transcript.append_point::<P>(&q.commitment.inner().into_affine());
+    let affines: Vec<P::G1Affine> = queries
+        .iter()
+        .map(|q| q.commitment.inner().into_affine())
+        .collect();
+    for (q, affine) in queries.iter().zip(&affines) {
+        transcript.append_point::<P>(affine);
         transcript.append_scalar(&P::ScalarField::from(q.index as u64));
         transcript.append_scalar(&csvec_get(q.values, q.index));
     }
@@ -1133,14 +1211,20 @@ fn create_kzg_multi_proof<
     let mut w_prime_agg = P::G1::zero();
     let mut gamma_power = P::ScalarField::one();
 
-    for q in queries {
-        let y = csvec_get(q.values, q.index);
-        // Compute quotient evaluations in Lagrange basis — O(n), not O(n²)
-        let q_evals = quotient_evals_sparse(q.values, NODE_WIDTH, q.index, y, weights);
-        // Convert dense quotient to CsVec for sparse_msm
-        let q_csv = dense_to_csvec(&q_evals);
-        // Commit using Lagrange-basis SRS (with sparse optimization)
-        let pi = sparse_msm::<P>(&srs.g1_powers, &q_csv);
+    for (q, affine) in queries.iter().zip(&affines) {
+        let mut commitment_bytes = Vec::with_capacity(96);
+        affine
+            .serialize_uncompressed(&mut commitment_bytes)
+            .expect("serializing an affine point to a Vec cannot fail");
+        let pi = openings.get_or_compute(commitment_bytes, q.index, || {
+            let y = csvec_get(q.values, q.index);
+            // Compute quotient evaluations in Lagrange basis — O(n), not O(n²)
+            let q_evals = quotient_evals_sparse(q.values, NODE_WIDTH, q.index, y, weights);
+            // Convert dense quotient to CsVec for sparse_msm
+            let q_csv = dense_to_csvec(&q_evals);
+            // Commit using Lagrange-basis SRS (with sparse optimization)
+            sparse_msm::<P>(&srs.g1_powers, &q_csv)
+        });
         let z = P::ScalarField::from(q.index as u64);
 
         w_agg += pi * gamma_power;
@@ -1360,9 +1444,18 @@ where
 }
 
 #[cfg(feature = "bls12_381")]
+static BLS12_381_OPENINGS: LazyLock<OpeningCache<ark_bls12_381::G1Projective>> =
+    LazyLock::new(OpeningCache::new);
+#[cfg(feature = "bn254")]
+static BN254_OPENINGS: LazyLock<OpeningCache<ark_bn254::G1Projective>> =
+    LazyLock::new(OpeningCache::new);
+
 impl KzgCurveConfig<Bls12_381> for KzgVectorCommitment<Bls12_381> {
     fn srs() -> &'static KzgSrs<Bls12_381> {
         bls12_381_srs()
+    }
+    fn openings() -> &'static OpeningCache<ark_bls12_381::G1Projective> {
+        &BLS12_381_OPENINGS
     }
     fn weights() -> &'static [ark_bls12_381::Fr] {
         &BLS12_381_WEIGHTS
@@ -1376,6 +1469,9 @@ impl KzgCurveConfig<Bls12_381> for KzgVectorCommitment<Bls12_381> {
 impl KzgCurveConfig<Bn254> for KzgVectorCommitment<Bn254> {
     fn srs() -> &'static KzgSrs<Bn254> {
         &BN254_SRS
+    }
+    fn openings() -> &'static OpeningCache<ark_bn254::G1Projective> {
+        &BN254_OPENINGS
     }
     fn weights() -> &'static [ark_bn254::Fr] {
         &BN254_WEIGHTS
