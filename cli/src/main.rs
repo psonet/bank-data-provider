@@ -52,6 +52,7 @@ use bdp_sync_validator::{
     verify_local_attestation, verify_registration, verify_snp_attestation, AttestationPolicy,
     ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
     ProofVerificationError, RegistrationFields, SnpRoots, SourcePolicy, SrsFormat, SrsSpec,
+    VerifierRegistry,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -129,9 +130,22 @@ enum TeeAction {
         /// Virtual machine monitor: qemu, ec2 or krun.
         #[arg(long, default_value = "qemu")]
         vmm: String,
+        /// Emit a verifier-registry fragment (RFC-0013) with this one
+        /// measurement on stdout instead of the bare hex.
+        #[arg(long)]
+        json: bool,
+        /// Label for the registry entry (with --json). Default: the profile.
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
         /// Precomputed OVMF hash (hex) to use instead of hashing --ovmf's pages.
         #[arg(long = "ovmf-hash", value_name = "HEX")]
         ovmf_hash: Option<String>,
+        /// The guest's SEV_FEATURES (VMSA guest features) as a hex value,
+        /// e.g. 0x1 (SNPActive only, the default) or 0x21 (with debug-swap).
+        /// They are part of the launch digest: a guest launched with other
+        /// features never lands on a measurement computed without them.
+        #[arg(long = "guest-features", value_name = "HEX", default_value = "0x1")]
+        guest_features: String,
     },
 }
 
@@ -299,6 +313,11 @@ enum TransactionAction {
         /// carry sequence + 1 with that root as its previous root.
         #[arg(long = "after", value_name = "SEQ:ROOT")]
         after: Option<String>,
+        /// Verifier registry file (RFC-0013; repeatable, merged): accepted
+        /// measurements, TCB floors, accepted SRS digests,
+        /// require_production. The flags above add to it.
+        #[arg(long = "registry", value_name = "FILE")]
+        registry: Vec<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -343,7 +362,25 @@ enum TransactionAction {
         /// (RFC-0012).
         #[arg(long = "after", value_name = "SEQ:ROOT")]
         after: Option<String>,
+        /// Verifier registry file (RFC-0013; repeatable, merged).
+        #[arg(long = "registry", value_name = "FILE")]
+        registry: Vec<String>,
     },
+}
+
+/// Load and merge `--registry` files.
+fn load_registries(paths: &[String]) -> VerifierRegistry {
+    let mut merged = VerifierRegistry::default();
+    for path in paths {
+        match VerifierRegistry::load(path) {
+            Ok(r) => merged.merge(r),
+            Err(e) => {
+                eprintln!("--registry {path}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    merged
 }
 
 /// Parse `--after <sequence>:<root hex>` into the last accepted head.
@@ -452,18 +489,20 @@ fn attestation_policy(
     require_production: bool,
     accept_measurement: &[String],
     tcb_floor: &[String],
+    registry: &VerifierRegistry,
 ) -> Result<AttestationPolicy, String> {
-    let mut measurements = Vec::with_capacity(accept_measurement.len());
+    let mut measurements = registry.measurement_bytes().map_err(|e| e.to_string())?;
     for m in accept_measurement {
         measurements.push(hex::decode(m).map_err(|e| format!("--accept-measurement {m}: {e}"))?);
     }
-    let mut floor = std::collections::BTreeMap::new();
+    let mut floor = registry.tcb_floors.clone();
     for f in tcb_floor {
         let (name, ver) = f
             .split_once('=')
             .ok_or_else(|| format!("--tcb-floor {f}: expected name=version"))?;
         let ver: u32 = ver.parse().map_err(|e| format!("--tcb-floor {f}: {e}"))?;
-        floor.insert(name.to_string(), ver);
+        let entry = floor.entry(name.to_string()).or_insert(0);
+        *entry = (*entry).max(ver);
     }
     if require_production {
         Ok(AttestationPolicy::production(measurements, floor))
@@ -528,8 +567,37 @@ fn handle_tee(action: TeeAction) {
             vcpus,
             cpu_type,
             vmm,
+            json,
+            label,
             ovmf_hash,
+            guest_features,
         } => {
+            let features = u64::from_str_radix(
+                guest_features
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X"),
+                16,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("--guest-features {guest_features}: not a hex value: {e}");
+                std::process::exit(2);
+            });
+            if features & 1 == 0 {
+                eprintln!(
+                    "--guest-features {features:#x}: bit 0 (SNPActive) is clear; no SEV-SNP guest \
+                     launches with these features, so the digest could never be reported"
+                );
+                std::process::exit(2);
+            }
+            let guest_features_value = {
+                use sev::parser::Decoder;
+                GuestFeatures::decode(&mut std::io::Cursor::new(features.to_le_bytes()), ())
+                    .unwrap_or_else(|e| {
+                        eprintln!("--guest-features: {e}");
+                        std::process::exit(2);
+                    })
+            };
             let vcpu_type = CpuType::try_from(cpu_type.as_str()).unwrap_or_else(|e| {
                 eprintln!("--cpu-type {cpu_type}: {e}");
                 std::process::exit(2);
@@ -542,7 +610,7 @@ fn handle_tee(action: TeeAction) {
                 vcpus,
                 vcpu_type,
                 ovmf_file: PathBuf::from(&ovmf),
-                guest_features: GuestFeatures::default(),
+                guest_features: guest_features_value,
                 kernel_file: kernel.as_ref().map(PathBuf::from),
                 initrd_file: initrd.as_ref().map(PathBuf::from),
                 append: cmdline.as_deref(),
@@ -565,8 +633,32 @@ fn handle_tee(action: TeeAction) {
                 eprintln!("  Cmdline:    {c}");
             }
             eprintln!("  vCPUs:      {vcpus} × {cpu_type} on {vmm}");
-            eprintln!("  Measurement (hex, stdout):");
-            println!("{digest:x}");
+            eprintln!("  Features:   {features:#x} (SEV_FEATURES)");
+            if json {
+                // A registry fragment: what a release publishes and a
+                // verifier passes to --registry (RFC-0013).
+                let label = label.unwrap_or_else(|| {
+                    let boot = if kernel.is_some() {
+                        "direct boot"
+                    } else {
+                        "OVMF"
+                    };
+                    format!("{vcpus} vCPU · {cpu_type} · {vmm} · {boot} · features {features:#x}")
+                });
+                let fragment = VerifierRegistry {
+                    measurements: vec![bdp_sync_validator::MeasurementEntry {
+                        measurement: format!("{digest:x}"),
+                        label,
+                        platform: Some("snp".to_string()),
+                    }],
+                    ..VerifierRegistry::default()
+                };
+                eprintln!("  Registry fragment (JSON, stdout):");
+                println!("{}", fragment.to_json());
+            } else {
+                eprintln!("  Measurement (hex, stdout):");
+                println!("{digest:x}");
+            }
         }
     }
 }
@@ -980,6 +1072,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         tcb_floor,
         srs,
         after_head,
+        registry,
     ) = match action {
         TransactionAction::Load {
             consent,
@@ -993,6 +1086,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_format,
             srs_sha256,
             after,
+            registry,
         } => (
             consent,
             account,
@@ -1007,6 +1101,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             tcb_floor,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after_or_exit(after),
+            load_registries(&registry),
         ),
         TransactionAction::Continue {
             consent,
@@ -1020,6 +1115,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs_format,
             srs_sha256,
             after,
+            registry,
         } => (
             consent,
             account,
@@ -1030,8 +1126,27 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             tcb_floor,
             srs_spec(srs, &srs_format, srs_sha256),
             parse_after_or_exit(after),
+            load_registries(&registry),
         ),
     };
+    // RFC-0013: the registry is the base; the flags add to it.
+    let require_production = require_production || registry.require_production;
+    if !registry.measurements.is_empty()
+        || !registry.tcb_floors.is_empty()
+        || !registry.srs_digests.is_empty()
+    {
+        eprintln!(
+            "Verifier registry: {} measurement(s), {} TCB floor(s), {} SRS digest(s){}",
+            registry.measurements.len(),
+            registry.tcb_floors.len(),
+            registry.srs_digests.len(),
+            if registry.require_production {
+                ", require_production"
+            } else {
+                ""
+            }
+        );
+    }
 
     // Load the SRS the proofs will be checked under (RFC-0010) before the
     // stream so a bad pin fails fast and the digest is known for the
@@ -1045,7 +1160,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         }
     };
     let srs_load_elapsed = srs_load_start.elapsed();
-    let policy = match attestation_policy(require_production, &accept_measurement, &tcb_floor) {
+    let policy = match attestation_policy(
+        require_production,
+        &accept_measurement,
+        &tcb_floor,
+        &registry,
+    ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
@@ -1688,11 +1808,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         .join(", ")
                 );
             }
-            let source_policy = if require_production {
+            let mut source_policy = if require_production {
                 SourcePolicy::production()
             } else {
                 SourcePolicy::permissive()
             };
+            source_policy.accepted_srs_digests = registry
+                .srs_digest_bytes()
+                .expect("registry validated on load");
             match source_policy.evaluate(&fields) {
                 Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),
                 Ok(()) => {

@@ -670,7 +670,7 @@ SEV-SNP device paths is still outstanding.
 | P0-5 Verkle stem collisions (OQ-S5.3) | Built (RFC-0011) | Variable-depth stem tree; a version-1 state migrates on load. |
 | P1-6 CAS / per-consent serialization (OQ-S1, OQ-D1) | Built (RFC-0012) | `put_if_version` on every backend (PostgreSQL `version` column); a per-account lease in `sync_heads` serializes syncs across instances; `SyncCommitment.sequence` is signed. |
 | P1-7 SNP attestation verifier, policy engine (OQ-A1/A2/A3) | Built | SNP profile, chain to AMD roots, measurement/TCB/policy-bit engine; one IDENTITY report per boot. First boot on hardware not done. |
-| P1-7 Reproducible measurement (OQ-A4, §9.1) | Partial | `cli tee measure` precomputes the launch digest; the CI step that publishes it per release does not exist. |
+| P1-7 Reproducible measurement (OQ-A4, §9.1) | Built (RFC-0013), reference profile | Every release publishes `attestation-registry-<version>.json`: the launch measurements of the reference guest profile (`deploy/snp/reference-guest.json`) and the SHA-256 of every binary, as a verifier-registry fragment. Reproducing the container image bit-for-bit remains a build-system property. |
 | P1-7b Attested runtime manifest (§4.5, A13) | Built | Bound at boot, disclosed in every commitment, source policy in the validator. Yapily prod/sandbox tell remains a credential commitment only. |
 | P1-8 True non-membership proofs (OQ-S5.2) | Built (RFC-0011) | Absence through an empty slot, a foreign stem, or a zero slot; every ADDED change carries one under the previous root, and the CLI rejects an ADDED without it under `--require-production`. |
 | P1-8b BDP → fingerprint committee (§2.1, §7.4) | Built (PR #74) | Claims per page; seals not yet consumed. |
@@ -683,7 +683,7 @@ SEV-SNP device paths is still outstanding.
 | §5.5 / G8 Crypto-shredding; `delete_consent` leaving snapshots (OQ-K5) | **Open** | |
 | A10 Measured runtime surface (§9.3) | Partial | Data-source config is bound via the manifest; the rest is classified inert but the config file itself is not measured. Measured direct boot is a deployment property. |
 | Verifier-side registries (measurements, floors, pins, committees) | Implemented (RFC-0013) | `--registry` document; attester membership is L2's and is not checked by verifiers here. |
-| SNP certificate table fallback (KDS) | **Open** | Hosts that do not provision the table fail at boot. |
+| SNP certificate table fallback (KDS) | Built (RFC-0013) | `tee.snp.kds`: the guest fetches the VCEK for its chip id and TCB and the product's ASK/ARK from AMD's KDS, verified to AMD's roots before the enclave starts. |
 
 **Framing note:** the biggest single risk is a **credibility gap** — the README and RFC-0003/0004 present forgeable proofs and a self-signed stand-in as delivered "cryptographic integrity" and "trusted execution." Until P0/P1 land, the docs (and any consumer-facing claims) should state that RFC-0003 proofs use a dev SRS and RFC-0004 attestation is a non-TEE development stand-in.
 

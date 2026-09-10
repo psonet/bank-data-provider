@@ -2,7 +2,7 @@
 
 How to run, grow, shrink, register and verify a BDP enclave deployment, and
 what the store does and does not protect. This guide describes **what the
-code does today** (RFC-0008 and RFC-0009). Where the design document
+code does today** (RFC-0008 through RFC-0013). Where the design document
 (`tee-state-integrity-design.md`) describes a mechanism that is not built
 yet, the section says so explicitly and gives the operational procedure
 that applies now.
@@ -170,7 +170,8 @@ the prover disclosed and, when it is the one the CLI loaded (`--srs`,
 section 7), whether every change's proof opens the root (the `PRF`
 column) and how many `ADDED` changes proved their key absent before.
 Pass `--after <sequence>:<root>` from the previous run to check
-`Continuity`. Add `--require-production` to turn all of it into a gate
+`Continuity`, and `--registry <file>` (section 5.1) instead of repeating
+the policy flags. Add `--require-production` to turn all of it into a gate
 (exit code 1 on any rejection); against the mock provider that gate fails
 by design (`provider is mock`, `all-zero sealing key`, development SRS).
 
@@ -178,11 +179,15 @@ by design (`provider is mock`, `all-zero sealing key`, development SRS).
 
 ## 2. Adding a BDP instance to an existing enclave
 
-The design (§5.3) grows a deployment by attested join and key resharing:
-a new CVM proves its measurement over RA-TLS and receives the enclave key
-share from a peer, invisible to the registry. **None of that is built**:
-there is no roster, no DKG, no RA-TLS. What exists is one process, one
-identity.
+A deployment grows by **attested join** (RFC-0009, design §10.3): a new
+instance proves its measurement and runtime manifest to an existing member
+over RA-TLS and receives the deployment's enclave key, so it carries the
+same `enclave_public_key` and the existing registration covers it. What is
+built is the whole join path (mutually attested TLS, the peer allow-list
+disclosed in the manifest, key hand-over, the sealed identity cache for
+restarts); what is not is the design's threshold variant, in which each
+instance would hold a *share* of a key (roster, DKG, resharing, §5.3).
+The local profile shares the key through configuration instead (2.1).
 
 ### 2.1 Local profile: one deployment, many instances
 
@@ -208,11 +213,12 @@ Procedure:
    registration will have failed to install; fix the config, do not
    re-sign.
 
-All instances must share the KV store (they share snapshots and
-commitment state per consent), and the store has no cross-instance
-serialization yet (design OQ-S1): two instances must not sync the same
-consent concurrently. Route by consent, or run one active instance per
-consent set.
+All instances must share the KV store (they share consents, snapshots,
+commitment state and the sync heads per account). Syncs of one account are
+serialized across instances by the lease in `sync_heads` (RFC-0012,
+section 8.1): a second instance asked for the same account while another
+is syncing it answers `ABORTED` and the client retries, so no routing by
+consent is needed for correctness.
 
 ### 2.2 SNP profile: join over RA-TLS
 
@@ -237,7 +243,7 @@ member over RA-TLS (RFC-0009). To add an instance:
 A joiner whose measurement is not in the allow-list, or whose manifest
 differs, is refused by every member and falls back to a genesis of its
 own: the log says `generating a NEW deployment identity` and the key is
-not the deployment's. Same store caveat as above.
+not the deployment's. The store is shared exactly as in 2.1.
 
 ### 2.3 Where a measurement comes from
 
@@ -265,13 +271,13 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    the VMM launches with, and it prints the digest the PSP will produce.
    This is the right way to update members' allow-lists ahead of a
    rollout and to publish an expected measurement alongside a release
-   (design §9.1 reproducible builds; the CI step that does so is not
-   written yet).
+   (design §9.1 reproducible builds; section 2.4 is the CI step that does
+   so).
 
    ```sh
    # Measured direct boot on QEMU, 4 vCPUs, Milan hosts:
    cli tee measure \
-     --ovmf /usr/share/OVMF/OVMF.amdsev.fd \
+     --ovmf /usr/share/ovmf/OVMF.amdsev.fd \
      --kernel /boot/vmlinuz-6.8.0 --initrd /boot/initrd.img-6.8.0 \
      --cmdline "console=ttyS0 root=/dev/vda1 ro" \
      --vcpus 4 --cpu-type EPYC-Milan --vmm qemu
@@ -290,9 +296,10 @@ CLI's `--accept-measurement` and the registration's `--measurement`):
    ```
 
    The result is only as good as the inputs: a different vCPU count, CPU
-   model, VMM, OVMF build or command line gives a different digest, and the
-   value must be compared with what a booted instance actually reports
-   (method 1) at least once per image.
+   model, VMM, OVMF build, command line or guest feature set
+   (`--guest-features`, the VMSA `SEV_FEATURES`; `0x1` = SNPActive only)
+   gives a different digest, and the value must be compared with what a
+   booted instance actually reports (method 1) at least once per image.
 3. **From the registration.** `cli attester show` lists the measurements
    the attester certified; if the deployment is registered, that set and
    the allow-list should agree.
@@ -305,6 +312,23 @@ derived from the crate version rather than from any image, so it changes
 only when the crate version does.
 
 ---
+
+### 2.4 Published measurements
+
+Each release publishes `attestation-registry-<version>.json` (RFC-0013): the
+launch measurements of the **reference guest profile** in
+`deploy/snp/reference-guest.json` (Ubuntu's `/usr/share/ovmf/OVMF.amdsev.fd`, `qemu`,
+`guest_features = 0x1`, the listed vCPU counts and CPU types; the label
+of every entry names the version, the profile entry, the guest features
+and the SHA-256 of the OVMF that was measured; the profile also records
+the `ovmf` package build and the archive URL so the OVMF can be fetched
+after Ubuntu drops the build)
+and the SHA-256 of every release binary. It is a verifier-registry
+fragment (section 5.1): a verifier passes it next to its own policy, an
+operator launching the reference profile lands on one of its
+measurements, and `scripts/measure-release.sh` reproduces it from the
+same inputs. A deployment that uses another firmware, kernel or vCPU
+count computes its own with `cli tee measure --json` and publishes that.
 
 ## 3. Removing an instance from an enclave
 
@@ -517,7 +541,38 @@ exactly these changes; authenticity of the upstream rests on the
 measurement (approved binary) and the manifest (approved data source). See
 design §10.2.
 
-### 5.1 Between instances: what a peer checks (RA-TLS)
+### 5.1 The verifier registry
+
+The policy inputs of the steps above (accepted measurements, TCB floors,
+accepted SRS digests, the production switch)
+are one reviewed JSON document rather than a set of flags (RFC-0013):
+
+```json
+{
+  "schema_version": 1,
+  "require_production": true,
+  "measurements": [ { "measurement": "8c1e…", "label": "bdp v1.4.0 · 2 vCPU · EPYC-Milan · qemu", "platform": "snp" } ],
+  "tcb_floors":   { "snp": 21, "microcode": 209 },
+  "srs_digests":  [ "61c0…" ]
+}
+```
+
+`cli transaction load … --registry policy.json --registry
+attestation-registry-v1.4.0.json` merges the files (lists union, floors
+take the maximum, `require_production` if any says so) and the flags add
+to the result. Library consumers load the same file with
+`VerifierRegistry::load` and derive `attestation_policy()` and
+`source_policy()`. A malformed file is refused
+naming the field. `deploy/verifier/registry.example.json` is a template;
+each release publishes its measurements as a registry fragment (section
+2.4).
+
+The registry carries no attester list. Which attester signed a
+deployment's registration is established by `verify_registration` and
+printed; whether that attester is registered is the L2 `AttesterRegistry`'s
+answer, asked by the transaction processor, not by a file (RFC-0013).
+
+### 5.2 Between instances: what a peer checks (RA-TLS)
 
 When one instance talks to another (today: only to hand over the enclave
 key), each side presents a certificate for a fresh TLS key whose evidence
@@ -932,16 +987,32 @@ disables the check for a single-instance development setup.
 
 ## Known gaps to plan around
 
-- **SNP certificate table.** `cert_chain_from_table` requires the
-  hypervisor-provisioned VCEK/ASK/ARK table in the extended report. On
-  hosts that do not provision it (AWS, some GCP images) startup fails with
-  `incomplete certificate chain`; the fallback that fetches the VCEK from
-  AMD's KDS is not written yet. The same table feeds the RA-TLS evidence,
-  so joining is affected too.
+- **SNP certificate table.** Hosts that do not provision the VCEK/ASK/ARK
+  table in the extended report are covered by the KDS fallback
+  (`tee.snp.kds`, RFC-0013) **only when the report is VCEK-signed and
+  the chip id is not masked**: the guest fetches the chain for its own
+  chip id and TCB from `kdsintf.amd.com` and verifies it to AMD's roots
+  before starting. What the fallback cannot do, and refuses by name at
+  boot: a VLEK-signed report (`KEY_INFO.SIGNING_KEY = 1` — AWS's model;
+  a provisioned VLEK table boots, its chain verifies under AMD's ARK like a
+  VCEK's, but production verifiers refuse VLEK-signed reports — RFC-0016:
+  no per-chip identity — so a VLEK host cannot run a production deployment) and a report whose `CHIP_ID` is all zeros (`MASK_CHIP_ID` set
+  on the host). The guest needs egress to the KDS (or a mirror named in
+  `base_url`) on table-less hosts, **and a CA bundle** (`ca-certificates`
+  in the image): the fetch trusts the platform store, and a scratch image
+  without one fails with `GET …: error sending request`. Firmware older
+  than report version 3 does not state the product, so set
+  `tee.snp.kds.product` there.
 - **First SNP boot on hardware** has not been done; the report, derived-key
   and RA-TLS paths are exercised only through their traits and a
   generated AMD-shaped PKI in tests.
-- **No cross-instance serialization** of syncs per consent (design OQ-S1).
+- **Continuity is deployment-local.** Syncs of one account are serialized
+  and a rolled-back or cloned instance quarantines itself (section 8), but
+  nothing outside the deployment anchors the heads: a store restored from
+  backup with every instance restarted continues from the restored heads,
+  detectable only by consumers that kept the last `(sequence, root)`.
+  Reconciliation against an external finalized state waits for the
+  settlement path (design §7.6).
 - **No revocation and no L2** (sections 3 and 4); the runtime registration
   endpoint is a convenience now that the SNP key is stable, not a
   prerequisite.
@@ -984,6 +1055,13 @@ tee {
     peer_measurements     = ["8c1e…", "a04f…"]             # who may join; own measurement always allowed;
                                                            # disclosed in the runtime manifest
     join_timeout_secs     = 10                             # per peer
+    kds {                                                  # RFC-0013: when the host provisions no certificate table
+      enabled      = true                                  # fetch VCEK → ASK → ARK from AMD's KDS
+      base_url     = "https://kdsintf.amd.com"             # or a mirror / egress proxy
+      product      = "auto"                                # auto | Milan | Genoa | Turin (set for report version < 3)
+      timeout_secs = 10
+      # allow_insecure_base_url = false                    # permit http:// for a loopback stand-in or proxy; never in production
+    }
   }
 }
 

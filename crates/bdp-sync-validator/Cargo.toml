@@ -56,6 +56,9 @@ sev.workspace = true
 
 # Serialization
 hex.workspace = true
+# RFC-0013: the verifier registry document
+serde.workspace = true
+serde_json.workspace = true
 
 # Error handling
 thiserror.workspace = true

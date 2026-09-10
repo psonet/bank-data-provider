@@ -1,0 +1,27 @@
+{
+  "$comment": "RFC-0013: the reference confidential-VM profile whose launch measurements each release publishes. Verifiers accept these; operators launching this profile land on one of them. Change it deliberately: every entry becomes a measurement consumers pin.",
+  "schema_version": 1,
+  "ovmf": {
+    "$comment": "Ubuntu's edk2 build of OVMF with the AmdSev (measured direct boot) target. The release workflow installs the package on the runner, records the version and SHA-256 of the file it measured in every label, and fails (exit 3, unless --allow-ovmf-drift) when the SHA-256 differs from the one pinned here. Note the lowercase directory: Ubuntu ships the AmdSev target under /usr/share/ovmf/, the 4M images under /usr/share/OVMF/.",
+    "package": "ovmf",
+    "distribution": "ubuntu-24.04",
+    "package_version": "2024.02-2ubuntu0.9",
+    "source": "https://launchpad.net/ubuntu/+source/edk2/2024.02-2ubuntu0.9",
+    "$comment_package_version": "The exact ovmf package build whose OVMF.amdsev.fd has the pinned SHA-256 (the release log prints the installed build via dpkg-query). Ubuntu's archive drops superseded builds; the source URL is where this build can still be fetched to reproduce the measurements.",
+    "path": "/usr/share/ovmf/OVMF.amdsev.fd",
+    "sha256": "e6f2503719f65ef0db17b337edb88a0effbec2c7db433c4098231d32396c25c8"
+  },
+  "vmm": "qemu",
+  "guest_features": "0x1",
+  "$comment_guest_features": "SEV_FEATURES of the launched guest (VMSA guest features), part of the launch digest. 0x1 = SNPActive only. A deployment that launches with debug-swap, restricted injection, secure TSC or any other feature has a different measurement and must publish its own.",
+  "kernel": null,
+  "initrd": null,
+  "cmdline": null,
+  "entries": [
+    { "vcpus": 1, "cpu_type": "EPYC-Milan" },
+    { "vcpus": 2, "cpu_type": "EPYC-Milan" },
+    { "vcpus": 4, "cpu_type": "EPYC-Milan" },
+    { "vcpus": 2, "cpu_type": "EPYC-Genoa" },
+    { "vcpus": 4, "cpu_type": "EPYC-Genoa" }
+  ]
+}
