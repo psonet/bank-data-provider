@@ -159,6 +159,15 @@ pub struct TeeConfig {
     /// the enclave secret (RFC-0010 Stage 2).
     #[serde(default)]
     pub store_envelope: StoreEnvelopeConfig,
+
+    /// Instance heartbeat interval in seconds (RFC-0012 Stage 3): the
+    /// clone / restore check. 0 disables it. Defaults to 15.
+    #[serde(default = "default_heartbeat_secs")]
+    pub heartbeat_secs: u32,
+}
+
+fn default_heartbeat_secs() -> u32 {
+    15
 }
 
 /// The `tee.store_envelope` section (RFC-0010): seal consent records at
@@ -201,6 +210,7 @@ impl Default for TeeConfig {
             snp: SnpConfig::default(),
             deployment_registration_file: None,
             store_envelope: StoreEnvelopeConfig::default(),
+            heartbeat_secs: default_heartbeat_secs(),
         }
     }
 }
@@ -222,6 +232,7 @@ impl fmt::Debug for TeeConfig {
                 &self.deployment_registration_file,
             )
             .field("store_envelope", &self.store_envelope)
+            .field("heartbeat_secs", &self.heartbeat_secs)
             .finish()
     }
 }

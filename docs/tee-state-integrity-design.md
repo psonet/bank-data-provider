@@ -542,7 +542,7 @@ sequenceDiagram
 | **(as-built) All-zero default sealing key** | **Open.** World-known signing identity unless overridden; not rejected (P0-3) |
 | **(as-built) Cross-session signature replay** | **Open.** Per-change signature omits session/consent binding (§12 OQ-S2, P0-4) |
 | **(as-built) Verkle stem collisions** | **Closed (RFC-0011).** Variable-depth stem tree: every key has its own leaf slot. |
-| **(as-built) No CAS / concurrent-write loss** | **Open.** Last-writer-wins store; no per-consent serialization (§12 OQ-S1) |
+| **(as-built) No CAS / concurrent-write loss** | **Closed (RFC-0012).** Versioned CAS in the KV layer; one sync per account at a time (lease); commitment sequence on the wire. |
 | **(as-built) Self-signed non-TEE attestation** | **Open.** No SEV-SNP; `Local` self-signed COSE is the only path (§12 OQ-A1) |
 
 ---
@@ -668,7 +668,7 @@ SEV-SNP device paths is still outstanding.
 | P0-3 All-zero sealing key (OQ-K6) | Built | Refused at startup unless explicitly allowed; never logged; disclosed in the manifest. |
 | P0-4 Unbound per-change signature (OQ-S2) | Built | Domain-separated, bound to consent/account; commitment signature over roots, cursor, count, timestamp, manifest. |
 | P0-5 Verkle stem collisions (OQ-S5.3) | Built (RFC-0011) | Variable-depth stem tree; a version-1 state migrates on load. |
-| P1-6 CAS / per-consent serialization (OQ-S1, OQ-D1) | **Open** | Store is still last-writer-wins; no cross-instance lock. |
+| P1-6 CAS / per-consent serialization (OQ-S1, OQ-D1) | Built (RFC-0012) | `put_if_version` on every backend (PostgreSQL `version` column); a per-account lease in `sync_heads` serializes syncs across instances; `SyncCommitment.sequence` is signed. |
 | P1-7 SNP attestation verifier, policy engine (OQ-A1/A2/A3) | Built | SNP profile, chain to AMD roots, measurement/TCB/policy-bit engine; one IDENTITY report per boot. First boot on hardware not done. |
 | P1-7 Reproducible measurement (OQ-A4, §9.1) | Partial | `cli tee measure` precomputes the launch digest; the CI step that publishes it per release does not exist. |
 | P1-7b Attested runtime manifest (§4.5, A13) | Built | Bound at boot, disclosed in every commitment, source policy in the validator. Yapily prod/sandbox tell remains a credential commitment only. |
@@ -677,7 +677,7 @@ SEV-SNP device paths is still outstanding.
 | §2.2 / OQ-M3 Attester certification | Built | The SRA's secp256k1 attester key signs `(enclave_pk, measurements, TCB, rm_digest)` recoverably over `keccak256`; loaded at boot, disclosed on the wire, verified by recovering the signer's Ethereum address. No L2, no revocation record, no runtime registration endpoint. |
 | §4.4 RA-TLS | Built (intra-deployment) | Mutually attested TLS between instances, used for key distribution. Client-facing TLS terminating in-TEE and RA-TLS to consumers: open. |
 | §10.3 Scale-out join | Built | `enclave_sk` distributed to attested joiners with the allow-list disclosed in the manifest; sealed per-host cache for restarts. No `s` share (no DKG). |
-| §7.5 / §7.6 Cursor monotonicity in-TEE, reconciliation on snapshot restore | **Open** | A cloned or restored guest is not detected. |
+| §7.5 / §7.6 Cursor monotonicity in-TEE, reconciliation on snapshot restore | Built (RFC-0012), deployment-local | The stage refuses a head that regressed beneath the sequence it advanced (`StateRegressed`); an instance heartbeat with CAS quarantines a clone, a restored snapshot, or an instance whose store was rolled back (`Quarantined`, UNAVAILABLE). Reconciliation against an external finalized state waits for the settlement path. |
 | §7.3 / OQ-S7 L2 settlement contract, nullifiers, posting window; settlement signature (tag 0x12) | **Open** | Tag reserved; nothing produced or verified. |
 | §5 DKG, threshold OPRF, epoch KEKs, roster, `SK_policy` governance (OQ-K*, OQ-M*, OQ-G*) | **Open** | Reuse of the fingerprint service's BLS stack still the plan. |
 | §5.5 / G8 Crypto-shredding; `delete_consent` leaving snapshots (OQ-K5) | **Open** | |

@@ -40,7 +40,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 
-use bdp_kv_store::{KvError, KvStore};
+use bdp_kv_store::{CasOutcome, KvError, KvStore, Versioned};
 
 /// The `EnclaveOperations::derive_key` label of the store envelope key.
 pub const STORE_KEK_LABEL: &[u8] = b"bdp-store-kek-v1";
@@ -420,6 +420,36 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
         }
         Ok(out)
     }
+
+    async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
+        match self.inner.get_versioned(key).await? {
+            Some(Versioned { value, version }) => Ok(Some(Versioned {
+                value: self.decode(key, value)?,
+                version,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    async fn put_if_version(
+        &self,
+        key: &[u8],
+        expected: Option<u64>,
+        value: &[u8],
+    ) -> Result<CasOutcome, KvError> {
+        let stored = self.encode(key, value)?;
+        match self.inner.put_if_version(key, expected, &stored).await? {
+            CasOutcome::Conflict {
+                current: Some(Versioned { value, version }),
+            } => Ok(CasOutcome::Conflict {
+                current: Some(Versioned {
+                    value: self.decode(key, value)?,
+                    version,
+                }),
+            }),
+            other => Ok(other),
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -532,7 +562,15 @@ mod tests {
         test_utils::test_delete(&sealed(&backend(), cfg, ring.clone())).await;
         test_utils::test_delete_missing_is_noop(&sealed(&backend(), cfg, ring.clone())).await;
         test_utils::test_list_all(&sealed(&backend(), cfg, ring.clone())).await;
-        test_utils::test_list_all_empty(&sealed(&backend(), cfg, ring)).await;
+        test_utils::test_list_all_empty(&sealed(&backend(), cfg, ring.clone())).await;
+        test_utils::test_cas_insert_only_when_absent(&sealed(&backend(), cfg, ring.clone())).await;
+        test_utils::test_cas_update_requires_current_version(&sealed(
+            &backend(),
+            cfg,
+            ring.clone(),
+        ))
+        .await;
+        test_utils::test_plain_put_bumps_version(&sealed(&backend(), cfg, ring)).await;
     }
 
     #[tokio::test]

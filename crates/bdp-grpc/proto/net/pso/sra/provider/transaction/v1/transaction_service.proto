@@ -116,6 +116,7 @@ message SyncCommitment {
   //     || u64le(transaction_count)
   //     || i64le(sync_timestamp.seconds)
   //     || SHA-256(canonical(runtime_manifest))
+  //     || u64le(sequence)
   //
   // Closes the RFC-0004 gap where these fields were signed by nothing.
   bytes commitment_signature = 10;
@@ -131,6 +132,15 @@ message SyncCommitment {
   // unregistered deployment; a consumer that requires a known operator
   // rejects the stream in that case.
   net.pso.sra.provider.attestation.v1.DeploymentRegistration deployment_registration = 12;
+
+  // Position of this commitment in the account's chain (RFC-0012): 1 for
+  // the first commitment ever emitted for this consent and account, then
+  // +1 per sync. Syncs of one account are serialized in the deployment,
+  // so two commitments with the same sequence and different roots are an
+  // equivocation, and a consumer that remembers the last (sequence, root)
+  // it accepted expects the next to be (sequence + 1, prev = root).
+  // Covered by commitment_signature.
+  uint64 sequence = 13;
 }
 
 // The settlement certificate for one sealed batch.

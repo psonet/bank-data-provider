@@ -23,6 +23,36 @@ pub enum KvError {
     Backend(String),
 }
 
+/// A value together with the version the backend holds it at.
+///
+/// Versions start at 1 on the first write of a key and increase by one on
+/// every write, conditional or not (RFC-0012).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Versioned {
+    pub value: Vec<u8>,
+    pub version: u64,
+}
+
+/// Outcome of a conditional write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasOutcome {
+    /// The write applied; the record is now at `version`.
+    Stored { version: u64 },
+    /// The precondition failed; `current` is what the backend holds now
+    /// (`None` when the key is absent or expired).
+    Conflict { current: Option<Versioned> },
+}
+
+impl CasOutcome {
+    /// `Some(version)` when the write applied.
+    pub fn stored(&self) -> Option<u64> {
+        match self {
+            Self::Stored { version } => Some(*version),
+            Self::Conflict { .. } => None,
+        }
+    }
+}
+
 /// A single key-value namespace.
 ///
 /// Maps to a column family in RocksDB, a key prefix in Redis,
@@ -46,6 +76,29 @@ pub trait KvStore: Send + Sync {
     /// Used for predicate-based searches (e.g., consent store's `find_by`).
     /// Expired entries (if TTL is configured) are excluded.
     fn list_all(&self) -> impl Future<Output = Result<Vec<(Vec<u8>, Vec<u8>)>, KvError>> + Send;
+
+    /// Retrieve a value with its version (RFC-0012). `None` if the key does
+    /// not exist (or has expired).
+    fn get_versioned(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Option<Versioned>, KvError>> + Send;
+
+    /// Store `value` only if the key is at `expected` (RFC-0012):
+    /// `None` requires the key to be absent (or expired); `Some(v)` requires
+    /// the record to still be at version `v`. Never overwrites otherwise.
+    ///
+    /// Versions are per key and restart when the key is deleted or
+    /// expires: `None` → `Some(1)` can happen twice in a key's life, so a
+    /// handle held across a delete is not protected (ABA). On `Conflict`,
+    /// `current` may be read by a second query after the failed write and
+    /// can already be newer than the value that caused the conflict.
+    fn put_if_version(
+        &self,
+        key: &[u8],
+        expected: Option<u64>,
+        value: &[u8],
+    ) -> impl Future<Output = Result<CasOutcome, KvError>> + Send;
 }
 
 /// Configuration for a namespace within a KV backend.
@@ -126,5 +179,77 @@ pub mod test_utils {
     pub async fn test_list_all_empty(store: &impl KvStore) {
         let entries = store.list_all().await.unwrap();
         assert!(entries.is_empty());
+    }
+
+    // ── CAS (RFC-0012) ─────────────────────────────────────────────────
+
+    pub async fn test_cas_insert_only_when_absent(store: &impl KvStore) {
+        assert_eq!(
+            store.put_if_version(b"k", None, b"v1").await.unwrap(),
+            CasOutcome::Stored { version: 1 }
+        );
+        // A second absent-only insert conflicts and reports the record.
+        assert_eq!(
+            store.put_if_version(b"k", None, b"v2").await.unwrap(),
+            CasOutcome::Conflict {
+                current: Some(Versioned {
+                    value: b"v1".to_vec(),
+                    version: 1
+                })
+            }
+        );
+        assert_eq!(store.get(b"k").await.unwrap(), Some(b"v1".to_vec()));
+    }
+
+    pub async fn test_cas_update_requires_current_version(store: &impl KvStore) {
+        store.put_if_version(b"k", None, b"v1").await.unwrap();
+        assert_eq!(
+            store.put_if_version(b"k", Some(1), b"v2").await.unwrap(),
+            CasOutcome::Stored { version: 2 }
+        );
+        // Stale version: refused, the current record comes back.
+        assert_eq!(
+            store.put_if_version(b"k", Some(1), b"v3").await.unwrap(),
+            CasOutcome::Conflict {
+                current: Some(Versioned {
+                    value: b"v2".to_vec(),
+                    version: 2
+                })
+            }
+        );
+        // Wrong expectation on an absent key.
+        assert_eq!(
+            store
+                .put_if_version(b"missing", Some(1), b"v")
+                .await
+                .unwrap(),
+            CasOutcome::Conflict { current: None }
+        );
+        assert_eq!(
+            store.get_versioned(b"k").await.unwrap(),
+            Some(Versioned {
+                value: b"v2".to_vec(),
+                version: 2
+            })
+        );
+        assert_eq!(store.get_versioned(b"missing").await.unwrap(), None);
+    }
+
+    pub async fn test_plain_put_bumps_version(store: &impl KvStore) {
+        store.put(b"k", b"v1").await.unwrap();
+        assert_eq!(store.get_versioned(b"k").await.unwrap().unwrap().version, 1);
+        store.put(b"k", b"v2").await.unwrap();
+        assert_eq!(store.get_versioned(b"k").await.unwrap().unwrap().version, 2);
+        // A CAS on the version a plain put produced applies.
+        assert_eq!(
+            store.put_if_version(b"k", Some(2), b"v3").await.unwrap(),
+            CasOutcome::Stored { version: 3 }
+        );
+        // Delete resets: the next write starts at 1 again.
+        store.delete(b"k").await.unwrap();
+        assert_eq!(
+            store.put_if_version(b"k", None, b"v4").await.unwrap(),
+            CasOutcome::Stored { version: 1 }
+        );
     }
 }

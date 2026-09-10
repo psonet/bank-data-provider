@@ -40,6 +40,9 @@ async fn test_pg_contract_tests() {
         NamespaceConfig::new("t_delete_noop"),
         NamespaceConfig::new("t_list"),
         NamespaceConfig::new("t_list_empty"),
+        NamespaceConfig::new("t_cas_insert"),
+        NamespaceConfig::new("t_cas_update"),
+        NamespaceConfig::new("t_cas_put"),
     ];
 
     let store = SqlKvStore::open(pool, &configs)
@@ -63,6 +66,16 @@ async fn test_pg_contract_tests() {
     bdp_kv_store::test_utils::test_list_all(&store.namespace("t_list").unwrap()).await;
 
     bdp_kv_store::test_utils::test_list_all_empty(&store.namespace("t_list_empty").unwrap()).await;
+    bdp_kv_store::test_utils::test_cas_insert_only_when_absent(
+        &store.namespace("t_cas_insert").unwrap(),
+    )
+    .await;
+    bdp_kv_store::test_utils::test_cas_update_requires_current_version(
+        &store.namespace("t_cas_update").unwrap(),
+    )
+    .await;
+    bdp_kv_store::test_utils::test_plain_put_bumps_version(&store.namespace("t_cas_put").unwrap())
+        .await;
 }
 
 /// Verify that separate namespaces are isolated from each other.
@@ -257,4 +270,92 @@ async fn test_pg_idempotent_open() {
         .expect("Second open failed (not idempotent)");
     let ns2 = store2.namespace("idem_test").unwrap();
     assert_eq!(ns2.get(b"key").await.unwrap(), Some(b"value".to_vec()));
+}
+
+/// RFC-0012: a table created before the version column existed gains it in
+/// place on `open`; its rows read back at version 1 and CAS works on them.
+#[tokio::test]
+async fn test_pg_version_column_migration() {
+    let docker = Cli::default();
+    let container = docker.run(Postgres::default());
+    let port = container.get_host_port_ipv4(5432);
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
+    let pool = Arc::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&url)
+            .await
+            .expect("Failed to connect to PostgreSQL"),
+    );
+
+    // The pre-RFC-0012 schema with one row.
+    sqlx::query(
+        "CREATE TABLE store_legacy (key BYTEA PRIMARY KEY, value BYTEA NOT NULL, \
+         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), ttl_seconds INT DEFAULT NULL)",
+    )
+    .execute(pool.as_ref())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO store_legacy (key, value) VALUES ($1, $2)")
+        .bind(b"old".as_slice())
+        .bind(b"value".as_slice())
+        .execute(pool.as_ref())
+        .await
+        .unwrap();
+
+    let store = SqlKvStore::open(pool, &[NamespaceConfig::new("legacy")])
+        .await
+        .expect("open migrates the table");
+    let ns = store.namespace("legacy").unwrap();
+    assert_eq!(
+        ns.get_versioned(b"old").await.unwrap(),
+        Some(bdp_kv_store::Versioned {
+            value: b"value".to_vec(),
+            version: 1
+        })
+    );
+    assert_eq!(
+        ns.put_if_version(b"old", Some(1), b"new").await.unwrap(),
+        bdp_kv_store::CasOutcome::Stored { version: 2 }
+    );
+    assert_eq!(ns.get(b"old").await.unwrap(), Some(b"new".to_vec()));
+}
+
+/// RFC-0012: an expired row counts as absent for CAS and restarts at 1.
+#[tokio::test]
+async fn test_pg_cas_expired_rows() {
+    let docker = Cli::default();
+    let container = docker.run(Postgres::default());
+    let port = container.get_host_port_ipv4(5432);
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
+    let pool = Arc::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&url)
+            .await
+            .expect("Failed to connect to PostgreSQL"),
+    );
+    let store = SqlKvStore::open(
+        pool,
+        &[NamespaceConfig::new("ttl_cas").with_ttl(Duration::from_secs(1))],
+    )
+    .await
+    .unwrap();
+    let ns = store.namespace("ttl_cas").unwrap();
+    assert_eq!(
+        ns.put_if_version(b"k", None, b"v1").await.unwrap(),
+        bdp_kv_store::CasOutcome::Stored { version: 1 }
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(ns.get_versioned(b"k").await.unwrap(), None);
+    assert_eq!(
+        ns.put_if_version(b"k", Some(1), b"v2").await.unwrap(),
+        bdp_kv_store::CasOutcome::Conflict { current: None }
+    );
+    assert_eq!(
+        ns.put_if_version(b"k", None, b"v2").await.unwrap(),
+        bdp_kv_store::CasOutcome::Stored { version: 1 }
+    );
+    ns.put(b"k", b"v3").await.unwrap();
+    assert_eq!(ns.get_versioned(b"k").await.unwrap().unwrap().version, 2);
 }

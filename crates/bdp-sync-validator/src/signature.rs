@@ -141,9 +141,12 @@ pub struct CommitmentFields<'a> {
     pub sync_timestamp_secs: i64,
     /// Digest of the runtime manifest the enclave booted with.
     pub rm_digest: &'a [u8; 32],
+    /// Position in the account's chain of commitments (RFC-0012).
+    pub sequence: u64,
 }
 
-/// Build the exact bytes the enclave signed for a commitment (RFC-0008).
+/// Build the exact bytes the enclave signed for a commitment (RFC-0008,
+/// `sequence` appended by RFC-0012).
 pub fn build_commitment_signing_message(
     consent_id: &str,
     account_id: &str,
@@ -158,6 +161,7 @@ pub fn build_commitment_signing_message(
     body.extend_from_slice(&fields.transaction_count.to_le_bytes());
     body.extend_from_slice(&fields.sync_timestamp_secs.to_le_bytes());
     body.extend_from_slice(fields.rm_digest);
+    body.extend_from_slice(&fields.sequence.to_le_bytes());
     tagged_message(TAG_SYNC_COMMITMENT, &body)
 }
 
@@ -354,6 +358,7 @@ pub unsafe extern "C" fn bdp_verify_commitment_signature(
     transaction_count: u64,
     sync_timestamp_secs: i64,
     rm_digest: *const u8,
+    sequence: u64,
     signature: *const u8,
     public_key: *const u8,
 ) -> i32 {
@@ -394,6 +399,7 @@ pub unsafe extern "C" fn bdp_verify_commitment_signature(
         transaction_count,
         sync_timestamp_secs,
         rm_digest,
+        sequence,
     };
     match verify_commitment_signature(consent_id, account_id, &fields, signature, public_key) {
         Ok(()) => 1,
@@ -577,6 +583,7 @@ mod tests {
             transaction_count: 7,
             sync_timestamp_secs: 1_700_000_000,
             rm_digest: &rm,
+            sequence: 3,
         };
         let signature = signing_key
             .sign(&build_commitment_signing_message("c", "a", &fields))
@@ -608,6 +615,10 @@ mod tests {
             },
             CommitmentFields {
                 rm_digest: &[0x00; 32],
+                ..fields
+            },
+            CommitmentFields {
+                sequence: 4,
                 ..fields
             },
         ];
@@ -651,6 +662,7 @@ mod tests {
             transaction_count: 7,
             sync_timestamp_secs: -1,
             rm_digest: &rm,
+            sequence: 12,
         };
         assert_eq!(
             build_commitment_signing_message("c", "a", &fields),
@@ -663,6 +675,7 @@ mod tests {
                     transaction_count: 7,
                     sync_timestamp_secs: -1,
                     rm_digest: &rm,
+                    sequence: 12,
                 }
             )
         );

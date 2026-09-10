@@ -32,7 +32,11 @@ backend-specific namespace isolation: RocksDB column families in production,
 
 #### Column Family: `consent_records`
 
-Primary consent record storage.
+Primary consent record storage. **Sealed at rest** (RFC-0010): every value
+is an XChaCha20-Poly1305 envelope under a key the enclave derives from its
+own secret, bound to the namespace and key, so the backend and its backups
+hold ciphertext; the fields below are what the enclave sees after opening
+a record.
 
 | Field | Classification | Description |
 |-------|---------------|-------------|
@@ -73,7 +77,8 @@ consent record. Typical contents:
 
 #### Column Family: `pending_index`
 
-Secondary index for duplicate consent prevention.
+Secondary index for duplicate consent prevention. Values are sealed like
+`consent_records`; the composite key is plaintext.
 
 | Field | Classification | Description |
 |-------|---------------|-------------|
@@ -403,9 +408,10 @@ properties of the snapshot store:
 
 Attestation reports and enclave signatures do not contain PII or PFI:
 
-- The `report_data` field contains only `SHA-256(commitment_root)` (a
-  hash of a hash) and the Ed25519 public key (32 bytes). Neither
-  reveals financial data.
+- The `report_data` field is the identity binding
+  `SHA-512(DST ‖ 0x01 ‖ enclave_pk ‖ rm_digest)` (RFC-0008): the enclave
+  key and the digest of the runtime manifest, which names the data source
+  but no user or account. Neither reveals financial data.
 - The `measurement` field is the SHA-256 hash of the enclave binary --
   the same for all users.
 - Per-change signatures cover `id_hash`, `content_hash`, and proof
@@ -417,12 +423,28 @@ Attestation reports and enclave signatures do not contain PII or PFI:
   startup and held in memory. They are never persisted by the service
   itself.
 - Consent tokens (OAuth access tokens) are stored within `provider_data`
-  in the consent store. They are only retrieved via
-  `ConsentService::get_auth_token()` and passed directly to provider
-  integration methods.
+  in the consent store, **sealed** per record with XChaCha20-Poly1305 under
+  a key the enclave derives from its own secret (RFC-0010): the database,
+  its backups and anyone with SQL access see ciphertext. They are only
+  retrieved via `ConsentService::get_auth_token()` and passed directly to
+  provider integration methods. The key exists only where the enclave key
+  exists; losing the deployment's enclave identity makes the records
+  unreadable and users re-consent.
 - No credential caching layer exists beyond the consent store.
 
-### 5.5 Transport Security
+### 5.5 State continuity records (RFC-0012)
+
+Two namespaces hold operational state with no PII or PFI:
+
+- `sync_heads`: per `(consent_id, account_id)`, the number of commitments
+  emitted, the last cursor and commitment root, and the lease of a
+  running sync. Metadata plus opaque cryptographic material. The key is
+  plaintext, so anyone with SQL access can link accounts to consents
+  through it (the consent records themselves are sealed).
+- `instances`: one record per running instance, a random instance id and
+  a beat counter, used to detect clones and rolled-back stores.
+
+### 5.6 Transport Security
 
 - All client-facing APIs use gRPC (HTTP/2). TLS configuration is handled
   at the infrastructure level.
@@ -440,12 +462,14 @@ Attestation reports and enclave signatures do not contain PII or PFI:
 | `institution_id` | Metadata | Yes | Yes (gRPC) | `consent_records`, `pending_index` key |
 | Consent status | Metadata | Yes | Yes (gRPC) | `consent_records` |
 | `features` (capability flags) | Metadata | Yes | Yes (gRPC) | `consent_records` |
-| Provider tokens | Credentials | Yes | In memory | `consent_records` (`provider_data`) |
+| Provider tokens | Credentials | Yes (sealed, RFC-0010) | In memory | `consent_records` (`provider_data`) |
 | API keys | Credentials | No* | In memory | Configuration files only |
 | Transaction data | PFI | No | Yes (gRPC stream) | Memory only |
 | Account data | PFI | No | Yes (gRPC) | Memory only |
 | Content hashes | Opaque Hashes | Yes (Path A only) | No | `snapshots` (Path A only) |
 | Verkle tree state | Opaque Hashes | Yes | No | `sync_state` |
+| Sync head (sequence, cursor, root, lease) | Metadata / Cryptographic Material | Yes | `sequence` on the gRPC stream | `sync_heads` |
+| Instance heartbeat | Metadata | Yes | No | `instances` |
 | Transaction changes | PFI | No | Yes (gRPC stream) | Memory only |
 | Ed25519 signatures | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
 | Attestation report | Cryptographic Material | No | Yes (gRPC stream) | Memory only |

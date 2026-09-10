@@ -88,12 +88,27 @@ docker run --rm \
   -vv -c /config/override.conf
 ```
 
+## TEE and commitment settings
+
+The embedded defaults are development settings: the all-zero sealing key
+(allowed only for the mock), no registration, and the embedded
+development KZG SRS. A production override sets `tee.sealing_key` (or
+`tee.platform = "snp"`), `tee.deployment_registration_file`, and
+`commitment.srs` pinned to the Ethereum KZG ceremony file; consent
+records are sealed by default (`tee.store_envelope`), and the instance
+heartbeat and per-account sync lease run with their defaults. Every key
+is documented in the [TEE Operations Guide](tee-operations.md) and its
+appendix.
+
 ## Store persistence
 
 The embedded config uses the SQL (Postgres) backend. All durable state
-(consents, snapshots, commitment tree) lives in Postgres — the image
-itself is stateless and carries no writable volume. Ephemeral testing can
-override to `type = "inmemory"` in a custom config.
+(consents, snapshots, commitment tree, sync heads, instance heartbeats)
+lives in Postgres — the image itself is stateless and carries no writable
+volume. Consent records are ciphertext (RFC-0010); every table carries a
+`version` column used for compare-and-swap (RFC-0012), added in place on
+first start after an upgrade. Ephemeral testing can override to
+`type = "inmemory"` in a custom config.
 
 See [RFC-0007](rfc/0007-remove-rocksdb-backend.md) for the removal
 history of the RocksDB backend (replaced by SQL).

@@ -294,6 +294,11 @@ enum TransactionAction {
         /// SHA-256 (hex) of the `--srs` bytes. Required with `--srs`.
         #[arg(long = "srs-sha256", value_name = "HEX")]
         srs_sha256: Option<String>,
+        /// The last commitment accepted for this account, as
+        /// `<sequence>:<commitment_root hex>` (RFC-0012): the stream must
+        /// carry sequence + 1 with that root as its previous root.
+        #[arg(long = "after", value_name = "SEQ:ROOT")]
+        after: Option<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -334,7 +339,77 @@ enum TransactionAction {
         /// SHA-256 (hex) of the `--srs` bytes. Required with `--srs`.
         #[arg(long = "srs-sha256", value_name = "HEX")]
         srs_sha256: Option<String>,
+        /// The last commitment accepted, `<sequence>:<commitment_root hex>`
+        /// (RFC-0012).
+        #[arg(long = "after", value_name = "SEQ:ROOT")]
+        after: Option<String>,
     },
+}
+
+/// Parse `--after <sequence>:<root hex>` into the last accepted head.
+///
+/// The error is the message to print; the caller decides what to do with it
+/// (the CLI prints it and exits 2).
+fn parse_after(after: &str) -> Result<(u64, [u8; 48]), String> {
+    let (seq, root) = after
+        .split_once(':')
+        .ok_or_else(|| "--after must be <sequence>:<commitment_root hex>".to_string())?;
+    let seq: u64 = seq
+        .parse()
+        .map_err(|_| format!("--after: '{seq}' is not a sequence number"))?;
+    let root = hex::decode(root.trim_start_matches("0x"))
+        .map_err(|_| "--after: the root must be hex".to_string())?;
+    let root: [u8; 48] = root.as_slice().try_into().map_err(|_| {
+        format!(
+            "--after: the root must be a 48-byte compressed commitment (got {} bytes)",
+            root.len()
+        )
+    })?;
+    Ok((seq, root))
+}
+
+/// [`parse_after`] on the optional flag; a malformed value exits 2.
+fn parse_after_or_exit(after: Option<String>) -> Option<(u64, [u8; 48])> {
+    after
+        .map(|a| parse_after(&a))
+        .transpose()
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        })
+}
+
+/// The RFC-0012 continuity verdict for a finished stream.
+///
+/// `commitment` is the `(sequence, prev_commitment_root)` of the stream's
+/// last `SyncCommitment`, or `None` when the stream ended without one, in
+/// which case there is nothing a consumer can check continuity or policy
+/// against: under `--after` (the caller expects a successor) or
+/// `--require-production` that is a refusal, not a pass. `after` is what
+/// `--after` last accepted; the next commitment must be its successor.
+fn continuity_verdict(
+    after: Option<&(u64, [u8; 48])>,
+    commitment: Option<(u64, &[u8])>,
+    require_production: bool,
+) -> Result<(), String> {
+    let Some((sequence, prev_root)) = commitment else {
+        return if after.is_some() || require_production {
+            Err("the stream ended without a SyncCommitment".to_string())
+        } else {
+            Ok(())
+        };
+    };
+    let Some((after_seq, after_root)) = after else {
+        return Ok(());
+    };
+    if sequence == after_seq.saturating_add(1) && prev_root == after_root.as_slice() {
+        Ok(())
+    } else {
+        Err(format!(
+            "commitment #{sequence} does not follow #{after_seq} (prev root {})",
+            hex::encode(prev_root)
+        ))
+    }
 }
 
 /// Build the SRS spec from the CLI flags.
@@ -904,6 +979,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         accept_measurement,
         tcb_floor,
         srs,
+        after_head,
     ) = match action {
         TransactionAction::Load {
             consent,
@@ -916,6 +992,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs,
             srs_format,
             srs_sha256,
+            after,
         } => (
             consent,
             account,
@@ -929,6 +1006,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             accept_measurement,
             tcb_floor,
             srs_spec(srs, &srs_format, srs_sha256),
+            parse_after_or_exit(after),
         ),
         TransactionAction::Continue {
             consent,
@@ -941,6 +1019,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             srs,
             srs_format,
             srs_sha256,
+            after,
         } => (
             consent,
             account,
@@ -950,6 +1029,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             accept_measurement,
             tcb_floor,
             srs_spec(srs, &srs_format, srs_sha256),
+            parse_after_or_exit(after),
         ),
     };
 
@@ -1005,6 +1085,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let mut next_cursor = String::new();
     let mut commitment_root = Vec::new();
     let mut prev_commitment_root = Vec::new();
+    let mut commitment_sequence: u64 = 0;
     let mut commitment_tx_count = 0u64;
 
     // Timing accumulators.
@@ -1249,6 +1330,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     commitment_root = commitment.commitment_root.to_vec();
                     prev_commitment_root = commitment.prev_commitment_root.to_vec();
                     commitment_tx_count = commitment.transaction_count;
+                    commitment_sequence = commitment.sequence;
 
                     // Extract enclave public key.
                     let pk_bytes: &[u8] = commitment.enclave_public_key.as_ref();
@@ -1448,12 +1530,35 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     let mut source_policy_failed = false;
 
+    // RFC-0012: continuity against what the caller last accepted, decided
+    // once for both shapes of the stream (with and without a commitment).
+    let continuity = continuity_verdict(
+        after_head.as_ref(),
+        (!commitment_root.is_empty())
+            .then_some((commitment_sequence, prev_commitment_root.as_slice())),
+        require_production,
+    );
+    if continuity.is_err() {
+        source_policy_failed = true;
+    }
+
     if !commitment_root.is_empty() {
         eprintln!();
         eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
         eprintln!("  Root:           {}", hex::encode(&commitment_root));
         eprintln!("  Prev root:      {}", hex::encode(&prev_commitment_root));
         eprintln!("  Transactions:   {commitment_tx_count}");
+        eprintln!("  Sequence:       {commitment_sequence}");
+        if let Some((after_seq, _)) = &after_head {
+            if continuity.is_ok() {
+                eprintln!("  Continuity:     follows #{after_seq} \u{2713}");
+            } else {
+                eprintln!(
+                    "  Continuity:     does NOT follow #{after_seq} \u{2717} (sequence {commitment_sequence}, prev root {})",
+                    hex::encode(&prev_commitment_root)
+                );
+            }
+        }
 
         // RFC-0010: which SRS the proofs are under, and whether they hold.
         let srs_label = |d: &[u8; 32]| {
@@ -1522,6 +1627,13 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 eprintln!("  Proofs:         not checked");
             }
         }
+    } else if continuity.is_err() {
+        // A stream that ends without a SyncCommitment was refused above
+        // (--after or --require-production); say so where the commitment
+        // would have been printed.
+        eprintln!();
+        eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
+        eprintln!("  Root:           none (the stream ended without a SyncCommitment) \u{2717}");
     }
 
     // -- Verify attestation and print verification summary --
@@ -1620,6 +1732,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     transaction_count: commitment_tx_count,
                     sync_timestamp_secs: ts,
                     rm_digest: rm,
+                    sequence: commitment_sequence,
                 };
                 match verify_commitment_signature(&consent_id, &account_id, &fields, cs, &pk) {
                     Ok(()) => eprintln!(
@@ -2022,5 +2135,75 @@ fn format_grpc_code(code: volo_grpc::Code) -> &'static str {
         volo_grpc::Code::Unavailable => "UNAVAILABLE",
         volo_grpc::Code::DataLoss => "DATA_LOSS",
         volo_grpc::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::{continuity_verdict, parse_after};
+
+    fn root(byte: u8) -> [u8; 48] {
+        [byte; 48]
+    }
+
+    #[test]
+    fn test_a_stream_without_a_commitment_is_refused_under_after() {
+        let after = (7, root(1));
+        let err = continuity_verdict(Some(&after), None, false).unwrap_err();
+        assert!(err.contains("without a SyncCommitment"), "{err}");
+    }
+
+    #[test]
+    fn test_a_stream_without_a_commitment_is_refused_under_require_production() {
+        let err = continuity_verdict(None, None, true).unwrap_err();
+        assert!(err.contains("without a SyncCommitment"), "{err}");
+    }
+
+    #[test]
+    fn test_a_stream_without_a_commitment_passes_when_nothing_was_asked() {
+        assert!(continuity_verdict(None, None, false).is_ok());
+    }
+
+    #[test]
+    fn test_a_commitment_that_follows_is_accepted() {
+        let after = (7, root(1));
+        assert!(continuity_verdict(Some(&after), Some((8, &root(1))), true).is_ok());
+        // Without --after any commitment passes the continuity check.
+        assert!(continuity_verdict(None, Some((8, &root(2))), true).is_ok());
+    }
+
+    #[test]
+    fn test_a_sequence_gap_or_a_wrong_prev_root_is_refused() {
+        let after = (7, root(1));
+        let gap = continuity_verdict(Some(&after), Some((9, &root(1))), false).unwrap_err();
+        assert!(gap.contains("does not follow #7"), "{gap}");
+        let forked = continuity_verdict(Some(&after), Some((8, &root(2))), false).unwrap_err();
+        assert!(forked.contains("does not follow #7"), "{forked}");
+    }
+
+    #[test]
+    fn test_parse_after_accepts_a_sequence_and_a_48_byte_root() {
+        let (seq, r) = parse_after(&format!("7:{}", hex::encode(root(0xab)))).unwrap();
+        assert_eq!(seq, 7);
+        assert_eq!(r, root(0xab));
+        // The 0x prefix is optional.
+        assert_eq!(
+            parse_after(&format!("0:0x{}", hex::encode(root(0)))).unwrap(),
+            (0, root(0))
+        );
+    }
+
+    #[test]
+    fn test_parse_after_rejects_a_wrong_length_root() {
+        let err = parse_after("7:0102030405").unwrap_err();
+        assert!(err.contains("48-byte"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_after_rejects_a_non_numeric_sequence() {
+        let err = parse_after(&format!("seven:{}", hex::encode(root(1)))).unwrap_err();
+        assert!(err.contains("not a sequence number"), "{err}");
+        let err = parse_after("7").unwrap_err();
+        assert!(err.contains("<sequence>:<commitment_root hex>"), "{err}");
     }
 }

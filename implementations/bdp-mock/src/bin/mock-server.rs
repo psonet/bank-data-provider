@@ -4,6 +4,7 @@ use std::time::Duration;
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
+use bdp_core::integration::instance::Quarantine;
 use bdp_core::ConsentStore;
 use bdp_fingerprint::FingerprintClient;
 use bdp_grpc::grpc::health::v1::HealthServer;
@@ -21,11 +22,11 @@ use bdp_mock::consent_page::{consent_page_router, ConsentPageState};
 use bdp_mock::data_store::MockBankDataStore;
 use bdp_mock::{MockIntegration, MockProviderData};
 use bdp_store::{
-    CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore,
-    SnapshotStoreKv, StoreKek, STORE_KEK_LABEL,
+    CommitmentStoreKv, ConsentStoreKv, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, Heartbeat,
+    SnapshotStoreKv, StoreKek, SyncHeadStoreKv, STORE_KEK_LABEL,
 };
 use bdp_sync_adapter::{SnapshotStore, TransactionSyncAdapter, TransactionSyncOrchestrator};
-use bdp_sync_commitment::SyncCommitmentStore;
+use bdp_sync_commitment::{SyncCommitmentStore, SyncHeadStore};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::install_srs_from_spec;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
@@ -84,6 +85,8 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("provider_ref_index"),
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
+        NamespaceConfig::new("sync_heads"),
+        NamespaceConfig::new("instances"),
     ]
 }
 
@@ -91,19 +94,22 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
 ///
 /// Generic over the consent store (`CS`), snapshot store (`SS`), and
 /// sync state store (`SSS`), allowing both in-memory and RocksDB backends.
-async fn run_server<CS, SS, SSS>(
+async fn run_server<CS, SS, SSS, HS>(
     config: MockConfig,
     consent_store: Arc<CS>,
     snapshot_store: Arc<SS>,
     sync_state_store: Arc<SSS>,
+    head_store: Arc<HS>,
     integration: Arc<MockIntegration>,
     bank_data_store: Arc<MockBankDataStore>,
     metrics: Arc<Metrics>,
     envelope: EnvelopeKeyring,
+    quarantine: Quarantine,
 ) where
     CS: ConsentStore<MockProviderData> + 'static,
     SS: SnapshotStore + 'static,
     SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
+    HS: SyncHeadStore + 'static,
 {
     // ── Management HTTP server (metrics + health) ────────────────────────
     let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
@@ -122,9 +128,11 @@ async fn run_server<CS, SS, SSS>(
         Arc::clone(&metrics),
     ));
     let commitment = Arc::new(
-        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
             tracked_integration,
             sync_state_store,
+            head_store,
+            Duration::from_secs(u64::from(config.commitment.sync_lease_secs)),
             Arc::clone(&metrics),
         ),
     );
@@ -256,7 +264,7 @@ async fn run_server<CS, SS, SSS>(
     ));
 
     // GRPC API
-    let transaction_grpc = TransactionGrpcApi::new(orchestrator);
+    let transaction_grpc = TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine);
     let account_grpc = AccountServiceGrpcApi::new(account_service);
     let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
 
@@ -416,6 +424,9 @@ async fn main() {
     // RFC-0010: the consent namespaces are sealed under a key the enclave
     // derives once it has booted (see run_server); the keyring is filled then.
     let envelope = EnvelopeKeyring::new();
+    // RFC-0012: the instance heartbeat quarantines a clone or a restored
+    // instance; the transaction service refuses syncs while it is set.
+    let quarantine = Quarantine::new();
     let envelope_config = EnvelopeConfig {
         enabled: config.tee.store_envelope.enabled,
         accept_plaintext: config.tee.store_envelope.accept_plaintext,
@@ -425,6 +436,12 @@ async fn main() {
         StoreConfig::InMemory => {
             info!("Using in-memory stores (data will not persist across restarts)");
             let backend = InMemoryBackend::open(&store_namespaces(retention));
+            if config.tee.heartbeat_secs > 0 {
+                tokio::spawn(
+                    Heartbeat::new(backend.namespace("instances"), quarantine.clone())
+                        .run(Duration::from_secs(u64::from(config.tee.heartbeat_secs))),
+                );
+            }
             let consent_store = Arc::new(ConsentStoreKv::new(
                 EnvelopeKvStore::new(
                     backend.namespace("consent_records"),
@@ -449,15 +466,18 @@ async fn main() {
             let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
                 backend.namespace("sync_state"),
             ));
+            let head_store = Arc::new(SyncHeadStoreKv::new(backend.namespace("sync_heads")));
             run_server(
                 config,
                 consent_store,
                 snapshot_store,
                 commitment_store,
+                head_store,
                 integration,
                 bank_data_store,
                 metrics,
                 envelope.clone(),
+                quarantine.clone(),
             )
             .await;
         }
@@ -481,6 +501,15 @@ async fn main() {
             let backend = SqlKvStore::open(Arc::clone(&store_pool), &store_namespaces(retention))
                 .await
                 .expect("failed to initialize SQL KV store");
+            if config.tee.heartbeat_secs > 0 {
+                tokio::spawn(
+                    Heartbeat::new(
+                        backend.namespace("instances").expect("instances namespace"),
+                        quarantine.clone(),
+                    )
+                    .run(Duration::from_secs(u64::from(config.tee.heartbeat_secs))),
+                );
+            }
             let consent_store = Arc::new(ConsentStoreKv::new(
                 EnvelopeKvStore::new(
                     backend
@@ -515,15 +544,22 @@ async fn main() {
                     .namespace("sync_state")
                     .expect("sync_state namespace"),
             ));
+            let head_store = Arc::new(SyncHeadStoreKv::new(
+                backend
+                    .namespace("sync_heads")
+                    .expect("sync_heads namespace"),
+            ));
             run_server(
                 config,
                 consent_store,
                 snapshot_store,
                 commitment_store,
+                head_store,
                 integration,
                 bank_data_store,
                 metrics,
                 envelope.clone(),
+                quarantine.clone(),
             )
             .await;
         }

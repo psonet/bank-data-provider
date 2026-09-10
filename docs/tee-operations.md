@@ -24,6 +24,7 @@ that applies now.
 | Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain, registration and, under the disclosed SRS, the RFC-0003 proofs; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Consent records (provider tokens) sealed per record with XChaCha20-Poly1305 under a key derived from the enclave secret (RFC-0010); transactions never persisted; hashes and commitment state only | Epoch KEKs via threshold OPRF, provable erasure, index-key blinding (design §5–6) |
+| State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
 
 ---
 
@@ -164,9 +165,12 @@ signatures, manifest and source policy (including the `peer admission`
 list when the instance distributes its key), commitment signature,
 attestation (with the measurement read out of the verified document),
 registration, enclave key. The `--- Sync Commitment ---` block above it
-names the SRS the prover disclosed and, when it is the one the CLI loaded
-(`--srs`, section 7), whether every change's proof opens the root (the
-`PRF` column). Add `--require-production` to turn both into a gate
+shows the roots, the account's commitment `Sequence` (section 8), the SRS
+the prover disclosed and, when it is the one the CLI loaded (`--srs`,
+section 7), whether every change's proof opens the root (the `PRF`
+column) and how many `ADDED` changes proved their key absent before.
+Pass `--after <sequence>:<root>` from the previous run to check
+`Continuity`. Add `--require-production` to turn all of it into a gate
 (exit code 1 on any rejection); against the mock provider that gate fails
 by design (`provider is mock`, `all-zero sealing key`, development SRS).
 
@@ -467,9 +471,19 @@ Verification order, as the CLI does it and as a consumer should:
    change lifted from another consent, account or session fails here.
 4. **Commitment signature.** `verify_commitment_signature(consent_id,
    account_id, CommitmentFields { prev_commitment_root, commitment_root,
-   next_cursor, transaction_count, sync_timestamp_secs, rm_digest },
-   signature, enclave_pk)`. This is what binds the cursor progression,
-   the live count and the manifest to the session.
+   next_cursor, transaction_count, sync_timestamp_secs, rm_digest,
+   sequence }, signature, enclave_pk)`. This is what binds the cursor
+   progression, the live count, the manifest and the account's sequence
+   number to the session.
+4b. **Proofs.** Load the SRS the prover runs (`install_srs_from_spec`,
+   section 7) and confirm `check_srs_digest(manifest.srs_digest)`; then
+   for every change `verify_change_proof(commitment_root,
+   prev_commitment_root, ProofFields { change_type, id_hash,
+   content_hash, prev_proof, curr_proof })`: the post-mutation proof must
+   open `commitment_root` (to the content hash, or to absence for
+   `REMOVED`), and an `ADDED` change's pre-mutation proof must open
+   `prev_commitment_root` to absence (RFC-0010, RFC-0011). An `ADDED`
+   change without one cannot show the key was new.
 5. **Registration.** `verify_registration(RegistrationFields {
    enclave_public_key: <the commitment's>, measurements, platform_tcb,
    rm_digest: <recomputed>, attester_public_key, signature }, enclave_pk,
@@ -481,13 +495,21 @@ Verification order, as the CLI does it and as a consumer should:
    or manifest fails its signature.
 6. **Source policy.** `SourcePolicy::production().evaluate(manifest)`:
    provider is not `mock`, release build, production host and environment
-   for the provider, non-zero sealing key.
+   for the provider, non-zero sealing key, not the development SRS
+   (`forbid_dev_srs`; `accepted_srs_digests` pins the SRS further).
+7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
+   for the account and require the next commitment to carry
+   `sequence + 1` with that root as its `prev_commitment_root`
+   (RFC-0012). A different previous root with the next sequence is a
+   fork from an older cursor; a repeated or lower sequence is a replay or
+   a rollback; both are the prover's problem to explain, not yours to
+   accept.
 
 Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
-be cached per `(enclave_public_key, rm_digest)`; steps 3 and 4 run per
-payload. The library is `bdp-sync-validator`; the C FFI exposes
-`bdp_verify_change_signature` and `bdp_verify_commitment_signature` for
-non-Rust consumers.
+be cached per `(enclave_public_key, rm_digest)`; steps 3, 4, 4b and 7 run
+per payload. The library is `bdp-sync-validator`; the C FFI exposes
+`bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
+`bdp_verify_proof` for non-Rust consumers.
 
 What verification does **not** tell you: that the bank data itself is
 genuine. The commitment and signatures prove the attested code emitted
@@ -753,6 +775,161 @@ must agree, or they will refuse each other's RA-TLS handshakes because
 it binds `rm_digest`. On SNP the enclave key survives the restart, so the
 `enclave_public_key` does not change.
 
+## 8. Concurrency, restores and clones (RFC-0012)
+
+Everything in sections 5 to 7 is a statement about one sync. This section
+is about how syncs of one account relate to each other, and what an
+operator sees when a deployment's state stops being one line.
+
+### 8.1 One sync per account
+
+Every write in the KV layer is versioned, and the deployment keeps one
+`sync_heads` record per `(consent, account)`: the number of commitments
+emitted so far (`sequence`), the last cursor and root, and a lease. A sync
+takes the lease before it reads any state and advances the head when it
+finishes, both with compare-and-swap, so two instances can never extend
+the same account at once. A client that hits a live lease gets
+
+```text
+ABORTED: a sync of consent … account … is in progress; retry in 118s
+```
+
+and retries. A sync that ends early — the instance crashed, or the client
+abandoned the stream — leaves its lease behind; it is taken over after
+`commitment.sync_lease_secs` (default 120). While a sync streams, it
+renews the lease page by page, so a slow reader holds its account for the
+whole stream. Distinct accounts never wait for each other, and nothing
+serializes across consents.
+
+A lease whose `expires_at` lies more than **twice** `sync_lease_secs`
+ahead of the reader's clock is treated as stale: no instance grants a
+lease longer than `sync_lease_secs`, and the second one is the allowance
+for the two clocks disagreeing (8.5). Inside that window the lease is
+honoured, so an instance whose clock lags cannot pre-empt a peer's fresh
+lease; beyond it, a guest whose clock ran far ahead cannot lock an
+account for everyone.
+
+If an account is nevertheless stuck behind a lease, there are two
+recoveries — there is no CLI command that clears a lease in place (the
+`sync_heads` value is bincode, so editing it in the store by hand is not
+practical):
+
+1. **Let the lease expire.** Stop every instance, wait
+   `sync_lease_secs` (up to twice that if the holder's clock ran ahead),
+   and start them again. The next sync finds the lease expired and takes
+   it over; the account keeps its `sequence` and root, and consumers see
+   no fork.
+2. **Delete the `sync_heads` row** (`<consent_id>:<account_id>`) **and
+   restart every instance** (8.3). Deleting the row does *not* preserve
+   the sequence: the account restarts at `sequence` 1, every instance
+   that had already advanced it past 1 refuses it with `StateRegressed`
+   until it is restarted, and consumers holding a newer root see a fork.
+   Use this only when the head itself is unusable.
+
+### 8.2 What consumers see
+
+Every `SyncCommitment` carries `sequence` (signed). A consumer that
+remembers the last `(sequence, commitment_root)` it accepted checks that
+the next commitment is `(sequence + 1, prev_commitment_root = root)`:
+
+```sh
+cli transaction continue … --after 7:8730856c…
+```
+
+```text
+  Sequence:       8
+  Continuity:     follows #7 ✓
+```
+
+The check uses the **last** `SyncCommitment` of a stream — a multi-page
+stream's earlier commitments are not chained by the CLI — and a stream
+that ends without one carries nothing to check: under `--after` or
+`--require-production` the CLI prints
+
+```text
+  Root:           none (the stream ended without a SyncCommitment) ✗
+```
+
+and exits non-zero.
+
+Continuing from an older cursor is still allowed (a client may have lost
+a response); the result is a fork the consumer can see (`Sequence: 9`
+with a previous root that is not its last), not a silent overwrite.
+
+### 8.3 A database restored from backup
+
+If the store is rolled back under a running instance, the next sync of
+any account the instance already advanced past the restored head fails:
+
+```text
+FAILED_PRECONDITION: sync head of consent … regressed: this enclave advanced it to 12, the store holds 9
+```
+
+and the instance's heartbeat (8.4) quarantines it as soon as it notices
+its own record is gone. The rule is the design's (§7.6): a restored-behind
+instance stops rather than re-emitting successors of roots that already
+have them. To recover, restart **every** instance after the restore; a
+fresh process has no memory of the higher sequence and continues from
+the restored heads, while one that was not restarted keeps refusing every
+account it had advanced past the restored head, for as long as it runs.
+Consumers holding a newer `(sequence, root)` than the restored
+deployment will reject its next commitment as not following theirs; that
+is the intended signal that a rollback happened.
+
+### 8.4 Clones and restored snapshots
+
+Each instance draws a random instance id at boot and rewrites
+`instances/<id>` every `tee.heartbeat_secs` (default 15) with a
+compare-and-swap on the version it wrote last. Two guests running from
+one snapshot share the id and the expectation; the second one to beat
+loses and quarantines itself:
+
+```text
+ERROR instance record written by another holder of this instance id: a clone or a restored snapshot is running; QUARANTINED (restart one of the two)
+```
+
+A quarantined instance refuses syncs with `UNAVAILABLE: instance
+quarantined …`, keeps its identity, and keeps serving its key to peers.
+Only syncs are refused: the consent RPCs (initialize, revoke, extend,
+delete) still run and still mutate consent state, so a quarantined
+instance left in a load balancer keeps changing the deployment's data.
+Stop one of the two (the older one, if you can tell) and restart the
+other; a restart draws a new instance id. `tee.heartbeat_secs = 0`
+disables the check for a single-instance development setup.
+
+### 8.5 What the mechanism relies on
+
+- **Guest and store restored separately.** The heartbeat and the
+  in-process sequence mark catch a store rolled back under a running
+  guest and a guest cloned against a live store. A *consistent* snapshot
+  of guest and store restored together is invisible to both: the guest's
+  record and its mark were restored with it. Consumers still see the
+  fork (8.2); the deployment does not. The design calls this the bounded
+  residual (§7.6).
+- **Clocks.** `expires_at` is compared across instances, so their clocks
+  must agree to within one `sync_lease_secs`: inside that bound a live
+  lease is always honoured and an expired one is always taken over.
+  Beyond it a lease is either stolen while its holder still syncs (a
+  clock behind the holder's by more than a lease) or held past its
+  intended end (a clock ahead), never both, and the far-future rule
+  (8.1) caps the second case at twice `sync_lease_secs`. Under SNP the
+  host controls guest time; these rules bound what a skewed clock can
+  do, they do not remove the dependency.
+- **One `sync_lease_secs` fleet-wide.** The rule assumes every instance
+  is configured with the same `commitment.sync_lease_secs`, and nothing
+  enforces it: each instance judges a lease against *its own* value.
+  **Lowering** it needs a stop-all/start-all — during a rolling restart
+  an instance with the smaller value reads its peers' fresh leases as
+  far-future and steals them, and the account is then synced twice. The
+  tolerance absorbs a decrease down to half the old value and no
+  further, and clock skew eats into that margin, so do not rely on it.
+  **Raising** it is safe with a rolling restart: the larger value only
+  widens the window the restarted instance honours.
+- **Restarts after a restore.** Every instance must restart (8.3); one
+  forgotten instance stays broken for the accounts it had advanced.
+
+---
+
 ## Known gaps to plan around
 
 - **SNP certificate table.** `cert_chain_from_table` requires the
@@ -796,6 +973,8 @@ tee {
     accept_plaintext = true                    # read pre-envelope records; false once all are re-sealed
   }
 
+  heartbeat_secs = 15                          # RFC-0012 clone / restore check; 0 disables
+
   # snp profile (RFC-0009)
   snp {
     identity_cache_path   = "/var/lib/bdp/identity.seal"  # sealed seed; keeps the key across restarts
@@ -809,6 +988,7 @@ tee {
 }
 
 commitment {
+  sync_lease_secs = 120                        # RFC-0012: how long a crashed sync blocks its account
   srs {                                        # RFC-0010; omit for the embedded development SRS
     source = "https://…/trusted_setup_4096.json"   # file:///…, a bare path, s3 via any https URL
     format = "ethereum-kzg-json"               # | "bdp-srs-bin" | "embedded-dev"
@@ -829,4 +1009,6 @@ commitment {
 | Store envelope on | `Consent store envelope enabled (RFC-0010)` with `kek_id` |
 | Store envelope off | `tee.store_envelope.enabled = false: consent records (provider tokens) are written in PLAINTEXT` |
 | Legacy record read | `read a pre-envelope plaintext record; it is re-sealed on its next write` |
+| Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
+| Quarantined | `… QUARANTINED …` (clone, lost record, or store unreachable 10 times) |
 | Peer refused a joiner | `key distribution: joiner rejected` (member side), `could not obtain the enclave key from peer` (joiner side) |
