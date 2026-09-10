@@ -603,6 +603,9 @@ mod tests {
                     currency: 978,
                     units: 100,
                     atto: 0,
+                    // Yesterday, so the stand-in committee's day (today)
+                    // can date the batch.
+                    settlement: Utc::now() - chrono::Duration::days(1),
                 })
             }
         }
@@ -654,7 +657,11 @@ mod tests {
         let committee = Arc::new(StandInCommittee::new(3, 7));
         let prover =
             TransactionSyncProver::new(inner, Arc::clone(&enclave), Arc::new(Metrics::new()))
-                .with_seal_source(Arc::new(CommitteeSealSource::new(committee, [0xA7; 20])));
+                .with_seal_source(Arc::new(CommitteeSealSource::new(
+                    committee, [0xA7; 20],
+                    // `bdp_fingerprint::Window`'s default future skew.
+                    300,
+                )));
         let result = prover
             .load_changes("consent-1", "account-1", "token", make_options())
             .await

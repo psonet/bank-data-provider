@@ -353,12 +353,10 @@ async fn main() {
         .ok()
         .map(|e| e.parse().expect("FS_STANDIN_EPOCH is a u32"))
         .unwrap_or(1);
-    let mut committee = StandInCommittee::random(epoch);
-    committee.worldwide_day = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("after 1970")
-        .as_secs()
-        / 86_400;
+    // The day is today's `YYYYMMDD` date (the stand-in's own default): the
+    // enclave refuses a seal dated to a day that cannot belong to the batch,
+    // and a genesis-relative index is not a date at all.
+    let committee = StandInCommittee::random(epoch);
     if attesters.is_empty() {
         warn!("FS_STANDIN_ATTESTERS is empty: every SealBatch will be refused");
     }

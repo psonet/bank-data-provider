@@ -373,7 +373,7 @@ mod tests {
         let answer = SealAnswer {
             applied_height: 12,
             fs_epoch: 9,
-            worldwide_day: 20_331,
+            worldwide_day: 20_260_910,
             group_key: vec![0xAA; 96],
             dst: "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_".to_string(),
             handle_sig: Vec::new(),
@@ -403,7 +403,7 @@ mod tests {
             (handle.count, handle.f_fold),
             (request.count, request.f_fold)
         );
-        assert_eq!((handle.fs_epoch, handle.worldwide_day), (9, 20_331));
+        assert_eq!((handle.fs_epoch, handle.worldwide_day), (9, 20_260_910));
         assert_eq!(handle.group_key, vec![0xAA; 96]);
         assert_eq!(
             handle.dst,

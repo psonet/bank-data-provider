@@ -86,12 +86,18 @@ impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedC
             TransactionChange::Added(tx) | TransactionChange::Modified(tx) => tx,
             TransactionChange::Removed { .. } => return None,
         };
+        // A record with no settlement instant is ineligible and so never
+        // fingerprinted; the `?` states that rather than assuming it, since
+        // the batch's earliest settlement is what bounds the day the seal
+        // may be dated to (RFC-0015).
+        let settlement = tx.settlement_date?;
         Some(Claim {
             ctx: self.ctx,
             fingerprint: *fingerprint.as_bytes(),
             currency: tx.amount.currency as u16,
             units: tx.amount.base,
             atto: tx.amount.atto,
+            settlement,
         })
     }
 }
