@@ -198,6 +198,8 @@ impl FingerprintService for StandIn {
                     }),
                     dedup_status: DedupStatus::DEDUP_STATUS_FIRST,
                     winning_context: Default::default(),
+                    // One pool: the stand-in holds no calendar.
+                    fs_epoch: self.committee.epoch,
                 }
             })
             .collect();
@@ -235,7 +237,7 @@ impl FingerprintService for StandIn {
         let id = fixed::<32>(req.seal_id.as_ref(), "seal_id")?;
         let signature = fixed::<65>(req.attester_sig.as_ref(), "attester_sig")?;
 
-        let message = seal_request_message(&ctx, &id, req.count, &f_fold);
+        let message = seal_request_message(&ctx, &id, req.count, &f_fold, req.fs_epoch);
         let signer = recover_attester(&message, &signature)
             .ok_or_else(|| attester_rejected("attester_sig does not recover a signer"))?;
         if signer != attester {

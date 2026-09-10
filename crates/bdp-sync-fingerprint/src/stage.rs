@@ -93,6 +93,7 @@ impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedC
         let settlement = tx.settlement_date?;
         Some(Claim {
             ctx: self.ctx,
+            fs_epoch: fingerprint.fs_epoch(),
             fingerprint: *fingerprint.as_bytes(),
             currency: tx.amount.currency as u16,
             units: tx.amount.base,

@@ -69,7 +69,7 @@ use crate::prover::SealInput;
 use crate::signing::Claim;
 
 /// Domain of the seal id derivation.
-const SEAL_ID_DOMAIN: &[u8] = b"bdp-seal-id-v1";
+const SEAL_ID_DOMAIN: &[u8] = b"bdp-seal-id-v2";
 
 /// Why a batch was not sealed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,15 +115,18 @@ impl std::error::Error for SealError {}
 /// [`CommitteeSealer`]'s contract for the one recovery read a timeout is
 /// allowed.
 ///
-/// Both inputs are known outside the enclave — the context is rederivable
-/// and `sequence` is on the wire in the commitment — so the id is not a
-/// secret. What binds it is the committee's signature over it and the
-/// enclave's over the seal.
-pub fn seal_id(ctx: &[u8; 32], sequence: u64) -> [u8; 32] {
+/// Every input is known outside the enclave — the context is rederivable,
+/// `sequence` is on the wire in the commitment and `fs_epoch` is the pool
+/// the seal names — so the id is not a secret. What binds it is the
+/// committee's signature over it and the enclave's over the seal. One id
+/// per pool: a sync whose records settled in two epochs is sealed twice
+/// under one context (v2 of the derivation, RFC-0015).
+pub fn seal_id(ctx: &[u8; 32], fs_epoch: u32, sequence: u64) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(SEAL_ID_DOMAIN);
     h.update(ctx);
     h.update(sequence.to_le_bytes());
+    h.update(fs_epoch.to_le_bytes());
     h.finalize().into()
 }
 
@@ -382,6 +385,8 @@ fn check_worldwide_day(
 pub struct SealRequest {
     pub attester: [u8; 20],
     pub ctx: [u8; 32],
+    /// The claim pool being sealed.
+    pub fs_epoch: u32,
     pub seal_id: [u8; 32],
     /// Distinct fingerprints this sync claimed under `ctx`.
     pub count: u64,
@@ -464,6 +469,9 @@ impl CommitteeSealer for NotServedYet {
 pub struct ClaimedBatch {
     /// The deduplication context the records were claimed under.
     pub ctx: [u8; 32],
+    /// The claim pool the records were recorded in: a batch is one pool of
+    /// one context, so a sync straddling an epoch boundary yields two.
+    pub fs_epoch: u32,
     /// How many **distinct fingerprints** this sync claimed under `ctx`. Two
     /// deliveries of one record are one claim to the deduplication network
     /// and one here.
@@ -541,10 +549,11 @@ impl CommitteeSealSource {
         let Some(currency) = batch.currency else {
             return Err(SealError::MixedCurrencies);
         };
-        let id = seal_id(&batch.ctx, sequence);
+        let id = seal_id(&batch.ctx, batch.fs_epoch, sequence);
         let request = SealRequest {
             attester: self.attester,
             ctx: batch.ctx,
+            fs_epoch: batch.fs_epoch,
             seal_id: id,
             count: batch.count,
             f_fold: batch.f_fold,
@@ -666,7 +675,11 @@ impl SealAttempt {
     }
 }
 
-/// Tally claimed records into one [`ClaimedBatch`] per context.
+/// Tally claimed records into one [`ClaimedBatch`] per `(context, pool)`.
+///
+/// A sync whose records settled in two key epochs was recorded in two
+/// pools by the service and is sealed once per pool, each under its own
+/// seal id (RFC-0015); most syncs have one.
 ///
 /// **Deduplicated by fingerprint within a context**, because that is what the
 /// committee's pool counts: a record delivered twice in one sync — the same
@@ -677,10 +690,12 @@ impl SealAttempt {
 /// included: the sync won one record, and the seal certifies what it won.
 pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBatch> {
     const ATTO: u64 = 1_000_000_000_000_000_000;
-    let mut by_ctx: BTreeMap<[u8; 32], (ClaimedBatch, FoldAccumulator, BTreeSet<[u8; 32]>)> =
-        BTreeMap::new();
+    /// A batch in progress: the tally, its fold, and the fingerprints seen.
+    type Tally = (ClaimedBatch, FoldAccumulator, BTreeSet<[u8; 32]>);
+    let mut by_ctx: BTreeMap<([u8; 32], u32), Tally> = BTreeMap::new();
     for Claim {
         ctx,
+        fs_epoch,
         fingerprint,
         currency,
         units,
@@ -688,10 +703,11 @@ pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBat
         settlement,
     } in records
     {
-        let (entry, fold, seen) = by_ctx.entry(ctx).or_insert_with(|| {
+        let (entry, fold, seen) = by_ctx.entry((ctx, fs_epoch)).or_insert_with(|| {
             (
                 ClaimedBatch {
                     ctx,
+                    fs_epoch,
                     count: 0,
                     f_fold: FoldAccumulator::new().root_bytes(),
                     currency: Some(currency),
@@ -886,7 +902,7 @@ mod tests {
             match self.swap {
                 Swap::Attester => other.attester = [0xB0; 20],
                 Swap::Ctx => other.ctx[0] ^= 0xFF,
-                Swap::SealId => other.seal_id = seal_id(&other.ctx, u64::MAX),
+                Swap::SealId => other.seal_id = seal_id(&other.ctx, other.fs_epoch, u64::MAX),
                 Swap::Count => other.count += 1,
                 Swap::Fold => other.f_fold[0] ^= 0xFF,
             }
@@ -948,6 +964,9 @@ mod tests {
         claim_settled(ctx, n, currency, units, atto, settled_at())
     }
 
+    /// The pool every test claim is recorded in unless a test says otherwise.
+    const POOL: u32 = 9;
+
     fn claim_settled(
         ctx: [u8; 32],
         n: u8,
@@ -958,6 +977,7 @@ mod tests {
     ) -> Claim {
         Claim {
             ctx,
+            fs_epoch: POOL,
             fingerprint: [n; 32],
             currency,
             units,
@@ -979,13 +999,22 @@ mod tests {
     #[test]
     fn test_seal_id_and_handle_message_are_pinned() {
         let ctx = [0xC7; 32];
-        let id = seal_id(&ctx, 5);
+        let id = seal_id(&ctx, 9, 5);
         let mut h = Sha256::new();
-        h.update(b"bdp-seal-id-v1");
+        h.update(b"bdp-seal-id-v2");
         h.update(ctx);
         h.update(5u64.to_le_bytes());
+        h.update(9u32.to_le_bytes());
         assert_eq!(id, <[u8; 32]>::from(h.finalize()));
-        assert_ne!(id, seal_id(&ctx, 6));
+        assert_ne!(id, seal_id(&ctx, 9, 6), "another sequence");
+        assert_ne!(id, seal_id(&ctx, 10, 5), "another pool");
+        // The message pin uses the vector's seal id, shared with the service
+        // as opaque bytes (`seal_id(ctx, 5)` under the v1 derivation).
+        let id: [u8; 32] =
+            hex::decode("10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b")
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes");
         let msg = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
         assert_eq!(msg.len(), 16 + 20 + 32 + 4 + 32 + 8 + 32 + 4 + 8);
         assert_eq!(&msg[..16], b"bdp-fs-handle-v3");
@@ -1018,7 +1047,7 @@ mod tests {
         // batch's contents move the message exactly as the cursor and the
         // attempt do.
         let ctx = [0xC7; 32];
-        let id = seal_id(&ctx, 5);
+        let id = seal_id(&ctx, 9, 5);
         let base = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
         for other in [
             handle_message(&[0xA8; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331),
@@ -1026,7 +1055,7 @@ mod tests {
             handle_message(
                 &ATTESTER,
                 &ctx,
-                &seal_id(&ctx, 6),
+                &seal_id(&ctx, 9, 6),
                 42,
                 &[0xF0; 32],
                 9,
@@ -1053,11 +1082,13 @@ mod tests {
         use ark_serialize::CanonicalSerialize;
         const DST_SEAL: &[u8] = b"PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_";
         let ctx = [0xC7; 32];
-        let id = seal_id(&ctx, 5);
-        assert_eq!(
-            hex::encode(id),
-            "10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b"
-        );
+        // The vector's seal id, shared with the service's test as opaque
+        // bytes (it was `seal_id(ctx, 5)` under the v1 derivation).
+        let id: [u8; 32] =
+            hex::decode("10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b")
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes");
         let msg = handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
         assert_eq!(msg.len(), 156);
         let point = hash_to_g1(&msg, DST_SEAL).expect("hash-to-curve");
@@ -1080,7 +1111,8 @@ mod tests {
         let request = SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            seal_id: seal_id(&[0xC7; 32], 1),
+            fs_epoch: 1,
+            seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 3,
             f_fold: [0xF0; 32],
         };
@@ -1152,7 +1184,8 @@ mod tests {
         let request = SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            seal_id: seal_id(&[0xC7; 32], 1),
+            fs_epoch: 1,
+            seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 3,
             f_fold: [0xF0; 32],
         };
@@ -1190,7 +1223,8 @@ mod tests {
         let handle = committee.handle(&SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            seal_id: seal_id(&[0xC7; 32], 1),
+            fs_epoch: 1,
+            seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 3,
             f_fold: [0xF0; 32],
         });
@@ -1218,7 +1252,8 @@ mod tests {
         let handle = committee.handle(&SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            seal_id: seal_id(&[0xC7; 32], 1),
+            fs_epoch: 1,
+            seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 3,
             f_fold: [0xF0; 32],
         });
@@ -1485,7 +1520,7 @@ mod tests {
         assert!(attempts.iter().any(|a| a.outcome() == "mixed_currencies"));
         let s = seals[0];
         assert_eq!(s.context, [0xC7; 32]);
-        assert_eq!(s.seal_id, seal_id(&[0xC7; 32], 4).to_vec());
+        assert_eq!(s.seal_id, seal_id(&[0xC7; 32], POOL, 4).to_vec());
         assert_eq!(s.fs_epoch, 9);
         assert_eq!(
             (s.fs_group_key.clone(), s.handle_dst.clone()),
@@ -1532,7 +1567,8 @@ mod tests {
         let request = SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            seal_id: seal_id(&[0xC7; 32], 1),
+            fs_epoch: 1,
+            seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 1,
             f_fold: [0xF0; 32],
         };
@@ -1596,7 +1632,8 @@ mod tests {
         let request = SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            seal_id: seal_id(&[0xC7; 32], 1),
+            fs_epoch: 1,
+            seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 1,
             f_fold: [0xF0; 32],
         };
