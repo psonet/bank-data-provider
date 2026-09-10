@@ -12,7 +12,8 @@ The following parts of this RFC are implemented:
 - ✅ `EnclaveOperations` trait (sync, not async; no seal/unseal)
 - ✅ `LocalEnclave` (development enclave in `bdp-sync-prover-local`)
 - ✅ Ed25519 signing key derivation via HKDF-SHA256
-- ✅ Per-change Ed25519 signing (`SignedChange`, `signing_payload`)
+- ✅ Per-change Ed25519 signing (`SignedChange`, `signing_payload`) — session-bound and domain-separated since RFC-0008
+- ✅ One IDENTITY report per boot + commitment signature (RFC-0008 Stage 2)
 - ✅ `TransactionSyncProver` pipeline stage (signs changes + generates attestation)
 - ✅ `EnclaveVerifierRegistry` for multi-enclave attestation verification dispatch
 - ✅ Proto wire format (`attestation.proto` with `enclave_type_id`/`enclave_type_version`)
@@ -25,6 +26,13 @@ Not yet implemented:
 - ⬜ Production TEE backends (Intel TDX, AWS Nitro, AMD SEV-SNP)
 - ✅ Client-side attestation verification library (`bdp-sync-validator`)
 - ⬜ Reproducible build pipeline
+
+> **Superseded in part by [RFC-0008](0008-tee-attestation-plane.md)**,
+> which hardens the enclave identity (zero-key refusal), replaces the
+> per-sync `report_data` with one IDENTITY report per boot, domain-separates
+> and session-binds the signatures, adds the attested runtime manifest, and
+> introduces the AMD SEV-SNP profile. Read RFC-0008 for the current wire and
+> verification contract; the sections below describe the original design.
 
 > **Note:** Some code examples below still reflect the RFC's original
 > design. Where the implementation diverges, a callout box notes the

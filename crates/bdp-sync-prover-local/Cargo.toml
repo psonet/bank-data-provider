@@ -5,8 +5,11 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-# Workspace crates — sync prover trait
+# Workspace crates — sync prover trait and the SEV-SNP profile this crate
+# selects between at startup
 bdp-sync-prover.workspace = true
+bdp-sync-prover-snp.workspace = true
+bdp-ra-tls.workspace = true
 
 # Crypto — Ed25519 per-change signing + HKDF key derivation
 ed25519-dalek.workspace = true
@@ -16,6 +19,18 @@ sha2.workspace = true
 # Nitro attestation format — CBOR encoding + ECDSA P-384
 ciborium.workspace = true
 p384.workspace = true
+
+# Shared `tee` config section — HOCON/serde deserialization + hex key
+serde.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+# Observability
+tracing.workspace = true
+
+[dev-dependencies]
+hocon = { version = "0.9", features = ["serde-support"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

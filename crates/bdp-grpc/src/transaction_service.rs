@@ -15,7 +15,9 @@ use pilota::Bytes;
 use crate::error;
 use crate::google::protobuf::Timestamp;
 use crate::net::pso::sra::provider::attestation::v1::{
-    AttestationReport as ProtoAttestationReport, TeePlatform as ProtoTeePlatform,
+    AttestationReport as ProtoAttestationReport,
+    DeploymentRegistration as ProtoDeploymentRegistration, RuntimeManifest as ProtoRuntimeManifest,
+    TcbComponent as ProtoTcbComponent, TeePlatform as ProtoTeePlatform,
 };
 use crate::net::pso::sra::provider::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
@@ -39,7 +41,9 @@ use bdp_sync_commitment::{
     BatchCommitment, CommitmentChange, CommitmentSupport, SyncCommitment, SyncCommitmentState,
 };
 use bdp_sync_fingerprint::{NotFingerprinted, TransactionSyncFingerprinter};
-use bdp_sync_prover::{EnclaveOperations, TeePlatform, TransactionSyncProver};
+use bdp_sync_prover::{
+    EnclaveOperations, TeePlatform, TransactionSyncProver, MANIFEST_SCHEMA_VERSION,
+};
 use chrono::{MappedLocalTime, TimeZone, Utc};
 use tracing::{info, warn};
 use volo_grpc::codegen::{mpsc, ReceiverStream};
@@ -312,13 +316,19 @@ where
             match completion.await {
                 Ok(Ok(summary)) => {
                     let attestation = &summary.attestation;
+                    // The wire carries the native document and its certificate
+                    // chain only; verifiers re-derive measurement, policy bits,
+                    // TCB and REPORT_DATA from the document (RFC-0008).
                     let proto_attestation = Some(ProtoAttestationReport {
                         platform: domain_platform_to_proto(attestation.platform),
                         report: attestation.report.clone().into(),
-                        measurement: attestation.measurement.to_vec().into(),
-                        report_data: attestation.report_data.to_vec().into(),
                         enclave_type_id: attestation.enclave_type.id.clone().into(),
                         enclave_type_version: attestation.enclave_type.version.clone().into(),
+                        cert_chain: attestation
+                            .cert_chain
+                            .iter()
+                            .map(|c| Bytes::from(c.clone()))
+                            .collect(),
                         _unknown_fields: Default::default(),
                     });
 
@@ -345,6 +355,62 @@ where
                         // to be stated in one currency, and the conversion
                         // that makes that possible is not implemented here.
                         seals: Vec::new(),
+                        commitment_signature: summary.commitment_signature.into(),
+                        runtime_manifest: Some(ProtoRuntimeManifest {
+                            schema_version: u32::from(MANIFEST_SCHEMA_VERSION),
+                            provider: summary.runtime_manifest.provider.into(),
+                            build_profile: summary.runtime_manifest.build_profile.as_str().into(),
+                            effective_base_url: summary.runtime_manifest.effective_base_url.into(),
+                            provider_environment: summary
+                                .runtime_manifest
+                                .provider_environment
+                                .into(),
+                            bank_identifier_scheme: summary
+                                .runtime_manifest
+                                .bank_identifier_scheme
+                                .into(),
+                            credential_id: summary.runtime_manifest.credential_id.into(),
+                            sealing_key_is_zero: summary.runtime_manifest.sealing_key_is_zero,
+                            peer_measurements: summary
+                                .runtime_manifest
+                                .peer_measurements
+                                .into_iter()
+                                .map(Bytes::from)
+                                .collect(),
+                            _unknown_fields: Default::default(),
+                        }),
+                        deployment_registration: summary.deployment_registration.map(|reg| {
+                            // `enclave_public_key` and `rm_digest` of the payload are
+                            // the commitment's own; the verifier rebuilds the payload
+                            // from them. `attester_public_key` goes out as the 33-byte
+                            // compressed secp256k1 point and `signature` as the 65-byte
+                            // recoverable `r ‖ s ‖ v` (RFC-0008).
+                            ProtoDeploymentRegistration {
+                                measurements: reg
+                                    .payload
+                                    .measurements
+                                    .into_iter()
+                                    .map(Bytes::from)
+                                    .collect(),
+                                platform_tcb: reg
+                                    .payload
+                                    .platform_tcb
+                                    .into_iter()
+                                    .map(|c| ProtoTcbComponent {
+                                        name: c.name.into(),
+                                        version: c.version,
+                                        _unknown_fields: Default::default(),
+                                    })
+                                    .collect(),
+                                attester_public_key: reg
+                                    .payload
+                                    .attester_public_key
+                                    .to_vec()
+                                    .into(),
+                                signature: reg.signature.into(),
+                                _unknown_fields: Default::default(),
+                            }
+                        }),
                         _unknown_fields: Default::default(),
                     };
 

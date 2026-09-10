@@ -77,14 +77,16 @@ message SyncCommitment {
   // Total number of live transactions in the commitment.
   uint64 transaction_count = 4;
 
-  // TEE attestation report binding the commitment root and enclave
-  // signing key to the measured binary (RFC-0004).
+  // The enclave's boot IDENTITY report (RFC-0004, RFC-0008): binds
+  // `enclave_public_key` and `rm_digest` to the measured binary. The same
+  // report is carried by every SyncCommitment of one enclave boot.
   net.pso.sra.provider.attestation.v1.AttestationReport attestation = 5;
   // Ed25519 public key of the enclave signing key.
-  // Used to verify per-change signatures on TransactionChange items.
-  // Also bound into attestation.report_data[32..64).
+  // Verifies every TransactionChange.signature of this stream and
+  // `commitment_signature` below. Bound into attestation.report_data.
   bytes enclave_public_key = 6;
-  // Timestamp of the sync session completion.
+  // Timestamp of the sync session completion. Covered by
+  // `commitment_signature` (seconds only).
   google.protobuf.Timestamp sync_timestamp = 7;
 
   // Settlement certificates for the batches this sync claimed, one per
@@ -97,6 +99,38 @@ message SyncCommitment {
   // ALWAYS EMPTY for now: nothing here is produced yet. A consumer MUST
   // treat an empty list as a normal outcome and never as an error.
   repeated BatchSeal seals = 8;
+
+  // Removed by RFC-0008: `rm_digest` (9) is SHA-256 of the canonical
+  // `runtime_manifest`; verifiers recompute it.
+  reserved 9;
+  reserved "rm_digest";
+
+  // Ed25519 signature under enclave_public_key over the session-level
+  // facts of this commitment (RFC-0008, tag SYNC_COMMITMENT = 0x13):
+  //
+  //   "bdp-enclave-v1" || 0x13
+  //     || SHA-256(consent_id) || SHA-256(account_id)
+  //     || u32le(len) || prev_commitment_root
+  //     || u32le(len) || commitment_root
+  //     || u32le(len) || next_cursor
+  //     || u64le(transaction_count)
+  //     || i64le(sync_timestamp.seconds)
+  //     || SHA-256(canonical(runtime_manifest))
+  //
+  // Closes the RFC-0004 gap where these fields were signed by nothing.
+  bytes commitment_signature = 10;
+
+  // The runtime manifest the enclave booted with, in cleartext (RFC-0008).
+  // Its digest is bound into `attestation` and covered by
+  // `commitment_signature`; a verifier recomputes it and applies its own
+  // source policy (production only, or sandbox tolerated).
+  net.pso.sra.provider.attestation.v1.RuntimeManifest runtime_manifest = 11;
+
+  // The SRA's attester (secp256k1 wallet) key certifying
+  // `enclave_public_key` (RFC-0008, design §2.2). Absent for an
+  // unregistered deployment; a consumer that requires a known operator
+  // rejects the stream in that case.
+  net.pso.sra.provider.attestation.v1.DeploymentRegistration deployment_registration = 12;
 }
 
 // The settlement certificate for one sealed batch.

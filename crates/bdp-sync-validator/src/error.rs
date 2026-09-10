@@ -23,20 +23,19 @@ pub enum SignatureVerificationError {
 /// Errors produced during attestation report verification.
 #[derive(Debug, thiserror::Error)]
 pub enum AttestationVerificationError {
-    /// SHA-256(commitment_root) does not match report_data[0..32].
+    /// `report_data` is not the IDENTITY binding of the presented
+    /// `enclave_public_key` and `rm_digest` (RFC-0008).
     #[error(
-        "Root hash mismatch: expected {}, actual {}",
-        hex::encode(.expected),
-        hex::encode(.actual),
+        "Identity binding mismatch: expected report_data {}, actual {}",
+        hex::encode(.expected.as_ref()),
+        hex::encode(.actual.as_ref()),
     )]
-    RootHashMismatch {
-        expected: [u8; 32],
-        actual: [u8; 32],
+    IdentityBindingMismatch {
+        // Boxed: two 64-byte arrays would make every `Result` in this
+        // module carry 128 bytes of error payload.
+        expected: Box<[u8; 64]>,
+        actual: Box<[u8; 64]>,
     },
-
-    /// enclave_public_key does not match report_data[32..64].
-    #[error("Public key does not match report_data[32..64]")]
-    PublicKeyMismatch,
 
     /// Measurement does not match expected value for the enclave version.
     #[error(
@@ -44,10 +43,7 @@ pub enum AttestationVerificationError {
         hex::encode(.expected),
         hex::encode(.actual),
     )]
-    MeasurementMismatch {
-        expected: [u8; 32],
-        actual: [u8; 32],
-    },
+    MeasurementMismatch { expected: Vec<u8>, actual: Vec<u8> },
 
     /// COSE_Sign1 structure could not be decoded from report bytes.
     #[error("COSE_Sign1 decoding failed: {0}")]

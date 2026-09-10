@@ -20,8 +20,10 @@ use bdp_sync_commitment::SyncCommitmentStore;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
-use bdp_sync_prover::TransactionSyncProver;
-use bdp_sync_prover_local::LocalEnclave;
+use bdp_sync_prover::{
+    BuildProfile, EnclaveOperations, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
+};
+use bdp_sync_prover_local::{build_enclave, install_configured_registration};
 use bdp_yapily::config::{ConfigRoot, StoreConfig, YapilyConfig};
 use bdp_yapily::{
     callback_router, YapilyCallbackHandler, YapilyClient, YapilyIntegration, YapilyProviderData,
@@ -31,6 +33,20 @@ use hocon::HoconLoader;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use volo_http::server::Server as HttpServer;
+
+/// The Yapily API host this build talks to: the production constant in a
+/// release build, the configured override under `devmode`.
+fn yapily_base_url(config: &YapilyConfig) -> &str {
+    #[cfg(feature = "devmode")]
+    {
+        config.api_base_url.as_str()
+    }
+    #[cfg(not(feature = "devmode"))]
+    {
+        let _ = config;
+        "https://api.yapily.com"
+    }
+}
 
 /// Default configuration embedded into the binary at compile time.
 const DEFAULT_CONFIG: &str = include_str!("../../resources/default.conf");
@@ -142,13 +158,73 @@ async fn run_server<CS, SS, SSS>(
         Arc::clone(&metrics),
     ));
 
-    let sealing_key = config.tee.parse_sealing_key();
-    let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));
-    let prover = Arc::new(TransactionSyncProver::new(
-        fingerprinter,
-        enclave,
-        Arc::clone(&metrics),
-    ));
+    // The runtime manifest (design §4.5) discloses which data source this
+    // measured binary is configured against; its digest is bound into the
+    // enclave's boot IDENTITY report so a verifier can tell production from
+    // sandbox or mock. Secrets never enter it.
+    let runtime_manifest = RuntimeManifest {
+        provider: "yapily".to_string(),
+        build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
+        effective_base_url: yapily_base_url(&config).to_string(),
+        // Yapily has no non-secret prod/sandbox selector; the checksum fix is
+        // the only plaintext sandbox tell (design §4.5 caveat).
+        provider_environment: format!(
+            "fix_sandbox_iban_checksums={}",
+            config.fix_sandbox_iban_checksums
+        ),
+        bank_identifier_scheme: config.bank_identifier_scheme.to_string(),
+        // The api_key selects the aggregator account; bind a one-way
+        // commitment to it, never the key.
+        credential_id: RuntimeManifest::credential_commitment(&config.api_key),
+        sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+        peer_measurements: config
+            .tee
+            .snp
+            .peer_measurement_bytes()
+            .expect("tee.snp.peer_measurements must be hex measurements"),
+    };
+
+    // `tee.platform` selects the software enclave (sealing-key derived, the
+    // all-zero placeholder refused unless explicitly allowed) or the AMD
+    // SEV-SNP profile (in-guest key, one hardware report). Either way the
+    // enclave takes its one IDENTITY report here, at boot.
+    let built = build_enclave(&config.tee, runtime_manifest)
+        .await
+        .expect("Failed to create enclave from `tee` config");
+    if let Some(server) = built.key_distribution {
+        info!(addr = ?server.local_addr(), "Serving the enclave key to attested peers (RFC-0009)");
+        tokio::spawn(server.run());
+    }
+    let enclave = Arc::new(built.enclave);
+    // The identity request an operator signs with `attester sign` (design
+    // §10.3 step 3): everything the registration must cover.
+    info!(
+        platform = ?enclave.identity_report().platform,
+        enclave_type = %enclave.enclave_type(),
+        enclave_public_key = %hex::encode(enclave.public_key()),
+        measurement = %hex::encode(&enclave.identity_report().measurement),
+        rm_digest = %hex::encode(enclave.rm_digest()),
+        runtime_manifest = ?enclave.runtime_manifest(),
+        "Enclave ready — identity request",
+    );
+
+    // The attester's certification of this enclave key, if the operator has
+    // issued one. A registration that does not certify this exact enclave
+    // stops the process (design threat A7).
+    let registration = RegistrationSlot::empty();
+    match install_configured_registration(&config.tee, enclave.as_ref(), &registration)
+        .expect("Failed to install `tee.deployment_registration_file`")
+    {
+        Some(attester) => info!(%attester, "Deployment registered under attester"),
+        None => warn!(
+            "Deployment is unregistered: no tee.deployment_registration_file; \
+             consumers that require a known operator will reject this stream"
+        ),
+    }
+    let prover = Arc::new(
+        TransactionSyncProver::new(fingerprinter, enclave, Arc::clone(&metrics))
+            .with_registration(registration),
+    );
     let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
         consent_service.clone(),
         prover,
@@ -272,7 +348,7 @@ async fn main() {
 
     info!(
         commitment_retention_days = config.commitment.retention_days,
-        tee_sealing_key_prefix = %&config.tee.sealing_key[..8],
+        tee_allow_insecure_sealing_key = config.tee.allow_insecure_sealing_key,
         "Commitment and TEE configured",
     );
 

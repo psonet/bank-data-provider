@@ -1,15 +1,19 @@
-//! Local enclave implementation for development (RFC-0004).
+//! Local enclave implementation for development (RFC-0004, RFC-0008).
 //!
-//! Generates attestation documents in the AWS Nitro Enclave format
-//! (CBOR-encoded COSE_Sign1) without requiring actual TEE hardware.
-//! The attestation is self-signed with a locally derived P-384 key
-//! and carries a `Local` platform marker so verifiers can distinguish
-//! it from production hardware attestations.
+//! Generates the one-per-boot IDENTITY attestation document in the AWS
+//! Nitro Enclave format (CBOR-encoded COSE_Sign1) without requiring actual
+//! TEE hardware. The attestation is self-signed with a locally derived
+//! P-384 key and carries a `Local` platform marker so verifiers can
+//! distinguish it from production hardware attestations.
+//!
+//! The report is taken at construction with `user_data` set to the
+//! IDENTITY binding `SHA-512(DST ‖ 0x01 ‖ enclave_pk ‖ rm_digest)` and is
+//! returned unchanged for every sync (design §4.2).
 //!
 //! # Key derivation
 //!
 //! All keys are derived deterministically from a 32-byte *sealing key*
-//! via HKDF-SHA256:
+//! ([`SealingKey`], parsed from the shared [`TeeConfig`]) via HKDF-SHA256:
 //!
 //! - **Ed25519 signing key** — used for per-change signatures.
 //!   Derived with info `b"bdp-enclave-ed25519-v1"`.
@@ -33,6 +37,14 @@
 //! The payload is a CBOR map matching the Nitro attestation document
 //! schema: `module_id`, `digest`, `timestamp`, `pcrs`, `certificate`,
 //! `cabundle`, `public_key`, `user_data`, `nonce`.
+//!
+//! # Sealing-key policy (RFC-0008 Stage 1)
+//!
+//! The all-zero sealing key that ships in embedded defaults derives a
+//! world-known identity. [`LocalEnclave::new`] refuses it;
+//! [`LocalEnclave::new_insecure`] accepts it for development and tests;
+//! [`LocalEnclave::from_config`] applies the operator's
+//! `allow_insecure_sealing_key` choice.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,9 +53,165 @@ use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
 use sha2::{Digest, Sha256, Sha384};
+use tracing::warn;
 
-use bdp_sync_prover::attestation::{AttestationReport, EnclaveType, TeePlatform};
+use bdp_sync_prover::attestation::{AttestationReport, EnclaveType, PolicyFlags, TeePlatform};
 use bdp_sync_prover::enclave::{EnclaveError, EnclaveOperations};
+use bdp_sync_prover::identity::identity_report_data;
+use bdp_sync_prover::manifest::RuntimeManifest;
+use bdp_sync_prover::registration::{
+    AttesterAddress, DeploymentRegistration, RegistrationError, RegistrationSlot,
+};
+
+pub mod config;
+
+pub use bdp_ra_tls::KeyDistributionServer;
+pub use config::{
+    SealingKey, SnpConfig, TeeConfig, TeeConfigError, TeePlatformKind, SEALING_KEY_LEN,
+};
+
+// ── Constants ────────────────────────────────────────────────────────────
+
+/// Stable enclave type identifier (the crate name; rename = new type).
+pub const ENCLAVE_TYPE_ID: &str = "bdp-sync-prover-local";
+
+/// Enclave version reported in [`EnclaveType`] and folded into the
+/// measurement, so the two can never drift apart (design OQ-A3).
+pub const ENCLAVE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// HKDF info string for the Ed25519 signing key (REQ-SEC2).
+const HKDF_INFO_ED25519: &[u8] = b"bdp-enclave-ed25519-v1";
+
+/// HKDF info string for the P-384 attestation key (REQ-SEC2).
+const HKDF_INFO_P384: &[u8] = b"bdp-enclave-p384-attestation-v1";
+
+// ── LocalEnclaveError ────────────────────────────────────────────────────
+
+/// Errors from building an enclave out of configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalEnclaveError {
+    /// The `tee` section did not yield a usable sealing key.
+    #[error(transparent)]
+    Config(#[from] TeeConfigError),
+    /// Key derivation or enclave construction failed.
+    #[error(transparent)]
+    Enclave(#[from] EnclaveError),
+    /// The SEV-SNP profile could not boot.
+    #[error(transparent)]
+    Snp(#[from] bdp_sync_prover_snp::SnpError),
+    /// The SEV-SNP profile was selected on a platform without the guest
+    /// device.
+    #[error(
+        "tee.platform = \"snp\" requires a Linux SEV-SNP guest; this binary was built for {0}"
+    )]
+    SnpUnsupported(&'static str),
+    /// `deployment_registration_file` could not be read.
+    #[error("cannot read tee.deployment_registration_file {path}: {reason}")]
+    RegistrationFile { path: String, reason: String },
+    /// The configured registration does not certify this enclave.
+    #[error("tee.deployment_registration_file: {0}")]
+    Registration(#[from] RegistrationError),
+}
+
+/// Load the registration named by `tee.deployment_registration_file`, if
+/// any, and install it in `slot` after checking it certifies `enclave`.
+///
+/// Returns the attester address when a registration was installed. A
+/// registration for another key, measurement or manifest is a startup
+/// failure: serving under a stale certificate would be the silent
+/// re-genesis of design threat A7.
+pub fn install_configured_registration(
+    config: &TeeConfig,
+    enclave: &dyn EnclaveOperations,
+    slot: &RegistrationSlot,
+) -> Result<Option<AttesterAddress>, LocalEnclaveError> {
+    let Some(path) = &config.deployment_registration_file else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| LocalEnclaveError::RegistrationFile {
+        path: path.clone(),
+        reason: e.to_string(),
+    })?;
+    let registration = DeploymentRegistration::from_hex(&text)?;
+    Ok(Some(slot.install(registration, enclave)?))
+}
+
+// ── Enclave selection ────────────────────────────────────────────────────
+
+/// What [`build_enclave`] produced: the enclave and, for a clustered
+/// SEV-SNP member, the key-distribution listener the binary must run.
+pub struct BuiltEnclave {
+    /// The enclave, IDENTITY report taken.
+    pub enclave: Box<dyn EnclaveOperations>,
+    /// Serve it with `tokio::spawn(server.run())`; `None` when the instance
+    /// distributes no key.
+    pub key_distribution: Option<bdp_ra_tls::KeyDistributionServer>,
+}
+
+impl std::fmt::Debug for BuiltEnclave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuiltEnclave")
+            .field("enclave_type", &self.enclave.enclave_type())
+            .field("key_distribution", &self.key_distribution)
+            .finish()
+    }
+}
+
+/// Build the enclave the `tee` section selects (RFC-0008 Stage 4, RFC-0009).
+///
+/// `local` derives a [`LocalEnclave`] from the sealing key under the
+/// operator's zero-key policy; `snp` boots the AMD SEV-SNP profile against
+/// `/dev/sev-guest` with identity continuity: sealed cache, then attested
+/// peers, then a fresh identity. Returned boxed because the choice is made
+/// at runtime and the prover is generic over the enclave type.
+pub async fn build_enclave(
+    config: &TeeConfig,
+    manifest: RuntimeManifest,
+) -> Result<BuiltEnclave, LocalEnclaveError> {
+    match config.platform {
+        TeePlatformKind::Local => Ok(BuiltEnclave {
+            enclave: Box::new(LocalEnclave::from_config(config, manifest)?),
+            key_distribution: None,
+        }),
+        TeePlatformKind::Snp => build_snp_enclave(manifest, &config.snp).await,
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn build_snp_enclave(
+    manifest: RuntimeManifest,
+    snp: &SnpConfig,
+) -> Result<BuiltEnclave, LocalEnclaveError> {
+    use bdp_sync_prover_snp::IdentityOrigin;
+
+    let cluster = bdp_sync_prover_snp::SnpEnclave::from_device(manifest, snp).await?;
+    match cluster.origin {
+        IdentityOrigin::RestoredFromCache => {
+            tracing::info!(
+                "SEV-SNP enclave identity restored from the cache; registration remains valid"
+            )
+        }
+        IdentityOrigin::ReceivedFromPeer => {
+            tracing::info!("SEV-SNP enclave identity received from a deployment member; registration remains valid")
+        }
+        IdentityOrigin::Generated => tracing::warn!(
+            "SEV-SNP enclave generated a NEW identity: register it (cli attester sign); \
+             set tee.snp.identity_cache_path and tee.snp.peers to keep it across restarts"
+        ),
+    }
+    Ok(BuiltEnclave {
+        enclave: Box::new(cluster.enclave),
+        key_distribution: cluster.key_distribution,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn build_snp_enclave(
+    _manifest: RuntimeManifest,
+    _snp: &SnpConfig,
+) -> Result<BuiltEnclave, LocalEnclaveError> {
+    Err(LocalEnclaveError::SnpUnsupported(std::env::consts::OS))
+}
 
 // ── LocalEnclave ─────────────────────────────────────────────────────────
 
@@ -62,43 +230,151 @@ pub struct LocalEnclave {
     measurement: [u8; 32],
     /// PCR0 value: SHA-384 of the enclave image (Nitro uses 48-byte PCRs).
     pcr0: [u8; 48],
+    /// The runtime manifest this enclave booted with.
+    manifest: RuntimeManifest,
+    /// Digest of the runtime manifest bound into the identity report.
+    rm_digest: [u8; 32],
+    /// The one IDENTITY report of this boot.
+    identity: AttestationReport,
 }
 
 impl LocalEnclave {
-    /// Create a new `LocalEnclave` from a deterministic sealing key.
+    /// Create a `LocalEnclave` from a sealing key, refusing the all-zero key.
     ///
     /// The sealing key simulates the TEE's per-measurement sealing key.
     /// All signing keys are derived from it deterministically via
     /// HKDF-SHA256, so the same sealing key always produces the same
-    /// enclave identity.
-    pub fn new(sealing_key: [u8; 32]) -> Result<Self, EnclaveError> {
-        let hk = Hkdf::<Sha256>::new(None, &sealing_key);
+    /// enclave identity. The all-zero key is refused with
+    /// [`EnclaveError::InsecureSealingKey`]; see [`Self::new_insecure`].
+    ///
+    /// `manifest` is the runtime manifest of design §4.5; its digest is
+    /// bound into the boot report and the manifest is disclosed with every
+    /// commitment.
+    pub fn new(sealing_key: SealingKey, manifest: RuntimeManifest) -> Result<Self, EnclaveError> {
+        if sealing_key.is_zero() {
+            return Err(EnclaveError::InsecureSealingKey);
+        }
+        Self::derive(sealing_key, manifest)
+    }
+
+    /// Create a `LocalEnclave` from a sealing key, accepting the all-zero key.
+    ///
+    /// Development and tests only: the resulting identity is derivable by
+    /// anyone. Production binaries reach this only through
+    /// [`Self::from_config`] with `allow_insecure_sealing_key = true`.
+    pub fn new_insecure(
+        sealing_key: SealingKey,
+        manifest: RuntimeManifest,
+    ) -> Result<Self, EnclaveError> {
+        if sealing_key.is_zero() {
+            warn!(
+                enclave_type = ENCLAVE_TYPE_ID,
+                "LocalEnclave built from the all-zero sealing key: enclave identity is world-known"
+            );
+        }
+        Self::derive(sealing_key, manifest)
+    }
+
+    /// Create a `LocalEnclave` from the `tee` configuration section.
+    ///
+    /// Applies the operator's zero-key policy: the all-zero key is
+    /// accepted only when `allow_insecure_sealing_key` is set.
+    ///
+    /// The manifest's `sealing_key_is_zero` is forced to the truth about the
+    /// configured key, so a binary cannot misreport it.
+    pub fn from_config(
+        config: &TeeConfig,
+        mut manifest: RuntimeManifest,
+    ) -> Result<Self, LocalEnclaveError> {
+        let key = config.sealing_key()?;
+        manifest.sealing_key_is_zero = key.is_zero();
+        let enclave = if config.allow_insecure_sealing_key {
+            Self::new_insecure(key, manifest)?
+        } else {
+            Self::new(key, manifest)?
+        };
+        Ok(enclave)
+    }
+
+    /// A self-signed attestation document carrying an arbitrary 64-byte
+    /// binding — what the Local profile has instead of a hardware report.
+    ///
+    /// Used for the RA-TLS certificate binding (RFC-0009); the boot
+    /// identity report is taken at construction.
+    pub fn attestation_document(&self, report_data: &[u8; 64]) -> Result<Vec<u8>, EnclaveError> {
+        self.build_cose_sign1(report_data)
+    }
+
+    /// Measurement the enclave reports: `SHA-256("{id}-v{version}")`.
+    ///
+    /// A verifier without the binary recomputes this from the enclave type
+    /// carried in the report (`bdp-sync-validator` does exactly that).
+    pub fn expected_measurement() -> [u8; 32] {
+        Sha256::digest(Self::image_identifier().as_bytes()).into()
+    }
+
+    fn image_identifier() -> String {
+        format!("{ENCLAVE_TYPE_ID}-v{ENCLAVE_VERSION}")
+    }
+
+    fn derive(sealing_key: SealingKey, manifest: RuntimeManifest) -> Result<Self, EnclaveError> {
+        let rm_digest = manifest.digest();
+        let hk = Hkdf::<Sha256>::new(None, sealing_key.as_bytes());
 
         // Derive Ed25519 signing key (32-byte seed).
         let mut ed25519_seed = [0u8; 32];
-        hk.expand(b"bdp-enclave-ed25519-v1", &mut ed25519_seed)
+        hk.expand(HKDF_INFO_ED25519, &mut ed25519_seed)
             .map_err(|e| EnclaveError::KeyDerivation(e.to_string()))?;
         let signing_key = SigningKey::from_bytes(&ed25519_seed);
 
         // Derive P-384 attestation key (48-byte scalar).
         let mut p384_seed = [0u8; 48];
-        hk.expand(b"bdp-enclave-p384-attestation-v1", &mut p384_seed)
+        hk.expand(HKDF_INFO_P384, &mut p384_seed)
             .map_err(|e| EnclaveError::KeyDerivation(e.to_string()))?;
         let attestation_key = P384SigningKey::from_slice(&p384_seed)
             .map_err(|e| EnclaveError::KeyDerivation(format!("P-384 key: {e}")))?;
 
-        // Measurement: SHA-256 of a fixed "binary" identifier.
-        let measurement: [u8; 32] = Sha256::digest(b"bdp-sync-prover-local-v0.1.0").into();
+        // Measurement: SHA-256 of the versioned image identifier.
+        let measurement = Self::expected_measurement();
 
         // PCR0: SHA-384 of the same identifier (Nitro PCRs are 48 bytes).
-        let pcr0: [u8; 48] = Sha384::digest(b"bdp-sync-prover-local-v0.1.0").into();
+        let pcr0: [u8; 48] = Sha384::digest(Self::image_identifier().as_bytes()).into();
 
-        Ok(Self {
+        let mut enclave = Self {
             signing_key,
             attestation_key,
             measurement,
             pcr0,
-        })
+            manifest,
+            rm_digest,
+            // Placeholder until the boot report below is taken.
+            identity: AttestationReport {
+                platform: TeePlatform::Local,
+                enclave_type: Self::enclave_type_static(),
+                report: Vec::new(),
+                measurement: measurement.to_vec(),
+                platform_tcb: Vec::new(),
+                policy_bits: PolicyFlags::LOCAL_DEVELOPMENT,
+                report_data: [0u8; 64],
+                cert_chain: Vec::new(),
+            },
+        };
+
+        // The one report per boot (design §4.2): bind the derived public key
+        // and the manifest digest.
+        let public_key = enclave.signing_key.verifying_key().to_bytes();
+        let report_data = identity_report_data(&public_key, &rm_digest);
+        enclave.identity.report = enclave.build_cose_sign1(&report_data)?;
+        enclave.identity.report_data = report_data;
+
+        Ok(enclave)
+    }
+
+    fn enclave_type_static() -> EnclaveType {
+        EnclaveType {
+            id: ENCLAVE_TYPE_ID.to_string(),
+            version: ENCLAVE_VERSION.to_string(),
+        }
     }
 
     /// Build a CBOR-encoded Nitro attestation document (the COSE_Sign1
@@ -124,7 +400,7 @@ impl LocalEnclave {
         let doc = Value::Map(vec![
             (
                 Value::Text("module_id".into()),
-                Value::Text("bdp-sync-prover-local".into()),
+                Value::Text(ENCLAVE_TYPE_ID.into()),
             ),
             (Value::Text("digest".into()), Value::Text("SHA384".into())),
             (
@@ -200,27 +476,43 @@ impl LocalEnclave {
     }
 }
 
-impl EnclaveOperations for LocalEnclave {
-    fn enclave_type(&self) -> EnclaveType {
-        EnclaveType {
-            id: "bdp-sync-prover-local".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-        }
+impl bdp_ra_tls::Attester for LocalEnclave {
+    fn manifest(&self) -> &RuntimeManifest {
+        &self.manifest
     }
 
-    fn generate_attestation(
+    fn evidence(
         &self,
         report_data: &[u8; 64],
-    ) -> Result<AttestationReport, EnclaveError> {
-        let report = self.build_cose_sign1(report_data)?;
-
-        Ok(AttestationReport {
+    ) -> Result<bdp_ra_tls::Evidence, bdp_ra_tls::RaTlsError> {
+        let report = self
+            .attestation_document(report_data)
+            .map_err(|e| bdp_ra_tls::RaTlsError::Attester(e.to_string()))?;
+        Ok(bdp_ra_tls::Evidence {
             platform: TeePlatform::Local,
-            enclave_type: self.enclave_type(),
+            enclave_type: Self::enclave_type_static(),
             report,
-            measurement: self.measurement,
-            report_data: *report_data,
+            cert_chain: Vec::new(),
+            manifest: self.manifest.clone(),
         })
+    }
+}
+
+impl EnclaveOperations for LocalEnclave {
+    fn enclave_type(&self) -> EnclaveType {
+        Self::enclave_type_static()
+    }
+
+    fn identity_report(&self) -> &AttestationReport {
+        &self.identity
+    }
+
+    fn runtime_manifest(&self) -> &RuntimeManifest {
+        &self.manifest
+    }
+
+    fn rm_digest(&self) -> &[u8; 32] {
+        &self.rm_digest
     }
 
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveError> {
@@ -238,27 +530,217 @@ mod tests {
     use super::*;
     use ed25519_dalek::VerifyingKey;
 
+    use bdp_sync_prover::manifest::BuildProfile;
+
+    fn manifest() -> RuntimeManifest {
+        RuntimeManifest {
+            provider: "test".into(),
+            build_profile: BuildProfile::Release,
+            effective_base_url: "https://example.test".into(),
+            provider_environment: "production".into(),
+            bank_identifier_scheme: "bic".into(),
+            credential_id: "cred".into(),
+            sealing_key_is_zero: false,
+            peer_measurements: Vec::new(),
+        }
+    }
+
+    fn other_manifest() -> RuntimeManifest {
+        RuntimeManifest {
+            provider_environment: "sandbox".into(),
+            ..manifest()
+        }
+    }
+
+    fn key(byte: u8) -> SealingKey {
+        SealingKey::new([byte; 32])
+    }
+
     #[test]
     fn deterministic_key_derivation() {
-        let sealing_key = [42u8; 32];
-        let e1 = LocalEnclave::new(sealing_key).unwrap();
-        let e2 = LocalEnclave::new(sealing_key).unwrap();
+        let e1 = LocalEnclave::new(key(42), manifest()).unwrap();
+        let e2 = LocalEnclave::new(key(42), manifest()).unwrap();
 
         assert_eq!(e1.public_key(), e2.public_key());
         assert_eq!(e1.measurement, e2.measurement);
+        assert_eq!(e1.identity_report().measurement, e1.measurement.to_vec());
     }
 
     #[test]
     fn different_sealing_keys_produce_different_identities() {
-        let e1 = LocalEnclave::new([1u8; 32]).unwrap();
-        let e2 = LocalEnclave::new([2u8; 32]).unwrap();
+        let e1 = LocalEnclave::new(key(1), manifest()).unwrap();
+        let e2 = LocalEnclave::new(key(2), manifest()).unwrap();
 
         assert_ne!(e1.public_key(), e2.public_key());
     }
 
     #[test]
+    fn test_new_refuses_all_zero_sealing_key() {
+        let err = LocalEnclave::new(key(0), manifest())
+            .err()
+            .expect("zero key must be refused");
+        assert!(matches!(err, EnclaveError::InsecureSealingKey));
+    }
+
+    #[test]
+    fn test_new_insecure_accepts_all_zero_sealing_key() {
+        let enclave = LocalEnclave::new_insecure(key(0), manifest()).expect("explicitly insecure");
+        // Same identity `new` would have derived, had it not refused.
+        let reference = LocalEnclave::derive(key(0), manifest()).expect("derive");
+        assert_eq!(enclave.public_key(), reference.public_key());
+    }
+
+    #[test]
+    fn test_from_config_applies_operator_policy() {
+        let refused = TeeConfig::default();
+        assert!(matches!(
+            LocalEnclave::from_config(&refused, manifest()),
+            Err(LocalEnclaveError::Config(TeeConfigError::InsecureZeroKey))
+        ));
+
+        let allowed = TeeConfig {
+            allow_insecure_sealing_key: true,
+            ..TeeConfig::default()
+        };
+        let insecure = LocalEnclave::from_config(&allowed, manifest()).expect("allowed");
+        // The manifest cannot lie about the key: the enclave stamps the truth.
+        assert!(insecure.runtime_manifest().sealing_key_is_zero);
+
+        let real = TeeConfig {
+            sealing_key: "ab".repeat(32),
+            ..TeeConfig::default()
+        };
+        assert!(LocalEnclave::from_config(&real, manifest()).is_ok());
+    }
+
+    /// One report per boot: it binds `enclave_pk ‖ rm_digest` and is the
+    /// same object on every call.
+    #[test]
+    fn test_identity_report_binds_public_key_and_manifest_digest() {
+        let enclave = LocalEnclave::new(key(9), manifest()).unwrap();
+        let report = enclave.identity_report();
+        assert_eq!(report.platform, TeePlatform::Local);
+        assert_eq!(
+            report.report_data,
+            identity_report_data(&enclave.public_key(), &manifest().digest())
+        );
+        assert_eq!(*enclave.rm_digest(), manifest().digest());
+        assert_eq!(*enclave.runtime_manifest(), manifest());
+        assert!(report.platform_tcb.is_empty());
+        assert!(report.cert_chain.is_empty());
+        assert_eq!(report.policy_bits, PolicyFlags::LOCAL_DEVELOPMENT);
+        assert!(std::ptr::eq(report, enclave.identity_report()));
+
+        // A different manifest changes the binding, not the key.
+        let other = LocalEnclave::new(key(9), other_manifest()).unwrap();
+        assert_eq!(other.public_key(), enclave.public_key());
+        assert_ne!(
+            other.identity_report().report_data,
+            enclave.identity_report().report_data
+        );
+    }
+
+    #[tokio::test]
+    async fn test_build_enclave_selects_the_configured_profile() {
+        let local = TeeConfig {
+            sealing_key: "ab".repeat(32),
+            ..TeeConfig::default()
+        };
+        let built = build_enclave(&local, manifest())
+            .await
+            .expect("local enclave");
+        assert_eq!(built.enclave.enclave_type().id, ENCLAVE_TYPE_ID);
+        assert_eq!(built.enclave.identity_report().platform, TeePlatform::Local);
+        assert!(built.key_distribution.is_none());
+
+        // Off a Linux SEV-SNP guest the SNP profile cannot boot; the error
+        // says why instead of falling back to the software enclave.
+        let snp = TeeConfig {
+            platform: TeePlatformKind::Snp,
+            ..local
+        };
+        assert!(build_enclave(&snp, manifest()).await.is_err());
+    }
+
+    #[test]
+    fn test_install_configured_registration() {
+        use bdp_sync_prover::registration::{
+            AttesterKey, RegistrationPayload, ATTESTER_PUBLIC_KEY_LEN,
+        };
+
+        let cfg = TeeConfig {
+            sealing_key: "ab".repeat(32),
+            ..TeeConfig::default()
+        };
+        let enclave = LocalEnclave::from_config(&cfg, manifest()).expect("enclave");
+        let slot = RegistrationSlot::empty();
+
+        // No file configured: unregistered, not an error.
+        assert_eq!(
+            install_configured_registration(&cfg, &enclave, &slot).expect("ok"),
+            None
+        );
+        assert!(slot.current().is_none());
+
+        // A registration that certifies this enclave installs.
+        let attester = AttesterKey::from_seed([5; 32]).expect("valid secp256k1 scalar");
+        let reg = attester.sign(RegistrationPayload {
+            enclave_public_key: enclave.public_key(),
+            measurements: vec![enclave.identity_report().measurement.clone()],
+            platform_tcb: vec![],
+            rm_digest: *enclave.rm_digest(),
+            attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
+        });
+        let dir = std::env::temp_dir().join(format!("bdp-reg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("registration.hex");
+        std::fs::write(&path, reg.to_hex()).expect("write");
+        let cfg_with = TeeConfig {
+            deployment_registration_file: Some(path.to_string_lossy().into_owned()),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            install_configured_registration(&cfg_with, &enclave, &slot).expect("installs"),
+            Some(attester.address())
+        );
+        assert_eq!(slot.current(), Some(reg));
+
+        // A registration for a different manifest is a startup failure.
+        let other = LocalEnclave::from_config(&cfg, other_manifest()).expect("enclave");
+        assert!(matches!(
+            install_configured_registration(&cfg_with, &other, &RegistrationSlot::empty()),
+            Err(LocalEnclaveError::Registration(
+                RegistrationError::ManifestMismatch { .. }
+            ))
+        ));
+
+        // A missing file is a startup failure too.
+        let missing = TeeConfig {
+            deployment_registration_file: Some(dir.join("nope.hex").to_string_lossy().into_owned()),
+            ..cfg
+        };
+        assert!(matches!(
+            install_configured_registration(&missing, &enclave, &slot),
+            Err(LocalEnclaveError::RegistrationFile { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_measurement_tracks_crate_version() {
+        let enclave = LocalEnclave::new(key(7), manifest()).unwrap();
+        let expected: [u8; 32] = Sha256::digest(format!(
+            "bdp-sync-prover-local-v{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .into();
+        assert_eq!(enclave.measurement, expected);
+        assert_eq!(LocalEnclave::expected_measurement(), expected);
+    }
+
+    #[test]
     fn sign_and_verify() {
-        let enclave = LocalEnclave::new([99u8; 32]).unwrap();
+        let enclave = LocalEnclave::new(key(99), manifest()).unwrap();
         let message = b"hello world";
         let sig_bytes = enclave.sign(message).unwrap();
 
@@ -270,7 +752,7 @@ mod tests {
 
     #[test]
     fn enclave_type_identity() {
-        let enclave = LocalEnclave::new([42u8; 32]).unwrap();
+        let enclave = LocalEnclave::new(key(42), manifest()).unwrap();
         let et = enclave.enclave_type();
         assert_eq!(et.id, "bdp-sync-prover-local");
         assert_eq!(et.version, env!("CARGO_PKG_VERSION"));
@@ -278,18 +760,17 @@ mod tests {
 
     #[test]
     fn attestation_report_structure() {
-        let enclave = LocalEnclave::new([7u8; 32]).unwrap();
-        let mut report_data = [0u8; 64];
-        report_data[..32].copy_from_slice(&[0xAA; 32]);
-        report_data[32..].copy_from_slice(&enclave.public_key());
-
-        let report = enclave.generate_attestation(&report_data).unwrap();
+        let enclave = LocalEnclave::new(key(7), manifest()).unwrap();
+        let report = enclave.identity_report();
 
         assert_eq!(report.platform, TeePlatform::Local);
         assert_eq!(report.enclave_type.id, "bdp-sync-prover-local");
         assert_eq!(report.enclave_type.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(report.report_data, report_data);
-        assert_eq!(report.measurement, enclave.measurement);
+        assert_eq!(
+            report.report_data,
+            identity_report_data(&enclave.public_key(), &manifest().digest())
+        );
+        assert_eq!(report.measurement, enclave.measurement.to_vec());
         // Report should be valid CBOR (COSE_Sign1 tag 18)
         assert!(!report.report.is_empty());
 
@@ -306,12 +787,9 @@ mod tests {
 
     #[test]
     fn attestation_contains_user_data() {
-        let enclave = LocalEnclave::new([5u8; 32]).unwrap();
-        let mut report_data = [0u8; 64];
-        report_data[..32].copy_from_slice(&[0xBB; 32]);
-        report_data[32..].copy_from_slice(&enclave.public_key());
-
-        let report = enclave.generate_attestation(&report_data).unwrap();
+        let enclave = LocalEnclave::new(key(5), manifest()).unwrap();
+        let report = enclave.identity_report();
+        let report_data = report.report_data;
 
         // Decode COSE_Sign1 → extract payload → decode attestation doc
         let cose: Value = ciborium::from_reader(&report.report[..]).unwrap();

@@ -18,6 +18,8 @@ members = [
     "crates/bdp-sync-fingerprint",
     "crates/bdp-sync-prover",
     "crates/bdp-sync-prover-local",
+    "crates/bdp-sync-prover-snp",
+    "crates/bdp-ra-tls",
     "store/bdp-kv-store",
     "store/bdp-kv-store-inmemory",
     "store/bdp-kv-store-sql",
@@ -48,6 +50,8 @@ bdp-sync-validator = { version = "0.1", path = "crates/bdp-sync-validator" }
 bdp-sync-fingerprint = { version = "0.1", path = "crates/bdp-sync-fingerprint" }
 bdp-sync-prover = { version = "0.1", path = "crates/bdp-sync-prover" }
 bdp-sync-prover-local = { version = "0.1", path = "crates/bdp-sync-prover-local" }
+bdp-sync-prover-snp = { version = "0.1", path = "crates/bdp-sync-prover-snp" }
+bdp-ra-tls = { version = "0.1", path = "crates/bdp-ra-tls" }
 
 # Workspace crates — persistence
 bdp-kv-store = { version = "0.1", path = "store/bdp-kv-store" }
@@ -71,7 +75,28 @@ hkdf = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
 p384 = { version = "0.13", features = ["ecdsa"] }
+# Cryptography — secp256k1 for the attester (wallet) key: recoverable ECDSA
+# over Keccak-256, so L2 can `ecrecover` the signer of a registration
+# (RFC-0008). Keccak-256 comes from `sha3`; the address is the standard
+# Ethereum derivation from the uncompressed public key.
+k256 = { version = "0.13", features = ["ecdsa"] }
+sha3 = "0.10"
 ciborium = "0.2"
+rand_core = { version = "0.6", features = ["getrandom"] }
+chacha20poly1305 = "0.10"
+
+# RA-TLS between enclave instances (RFC-0009): rustls with the ring provider,
+# self-issued certificates carrying attestation evidence, X.509 parsing.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = "1"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+x509-cert = "0.2"
+
+# AMD SEV-SNP — guest report retrieval (/dev/sev-guest, Linux only) and
+# VCEK -> ASK -> ARK chain verification with pure-Rust crypto (no OpenSSL),
+# so it links into the static musl image and the validator cdylib.
+sev = { version = "8", default-features = false, features = ["snp", "crypto_nossl"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

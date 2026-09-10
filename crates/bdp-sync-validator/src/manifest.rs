@@ -1,0 +1,509 @@
+//! Runtime manifest verification and source policy (design §4.5, RFC-0008).
+//!
+//! The enclave discloses the runtime manifest it booted with in every
+//! `SyncCommitment`; its digest is bound into the boot IDENTITY report. A
+//! verifier:
+//!
+//! 1. recomputes `rm_digest = SHA-256(canonical(manifest))` from the
+//!    disclosed fields and checks it equals the bound digest
+//!    ([`verify_manifest_digest`]);
+//! 2. applies a [`SourcePolicy`] to decide whether the disclosed data source
+//!    is acceptable for the value at stake — production only, or sandbox /
+//!    mock tolerated ([`SourcePolicy::evaluate`]).
+//!
+//! Because the manifest is bound and disclosed, an operator cannot present
+//! one manifest to the verifier and run against another source: the two
+//! would not hash-match.
+//!
+//! The canonical encoding is re-implemented here from wire fields, without
+//! depending on `bdp-sync-prover`; tests cross-check the two byte for byte.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use sha2::{Digest, Sha256};
+
+use crate::domain::push_len_prefixed;
+
+fn push_u32(out: &mut Vec<u8>, n: usize) {
+    #[allow(clippy::cast_possible_truncation)] // a handful of measurements
+    let n = n as u32;
+    out.extend_from_slice(&n.to_le_bytes());
+}
+
+// ── Constants ────────────────────────────────────────────────────────────
+
+/// Version of the canonical form this verifier understands.
+pub const MANIFEST_SCHEMA_VERSION: u16 = 2;
+
+/// Provider name of the mock data source.
+pub const MOCK_PROVIDER: &str = "mock";
+
+// ── ManifestFields ───────────────────────────────────────────────────────
+
+/// The disclosed runtime manifest, as read from the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestFields<'a> {
+    /// Canonical-form version; only [`MANIFEST_SCHEMA_VERSION`] is known.
+    pub schema_version: u16,
+    /// Provider type: `mock`, `plaid`, `yapily`, `teller`.
+    pub provider: &'a str,
+    /// `release` or `devmode`.
+    pub build_profile: &'a str,
+    /// The upstream host in use.
+    pub effective_base_url: &'a str,
+    /// The provider's sandbox/production selector.
+    pub provider_environment: &'a str,
+    /// Effective bank identifier scheme.
+    pub bank_identifier_scheme: &'a str,
+    /// Public credential identity or commitment.
+    pub credential_id: &'a str,
+    /// Whether the enclave runs on the all-zero sealing key.
+    pub sealing_key_is_zero: bool,
+    /// Measurements this instance hands the enclave key to (RFC-0009).
+    pub peer_measurements: &'a [Vec<u8>],
+}
+
+impl ManifestFields<'_> {
+    /// Canonical, versioned, length-prefixed serialization (RFC-0008).
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&self.schema_version.to_le_bytes());
+        for field in [
+            self.provider,
+            self.build_profile,
+            self.effective_base_url,
+            self.provider_environment,
+            self.bank_identifier_scheme,
+            self.credential_id,
+        ] {
+            push_len_prefixed(&mut out, field.as_bytes());
+        }
+        out.push(u8::from(self.sealing_key_is_zero));
+        push_u32(&mut out, self.peer_measurements.len());
+        for m in self.peer_measurements {
+            push_len_prefixed(&mut out, m);
+        }
+        out
+    }
+
+    /// `SHA-256(canonical_bytes)`.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.canonical_bytes()).into()
+    }
+}
+
+// ── ManifestVerificationError ────────────────────────────────────────────
+
+/// Why a disclosed manifest cannot be trusted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ManifestVerificationError {
+    /// The manifest uses a canonical form this verifier does not know.
+    #[error(
+        "Unsupported manifest schema version {version} (verifier knows {MANIFEST_SCHEMA_VERSION})"
+    )]
+    UnsupportedSchema { version: u16 },
+
+    /// The recomputed digest does not match the bound `rm_digest`.
+    #[error(
+        "Manifest digest mismatch: disclosed manifest hashes to {}, bound rm_digest is {}",
+        hex::encode(.computed),
+        hex::encode(.bound),
+    )]
+    DigestMismatch { computed: [u8; 32], bound: [u8; 32] },
+}
+
+/// The digest of a disclosed manifest, refusing a canonical form this
+/// verifier does not know.
+///
+/// This is the `rm_digest` a verifier feeds into the identity-binding and
+/// commitment-signature checks; the wire does not carry it separately.
+pub fn manifest_digest(
+    manifest: &ManifestFields<'_>,
+) -> Result<[u8; 32], ManifestVerificationError> {
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
+        return Err(ManifestVerificationError::UnsupportedSchema {
+            version: manifest.schema_version,
+        });
+    }
+    Ok(manifest.digest())
+}
+
+/// Check that a disclosed manifest is the one behind an `rm_digest`
+/// obtained elsewhere (e.g. from a deployment registration file).
+pub fn verify_manifest_digest(
+    manifest: &ManifestFields<'_>,
+    rm_digest: &[u8; 32],
+) -> Result<(), ManifestVerificationError> {
+    let computed = manifest_digest(manifest)?;
+    if computed != *rm_digest {
+        return Err(ManifestVerificationError::DigestMismatch {
+            computed,
+            bound: *rm_digest,
+        });
+    }
+    Ok(())
+}
+
+// ── SourcePolicy ─────────────────────────────────────────────────────────
+
+/// One reason a manifest fails a [`SourcePolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceViolation {
+    /// The provider fabricates data.
+    MockProvider,
+    /// The binary was built with `devmode` (runtime-overridable upstream).
+    DevmodeBuild,
+    /// The build profile string is not one this verifier knows.
+    UnknownBuildProfile(String),
+    /// The upstream host is not the registered production host.
+    NonProductionBaseUrl { expected: String, actual: String },
+    /// The provider's environment selector is not a production value.
+    NonProductionEnvironment {
+        allowed: Vec<String>,
+        actual: String,
+    },
+    /// The enclave runs on the world-known all-zero sealing key.
+    ZeroSealingKey,
+    /// The provider is not one the policy has rules for.
+    UnknownProvider(String),
+}
+
+impl fmt::Display for SourceViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MockProvider => f.write_str("provider is mock (fabricated data)"),
+            Self::DevmodeBuild => f.write_str("devmode build (upstream URL overridable)"),
+            Self::UnknownBuildProfile(p) => write!(f, "unknown build profile '{p}'"),
+            Self::NonProductionBaseUrl { expected, actual } => {
+                write!(
+                    f,
+                    "base URL '{actual}' is not the production host '{expected}'"
+                )
+            }
+            Self::NonProductionEnvironment { allowed, actual } => write!(
+                f,
+                "environment '{actual}' is not production (allowed: {})",
+                allowed.join(", ")
+            ),
+            Self::ZeroSealingKey => f.write_str("all-zero sealing key (development identity)"),
+            Self::UnknownProvider(p) => write!(f, "no policy for provider '{p}'"),
+        }
+    }
+}
+
+/// What a consumer requires of the disclosed data source.
+///
+/// [`SourcePolicy::production`] encodes the design's real-value rule:
+/// `provider ≠ mock ∧ build_profile = release ∧ effective_base_url =
+/// registered production host ∧ provider_environment = production ∧
+/// ¬sealing_key_is_zero`. Consumers may build their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePolicy {
+    /// Reject `provider == "mock"`.
+    pub forbid_mock: bool,
+    /// Reject `build_profile != "release"`.
+    pub require_release_build: bool,
+    /// Reject `sealing_key_is_zero`.
+    pub forbid_zero_sealing_key: bool,
+    /// Providers without an entry are rejected as unknown.
+    pub require_known_provider: bool,
+    /// Per provider, the one acceptable `effective_base_url`.
+    pub production_base_urls: BTreeMap<String, String>,
+    /// Per provider, the acceptable `provider_environment` values. A
+    /// provider absent from the map has no environment constraint.
+    pub production_environments: BTreeMap<String, Vec<String>>,
+}
+
+impl SourcePolicy {
+    /// Accept anything: for reads that carry no value and for development.
+    pub fn permissive() -> Self {
+        Self {
+            forbid_mock: false,
+            require_release_build: false,
+            forbid_zero_sealing_key: false,
+            require_known_provider: false,
+            production_base_urls: BTreeMap::new(),
+            production_environments: BTreeMap::new(),
+        }
+    }
+
+    /// The real-value policy of design §4.5 for the known providers.
+    ///
+    /// Yapily has no non-secret production/sandbox tell; the only plaintext
+    /// signal is `fix_sandbox_iban_checksums`, which this policy requires
+    /// to be off. Distinguishing a Yapily production credential from a
+    /// sandbox one needs a registry of credential commitments, which this
+    /// policy does not carry.
+    pub fn production() -> Self {
+        let mut production_base_urls = BTreeMap::new();
+        production_base_urls.insert(
+            "plaid".to_string(),
+            "https://production.plaid.com".to_string(),
+        );
+        production_base_urls.insert("yapily".to_string(), "https://api.yapily.com".to_string());
+        production_base_urls.insert("teller".to_string(), "https://api.teller.io".to_string());
+
+        let mut production_environments = BTreeMap::new();
+        production_environments.insert("teller".to_string(), vec!["production".to_string()]);
+        production_environments.insert(
+            "yapily".to_string(),
+            vec!["fix_sandbox_iban_checksums=false".to_string()],
+        );
+        // Plaid's selector is the jurisdiction, which is not an environment;
+        // its production-ness is the base URL.
+
+        Self {
+            forbid_mock: true,
+            require_release_build: true,
+            forbid_zero_sealing_key: true,
+            require_known_provider: true,
+            production_base_urls,
+            production_environments,
+        }
+    }
+
+    /// Evaluate the policy; `Ok` means every rule passed.
+    pub fn evaluate(&self, m: &ManifestFields<'_>) -> Result<(), Vec<SourceViolation>> {
+        let mut violations = Vec::new();
+
+        if self.forbid_mock && m.provider == MOCK_PROVIDER {
+            violations.push(SourceViolation::MockProvider);
+        }
+
+        match m.build_profile {
+            "release" => {}
+            "devmode" => {
+                if self.require_release_build {
+                    violations.push(SourceViolation::DevmodeBuild);
+                }
+            }
+            other => violations.push(SourceViolation::UnknownBuildProfile(other.to_string())),
+        }
+
+        if self.forbid_zero_sealing_key && m.sealing_key_is_zero {
+            violations.push(SourceViolation::ZeroSealingKey);
+        }
+
+        let known = self.production_base_urls.contains_key(m.provider)
+            || self.production_environments.contains_key(m.provider);
+        if self.require_known_provider && !known && m.provider != MOCK_PROVIDER {
+            violations.push(SourceViolation::UnknownProvider(m.provider.to_string()));
+        }
+
+        if let Some(expected) = self.production_base_urls.get(m.provider) {
+            if expected != m.effective_base_url {
+                violations.push(SourceViolation::NonProductionBaseUrl {
+                    expected: expected.clone(),
+                    actual: m.effective_base_url.to_string(),
+                });
+            }
+        }
+
+        if let Some(allowed) = self.production_environments.get(m.provider) {
+            if !allowed.iter().any(|a| a == m.provider_environment) {
+                violations.push(SourceViolation::NonProductionEnvironment {
+                    allowed: allowed.clone(),
+                    actual: m.provider_environment.to_string(),
+                });
+            }
+        }
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEERS: &[Vec<u8>] = &[];
+
+    fn teller_prod() -> ManifestFields<'static> {
+        ManifestFields {
+            schema_version: 2,
+            provider: "teller",
+            build_profile: "release",
+            effective_base_url: "https://api.teller.io",
+            provider_environment: "production",
+            bank_identifier_scheme: "aba",
+            credential_id: "app_123",
+            sealing_key_is_zero: false,
+            peer_measurements: PEERS,
+        }
+    }
+
+    fn mock() -> ManifestFields<'static> {
+        ManifestFields {
+            schema_version: 2,
+            provider: "mock",
+            build_profile: "release",
+            effective_base_url: "",
+            provider_environment: "mock",
+            bank_identifier_scheme: "dbc",
+            credential_id: "",
+            sealing_key_is_zero: true,
+            peer_measurements: PEERS,
+        }
+    }
+
+    #[test]
+    fn test_canonical_bytes_match_prover_crate() {
+        use bdp_sync_prover::manifest::{BuildProfile, RuntimeManifest};
+
+        let theirs = RuntimeManifest {
+            provider: "teller".into(),
+            build_profile: BuildProfile::Release,
+            effective_base_url: "https://api.teller.io".into(),
+            provider_environment: "production".into(),
+            bank_identifier_scheme: "aba".into(),
+            credential_id: "app_123".into(),
+            sealing_key_is_zero: false,
+            peer_measurements: Vec::new(),
+        };
+        assert_eq!(teller_prod().canonical_bytes(), theirs.canonical_bytes());
+        assert_eq!(teller_prod().digest(), theirs.digest());
+        assert_eq!(
+            MANIFEST_SCHEMA_VERSION,
+            bdp_sync_prover::MANIFEST_SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn test_verify_manifest_digest() {
+        let m = teller_prod();
+        assert_eq!(manifest_digest(&m), Ok(m.digest()));
+        assert!(verify_manifest_digest(&m, &m.digest()).is_ok());
+
+        let tampered = ManifestFields {
+            provider_environment: "sandbox",
+            ..m.clone()
+        };
+        assert!(matches!(
+            verify_manifest_digest(&tampered, &m.digest()),
+            Err(ManifestVerificationError::DigestMismatch { .. })
+        ));
+
+        let future = ManifestFields {
+            schema_version: 3,
+            ..m.clone()
+        };
+        assert!(matches!(
+            verify_manifest_digest(&future, &future.digest()),
+            Err(ManifestVerificationError::UnsupportedSchema { version: 3 })
+        ));
+    }
+
+    #[test]
+    fn test_production_policy_accepts_release_production_teller() {
+        assert_eq!(SourcePolicy::production().evaluate(&teller_prod()), Ok(()));
+    }
+
+    #[test]
+    fn test_production_policy_rejects_mock_for_every_reason_it_has() {
+        let violations = SourcePolicy::production()
+            .evaluate(&mock())
+            .expect_err("mock must fail");
+        assert!(violations.contains(&SourceViolation::MockProvider));
+        assert!(violations.contains(&SourceViolation::ZeroSealingKey));
+        assert!(!violations
+            .iter()
+            .any(|v| matches!(v, SourceViolation::UnknownProvider(_))));
+    }
+
+    #[test]
+    fn test_production_policy_rejects_each_sandbox_tell() {
+        let policy = SourcePolicy::production();
+
+        let devmode = ManifestFields {
+            build_profile: "devmode",
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&devmode),
+            Err(vec![SourceViolation::DevmodeBuild])
+        );
+
+        let sandbox_url = ManifestFields {
+            effective_base_url: "https://sandbox.teller.io",
+            ..teller_prod()
+        };
+        assert!(matches!(
+            policy.evaluate(&sandbox_url).unwrap_err()[..],
+            [SourceViolation::NonProductionBaseUrl { .. }]
+        ));
+
+        let sandbox_env = ManifestFields {
+            provider_environment: "sandbox",
+            ..teller_prod()
+        };
+        assert!(matches!(
+            policy.evaluate(&sandbox_env).unwrap_err()[..],
+            [SourceViolation::NonProductionEnvironment { .. }]
+        ));
+
+        let zero_key = ManifestFields {
+            sealing_key_is_zero: true,
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&zero_key),
+            Err(vec![SourceViolation::ZeroSealingKey])
+        );
+
+        let unknown = ManifestFields {
+            provider: "acme",
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&unknown),
+            Err(vec![SourceViolation::UnknownProvider("acme".into())])
+        );
+    }
+
+    #[test]
+    fn test_production_policy_yapily_requires_checksum_fix_off() {
+        let policy = SourcePolicy::production();
+        let yapily = ManifestFields {
+            provider: "yapily",
+            effective_base_url: "https://api.yapily.com",
+            provider_environment: "fix_sandbox_iban_checksums=false",
+            bank_identifier_scheme: "bic",
+            credential_id: "deadbeef",
+            ..teller_prod()
+        };
+        assert_eq!(policy.evaluate(&yapily), Ok(()));
+        let sandbox = ManifestFields {
+            provider_environment: "fix_sandbox_iban_checksums=true",
+            ..yapily
+        };
+        assert!(policy.evaluate(&sandbox).is_err());
+    }
+
+    #[test]
+    fn test_production_policy_plaid_is_judged_by_base_url() {
+        let policy = SourcePolicy::production();
+        let plaid = ManifestFields {
+            provider: "plaid",
+            effective_base_url: "https://production.plaid.com",
+            provider_environment: "US",
+            credential_id: "client-id",
+            ..teller_prod()
+        };
+        assert_eq!(policy.evaluate(&plaid), Ok(()));
+        let sandbox = ManifestFields {
+            effective_base_url: "https://sandbox.plaid.com",
+            ..plaid
+        };
+        assert!(policy.evaluate(&sandbox).is_err());
+    }
+
+    #[test]
+    fn test_permissive_policy_accepts_mock() {
+        assert_eq!(SourcePolicy::permissive().evaluate(&mock()), Ok(()));
+    }
+}

@@ -668,7 +668,21 @@ async fn run_server<CS, SS, SSS>(
     );
 
     // 5. Wrap with TEE attestation + per-change signing (RFC-0004)
-    let enclave = Arc::new(LocalEnclave::new(config.sealing_key));
+    // The runtime manifest discloses the data source (RFC-0008 §4.5); the
+    // enclave binds its digest into the boot identity report. Refuses the
+    // all-zero key unless `tee.allow_insecure_sealing_key` is set.
+    let runtime_manifest = RuntimeManifest {
+        provider: "myprovider".to_string(),
+        build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
+        effective_base_url: config.effective_base_url().to_string(),
+        provider_environment: config.environment.clone(),
+        bank_identifier_scheme: config.bank_identifier_scheme.to_string(),
+        credential_id: config.public_client_id.clone(), // never a secret
+        sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+        peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
+    };
+    // `tee.platform` picks the software enclave or the AMD SEV-SNP profile.
+    let enclave = Arc::new(build_enclave(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
         TransactionSyncProver::new(fingerprint_pipeline, enclave)
     );
@@ -727,7 +741,20 @@ async fn run_server<CS, SSS>(
         )
     );
 
-    let enclave = Arc::new(LocalEnclave::new(config.sealing_key));
+    // The runtime manifest discloses the data source (RFC-0008 §4.5); the
+    // enclave binds its digest into the boot identity report. Refuses the
+    // all-zero key unless `tee.allow_insecure_sealing_key` is set.
+    let runtime_manifest = RuntimeManifest {
+        provider: "myprovider".to_string(),
+        build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
+        effective_base_url: config.effective_base_url().to_string(),
+        provider_environment: config.environment.clone(),
+        bank_identifier_scheme: config.bank_identifier_scheme.to_string(),
+        credential_id: config.public_client_id.clone(), // never a secret
+        sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+        peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
+    };
+    let enclave = Arc::new(LocalEnclave::from_config(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
         TransactionSyncProver::new(fingerprint_pipeline, enclave)
     );

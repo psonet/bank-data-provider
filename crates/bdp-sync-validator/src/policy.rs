@@ -1,0 +1,288 @@
+//! Attestation policy engine (design §4.3, RFC-0008 Stage 4).
+//!
+//! The checks a verifier applies to the platform-neutral fields of an
+//! attestation report, identically for every hardware profile:
+//!
+//! - `measurement` ∈ the accepted set (the anchored `SK_policy` list);
+//! - guest policy bits: debugging and migration disabled, SMT per policy;
+//! - every named TCB component ≥ its floor.
+//!
+//! The engine is deliberately dumb about platforms: it takes the abstract
+//! facts a profile-specific verifier extracted (and, for SNP, verified the
+//! signature chain of) and says yes or no with a reason per rule.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+// ── ReportFacts ──────────────────────────────────────────────────────────
+
+/// Guest launch policy flags as the report states them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyBits {
+    /// Debugging of the guest is permitted.
+    pub debug_enabled: bool,
+    /// Migration by a migration agent is permitted.
+    pub migration_enabled: bool,
+    /// Simultaneous multithreading is permitted.
+    pub smt_enabled: bool,
+}
+
+/// The platform-neutral facts of a report the policy judges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportFacts<'a> {
+    /// Launch measurement (32 bytes for Local, 48 for SEV-SNP).
+    pub measurement: &'a [u8],
+    /// Named TCB components with their security version numbers.
+    pub platform_tcb: &'a [(String, u32)],
+    /// Guest policy flags.
+    pub policy_bits: PolicyBits,
+}
+
+// ── PolicyViolation ──────────────────────────────────────────────────────
+
+/// One reason a report fails an [`AttestationPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyViolation {
+    /// The measurement is not in the accepted set.
+    UnknownMeasurement { actual: Vec<u8> },
+    /// Debugging is enabled on the guest.
+    DebugEnabled,
+    /// Migration is enabled on the guest.
+    MigrationEnabled,
+    /// SMT is enabled but the policy forbids it.
+    SmtEnabled,
+    /// A TCB component is below its floor.
+    TcbBelowFloor {
+        component: String,
+        floor: u32,
+        actual: u32,
+    },
+    /// The report does not carry a TCB component the policy has a floor for.
+    TcbComponentMissing { component: String },
+}
+
+impl fmt::Display for PolicyViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownMeasurement { actual } => {
+                write!(
+                    f,
+                    "measurement {} is not in the accepted set",
+                    hex::encode(actual)
+                )
+            }
+            Self::DebugEnabled => f.write_str("guest policy permits debugging"),
+            Self::MigrationEnabled => f.write_str("guest policy permits migration"),
+            Self::SmtEnabled => f.write_str("guest policy permits SMT"),
+            Self::TcbBelowFloor {
+                component,
+                floor,
+                actual,
+            } => write!(
+                f,
+                "TCB component '{component}' is {actual}, floor is {floor}"
+            ),
+            Self::TcbComponentMissing { component } => {
+                write!(f, "report has no TCB component '{component}'")
+            }
+        }
+    }
+}
+
+// ── AttestationPolicy ────────────────────────────────────────────────────
+
+/// What a verifier requires of an attestation report (design §4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttestationPolicy {
+    /// Accepted launch measurements. Empty means "any" — development only.
+    pub accepted_measurements: Vec<Vec<u8>>,
+    /// Minimum security version per named TCB component.
+    pub tcb_floor: BTreeMap<String, u32>,
+    /// Reject reports whose guest policy permits debugging.
+    pub require_debug_disabled: bool,
+    /// Reject reports whose guest policy permits migration.
+    pub require_migration_disabled: bool,
+    /// Reject reports whose guest policy permits SMT.
+    pub require_smt_disabled: bool,
+}
+
+impl AttestationPolicy {
+    /// Accept any measurement and any policy bits: development only.
+    pub fn permissive() -> Self {
+        Self {
+            accepted_measurements: Vec::new(),
+            tcb_floor: BTreeMap::new(),
+            require_debug_disabled: false,
+            require_migration_disabled: false,
+            require_smt_disabled: false,
+        }
+    }
+
+    /// The design's production baseline: named measurements only, debugging
+    /// and migration disabled, SMT left to the caller, given TCB floors.
+    pub fn production(
+        accepted_measurements: Vec<Vec<u8>>,
+        tcb_floor: BTreeMap<String, u32>,
+    ) -> Self {
+        Self {
+            accepted_measurements,
+            tcb_floor,
+            require_debug_disabled: true,
+            require_migration_disabled: true,
+            require_smt_disabled: false,
+        }
+    }
+
+    /// Evaluate the policy; `Ok` means every rule passed.
+    pub fn evaluate(&self, facts: &ReportFacts<'_>) -> Result<(), Vec<PolicyViolation>> {
+        let mut violations = Vec::new();
+
+        if !self.accepted_measurements.is_empty()
+            && !self
+                .accepted_measurements
+                .iter()
+                .any(|m| m.as_slice() == facts.measurement)
+        {
+            violations.push(PolicyViolation::UnknownMeasurement {
+                actual: facts.measurement.to_vec(),
+            });
+        }
+
+        if self.require_debug_disabled && facts.policy_bits.debug_enabled {
+            violations.push(PolicyViolation::DebugEnabled);
+        }
+        if self.require_migration_disabled && facts.policy_bits.migration_enabled {
+            violations.push(PolicyViolation::MigrationEnabled);
+        }
+        if self.require_smt_disabled && facts.policy_bits.smt_enabled {
+            violations.push(PolicyViolation::SmtEnabled);
+        }
+
+        for (component, floor) in &self.tcb_floor {
+            match facts
+                .platform_tcb
+                .iter()
+                .find(|(name, _)| name == component)
+            {
+                Some((_, actual)) if actual >= floor => {}
+                Some((_, actual)) => violations.push(PolicyViolation::TcbBelowFloor {
+                    component: component.clone(),
+                    floor: *floor,
+                    actual: *actual,
+                }),
+                None => violations.push(PolicyViolation::TcbComponentMissing {
+                    component: component.clone(),
+                }),
+            }
+        }
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tcb() -> Vec<(String, u32)> {
+        vec![
+            ("bootloader".into(), 3),
+            ("tee".into(), 0),
+            ("snp".into(), 21),
+            ("microcode".into(), 209),
+        ]
+    }
+
+    fn facts<'a>(tcb: &'a [(String, u32)], measurement: &'a [u8]) -> ReportFacts<'a> {
+        ReportFacts {
+            measurement,
+            platform_tcb: tcb,
+            policy_bits: PolicyBits {
+                debug_enabled: false,
+                migration_enabled: false,
+                smt_enabled: true,
+            },
+        }
+    }
+
+    fn production() -> AttestationPolicy {
+        let mut floor = BTreeMap::new();
+        floor.insert("snp".to_string(), 20);
+        floor.insert("microcode".to_string(), 200);
+        AttestationPolicy::production(vec![vec![0x4D; 48]], floor)
+    }
+
+    #[test]
+    fn test_production_accepts_conforming_report() {
+        let tcb = tcb();
+        assert_eq!(production().evaluate(&facts(&tcb, &[0x4D; 48])), Ok(()));
+    }
+
+    #[test]
+    fn test_each_rule_fails_distinctly() {
+        let tcb = tcb();
+        let policy = production();
+
+        assert_eq!(
+            policy.evaluate(&facts(&tcb, &[0x00; 48])),
+            Err(vec![PolicyViolation::UnknownMeasurement {
+                actual: vec![0x00; 48]
+            }])
+        );
+
+        let mut debug = facts(&tcb, &[0x4D; 48]);
+        debug.policy_bits.debug_enabled = true;
+        assert_eq!(
+            policy.evaluate(&debug),
+            Err(vec![PolicyViolation::DebugEnabled])
+        );
+
+        let mut migrate = facts(&tcb, &[0x4D; 48]);
+        migrate.policy_bits.migration_enabled = true;
+        assert_eq!(
+            policy.evaluate(&migrate),
+            Err(vec![PolicyViolation::MigrationEnabled])
+        );
+
+        let old = vec![
+            ("bootloader".to_string(), 3),
+            ("snp".to_string(), 19),
+            ("microcode".to_string(), 209),
+        ];
+        assert_eq!(
+            policy.evaluate(&facts(&old, &[0x4D; 48])),
+            Err(vec![PolicyViolation::TcbBelowFloor {
+                component: "snp".into(),
+                floor: 20,
+                actual: 19
+            }])
+        );
+
+        let missing = vec![("snp".to_string(), 21)];
+        assert_eq!(
+            policy.evaluate(&facts(&missing, &[0x4D; 48])),
+            Err(vec![PolicyViolation::TcbComponentMissing {
+                component: "microcode".into()
+            }])
+        );
+
+        let mut smt_policy = policy.clone();
+        smt_policy.require_smt_disabled = true;
+        assert_eq!(
+            smt_policy.evaluate(&facts(&tcb, &[0x4D; 48])),
+            Err(vec![PolicyViolation::SmtEnabled])
+        );
+    }
+
+    #[test]
+    fn test_permissive_accepts_debug_report_with_unknown_measurement() {
+        let tcb = tcb();
+        let mut f = facts(&tcb, &[0x00; 32]);
+        f.policy_bits.debug_enabled = true;
+        assert_eq!(AttestationPolicy::permissive().evaluate(&f), Ok(()));
+    }
+}

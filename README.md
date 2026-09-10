@@ -248,7 +248,8 @@ ListTransactions(consent_id, account_id, start_timestamp, end_timestamp)
       TransactionChange { change_type: MODIFIED, transaction: {...}, prev_proof, curr_proof, signature }
       ...
       SyncCommitment { next_cursor, commitment_root, prev_commitment_root,
-                        transaction_count, attestation, enclave_public_key, sync_timestamp }
+                        transaction_count, attestation, enclave_public_key, sync_timestamp,
+                        commitment_signature, runtime_manifest, deployment_registration }
 ```
 
 For subsequent syncs, the client passes `next_cursor` instead of
@@ -270,13 +271,19 @@ ListTransactions(consent_id, account_id, cursor: "abc123", end_timestamp)
 Each `TransactionChange` is independently verifiable. The client can:
 
 1. **Verify Ed25519 signatures** -- each change carries an Ed25519
-   signature from the enclave. Verify it against the `enclave_public_key`
-   from the `SyncCommitment` to confirm the change was produced by the
-   attested enclave.
-2. **Verify TEE attestation** -- the `SyncCommitment` includes a TEE
-   attestation report that binds the `commitment_root` and
-   `enclave_public_key` to the enclave's measurement (binary hash).
-   The signature chain links back to the hardware vendor's CA.
+   signature from the enclave, bound to the consent and account it was
+   served for. Verify it against the `enclave_public_key` from the
+   `SyncCommitment` to confirm the change was produced by the attested
+   enclave for this session. The `SyncCommitment` itself carries a
+   `commitment_signature` over the roots, cursor, count and timestamp.
+2. **Verify TEE attestation** -- the `SyncCommitment` includes the
+   enclave's boot attestation report, which binds `enclave_public_key`
+   and the digest of `runtime_manifest` to the enclave's measurement
+   (binary hash), both read from the verified report itself. The signature chain links back to the
+   hardware vendor's CA (RFC-0008). The `runtime_manifest` discloses the
+   data source (provider, build profile, upstream host, environment,
+   credential identity); recompute its digest and apply a source policy
+   to tell production from sandbox or mock.
 3. **Verify each change against the commitment root** -- use the
    `prev_proof` and `curr_proof` with the `commitment_root` from the
    final `SyncCommitment` message.
@@ -390,6 +397,7 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs, Ed25519 change signatures, TEE attestation reports (Rust + C FFI) |
 | [`bdp-sync-prover`](crates/bdp-sync-prover/) | TEE attestation pipeline stage: per-change Ed25519 signing, attestation generation, enclave abstraction trait, verification registry (RFC-0004) |
 | [`bdp-sync-prover-local`](crates/bdp-sync-prover-local/) | Local/development `EnclaveOperations` implementation using HKDF-derived Ed25519 keys and COSE_Sign1 attestation format |
+| [`bdp-sync-prover-snp`](crates/bdp-sync-prover-snp/) | AMD SEV-SNP `EnclaveOperations` profile: in-guest Ed25519 key, one extended attestation report per boot from `/dev/sev-guest`, VCEK→ASK→ARK chain carried to verifiers (RFC-0008) |
 
 ### Persistence Crates
 
@@ -501,6 +509,7 @@ details.
 | [Docker Build Guide](docs/docker-build.md) | Building and running BDP servers as Docker images |
 | [New Provider Guide](docs/new-provider-guide.md) | Step-by-step guide for adding a new bank aggregator integration |
 | [Data Flow & Classification](docs/data-flow-and-classification.md) | Data at rest, data in transit, and compliance classification |
+| [TEE Operations Guide](docs/tee-operations.md) | Starting local and SEV-SNP enclaves, scaling a deployment in and out, attester registration, verifying enclave signatures, and what the store does and does not protect |
 
 ## RFCs
 
@@ -512,6 +521,8 @@ Design documents for the protocol and trust model:
 | [RFC-0002: Delta Sync](docs/rfc/0002-delta-sync-response.md) | Implemented | Cursor-based delta sync with content-hash snapshots. Streams Added/Modified/Removed changes instead of full transaction lists. No PII/PFI persisted -- only opaque SHA-256 hashes stored between syncs. Note: some code examples in the RFC predate RFC-0003 (commitment proofs) and RFC-0005 (orderable cursor). |
 | [RFC-0003: Tree Commitment](docs/rfc/0003-tree-commitment.md) | Implemented | Verkle tree commitment for sync integrity. Each change carries pre/post KZG proofs; the stream ends with a `SyncCommitment` containing the tree root. Uses KZG polynomial commitments over BLS12-381. |
 | [RFC-0004: TEE RA-TLS](docs/rfc/0004-tee-ra-tls-attestation.md) | Partially Implemented | Trusted Execution Environment attestation via RA-TLS. Proves code integrity (attested binary measurement) and data provenance (TLS terminated inside enclave with certificate pinning), closing the trust chain from bank API to verifier. Implemented: attestation types, `EnclaveOperations` trait, `LocalEnclave`, per-change Ed25519 signing, `TransactionSyncProver` pipeline stage, `EnclaveVerifierRegistry` for multi-enclave verification, proto wire format, client-side verification library (`bdp-sync-validator`). Not yet implemented: sealed KV storage, certificate pinning, production TEE backends (TDX, Nitro). |
+| [RFC-0008: TEE Attestation Plane](docs/rfc/0008-tee-attestation-plane.md) | Implemented | Enclave identity hygiene, one IDENTITY report per boot, domain-separated and session-bound signatures, attested runtime manifest, AMD SEV-SNP profile with verifier policy engine, attester certification of the enclave key. Five stacked stages. |
+| [RFC-0009: Stable Enclave Identity](docs/rfc/0009-stable-enclave-identity.md) | In Progress | Keeps the SEV-SNP enclave key across restarts and shares it across instances: sealed identity cache under `SNP_GET_DERIVED_KEY`, RA-TLS between instances, key distribution to attested joiners with the peer allow-list disclosed in the runtime manifest. |
 | [RFC-0005: Orderable Cursor](docs/rfc/0005-orderable-cursor.md) | Draft (Partially Implemented) | Replaces opaque `type Cursor = String` with a structured cursor whose serialized form is lexicographically ordered by sync time (big-endian timestamp + sequence). Enables range-scanned GC for snapshot and commitment stores, `load_latest` for tree state, and domain-level HMAC integrity. Already implemented: cursor-keyed storage in `SyncCommitmentStore` and `SnapshotStore`, `NO_CURSOR` sentinel, TTL-based retention. Pending: structured `Cursor` type with big-endian encoding, `load_latest` / `gc` store methods, domain-level HMAC. |
 
 ### Consent Extension

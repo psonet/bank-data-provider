@@ -409,59 +409,10 @@ impl Default for CommitmentConfig {
 
 // ── TEE config ────────────────────────────────────────────────────────
 
-/// Configuration for the TEE (Trusted Execution Environment).
-///
-/// The local enclave derives all cryptographic keys deterministically
-/// from the sealing key via HKDF-SHA256 (see RFC-0004):
-///
-/// - **Ed25519 signing key** — per-change signatures.
-/// - **P-384 attestation key** — COSE_Sign1 attestation document signing.
-///
-/// The same sealing key always produces the same enclave identity.
-///
-/// # HOCON
-///
-/// ```hocon
-/// tee {
-///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
-/// }
-/// ```
-#[derive(Debug, Clone, Deserialize)]
-pub struct TeeConfig {
-    /// 32-byte sealing key in hexadecimal (64 hex characters).
-    ///
-    /// All enclave keys are derived deterministically from this key.
-    /// Default: all zeros (development only — **must** be overridden
-    /// in production with cryptographically random key material).
-    #[serde(default = "default_sealing_key")]
-    pub sealing_key: String,
-}
-
-impl Default for TeeConfig {
-    fn default() -> Self {
-        Self {
-            sealing_key: default_sealing_key(),
-        }
-    }
-}
-
-impl TeeConfig {
-    /// Parse the hex-encoded sealing key into a 32-byte array.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key is not valid hex or not exactly 32 bytes.
-    pub fn parse_sealing_key(&self) -> [u8; 32] {
-        let bytes = hex::decode(&self.sealing_key)
-            .unwrap_or_else(|e| panic!("invalid tee.sealing_key hex: {e}"));
-        bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!(
-                "tee.sealing_key must be exactly 32 bytes (64 hex chars), got {} bytes",
-                v.len()
-            )
-        })
-    }
-}
+// The `tee { ... }` section is shared by every provider, and the sealing-key
+// policy (the all-zero key is refused unless explicitly allowed) lives with
+// the local enclave. See `bdp_sync_prover_local::TeeConfig`.
+pub use bdp_sync_prover_local::TeeConfig;
 
 fn default_consent_address() -> String {
     "[::1]:8081".to_string()
@@ -553,10 +504,6 @@ fn default_initial_future_days() -> u32 {
 
 fn default_commitment_retention_days() -> u32 {
     21
-}
-
-fn default_sealing_key() -> String {
-    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
 }
 
 #[cfg(test)]

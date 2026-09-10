@@ -5,9 +5,13 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-# Workspace crates — gRPC client and verification
+# Workspace crates — gRPC client, verification, attester key handling
 bdp-grpc.workspace = true
 bdp-sync-validator.workspace = true
+bdp-sync-prover.workspace = true
+
+# `cli tee measure`: the SEV-SNP launch-digest calculator
+sev.workspace = true
 
 # gRPC transport (Volo framework)
 pilota.workspace = true

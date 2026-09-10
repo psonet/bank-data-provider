@@ -33,8 +33,8 @@ pub enum EnclaveVerificationError {
         accepted = .accepted.iter().map(hex::encode).collect::<Vec<_>>(),
     )]
     MeasurementMismatch {
-        accepted: Vec<[u8; 32]>,
-        actual: [u8; 32],
+        accepted: Vec<Vec<u8>>,
+        actual: Vec<u8>,
     },
 
     /// The report_data field does not pass integrity checks.
@@ -53,8 +53,8 @@ pub enum EnclaveVerificationError {
 pub struct AcceptedMeasurement {
     /// Semantic version of the enclave (e.g. `"0.1.0"`).
     pub version: String,
-    /// Expected SHA-256 measurement for this version.
-    pub measurement: [u8; 32],
+    /// Expected launch measurement for this version.
+    pub measurement: Vec<u8>,
 }
 
 // ── EnclaveVerificationPolicy ────────────────────────────────────────────
@@ -77,17 +77,17 @@ pub struct EnclaveVerificationPolicy {
 
 impl EnclaveVerificationPolicy {
     /// Check whether the given measurement is in the accepted set.
-    pub fn accepts_measurement(&self, measurement: &[u8; 32]) -> bool {
+    pub fn accepts_measurement(&self, measurement: &[u8]) -> bool {
         self.accepted_measurements
             .iter()
-            .any(|am| &am.measurement == measurement)
+            .any(|am| am.measurement.as_slice() == measurement)
     }
 
     /// Return all accepted measurement hashes.
-    pub fn accepted_measurement_values(&self) -> Vec<[u8; 32]> {
+    pub fn accepted_measurement_values(&self) -> Vec<Vec<u8>> {
         self.accepted_measurements
             .iter()
-            .map(|am| am.measurement)
+            .map(|am| am.measurement.clone())
             .collect()
     }
 }
@@ -220,7 +220,7 @@ impl Default for EnclaveVerifierRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attestation::EnclaveType;
+    use crate::attestation::{EnclaveType, PolicyFlags};
 
     /// Stub verifier that always succeeds.
     struct AcceptAllVerifier;
@@ -251,7 +251,7 @@ mod tests {
             } else {
                 Err(EnclaveVerificationError::MeasurementMismatch {
                     accepted: self.policy.accepted_measurement_values(),
-                    actual: report.measurement,
+                    actual: report.measurement.clone(),
                 })
             }
         }
@@ -265,8 +265,11 @@ mod tests {
                 version: version.to_string(),
             },
             report: vec![],
-            measurement: [0xAA; 32],
+            measurement: vec![0xAA; 32],
+            platform_tcb: vec![],
+            policy_bits: PolicyFlags::LOCAL_DEVELOPMENT,
             report_data: [0u8; 64],
+            cert_chain: vec![],
         }
     }
 
@@ -337,11 +340,11 @@ mod tests {
             accepted_measurements: vec![
                 AcceptedMeasurement {
                     version: "0.1.0".into(),
-                    measurement: [0xAA; 32],
+                    measurement: vec![0xAA; 32],
                 },
                 AcceptedMeasurement {
                     version: "0.2.0".into(),
-                    measurement: [0xBB; 32],
+                    measurement: vec![0xBB; 32],
                 },
             ],
         };
@@ -359,10 +362,10 @@ mod tests {
 
         // Unknown measurement
         let mut report_bad = make_report(TeePlatform::Local, "test", "0.3.0");
-        report_bad.measurement = [0xCC; 32];
+        report_bad.measurement = vec![0xCC; 32];
         match registry.verify(&report_bad) {
             Err(EnclaveVerificationError::MeasurementMismatch { actual, .. }) => {
-                assert_eq!(actual, [0xCC; 32]);
+                assert_eq!(actual, vec![0xCC; 32]);
             }
             other => panic!("expected MeasurementMismatch, got {other:?}"),
         }

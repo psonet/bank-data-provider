@@ -7,6 +7,17 @@ license = "GPL-3.0-only OR MIT"
 [lib]
 crate-type = ["lib", "cdylib"]
 
+[features]
+default = []
+# The C ABI (`bdp_verify_*`, `#[no_mangle]`) for the cdylib. Off by default so
+# the crate can appear more than once in a Rust dependency graph (as it does
+# in its own tests) without duplicate symbols.
+ffi = []
+# A generated AMD-shaped PKI (RSA-PSS ARK/ASK, ECDSA-P384 VCEK) and report
+# signing helpers, for tests of this crate and of crates that verify SNP
+# evidence (RFC-0009 RA-TLS). Never enable in production builds.
+test-util = ["dep:x509-cert", "dep:rsa", "dep:rand_core"]
+
 [dependencies]
 # Workspace crates — commitment tree traits and verkle implementation
 bdp-sync-commitment.workspace = true
@@ -19,14 +30,29 @@ ark-bls12-381.workspace = true
 # Cryptography — Ed25519 signature verification
 ed25519-dalek.workspace = true
 
-# Cryptography — P-384 ECDSA (Local TEE attestation verification)
-p384.workspace = true
+# Cryptography — P-384 ECDSA (Local TEE attestation verification; pkcs8 for
+# the test PKI's VCEK subject key)
+p384 = { workspace = true, features = ["pkcs8"] }
 
-# Cryptography — hashing
+# Test PKI (feature `test-util` only)
+x509-cert = { version = "0.2", features = ["builder"], optional = true }
+rsa = { version = "0.9", features = ["sha2"], optional = true }
+rand_core = { workspace = true, optional = true }
+
+# Cryptography — secp256k1 recoverable ECDSA, for recovering the attester
+# address from a deployment registration signature (RFC-0008)
+k256.workspace = true
+
+# Cryptography — hashing (SHA-2 for the payload digests, Keccak-256 for the
+# attester address derivation)
 sha2.workspace = true
+sha3.workspace = true
 
 # CBOR decoding (COSE_Sign1 attestation documents)
 ciborium.workspace = true
+
+# AMD SEV-SNP report parsing and certificate chain verification
+sev.workspace = true
 
 # Serialization
 hex.workspace = true
@@ -35,6 +61,10 @@ hex.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The test PKI's dependencies, so `cargo test` gets them without the feature
+x509-cert = { version = "0.2", features = ["builder"] }
+rsa = { version = "0.9", features = ["sha2"] }
+rand_core.workspace = true
 bdp-sync-prover-local.workspace = true
 bdp-sync-prover.workspace = true
 bdp-integration.workspace = true

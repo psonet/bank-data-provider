@@ -1,14 +1,18 @@
-//! TEE attestation types (RFC-0004).
+//! TEE attestation types (RFC-0004, RFC-0008).
 //!
 //! Domain-level attestation types used throughout the prover pipeline.
-//! These are independent of any specific TEE platform — the platform-
-//! specific encoding (e.g. Nitro COSE_Sign1) lives in the raw `report`
-//! bytes.
+//! [`AttestationReport`] is the **abstract attestation contract** of the
+//! design (§4.0): a platform-neutral view that every hardware profile maps
+//! its native report onto, so verifiers check one shape. The raw
+//! platform-specific document travels in `report`.
 
 use std::fmt::Debug;
 
 use bdp_sync_commitment::BatchCommitment;
 use chrono::{DateTime, Utc};
+
+use crate::manifest::RuntimeManifest;
+use crate::registration::DeploymentRegistration;
 
 // ── TeePlatform ──────────────────────────────────────────────────────────
 
@@ -55,14 +59,57 @@ impl std::fmt::Display for EnclaveType {
     }
 }
 
+// ── TcbComponent ─────────────────────────────────────────────────────────
+
+/// One versioned component of the platform's trusted computing base.
+///
+/// Profile-neutral: SEV-SNP reports `bootloader`, `tee`, `snp`, `microcode`;
+/// TDX would report its module and SEAM SVNs. Verifier policies set a
+/// floor per named component (design §4.3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TcbComponent {
+    /// Component name, e.g. `"microcode"`.
+    pub name: String,
+    /// Security version number of the component.
+    pub version: u32,
+}
+
+// ── PolicyFlags ──────────────────────────────────────────────────────────
+
+/// Guest policy bits a verifier must check (design §4.3).
+///
+/// Each flag states what the launch policy **permits**; a production
+/// verifier requires `debug_enabled == false` and
+/// `migration_enabled == false`, and decides `smt_enabled` per policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PolicyFlags {
+    /// Debugging of the guest is permitted (`DEBUG` on SNP).
+    pub debug_enabled: bool,
+    /// Migration by a migration agent is permitted (`MIGRATE_MA` on SNP).
+    pub migration_enabled: bool,
+    /// Simultaneous multithreading is permitted (`SMT` on SNP).
+    pub smt_enabled: bool,
+}
+
+impl PolicyFlags {
+    /// The honest flags of a software-only enclave: everything permitted,
+    /// because nothing is enforced.
+    pub const LOCAL_DEVELOPMENT: Self = Self {
+        debug_enabled: true,
+        migration_enabled: true,
+        smt_enabled: true,
+    };
+}
+
 // ── AttestationReport ────────────────────────────────────────────────────
 
-/// Hardware-backed attestation report (or local simulation thereof).
+/// The abstract attestation contract (design §4.0), one report per boot.
 ///
 /// The `report` field contains the raw platform-specific attestation
-/// document.  For AWS Nitro this is a CBOR-encoded COSE_Sign1 structure.
-/// The remaining fields are convenience extractions.
-#[derive(Debug, Clone)]
+/// document (for the Local profile a CBOR COSE_Sign1; for SEV-SNP the
+/// 1184-byte `ATTESTATION_REPORT`). The remaining fields are the
+/// platform-neutral extractions every verifier checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttestationReport {
     /// Platform that produced this report.
     pub platform: TeePlatform,
@@ -70,33 +117,53 @@ pub struct AttestationReport {
     pub enclave_type: EnclaveType,
     /// Raw platform-specific attestation document.
     pub report: Vec<u8>,
-    /// Binary measurement hash (SHA-256 of the enclave image).
-    pub measurement: [u8; 32],
-    /// Enclave-chosen data bound into the attestation report.
-    ///
-    /// Layout (64 bytes):
-    /// - `[0..32)`  SHA-256(commitment_root)
-    /// - `[32..64)` Ed25519 verifying key
+    /// Hash of the launched code: the 48-byte SNP launch measurement, or
+    /// for the Local profile the 32-byte `SHA-256("{id}-v{version}")`.
+    pub measurement: Vec<u8>,
+    /// Firmware / microcode security versions the report was taken under.
+    pub platform_tcb: Vec<TcbComponent>,
+    /// Guest launch policy flags.
+    pub policy_bits: PolicyFlags,
+    /// The IDENTITY binding of [`crate::identity::identity_report_data`]:
+    /// `SHA-512(DST ‖ 0x01 ‖ enclave_pk ‖ rm_digest)`.
     pub report_data: [u8; 64],
+    /// Certificates rooting the report to the platform vendor, DER
+    /// encoded, leaf first (SNP: VCEK → ASK → ARK). Empty for the Local
+    /// profile.
+    pub cert_chain: Vec<Vec<u8>>,
 }
 
 // ── AttestedBatchCommitment ──────────────────────────────────────────────
 
-/// Batch commitment enriched with TEE attestation (RFC-0004).
+/// Batch commitment enriched with the enclave's identity and signature.
 ///
-/// Wraps the commitment summary from the tree layer and adds the
-/// attestation report, the enclave's Ed25519 public key, and the
-/// sync timestamp.  This is the `Summary` type produced by the
-/// prover pipeline stage.
+/// Wraps the commitment summary from the tree layer and adds the boot
+/// IDENTITY report, the enclave's Ed25519 public key, the manifest digest
+/// that report binds, the sync timestamp, and the SYNC_COMMITMENT
+/// signature over all session-level facts (RFC-0008). This is the
+/// `Summary` type produced by the prover pipeline stage.
 #[derive(Debug, Clone)]
 pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync> {
     /// Inner batch commitment (cursor, roots, transaction count).
     pub batch: BatchCommitment<R>,
-    /// TEE attestation report binding the commitment root and public
-    /// key to the measured binary.
+    /// The boot IDENTITY report binding `enclave_public_key` and
+    /// `rm_digest` to the measured binary. Identical for every sync of a
+    /// boot.
     pub attestation: AttestationReport,
     /// Ed25519 public key of the enclave signing key.
     pub enclave_public_key: [u8; 32],
+    /// The runtime manifest the enclave booted with, disclosed in cleartext
+    /// so a verifier can recompute `rm_digest` and apply a source policy.
+    pub runtime_manifest: RuntimeManifest,
+    /// Digest of the runtime manifest bound in `attestation.report_data`.
+    pub rm_digest: [u8; 32],
     /// Timestamp when the sync session completed.
     pub sync_timestamp: DateTime<Utc>,
+    /// Ed25519 signature under [`crate::identity::SigningTag::SyncCommitment`]
+    /// over the session context and [`crate::identity::CommitmentPayload`].
+    pub commitment_signature: Vec<u8>,
+    /// The attester root's certification of `enclave_public_key`, if this
+    /// deployment is registered (design §2.2). `None` for an unregistered
+    /// deployment; verifiers decide whether that is acceptable.
+    pub deployment_registration: Option<DeploymentRegistration>,
 }

@@ -1,14 +1,26 @@
-//! Sync validation library (RFC-0003, RFC-0004).
+//! Sync validation library (RFC-0003, RFC-0004, RFC-0008).
 //!
-//! Provides standalone verification of the three cryptographic artifacts
+//! Provides standalone verification of the cryptographic artifacts
 //! produced by the sync pipeline:
 //!
 //! - **Commitment proofs** — Verkle tree KZG proofs proving that a key
 //!   maps to a value (or is absent) under a given root.
 //! - **Per-change signatures** — Ed25519 signatures binding each change
-//!   to the enclave's attestation identity.
-//! - **Attestation reports** — TEE attestation documents binding the
-//!   commitment root and Ed25519 public key to the enclave measurement.
+//!   to the enclave identity and to the sync session it was served in.
+//! - **Commitment signatures** — the enclave's signature over the
+//!   session-level facts of the final `SyncCommitment`.
+//! - **Attestation reports** — the enclave's boot IDENTITY report binding
+//!   its Ed25519 public key and runtime-manifest digest to the measurement.
+//! - **Runtime manifests** — the disclosed data-source manifest: digest
+//!   recomputation and a consumer-chosen source policy (production vs
+//!   sandbox/mock).
+//! - **AMD SEV-SNP reports** — VCEK → ASK → ARK chain to a trusted root,
+//!   report signature, identity binding, and the platform-neutral
+//!   attestation policy (measurements, policy bits, TCB floors).
+//! - **Deployment registrations** — the SRA's attester (secp256k1 wallet)
+//!   key certifying the enclave key: the recoverable signature and the
+//!   address it recovers to, coverage of the presented enclave, and
+//!   membership of the attester in the consumer's trusted set.
 //!
 //! The crate is designed for dual use:
 //!
@@ -19,14 +31,39 @@
 #![allow(unsafe_code)] // C FFI boundary (cdylib) requires unsafe + #[no_mangle]
 
 pub mod attestation;
+pub mod domain;
 pub mod error;
+pub mod manifest;
+pub mod policy;
+pub mod registration;
 pub mod signature;
+pub mod snp;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_pki;
 
 // Re-export key public types and functions for convenience.
-pub use attestation::{verify_local_attestation, verify_report_data_binding};
+pub use attestation::{
+    identity_report_data, verify_identity_binding, verify_local_attestation, verify_local_document,
+    LocalAttestationSummary,
+};
 pub use error::{AttestationVerificationError, SignatureVerificationError};
+pub use manifest::{
+    manifest_digest, verify_manifest_digest, ManifestFields, ManifestVerificationError,
+    SourcePolicy, SourceViolation, MANIFEST_SCHEMA_VERSION,
+};
+pub use policy::{AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts};
+pub use registration::{
+    verify_registration, AttesterAddress, RegistrationFields, RegistrationVerificationError,
+    ATTESTER_ADDRESS_LEN, ATTESTER_PUBLIC_KEY_LEN, SIGNATURE_LEN,
+};
 pub use signature::{
-    build_signing_payload, compute_content_hash, compute_id_hash, verify_change_signature,
+    build_change_signing_message, build_commitment_signing_message, build_signing_payload,
+    compute_content_hash, compute_id_hash, verify_change_signature, verify_commitment_signature,
+    ChangeFields, CommitmentFields,
+};
+pub use snp::{
+    summarise_snp_report, verify_snp_attestation, verify_snp_report, SnpReportSummary, SnpRoots,
+    SnpVerificationError,
 };
 
 // ── Commitment proof verification ───────────────────────────────────────
@@ -61,6 +98,12 @@ pub fn verify(
 }
 
 // ── FFI bindings ────────────────────────────────────────────────────────
+//
+// Compiled only with the `ffi` feature, which the C library build enables
+// (`cargo build -p bdp-sync-validator --features ffi`). Without it the
+// crate exports no `#[no_mangle]` symbols, so a Rust dependency graph that
+// links this crate twice (its own tests do, through the local prover and
+// RA-TLS) does not end in duplicate symbols at link time.
 
 /// FFI-compatible proof verification.
 ///
@@ -74,6 +117,7 @@ pub fn verify(
 /// - `proof_ptr` + `proof_len`: contiguous byte slice
 ///
 /// Returns 1 for valid proof, 0 for invalid proof.
+#[cfg(feature = "ffi")]
 #[no_mangle]
 pub unsafe extern "C" fn bdp_verify_proof(
     root_ptr: *const u8,

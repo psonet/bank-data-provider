@@ -1,0 +1,636 @@
+# TEE Operations Guide
+
+How to run, grow, shrink, register and verify a BDP enclave deployment, and
+what the store does and does not protect. This guide describes **what the
+code does today** (RFC-0008 and RFC-0009). Where the design document
+(`tee-state-integrity-design.md`) describes a mechanism that is not built
+yet, the section says so explicitly and gives the operational procedure
+that applies now.
+
+> Deployment-neutral. Each provider runs as its own binary reading its own
+> top-level key from the HOCON config passed with `-c` (`mock`, `yapily`,
+> `plaid`, `teller`); the `tee { ... }` section is identical across them.
+> The CLI is `cargo run -p cli --` (or the built `cli` binary).
+
+## Status at a glance
+
+| Topic | Built today | Design target still open |
+|---|---|---|
+| Enclave profiles | `local` (software, sealing-key derived) and `snp` (AMD SEV-SNP, in-guest key, one hardware report per boot) | TDX / Nitro profiles |
+| Identity | Ed25519 enclave key, bound with the runtime-manifest digest into the boot report; the SRA's secp256k1 attester key certifies it (`DeploymentRegistration`). On SNP the key survives restarts (sealed cache) and is shared across instances (RA-TLS key distribution) | L2 registry with lifecycle (`active` / `revoked`) |
+| Instance-to-instance channel | RA-TLS: mutually attested TLS, each certificate bound by the peer's own hardware report; peers must run the same runtime manifest | Used for anything beyond key distribution (roster ops, OPRF) |
+| Instances of one deployment | `local`: instances sharing a sealing key share one identity. `snp`: one enclave key per deployment, kept across restarts in a sealed cache and handed to attested joiners over RA-TLS (RFC-0009) | Roster and eviction by resharing (design §5.3) |
+| Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment` | Submission to L2 |
+| Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain and registration; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
+| Storage | **Not encrypted by the enclave.** Content hashes and commitment state only for transactions; provider tokens in plaintext | Epoch-keyed AEAD envelopes over the KV store (design §5–6) |
+
+---
+
+## 1. Starting an enclave
+
+An "enclave" is one provider process whose `tee` section selects a
+profile. Startup takes the one IDENTITY report of the boot and refuses to
+serve if the configuration would produce a world-known or uncertified
+identity.
+
+### 1.1 The `tee` section
+
+```hocon
+plaid {                      # or yapily / teller / mock
+  tee {
+    platform = "local"       # "local" | "snp"
+    sealing_key = "4f1c...e9"            # 32 random bytes as 64 hex chars; local only
+    allow_insecure_sealing_key = false   # true only for development
+    # deployment_registration_file = "/etc/bdp/registration.hex"
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `platform` | `local`: software enclave, keys HKDF-derived from `sealing_key`. `snp`: AMD SEV-SNP guest, key generated in the guest, `sealing_key` ignored. |
+| `sealing_key` | Root secret of the local profile. Generate with `openssl rand -hex 32`. The all-zero placeholder in every `default.conf` is **refused at startup** unless the next flag is set. |
+| `allow_insecure_sealing_key` | Accept the all-zero key. Only the mock provider ships with this on. A deployment with it set announces a world-known identity, and the runtime manifest tells every verifier so (`sealing_key_is_zero = true`). |
+| `deployment_registration_file` | Hex file from `cli attester sign` (section 4). If present it must certify **this** enclave's key, measurement and manifest, or startup fails. |
+| `snp { … }` | SEV-SNP only (RFC-0009). `identity_cache_path` keeps the key across restarts; `peers`, `peer_listen_address`, `peer_measurements` share one key across instances; see section 1.3 and the appendix. |
+
+Unknown keys in the section (and in `snp`) fail startup (`deny_unknown_fields`).
+
+### 1.2 Local profile
+
+```sh
+openssl rand -hex 32 > /etc/bdp/sealing.key     # keep out of the image and the repo
+plaid-server -vv -c /etc/bdp/plaid.conf          # tee.sealing_key = contents of the file
+```
+
+What happens at boot:
+
+1. `TeeConfig` parses and validates the key (hex, 32 bytes, not all zeros).
+2. The binary assembles the **runtime manifest**: provider, `release` or
+   `devmode` build, effective upstream URL, environment selector, bank
+   identifier scheme, credential id, `sealing_key_is_zero`. Secrets never
+   enter it (Yapily's `api_key` is bound as a one-way commitment).
+3. `LocalEnclave` derives the Ed25519 signing key and the P-384
+   attestation key, and signs a COSE_Sign1 document whose `user_data` is
+   `SHA-512("bdp-enclave-v1" ‖ 0x01 ‖ enclave_pk ‖ SHA-256(manifest))`.
+4. The **identity request** is logged once:
+
+```text
+INFO Enclave ready — identity request platform=Local enclave_type=bdp-sync-prover-local@0.1.0
+     enclave_public_key=3f9a…  measurement=8c1e…  rm_digest=b02d…  runtime_manifest=RuntimeManifest { … }
+```
+
+Keep these three hex values; the attester signs them in section 4.
+
+5. If `deployment_registration_file` is set it is installed (or startup
+   fails); otherwise a warning says the deployment is unregistered.
+
+The same sealing key always yields the same `enclave_public_key`, so a
+restart keeps the identity and the registration stays valid. Changing the
+sealing key **is** a re-genesis: new identity, new registration needed.
+
+### 1.3 SEV-SNP profile
+
+Requirements: a Linux SEV-SNP guest with `/dev/sev-guest` (kernel
+`sev-guest` module), the process able to open it, and a hypervisor that
+provisions the VCEK certificate table in the extended report (GCP does;
+see "Known gaps"). The binary must be the release build (`devmode` off) so
+the upstream URL is compiled in.
+
+```hocon
+tee {
+  platform = "snp"
+  snp {
+    identity_cache_path   = "/var/lib/bdp/identity.seal"   # keep the key across restarts
+    seal_with_measurement = true
+    peer_listen_address   = "[::]:8443"                     # serve the key to joiners
+    peers                 = ["bdp-a:8443", "bdp-b:8443"]    # ask these when the cache misses
+    peer_measurements     = ["8c1e…"]                       # who may join (own always allowed)
+  }
+}
+```
+
+What happens at boot (RFC-0009 boot order: cache → peers → genesis):
+
+1. **Cache.** If `identity_cache_path` names a blob this guest can unseal,
+   the enclave key is the one from before the restart. The blob is
+   encrypted under a key the AMD Secure Processor derives for this guest
+   (`SNP_GET_DERIVED_KEY`: chip secrets, guest policy, and by default the
+   launch measurement), so another host, another binary, or a tampered
+   file cannot open it; any such failure is logged and boot continues.
+2. **Peers.** Otherwise, if `peers` are configured, the instance issues
+   an RA-TLS certificate bound by its own hardware report and asks each
+   member in turn for the deployment's key. Both sides must prove a
+   measurement in the allow-list and the **same runtime manifest**.
+3. **Genesis.** Otherwise a fresh Ed25519 key is generated **inside the
+   guest** — a new identity that must be registered. The log says so
+   loudly.
+
+Then one `SNP_GET_EXT_REPORT` binds the key and manifest digest
+(section 5), the report and the VCEK → ASK → ARK table are kept for the
+life of the process, the key is sealed to the cache, and, if
+`peer_listen_address` is set, the key-distribution listener starts.
+
+Consequences:
+
+- The identity survives a restart on the same host (cache) and a host
+  replacement or upgrade (peers, if at least one member is up). Only a
+  whole-cohort loss is a re-genesis.
+- `seal_with_measurement = true` means a binary upgrade cannot open the
+  old cache on that host; the peer path covers it. Set it to `false` to
+  let the cache survive upgrades, bound to the guest policy alone.
+- The allow-list `peer_measurements` is part of the runtime manifest
+  (since schema 2), so every verifier sees who this instance would hand
+  the key to — read it as the list plus the instance's own measurement,
+  which is always admitted and never listed; whether a listener runs is
+  not disclosed. Changing it changes `rm_digest` and therefore the
+  registration.
+- A snapshot-restored VM unseals the cache and duplicates the identity;
+  the design (§7.6) requires such an instance to reconcile before
+  serving. Nothing enforces that yet: do not snapshot live SNP guests.
+
+If `platform = "snp"` is set on a host without the device, startup fails
+with `tee.platform = "snp" requires a Linux SEV-SNP guest`.
+
+### 1.4 First check with the CLI
+
+```sh
+cli --addr host:8080 transaction load --consent C --account A --start -7d --end now
+```
+
+The `--- Verification ---` block prints one line per check: per-change
+signatures, manifest and source policy (including the `peer admission`
+list when the instance distributes its key), commitment signature,
+attestation (with the measurement read out of the verified document),
+registration, enclave key. Add `--require-production` to turn the block into a gate
+(exit code 1 on any rejection); against the mock provider that gate fails
+by design (`provider is mock`, `all-zero sealing key`).
+
+---
+
+## 2. Adding a BDP instance to an existing enclave
+
+The design (§5.3) grows a deployment by attested join and key resharing:
+a new CVM proves its measurement over RA-TLS and receives the enclave key
+share from a peer, invisible to the registry. **None of that is built**:
+there is no roster, no DKG, no RA-TLS. What exists is one process, one
+identity.
+
+### 2.1 Local profile: one deployment, many instances
+
+Instances of one deployment **share the sealing key**, so they share one
+`enclave_public_key`, one measurement and — given identical `tee`,
+provider and build configuration — one runtime manifest. One registration
+covers all of them.
+
+Procedure:
+
+1. Copy the sealing key to the new host through your secret store (never
+   through the config repo or the image).
+2. Deploy the **same binary** (same measurement) with a config whose
+   manifest-relevant fields match the existing instances: provider,
+   build, upstream URL, environment (`teller.environment`,
+   `yapily.fix_sandbox_iban_checksums`, `plaid.jurisdiction`), bank
+   identifier scheme, credential id. Bind addresses, store settings,
+   management port and log level are inert and may differ.
+3. Point `deployment_registration_file` at the same registration.
+4. Start it and compare the identity request line with an existing
+   instance: `enclave_public_key`, `measurement` and `rm_digest` must be
+   identical. If `rm_digest` differs, a manifest field differs and the
+   registration will have failed to install; fix the config, do not
+   re-sign.
+
+All instances must share the KV store (they share snapshots and
+commitment state per consent), and the store has no cross-instance
+serialization yet (design OQ-S1): two instances must not sync the same
+consent concurrently. Route by consent, or run one active instance per
+consent set.
+
+### 2.2 SNP profile: join over RA-TLS
+
+Instances of one SNP deployment share **one** enclave key, obtained from a
+member over RA-TLS (RFC-0009). To add an instance:
+
+1. Add the new binary's launch measurement to `peer_measurements` on the
+   existing members (a rolling restart picks it up; during the roll the
+   list names both measurements, design §9.2). Because the allow-list is
+   in the manifest, the members' `rm_digest` changes, so re-sign the
+   registration (section 4.2) for the new digest.
+2. Give the new instance the same manifest-relevant config, the same
+   `peer_measurements`, `peers` pointing at existing members, and its own
+   `identity_cache_path`.
+3. Start it. The log shows `SEV-SNP enclave identity received from a
+   deployment member`; its identity request line carries the **same**
+   `enclave_public_key` as the members and its own measurement and report.
+   The existing registration certifies it if its measurement is in the
+   registration's measurement set; otherwise add the measurement and
+   re-sign.
+
+A joiner whose measurement is not in the allow-list, or whose manifest
+differs, is refused by every member and falls back to a genesis of its
+own: the log says `generating a NEW deployment identity` and the key is
+not the deployment's. Same store caveat as above.
+
+### 2.3 Where a measurement comes from
+
+On SEV-SNP the **measurement is not a hash of the BDP binary**. It is the
+launch digest the AMD Secure Processor computes over the guest's initial
+memory image when the VM starts: with measured direct boot that is the
+OVMF firmware, the kernel, the initrd and the kernel command line, plus the
+vCPU count and model. The same BDP binary in a different image (other
+kernel, other cmdline, more vCPUs) has a different measurement; the same
+image on another host of the same CPU family has the same one. It is
+48 bytes and appears verbatim in the attestation report; verifiers and
+peers read it from there and only from there.
+
+Three ways to obtain the value for `peer_measurements` (and for the
+CLI's `--accept-measurement` and the registration's `--measurement`):
+
+1. **From a running instance.** The identity request log line prints
+   `measurement=<hex>`, and the CLI prints `Measurement:` after verifying
+   a stream. Simplest, but only after the image has booted once, so for a
+   rolling upgrade boot the new image once in isolation (no `peers`, and
+   not yet listed by the members), read the value, then roll.
+2. **Precomputed from the image**, before it ever boots, with
+   `cli tee measure` (a wrapper over the `sev` crate's calculator, the same
+   one behind `sev-snp-measure`). Give it exactly the files and settings
+   the VMM launches with, and it prints the digest the PSP will produce.
+   This is the right way to update members' allow-lists ahead of a
+   rollout and to publish an expected measurement alongside a release
+   (design §9.1 reproducible builds; the CI step that does so is not
+   written yet).
+
+   ```sh
+   # Measured direct boot on QEMU, 4 vCPUs, Milan hosts:
+   cli tee measure \
+     --ovmf /usr/share/OVMF/OVMF.amdsev.fd \
+     --kernel /boot/vmlinuz-6.8.0 --initrd /boot/initrd.img-6.8.0 \
+     --cmdline "console=ttyS0 root=/dev/vda1 ro" \
+     --vcpus 4 --cpu-type EPYC-Milan --vmm qemu
+   #   → 48-byte hex on stdout
+
+   # Firmware-only image (kernel inside the disk, not measured):
+   cli tee measure --ovmf ./OVMF.fd --vcpus 2 --cpu-type EPYC-Genoa
+
+   # Reuse a published OVMF hash instead of hashing the file's pages:
+   cli tee measure --ovmf ./OVMF.fd --ovmf-hash 3a9f… --vcpus 4
+
+   # Feed it straight into a registration or the allow-list:
+   M=$(cli tee measure --ovmf ./OVMF.fd --kernel ./vmlinuz --initrd ./initrd.img \
+        --cmdline "$CMDLINE" --vcpus 4 2>/dev/null)
+   cli attester sign --key attester.seed --enclave-pk … --rm-digest … --measurement "$M" --out registration.hex
+   ```
+
+   The result is only as good as the inputs: a different vCPU count, CPU
+   model, VMM, OVMF build or command line gives a different digest, and the
+   value must be compared with what a booted instance actually reports
+   (method 1) at least once per image.
+3. **From the registration.** `cli attester show` lists the measurements
+   the attester certified; if the deployment is registered, that set and
+   the allow-list should agree.
+
+Two consequences worth remembering: a **homogeneous deployment needs no
+`peer_measurements` at all**, because an instance's own measurement is
+always allowed and every member boots the same image; and the local
+profile's measurement is synthetic (`SHA-256("bdp-sync-prover-local-v{version}")`),
+derived from the crate version rather than from any image, so it changes
+only when the crate version does.
+
+---
+
+## 3. Removing an instance from an enclave
+
+Design target: eviction by resharing, making the departed member's share
+inert (§5.3). Not built. Today an instance is removed by stopping it; what
+else is needed depends on whether its key material is considered
+compromised.
+
+| Situation | Local profile | SNP profile |
+|---|---|---|
+| Planned scale-in, host trusted | Stop the process. The identity is shared, nothing changes for verifiers. | Stop the VM and delete its identity cache. The key stays with the remaining members; nothing changes for verifiers. Remove the host from other members' `peers`. |
+| Host or key compromised | Rotate: new `sealing_key` on **every** remaining instance (they share it), new identity request, new registration (section 4), restart. Verifiers that pinned the old `enclave_public_key` must accept the new one; the attester address is unchanged, which is how the design distinguishes rotation from a new operator. | The key is shared, so the whole deployment rotates: stop the compromised VM, remove its measurement from `peer_measurements` if it was distinct, delete every member's identity cache, restart the members without `peers` once (genesis) and with `peers` afterwards, register the new key. There is no revocation record for verifiers yet (see below). |
+| Decommissioning the whole deployment | Stop all instances, destroy the sealing key, and stop presenting the registration. | Stop all instances. |
+
+What is missing and how to compensate meanwhile:
+
+- **Revocation.** The design puts lifecycle status on L2 and lets either
+  the attester or governance flip a registration to `revoked`. Nothing
+  records revocation today, so a stolen registration file plus a stolen
+  sealing key would still verify. Compensate by treating the sealing key
+  as the secret it is (compromise = rotate, section above) and by keeping
+  the set of active `enclave_public_key` values in your consumer-side
+  configuration, which the CLI's `--accept-measurement` flag only
+  approximates.
+- **Cross-instance serialization.** Stopping an instance mid-sync leaves
+  no partial writes (stores write only on `Finished`), but a consent whose
+  sync was interrupted simply restarts from its last cursor on the next
+  request.
+
+---
+
+## 4. Registering an enclave (the L2 step)
+
+The design registers a deployment on L2: the SRA's attester key (its
+secp256k1 wallet key, §4.1) signs `(enclave_pk, measurement set,
+platform_tcb, rm_digest)` and L2 records it under that key's Ethereum
+address with a lifecycle status (§10.3). **There is no L2 today.** What
+is built is the artefact L2 would store, produced and verified end to end
+(`platform_tcb` is recorded for L2's benefit; no verifier in this
+repository compares it with the report's TCB):
+the `DeploymentRegistration`. Which attester is *registered* is L2's
+question: an infrastructure runs one attester, the `AttesterRegistry`
+contract is the only registry of them, and a verifier that needs
+membership (the transaction processor) asks the chain. The verifiers in
+this repository establish which attester signed and stop there.
+
+### 4.1 Create the attester key (once per SRA)
+
+```sh
+cli attester keygen --out /secure/attester.seed
+# Attester seed written to /secure/attester.seed (secret — the SRA's wallet key)
+#   Public key:       02a1…                                  (33 bytes, compressed)
+#   Attester address: 0x5e4A…                                (EIP-55 checksummed)
+```
+
+The attester key is the organisation's **secp256k1 wallet key**, and the
+printed address is its ordinary **Ethereum address** — the same address
+L2's `AttesterRegistry` records, derived the standard way
+(`keccak256` of the uncompressed public key without its `0x04` prefix,
+last 20 bytes). It is printed EIP-55 checksummed for copying; the checksum
+is a typo check on the same 20 bytes, so tools that lower-case it are
+talking about the same attester.
+
+The seed file holds the 32-byte scalar as hex. Losing it means a new SRA
+identity; leaking it lets someone certify enclaves in your name and speak
+for you wherever the SRA is recognised, so treat it as a production secret
+(`chmod 600`, custody, backup) rather than a file on a laptop.
+
+L2 lists an Ed25519 *consensus* key next to each attester. That key is the
+attester node's own L2 identity; the BDP never holds or uses it.
+
+### 4.2 Sign a registration
+
+Take `enclave_public_key`, `measurement` and `rm_digest` from the identity
+request line of a running instance (section 1.2, step 4):
+
+```sh
+cli attester sign \
+  --key /secure/attester.seed \
+  --enclave-pk 3f9a… \
+  --measurement 8c1e… \
+  --rm-digest b02d… \
+  --tcb snp=21 --tcb microcode=209 \      # SNP only; record what the report says
+  --out registration.hex
+```
+
+`--measurement` may be repeated to accept two measurements during a
+rolling upgrade (design §9.2). Inspect the result with
+`cli attester show --registration registration.hex`; it decodes the
+payload, checks the signature and prints the address the signature
+recovers to.
+
+Install it: copy `registration.hex` to the hosts, set
+`tee.deployment_registration_file`, restart. The log now reads
+`Deployment registered under attester 0x5e4a…`. If the file does not
+certify the running enclave, startup fails with the exact mismatch
+(`enclave key`, `measurement`, or `rm_digest`), which is the intended
+protection against serving under a stale certificate (threat A7).
+
+### 4.3 SNP deployments
+
+With RFC-0009 the SNP enclave key is stable (sealed cache, peers), so the
+same file-based flow applies: boot the first member, sign its identity
+request, install the registration on every member. List every member
+measurement in `--measurement` (repeatable) so one registration covers the
+whole deployment. Only a genesis (no cache, no reachable peer) produces a
+key the registration does not certify; the log then says so and the
+process starts unregistered until re-signed. The runtime registration
+endpoint (`GET /tee/identity`, `PUT /tee/registration`) remains a
+convenience follow-up, no longer a prerequisite.
+
+### 4.4 What consumers do with it
+
+The CLI verifies the registration's signature — under the disclosed
+compressed key and by recovering the signer's address from it, which must
+be the same address — and that it certifies the commitment's enclave key,
+the report's measurement and the manifest digest, then prints the attester
+address (`Registration: certified by attester 0x5e4a… ✓`). It does not decide whether that attester is a
+registered one: there is no attester list on the verifier side, the L2
+`AttesterRegistry` is the registry, and the transaction processor checks
+it there. `--require-production` rejects a stream without a registration
+or with one that does not verify.
+
+---
+
+## 5. Verifying enclave signatures
+
+Every artefact the enclave produces is a signature under the boot-attested
+`enclave_public_key`, framed with a domain separator and a purpose tag so
+no artefact can be mistaken for another:
+
+```text
+DST = "bdp-enclave-v1"
+IDENTITY        0x01   report_data = SHA-512(DST ‖ 0x01 ‖ enclave_pk ‖ rm_digest)
+SYNC_CHANGE     0x11   Ed25519(DST ‖ 0x11 ‖ ctx ‖ change_payload)
+SETTLEMENT      0x12   reserved
+SYNC_COMMITMENT 0x13   Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
+RA_TLS          0x14   report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_public_key) ‖ rm_digest)
+REGISTRATION    0x21   secp256k1_recoverable_attester(
+                           keccak256(DST ‖ 0x21 ‖ registration_payload))
+                       — r(32) ‖ s(32) ‖ v(1), v ∈ {27, 28}, s low
+
+ctx = SHA-256(consent_id) ‖ SHA-256(account_id)      — the session you asked for
+```
+
+Verification order, as the CLI does it and as a consumer should:
+
+1. **Manifest digest.** `rm_digest = SHA-256(canonical(runtime_manifest))`.
+   It is not on the wire; compute it (`manifest_digest`).
+2. **Attestation.** Local: `verify_local_attestation(report, version,
+   enclave_pk, rm_digest)` checks the COSE signature, `pcrs[0]` against
+   the claimed version, and that `user_data` is the identity binding.
+   SNP: `verify_snp_attestation(report, cert_chain, SnpRoots::amd(),
+   enclave_pk, rm_digest, policy)` pins the ARK to AMD's roots, verifies
+   VCEK → ASK → ARK and the report signature, checks the binding, and
+   applies the policy (accepted measurements, TCB floors, debug and
+   migration off). Both return the **measurement read from the verified
+   document**; never trust a measurement from anywhere else.
+3. **Per-change signatures.** For each `TransactionChange`,
+   `verify_change_signature(consent_id, account_id, ChangeFields {
+   change_type, id_hash, content_hash, prev_proof, curr_proof },
+   signature, enclave_pk)`. Rebuild `id_hash = SHA-256(id)` and
+   `content_hash` with `compute_content_hash` from the streamed fields; a
+   change lifted from another consent, account or session fails here.
+4. **Commitment signature.** `verify_commitment_signature(consent_id,
+   account_id, CommitmentFields { prev_commitment_root, commitment_root,
+   next_cursor, transaction_count, sync_timestamp_secs, rm_digest },
+   signature, enclave_pk)`. This is what binds the cursor progression,
+   the live count and the manifest to the session.
+5. **Registration.** `verify_registration(RegistrationFields {
+   enclave_public_key: <the commitment's>, measurements, platform_tcb,
+   rm_digest: <recomputed>, attester_public_key, signature }, enclave_pk,
+   measurement, rm_digest)` returns the attester address; membership in
+   the L2 `AttesterRegistry` is the transaction processor's check, not
+   this one's. The registration's
+   certified key and manifest digest are deliberately not on the wire: the
+   verifier plugs in the commitment's, so a registration for another key
+   or manifest fails its signature.
+6. **Source policy.** `SourcePolicy::production().evaluate(manifest)`:
+   provider is not `mock`, release build, production host and environment
+   for the provider, non-zero sealing key.
+
+Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
+be cached per `(enclave_public_key, rm_digest)`; steps 3 and 4 run per
+payload. The library is `bdp-sync-validator`; the C FFI exposes
+`bdp_verify_change_signature` and `bdp_verify_commitment_signature` for
+non-Rust consumers.
+
+What verification does **not** tell you: that the bank data itself is
+genuine. The commitment and signatures prove the attested code emitted
+exactly these changes; authenticity of the upstream rests on the
+measurement (approved binary) and the manifest (approved data source). See
+design §10.2.
+
+### 5.1 Between instances: what a peer checks (RA-TLS)
+
+When one instance talks to another (today: only to hand over the enclave
+key), each side presents a certificate for a fresh TLS key whose evidence
+extension carries the platform, enclave type, native report, certificate
+chain and runtime manifest. The verifier (`bdp-ra-tls`) then:
+
+1. verifies the report exactly as in step 2 above (SNP chain to a trusted
+   root and report signature, or the Local document), and reads the
+   measurement out of it;
+2. recomputes `rm_digest` from the disclosed manifest and checks the
+   report's `REPORT_DATA` equals the `RA_TLS` binding of **this
+   certificate's own public key** and that digest, so genuine evidence
+   cannot be transplanted onto another key;
+3. applies the attestation policy: measurement in the peer allow-list
+   (`peer_measurements`, plus the instance's own), debugging and migration
+   disabled, TCB floors;
+4. requires the peer's `rm_digest` to equal its own: same code, same data
+   source, same allow-list.
+
+Both directions run these checks, so a member never hands the key to an
+unlisted binary and a joiner never accepts a key from one. A rejected peer
+sees the handshake fail; with TLS 1.3 a client learns of the server's
+rejection on its first read, which is why the join exchange treats a
+failed read as a failed handshake.
+
+---
+
+## 6. How the storage is encrypted
+
+**It is not encrypted by the enclave.** The design (§5–6) specifies
+epoch-keyed AEAD envelopes over an untrusted KV store, with keys derived
+through a threshold OPRF so no single party holds them. None of that is
+implemented; RFC-0008 put it out of scope. This section says what is at
+rest instead, and what protects it.
+
+### 6.1 What the store holds
+
+| Namespace | Content | Protection today |
+|---|---|---|
+| `consent_records` | Consent metadata and the provider tokens (`provider_data`) | **Plaintext.** These are live bank-access credentials, the highest-value asset at rest (design §3.1). |
+| `pending_index`, `provider_ref_index` | Lookup keys `installation_id:institution_id` and provider references | Plaintext identifiers |
+| `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | One-way hashes; 21-day TTL |
+| `sync_state` | Verkle tree state: KZG commitments and leaf hashes | No PFI; 21-day TTL |
+| `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | **Ciphertext only**: XChaCha20-Poly1305 under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it. The one thing at rest the enclave does encrypt. |
+
+Transactions, accounts, balances and names are **never persisted**; they
+exist in memory during a gRPC stream only. Confidentiality of financial
+data at rest is therefore a data-flow property, not a cryptographic one
+(design §3.1 point 2), and it regresses silently if a future feature
+caches PFI.
+
+### 6.2 What an operator must do now
+
+Because the enclave does not encrypt, the protections are the store's and
+the host's:
+
+- Encrypt the PostgreSQL volume and connection (`sslmode=require` in the
+  store connection string; disk encryption on the host), and keep the
+  database off shared infrastructure.
+- Treat the consent store as a credential store: restrict who can read it,
+  log access, and revoke and delete consents when a host is suspected
+  compromised. Revoking at the provider invalidates the token wherever a
+  copy of it went; deleting removes the record from the store.
+- Keep the TTLs on `snapshots` and `sync_state` (`commitment.retention_days`,
+  default 21). Note the known leak: deleting a consent does not delete its
+  snapshots and tree state; they age out by TTL (design OQ-K5).
+- On SNP, guest memory is encrypted by the platform, so the in-memory
+  transaction stream is protected from the host; on the local profile it
+  is not.
+
+### 6.3 What the design adds later
+
+Epoch-tagged AEAD envelopes (`XChaCha20-Poly1305`, AAD = namespace ‖ key ‖
+version ‖ epoch ‖ schema) wrapping every record under per-record keys,
+themselves wrapped under monthly epoch KEKs derived by a threshold OPRF
+across attested instances; record- and epoch-level erasure become
+provable key destruction (design §5.5, G8). The first target named by the
+design is `provider_data`, since it is the only high-value plaintext.
+That work needs the roster and DKG of §5 and is not part of RFC-0008.
+
+---
+
+## Known gaps to plan around
+
+- **SNP certificate table.** `cert_chain_from_table` requires the
+  hypervisor-provisioned VCEK/ASK/ARK table in the extended report. On
+  hosts that do not provision it (AWS, some GCP images) startup fails with
+  `incomplete certificate chain`; the fallback that fetches the VCEK from
+  AMD's KDS is not written yet. The same table feeds the RA-TLS evidence,
+  so joining is affected too.
+- **First SNP boot on hardware** has not been done; the report, derived-key
+  and RA-TLS paths are exercised only through their traits and a
+  generated AMD-shaped PKI in tests.
+- **No cross-instance serialization** of syncs per consent (design OQ-S1).
+- **No revocation and no L2** (sections 3 and 4); the runtime registration
+  endpoint is a convenience now that the SNP key is stable, not a
+  prerequisite.
+- **Whole-cohort restart of an SNP deployment** whose members all lost
+  their caches (for example a simultaneous host migration) is a re-genesis
+  that must be re-registered; stagger such operations.
+- **Verkle proofs use a development SRS** with a publicly derivable
+  trapdoor (design OQ-S5); RFC-0003 proofs are not integrity evidence
+  until it is replaced. Independent of the TEE work, but it bounds what
+  the commitment root proves.
+
+---
+
+## Appendix: `tee` configuration reference
+
+```hocon
+tee {
+  platform = "local"                           # "local" | "snp"
+
+  # local profile
+  sealing_key = "<64 hex chars>"               # openssl rand -hex 32; all-zero is refused
+  allow_insecure_sealing_key = false           # accept the all-zero key (development only)
+
+  # both profiles
+  deployment_registration_file = "/etc/bdp/registration.hex"   # from `cli attester sign`
+
+  # snp profile (RFC-0009)
+  snp {
+    identity_cache_path   = "/var/lib/bdp/identity.seal"  # sealed seed; keeps the key across restarts
+    seal_with_measurement = true                           # false: cache survives upgrades, guest policy only
+    peer_listen_address   = "[::]:8443"                    # serve the key to attested joiners
+    peers                 = ["bdp-a:8443", "bdp-b:8443"]   # ask these, in order, when the cache misses
+    peer_measurements     = ["8c1e…", "a04f…"]             # who may join; own measurement always allowed;
+                                                           # disclosed in the runtime manifest
+    join_timeout_secs     = 10                             # per peer
+  }
+}
+```
+
+| Startup outcome | Log line to look for |
+|---|---|
+| Key restored from the cache | `SEV-SNP enclave identity restored from the cache; registration remains valid` |
+| Key received from a member | `SEV-SNP enclave identity received from a deployment member; registration remains valid` |
+| New identity (register it) | `SEV-SNP enclave generated a NEW identity: register it (cli attester sign)…` |
+| Registration installed | `Deployment registered under attester 0x…` |
+| Unregistered | `Deployment is unregistered: no tee.deployment_registration_file…` |
+| Serving the key | `Serving the enclave key to attested peers (RFC-0009)` |
+| Peer refused a joiner | `key distribution: joiner rejected` (member side), `could not obtain the enclave key from peer` (joiner side) |

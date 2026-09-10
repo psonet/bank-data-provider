@@ -1,0 +1,42 @@
+[package]
+name = "bdp-sync-prover-snp"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Workspace crates — enclave trait, abstract attestation contract, RA-TLS
+# attester trait
+bdp-sync-prover.workspace = true
+bdp-ra-tls.workspace = true
+
+# AMD SEV-SNP report retrieval and parsing
+sev.workspace = true
+
+# In-TEE Ed25519 key generation and signing
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+
+# Sealed identity cache: XChaCha20-Poly1305 under an HKDF of the SNP
+# derived key (RFC-0009 Stage 1)
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+
+# `tee.snp` configuration section
+serde.workspace = true
+
+# Async boot sequence (peer path) and the key-distribution listener
+tokio = { workspace = true, features = ["rt", "net", "time"] }
+
+
+# Observability / errors
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bdp-sync-validator = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
+
+[lints]
+workspace = true
