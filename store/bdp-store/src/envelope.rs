@@ -1,15 +1,26 @@
-//! Envelope encryption of a KV namespace under an enclave-derived key
-//! (RFC-0010 Stage 2; design §6.3 with one key partition).
+//! Envelope encryption of the KV namespaces under enclave-derived keys
+//! (RFC-0010 Stage 2; RFC-0014).
 //!
-//! The consent store holds live bank-access credentials. [`EnvelopeKvStore`]
-//! wraps a namespace so that every value is sealed on `put` and opened on
-//! `get` / `list_all`, and the backend, its backups and anyone with SQL
-//! access see ciphertext only. The key never touches the store: it is
-//! derived by the enclave from its own secret
-//! (`EnclaveOperations::derive_key(STORE_KEK_LABEL)`) and handed to the
-//! store through an [`EnvelopeKeyring`] once the enclave has booted.
+//! Every value the store holds is sealed on `put` and opened on `get` /
+//! `list_all`, so the backend, its backups and anyone with SQL access see
+//! ciphertext only. Which key seals a namespace is its [`SealStrategy`],
+//! chosen per namespace by `tee.store_envelope.namespaces`:
 //!
-//! # Record format
+//! - **`seed`** — the deployment key, `HKDF(enclave_seed, "bdp-store-kek-v1")`.
+//!   Every attested instance derives it for as long as the enclave identity
+//!   exists, so a record is readable for the life of the deployment.
+//!   Consent records, their indexes and the sync heads.
+//! - **`epoch`** — a random secret per UTC day, kept as a row of
+//!   `store_meta` sealed under `HKDF(enclave_seed, "bdp-store-epoch-wrap-v1")`.
+//!   Deleting the day's row erases everything sealed under it; the janitor
+//!   keeps the last `epoch_retention_days`. Snapshots and tree states.
+//! - **`none`** — plaintext. Instance heartbeats.
+//!
+//! The keys never touch the store: the enclave derives the two root keys
+//! (`EnclaveOperations::derive_key`) and hands them to the store through
+//! an [`EnvelopeKeyring`] once it has booted.
+//!
+//! # Record format (every class)
 //!
 //! ```text
 //! dek        = random 32 bytes
@@ -21,30 +32,28 @@
 //!
 //! The AAD binds each record to its namespace and key, so a ciphertext
 //! copied to another key or namespace fails to open (design A4). `kek_id`
-//! (`SHA-256(kek)[..8]`) tells "another deployment's key" from "tampered"
-//! and is the hook for a future rotation that re-wraps DEKs only.
+//! (`SHA-256(kek)[..8]`) names the key that wraps the record: the seed
+//! key, or one day's epoch key. A reader looks it up; an id it does not
+//! know is "erased" in an `epoch` namespace and "another deployment's key"
+//! elsewhere.
 //!
-//! # Epochs (RFC-0014)
+//! # Epoch rows
 //!
-//! The KEK is one of a series: epoch 1 is derived with `STORE_KEK_LABEL`,
-//! epoch `e ≥ 2` with `STORE_KEK_LABEL ‖ "/" ‖ e` ([`store_kek_label`]).
-//! The keyring seals under the **current** epoch and opens records under
-//! any **open** epoch; a **retired** epoch's key is never derived, so its
-//! records fail with [`EnvelopeError::KeyRetired`]. [`rewrap`] moves a
-//! record's data key from one KEK to another without touching the payload;
-//! [`EnvelopeKvStore::rewrap_all`] does it for a namespace, and
-//! [`EnvelopeRuntime`] drives rotation against the `store_meta` ledger.
-//!
-//! Retirement is re-wrap-then-retire: the one boot that retires an epoch
-//! derives its key a last time, keeps it open for its own process, sweeps
-//! every namespace, and records the retirement only when that sweep left
-//! nothing behind — so a straggler's records are moved, never erased where
-//! they lie. Rows a straggler writes *after* that sweep are deleted by the
-//! next boot's sweep, which the ledger's `erased_through` schedules.
+//! `store_meta/epoch:<day>` holds day `d`'s secret (32 random bytes), sealed
+//! with the format above under the wrap key. The first instance to seal
+//! on a new day creates the row with a compare-and-swap at version 0; a
+//! loser reads the winner's row. There is no ledger and no "current epoch"
+//! agreement: every instance computes the day from its own clock, and two
+//! instances disagreeing near midnight just means two live epochs, both
+//! readable. At boot every row (at most the retention window) is opened
+//! into memory, so reads never touch the store for a key.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -53,19 +62,26 @@ use sha2::{Digest, Sha256};
 
 use bdp_kv_store::{CasOutcome, KvError, KvStore, Versioned};
 
-/// The `EnclaveOperations::derive_key` label of the epoch-1 store key.
+/// The `EnclaveOperations::derive_key` label of the deployment (seed) key.
 pub const STORE_KEK_LABEL: &[u8] = b"bdp-store-kek-v1";
+/// The `EnclaveOperations::derive_key` label of the key the epoch rows are
+/// sealed under.
+pub const STORE_EPOCH_WRAP_LABEL: &[u8] = b"bdp-store-epoch-wrap-v1";
+/// The namespace the epoch rows live in; the AAD of every epoch row.
+pub const META_NAMESPACE: &str = "store_meta";
+const EPOCH_KEY_PREFIX: &[u8] = b"epoch:";
+const SECS_PER_DAY: u64 = 86_400;
+/// How often the janitor prunes epoch rows past the retention window and
+/// pre-creates the new day's row.
+const JANITOR_EVERY: Duration = Duration::from_secs(3600);
 
-/// The derivation label of epoch `epoch`'s KEK (RFC-0014): epoch 1 is the
-/// RFC-0010 label unchanged, later epochs append `/<epoch>`.
-pub fn store_kek_label(epoch: u32) -> Vec<u8> {
-    if epoch <= 1 {
-        STORE_KEK_LABEL.to_vec()
-    } else {
-        let mut label = STORE_KEK_LABEL.to_vec();
-        label.extend_from_slice(format!("/{epoch}").as_bytes());
-        label
-    }
+/// Today's UTC day number (days since the Unix epoch).
+pub fn today() -> u32 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    u32::try_from(secs / SECS_PER_DAY).unwrap_or(u32::MAX)
 }
 
 const MAGIC: &[u8; 7] = b"BDPENV1";
@@ -79,7 +95,8 @@ const HEADER_LEN: usize = MAGIC.len() + KEK_ID_LEN + NONCE_LEN + WRAP_LEN + NONC
 
 // ── StoreKek ─────────────────────────────────────────────────────────────
 
-/// The key-encryption key of one deployment's consent store.
+/// A key-encryption key: the deployment key, the wrap key, or one day's
+/// epoch key.
 #[derive(Clone)]
 pub struct StoreKek {
     key: [u8; 32],
@@ -87,7 +104,7 @@ pub struct StoreKek {
 }
 
 impl StoreKek {
-    /// Wrap a derived 32-byte key. `id()` is `SHA-256(key)[..8]`.
+    /// Wrap a 32-byte key. `id()` is `SHA-256(key)[..8]`.
     pub fn new(key: [u8; 32]) -> Self {
         let digest = Sha256::digest(key);
         let mut id = [0u8; KEK_ID_LEN];
@@ -104,7 +121,7 @@ impl StoreKek {
 impl fmt::Debug for StoreKek {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoreKek")
-            .field("id", &hex(&self.id))
+            .field("id", &hex::encode(self.id))
             .field("key", &"[REDACTED]")
             .finish()
     }
@@ -115,47 +132,54 @@ impl fmt::Debug for StoreKek {
 /// Why a record could not be sealed or opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvelopeError {
-    /// The envelope is enabled but the enclave has not installed the key yet.
+    /// The enclave has not installed the keys yet.
     KeyNotInstalled,
-    /// A key was already installed under a different id.
+    /// Keys were already installed under different ids.
     KeyAlreadyInstalled,
-    /// A sealed record was read while the envelope is disabled.
-    Disabled,
+    /// A sealed record was read from a namespace configured `none`.
+    Plaintext,
     /// The record is not a sealed record of this layout.
     Malformed(&'static str),
-    /// The record was sealed under another deployment's key.
+    /// The record was sealed under a key this deployment does not hold.
     WrongKek {
         record: [u8; KEK_ID_LEN],
         ours: [u8; KEK_ID_LEN],
     },
     /// Authentication failed: the record, its key or its namespace changed.
     Tampered,
-    /// The record is sealed under an epoch this deployment retired
-    /// (RFC-0014): cryptographically erased.
-    KeyRetired { epoch: u32 },
-    /// A rotation was refused by the epoch ledger.
+    /// The record is sealed under an epoch whose row is gone (RFC-0014):
+    /// erased.
+    Erased { kek_id: [u8; KEK_ID_LEN] },
+    /// The epoch rows could not be read, created or opened.
     Epoch(String),
 }
 
 impl fmt::Display for EnvelopeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KeyNotInstalled => f.write_str("store envelope key not installed yet"),
+            Self::KeyNotInstalled => write!(f, "store envelope keys are not installed yet"),
             Self::KeyAlreadyInstalled => {
-                f.write_str("a different store envelope key is already installed")
+                write!(
+                    f,
+                    "store envelope keys are already installed under other ids"
+                )
             }
-            Self::Disabled => f.write_str("sealed record but the store envelope is disabled"),
+            Self::Plaintext => write!(
+                f,
+                "a sealed record was read from a namespace configured as plaintext"
+            ),
             Self::Malformed(what) => write!(f, "malformed sealed record: {what}"),
             Self::WrongKek { record, ours } => write!(
                 f,
                 "record sealed under key {} but this deployment's key is {}",
-                hex(record),
-                hex(ours)
+                hex::encode(record),
+                hex::encode(ours)
             ),
-            Self::Tampered => f.write_str("sealed record failed authentication"),
-            Self::KeyRetired { epoch } => write!(
+            Self::Tampered => write!(f, "sealed record failed authentication"),
+            Self::Erased { kek_id } => write!(
                 f,
-                "record sealed under retired epoch {epoch}: erased by key retirement"
+                "record sealed under epoch key {}, whose epoch is gone: erased",
+                hex::encode(kek_id)
             ),
             Self::Epoch(why) => write!(f, "store envelope epoch: {why}"),
         }
@@ -293,260 +317,457 @@ pub fn record_kek_id(record: &[u8]) -> Option<[u8; KEK_ID_LEN]> {
     Some(id)
 }
 
-/// Re-wrap a sealed record's data key from `old` to `new` (RFC-0014).
+// ── Configuration ────────────────────────────────────────────────────────
+
+/// Which key seals a namespace's values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SealStrategy {
+    /// Plaintext.
+    None,
+    /// The deployment key: readable for the life of the enclave identity.
+    Seed,
+    /// The day's epoch key: erased when the epoch row is dropped.
+    Epoch,
+}
+
+/// The `tee.store_envelope` section.
 ///
-/// Only the header changes: new `kek_id`, a fresh wrap nonce and wrap. The
-/// payload nonce and ciphertext are carried over byte for byte, so the
-/// value is never decrypted.
-pub fn rewrap(
-    old: &StoreKek,
-    new: &StoreKek,
-    namespace: &[u8],
-    key: &[u8],
-    record: &[u8],
-) -> Result<Vec<u8>, EnvelopeError> {
-    if !is_sealed(record) {
-        return Err(EnvelopeError::Malformed("missing magic"));
-    }
-    if record.len() < HEADER_LEN + TAG_LEN {
-        return Err(EnvelopeError::Malformed("truncated header"));
-    }
-    let id_start = MAGIC.len();
-    let wrap_nonce_start = id_start + KEK_ID_LEN;
-    let wrap_start = wrap_nonce_start + NONCE_LEN;
-    let tail_start = wrap_start + WRAP_LEN; // payload nonce ‖ ciphertext
-    if record[id_start..wrap_nonce_start] != old.id {
-        let mut r = [0u8; KEK_ID_LEN];
-        r.copy_from_slice(&record[id_start..wrap_nonce_start]);
-        return Err(EnvelopeError::WrongKek {
-            record: r,
-            ours: old.id,
-        });
-    }
-    let wrap_nonce: [u8; NONCE_LEN] = record[wrap_nonce_start..wrap_start]
-        .try_into()
-        .expect("sliced to length");
-    let dek = XChaCha20Poly1305::new((&old.key).into())
-        .decrypt(
-            &XNonce::from(wrap_nonce),
-            Payload {
-                msg: &record[wrap_start..tail_start],
-                aad: &aad(namespace, key, b"wrap"),
-            },
-        )
-        .map_err(|_| EnvelopeError::Tampered)?;
+/// `Default` is the sealed posture: every namespace sealed under its
+/// default strategy ([`EnvelopeConfig::default_strategy`]) and epochs kept
+/// for 60 days. Whether the envelope is on is **not** disclosed in the
+/// runtime manifest (RFC-0010); verifiers cannot tell a sealed store from
+/// a plaintext one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeConfig {
+    /// How many days of epoch rows to keep. A row older than this is
+    /// deleted by the janitor, which erases every record sealed under it.
+    #[serde(default = "default_epoch_retention_days")]
+    pub epoch_retention_days: u32,
+    /// Per-namespace overrides of the default strategy. A namespace not
+    /// named here uses [`EnvelopeConfig::default_strategy`].
+    #[serde(default)]
+    pub namespaces: BTreeMap<String, SealStrategy>,
+}
 
-    let mut new_wrap_nonce = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut new_wrap_nonce);
-    let new_wrap = XChaCha20Poly1305::new((&new.key).into())
-        .encrypt(
-            &XNonce::from(new_wrap_nonce),
-            Payload {
-                msg: &dek,
-                aad: &aad(namespace, key, b"wrap"),
-            },
-        )
-        .expect("XChaCha20-Poly1305 encryption of 32 bytes cannot fail");
+fn default_epoch_retention_days() -> u32 {
+    60
+}
 
-    let mut out = Vec::with_capacity(record.len());
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&new.id);
-    out.extend_from_slice(&new_wrap_nonce);
-    out.extend_from_slice(&new_wrap);
-    out.extend_from_slice(&record[tail_start..]);
-    Ok(out)
+impl Default for EnvelopeConfig {
+    fn default() -> Self {
+        Self {
+            epoch_retention_days: default_epoch_retention_days(),
+            namespaces: BTreeMap::new(),
+        }
+    }
+}
+
+impl EnvelopeConfig {
+    /// The strategy a namespace gets when the configuration does not name
+    /// it: heartbeats are plaintext, the TTL-bounded sync namespaces are
+    /// epoch-sealed, everything else (consents, their indexes, the sync
+    /// heads) is sealed under the deployment key for good.
+    pub fn default_strategy(namespace: &str) -> SealStrategy {
+        match namespace {
+            "instances" => SealStrategy::None,
+            "snapshots" | "sync_state" => SealStrategy::Epoch,
+            _ => SealStrategy::Seed,
+        }
+    }
+
+    /// The strategy configured for `namespace`.
+    pub fn strategy(&self, namespace: &str) -> SealStrategy {
+        self.namespaces
+            .get(namespace)
+            .copied()
+            .unwrap_or_else(|| Self::default_strategy(namespace))
+    }
+
+    /// Refuse a configuration naming a namespace the store does not open,
+    /// or the metadata namespace (always sealed under the wrap key), or a
+    /// zero retention.
+    pub fn validate(&self, known: &[&str]) -> Result<(), String> {
+        if self.epoch_retention_days == 0 {
+            return Err("tee.store_envelope.epoch_retention_days must be at least 1".into());
+        }
+        for name in self.namespaces.keys() {
+            if name == META_NAMESPACE {
+                return Err(format!(
+                    "tee.store_envelope.namespaces: {META_NAMESPACE} holds the epoch rows and is \
+                     always sealed; remove it"
+                ));
+            }
+            if !known.contains(&name.as_str()) {
+                return Err(format!(
+                    "tee.store_envelope.namespaces names an unknown namespace {name}; known: {}",
+                    known.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ── MetaStore ────────────────────────────────────────────────────────────
+
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The epoch rows' store (`store_meta`), object-safe so the keyring is not
+/// generic over the backend. Implemented for every [`KvStore`].
+pub trait MetaStore: Send + Sync {
+    fn read_row(&self, key: &[u8]) -> BoxFut<'_, Result<Option<Vec<u8>>, KvError>>;
+    /// Insert only when the key is absent (`put_if_version(key, None, ..)`).
+    fn insert_row(&self, key: &[u8], value: &[u8]) -> BoxFut<'_, Result<CasOutcome, KvError>>;
+    fn list_rows(&self, prefix: &[u8]) -> BoxFut<'_, Result<Vec<Vec<u8>>, KvError>>;
+    fn delete_row(&self, key: &[u8]) -> BoxFut<'_, Result<(), KvError>>;
+}
+
+impl<S: KvStore> MetaStore for S {
+    fn read_row(&self, key: &[u8]) -> BoxFut<'_, Result<Option<Vec<u8>>, KvError>> {
+        let key = key.to_vec();
+        Box::pin(async move { self.get(&key).await })
+    }
+
+    fn insert_row(&self, key: &[u8], value: &[u8]) -> BoxFut<'_, Result<CasOutcome, KvError>> {
+        let key = key.to_vec();
+        let value = value.to_vec();
+        Box::pin(async move { self.put_if_version(&key, None, &value).await })
+    }
+
+    fn list_rows(&self, prefix: &[u8]) -> BoxFut<'_, Result<Vec<Vec<u8>>, KvError>> {
+        let prefix = prefix.to_vec();
+        Box::pin(async move { self.list_keys_with_prefix(&prefix).await })
+    }
+
+    fn delete_row(&self, key: &[u8]) -> BoxFut<'_, Result<(), KvError>> {
+        let key = key.to_vec();
+        Box::pin(async move { self.delete(&key).await })
+    }
+}
+
+fn epoch_row_key(day: u32) -> Vec<u8> {
+    let mut key = EPOCH_KEY_PREFIX.to_vec();
+    key.extend_from_slice(day.to_string().as_bytes());
+    key
+}
+
+fn epoch_row_day(key: &[u8]) -> Option<u32> {
+    std::str::from_utf8(key.strip_prefix(EPOCH_KEY_PREFIX)?)
+        .ok()?
+        .parse()
+        .ok()
 }
 
 // ── EnvelopeKeyring ──────────────────────────────────────────────────────
 
-/// The keys of one deployment: the current epoch's KEK, the open epochs'
-/// KEKs, and the ids of retired epochs (their keys are never derived).
-#[derive(Clone)]
-pub struct EpochKeys {
-    pub current_epoch: u32,
-    current: StoreKek,
-    /// Every open epoch, current included, by `kek_id`.
-    open: HashMap<[u8; KEK_ID_LEN], (u32, StoreKek)>,
-    retired: HashMap<[u8; KEK_ID_LEN], u32>,
+struct Keys {
+    seed: StoreKek,
+    wrap: StoreKek,
 }
 
-impl fmt::Debug for EpochKeys {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EpochKeys")
-            .field("current_epoch", &self.current_epoch)
-            .field("open_epochs", &self.open_epochs())
-            .field("retired_epochs", &self.retired_epochs())
-            .finish()
-    }
+/// The epoch keys held in memory: at most the retention window's worth.
+#[derive(Default)]
+struct Epochs {
+    by_day: HashMap<u32, StoreKek>,
+    day_by_id: HashMap<[u8; KEK_ID_LEN], u32>,
 }
 
-impl EpochKeys {
-    /// `keks` holds every open epoch including `current_epoch`; `retired`
-    /// holds the ids of the retired epochs' keys.
-    pub fn new(
-        current_epoch: u32,
-        keks: Vec<(u32, StoreKek)>,
-        retired: Vec<(u32, [u8; KEK_ID_LEN])>,
-    ) -> Result<Self, EnvelopeError> {
-        let current = keks
-            .iter()
-            .find(|(e, _)| *e == current_epoch)
-            .map(|(_, k)| k.clone())
-            .ok_or_else(|| {
-                EnvelopeError::Epoch(format!("current epoch {current_epoch} has no key"))
-            })?;
-        if retired.iter().any(|(e, _)| *e >= current_epoch) {
-            return Err(EnvelopeError::Epoch(format!(
-                "a retired epoch is not below the current epoch {current_epoch}"
-            )));
-        }
-        Ok(Self {
-            current_epoch,
-            current,
-            open: keks.into_iter().map(|(e, k)| (k.id, (e, k))).collect(),
-            retired: retired.into_iter().map(|(e, id)| (id, e)).collect(),
-        })
-    }
-
-    /// A single key: the RFC-0010 layout (epoch 1, nothing retired).
-    pub fn single(kek: StoreKek) -> Self {
-        Self::new(1, vec![(1, kek)], Vec::new()).expect("one epoch")
-    }
-
-    pub fn open_epochs(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self.open.values().map(|(e, _)| *e).collect();
-        v.sort_unstable();
-        v
-    }
-
-    pub fn retired_epochs(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self.retired.values().copied().collect();
-        v.sort_unstable();
-        v
-    }
-
-    /// The epoch `kek_id` belongs to, open or retired; `None` when this
-    /// deployment has never known that key.
-    pub fn epoch_for_id(&self, kek_id: &[u8; KEK_ID_LEN]) -> Option<u32> {
-        self.open
-            .get(kek_id)
-            .map(|(e, _)| *e)
-            .or_else(|| self.retired.get(kek_id).copied())
-    }
-
-    /// The key a record with `kek_id` opens under.
-    pub fn for_id(&self, kek_id: &[u8; KEK_ID_LEN]) -> Result<&StoreKek, EnvelopeError> {
-        if let Some((_, kek)) = self.open.get(kek_id) {
-            return Ok(kek);
-        }
-        if let Some(epoch) = self.retired.get(kek_id) {
-            return Err(EnvelopeError::KeyRetired { epoch: *epoch });
-        }
-        Err(EnvelopeError::WrongKek {
-            record: *kek_id,
-            ours: self.current.id,
-        })
-    }
+struct Inner {
+    keys: OnceLock<Keys>,
+    meta: OnceLock<Arc<dyn MetaStore>>,
+    epochs: RwLock<Epochs>,
+    clock: Box<dyn Fn() -> u32 + Send + Sync>,
 }
 
 /// Holder of the store keys, filled in once the enclave has booted.
 ///
 /// The stores are constructed before the enclave (they do not depend on
 /// it); the binary creates a keyring, hands clones to every
-/// [`EnvelopeKvStore`], and installs the derived keys after
-/// `build_enclave`. Reads and writes before that fail with
-/// [`EnvelopeError::KeyNotInstalled`].
-#[derive(Clone, Default, Debug)]
-pub struct EnvelopeKeyring(Arc<OnceLock<EpochKeys>>);
+/// [`EnvelopeKvStore`], attaches the `store_meta` namespace, and installs
+/// the derived keys after `build_enclave`. Reads and writes before that
+/// fail with [`EnvelopeError::KeyNotInstalled`].
+#[derive(Clone)]
+pub struct EnvelopeKeyring(Arc<Inner>);
+
+impl Default for EnvelopeKeyring {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for EnvelopeKeyring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Ids and days, never keys.
+        f.debug_struct("EnvelopeKeyring")
+            .field("kek_id", &self.kek_id().map(hex::encode))
+            .field("epochs", &self.loaded_epochs())
+            .finish()
+    }
+}
 
 impl EnvelopeKeyring {
-    /// An empty keyring.
+    /// An empty keyring on the system clock.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_clock(today)
     }
 
-    /// A keyring with `kek` already installed as epoch 1.
-    pub fn with_key(kek: StoreKek) -> Self {
+    /// An empty keyring whose "today" is `clock()` (tests).
+    pub fn with_clock(clock: impl Fn() -> u32 + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Inner {
+            keys: OnceLock::new(),
+            meta: OnceLock::new(),
+            epochs: RwLock::new(Epochs::default()),
+            clock: Box::new(clock),
+        }))
+    }
+
+    /// A keyring with `seed` and `wrap` already installed.
+    pub fn with_keys(seed: StoreKek, wrap: StoreKek) -> Self {
         let ring = Self::new();
-        ring.install(kek).expect("fresh keyring");
+        ring.install(seed, wrap).expect("fresh keyring");
         ring
     }
 
-    /// A keyring with `keys` already installed.
-    pub fn with_keys(keys: EpochKeys) -> Self {
-        let ring = Self::new();
-        ring.install_epochs(keys).expect("fresh keyring");
-        ring
+    /// The namespace the epoch rows live in. Attached once by the wiring;
+    /// a second call is ignored.
+    pub fn attach_meta(&self, meta: Arc<dyn MetaStore>) {
+        let _ = self.0.meta.set(meta);
     }
 
-    /// Install one key as epoch 1 (the RFC-0010 layout). Installing the
-    /// same key twice is a no-op; a different key is refused.
-    pub fn install(&self, kek: StoreKek) -> Result<(), EnvelopeError> {
-        self.install_epochs(EpochKeys::single(kek))
-    }
-
-    /// Install the deployment's epoch keys. Installing the same current key
-    /// twice is a no-op; a different one is refused.
-    pub fn install_epochs(&self, keys: EpochKeys) -> Result<(), EnvelopeError> {
-        let id = keys.current.id;
-        let installed = self.0.get_or_init(|| keys);
-        if installed.current.id == id {
+    /// Install the deployment key and the wrap key. Installing the same
+    /// keys twice is a no-op; different ones are refused.
+    pub fn install(&self, seed: StoreKek, wrap: StoreKek) -> Result<(), EnvelopeError> {
+        let (seed_id, wrap_id) = (seed.id, wrap.id);
+        let installed = self.0.keys.get_or_init(|| Keys { seed, wrap });
+        if installed.seed.id == seed_id && installed.wrap.id == wrap_id {
             Ok(())
         } else {
             Err(EnvelopeError::KeyAlreadyInstalled)
         }
     }
 
-    /// The current key's id, if installed.
+    /// The deployment key's id, if installed.
     pub fn kek_id(&self) -> Option<[u8; KEK_ID_LEN]> {
-        self.0.get().map(|k| k.current.id)
+        self.0.keys.get().map(|k| k.seed.id)
     }
 
-    /// The installed keys, if any.
-    pub fn keys(&self) -> Option<&EpochKeys> {
-        self.0.get()
+    /// Today's day number on this keyring's clock.
+    pub fn today(&self) -> u32 {
+        (self.0.clock)()
     }
 
-    fn get(&self) -> Result<&EpochKeys, EnvelopeError> {
-        self.0.get().ok_or(EnvelopeError::KeyNotInstalled)
+    /// The days whose epoch keys are in memory, sorted.
+    pub fn loaded_epochs(&self) -> Vec<u32> {
+        let mut days: Vec<u32> = self.epochs().by_day.keys().copied().collect();
+        days.sort_unstable();
+        days
     }
 
-    /// Open `record` under whichever open epoch sealed it.
-    pub fn open(
+    fn keys(&self) -> Result<&Keys, EnvelopeError> {
+        self.0.keys.get().ok_or(EnvelopeError::KeyNotInstalled)
+    }
+
+    fn meta(&self) -> Result<&Arc<dyn MetaStore>, EnvelopeError> {
+        self.0.meta.get().ok_or_else(|| {
+            EnvelopeError::Epoch(format!(
+                "no {META_NAMESPACE} namespace attached; epoch keys need one"
+            ))
+        })
+    }
+
+    fn epochs(&self) -> std::sync::RwLockReadGuard<'_, Epochs> {
+        self.0.epochs.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn epochs_mut(&self) -> std::sync::RwLockWriteGuard<'_, Epochs> {
+        self.0.epochs.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn epoch_for_day(&self, day: u32) -> Option<StoreKek> {
+        self.epochs().by_day.get(&day).cloned()
+    }
+
+    fn remember(&self, day: u32, kek: StoreKek) {
+        let mut epochs = self.epochs_mut();
+        epochs.day_by_id.insert(kek.id, day);
+        epochs.by_day.insert(day, kek);
+    }
+
+    fn forget(&self, day: u32) {
+        let mut epochs = self.epochs_mut();
+        if let Some(kek) = epochs.by_day.remove(&day) {
+            epochs.day_by_id.remove(&kek.id);
+        }
+    }
+
+    /// The key `kek_id` names, if this keyring holds it.
+    fn lookup(&self, kek_id: &[u8; KEK_ID_LEN]) -> Option<StoreKek> {
+        if let Ok(keys) = self.keys() {
+            if keys.seed.id == *kek_id {
+                return Some(keys.seed.clone());
+            }
+        }
+        let epochs = self.epochs();
+        let day = epochs.day_by_id.get(kek_id)?;
+        epochs.by_day.get(day).cloned()
+    }
+
+    /// Open an epoch row under the wrap key; a row another deployment's
+    /// key sealed is named as such rather than reported as tampered.
+    fn open_epoch_row(&self, key: &[u8], row: &[u8]) -> Result<StoreKek, EnvelopeError> {
+        let keys = self.keys()?;
+        let secret =
+            open(&keys.wrap, META_NAMESPACE.as_bytes(), key, row).map_err(|e| match e {
+                EnvelopeError::WrongKek { record, ours } => EnvelopeError::Epoch(format!(
+                "{} is sealed under wrap key {} but this deployment's is {}: the enclave identity \
+                 changed, or this store belongs to another deployment",
+                String::from_utf8_lossy(key),
+                hex::encode(record),
+                hex::encode(ours)
+            )),
+                other => EnvelopeError::Epoch(format!(
+                    "{} does not open: {other}",
+                    String::from_utf8_lossy(key)
+                )),
+            })?;
+        let secret: [u8; 32] = secret
+            .as_slice()
+            .try_into()
+            .map_err(|_| EnvelopeError::Epoch("epoch secret is not 32 bytes".into()))?;
+        Ok(StoreKek::new(secret))
+    }
+
+    /// Load every epoch row into memory; returns the days now held.
+    pub async fn load_epochs(&self) -> Result<Vec<u32>, EnvelopeError> {
+        let meta = self.meta()?;
+        let kv = |e: KvError| EnvelopeError::Epoch(e.to_string());
+        for key in meta.list_rows(EPOCH_KEY_PREFIX).await.map_err(kv)? {
+            let Some(day) = epoch_row_day(&key) else {
+                tracing::warn!(key = %String::from_utf8_lossy(&key), "ignoring an epoch row with an unreadable key");
+                continue;
+            };
+            if self.epoch_for_day(day).is_some() {
+                continue;
+            }
+            // Deleted between the listing and the read: nothing to hold.
+            let Some(row) = meta.read_row(&key).await.map_err(kv)? else {
+                continue;
+            };
+            self.remember(day, self.open_epoch_row(&key, &row)?);
+        }
+        Ok(self.loaded_epochs())
+    }
+
+    /// The epoch key of `day`, creating the day's row if none exists yet.
+    pub async fn epoch_kek(&self, day: u32) -> Result<StoreKek, EnvelopeError> {
+        if let Some(kek) = self.epoch_for_day(day) {
+            return Ok(kek);
+        }
+        let meta = self.meta()?;
+        let keys = self.keys()?;
+        let kv = |e: KvError| EnvelopeError::Epoch(e.to_string());
+        let key = epoch_row_key(day);
+        let mut secret = [0u8; 32];
+        OsRng.fill_bytes(&mut secret);
+        let sealed = seal(&keys.wrap, META_NAMESPACE.as_bytes(), &key, &secret);
+        // First writer wins; a loser opens the winner's row.
+        let row = match meta.insert_row(&key, &sealed).await.map_err(kv)? {
+            CasOutcome::Stored { .. } => {
+                tracing::info!(day, "store envelope: epoch created");
+                sealed
+            }
+            CasOutcome::Conflict {
+                current: Some(Versioned { value, .. }),
+            } => value,
+            CasOutcome::Conflict { current: None } => {
+                meta.read_row(&key).await.map_err(kv)?.ok_or_else(|| {
+                    EnvelopeError::Epoch(format!("epoch {day} vanished while being created"))
+                })?
+            }
+        };
+        let kek = self.open_epoch_row(&key, &row)?;
+        self.remember(day, kek.clone());
+        Ok(kek)
+    }
+
+    /// Delete the epoch rows older than `retention_days` before today and
+    /// forget their keys; returns the days removed. Every record sealed
+    /// under a removed day is erased from this moment (RFC-0014).
+    pub async fn prune_epochs(&self, retention_days: u32) -> Result<Vec<u32>, EnvelopeError> {
+        let meta = self.meta()?;
+        let kv = |e: KvError| EnvelopeError::Epoch(e.to_string());
+        let cutoff = self.today().saturating_sub(retention_days);
+        let mut removed = Vec::new();
+        for key in meta.list_rows(EPOCH_KEY_PREFIX).await.map_err(kv)? {
+            let Some(day) = epoch_row_day(&key) else {
+                continue;
+            };
+            if day < cutoff {
+                meta.delete_row(&key).await.map_err(kv)?;
+                self.forget(day);
+                removed.push(day);
+            }
+        }
+        removed.sort_unstable();
+        Ok(removed)
+    }
+
+    /// Seal `value` for `(namespace, key)` the way `strategy` says.
+    pub async fn seal(
+        &self,
+        namespace: &[u8],
+        key: &[u8],
+        value: &[u8],
+        strategy: SealStrategy,
+    ) -> Result<Vec<u8>, EnvelopeError> {
+        match strategy {
+            SealStrategy::None => Ok(value.to_vec()),
+            SealStrategy::Seed => Ok(seal(&self.keys()?.seed, namespace, key, value)),
+            SealStrategy::Epoch => {
+                let kek = self.epoch_kek(self.today()).await?;
+                Ok(seal(&kek, namespace, key, value))
+            }
+        }
+    }
+
+    /// Open `record` under whichever key sealed it. An unknown key id is
+    /// [`EnvelopeError::Erased`] in an `epoch` namespace and
+    /// [`EnvelopeError::WrongKek`] elsewhere.
+    pub async fn open(
         &self,
         namespace: &[u8],
         key: &[u8],
         record: &[u8],
+        strategy: SealStrategy,
     ) -> Result<Vec<u8>, EnvelopeError> {
-        let keys = self.get()?;
         let id = record_kek_id(record).ok_or(EnvelopeError::Malformed("missing magic"))?;
-        open(keys.for_id(&id)?, namespace, key, record)
+        let ours = self.keys()?.seed.id;
+        if let Some(kek) = self.lookup(&id) {
+            return open(&kek, namespace, key, record);
+        }
+        // An epoch another instance created since this one loaded its
+        // rows. ponytail: a read of a truly erased row lists the epoch
+        // rows once more (at most the retention window's worth); such rows
+        // expire on their namespace TTL, so this stays rare.
+        if self.0.meta.get().is_some() {
+            self.load_epochs().await?;
+            if let Some(kek) = self.lookup(&id) {
+                return open(&kek, namespace, key, record);
+            }
+        }
+        match strategy {
+            SealStrategy::Epoch => Err(EnvelopeError::Erased { kek_id: id }),
+            _ => Err(EnvelopeError::WrongKek { record: id, ours }),
+        }
     }
 }
 
 // ── EnvelopeKvStore ──────────────────────────────────────────────────────
 
-/// The `tee.store_envelope` settings.
-///
-/// `Default` is the sealed posture (`enabled = true`): a deployment that
-/// never configures the section seals its consent records. Whether the
-/// envelope is on is
-/// **not** disclosed in the runtime manifest (RFC-0010); verifiers cannot
-/// tell a sealed store from a plaintext one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EnvelopeConfig {
-    /// Seal writes and open sealed reads. Off: plaintext writes, and a
-    /// sealed record is a read error.
-    pub enabled: bool,
-}
-
-impl Default for EnvelopeConfig {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
-/// A [`KvStore`] whose values are sealed at rest.
+/// A [`KvStore`] whose values are sealed at rest under one
+/// [`SealStrategy`].
 ///
 /// Only values are sealed: keys (the lookup identifiers) stay plaintext in
 /// the backend, and `delete` is a pass-through to the inner store. The
@@ -557,15 +778,14 @@ pub struct EnvelopeKvStore<S> {
     inner: S,
     namespace: Vec<u8>,
     keyring: EnvelopeKeyring,
-    config: EnvelopeConfig,
+    strategy: SealStrategy,
 }
 
-impl<S> std::fmt::Debug for EnvelopeKvStore<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Keys never reach a log line: the namespace and the epoch layout do.
+impl<S> fmt::Debug for EnvelopeKvStore<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnvelopeKvStore")
             .field("namespace", &String::from_utf8_lossy(&self.namespace))
-            .field("config", &self.config)
+            .field("strategy", &self.strategy)
             .finish_non_exhaustive()
     }
 }
@@ -576,13 +796,13 @@ impl<S> EnvelopeKvStore<S> {
         inner: S,
         namespace: impl AsRef<[u8]>,
         keyring: EnvelopeKeyring,
-        config: EnvelopeConfig,
+        strategy: SealStrategy,
     ) -> Self {
         Self {
             inner,
             namespace: namespace.as_ref().to_vec(),
             keyring,
-            config,
+            strategy,
         }
     }
 
@@ -591,27 +811,26 @@ impl<S> EnvelopeKvStore<S> {
         &self.namespace
     }
 
+    /// How this namespace's values are sealed.
+    pub fn strategy(&self) -> SealStrategy {
+        self.strategy
+    }
+
     /// The wrapped store (what the backend actually holds).
     pub fn inner(&self) -> &S {
         &self.inner
     }
 
-    fn encode(&self, key: &[u8], value: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
-        if !self.config.enabled {
-            return Ok(value.to_vec());
-        }
-        Ok(seal(
-            &self.keyring.get()?.current,
-            &self.namespace,
-            key,
-            value,
-        ))
+    async fn encode(&self, key: &[u8], value: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+        self.keyring
+            .seal(&self.namespace, key, value, self.strategy)
+            .await
     }
 
-    fn decode(&self, key: &[u8], stored: Vec<u8>) -> Result<Vec<u8>, EnvelopeError> {
-        if !self.config.enabled {
+    async fn decode(&self, key: &[u8], stored: Vec<u8>) -> Result<Vec<u8>, EnvelopeError> {
+        if self.strategy == SealStrategy::None {
             return if is_sealed(&stored) {
-                Err(EnvelopeError::Disabled)
+                Err(EnvelopeError::Plaintext)
             } else {
                 Ok(stored)
             };
@@ -619,35 +838,45 @@ impl<S> EnvelopeKvStore<S> {
         if !is_sealed(&stored) {
             return Err(EnvelopeError::Malformed("missing the BDPENV1 envelope"));
         }
-        self.keyring.open(&self.namespace, key, &stored)
+        self.keyring
+            .open(&self.namespace, key, &stored, self.strategy)
+            .await
+    }
+
+    /// Like `decode`, with an erased record read as absent: its epoch is
+    /// gone by policy, so the caller sees a missing row (a fresh load), not
+    /// a broken store.
+    async fn decode_or_absent(
+        &self,
+        key: &[u8],
+        stored: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, KvError> {
+        match self.decode(key, stored).await {
+            Ok(value) => Ok(Some(value)),
+            Err(EnvelopeError::Erased { kek_id }) => {
+                tracing::warn!(
+                    namespace = %String::from_utf8_lossy(&self.namespace),
+                    key = %String::from_utf8_lossy(key),
+                    kek_id = %hex::encode(kek_id),
+                    "record sealed under an erased epoch: reading it as absent"
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
 impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         match self.inner.get(key).await? {
-            Some(stored) => match self.decode(key, stored) {
-                Ok(value) => Ok(Some(value)),
-                // Sealed under a retired epoch: the record is erased by
-                // policy, so it reads as absent (a consent looks deleted,
-                // not broken) rather than as a backend failure.
-                Err(EnvelopeError::KeyRetired { epoch }) => {
-                    tracing::warn!(
-                        namespace = %String::from_utf8_lossy(&self.namespace),
-                        key = %String::from_utf8_lossy(key),
-                        epoch,
-                        "record sealed under a retired epoch: reading it as absent"
-                    );
-                    Ok(None)
-                }
-                Err(e) => Err(e.into()),
-            },
+            Some(stored) => self.decode_or_absent(key, stored).await,
             None => Ok(None),
         }
     }
 
     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
-        let stored = self.encode(key, value)?;
+        let stored = self.encode(key, value).await?;
         self.inner.put(key, &stored).await
     }
 
@@ -657,23 +886,21 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
 
     async fn list_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
         let mut out = Vec::new();
-        let mut retired = 0usize;
+        let mut erased = 0usize;
         for (key, stored) in self.inner.list_all().await? {
-            match self.decode(&key, stored) {
+            match self.decode(&key, stored).await {
                 Ok(value) => out.push((key, value)),
-                // A record left under a retired epoch is erased by
-                // definition; it must not wedge every scan of the namespace
-                // (the retention janitor, `find_by`). The re-wrap sweep
-                // deletes such records.
-                Err(EnvelopeError::KeyRetired { .. }) => retired += 1,
+                // Erased by definition; it must not wedge every scan of
+                // the namespace. The row goes with its TTL.
+                Err(EnvelopeError::Erased { .. }) => erased += 1,
                 Err(e) => return Err(e.into()),
             }
         }
-        if retired > 0 {
+        if erased > 0 {
             tracing::warn!(
                 namespace = %String::from_utf8_lossy(&self.namespace),
-                retired,
-                "skipped records sealed under a retired epoch (erased; the sweep deletes them)"
+                erased,
+                "skipped records sealed under an erased epoch"
             );
         }
         Ok(out)
@@ -686,10 +913,10 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
 
     async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
         match self.inner.get_versioned(key).await? {
-            Some(Versioned { value, version }) => Ok(Some(Versioned {
-                value: self.decode(key, value)?,
-                version,
-            })),
+            Some(Versioned { value, version }) => Ok(self
+                .decode_or_absent(key, value)
+                .await?
+                .map(|value| Versioned { value, version })),
             None => Ok(None),
         }
     }
@@ -700,13 +927,13 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
         expected: Option<u64>,
         value: &[u8],
     ) -> Result<CasOutcome, KvError> {
-        let stored = self.encode(key, value)?;
+        let stored = self.encode(key, value).await?;
         match self.inner.put_if_version(key, expected, &stored).await? {
             CasOutcome::Conflict {
                 current: Some(Versioned { value, version }),
             } => Ok(CasOutcome::Conflict {
                 current: Some(Versioned {
-                    value: self.decode(key, value)?,
+                    value: self.decode(key, value).await?,
                     version,
                 }),
             }),
@@ -720,7 +947,7 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
         expected: u64,
         value: &[u8],
     ) -> Result<CasOutcome, KvError> {
-        let stored = self.encode(key, value)?;
+        let stored = self.encode(key, value).await?;
         match self
             .inner
             .rewrite_if_version(key, expected, &stored)
@@ -730,7 +957,7 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
                 current: Some(Versioned { value, version }),
             } => Ok(CasOutcome::Conflict {
                 current: Some(Versioned {
-                    value: self.decode(key, value)?,
+                    value: self.decode(key, value).await?,
                     version,
                 }),
             }),
@@ -739,845 +966,82 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
     }
 }
 
-/// What a re-wrap sweep did to one namespace.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RewrapReport {
-    pub namespace: String,
-    /// Records looked at.
-    pub scanned: usize,
-    /// Records moved to the current epoch (sealed records under an open
-    /// older epoch, and plaintext records sealed for the first time).
-    pub rewrapped: usize,
-    /// Records changed concurrently and left to their own write.
-    pub conflicts: usize,
-    /// Records under a retired epoch: erased by definition, and deleted by
-    /// the sweep so they no longer occupy the namespace.
-    pub retired: usize,
-    /// Records under a key this deployment knows that could not be
-    /// re-wrapped (tampered). They keep the sweep from completing.
-    pub unreadable: usize,
-    /// Records under a key id this deployment has never known: another
-    /// deployment's row, or one from before the epoch ledger existed.
-    /// They cannot be attributed to an epoch, so they are reported and
-    /// left in place — they never defer a retirement (RFC-0014).
-    pub foreign: usize,
-    /// The epochs of the records counted in `unreadable` and `conflicts`,
-    /// sorted: a retirement is deferred only when one of the retiring
-    /// epochs is named here.
-    pub blocked_epochs: Vec<u32>,
-}
+// ── EnvelopeRuntime ──────────────────────────────────────────────────────
 
-impl<S: KvStore> EnvelopeKvStore<S> {
-    /// Move every record of the namespace to the current epoch (RFC-0014).
-    ///
-    /// Each write is conditioned on the record's version, so a record
-    /// updated during the sweep is skipped: its own write sealed it under
-    /// the current key already, or the next sweep gets it.
-    ///
-    /// The sweep lists keys only and reads each record once, and it
-    /// rewrites a record in place ([`KvStore::rewrite_if_version`]): a row
-    /// in a TTL namespace keeps the deadline it had, since re-sealing it
-    /// says nothing about its age.
-    pub async fn rewrap_all(&self) -> Result<RewrapReport, KvError> {
-        let mut report = RewrapReport {
-            namespace: String::from_utf8_lossy(&self.namespace).into_owned(),
-            ..RewrapReport::default()
-        };
-        if !self.config.enabled {
-            return Ok(report);
-        }
-        let keys = self.keyring.get()?;
-        /// Note that `epoch` still has a record the sweep could not move.
-        fn block(report: &mut RewrapReport, epoch: Option<u32>) {
-            if let Some(epoch) = epoch {
-                if !report.blocked_epochs.contains(&epoch) {
-                    report.blocked_epochs.push(epoch);
-                }
-            }
-        }
-        for key in self.inner.list_keys_with_prefix(&[]).await? {
-            report.scanned += 1;
-            let Some(Versioned { value, version }) = self.inner.get_versioned(&key).await? else {
-                continue;
-            };
-            let replacement = match record_kek_id(&value) {
-                Some(id) if id == keys.current.id => continue,
-                Some(id) => match keys.for_id(&id) {
-                    Ok(old) => match rewrap(old, &keys.current, &self.namespace, &key, &value) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::warn!(
-                                namespace = %report.namespace,
-                                key = %String::from_utf8_lossy(&key),
-                                epoch = keys.epoch_for_id(&id),
-                                error = %e,
-                                "record cannot be re-wrapped"
-                            );
-                            report.unreadable += 1;
-                            block(&mut report, keys.epoch_for_id(&id));
-                            continue;
-                        }
-                    },
-                    Err(EnvelopeError::KeyRetired { .. }) => {
-                        // Unreadable forever: remove the ciphertext so scans
-                        // and the janitor never trip over it again. The trait
-                        // has no versioned delete, so re-read first and leave
-                        // a record that was rewritten since to its writer —
-                        // deleting it would erase a live record.
-                        match self.inner.get_versioned(&key).await? {
-                            Some(v) if v.version == version => {
-                                self.inner.delete(&key).await?;
-                                report.retired += 1;
-                            }
-                            Some(v) if record_kek_id(&v.value) == Some(keys.current.id) => {
-                                report.rewrapped += 1;
-                            }
-                            Some(_) => {
-                                report.conflicts += 1;
-                                block(&mut report, keys.epoch_for_id(&id));
-                            }
-                            // Deleted concurrently: nothing left to erase.
-                            None => {}
-                        }
-                        continue;
-                    }
-                    // A key id this deployment has never known: it cannot
-                    // be attributed to an epoch of ours, so it is counted
-                    // apart and left alone rather than holding a retirement
-                    // open for ever.
-                    Err(EnvelopeError::WrongKek { record, .. }) => {
-                        tracing::warn!(
-                            namespace = %report.namespace,
-                            key = %String::from_utf8_lossy(&key),
-                            kek_id = %hex(&record),
-                            "record sealed under a key id this deployment has never derived; \
-                             leaving it in place"
-                        );
-                        report.foreign += 1;
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            namespace = %report.namespace,
-                            key = %String::from_utf8_lossy(&key),
-                            error = %e,
-                            "record cannot be re-wrapped"
-                        );
-                        report.unreadable += 1;
-                        block(&mut report, keys.epoch_for_id(&id));
-                        continue;
-                    }
-                },
-                // An unsealed record (written while the envelope was
-                // off): seal it.
-                None => seal(&keys.current, &self.namespace, &key, &value),
-            };
-            match self
-                .inner
-                .rewrite_if_version(&key, version, &replacement)
-                .await?
-            {
-                CasOutcome::Stored { .. } => report.rewrapped += 1,
-                // Another writer (a concurrent sweep on another instance, or
-                // the record's own update) already put it under the current
-                // epoch: that is the outcome we wanted.
-                CasOutcome::Conflict { current: Some(v) }
-                    if record_kek_id(&v.value) == Some(keys.current.id) =>
-                {
-                    report.rewrapped += 1
-                }
-                // The record was deleted while the sweep held it: there is
-                // nothing left to re-wrap, so the sweep is still clean.
-                CasOutcome::Conflict { current: None } => {}
-                CasOutcome::Conflict { .. } => {
-                    report.conflicts += 1;
-                    block(
-                        &mut report,
-                        record_kek_id(&value).and_then(|id| keys.epoch_for_id(&id)),
-                    );
-                }
-            }
-        }
-        report.blocked_epochs.sort_unstable();
-        Ok(report)
-    }
-}
-
-// Object-safe view of `EnvelopeKvStore::rewrap_all`: `EnvelopeRuntime` is
-// not generic over the backend (its consumers hold a plain
-// `&EnvelopeRuntime`), so the sweep targets are erased here. Crate-private
-// — callers hand over the concrete store.
-trait Rewrapper: Send + Sync {
-    fn rewrap_all_boxed(
-        &self,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<RewrapReport, KvError>> + Send + '_>,
-    >;
-}
-
-impl<S: KvStore + 'static> Rewrapper for EnvelopeKvStore<S> {
-    fn rewrap_all_boxed(
-        &self,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<RewrapReport, KvError>> + Send + '_>,
-    > {
-        Box::pin(self.rewrap_all())
-    }
-}
-
-// ── Epoch ledger and runtime (RFC-0014) ──────────────────────────────────
-
-/// What the deployment has recorded about its envelope epochs.
-/// Format tag of the stored ledger (AR-5).
-const LEDGER_MAGIC: &[u8; 4] = b"BDPL";
-const LEDGER_VERSION: u8 = 2;
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub struct EpochLedgerState {
-    /// The epoch new writes are sealed under.
-    pub current_epoch: u32,
-    /// Epochs whose keys are never derived.
-    pub retired_epochs: Vec<u32>,
-    /// The highest epoch whose re-wrap sweep completed on every target.
-    pub rewrapped_through: u32,
-    /// The `kek_id` of every epoch that was ever open here, so a retired
-    /// epoch's records are recognised without deriving its key.
-    pub kek_ids: Vec<(u32, [u8; KEK_ID_LEN])>,
-    /// The highest retired epoch whose leftover rows a sweep has deleted.
-    ///
-    /// A retirement is recorded at the end of the sweep that emptied the
-    /// epoch, so rows a straggler writes under it *after* that sweep are
-    /// still there. While this lags the highest retired epoch, every boot
-    /// sweeps once more; the sweep that comes back clean sets it and the
-    /// scans stop (RFC-0014).
-    pub erased_through: u32,
-}
-
-/// Decode a stored ledger of the current format version.
-fn decode_ledger(bytes: &[u8]) -> Result<EpochLedgerState, EnvelopeError> {
-    match (bytes.len() >= 5 && &bytes[..4] == LEDGER_MAGIC).then(|| bytes[4]) {
-        Some(other) if other != LEDGER_VERSION => Err(EnvelopeError::Epoch(format!(
-            "the epoch ledger is format version {other}, this build reads version \
-             {LEDGER_VERSION}: a newer instance wrote it, run the newer build"
-        ))),
-        _ => crate::versioned::deserialize(LEDGER_MAGIC, LEDGER_VERSION, bytes)
-            .map_err(|e| EnvelopeError::Epoch(e.to_string())),
-    }
-}
-
-/// Before and after a [`KvEpochLedger::reconcile`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reconciled {
-    pub before: EpochLedgerState,
-    pub after: EpochLedgerState,
-}
-
-// Persistence of `EpochLedgerState` (the `store_meta` namespace). Erased
-// for the same reason as `Rewrapper`, and crate-private for the same
-// reason: `KvEpochLedger` is the only implementation.
-trait EpochLedger: Send + Sync {
-    /// Record `current`, `retired` and the ids of the `open` epochs' keys if
-    /// they do not roll the ledger back; returns the state before and after.
-    ///
-    /// Recording a retirement is the last step of re-wrap-then-retire, not
-    /// the first: the caller must have moved every record still sealed
-    /// under `retired` to `current` before it calls this
-    /// ([`EnvelopeRuntime::activate`] does), because from the next boot on
-    /// nothing derives those keys.
-    fn reconcile(
-        &self,
-        current: u32,
-        retired: Vec<u32>,
-        open: Vec<(u32, [u8; KEK_ID_LEN])>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Reconciled, EnvelopeError>> + Send + '_>,
-    >;
-
-    /// Record that every target is re-wrapped through `epoch`.
-    fn mark_rewrapped(
-        &self,
-        epoch: u32,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EnvelopeError>> + Send + '_>>;
-
-    /// Record that a sweep deleted the rows left under every retired epoch
-    /// up to and including `epoch` (RFC-0014). Until this catches up with
-    /// the highest retired epoch, every boot sweeps once more.
-    fn mark_erased(
-        &self,
-        epoch: u32,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EnvelopeError>> + Send + '_>>;
-}
-
-const LEDGER_KEY: &[u8] = b"envelope";
-
-/// The epoch ledger over a KV namespace, with compare-and-swap.
-#[derive(Debug)]
-pub struct KvEpochLedger<S> {
-    store: S,
-}
-
-impl<S: KvStore> KvEpochLedger<S> {
-    pub fn new(store: S) -> Self {
-        Self { store }
-    }
-
-    async fn read(&self) -> Result<(EpochLedgerState, Option<u64>), EnvelopeError> {
-        match self
-            .store
-            .get_versioned(LEDGER_KEY)
-            .await
-            .map_err(|e| EnvelopeError::Epoch(e.to_string()))?
-        {
-            Some(Versioned { value, version }) => Ok((decode_ledger(&value)?, Some(version))),
-            None => Ok((EpochLedgerState::default(), None)),
-        }
-    }
-
-    /// Write `state` if the record is still at `version`; `false` when it
-    /// is not (another instance wrote in between).
-    async fn try_write(
-        &self,
-        version: Option<u64>,
-        state: &EpochLedgerState,
-    ) -> Result<bool, EnvelopeError> {
-        let bytes = crate::versioned::serialize(LEDGER_MAGIC, LEDGER_VERSION, state)
-            .map_err(|e| EnvelopeError::Epoch(e.to_string()))?;
-        match self
-            .store
-            .put_if_version(LEDGER_KEY, version, &bytes)
-            .await
-            .map_err(|e| EnvelopeError::Epoch(e.to_string()))?
-        {
-            CasOutcome::Stored { .. } => Ok(true),
-            CasOutcome::Conflict { .. } => Ok(false),
-        }
-    }
-
-    async fn write(
-        &self,
-        version: Option<u64>,
-        state: &EpochLedgerState,
-    ) -> Result<(), EnvelopeError> {
-        if self.try_write(version, state).await? {
-            Ok(())
-        } else {
-            Err(EnvelopeError::Epoch(CONCURRENT_LEDGER_WRITE.into()))
-        }
-    }
-}
-
-/// What a lost compare-and-swap on the ledger reads as.
-const CONCURRENT_LEDGER_WRITE: &str =
-    "the epoch ledger changed concurrently; another instance is rotating, retry";
-
-/// How many times [`KvEpochLedger::reconcile`] re-reads and re-writes the
-/// ledger after losing the compare-and-swap. Two instances booting against
-/// an empty ledger both write with `version: None` and one loses; a boot
-/// must not fail on that (the losing side simply re-reads the winner's
-/// record and finds its own plan already there, or adds to it).
-const RECONCILE_ATTEMPTS: usize = 3;
-
-impl<S: KvStore + 'static> EpochLedger for KvEpochLedger<S> {
-    fn reconcile(
-        &self,
-        current: u32,
-        retired: Vec<u32>,
-        open: Vec<(u32, [u8; KEK_ID_LEN])>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Reconciled, EnvelopeError>> + Send + '_>,
-    > {
-        Box::pin(async move {
-            // Two instances booting together both read an empty ledger and
-            // both write with `version: None`; the loser re-reads and tries
-            // again instead of failing the boot.
-            for attempt in 1..=RECONCILE_ATTEMPTS {
-                let (before, version) = self.read().await?;
-                if current < before.current_epoch {
-                    return Err(EnvelopeError::Epoch(format!(
-                        "configured epoch {current} is below the recorded epoch {}: a rollback; \
-                         restore tee.store_envelope.epoch",
-                        before.current_epoch
-                    )));
-                }
-                // Retirement is one-way: an epoch the ledger records as
-                // retired is never derived again, whatever the configuration
-                // says now (otherwise "erased by retirement" would mean
-                // "erased until someone edits a file").
-                if let Some((e, _)) = open.iter().find(|(e, _)| before.retired_epochs.contains(e)) {
-                    return Err(EnvelopeError::Epoch(format!(
-                        "epoch {e} is recorded as retired and cannot be reopened; remove it from \
-                         the open epochs (tee.store_envelope.retired_epochs must keep it)"
-                    )));
-                }
-                if let Some(e) = retired.iter().find(|e| !before.retired_epochs.contains(e)) {
-                    if *e >= current {
-                        return Err(EnvelopeError::Epoch(format!(
-                            "cannot retire epoch {e}: not below the current epoch {current}"
-                        )));
-                    }
-                }
-                let mut retired_all = before.retired_epochs.clone();
-                for e in retired.iter().copied() {
-                    if !retired_all.contains(&e) {
-                        retired_all.push(e);
-                    }
-                }
-                retired_all.sort_unstable();
-                let mut kek_ids = before.kek_ids.clone();
-                for (e, id) in open.iter().copied() {
-                    match kek_ids.iter().find(|(k, _)| *k == e) {
-                        Some((_, known)) if *known != id => {
-                            return Err(EnvelopeError::Epoch(format!(
-                                "epoch {e} derives a different key than recorded: the enclave \
-                                 identity changed; this store belongs to another deployment"
-                            )));
-                        }
-                        Some(_) => {}
-                        None => kek_ids.push((e, id)),
-                    }
-                }
-                kek_ids.sort_unstable_by_key(|(e, _)| *e);
-                let after = EpochLedgerState {
-                    current_epoch: current,
-                    retired_epochs: retired_all,
-                    rewrapped_through: before.rewrapped_through,
-                    kek_ids,
-                    erased_through: before.erased_through,
-                };
-                if after == before && version.is_some() {
-                    return Ok(Reconciled { before, after });
-                }
-                if self.try_write(version, &after).await? {
-                    return Ok(Reconciled { before, after });
-                }
-                tracing::info!(
-                    attempt,
-                    "the epoch ledger changed while this instance reconciled it; re-reading"
-                );
-            }
-            Err(EnvelopeError::Epoch(format!(
-                "{CONCURRENT_LEDGER_WRITE} (gave up after {RECONCILE_ATTEMPTS} attempts)"
-            )))
-        })
-    }
-
-    fn mark_rewrapped(
-        &self,
-        epoch: u32,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EnvelopeError>> + Send + '_>>
-    {
-        Box::pin(async move {
-            let (mut state, version) = self.read().await?;
-            if state.rewrapped_through >= epoch {
-                return Ok(());
-            }
-            state.rewrapped_through = epoch;
-            self.write(version, &state).await
-        })
-    }
-
-    fn mark_erased(
-        &self,
-        epoch: u32,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EnvelopeError>> + Send + '_>>
-    {
-        Box::pin(async move {
-            let (mut state, version) = self.read().await?;
-            if state.erased_through >= epoch {
-                return Ok(());
-            }
-            state.erased_through = epoch;
-            self.write(version, &state).await
-        })
-    }
-}
-
-/// Derives the KEK of one epoch (the enclave's `derive_key`, RFC-0014).
-///
-/// Implemented for any `Fn(u32) -> Option<StoreKek>`; `None` means the key
-/// cannot be derived here.
-pub trait EpochKeyDeriver: Send + Sync {
-    /// The KEK of `epoch`, if this deployment can derive it.
-    fn derive(&self, epoch: u32) -> Option<StoreKek>;
-}
-
-impl<F: Fn(u32) -> Option<StoreKek> + Send + Sync> EpochKeyDeriver for F {
-    fn derive(&self, epoch: u32) -> Option<StoreKek> {
-        self(epoch)
-    }
-}
-
-/// What the enclave can derive for this boot: the configured current
-/// epoch, the keys of every open epoch, and the epochs to retire. The
-/// runtime turns it into [`EpochKeys`] with the ledger's record of the
-/// retired epochs' key ids.
-#[derive(Clone)]
-pub struct EpochPlan {
-    /// The epoch new writes are sealed under.
-    pub current: u32,
-    /// The key of every open epoch, `current` included.
-    pub keks: Vec<(u32, StoreKek)>,
-    /// The epochs this configuration retires. Each is swept before its
-    /// retirement is recorded; one that never held a record sweeps
-    /// nothing and is recorded the same way.
-    pub retired: Vec<u32>,
-    /// How to derive the key of an epoch this boot retires (RFC-0014).
-    /// A retired epoch's key is never derived again, but the boot that
-    /// retires one needs it once: records still sealed under it are
-    /// re-wrapped to the current epoch before the retirement is recorded,
-    /// so a straggler's writes are not erased.
-    ///
-    /// Required to retire anything: without it
-    /// [`EnvelopeRuntime::activate`] refuses the retirement rather than
-    /// recording it blind, and if the deriver cannot produce the key the
-    /// retirement is deferred to the next boot. Nothing is ever erased
-    /// where it lies.
-    pub deriver: Option<Arc<dyn EpochKeyDeriver>>,
-}
-
-impl std::fmt::Debug for EpochPlan {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The epochs, never the keys.
-        f.debug_struct("EpochPlan")
-            .field("current", &self.current)
-            .field(
-                "open_epochs",
-                &self.keks.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
-            )
-            .field("retired", &self.retired)
-            .field("deriver", &self.deriver.is_some())
-            .finish()
-    }
-}
-
-/// What a binary hands `run_server`: the keyring the stores were built
-/// with, the sealed namespaces to sweep, and the ledger.
-#[derive(Clone)]
+/// What a binary hands `boot_tee`: the keyring the stores were built with
+/// and the envelope configuration, so the boot can install the keys and
+/// start the epoch janitor.
+#[derive(Clone, Debug)]
 pub struct EnvelopeRuntime {
     pub keyring: EnvelopeKeyring,
-    targets: Vec<Arc<dyn Rewrapper>>,
-    ledger: Option<Arc<dyn EpochLedger>>,
-}
-
-impl std::fmt::Debug for EnvelopeRuntime {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EnvelopeRuntime")
-            .field("targets", &self.targets.len())
-            .field("ledger", &self.ledger.is_some())
-            .finish_non_exhaustive()
-    }
+    config: EnvelopeConfig,
 }
 
 /// Outcome of [`EnvelopeRuntime::activate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Activation {
-    pub current_epoch: u32,
-    pub open_epochs: Vec<u32>,
-    pub retired_epochs: Vec<u32>,
-    /// The epoch recorded before this boot (0: none).
-    pub previous_epoch: u32,
-    /// Epochs this boot retires once the sweep has moved the records still
-    /// sealed under them to the current epoch (RFC-0014): open for this
-    /// process, retired in the ledger from the next boot on.
-    pub retiring_epochs: Vec<u32>,
-    /// A re-wrap sweep was started.
-    pub sweeping: bool,
+    /// Today's day number: the epoch new `epoch` writes are sealed under.
+    pub today: u32,
+    /// The epoch days held in memory after loading and pruning.
+    pub epochs: Vec<u32>,
+    /// The epoch days this boot pruned (erased).
+    pub pruned: Vec<u32>,
 }
 
 impl EnvelopeRuntime {
-    pub fn new(keyring: EnvelopeKeyring) -> Self {
-        Self {
-            keyring,
-            targets: Vec::new(),
-            ledger: None,
-        }
+    pub fn new(keyring: EnvelopeKeyring, config: EnvelopeConfig) -> Self {
+        Self { keyring, config }
     }
 
-    /// A sealed namespace to include in re-wrap sweeps.
-    pub fn with_target<S: KvStore + 'static>(mut self, target: Arc<EnvelopeKvStore<S>>) -> Self {
-        self.targets.push(target);
-        self
+    /// The envelope configuration the stores were wired with.
+    pub fn config(&self) -> &EnvelopeConfig {
+        &self.config
     }
 
-    pub fn with_ledger<S: KvStore + 'static>(mut self, ledger: Arc<KvEpochLedger<S>>) -> Self {
-        self.ledger = Some(ledger);
-        self
-    }
-
-    /// Reconcile the ledger with `plan`, install the keys, and start a
-    /// re-wrap sweep if the epoch advanced, an earlier sweep never
-    /// finished, or a retirement is pending.
-    ///
-    /// Retirement is re-wrap-then-retire (RFC-0014), with no exception:
-    /// the boot that retires an epoch derives its key, keeps it open for
-    /// its own process, sweeps every target, and records the retirement
-    /// only when the sweep left nothing under that epoch. An epoch that
-    /// never held a record sweeps nothing and is recorded the same way.
-    /// If the key cannot be derived the retirement is deferred to the next
-    /// boot (nothing is erased where it lies), and a plan with no deriver
-    /// at all is refused. Retirement stays one-way: a recorded epoch is
-    /// never reopened.
-    ///
-    /// The sweep is spawned detached; `Activation::sweeping` says whether
-    /// one started.
-    pub async fn activate(&self, plan: EpochPlan) -> Result<Activation, EnvelopeError> {
-        let open_ids: Vec<(u32, [u8; KEK_ID_LEN])> =
-            plan.keks.iter().map(|(e, k)| (*e, k.id)).collect();
-        let Some(ledger) = &self.ledger else {
-            if !plan.retired.is_empty() {
-                return Err(EnvelopeError::Epoch(
-                    "retiring an epoch needs the epoch ledger (store_meta)".into(),
-                ));
-            }
-            let keys = EpochKeys::new(plan.current, plan.keks, Vec::new())?;
-            let activation = Activation {
-                current_epoch: keys.current_epoch,
-                open_epochs: keys.open_epochs(),
-                retired_epochs: Vec::new(),
-                previous_epoch: 0,
-                retiring_epochs: Vec::new(),
-                sweeping: false,
-            };
-            self.keyring.install_epochs(keys)?;
-            return Ok(activation);
-        };
-        if plan.current == 0 {
-            return Err(EnvelopeError::Epoch(
-                "tee.store_envelope.epoch must be at least 1".into(),
-            ));
-        }
-        // The epoch and this boot's key ids are recorded first and the
-        // retirements below: an epoch whose records may still be live is
-        // swept before it is retired, or "retiring" would mean "erasing
-        // whatever the last sweep missed" (RFC-0014).
-        let Reconciled { before, mut after } = ledger
-            .reconcile(plan.current, Vec::new(), open_ids.clone())
-            .await?;
-
-        let mut keks = plan.keks;
-        // Retirements this boot asks for that the ledger does not know yet.
-        // Every one of them is derived and swept; only a target-less
-        // runtime (nothing to sweep) records one straight away.
-        let mut retire_now: Vec<u32> = Vec::new();
-        let mut retire_after_sweep: Vec<u32> = Vec::new();
-        // Key ids of retiring epochs the ledger does not know yet — a store
-        // sealed before the ledger existed has none. Recorded with the
-        // retirement, so later boots recognise those records as retired
-        // (readable as absent, deleted by the sweep) instead of as another
-        // deployment's.
-        let mut learned_ids: Vec<(u32, [u8; KEK_ID_LEN])> = Vec::new();
-        for epoch in plan.retired.iter().copied() {
-            if after.retired_epochs.contains(&epoch) {
-                continue;
-            }
-            if epoch >= plan.current {
-                return Err(EnvelopeError::Epoch(format!(
-                    "cannot retire epoch {epoch}: not below the current epoch {}",
-                    plan.current
-                )));
-            }
-            let recorded = after
-                .kek_ids
-                .iter()
-                .find(|(e, _)| *e == epoch)
-                .map(|(_, id)| *id);
-            // Retiring without deriving would record an erasure this boot
-            // cannot carry out: records under the epoch would stay in the
-            // namespace, unreadable and unattributable. Refuse instead.
-            let Some(deriver) = plan.deriver.as_ref() else {
-                return Err(EnvelopeError::Epoch(format!(
-                    "cannot retire epoch {epoch} without a key deriver: the boot that retires an \
-                     epoch re-wraps the records still sealed under it first (RFC-0014). Retire \
-                     from an instance whose enclave derives the store keys, or remove {epoch} \
-                     from tee.store_envelope.retired_epochs"
-                )));
-            };
-            let Some(kek) = deriver.derive(epoch) else {
-                // Fail closed: the enclave could not give the key back (a
-                // transient failure on this boot), so the sweep cannot move
-                // what is still under the epoch. Keep it out of the
-                // ledger's retired set and try again next boot.
-                tracing::warn!(
-                    epoch,
-                    "cannot derive the key of the epoch this boot retires; the retirement is \
-                     deferred to the next boot and nothing is erased"
-                );
-                continue;
-            };
-            if let Some(recorded) = recorded {
-                if kek.id != recorded {
-                    return Err(EnvelopeError::Epoch(format!(
-                        "epoch {epoch} derives a different key than recorded: the enclave \
-                         identity changed; this store belongs to another deployment"
-                    )));
-                }
-            } else {
-                learned_ids.push((epoch, kek.id));
-            }
-            if self.targets.is_empty() {
-                // No namespace to sweep: nothing can be left behind, so the
-                // retirement is recorded straight away.
-                retire_now.push(epoch);
-            } else {
-                keks.push((epoch, kek));
-                retire_after_sweep.push(epoch);
-            }
-        }
-        let mut record_ids = open_ids.clone();
-        record_ids.extend(learned_ids.iter().copied());
-        if !retire_now.is_empty() || !learned_ids.is_empty() {
-            after = ledger
-                .reconcile(plan.current, retire_now, record_ids.clone())
-                .await?
-                .after;
-        }
-        // Every epoch the ledger records as retired stays retired, not only
-        // the ones this boot's configuration names. One that was never open
-        // here has no key id, and needs none: nothing was sealed under it.
-        let mut retired_ids = Vec::with_capacity(after.retired_epochs.len());
-        for e in &after.retired_epochs {
-            if let Some((_, id)) = after.kek_ids.iter().find(|(k, _)| k == e) {
-                retired_ids.push((*e, *id));
-            }
-        }
-        let keys = EpochKeys::new(plan.current, keks, retired_ids)?;
-        let current_epoch = keys.current_epoch;
-        let open_epochs = keys.open_epochs();
-        let retired_epochs = keys.retired_epochs();
-        self.keyring.install_epochs(keys)?;
-        // The rows a sweep deletes are the ones under an epoch the ledger
-        // already records as retired; the epochs this boot is retiring are
-        // still open, so their leftovers belong to the *next* boot's sweep
-        // (RFC-0014 straggler residual).
-        let erasable_through = after.retired_epochs.iter().copied().max().unwrap_or(0);
-        // A retirement is pending, the epoch advanced, an earlier sweep
-        // never finished, or a recorded retirement has not been swept yet:
-        // in each case one scan moves everything to the current epoch and
-        // deletes what is under a retired one.
-        let sweeping = !self.targets.is_empty()
-            && (before.rewrapped_through < current_epoch
-                || !retire_after_sweep.is_empty()
-                || after.retired_epochs != before.retired_epochs
-                || after.erased_through < erasable_through);
-        let retiring_epochs = retire_after_sweep.clone();
-        if sweeping {
-            let targets = self.targets.clone();
-            let ledger = Arc::clone(ledger);
-            tokio::spawn(async move {
-                // `clean`: nothing this deployment can act on was left
-                // behind. A row under a key id we have never derived is
-                // counted apart (`foreign`) and warned about: it cannot be
-                // attributed to any of our epochs, so it must not hold a
-                // retirement — or one stray row from another deployment
-                // would defer every retirement for ever.
-                let mut clean = true;
-                let mut blocked: Vec<u32> = Vec::new();
-                for target in &targets {
-                    match target.rewrap_all_boxed().await {
-                        Ok(report) => {
-                            tracing::info!(?report, "store envelope re-wrap sweep");
-                            if report.foreign > 0 {
-                                tracing::warn!(
-                                    namespace = %report.namespace,
-                                    foreign = report.foreign,
-                                    "records sealed under a key id this deployment has never \
-                                     derived; they are left in place and hold nothing up"
-                                );
-                            }
-                            if report.conflicts > 0 || report.unreadable > 0 {
-                                clean = false;
-                            }
-                            blocked.extend(report.blocked_epochs.iter().copied());
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "store envelope re-wrap sweep failed");
-                            clean = false;
-                            // Nothing is known about what is left: treat
-                            // every retiring epoch as blocked.
-                            blocked.extend(retire_after_sweep.iter().copied());
-                        }
+    /// Install the enclave-derived keys, load the epoch rows, make sure
+    /// today's exists, prune the ones past retention, and start the hourly
+    /// janitor that keeps doing the last two.
+    pub async fn activate(
+        &self,
+        seed: StoreKek,
+        wrap: StoreKek,
+    ) -> Result<Activation, EnvelopeError> {
+        self.keyring.install(seed, wrap)?;
+        self.keyring.load_epochs().await?;
+        let today = self.keyring.today();
+        self.keyring.epoch_kek(today).await?;
+        let retention = self.config.epoch_retention_days;
+        let pruned = self.keyring.prune_epochs(retention).await?;
+        let epochs = self.keyring.loaded_epochs();
+        let keyring = self.keyring.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(JANITOR_EVERY);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                match keyring.prune_epochs(retention).await {
+                    Ok(days) if !days.is_empty() => {
+                        tracing::info!(?days, "store envelope: epochs past retention erased")
                     }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "store envelope: epoch prune failed"),
                 }
-                let deferred: Vec<u32> = retire_after_sweep
-                    .iter()
-                    .copied()
-                    .filter(|e| blocked.contains(e))
-                    .collect();
-                if !retire_after_sweep.is_empty() {
-                    if deferred.is_empty() {
-                        // Only now: every record that was still under a
-                        // retiring epoch is re-wrapped, so recording the
-                        // retirement erases nothing that was live at this
-                        // boot.
-                        match ledger
-                            .reconcile(current_epoch, retire_after_sweep.clone(), record_ids)
-                            .await
-                        {
-                            Ok(_) => tracing::info!(
-                                epochs = ?retire_after_sweep,
-                                "epochs retired after re-wrapping the records still sealed \
-                                 under them"
-                            ),
-                            Err(e) => tracing::warn!(
-                                error = %e,
-                                "could not record the retirement; it is retried at the next boot"
-                            ),
-                        }
-                    } else {
-                        tracing::warn!(
-                            epochs = ?deferred,
-                            "retirement deferred: the sweep left records sealed under these \
-                             epochs, so they stay open and the next boot tries again"
-                        );
-                    }
+                if let Err(e) = keyring.epoch_kek(keyring.today()).await {
+                    tracing::warn!(error = %e, "store envelope: could not prepare today's epoch");
                 }
-                if clean {
-                    match ledger.mark_rewrapped(current_epoch).await {
-                        Ok(()) => tracing::info!(
-                            epoch = current_epoch,
-                            "every consent record is sealed under the current epoch; earlier \
-                             epochs may be retired"
-                        ),
-                        Err(e) => tracing::warn!(error = %e, "could not record the re-wrap"),
-                    }
-                    if erasable_through > 0 {
-                        match ledger.mark_erased(erasable_through).await {
-                            Ok(()) => tracing::info!(
-                                epoch = erasable_through,
-                                "the rows left under the retired epochs are deleted; boots stop \
-                                 sweeping for them"
-                            ),
-                            Err(e) => {
-                                tracing::warn!(error = %e, "could not record the erasure sweep")
-                            }
-                        }
-                    }
-                } else {
-                    tracing::warn!(
-                        epoch = current_epoch,
-                        "re-wrap sweep left records behind; it runs again at the next boot"
-                    );
-                }
-            });
-        }
+            }
+        });
         Ok(Activation {
-            current_epoch,
-            open_epochs,
-            retired_epochs,
-            previous_epoch: before.current_epoch,
-            retiring_epochs,
-            sweeping,
+            today,
+            epochs,
+            pruned,
         })
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
     use bdp_kv_store::test_utils;
@@ -1651,65 +1115,152 @@ mod tests {
     fn test_keyring_install_semantics() {
         let ring = EnvelopeKeyring::new();
         assert_eq!(ring.kek_id(), None);
-        assert!(ring.install(kek(1)).is_ok());
-        assert!(ring.install(kek(1)).is_ok());
+        assert!(ring.install(kek(1), kek(9)).is_ok());
+        assert!(ring.install(kek(1), kek(9)).is_ok());
         assert_eq!(
-            ring.install(kek(2)),
+            ring.install(kek(2), kek(9)),
             Err(EnvelopeError::KeyAlreadyInstalled)
         );
         assert_eq!(ring.kek_id(), Some(kek(1).id()));
         assert!(!format!("{:?}", kek(1)).contains("01010101"));
+        assert!(!format!("{ring:?}").contains("01010101"));
     }
 
+    #[test]
+    fn test_config_strategies_and_validation() {
+        let cfg = EnvelopeConfig::default();
+        assert_eq!(cfg.epoch_retention_days, 60);
+        assert_eq!(cfg.strategy("consent_records"), SealStrategy::Seed);
+        assert_eq!(cfg.strategy("sync_heads"), SealStrategy::Seed);
+        assert_eq!(cfg.strategy("snapshots"), SealStrategy::Epoch);
+        assert_eq!(cfg.strategy("sync_state"), SealStrategy::Epoch);
+        assert_eq!(cfg.strategy("instances"), SealStrategy::None);
+        let known = ["consent_records", "snapshots", "instances"];
+        assert_eq!(cfg.validate(&known), Ok(()));
+
+        let mut cfg = EnvelopeConfig::default();
+        cfg.namespaces
+            .insert("snapshots".into(), SealStrategy::Seed);
+        assert_eq!(cfg.strategy("snapshots"), SealStrategy::Seed);
+        assert_eq!(cfg.strategy("sync_state"), SealStrategy::Epoch);
+        assert_eq!(cfg.validate(&known), Ok(()));
+
+        cfg.namespaces.insert("typo".into(), SealStrategy::None);
+        assert!(cfg.validate(&known).unwrap_err().contains("typo"));
+        cfg.namespaces.remove("typo");
+        cfg.namespaces
+            .insert(META_NAMESPACE.into(), SealStrategy::None);
+        assert!(cfg.validate(&known).unwrap_err().contains("always sealed"));
+        cfg.namespaces.remove(META_NAMESPACE);
+        cfg.epoch_retention_days = 0;
+        assert!(cfg
+            .validate(&known)
+            .unwrap_err()
+            .contains("epoch_retention_days"));
+    }
+
+    #[test]
+    fn test_config_deserializes_the_documented_shape() {
+        let cfg: EnvelopeConfig = serde_json::from_str(
+            r#"{"epoch_retention_days": 30, "namespaces": {"instances": "none", "sync_heads": "epoch"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.epoch_retention_days, 30);
+        assert_eq!(cfg.strategy("instances"), SealStrategy::None);
+        assert_eq!(cfg.strategy("sync_heads"), SealStrategy::Epoch);
+        assert_eq!(cfg.strategy("consent_records"), SealStrategy::Seed);
+        let empty: EnvelopeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, EnvelopeConfig::default());
+        assert!(serde_json::from_str::<EnvelopeConfig>(r#"{"enabled": true}"#).is_err());
+    }
+
+    // ── Stores ─────────────────────────────────────────────────────────
+
+    /// A backend with a records namespace and the epoch rows' namespace.
     fn backend() -> InMemoryBackend {
-        InMemoryBackend::open(&[NamespaceConfig::new("records")])
+        InMemoryBackend::open(&[
+            NamespaceConfig::new("records"),
+            NamespaceConfig::new(META_NAMESPACE),
+        ])
+    }
+
+    /// A keyring on a settable clock, keys installed, meta attached.
+    fn ring_at(backend: &InMemoryBackend, day: &Arc<AtomicU32>) -> EnvelopeKeyring {
+        let clock = Arc::clone(day);
+        let ring = EnvelopeKeyring::with_clock(move || clock.load(Ordering::SeqCst));
+        ring.install(kek(1), kek(9)).unwrap();
+        ring.attach_meta(Arc::new(backend.namespace(META_NAMESPACE)));
+        ring
+    }
+
+    fn day(n: u32) -> Arc<AtomicU32> {
+        Arc::new(AtomicU32::new(n))
     }
 
     fn sealed(
         backend: &InMemoryBackend,
-        config: EnvelopeConfig,
         ring: EnvelopeKeyring,
+        strategy: SealStrategy,
     ) -> EnvelopeKvStore<InMemoryNamespace> {
-        EnvelopeKvStore::new(backend.namespace("records"), "records", ring, config)
+        EnvelopeKvStore::new(backend.namespace("records"), "records", ring, strategy)
+    }
+
+    async fn contract(strategy: SealStrategy) {
+        // A fresh backend per contract, like the backends' own suites.
+        let s = || {
+            let b = backend();
+            sealed(&b, ring_at(&b, &day(100)), strategy)
+        };
+        test_utils::test_basic_roundtrip(&s()).await;
+        test_utils::test_get_missing_returns_none(&s()).await;
+        test_utils::test_put_overwrites(&s()).await;
+        test_utils::test_delete(&s()).await;
+        test_utils::test_delete_missing_is_noop(&s()).await;
+        test_utils::test_list_all(&s()).await;
+        test_utils::test_list_all_empty(&s()).await;
+        test_utils::test_cas_insert_only_when_absent(&s()).await;
+        test_utils::test_cas_update_requires_current_version(&s()).await;
+        test_utils::test_plain_put_bumps_version(&s()).await;
     }
 
     #[tokio::test]
-    async fn test_kv_contract_through_the_envelope() {
-        let ring = EnvelopeKeyring::with_key(kek(1));
-        let cfg = EnvelopeConfig::default();
-        test_utils::test_basic_roundtrip(&sealed(&backend(), cfg, ring.clone())).await;
-        test_utils::test_get_missing_returns_none(&sealed(&backend(), cfg, ring.clone())).await;
-        test_utils::test_put_overwrites(&sealed(&backend(), cfg, ring.clone())).await;
-        test_utils::test_delete(&sealed(&backend(), cfg, ring.clone())).await;
-        test_utils::test_delete_missing_is_noop(&sealed(&backend(), cfg, ring.clone())).await;
-        test_utils::test_list_all(&sealed(&backend(), cfg, ring.clone())).await;
-        test_utils::test_list_all_empty(&sealed(&backend(), cfg, ring.clone())).await;
-        test_utils::test_cas_insert_only_when_absent(&sealed(&backend(), cfg, ring.clone())).await;
-        test_utils::test_cas_update_requires_current_version(&sealed(
-            &backend(),
-            cfg,
-            ring.clone(),
-        ))
-        .await;
-        test_utils::test_plain_put_bumps_version(&sealed(&backend(), cfg, ring)).await;
+    async fn test_kv_contract_through_every_strategy() {
+        contract(SealStrategy::Seed).await;
+        contract(SealStrategy::Epoch).await;
+        contract(SealStrategy::None).await;
     }
 
     #[tokio::test]
-    async fn test_backend_holds_ciphertext_only() {
+    async fn test_backend_holds_ciphertext_under_the_right_key() {
         let b = backend();
-        let store = sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        );
-        store.put(b"c-1", b"access-token-SECRET").await.unwrap();
-
+        let ring = ring_at(&b, &day(100));
+        let seed_store = sealed(&b, ring.clone(), SealStrategy::Seed);
+        seed_store.put(b"c-1", b"token").await.unwrap();
         let raw = b.namespace("records").get(b"c-1").await.unwrap().unwrap();
         assert!(is_sealed(&raw));
-        assert!(!raw.windows(b"SECRET".len()).any(|w| w == b"SECRET"));
+        assert_eq!(record_kek_id(&raw), Some(kek(1).id()));
+        assert!(!raw.windows(5).any(|w| w == b"token"));
+
+        let epoch_store = sealed(&b, ring.clone(), SealStrategy::Epoch);
+        epoch_store.put(b"s-1", b"snapshot").await.unwrap();
+        let raw = b.namespace("records").get(b"s-1").await.unwrap().unwrap();
+        assert!(is_sealed(&raw));
+        assert_ne!(record_kek_id(&raw), Some(kek(1).id()));
+        assert_eq!(ring.loaded_epochs(), vec![100]);
+        // The epoch row itself is sealed under the wrap key.
+        let row = b
+            .namespace(META_NAMESPACE)
+            .get(b"epoch:100")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record_kek_id(&row), Some(kek(9).id()));
+
+        let plain = sealed(&b, ring, SealStrategy::None);
+        plain.put(b"i-1", b"beat").await.unwrap();
         assert_eq!(
-            store.get(b"c-1").await.unwrap(),
-            Some(b"access-token-SECRET".to_vec())
+            b.namespace("records").get(b"i-1").await.unwrap().unwrap(),
+            b"beat"
         );
     }
 
@@ -1717,1137 +1268,193 @@ mod tests {
     async fn test_key_not_installed_fails_reads_and_writes() {
         let b = backend();
         let ring = EnvelopeKeyring::new();
-        let store = sealed(&b, EnvelopeConfig::default(), ring.clone());
-        let err = store.put(b"k", b"v").await.unwrap_err();
-        assert!(err.to_string().contains("not installed"), "{err}");
-        ring.install(kek(1)).unwrap();
-        store.put(b"k", b"v").await.unwrap();
-        assert_eq!(store.get(b"k").await.unwrap(), Some(b"v".to_vec()));
-    }
-
-    #[tokio::test]
-    async fn test_disabled_envelope_is_plaintext_and_refuses_sealed_records() {
-        let b = backend();
-        let ring = EnvelopeKeyring::with_key(kek(1));
-        sealed(&b, EnvelopeConfig::default(), ring.clone())
-            .put(b"sealed", b"v")
-            .await
-            .unwrap();
-        let off = sealed(&b, EnvelopeConfig { enabled: false }, ring);
-        off.put(b"plain", b"v").await.unwrap();
-        assert_eq!(
-            b.namespace("records").get(b"plain").await.unwrap(),
-            Some(b"v".to_vec())
-        );
-        assert!(off
-            .get(b"sealed")
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("disabled"));
-    }
-
-    // ── Epochs (RFC-0014) ──────────────────────────────────────────────
-
-    fn epochs(current: u32, open: &[u8], retired: &[u8]) -> EpochKeys {
-        let keks: Vec<(u32, StoreKek)> = open.iter().map(|&e| (u32::from(e), kek(e))).collect();
-        let retired: Vec<(u32, [u8; 8])> = retired
-            .iter()
-            .map(|&e| (u32::from(e), kek(e).id()))
-            .collect();
-        EpochKeys::new(current, keks, retired).unwrap()
-    }
-
-    /// The plan a binary hands `activate`: `open` epochs' keys, `retired`
-    /// epochs, and the deriver that gives a retiring epoch's key back for
-    /// the one boot that retires it.
-    fn plan_with_keys(current: u32, open: &[u8], retired: &[u32]) -> EpochPlan {
-        EpochPlan {
-            current,
-            keks: open.iter().map(|&e| (u32::from(e), kek(e))).collect(),
-            retired: retired.to_vec(),
-            deriver: Some(Arc::new(|epoch: u32| u8::try_from(epoch).ok().map(kek))),
-        }
-    }
-
-    /// Like [`plan_with_keys`] but with the deriver the test wants: `None`
-    /// for no deriver at all, or one that refuses some epochs.
-    fn plan_with_deriver(
-        current: u32,
-        open: &[u8],
-        retired: &[u32],
-        deriver: Option<Arc<dyn EpochKeyDeriver>>,
-    ) -> EpochPlan {
-        EpochPlan {
-            current,
-            keks: open.iter().map(|&e| (u32::from(e), kek(e))).collect(),
-            retired: retired.to_vec(),
-            deriver,
-        }
-    }
-
-    /// A backend with the two namespaces a runtime needs.
-    fn store_and_meta() -> InMemoryBackend {
-        InMemoryBackend::open(&[
-            NamespaceConfig::new("records"),
-            NamespaceConfig::new("store_meta"),
-        ])
-    }
-
-    /// Wait until `check` holds, or give up (the sweep is detached).
-    async fn eventually(
-        mut check: impl FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
-    ) -> bool {
-        for _ in 0..50 {
-            if check().await {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        false
-    }
-
-    #[test]
-    fn test_labels_and_epoch_keys() {
-        assert_eq!(store_kek_label(1), STORE_KEK_LABEL);
-        assert_eq!(store_kek_label(2), b"bdp-store-kek-v1/2");
-        let keys = epochs(2, &[1, 2], &[]);
-        assert_eq!(keys.open_epochs(), vec![1, 2]);
-        assert!(
-            EpochKeys::new(2, vec![(1, kek(1))], vec![]).is_err(),
-            "current needs a key"
-        );
-        assert!(
-            EpochKeys::new(2, vec![(2, kek(2))], vec![(2, kek(2).id())]).is_err(),
-            "cannot retire the current epoch"
-        );
-    }
-
-    #[test]
-    fn test_rewrap_keeps_the_payload_and_moves_the_key() {
-        let old = kek(1);
-        let new = kek(2);
-        let record = seal(&old, b"ns", b"k", b"token");
-        let moved = rewrap(&old, &new, b"ns", b"k", &record).unwrap();
-        assert_eq!(record_kek_id(&moved), Some(new.id()));
-        assert_eq!(
-            &moved[HEADER_LEN - 24..],
-            &record[HEADER_LEN - 24..],
-            "payload nonce and ciphertext unchanged"
-        );
-        assert_eq!(open(&new, b"ns", b"k", &moved).unwrap(), b"token");
-        assert!(matches!(
-            open(&old, b"ns", b"k", &moved),
-            Err(EnvelopeError::WrongKek { .. })
-        ));
-        // Wrong old key, or another namespace: refused.
-        assert!(matches!(
-            rewrap(&kek(3), &new, b"ns", b"k", &record),
-            Err(EnvelopeError::WrongKek { .. })
-        ));
-        assert!(matches!(
-            rewrap(&old, &new, b"other", b"k", &record),
-            Err(EnvelopeError::Tampered)
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_rotation_opens_old_records_and_rewrap_all_moves_them() {
-        let b = backend();
-        // Epoch 1 writes two records; one unsealed record too.
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"a", b"v-a")
-        .await
-        .unwrap();
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"b", b"v-b")
-        .await
-        .unwrap();
+        let store = sealed(&b, ring, SealStrategy::Seed);
+        assert!(store.put(b"k", b"v").await.is_err());
         b.namespace("records")
-            .put(b"legacy", b"plain")
+            .put(b"k", &seal(&kek(1), b"records", b"k", b"v"))
             .await
             .unwrap();
-
-        // Rotated to epoch 2: everything still opens, new writes use epoch 2.
-        let store = sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_keys(epochs(2, &[1, 2], &[])),
-        );
-        assert_eq!(store.get(b"a").await.unwrap(), Some(b"v-a".to_vec()));
-        store.put(b"c", b"v-c").await.unwrap();
-        assert_eq!(
-            record_kek_id(&b.namespace("records").get(b"c").await.unwrap().unwrap()),
-            Some(kek(2).id())
-        );
-
-        let report = store.rewrap_all().await.unwrap();
-        assert_eq!(
-            report,
-            RewrapReport {
-                namespace: "records".into(),
-                scanned: 4,
-                rewrapped: 3,
-                conflicts: 0,
-                retired: 0,
-                unreadable: 0,
-                foreign: 0,
-                blocked_epochs: Vec::new(),
-            }
-        );
-        for k in [b"a".as_slice(), b"b", b"legacy", b"c"] {
-            let raw = b.namespace("records").get(k).await.unwrap().unwrap();
-            assert_eq!(
-                record_kek_id(&raw),
-                Some(kek(2).id()),
-                "{:?}",
-                String::from_utf8_lossy(k)
-            );
-        }
-        assert_eq!(store.get(b"legacy").await.unwrap(), Some(b"plain".to_vec()));
-        assert_eq!(store.get(b"a").await.unwrap(), Some(b"v-a".to_vec()));
+        assert!(store.get(b"k").await.is_err());
     }
 
     #[tokio::test]
-    async fn test_retired_epoch_records_are_erased() {
+    async fn test_plaintext_namespace_refuses_sealed_records() {
         let b = backend();
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"old", b"secret")
-        .await
-        .unwrap();
-        let store = sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_keys(epochs(2, &[2], &[1])),
-        );
-        store.put(b"new", b"fresh").await.unwrap();
-        // Sealed under the retired epoch: reads as absent (erased by policy),
-        // while the versioned read still names the reason.
-        assert_eq!(store.get(b"old").await.unwrap(), None);
-        let err = store.get_versioned(b"old").await.unwrap_err().to_string();
-        assert!(err.contains("retired epoch 1"), "{err}");
-        assert_eq!(store.get(b"new").await.unwrap(), Some(b"fresh".to_vec()));
-        // A scan skips the retired record instead of failing on it, and
-        // still returns the others.
-        assert_eq!(
-            store.list_all().await.unwrap(),
-            vec![(b"new".to_vec(), b"fresh".to_vec())]
-        );
-        let report = store.rewrap_all().await.unwrap();
-        assert_eq!(report.retired, 1);
-        assert_eq!(report.rewrapped, 0);
-        // The row is gone from the backend, not merely unreadable.
-        assert_eq!(b.namespace("records").get(b"old").await.unwrap(), None);
-        assert_eq!(
-            b.namespace("records").list_all().await.unwrap().len(),
-            1,
-            "only the current record is left"
-        );
-        assert_eq!(
-            store.list_all().await.unwrap(),
-            vec![(b"new".to_vec(), b"fresh".to_vec())]
-        );
-    }
-
-    /// A backend that changes a record between the sweep's read and its
-    /// compare-and-swap, once.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Meddle {
-        /// Delete it: the CAS conflicts with `current: None`.
-        Delete,
-        /// Rewrite it under the current epoch: the CAS conflicts with a
-        /// record the sweep wanted anyway.
-        SealUnderCurrent,
-        /// Rewrite it under the current epoch between the sweep's read of
-        /// the record and its re-read before deleting a retired one.
-        SealUnderCurrentOnReread,
-    }
-
-    #[derive(Clone)]
-    struct Meddling {
-        inner: InMemoryNamespace,
-        meddle: Meddle,
-        done: Arc<AtomicBool>,
-        reads: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl Meddling {
-        fn new(inner: InMemoryNamespace, meddle: Meddle) -> Self {
-            Self {
-                inner,
-                meddle,
-                done: Arc::new(AtomicBool::new(false)),
-                reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }
-        }
-    }
-
-    impl KvStore for Meddling {
-        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
-            self.inner.get(key).await
-        }
-        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
-            self.inner.put(key, value).await
-        }
-        async fn delete(&self, key: &[u8]) -> Result<(), KvError> {
-            self.inner.delete(key).await
-        }
-        async fn list_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
-            self.inner.list_all().await
-        }
-        async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
-            if self.meddle == Meddle::SealUnderCurrentOnReread
-                && self.reads.fetch_add(1, Ordering::SeqCst) == 1
-            {
-                let record = seal(&kek(2), b"records", key, b"rewritten");
-                self.inner.put(key, &record).await?;
-            }
-            self.inner.get_versioned(key).await
-        }
-        async fn put_if_version(
-            &self,
-            key: &[u8],
-            expected: Option<u64>,
-            value: &[u8],
-        ) -> Result<CasOutcome, KvError> {
-            if !self.done.swap(true, Ordering::SeqCst) {
-                match self.meddle {
-                    Meddle::Delete => self.inner.delete(key).await?,
-                    Meddle::SealUnderCurrent => {
-                        let record = seal(&kek(2), b"records", key, b"rewritten");
-                        self.inner.put(key, &record).await?;
-                    }
-                    // Meddles on the re-read instead.
-                    Meddle::SealUnderCurrentOnReread => {}
-                }
-            }
-            self.inner.put_if_version(key, expected, value).await
-        }
-    }
-
-    /// Counts what the sweep asks of the backend.
-    #[derive(Clone)]
-    struct Counting {
-        inner: InMemoryNamespace,
-        lists: Arc<std::sync::atomic::AtomicUsize>,
-        reads: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl KvStore for Counting {
-        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
-            self.inner.get(key).await
-        }
-        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
-            self.inner.put(key, value).await
-        }
-        async fn delete(&self, key: &[u8]) -> Result<(), KvError> {
-            self.inner.delete(key).await
-        }
-        async fn list_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
-            self.lists.fetch_add(1, Ordering::SeqCst);
-            self.inner.list_all().await
-        }
-        async fn list_keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, KvError> {
-            self.inner.list_keys_with_prefix(prefix).await
-        }
-        async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.inner.get_versioned(key).await
-        }
-        async fn put_if_version(
-            &self,
-            key: &[u8],
-            expected: Option<u64>,
-            value: &[u8],
-        ) -> Result<CasOutcome, KvError> {
-            self.inner.put_if_version(key, expected, value).await
-        }
-        async fn rewrite_if_version(
-            &self,
-            key: &[u8],
-            expected: u64,
-            value: &[u8],
-        ) -> Result<CasOutcome, KvError> {
-            self.inner.rewrite_if_version(key, expected, value).await
-        }
-    }
-
-    /// The sweep lists keys, never values, and reads each record once.
-    #[tokio::test]
-    async fn test_rewrap_all_lists_keys_only_and_reads_each_record_once() {
-        let b = backend();
-        let old = sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        );
-        for k in [b"a", b"b", b"c"] {
-            old.put(k, b"v").await.unwrap();
-        }
-        let counting = Counting {
-            inner: b.namespace("records"),
-            lists: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        };
-        let store = EnvelopeKvStore::new(
-            counting.clone(),
-            "records",
-            EnvelopeKeyring::with_keys(epochs(2, &[1, 2], &[])),
-            EnvelopeConfig::default(),
-        );
-        let report = store.rewrap_all().await.unwrap();
-        assert_eq!((report.scanned, report.rewrapped), (3, 3));
-        assert_eq!(
-            counting.lists.load(Ordering::SeqCst),
-            0,
-            "values are not listed"
-        );
-        assert_eq!(
-            counting.reads.load(Ordering::SeqCst),
-            3,
-            "one read per record"
-        );
-    }
-
-    /// Re-sealing a record says nothing about its age: a TTL row keeps the
-    /// deadline it had (a re-wrap must not extend `pending_index` rows by a
-    /// retention period on every epoch activation).
-    #[tokio::test]
-    async fn test_rewrap_all_keeps_the_ttl_deadline() {
-        let ttl = std::time::Duration::from_millis(80);
-        let b = InMemoryBackend::open(&[NamespaceConfig::new("records").with_ttl(ttl)]);
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"a", b"v-a")
-        .await
-        .unwrap();
-        tokio::time::sleep(ttl / 2).await;
-        let store = sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_keys(epochs(2, &[1, 2], &[])),
-        );
-        let report = store.rewrap_all().await.unwrap();
-        assert_eq!((report.scanned, report.rewrapped), (1, 1));
-        assert_eq!(
-            record_kek_id(&b.namespace("records").get(b"a").await.unwrap().unwrap()),
-            Some(kek(2).id()),
-            "moved to the current epoch"
-        );
-        tokio::time::sleep(ttl / 2 + ttl / 4).await;
-        assert_eq!(
-            store.get(b"a").await.unwrap(),
-            None,
-            "the re-wrap did not renew the deadline"
-        );
-    }
-
-    /// A record that changed under the sweep is not a conflict when the
-    /// change is what the sweep wanted: gone, or already under the current
-    /// epoch (RFC-0014).
-    #[tokio::test]
-    async fn test_rewrap_all_counts_a_record_that_moved_under_it_as_done() {
-        for (meddle, expected) in [
-            (Meddle::Delete, (0usize, 0usize)),
-            (Meddle::SealUnderCurrent, (1usize, 0usize)),
-        ] {
-            let b = backend();
-            sealed(
-                &b,
-                EnvelopeConfig::default(),
-                EnvelopeKeyring::with_key(kek(1)),
-            )
-            .put(b"a", b"v")
+        let ring = ring_at(&b, &day(100));
+        b.namespace("records")
+            .put(b"k", &seal(&kek(1), b"records", b"k", b"v"))
             .await
             .unwrap();
-            let store = EnvelopeKvStore::new(
-                Meddling::new(b.namespace("records"), meddle),
-                "records",
-                EnvelopeKeyring::with_keys(epochs(2, &[1, 2], &[])),
-                EnvelopeConfig::default(),
-            );
-            let report = store.rewrap_all().await.unwrap();
-            assert_eq!(
-                (report.rewrapped, report.conflicts),
-                expected,
-                "{}",
-                if meddle == Meddle::Delete {
-                    "a record deleted under the sweep leaves nothing to re-wrap"
-                } else {
-                    "a record already under the current epoch is the outcome we wanted"
-                }
-            );
-            assert_eq!(report.unreadable, 0);
-        }
+        let plain = sealed(&b, ring.clone(), SealStrategy::None);
+        let err = plain.get(b"k").await.unwrap_err().to_string();
+        assert!(err.contains("plaintext"), "{err}");
+        // And a sealed namespace refuses a plaintext record.
+        b.namespace("records").put(b"p", b"raw").await.unwrap();
+        let err = sealed(&b, ring, SealStrategy::Seed)
+            .get(b"p")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("BDPENV1"), "{err}");
     }
 
-    /// A record under a retired epoch that is rewritten between the read
-    /// and the delete is left to its writer.
     #[tokio::test]
-    async fn test_the_sweep_does_not_delete_a_retired_record_that_moved() {
+    async fn test_seed_records_open_whatever_the_day_and_foreign_keys_are_named() {
         let b = backend();
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"old", b"secret")
-        .await
-        .unwrap();
-        // The record is rewritten under the current epoch between the
-        // sweep's read and its re-read: the sweep must not delete it.
-        let store = EnvelopeKvStore::new(
-            Meddling::new(b.namespace("records"), Meddle::SealUnderCurrentOnReread),
-            "records",
-            EnvelopeKeyring::with_keys(epochs(2, &[2], &[1])),
-            EnvelopeConfig::default(),
-        );
-        let report = store.rewrap_all().await.unwrap();
-        assert_eq!(report.retired, 0, "nothing was erased");
-        assert_eq!(report.rewrapped, 1);
-        assert_eq!(
-            store.get(b"old").await.unwrap(),
-            Some(b"rewritten".to_vec()),
-            "the record survives, under the current epoch"
+        let today = day(1);
+        let ring = ring_at(&b, &today);
+        let store = sealed(&b, ring, SealStrategy::Seed);
+        store.put(b"c-1", b"token").await.unwrap();
+        today.store(1000, Ordering::SeqCst);
+        assert_eq!(store.get(b"c-1").await.unwrap().unwrap(), b"token");
+
+        b.namespace("records")
+            .put(b"c-2", &seal(&kek(7), b"records", b"c-2", b"other"))
+            .await
+            .unwrap();
+        let err = store.get(b"c-2").await.unwrap_err().to_string();
+        assert!(
+            err.contains(&hex::encode(kek(7).id())) && err.contains(&hex::encode(kek(1).id())),
+            "{err}"
         );
     }
 
     #[tokio::test]
-    async fn test_ledger_refuses_rollback_and_records_progress() {
-        let b = InMemoryBackend::open(&[NamespaceConfig::new("store_meta")]);
-        let ledger = KvEpochLedger::new(b.namespace("store_meta"));
-        let ids1 = vec![(1, kek(1).id())];
-        let r = ledger.reconcile(1, vec![], ids1.clone()).await.unwrap();
-        assert_eq!(r.before, EpochLedgerState::default());
-        assert_eq!(r.after.kek_ids, ids1);
-        ledger.mark_rewrapped(1).await.unwrap();
-        let ids12 = vec![(1, kek(1).id()), (2, kek(2).id())];
-        let r = ledger.reconcile(2, vec![], ids12.clone()).await.unwrap();
-        assert_eq!(r.before.current_epoch, 1);
-        assert_eq!(r.before.rewrapped_through, 1);
-        assert_eq!(r.after.kek_ids, ids12);
-        let err = ledger
-            .reconcile(1, vec![], ids1.clone())
+    async fn test_epoch_records_open_across_days_until_their_epoch_is_pruned() {
+        let b = backend();
+        let today = day(1);
+        let ring = ring_at(&b, &today);
+        let store = sealed(&b, ring.clone(), SealStrategy::Epoch);
+        store.put(b"s-1", b"day one").await.unwrap();
+        today.store(30, Ordering::SeqCst);
+        store.put(b"s-30", b"day thirty").await.unwrap();
+        assert_eq!(ring.loaded_epochs(), vec![1, 30]);
+        assert_eq!(store.get(b"s-1").await.unwrap().unwrap(), b"day one");
+
+        today.store(62, Ordering::SeqCst);
+        assert_eq!(ring.prune_epochs(60).await.unwrap(), vec![1]);
+        assert!(b
+            .namespace(META_NAMESPACE)
+            .get(b"epoch:1")
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("rollback"), "{err}");
-        let err = ledger
-            .reconcile(2, vec![2], ids12.clone())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("not below"), "{err}");
-        // Another deployment's store: epoch 1 derives a different key.
-        let err = ledger
-            .reconcile(2, vec![], vec![(1, kek(9).id())])
-            .await
-            .unwrap_err()
-            .to_string();
+            .unwrap()
+            .is_none());
+        // Erased: absent to a reader, skipped by a scan, the later one intact.
+        assert_eq!(store.get(b"s-1").await.unwrap(), None);
+        assert_eq!(store.get_versioned(b"s-1").await.unwrap(), None);
+        let listed = store.list_all().await.unwrap();
+        assert_eq!(listed, vec![(b"s-30".to_vec(), b"day thirty".to_vec())]);
+        // A fresh boot sees the same.
+        let reboot = ring_at(&b, &today);
+        assert_eq!(reboot.load_epochs().await.unwrap(), vec![30]);
+        let store = sealed(&b, reboot, SealStrategy::Epoch);
+        assert_eq!(store.get(b"s-1").await.unwrap(), None);
+        assert_eq!(store.get(b"s-30").await.unwrap().unwrap(), b"day thirty");
+    }
+
+    #[tokio::test]
+    async fn test_two_instances_racing_a_new_day_share_one_epoch() {
+        let b = backend();
+        let today = day(5);
+        let a = ring_at(&b, &today);
+        let z = ring_at(&b, &today);
+        let (ka, kz) = tokio::join!(a.epoch_kek(5), z.epoch_kek(5));
+        assert_eq!(ka.unwrap().id(), kz.unwrap().id());
+        assert_eq!(
+            b.namespace(META_NAMESPACE)
+                .list_keys_with_prefix(b"epoch:")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // What one seals the other opens, including an epoch created after
+        // the other instance loaded its rows.
+        let store_a = sealed(&b, a, SealStrategy::Epoch);
+        let store_z = sealed(&b, z.clone(), SealStrategy::Epoch);
+        store_a.put(b"k", b"from a").await.unwrap();
+        assert_eq!(store_z.get(b"k").await.unwrap().unwrap(), b"from a");
+        today.store(6, Ordering::SeqCst);
+        store_a.put(b"k6", b"day six").await.unwrap();
+        assert_eq!(z.loaded_epochs(), vec![5]);
+        assert_eq!(store_z.get(b"k6").await.unwrap().unwrap(), b"day six");
+        assert_eq!(z.loaded_epochs(), vec![5, 6]);
+    }
+
+    #[tokio::test]
+    async fn test_another_deployments_epoch_rows_are_named_at_boot() {
+        let b = backend();
+        let today = day(5);
+        let theirs = ring_at(&b, &today);
+        theirs.epoch_kek(5).await.unwrap();
+        let clock = Arc::clone(&today);
+        let ours = EnvelopeKeyring::with_clock(move || clock.load(Ordering::SeqCst));
+        ours.install(kek(1), kek(8)).unwrap();
+        ours.attach_meta(Arc::new(b.namespace(META_NAMESPACE)));
+        let err = ours.load_epochs().await.unwrap_err().to_string();
         assert!(err.contains("another deployment"), "{err}");
-        ledger
-            .reconcile(2, vec![1], vec![(2, kek(2).id())])
-            .await
-            .unwrap();
-        let (state, _) = ledger.read().await.unwrap();
-        assert_eq!(state.retired_epochs, vec![1]);
-        assert_eq!(state.kek_ids, ids12, "the retired epoch's id stays known");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_runtime_activation_sweeps_after_rotation() {
-        let b = InMemoryBackend::open(&[
-            NamespaceConfig::new("records"),
-            NamespaceConfig::new("store_meta"),
-        ]);
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"a", b"v")
-        .await
-        .unwrap();
-        let ring = EnvelopeKeyring::new();
-        let target = Arc::new(sealed(&b, EnvelopeConfig::default(), ring.clone()));
-        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
-        let runtime = EnvelopeRuntime::new(ring.clone())
-            .with_target(target.clone())
-            .with_ledger(ledger.clone());
-        let plan = plan_with_keys;
-        let act = runtime.activate(plan(2, &[1, 2], &[])).await.unwrap();
-        assert!(act.sweeping);
-        assert_eq!(act.previous_epoch, 0);
-        // Wait for the sweep.
-        for _ in 0..50 {
-            if ledger.read().await.unwrap().0.rewrapped_through == 2 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(ledger.read().await.unwrap().0.rewrapped_through, 2);
-        assert_eq!(
-            record_kek_id(&b.namespace("records").get(b"a").await.unwrap().unwrap()),
-            Some(kek(2).id())
-        );
-        // A rollback refuses activation.
-        let runtime2 = EnvelopeRuntime::new(EnvelopeKeyring::new()).with_ledger(ledger.clone());
-        assert!(runtime2.activate(plan(1, &[1], &[])).await.is_err());
-        // Retiring epoch 1 works from the ledger's memory of its key id,
-        // without epoch 1's key in the plan; records under it are erased.
-        let ring3 = EnvelopeKeyring::new();
-        let store3 = sealed(&b, EnvelopeConfig::default(), ring3.clone());
-        let runtime3 = EnvelopeRuntime::new(ring3.clone()).with_ledger(ledger.clone());
-        let act3 = runtime3.activate(plan(2, &[2], &[1])).await.unwrap();
-        assert_eq!(act3.retired_epochs, vec![1]);
-        assert_eq!(
-            store3.get(b"a").await.unwrap(),
-            Some(b"v".to_vec()),
-            "already re-wrapped to epoch 2"
-        );
-        // An epoch that never held a record here goes through the same
-        // path: its key is derived, its id recorded, and (no namespace to
-        // sweep) the retirement recorded straight away.
-        let runtime4 = EnvelopeRuntime::new(EnvelopeKeyring::new()).with_ledger(ledger.clone());
-        let act4 = runtime4.activate(plan(4, &[2, 4], &[1, 3])).await.unwrap();
-        assert_eq!(
-            act4.retired_epochs,
-            vec![1, 3],
-            "both retired epochs are known by their key id"
-        );
-        assert_eq!(ledger.read().await.unwrap().0.retired_epochs, vec![1, 3]);
-        assert!(
-            ledger
-                .read()
-                .await
-                .unwrap()
-                .0
-                .kek_ids
-                .contains(&(3, kek(3).id())),
-            "the retiring boot recorded the epoch's key id, so its records are recognised"
-        );
-    }
-
-    /// A fresh deployment configured at a later epoch with the earlier one
-    /// already retired boots: the epoch is derived and swept like any
-    /// other (it holds nothing, so the sweep is trivial), the retirement is
-    /// recorded when the sweep comes back clean, and the one-way rule
-    /// still holds afterwards.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_fresh_deployment_with_a_never_open_retired_epoch_boots() {
-        let b = InMemoryBackend::open(&[
-            NamespaceConfig::new("records"),
-            NamespaceConfig::new("store_meta"),
-        ]);
-        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
-        let ring = EnvelopeKeyring::new();
-        let store = sealed(&b, EnvelopeConfig::default(), ring.clone());
-        let runtime = EnvelopeRuntime::new(ring.clone())
-            .with_target(Arc::new(sealed(
-                &b,
-                EnvelopeConfig::default(),
-                ring.clone(),
-            )))
-            .with_ledger(ledger.clone());
-
-        let act = runtime
-            .activate(plan_with_keys(2, &[2], &[1]))
-            .await
-            .expect("epoch 2 with epoch 1 retired boots on an empty store");
-        assert_eq!(act.current_epoch, 2);
-        assert_eq!(
-            act.open_epochs,
-            vec![1, 2],
-            "the retiring epoch stays open for the boot that sweeps it"
-        );
-        assert!(act.retired_epochs.is_empty(), "not retired until swept");
-        assert_eq!(act.retiring_epochs, vec![1]);
-        assert!(act.sweeping);
-        for _ in 0..50 {
-            if ledger.read().await.unwrap().0.retired_epochs == vec![1] {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            ledger.read().await.unwrap().0.retired_epochs,
-            vec![1],
-            "a sweep over an epoch that holds nothing is clean, so the retirement is recorded"
-        );
-
-        store.put(b"a", b"v").await.unwrap();
-        assert_eq!(store.get(b"a").await.unwrap(), Some(b"v".to_vec()));
-
-        // Retirement stays one-way: a later boot cannot reopen epoch 1.
-        let runtime2 = EnvelopeRuntime::new(EnvelopeKeyring::new()).with_ledger(ledger);
-        let err = runtime2
-            .activate(plan_with_keys(2, &[1, 2], &[]))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cannot be reopened"), "{err}");
-    }
-
-    /// Re-wrap-then-retire (RFC-0014): a record a straggler wrote under an
-    /// epoch that is now being retired is moved to the current epoch
-    /// before the retirement is recorded, not erased where it lies.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_retiring_an_epoch_rewraps_the_records_still_under_it() {
-        let b = InMemoryBackend::open(&[
-            NamespaceConfig::new("records"),
-            NamespaceConfig::new("store_meta"),
-        ]);
-        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
-
-        // Epoch 1 → 2, sweep completed.
-        let ring = EnvelopeKeyring::new();
-        let runtime = EnvelopeRuntime::new(ring.clone())
-            .with_target(Arc::new(sealed(
-                &b,
-                EnvelopeConfig::default(),
-                ring.clone(),
-            )))
-            .with_ledger(ledger.clone());
-        runtime
-            .activate(plan_with_keys(2, &[1, 2], &[]))
-            .await
-            .unwrap();
-        for _ in 0..50 {
-            if ledger.read().await.unwrap().0.rewrapped_through == 2 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(ledger.read().await.unwrap().0.rewrapped_through, 2);
-
-        // An instance still running epoch 1 writes after that sweep.
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"straggler", b"live")
-        .await
-        .unwrap();
-
-        // The boot that retires epoch 1 sweeps first.
-        let ring2 = EnvelopeKeyring::new();
-        let store2 = sealed(&b, EnvelopeConfig::default(), ring2.clone());
-        let runtime2 = EnvelopeRuntime::new(ring2.clone())
-            .with_target(Arc::new(sealed(
-                &b,
-                EnvelopeConfig::default(),
-                ring2.clone(),
-            )))
-            .with_ledger(ledger.clone());
-        let act = runtime2
-            .activate(plan_with_keys(2, &[2], &[1]))
-            .await
-            .unwrap();
-        assert!(act.sweeping);
-        assert_eq!(act.retiring_epochs, vec![1]);
-        assert!(
-            act.retired_epochs.is_empty(),
-            "epoch 1 stays open until its records have moved"
-        );
-        for _ in 0..50 {
-            if ledger.read().await.unwrap().0.retired_epochs == vec![1] {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(ledger.read().await.unwrap().0.retired_epochs, vec![1]);
-        assert_eq!(
-            record_kek_id(
-                &b.namespace("records")
-                    .get(b"straggler")
-                    .await
-                    .unwrap()
-                    .expect("the record is re-wrapped, not deleted")
-            ),
-            Some(kek(2).id())
-        );
-        assert_eq!(
-            store2.get(b"straggler").await.unwrap(),
-            Some(b"live".to_vec())
-        );
-    }
-
-    /// A store sealed under epoch 1 by a build that had no epoch ledger
-    /// (RFC-0010) is re-wrapped when its epoch is retired, not wedged: the
-    /// retiring boot derives epoch 1's key even though the ledger has no
-    /// `kek_id` for it, records the id, sweeps, and only then retires.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_a_pre_ledger_store_is_rewrapped_when_its_epoch_is_retired() {
-        let b = store_and_meta();
-        // Sealed before the ledger existed: nothing in `store_meta`.
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"c-1", b"token")
-        .await
-        .unwrap();
-        assert_eq!(b.namespace("store_meta").list_all().await.unwrap().len(), 0);
-
-        // The first boot on the new build, configured as the ops guide's
-        // shortcut does it: epoch 2 with epoch 1 already retired.
-        let ring = EnvelopeKeyring::new();
-        let store = sealed(&b, EnvelopeConfig::default(), ring.clone());
-        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
-        let runtime = EnvelopeRuntime::new(ring.clone())
-            .with_target(Arc::new(sealed(
-                &b,
-                EnvelopeConfig::default(),
-                ring.clone(),
-            )))
-            .with_ledger(ledger.clone());
-        let act = runtime
-            .activate(plan_with_keys(2, &[2], &[1]))
-            .await
-            .unwrap();
-        assert_eq!(act.retiring_epochs, vec![1]);
-        assert!(act.retired_epochs.is_empty(), "not before the sweep");
-
-        let l = Arc::clone(&ledger);
-        assert!(
-            eventually(move || {
-                let l = Arc::clone(&l);
-                Box::pin(async move { l.read().await.unwrap().0.retired_epochs == vec![1] })
-            })
-            .await,
-            "the retirement is recorded once the sweep is clean"
-        );
-        // The record is readable, under the current epoch, and the scans
-        // that a wedged store fails (janitor, `find_by`) work.
-        assert_eq!(store.get(b"c-1").await.unwrap(), Some(b"token".to_vec()));
-        assert_eq!(
-            record_kek_id(&b.namespace("records").get(b"c-1").await.unwrap().unwrap()),
-            Some(kek(2).id())
-        );
-        assert_eq!(store.list_all().await.unwrap().len(), 1);
-        assert!(
-            ledger
-                .read()
-                .await
-                .unwrap()
-                .0
-                .kek_ids
-                .contains(&(1, kek(1).id())),
-            "the ledger learned the retiring epoch's key id"
-        );
-    }
-
-    /// Fail closed: a deriver that cannot produce the retiring epoch's key
-    /// defers the retirement to the next boot instead of recording an
-    /// erasure this boot cannot carry out.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_a_deriver_that_refuses_defers_the_retirement() {
-        let b = store_and_meta();
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"c-1", b"token")
-        .await
-        .unwrap();
-        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
-        let ring = EnvelopeKeyring::new();
-        let runtime = EnvelopeRuntime::new(ring.clone())
-            .with_target(Arc::new(sealed(
-                &b,
-                EnvelopeConfig::default(),
-                ring.clone(),
-            )))
-            .with_ledger(ledger.clone());
-        // The enclave answers for every epoch but the one being retired.
-        let deriver: Arc<dyn EpochKeyDeriver> = Arc::new(|epoch: u32| {
-            (epoch != 1)
-                .then(|| u8::try_from(epoch).ok().map(kek))
-                .flatten()
-        });
-        let act = runtime
-            .activate(plan_with_deriver(2, &[2], &[1], Some(deriver)))
-            .await
-            .expect("the boot goes on; only the retirement waits");
-        assert!(act.retiring_epochs.is_empty());
-        assert!(act.retired_epochs.is_empty());
-
-        // Give any sweep time to run, then check nothing was erased.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(
-            ledger.read().await.unwrap().0.retired_epochs.is_empty(),
-            "the retirement is not recorded without the key"
-        );
-        assert_eq!(
-            record_kek_id(&b.namespace("records").get(b"c-1").await.unwrap().unwrap()),
-            Some(kek(1).id()),
-            "the record is still there, still under epoch 1"
-        );
-    }
-
-    /// A plan with no deriver at all cannot retire: refusing is the only
-    /// fail-closed answer, since the boot could neither re-wrap nor
-    /// recognise what is left under the epoch.
-    #[tokio::test]
-    async fn test_retiring_without_a_deriver_is_refused() {
-        let b = store_and_meta();
-        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
-        let runtime = EnvelopeRuntime::new(EnvelopeKeyring::new()).with_ledger(ledger);
-        let err = runtime
-            .activate(plan_with_deriver(2, &[2], &[1], None))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cannot retire epoch 1"), "{err}");
-        assert!(err.contains("key deriver"), "{err}");
-    }
-
-    /// `tee.store_envelope.epoch = 0` is refused (epochs start at 1).
-    #[tokio::test]
-    async fn test_epoch_zero_is_refused() {
-        let b = store_and_meta();
-        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
-        let runtime = EnvelopeRuntime::new(EnvelopeKeyring::new()).with_ledger(ledger);
-        let err = runtime
-            .activate(plan_with_keys(0, &[1], &[]))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("must be at least 1"), "{err}");
-    }
-
-    /// The straggler residual: a record written under an epoch *after* the
-    /// sweep that retired it stays until a sweep deletes it, and
-    /// `erased_through` is what makes the next boot run that sweep.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_the_next_boot_sweeps_a_straggler_written_after_the_retirement() {
-        let b = store_and_meta();
-        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
-        let cfg = EnvelopeConfig::default();
-
-        // The boot that retires epoch 1.
-        let ring = EnvelopeKeyring::new();
-        let runtime = EnvelopeRuntime::new(ring.clone())
-            .with_target(Arc::new(sealed(&b, cfg, ring.clone())))
-            .with_ledger(ledger.clone());
-        runtime
-            .activate(plan_with_keys(2, &[2], &[1]))
-            .await
-            .unwrap();
-        let l = Arc::clone(&ledger);
-        assert!(
-            eventually(move || {
-                let l = Arc::clone(&l);
-                Box::pin(async move { l.read().await.unwrap().0.retired_epochs == vec![1] })
-            })
-            .await
-        );
-        assert_eq!(
-            ledger.read().await.unwrap().0.erased_through,
-            0,
-            "a sweep cannot have deleted what is written after it"
-        );
-
-        // An instance still on epoch 1 writes after that sweep.
-        sealed(&b, cfg, EnvelopeKeyring::with_key(kek(1)))
-            .put(b"straggler", b"live")
-            .await
-            .unwrap();
-
-        // The next boot sweeps once more and deletes it.
-        let ring2 = EnvelopeKeyring::new();
-        let runtime2 = EnvelopeRuntime::new(ring2.clone())
-            .with_target(Arc::new(sealed(&b, cfg, ring2.clone())))
-            .with_ledger(ledger.clone());
-        let act2 = runtime2
-            .activate(plan_with_keys(2, &[2], &[1]))
-            .await
-            .unwrap();
-        assert!(
-            act2.sweeping,
-            "the rows left under a retired epoch have not been swept yet"
-        );
-        let l = Arc::clone(&ledger);
-        assert!(
-            eventually(move || {
-                let l = Arc::clone(&l);
-                Box::pin(async move { l.read().await.unwrap().0.erased_through == 1 })
-            })
-            .await,
-            "the sweep records that it emptied the retired epoch"
-        );
-        assert_eq!(
-            b.namespace("records").get(b"straggler").await.unwrap(),
-            None,
-            "the straggler's row is deleted, not merely unreadable"
-        );
-
-        // And the boot after that has nothing to sweep.
-        let ring3 = EnvelopeKeyring::new();
-        let runtime3 = EnvelopeRuntime::new(ring3.clone())
-            .with_target(Arc::new(sealed(&b, cfg, ring3.clone())))
-            .with_ledger(ledger.clone());
-        let act3 = runtime3
-            .activate(plan_with_keys(2, &[2], &[1]))
-            .await
-            .unwrap();
-        assert!(!act3.sweeping, "everything is swept; no scan at boot");
-    }
-
-    /// A record under a key id this deployment never derived (another
-    /// deployment's row) is reported and left alone: it must not defer the
-    /// retirement of an unrelated epoch for ever.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_a_foreign_record_does_not_defer_a_retirement() {
-        let b = store_and_meta();
-        let cfg = EnvelopeConfig::default();
-        sealed(&b, cfg, EnvelopeKeyring::with_key(kek(1)))
-            .put(b"ours", b"v")
-            .await
-            .unwrap();
-        // Another deployment's record, dropped into the namespace.
-        b.namespace("records")
-            .put(b"theirs", &seal(&kek(9), b"records", b"theirs", b"v"))
-            .await
-            .unwrap();
-
-        let ledger = Arc::new(KvEpochLedger::new(b.namespace("store_meta")));
-        let ring = EnvelopeKeyring::new();
-        let runtime = EnvelopeRuntime::new(ring.clone())
-            .with_target(Arc::new(sealed(&b, cfg, ring.clone())))
-            .with_ledger(ledger.clone());
-        runtime
-            .activate(plan_with_keys(2, &[2], &[1]))
-            .await
-            .unwrap();
-        let l = Arc::clone(&ledger);
-        assert!(
-            eventually(move || {
-                let l = Arc::clone(&l);
-                Box::pin(async move { l.read().await.unwrap().0.retired_epochs == vec![1] })
-            })
-            .await,
-            "a foreign record does not hold the retirement"
-        );
-        assert!(
-            b.namespace("records")
-                .get(b"theirs")
-                .await
-                .unwrap()
-                .is_some(),
-            "and it is left where it is"
-        );
-    }
-
-    /// A ledger store that lets another instance write between the read and
-    /// the compare-and-swap, once — the simultaneous-first-boot race.
-    #[derive(Clone)]
-    struct RaceOnce {
-        inner: InMemoryNamespace,
-        raced: Arc<AtomicBool>,
-    }
-
-    impl KvStore for RaceOnce {
-        async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
-            self.inner.get(key).await
-        }
-        async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
-            self.inner.put(key, value).await
-        }
-        async fn delete(&self, key: &[u8]) -> Result<(), KvError> {
-            self.inner.delete(key).await
-        }
-        async fn list_all(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
-            self.inner.list_all().await
-        }
-        async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
-            self.inner.get_versioned(key).await
-        }
-        async fn put_if_version(
-            &self,
-            key: &[u8],
-            expected: Option<u64>,
-            value: &[u8],
-        ) -> Result<CasOutcome, KvError> {
-            if !self.raced.swap(true, Ordering::SeqCst) {
-                // The other instance got there first with the same plan.
-                let theirs = crate::versioned::serialize(
-                    LEDGER_MAGIC,
-                    LEDGER_VERSION,
-                    &EpochLedgerState {
-                        current_epoch: 1,
-                        retired_epochs: Vec::new(),
-                        rewrapped_through: 0,
-                        kek_ids: vec![(1, kek(1).id())],
-                        erased_through: 0,
-                    },
-                )
-                .expect("serialize");
-                self.inner.put(key, &theirs).await?;
-            }
-            self.inner.put_if_version(key, expected, value).await
-        }
-    }
-
-    /// Two instances booting together against an empty ledger: the one that
-    /// loses the compare-and-swap re-reads and goes on, instead of panicking
-    /// the process.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_a_lost_ledger_race_on_first_boot_is_retried() {
-        let b = store_and_meta();
-        let ledger = KvEpochLedger::new(RaceOnce {
-            inner: b.namespace("store_meta"),
-            raced: Arc::new(AtomicBool::new(false)),
-        });
-        let ring = EnvelopeKeyring::new();
-        let runtime = EnvelopeRuntime::new(ring).with_ledger(Arc::new(ledger));
-        let act = runtime
-            .activate(plan_with_keys(1, &[1], &[]))
-            .await
-            .expect("a lost first-boot race is retried, not a boot failure");
-        assert_eq!(act.current_epoch, 1);
-        let (state, _) = KvEpochLedger::new(b.namespace("store_meta"))
-            .read()
-            .await
-            .unwrap();
-        assert_eq!(state.kek_ids, vec![(1, kek(1).id())]);
+        assert!(err.contains(&hex::encode(kek(9).id())), "{err}");
     }
 
     #[tokio::test]
-    async fn test_another_deployments_key_is_named() {
+    async fn test_a_record_moved_between_namespaces_does_not_open() {
+        let b = InMemoryBackend::open(&[
+            NamespaceConfig::new("records"),
+            NamespaceConfig::new("other"),
+            NamespaceConfig::new(META_NAMESPACE),
+        ]);
+        let ring = ring_at(&b, &day(1));
+        let store = sealed(&b, ring.clone(), SealStrategy::Epoch);
+        store.put(b"k", b"v").await.unwrap();
+        let raw = b.namespace("records").get(b"k").await.unwrap().unwrap();
+        b.namespace("other").put(b"k", &raw).await.unwrap();
+        let other = EnvelopeKvStore::new(b.namespace("other"), "other", ring, SealStrategy::Epoch);
+        assert_eq!(
+            other.get(b"k").await.unwrap_err().to_string(),
+            KvError::from(EnvelopeError::Tampered).to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_runtime_activation_loads_creates_and_prunes() {
         let b = backend();
-        sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(1)),
-        )
-        .put(b"k", b"v")
-        .await
-        .unwrap();
-        let theirs = sealed(
-            &b,
-            EnvelopeConfig::default(),
-            EnvelopeKeyring::with_key(kek(2)),
+        let today = day(70);
+        // Rows from earlier boots: one to keep, one past retention.
+        let earlier = ring_at(&b, &today);
+        earlier.epoch_kek(20).await.unwrap();
+        earlier.epoch_kek(5).await.unwrap();
+
+        let clock = Arc::clone(&today);
+        let ring = EnvelopeKeyring::with_clock(move || clock.load(Ordering::SeqCst));
+        ring.attach_meta(Arc::new(b.namespace(META_NAMESPACE)));
+        let runtime = EnvelopeRuntime::new(ring.clone(), EnvelopeConfig::default());
+        let activation = runtime.activate(kek(1), kek(9)).await.unwrap();
+        assert_eq!(
+            activation,
+            Activation {
+                today: 70,
+                epochs: vec![20, 70],
+                pruned: vec![5],
+            }
         );
-        let err = theirs.get(b"k").await.unwrap_err().to_string();
-        assert!(err.contains("sealed under key"), "{err}");
+        assert_eq!(runtime.keyring.kek_id(), Some(kek(1).id()));
+        // Booting again with the same keys is a no-op; other keys are refused.
+        assert!(runtime.activate(kek(1), kek(9)).await.is_ok());
+        assert_eq!(
+            runtime.activate(kek(2), kek(9)).await,
+            Err(EnvelopeError::KeyAlreadyInstalled)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_epoch_keys_need_the_meta_namespace() {
+        let ring = EnvelopeKeyring::with_keys(kek(1), kek(9));
+        let err = ring.epoch_kek(1).await.unwrap_err().to_string();
+        assert!(err.contains(META_NAMESPACE), "{err}");
+        // Seed sealing works without it.
+        assert!(ring
+            .seal(b"ns", b"k", b"v", SealStrategy::Seed)
+            .await
+            .is_ok());
     }
 }

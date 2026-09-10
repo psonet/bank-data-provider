@@ -3,12 +3,13 @@
 //!
 //! A binary opens its backend (in-memory or SQL), then hands
 //! [`wire_sealed_stores`] a way to open a namespace on it. What comes back
-//! is the full set of domain stores the pipeline needs: the consent store
-//! over the three envelope-sealed namespaces (RFC-0010), the re-wrap
-//! runtime and epoch ledger over the same (RFC-0014), the snapshot,
-//! commitment and sync-head stores, the consent-state eraser (RFC-0014)
-//! and, when enabled, the instance heartbeat (RFC-0012). The namespace
-//! names are fixed here, so the binaries and [`SealedStores`] cannot drift.
+//! is the full set of domain stores the pipeline needs, every one over an
+//! envelope-sealed namespace (RFC-0010, RFC-0014; the strategy per
+//! namespace comes from `tee.store_envelope`): the consent store, the
+//! snapshot, commitment and sync-head stores, the consent-state eraser
+//! (RFC-0014) and, when enabled, the instance heartbeat (RFC-0012). The
+//! namespace names are fixed here, so the binaries and [`SealedStores`]
+//! cannot drift.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,26 +26,26 @@ use crate::config::StoreConfig;
 
 use crate::envelope::{EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, EnvelopeRuntime};
 use crate::{
-    CommitmentStoreKv, ConsentStoreKv, Heartbeat, KvConsentEraser, KvEpochLedger, SnapshotStoreKv,
-    SyncHeadStoreKv,
+    CommitmentStoreKv, ConsentStoreKv, Heartbeat, KvConsentEraser, SnapshotStoreKv, SyncHeadStoreKv,
 };
 
-/// Consent records: the provider tokens (sealed).
+/// Consent records: the provider tokens (sealed, `seed`).
 pub const NS_CONSENT_RECORDS: &str = "consent_records";
-/// Consents awaiting authorization, by their pending id (sealed).
+/// Consents awaiting authorization, by their pending id (sealed, `seed`).
 pub const NS_PENDING_INDEX: &str = "pending_index";
-/// Consents by provider reference (sealed).
+/// Consents by provider reference (sealed, `seed`).
 pub const NS_PROVIDER_REF_INDEX: &str = "provider_ref_index";
-/// Per-account transaction snapshots.
+/// Per-account transaction snapshots (sealed, `epoch`).
 pub const NS_SNAPSHOTS: &str = "snapshots";
-/// Per-account commitment tree states.
+/// Per-account commitment tree states (sealed, `epoch`).
 pub const NS_SYNC_STATE: &str = "sync_state";
-/// Per-account sync heads.
+/// Per-account sync heads (sealed, `seed`: losing one breaks the chain).
 pub const NS_SYNC_HEADS: &str = "sync_heads";
-/// Instance heartbeats (RFC-0012).
+/// Instance heartbeats (RFC-0012; plaintext).
 pub const NS_INSTANCES: &str = "instances";
-/// Store-wide metadata: the envelope epoch ledger (RFC-0014).
-pub const NS_STORE_META: &str = "store_meta";
+/// Store-wide metadata: the epoch rows (RFC-0014), sealed under the wrap
+/// key.
+pub const NS_STORE_META: &str = crate::envelope::META_NAMESPACE;
 
 /// The namespaces [`wire_sealed_stores`] opens, in the order it opens them.
 pub const NAMESPACES: [&str; 8] = [
@@ -63,22 +64,22 @@ pub const NAMESPACES: [&str; 8] = [
 /// `S` is the backend's namespace handle, `State` the commitment tree state
 /// type the commitment store is generic over.
 pub struct SealedStores<S, State> {
-    /// The consent store over the three sealed namespaces.
+    /// The consent store over the three consent namespaces.
     pub consent_store: Arc<ConsentStoreKv<EnvelopeKvStore<S>>>,
     /// Per-account transaction snapshots.
-    pub snapshot_store: Arc<SnapshotStoreKv<S>>,
+    pub snapshot_store: Arc<SnapshotStoreKv<EnvelopeKvStore<S>>>,
     /// Per-account commitment tree states.
-    pub commitment_store: Arc<CommitmentStoreKv<S, State>>,
+    pub commitment_store: Arc<CommitmentStoreKv<EnvelopeKvStore<S>, State>>,
     /// Per-account sync heads.
-    pub head_store: Arc<SyncHeadStoreKv<S>>,
-    /// The envelope keyring plus the sealed namespaces to re-wrap on
-    /// rotation and the epoch ledger (RFC-0014).
+    pub head_store: Arc<SyncHeadStoreKv<EnvelopeKvStore<S>>>,
+    /// The envelope keyring and configuration, for the boot to install the
+    /// enclave-derived keys into (RFC-0010, RFC-0014).
     pub envelope: EnvelopeRuntime,
     /// Erases everything a consent left in the sync stores (RFC-0014).
     pub eraser: Arc<dyn ConsentStateEraser>,
     /// The instance heartbeat and its interval, when `heartbeat_secs > 0`;
     /// run it with `tokio::spawn(heartbeat.run(interval))` (RFC-0012).
-    pub heartbeat: Option<(Heartbeat<S>, Duration)>,
+    pub heartbeat: Option<(Heartbeat<EnvelopeKvStore<S>>, Duration)>,
 }
 
 impl<S: std::fmt::Debug, State> std::fmt::Debug for SealedStores<S, State> {
@@ -96,9 +97,10 @@ impl<S: std::fmt::Debug, State> std::fmt::Debug for SealedStores<S, State> {
 ///
 /// `open` opens one namespace by name on the backend (`|n|
 /// Ok(backend.namespace(n))` for the in-memory backend, `|n|
-/// backend.namespace(n)` for SQL). The consent namespaces are wrapped in
-/// the envelope under `keyring`, which the binary fills once its enclave
-/// has booted. A heartbeat is built only when `heartbeat_secs > 0`.
+/// backend.namespace(n)` for SQL). Every namespace is wrapped in the
+/// envelope under `keyring` with the strategy `envelope_config` gives it;
+/// the binary fills the keyring once its enclave has booted. A heartbeat
+/// is built only when `heartbeat_secs > 0`.
 pub fn wire_sealed_stores<S, State>(
     open: impl Fn(&str) -> Result<S, KvError>,
     keyring: &EnvelopeKeyring,
@@ -109,38 +111,36 @@ pub fn wire_sealed_stores<S, State>(
 where
     S: KvStore + Clone + 'static,
 {
+    envelope_config
+        .validate(&NAMESPACES)
+        .map_err(KvError::Backend)?;
+    // The epoch rows live in `store_meta`, sealed by the keyring itself.
+    keyring.attach_meta(Arc::new(open(NS_STORE_META)?));
     let sealed = |name: &str| -> Result<EnvelopeKvStore<S>, KvError> {
         Ok(EnvelopeKvStore::new(
             open(name)?,
             name,
             keyring.clone(),
-            envelope_config,
+            envelope_config.strategy(name),
         ))
     };
-    let records = sealed(NS_CONSENT_RECORDS)?;
-    let pending = sealed(NS_PENDING_INDEX)?;
-    let provider_ref = sealed(NS_PROVIDER_REF_INDEX)?;
     let consent_store = Arc::new(ConsentStoreKv::new(
-        records.clone(),
-        pending.clone(),
-        provider_ref.clone(),
+        sealed(NS_CONSENT_RECORDS)?,
+        sealed(NS_PENDING_INDEX)?,
+        sealed(NS_PROVIDER_REF_INDEX)?,
     ));
-    let envelope = EnvelopeRuntime::new(keyring.clone())
-        .with_target(Arc::new(records))
-        .with_target(Arc::new(pending))
-        .with_target(Arc::new(provider_ref))
-        .with_ledger(Arc::new(KvEpochLedger::new(open(NS_STORE_META)?)));
-    let snapshot_store = Arc::new(SnapshotStoreKv::new(open(NS_SNAPSHOTS)?));
-    let commitment_store = Arc::new(CommitmentStoreKv::<_, State>::new(open(NS_SYNC_STATE)?));
-    let head_store = Arc::new(SyncHeadStoreKv::new(open(NS_SYNC_HEADS)?));
+    let envelope = EnvelopeRuntime::new(keyring.clone(), envelope_config.clone());
+    let snapshot_store = Arc::new(SnapshotStoreKv::new(sealed(NS_SNAPSHOTS)?));
+    let commitment_store = Arc::new(CommitmentStoreKv::<_, State>::new(sealed(NS_SYNC_STATE)?));
+    let head_store = Arc::new(SyncHeadStoreKv::new(sealed(NS_SYNC_HEADS)?));
     let eraser: Arc<dyn ConsentStateEraser> = Arc::new(KvConsentEraser::new(
-        open(NS_SNAPSHOTS)?,
-        open(NS_SYNC_STATE)?,
-        open(NS_SYNC_HEADS)?,
+        sealed(NS_SNAPSHOTS)?,
+        sealed(NS_SYNC_STATE)?,
+        sealed(NS_SYNC_HEADS)?,
     ));
     let heartbeat = if heartbeat_secs > 0 {
         Some((
-            Heartbeat::new(open(NS_INSTANCES)?, quarantine.clone()),
+            Heartbeat::new(sealed(NS_INSTANCES)?, quarantine.clone()),
             Duration::from_secs(u64::from(heartbeat_secs)),
         ))
     } else {
@@ -194,8 +194,8 @@ pub async fn open_stores_and_run<R: RunWithStores>(
     heartbeat_secs: u32,
     run: R,
 ) {
-    // RFC-0010: the consent namespaces are sealed under a key the enclave
-    // derives once it has booted; the keyring is filled then.
+    // RFC-0010: the namespaces are sealed under keys the enclave derives
+    // once it has booted; the keyring is filled then.
     let keyring = EnvelopeKeyring::new();
     match store {
         StoreConfig::InMemory => {
@@ -245,6 +245,7 @@ pub async fn open_stores_and_run<R: RunWithStores>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::SealStrategy;
 
     #[test]
     fn wires_every_namespace_and_the_heartbeat_only_when_asked() {
@@ -254,12 +255,12 @@ mod tests {
             .collect();
         let backend = InMemoryBackend::open(&configs);
         let keyring = EnvelopeKeyring::new();
-        let config = EnvelopeConfig { enabled: true };
+        let config = EnvelopeConfig::default();
         let quarantine = Quarantine::new();
         let with: SealedStores<_, ()> = wire_sealed_stores(
             |n| Ok(backend.namespace(n)),
             &keyring,
-            config,
+            config.clone(),
             &quarantine,
             5,
         )
@@ -277,6 +278,20 @@ mod tests {
         )
         .expect("wired");
         assert!(without.heartbeat.is_none());
+
+        let mut bad = EnvelopeConfig::default();
+        bad.namespaces.insert("typo".into(), SealStrategy::None);
+        let err = wire_sealed_stores::<_, ()>(
+            |n| Ok(backend.namespace(n)),
+            &keyring,
+            bad,
+            &quarantine,
+            0,
+        )
+        .err()
+        .expect("refused")
+        .to_string();
+        assert!(err.contains("typo"), "{err}");
     }
 }
 

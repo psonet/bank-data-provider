@@ -11,7 +11,7 @@ use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer
 use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, HealthRegistry, TransactionGrpcApi};
 use bdp_kv_store::{KvStore, NamespaceConfig};
 use bdp_metrics::{start_management_server, verbosity_to_filter, Metrics};
-use bdp_store::{open_stores_and_run, EnvelopeConfig, RunWithStores, SealedStores};
+use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
 use bdp_sync_adapter::{TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
@@ -351,9 +351,7 @@ async fn main() {
     open_stores_and_run(
         config.store.clone(),
         &store_namespaces(retention),
-        EnvelopeConfig {
-            enabled: config.tee.store_envelope.enabled,
-        },
+        config.tee.store_envelope.clone(),
         &quarantine,
         config.tee.heartbeat_secs,
         RunYapily {

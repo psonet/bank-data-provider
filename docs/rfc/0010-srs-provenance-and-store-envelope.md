@@ -143,28 +143,30 @@ record     = "BDPENV1" ‖ kek_id(8) ‖ wrap_nonce(24) ‖ wrap(48) ‖ nonce(2
 
 The AAD binds each record to its namespace and key, so a ciphertext
 copied to another key fails to open (design A4). `kek_id` lets a reader
-tell "another deployment's key" from "tampered" and is the hook for a
-future rotation that re-wraps DEKs only.
+tell "another deployment's key" from "tampered" and names which key wraps
+the record (RFC-0014: the deployment key or one day's epoch key).
 
 ### Where
 
 `EnvelopeKvStore<S: KvStore>` wraps a namespace: keys pass through, values
-are sealed on `put` and opened on `get` / `list_all`. It is applied to
-the three consent namespaces (`consent_records`, `pending_index`,
-`provider_ref_index`) at the composition point in each binary, so the
-consent store is one generic type whichever backend is behind it. A value
-without the magic is a read error. With `enabled = false` records are written in
-plaintext and a sealed record is a read error, so the flag cannot be used
-to silently downgrade a sealed store. Whether the envelope is on is not
-disclosed in the runtime manifest: it protects the operator's own store
-against the database and its backups, not the consumer, so a verifier has
-no claim on it (unlike `sealing_key_is_zero`, which is disclosed because
-it changes what the enclave key proves).
+are sealed on `put` and opened on `get` / `list_all`. Since RFC-0014
+(revised 2026-09-10) it is applied to **every** namespace at the
+composition point (`bdp_store::wiring`), with a per-namespace strategy:
+`seed` (this RFC's key, for consents and sync heads), `epoch` (a daily key
+kept in `store_meta`, for snapshots and tree states) or `none`. A value
+without the magic is a read error in a sealed namespace, and a sealed
+record is a read error in a `none` namespace, so the setting cannot be
+used to silently downgrade a sealed namespace. Whether the envelope is on
+is not disclosed in the runtime manifest: it protects the operator's own
+store against the database and its backups, not the consumer, so a
+verifier has no claim on it (unlike `sealing_key_is_zero`, which is
+disclosed because it changes what the enclave key proves).
 
 ```hocon
 tee {
   store_envelope {
-    enabled = true             # seal consent_records under the enclave-derived KEK
+    epoch_retention_days = 60
+    namespaces { consent_records = "seed", snapshots = "epoch", instances = "none" }   # the defaults; see RFC-0014
   }
 }
 ```

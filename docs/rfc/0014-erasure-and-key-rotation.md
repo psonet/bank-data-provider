@@ -1,6 +1,9 @@
 # RFC-0014: Erasure and Key Rotation
 
-- **Status**: Implemented (two stacked PRs; see "Stages")
+- **Status**: Implemented (two stacked PRs; see "Stages"). **Revised
+  2026-09-10**: the epoch ledger, the re-wrap sweep and key retirement are
+  replaced by per-namespace sealing strategies and daily epoch rows
+  (PL-407); Stage 1 below describes what is built now.
 - **Created**: 2026-09-03
 - **Depends on**: RFC-0010 (store envelope), RFC-0012 (versioned CAS)
 - **Implements**: `docs/tee-state-integrity-design.md` §5.5 / G8
@@ -30,10 +33,10 @@ finding but left three things open:
 ## Non-Goals
 
 - Threshold derivation of epoch keys (OPRF across instances, design §5.2):
-  needs the DKG stack. This RFC's epoch keys are derived by the enclave
-  from its seed; "forgetting" a key is therefore a refusal enforced by
-  attested code, not destruction of key material. The section "What
-  retiring an epoch does and does not prove" states this plainly.
+  needs the DKG stack. This RFC's epoch keys are random secrets sealed
+  under an enclave-derived key; "forgetting" one is deleting its row from
+  the live store, which is not destruction of every copy. The section
+  "What dropping an epoch does and does not prove" states this plainly.
 - Record-level erasure by destroying the wrap while keeping the
   ciphertext (§5.5 first bullet). We control the store, so a record is
   erased by deleting it and everything derived from it.
@@ -41,94 +44,78 @@ finding but left three things open:
 
 ## Design
 
-### Epoch keys (Stage 1)
+### Sealing strategies and epoch keys (Stage 1, revised)
+
+Every namespace value is sealed with the RFC-0010 envelope (random DEK per
+record, DEK wrapped under a KEK, `kek_id` in the header). What changed is
+which KEK wraps the DEK, chosen **per namespace** by configuration:
 
 ```text
-KEK_1 = HKDF(enclave_seed, "bdp-store-kek-v1")          (the RFC-0010 key, unchanged)
-KEK_e = HKDF(enclave_seed, "bdp-store-kek-v1/" ‖ e)     e ≥ 2
-kek_id(e) = SHA-256(KEK_e)[..8]
+seed  KEK   = HKDF(enclave_seed, "bdp-store-kek-v1")          kek_id = SHA-256(KEK)[..8]
+wrap  KEK   = HKDF(enclave_seed, "bdp-store-epoch-wrap-v1")
+epoch KEK_d = 32 random bytes, stored as store_meta/epoch:<d> sealed under the wrap KEK
+              d = UTC day number (days since the Unix epoch)
 ```
 
 ```hocon
 tee.store_envelope {
-  enabled          = true
-  epoch            = 1        # the key new writes are sealed under
-  retired_epochs   = []       # epochs the enclave refuses to derive
+  epoch_retention_days = 60
+  namespaces {
+    consent_records    = "seed"    # readable for the life of the enclave identity
+    pending_index      = "seed"
+    provider_ref_index = "seed"
+    sync_heads         = "seed"    # sequence + commitment root: losing one breaks the chain
+    snapshots          = "epoch"   # loss = a fresh load, absorbed by the fingerprint dedup
+    sync_state         = "epoch"
+    instances          = "none"    # 15 s heartbeat, nothing to protect
+  }
 }
 ```
 
-The keyring holds the **current** KEK and every **open** KEK (epochs
-`1..=epoch` not retired). Writes seal under the current key; reads look the
-record's `kek_id` up: current or open opens it, retired fails with
-`KeyRetired { epoch }`, unknown fails as before ("another deployment's
-key").
+The defaults are built in; a configuration names only what it changes.
+`store_meta` is always sealed under the wrap KEK and cannot be configured.
 
-**Rotation** is raising `epoch` and restarting. The deployment records the
-epoch it runs in a `store_meta` record (versioned CAS): a configured
-epoch below the recorded one is a rollback and the instance refuses to
-start; a higher one records the new epoch and starts a **re-wrap sweep**
-over the consent namespaces. The sweep unwraps each record's data key
-under its old KEK and wraps it under the current one, conditioned on the
-record's version, so a record updated concurrently is left for its own
-write to re-seal; payloads are untouched. Plaintext records from before
-RFC-0010 are sealed by the same sweep. When every target is clean the
-ledger marks the epoch re-wrapped; the operator can then retire the old
-epoch.
+- **`seed`** namespaces hold what must outlive any window: a consent can be
+  extended every 180 days for years, and a sync head is only rewritten when
+  its account syncs. The key is derivable by every attested instance for as
+  long as the enclave identity exists; nothing ever retires it. Erasure is
+  what it already was: `DeleteConsent`'s cascade and the retention janitor
+  delete rows.
+- **`epoch`** namespaces hold TTL-bounded working state. Each UTC day has
+  its own random KEK. The first instance to seal on a new day generates the
+  secret, seals it under the wrap KEK and inserts `epoch:<d>` with a
+  compare-and-swap at version 0; a loser opens the winner's row. There is
+  no ledger and no "current epoch" agreement: every instance computes the
+  day from its own clock, and two instances disagreeing near midnight just
+  means two live epochs, both readable. At boot every epoch row (at most the
+  retention window's worth) is opened into memory; a reader that meets a
+  `kek_id` it does not hold re-lists the rows once (another instance may
+  have opened a new day) and then reports the record **erased**, which the
+  snapshot and commitment stores read as absent — a fresh load.
+- **Erasure of an epoch is deleting its row.** An hourly janitor on every
+  instance deletes `epoch:<d>` for `d < today − epoch_retention_days` and
+  forgets the key. Records under it are unreadable from that moment and go
+  with their namespace TTL (`commitment.retention_days`, which should stay
+  at or below the epoch retention). Nothing re-wraps, nothing sweeps, no
+  restart order exists.
+- **`none`** is plaintext; a sealed record read from such a namespace is an
+  error, so the setting cannot silently downgrade a sealed namespace.
 
-**Retiring** an epoch (listing it in `retired_epochs`) makes the enclave
-refuse to derive its KEK. Every record still wrapped under it becomes
-unreadable, with a distinct error naming the epoch; the re-wrap sweep
-deletes such records, and a full scan skips any it has not reached rather
-than failing.
+**What dropping an epoch does and does not prove.** Deleting the row erases
+its records for an honest enclave reading the live store: no instance holds
+the key once its memory copy is gone, and the key cannot be re-derived. It
+does not erase a backup taken before the drop, which still holds the sealed
+row, and an instance that already has the key in memory keeps it until its
+next prune. The same held for the earlier retirement design. Deleting an
+epoch row is the janitor's job, never a manual statement; operators should
+not hold `DELETE` on `store_meta`.
 
-Retirement is **re-wrap-then-retire**, with no exception: the one boot
-that retires an epoch derives its key once more, keeps the epoch open for
-its own process, sweeps the records still sealed under it to the current
-epoch, and records the retirement only when that sweep left nothing under
-it — otherwise the retirement waits for the next boot. A rolling restart
-can leave an instance sealing under the old epoch after another instance's
-sweep completed, and those records are live; erasing them because the
-ledger said "swept" would lose data nobody asked to erase. An epoch that
-never held a record (a fresh deployment configured at a later epoch) goes
-down the same path: the sweep
-finds nothing and the retirement is recorded, with the epoch's `kek_id`
-recorded alongside it so later boots recognise its records.
-
-The key must be derivable for that boot. If the deriver cannot produce it
-the retirement is **deferred** with a warning and the ledger is left
-alone; a plan with no deriver at all is refused by name
-(`cannot retire epoch N without a key deriver`). Recording a retirement
-the boot cannot carry out would leave records in the namespace that no
-instance can read, re-wrap or attribute — erasure in name only.
-
-What an old-epoch instance writes *after* the retiring boot's sweep is the
-residual: it is under a retired epoch, and the ledger's `erased_through`
-(the highest retired epoch whose leftovers a sweep has deleted) keeps
-every boot sweeping until one comes back clean, which is what deletes it.
-
-Retirement is one-way: the ledger refuses to reopen an epoch it records as
-retired, whatever the configuration says later, and refuses a retirement
-of the current epoch. Sweeps on several instances cooperate: a record
-another instance already moved counts as re-wrapped and one deleted under
-the sweep counts as done, so the ledger still records the completed sweep.
-A sweep that leaves something behind defers only the retirements it can
-attribute to: a record under a key id this deployment has never derived
-(another deployment's row) is counted apart, warned about and left alone,
-because one such row must not defer every retirement for ever. The sweep
-runs only while the ledger's `rewrapped_through` is below the current
-epoch, a retirement is pending, or `erased_through` lags the highest
-retired epoch; otherwise a boot scans nothing.
-
-**What retiring an epoch does and does not prove.** The KEK is a function
-of the enclave seed and the epoch; the material to re-derive it exists as
-long as the seed does. What prevents derivation is the attested binary
-reading its configuration and refusing, and the configuration is not in
-the runtime manifest. So a verifier cannot tell from the wire that an
-epoch is retired; the guarantee is that the code a verifier *can* measure
-does not derive retired keys, on any instance of the deployment, since
-all instances read the same configuration to share one identity. The
-design's threshold variant would make retirement a destruction; that
-waits for the DKG stack.
+**What was removed (2026-09-10).** The `store_meta` epoch ledger
+(`current_epoch`, `retired_epochs`, `rewrapped_through`, `erased_through`,
+the recorded key ids), `tee.store_envelope.epoch` and `retired_epochs`, the
+re-wrap sweep, deferred and refused retirement, the straggler residual and
+the wedged-ledger runbook. They existed to make retirement safe for
+consents, and consents no longer live under a key that can be retired.
 
 ### Erasure and retention (Stage 2)
 
@@ -142,8 +129,8 @@ provider-side item already deleted, and erasure is idempotent, so the
 retry repeats the whole operation safely.
 
 **A record that does not read is still erased.** A consent whose record
-is missing — deleted already, or sealed under a retired epoch, which
-reads as absent — would otherwise keep its sync head for good: that
+is missing — deleted already by another instance — would otherwise keep
+its sync head for good: that
 namespace has no TTL, and the janitor cannot see the record either. So
 `delete_consent` runs the eraser on a missing record too and only then
 returns `ConsentNotFound`: the caller is told the truth and nothing is
@@ -179,25 +166,27 @@ the alternative if the window ever matters.
 
 Together with Stage 1 this gives the two erasure levels the design names:
 a consent's data is gone when deleted (record level, by deletion rather
-than wrap destruction), and an epoch's data is unreadable once retired
-(epoch level, by derivation refusal).
+than wrap destruction), and a day's working state is unreadable once its
+epoch row is dropped (epoch level, by key deletion from the live store).
 
 ## Stages
 
 Two stacked pull requests on RFC-0013's stack (PR #94).
 
-### Stage 1 — Epoch keys, rotation, re-wrap — *implemented*
+### Stage 1 — Sealing strategies and epoch keys — *implemented (revised)*
 
-- Envelope keyring with current, open and retired epochs; `rewrap`; the
-  `store_meta` epoch ledger; the re-wrap sweep; `tee.store_envelope.epoch`
-  and `retired_epochs`; all four binaries.
-- **Milestone**: a record sealed under epoch 1 opens after rotation to
-  epoch 2 and is re-wrapped in place with the payload bytes unchanged;
-  after retiring epoch 1 a record still under it fails with
-  `KeyRetired { epoch: 1 }` and a re-wrapped one opens; a configured epoch
-  below the recorded one refuses to start; a record updated during the
-  sweep is left to its own write; the sweep also seals a pre-RFC-0010
-  plaintext record.
+- `SealStrategy` per namespace (`tee.store_envelope.namespaces`); the
+  keyring holds the seed KEK, the wrap KEK and the epoch keys; `store_meta`
+  epoch rows created by compare-and-swap; the hourly epoch janitor with
+  `epoch_retention_days`; every namespace wrapped in all four binaries.
+- **Milestone**: a consent sealed on day 1 opens on day 1000; a snapshot
+  sealed on day 1 reads as absent after the janitor runs on day 62 with a
+  60-day retention, and a fresh boot sees the same; two instances racing
+  the same new day agree on one secret and open each other's records,
+  including an epoch created after one of them booted; a record moved
+  between namespaces fails to open; a `none` namespace is plaintext and
+  refuses sealed records; another deployment's epoch rows are named at
+  boot; a configuration naming an unknown namespace is refused.
 
 ### Stage 2 — Erasure and retention — *implemented*
 

@@ -347,7 +347,7 @@ mod tests {
     #[tokio::test]
     async fn test_records_are_sealed_at_rest() {
         use crate::envelope::{
-            is_sealed, EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, StoreKek,
+            is_sealed, EnvelopeKeyring, EnvelopeKvStore, SealStrategy, StoreKek,
         };
 
         let backend = InMemoryBackend::open(&[
@@ -355,14 +355,9 @@ mod tests {
             NamespaceConfig::new("pending_index"),
             NamespaceConfig::new("provider_ref_index"),
         ]);
-        let ring = EnvelopeKeyring::with_key(StoreKek::new([7u8; 32]));
+        let ring = EnvelopeKeyring::with_keys(StoreKek::new([7u8; 32]), StoreKek::new([8u8; 32]));
         let seal = |ns: &str| {
-            EnvelopeKvStore::new(
-                backend.namespace(ns),
-                ns,
-                ring.clone(),
-                EnvelopeConfig::default(),
-            )
+            EnvelopeKvStore::new(backend.namespace(ns), ns, ring.clone(), SealStrategy::Seed)
         };
         let store = ConsentStoreKv::new(
             seal("consent_records"),
