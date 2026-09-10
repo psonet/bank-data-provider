@@ -9,7 +9,11 @@
 //! - timestamps → `int64` epoch **milliseconds**
 //! - `consent_id` / `installation_id` / `institution_id` → `string`
 //! - `provider_data` → opaque `bytes` (each provider serializes its own `D`;
-//!   here it round-trips through bincode and is never interpreted by the store)
+//!   here it round-trips through self-describing CBOR under the same format
+//!   tag as other stored records — `PDAT` ‖ version 1 ‖ CBOR body — and is
+//!   never interpreted by the store. Self-describing means a provider can add
+//!   a field or drop an `Option` one without a format version bump: an
+//!   unknown field is skipped and an absent `Option` defaults to `None`.)
 //! - durations → `int64` **seconds**
 //! - domain enums → proto enums carried as `i32`
 //!
@@ -29,7 +33,12 @@ use bdp_integration::bank_identifier::BankIdentifierScheme;
 use bdp_integration::error::DomainError;
 use bdp_integration::processing_version::ProcessingVersion;
 
-use crate::{deserialize, serialize};
+use crate::versioned;
+
+/// Format tag of the opaque `provider_data` body (AR-5).
+const PROVIDER_DATA_MAGIC: &[u8; 4] = b"PDAT";
+/// Body version: bumped only if the framing changes, not the provider's fields.
+const PROVIDER_DATA_VERSION: u8 = 1;
 
 // ── Proto messages ────────────────────────────────────────────────────────
 
@@ -217,7 +226,11 @@ fn to_proto<D: serde::Serialize + Clone>(
             .iter()
             .map(|f| feature_to_proto(*f) as i32)
             .collect(),
-        provider_data: serialize(&r.provider_data)?,
+        provider_data: versioned::serialize_cbor(
+            PROVIDER_DATA_MAGIC,
+            PROVIDER_DATA_VERSION,
+            &r.provider_data,
+        )?,
         state: Some(state_to_proto(&r.state)),
     })
 }
@@ -241,7 +254,11 @@ fn from_proto<D: serde::de::DeserializeOwned + Clone>(
             .into_iter()
             .map(feature_from_proto)
             .collect::<Result<Vec<_>, _>>()?,
-        provider_data: deserialize(&p.provider_data)?,
+        provider_data: versioned::deserialize_cbor(
+            PROVIDER_DATA_MAGIC,
+            PROVIDER_DATA_VERSION,
+            &p.provider_data,
+        )?,
         state: state_from_proto(p.state.ok_or_else(|| DomainError::Internal {
             message: "consent record missing state".to_string(),
         })?)?,
@@ -457,10 +474,32 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    /// Stand-in for a provider's data type: optional and nested fields,
+    /// strings and a timestamp.
     #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
     struct Pd {
         token: Option<String>,
         user_id: String,
+        accounts: Vec<String>,
+        reconfirm: Option<Reconfirm>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Reconfirm {
+        by: DateTime<Utc>,
+        last_confirmed_at: Option<DateTime<Utc>>,
+    }
+
+    fn pd() -> Pd {
+        Pd {
+            token: Some("tok-123".to_string()),
+            user_id: "u-1".to_string(),
+            accounts: vec!["acc-1".to_string(), "acc-2".to_string()],
+            reconfirm: Some(Reconfirm {
+                by: ts(1_700_100_000_000),
+                last_confirmed_at: None,
+            }),
+        }
     }
 
     /// ms-aligned timestamp so equality holds across the i64-millis encoding.
@@ -480,10 +519,7 @@ mod tests {
             bank_identifier_scheme: BankIdentifierScheme::Clabe,
             redirect_url: "https://app.example.com/cb".parse().unwrap(),
             features: vec![ConsentFeature::Extension],
-            provider_data: Pd {
-                token: Some("tok-123".to_string()),
-                user_id: "u-1".to_string(),
-            },
+            provider_data: pd(),
             state,
         }
     }
@@ -587,6 +623,106 @@ mod tests {
             };
             assert_eq!(got_secs, want_secs);
         }
+    }
+
+    /// The provider_data body is framed like every other stored record:
+    /// magic, version, then the CBOR body.
+    #[test]
+    fn provider_data_is_tagged_cbor() {
+        let bytes = encode(&base(ConsentRecordState::Authorized(
+            AuthorizedConsentState {
+                authorized_at: ts(0),
+                expires_at: ts(1000),
+            },
+        )))
+        .unwrap();
+        let proto = ConsentRecordProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(&proto.provider_data[..4], PROVIDER_DATA_MAGIC);
+        assert_eq!(proto.provider_data[4], PROVIDER_DATA_VERSION);
+        // CBOR map with 4 entries (major type 5, count 4) — self-describing.
+        assert_eq!(proto.provider_data[5], 0xa4);
+    }
+
+    /// Re-encode a record's provider_data from `pd`, keeping the rest.
+    fn with_provider_data<T: serde::Serialize>(pd: &T, magic: &[u8; 4], version: u8) -> Vec<u8> {
+        let bytes = encode(&base(ConsentRecordState::Authorized(
+            AuthorizedConsentState {
+                authorized_at: ts(0),
+                expires_at: ts(1000),
+            },
+        )))
+        .unwrap();
+        let mut proto = ConsentRecordProto::decode(bytes.as_slice()).unwrap();
+        proto.provider_data = versioned::serialize_cbor(magic, version, pd).unwrap();
+        proto.encode_to_vec()
+    }
+
+    /// A body written by a provider build that carries a field this build
+    /// does not know decodes: the unknown field is skipped.
+    #[test]
+    fn provider_data_with_an_unknown_field_decodes() {
+        #[derive(serde::Serialize)]
+        struct PdNext {
+            token: Option<String>,
+            user_id: String,
+            accounts: Vec<String>,
+            reconfirm: Option<Reconfirm>,
+            scopes: Vec<String>, // added by a later build
+        }
+        let next = PdNext {
+            token: Some("tok-123".to_string()),
+            user_id: "u-1".to_string(),
+            accounts: vec!["acc-1".to_string(), "acc-2".to_string()],
+            reconfirm: Some(Reconfirm {
+                by: ts(1_700_100_000_000),
+                last_confirmed_at: None,
+            }),
+            scopes: vec!["accounts".to_string()],
+        };
+        let back: ConsentRecord<Pd> = decode(&with_provider_data(
+            &next,
+            PROVIDER_DATA_MAGIC,
+            PROVIDER_DATA_VERSION,
+        ))
+        .expect("an unknown field must be skipped");
+        assert_eq!(back.provider_data, pd());
+    }
+
+    /// A body written before an `Option` field existed decodes: the absent
+    /// field defaults to `None`.
+    #[test]
+    fn provider_data_missing_an_option_field_decodes() {
+        #[derive(serde::Serialize)]
+        struct PdPrev {
+            user_id: String,
+            accounts: Vec<String>,
+        }
+        let prev = PdPrev {
+            user_id: "u-1".to_string(),
+            accounts: vec![],
+        };
+        let back: ConsentRecord<Pd> = decode(&with_provider_data(
+            &prev,
+            PROVIDER_DATA_MAGIC,
+            PROVIDER_DATA_VERSION,
+        ))
+        .expect("an absent Option field must default");
+        assert_eq!(back.provider_data.token, None);
+        assert_eq!(back.provider_data.reconfirm, None);
+        assert_eq!(back.provider_data.user_id, "u-1");
+    }
+
+    #[test]
+    fn provider_data_with_a_wrong_magic_or_version_fails() {
+        let err =
+            decode::<Pd>(&with_provider_data(&pd(), b"BDPH", PROVIDER_DATA_VERSION)).unwrap_err();
+        assert!(err.to_string().contains("not tagged PDAT"), "{err}");
+
+        let err = decode::<Pd>(&with_provider_data(&pd(), PROVIDER_DATA_MAGIC, 2)).unwrap_err();
+        assert!(
+            err.to_string().contains("PDAT is format version 2"),
+            "{err}"
+        );
     }
 
     #[test]

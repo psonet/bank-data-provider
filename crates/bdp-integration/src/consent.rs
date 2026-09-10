@@ -334,9 +334,10 @@ pub struct ErrorConsentState {
     pub failed_at: DateTime<Utc>,
     /// Error classification, populated when `status` transitions to `Error`.
     /// Surfaces as the gRPC `ConsentIntegrationDetails.error_code`.
-    /// The record is stored as a proto message with the provider data as
-    /// opaque bincode (bdp-store), so a field added here needs a proto
-    /// field, not an appended bincode one: bincode is not self-describing.
+    /// The record is stored as a proto message (bdp-store), so a field added
+    /// here needs a proto field of its own — this state lives in the proto,
+    /// not in `provider_data`. Only `provider_data` is a tagged,
+    /// self-describing CBOR blob that a provider may evolve on its own.
     #[cfg_attr(feature = "serde", serde(default))]
     pub error_code: ConsentErrorCode,
     /// Error detail message (populated when status is Error).
