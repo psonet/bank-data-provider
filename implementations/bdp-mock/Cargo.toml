@@ -15,6 +15,9 @@ test-integration = []
 # Workspace crates — domain
 bdp-core = { workspace = true, features = ["serde"] }
 bdp-fingerprint.workspace = true
+# Also the contract bindings the stub exchange-rate service the mock hosts for
+# itself implements (RFC-0017).
+bdp-exchange-rate.workspace = true
 bdp-sync-fingerprint.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
 bdp-metrics.workspace = true

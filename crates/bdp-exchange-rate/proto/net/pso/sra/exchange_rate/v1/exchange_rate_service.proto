@@ -1,0 +1,112 @@
+syntax = "proto3";
+
+package net.pso.sra.exchange_rate.v1;
+
+import "google/protobuf/timestamp.proto";
+import "google/type/interval.proto";
+import "net/pso/common/v1/currency.proto";
+import "net/pso/common/v1/errors.proto";
+import "net/pso/common/v1/money.proto";
+import "net/pso/sra/exchange_rate/v1/errors.proto";
+
+option csharp_namespace = "Net.Pso.Sra.ExchangeRate.V1";
+option go_package = "net.pso.sra/exchange_rate/v1;exchangeratev1";
+option java_multiple_files = true;
+option java_outer_classname = "ExchangeRateServiceProto";
+option java_package = "net.pso.sra.exchange_rate.api.v1";
+option optimize_for = SPEED;
+
+// The exchange-rate service an SRA runs beside its bank data provider.
+//
+// A bank data provider asks it for the rate between a record's currency and
+// the currency a consent settles in, at the instant the record was booked,
+// and converts the record's amount with the answer. The service is the
+// SRA's single source of market rates; how it aggregates them and from
+// which feeds is its own concern and is disclosed per answer.
+service CurrencyExchangeRateService {
+  // One rate for one currency pair at one instant.
+  //
+  // A historical `timestamp` MUST return the same rate on every call. The
+  // provider re-derives converted amounts and batch totals when a sync is
+  // retried, and an enclave signs those totals; a rate that drifts for a
+  // past instant would make an honest retry state a different total.
+  //
+  // Failures are gRPC statuses. Where the service can say more than the
+  // code, it packs one typed detail from `errors.proto` as a
+  // `google.protobuf.Any` into the `grpc-status-details-bin` trailer
+  // (the PSO convention from `net.pso.common.v1.errors`; see that file for
+  // the wire layout and this package's `errors.proto` for the code each
+  // detail travels with). A caller classifies by code and refines by detail:
+  //
+  //   INVALID_ARGUMENT     UnknownCurrencyError,
+  //                        UnsupportedSettlementCurrencyError   never retry
+  //   NOT_FOUND            ExchangeRateNotFoundError            never retry
+  //   UNAVAILABLE,
+  //   RESOURCE_EXHAUSTED,
+  //   DEADLINE_EXCEEDED    (no detail)                          retry
+  //   INTERNAL             (no detail)                          never retry
+  rpc GetExchangeRate(GetExchangeRateRequest) returns (GetExchangeRateResponse) {
+    option (net.pso.common.v1.method_errors) = {
+      errors: [
+        {
+          grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
+          error_type: "net.pso.sra.exchange_rate.v1.UnknownCurrencyError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
+          error_type: "net.pso.sra.exchange_rate.v1.UnsupportedSettlementCurrencyError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_NOT_FOUND
+          error_type: "net.pso.sra.exchange_rate.v1.ExchangeRateNotFoundError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_UNAVAILABLE
+          error_type: "net.pso.common.v1.OperationError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_RESOURCE_EXHAUSTED
+          error_type: "net.pso.common.v1.OperationError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_INTERNAL
+          error_type: "net.pso.common.v1.OperationError"
+        }
+      ]
+    };
+  }
+}
+
+message GetExchangeRateRequest {
+  // The currency the amount to convert is denominated in.
+  net.pso.common.v1.Currency source_currency = 1;
+
+  // The currency to convert into: the consent's settlement currency.
+  net.pso.common.v1.Currency settlement_currency = 2;
+
+  // The instant the rate is wanted for. Required.
+  google.protobuf.Timestamp timestamp = 3;
+}
+
+message GetExchangeRateResponse {
+  // Echo of the request's source currency.
+  net.pso.common.v1.Currency source_currency = 1;
+
+  // Field 2 is unused; the numbering is inherited from the contract this
+  // one replaces.
+
+  // The rate: one unit of `source_currency` equals `rate`, where
+  // `rate.currency` is the settlement currency and `(units, atto)` the
+  // value as an 18-decimal fixed point. Never negative, never zero.
+  net.pso.common.v1.Money rate = 3;
+
+  // When the service last refreshed the data behind this answer.
+  google.protobuf.Timestamp last_updated_at = 4;
+
+  // The window of observations the rate was aggregated over. Its
+  // `start_time` is the instant the rate stands for.
+  google.type.Interval time_window = 5;
+
+  // The feeds that contributed, named by the service. Informational.
+  repeated string data_sources = 6;
+}

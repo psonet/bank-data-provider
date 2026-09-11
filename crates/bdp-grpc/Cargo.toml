@@ -10,6 +10,8 @@ bdp-core.workspace = true
 bdp-sync-adapter.workspace = true
 bdp-sync-commitment.workspace = true
 bdp-sync-fingerprint.workspace = true
+bdp-sync-exchange-rate.workspace = true
+bdp-exchange-rate.workspace = true
 bdp-sync-prover.workspace = true
 
 # gRPC transport (Volo framework)

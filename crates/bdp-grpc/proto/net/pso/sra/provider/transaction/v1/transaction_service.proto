@@ -3,6 +3,7 @@ package net.pso.sra.provider.transaction.v1;
 
 import "net/pso/sra/provider/attestation/v1/attestation.proto";
 import "net/pso/sra/provider/common/v1/errors.proto";
+import "net/pso/sra/provider/common/v1/currency.proto";
 import "net/pso/sra/provider/common/v1/money.proto";
 import "net/pso/sra/provider/transaction/v1/transaction.proto";
 import "google/protobuf/timestamp.proto";
@@ -48,6 +49,16 @@ message ListTransactionsRequest {
   }
   // End of period for transaction fetching
   google.protobuf.Timestamp end_timestamp = 5;
+
+  // The currency the caller settles this consent in. When set, every
+  // consumption record on the stream carries `settlement_amount` and
+  // `exchange_rate` in this currency, or a `settlement_amount_skip_reason`.
+  // When unset (UNSPECIFIED), records are delivered without a settlement
+  // amount and with reason NO_SETTLEMENT_CURRENCY, and the batch is not
+  // totalled. The provider stores nothing about it: it is a property of the
+  // request, so a consumer that changes a consent's settlement currency
+  // needs no provider-side migration.
+  net.pso.sra.provider.common.v1.Currency settlement_currency = 6;
 }
 
 // Final commitment message sent after all changes in a sync session.

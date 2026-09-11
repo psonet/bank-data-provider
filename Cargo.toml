@@ -17,6 +17,8 @@ members = [
     "crates/bdp-sync-validator",
     "crates/bdp-sync-adapter",
     "crates/bdp-sync-fingerprint",
+    "crates/bdp-exchange-rate",
+    "crates/bdp-sync-exchange-rate",
     "crates/bdp-sync-prover",
     "crates/bdp-tee-local",
     "crates/bdp-tee-snp",
@@ -51,6 +53,8 @@ bdp-sync-commitment = { version = "0.1", path = "crates/bdp-sync-commitment" }
 bdp-sync-commitment-verkle = { version = "0.1", path = "crates/bdp-sync-commitment-verkle" }
 bdp-sync-validator = { version = "0.1", path = "crates/bdp-sync-validator" }
 bdp-sync-fingerprint = { version = "0.1", path = "crates/bdp-sync-fingerprint" }
+bdp-exchange-rate = { version = "0.1", path = "crates/bdp-exchange-rate" }
+bdp-sync-exchange-rate = { version = "0.1", path = "crates/bdp-sync-exchange-rate" }
 bdp-sync-prover = { version = "0.1", path = "crates/bdp-sync-prover" }
 bdp-tee-local = { version = "0.1", path = "crates/bdp-tee-local" }
 bdp-tee-snp = { version = "0.1", path = "crates/bdp-tee-snp" }
@@ -66,6 +70,8 @@ bdp-store = { version = "0.1", path = "store/bdp-store" }
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
+futures = "0.3"
+
 rayon = "1"
 
 # Cryptography — KZG polynomial commitments over BLS12-381

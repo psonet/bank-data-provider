@@ -1,0 +1,184 @@
+//! Client errors.
+//!
+//! Every variant means the same thing to the pipeline: this record has no
+//! rate. The distinctions decide two things — whether the whole request
+//! should fail so a retry can recover the rate, and which reason the record
+//! carries on the wire when it should not.
+
+use thiserror::Error;
+
+/// A failed rate lookup.
+#[derive(Debug, Error)]
+pub enum ExchangeRateError {
+    /// TLS settings were configured without turning TLS on. A startup fault,
+    /// refused rather than ignored: a config that names a CA reads as a
+    /// secured connection.
+    #[error(
+        "exchange-rate service has `tls` settings but `tls_enabled` is false; \
+         set `tls_enabled = true`, or remove the `tls` section"
+    )]
+    TlsSettingsWithoutTls,
+
+    /// The configured TLS settings could not be honoured. A startup fault.
+    #[error("exchange-rate service TLS configuration failed: {message}: {source}")]
+    Tls {
+        /// What was being attempted.
+        message: String,
+        /// The underlying I/O or certificate failure.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The record's currency has no value in the contract's `Currency` enum,
+    /// so the request cannot even be formed. A property of the record, never
+    /// of the service.
+    #[error("currency with ISO 4217 numeric code {code} is not representable on the wire")]
+    UnrepresentableCurrency {
+        /// The numeric code with no enum value.
+        code: u16,
+    },
+
+    /// The call did not complete within the configured deadline.
+    #[error("exchange-rate service call timed out after {timeout_secs}s")]
+    Timeout {
+        /// The deadline that elapsed.
+        timeout_secs: u64,
+    },
+
+    /// The service does not know the currency at all
+    /// (`UnknownCurrencyError`, `INVALID_ARGUMENT`).
+    #[error("exchange-rate service does not know currency {code}")]
+    UnknownCurrency {
+        /// ISO 4217 numeric code the service refused.
+        code: u16,
+    },
+
+    /// The service does not quote into the requested settlement currency
+    /// (`UnsupportedSettlementCurrencyError`, `INVALID_ARGUMENT`).
+    #[error("exchange-rate service does not quote into settlement currency {code}")]
+    UnsupportedSettlementCurrency {
+        /// ISO 4217 numeric code of the refused settlement currency.
+        code: u16,
+    },
+
+    /// The pair is known but the service holds no rate for the instant
+    /// (`ExchangeRateNotFoundError`, `NOT_FOUND`).
+    #[error("exchange-rate service holds no {from}→{to} rate for the requested instant")]
+    RateNotFound {
+        /// ISO 4217 numeric code of the record's currency.
+        from: u16,
+        /// ISO 4217 numeric code of the settlement currency.
+        to: u16,
+    },
+
+    /// The service returned a gRPC status this client reads by code alone.
+    #[error("exchange-rate service returned {code}: {message}")]
+    Status {
+        /// The gRPC status code, as a stable label.
+        code: &'static str,
+        /// The status message.
+        message: String,
+    },
+
+    /// A successful reply that does not describe a usable rate: no rate, a
+    /// rate in a currency other than the one asked for, a zero rate, or an
+    /// `atto` outside its range. A bug on one side or the other.
+    #[error("exchange-rate service answer is malformed: {what}")]
+    MalformedResponse {
+        /// What was wrong with it.
+        what: String,
+    },
+}
+
+impl ExchangeRateError {
+    /// A short stable label, for metric dimensions.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::TlsSettingsWithoutTls => "tls_settings_without_tls",
+            Self::Tls { .. } => "tls",
+            Self::UnrepresentableCurrency { .. } => "unrepresentable_currency",
+            Self::Timeout { .. } => "timeout",
+            Self::UnknownCurrency { .. } => "unknown_currency",
+            Self::UnsupportedSettlementCurrency { .. } => "unsupported_settlement_currency",
+            Self::RateNotFound { .. } => "rate_not_found",
+            Self::Status { code, .. } => code,
+            Self::MalformedResponse { .. } => "malformed_response",
+        }
+    }
+
+    /// Whether retrying the same lookup later could plausibly succeed.
+    ///
+    /// The default is **retryable**, as for the fingerprint client and for the
+    /// same reason: a retryable verdict costs a failed request the caller
+    /// repeats, while a wrong non-retryable verdict serves a page whose
+    /// records carry no settlement amount for good. Only failures retrying
+    /// demonstrably cannot fix are excluded — the service's considered
+    /// refusals (a typed detail, or a status code that means "your request"
+    /// rather than "my condition"), a malformed answer, a record whose
+    /// currency cannot be put on the wire, and a TLS configuration the
+    /// deployment got wrong.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Timeout { .. } => true,
+            Self::Status { code, .. } => !matches!(
+                *code,
+                "invalid_argument"
+                    | "not_found"
+                    | "already_exists"
+                    | "permission_denied"
+                    | "failed_precondition"
+                    | "out_of_range"
+                    | "unimplemented"
+                    | "unauthenticated"
+                    | "internal"
+            ),
+            Self::TlsSettingsWithoutTls
+            | Self::Tls { .. }
+            | Self::UnrepresentableCurrency { .. }
+            | Self::UnknownCurrency { .. }
+            | Self::UnsupportedSettlementCurrency { .. }
+            | Self::RateNotFound { .. }
+            | Self::MalformedResponse { .. } => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_trouble_is_retryable_and_refusals_are_not() {
+        assert!(ExchangeRateError::Timeout { timeout_secs: 5 }.is_retryable());
+        for code in [
+            "unavailable",
+            "resource_exhausted",
+            "deadline_exceeded",
+            "unknown",
+        ] {
+            assert!(
+                ExchangeRateError::Status {
+                    code,
+                    message: String::new()
+                }
+                .is_retryable(),
+                "{code} should be retried"
+            );
+        }
+        for code in ["invalid_argument", "not_found", "internal"] {
+            assert!(
+                !ExchangeRateError::Status {
+                    code,
+                    message: String::new()
+                }
+                .is_retryable(),
+                "{code} should not be retried"
+            );
+        }
+        assert!(!ExchangeRateError::RateNotFound { from: 978, to: 840 }.is_retryable());
+        assert!(!ExchangeRateError::MalformedResponse {
+            what: "no rate".into()
+        }
+        .is_retryable());
+    }
+}

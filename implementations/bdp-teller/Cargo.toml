@@ -13,6 +13,7 @@ devmode = []
 # Workspace crates — domain
 bdp-core = { workspace = true, features = ["serde"] }
 bdp-fingerprint.workspace = true
+bdp-exchange-rate.workspace = true
 bdp-sync-fingerprint.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
 bdp-metrics.workspace = true

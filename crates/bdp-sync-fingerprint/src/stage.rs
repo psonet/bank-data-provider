@@ -136,6 +136,18 @@ impl<BI: BatchInfo> BatchInfo for FingerprintBatchInfo<BI> {
             inner: BI::try_from_after(after)?,
         })
     }
+
+    /// Forwarded, not kept: the settlement currency is the exchange-rate
+    /// stage's concern, and that stage sits below this one.
+    fn try_from_start(
+        after: After,
+        settlement_currency: Option<bdp_integration::types::Currency>,
+    ) -> Result<Self, DomainError> {
+        Ok(Self {
+            after: after.clone(),
+            inner: BI::try_from_start(after, settlement_currency)?,
+        })
+    }
 }
 
 /// Derive the deduplication context for one batch.

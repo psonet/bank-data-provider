@@ -5,6 +5,9 @@
 //! store backend, consent page server address, bank data store
 //! connection settings, and data generation parameters.
 
+use bdp_exchange_rate::ExchangeRateConfig;
+
+use crate::exchange_rate_stub::ExchangeRateStubConfig;
 use bdp_fingerprint::FingerprintConfig;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
@@ -80,6 +83,19 @@ pub struct MockConfig {
     /// Required — there is no default endpoint, and no on/off switch. See
     /// `bdp_fingerprint::FingerprintConfig`.
     pub fingerprint: FingerprintConfig,
+
+    /// Exchange-rate service client configuration (RFC-0017).
+    ///
+    /// Required — there is no default endpoint, and no on/off switch: every
+    /// request that names a settlement currency converts through it. See
+    /// `bdp_exchange_rate::ExchangeRateConfig`.
+    pub exchange_rate: ExchangeRateConfig,
+
+    /// The stand-in exchange-rate service the mock hosts on its own gRPC
+    /// listener (RFC-0017), so `exchange_rate.endpoint` can point at the
+    /// mock itself. See `crate::exchange_rate_stub`.
+    #[serde(default)]
+    pub exchange_rate_stub: ExchangeRateStubConfig,
 
     /// Address for the HTTP consent page server to bind to.
     ///

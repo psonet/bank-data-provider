@@ -165,6 +165,7 @@ async fn run_server<S>(
         },
         &config.tee,
         &config.fingerprint,
+        &config.exchange_rate,
         &config.commitment.srs,
         &stores.envelope,
         commitment,

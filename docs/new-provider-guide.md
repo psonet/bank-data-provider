@@ -64,9 +64,11 @@ bdp-kv-store-inmemory.workspace = true
 bdp-kv-store-sql.workspace = true
 bdp-store.workspace = true
 
-# Sync pipeline (commitment + fingerprinting + attestation)
+# Sync pipeline (commitment + fingerprinting + conversion + attestation)
 bdp-fingerprint.workspace = true
 bdp-sync-fingerprint.workspace = true
+bdp-exchange-rate.workspace = true
+bdp-sync-exchange-rate.workspace = true
 bdp-sync-prover.workspace = true
 bdp-tee-boot.workspace = true
 
@@ -621,6 +623,8 @@ use bdp_kv_store_sql::SqlKvStore;
 use bdp_store::{ConsentStoreKv, SnapshotStoreKv, CommitmentStoreKv};
 use bdp_fingerprint::FingerprintClient;
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
+use bdp_exchange_rate::GrpcExchangeRateSource;
+use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_prover::TransactionSyncProver;
 use bdp_tee_local::LocalEnclave;
 
@@ -683,6 +687,21 @@ async fn run_server<CS, SS, SSS>(
         )
     );
 
+    // 4b. Wrap with settlement-amount conversion (RFC-0017). Sits above the
+    // fingerprint stage — the fingerprint does not depend on the rate — and
+    // below the prover. `exchange_rate` is a required config section with the
+    // same shape as `fingerprint`; the conversion happens only for requests
+    // that name a `settlement_currency`.
+    let rate_source = Arc::new(GrpcExchangeRateSource::new(&config.exchange_rate)?);
+    let converted_pipeline = Arc::new(
+        TransactionSyncExchangeRate::new(
+            fingerprint_pipeline,
+            rate_source,
+            config.exchange_rate.max_concurrent_calls,
+            metrics.clone(),
+        )
+    );
+
     // 5. Wrap with TEE attestation + per-change signing (RFC-0004)
     // The runtime manifest discloses the data source (RFC-0008 §4.5); the
     // enclave binds its digest into the boot identity report. Refuses the
@@ -716,7 +735,7 @@ async fn run_server<CS, SS, SSS>(
     // `tee.platform` picks the software enclave or the AMD SEV-SNP profile.
     let enclave = Arc::new(build_enclave(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
-        TransactionSyncProver::new(fingerprint_pipeline, enclave)
+        TransactionSyncProver::new(converted_pipeline, enclave)
     );
 
     // 6. Account service
@@ -735,6 +754,8 @@ async fn run_server<CS, SS, SSS>(
 ```rust
 use bdp_fingerprint::FingerprintClient;
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
+use bdp_exchange_rate::GrpcExchangeRateSource;
+use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_prover::TransactionSyncProver;
 use bdp_tee_local::LocalEnclave;
 
@@ -773,6 +794,17 @@ async fn run_server<CS, SSS>(
         )
     );
 
+    // Settlement-amount conversion above the fingerprint stage (RFC-0017).
+    let rate_source = Arc::new(GrpcExchangeRateSource::new(&config.exchange_rate)?);
+    let converted_pipeline = Arc::new(
+        TransactionSyncExchangeRate::new(
+            fingerprint_pipeline,
+            rate_source,
+            config.exchange_rate.max_concurrent_calls,
+            metrics.clone(),
+        )
+    );
+
     // The runtime manifest discloses the data source (RFC-0008 §4.5); the
     // enclave binds its digest into the boot identity report. Refuses the
     // all-zero key unless `tee.allow_insecure_sealing_key` is set.
@@ -791,7 +823,7 @@ async fn run_server<CS, SSS>(
     };
     let enclave = Arc::new(bdp_tee_boot::local_enclave(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
-        TransactionSyncProver::new(fingerprint_pipeline, enclave)
+        TransactionSyncProver::new(converted_pipeline, enclave)
     );
 
     let account_service = Arc::new(

@@ -2,6 +2,7 @@ syntax = "proto3";
 package net.pso.sra.provider.transaction.v1;
 
 import "google/protobuf/timestamp.proto";
+import "net/pso/sra/provider/common/v1/currency.proto";
 import "net/pso/sra/provider/common/v1/money.proto";
 
 option java_multiple_files = true;
@@ -223,4 +224,74 @@ message TransactionChange {
   // (the prover always holds the value; omitting it hides the previous
   // state), the same rule as an ADDED change without an absence proof.
   bytes prev_value = 8;
+
+  // The record's amount in the settlement currency the request named
+  // (`ListTransactionsRequest.settlement_currency`), rounded half-up to 18
+  // decimals: `transaction.amount × exchange_rate.rate`, or `transaction.amount`
+  // itself when the two currencies are the same.
+  //
+  // OPTIONAL — absent when `settlement_amount_skip_reason` is set. Like the
+  // fingerprint it is a derived value carried beside the change: not part of
+  // the content hash or the commitment root, and not covered by `signature`
+  // yet. Absence is final for this delivery: a rate the provider could not
+  // obtain for a *retryable* reason fails the request instead of serving a
+  // page without amounts, so a consumer never has to tell a lost amount from
+  // an absent one.
+  net.pso.sra.provider.common.v1.Money settlement_amount = 9;
+
+  // The rate `settlement_amount` was converted at. Delivered with the amount
+  // so a consumer holding a previous amount for a MODIFIED record can convert
+  // it with the same rate the provider used. Exactly one for a same-currency
+  // record.
+  ExchangeRate exchange_rate = 10;
+
+  // Why `settlement_amount` is absent, or UNSPECIFIED when it is present.
+  // Every value is permanent for this delivery; a consumer MUST tolerate a
+  // value it does not know.
+  SettlementAmountSkipReason settlement_amount_skip_reason = 11;
+}
+
+// The rate one unit of `source` was converted at: `1 source = rate`, where
+// `rate.currency` is the settlement currency and `(units, atto)` the value as
+// an 18-decimal fixed point.
+message ExchangeRate {
+  // The currency converted from — the record's own.
+  net.pso.sra.provider.common.v1.Currency source = 1;
+
+  // The rate, in the settlement currency.
+  net.pso.sra.provider.common.v1.Money rate = 2;
+
+  // The instant the rate stands for. The provider quotes at the record's
+  // initialization time (its settlement time when it has none), and the
+  // exchange-rate service answers a historical instant identically on every
+  // call, so a retried sync converts to the same amount.
+  google.protobuf.Timestamp quoted_at = 3;
+}
+
+// Why a change carries no `settlement_amount`.
+enum SettlementAmountSkipReason {
+  // Not skipped: the amount is present.
+  SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED = 0;
+  // A REMOVED change: nothing to convert.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD = 1;
+  // The request named no settlement currency.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY = 2;
+  // The exchange-rate service does not quote this pair: the record's currency
+  // is unknown to it, or the settlement currency is not one it quotes into.
+  SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR = 3;
+  // The pair is known but the service holds no rate for the record's instant.
+  SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE = 4;
+  // Reserved: the rate strayed too far from the central-bank reference and
+  // the deployment refuses such rates. Not emitted yet.
+  SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE = 5;
+  // The service failed in a way retrying does not fix (a malformed answer,
+  // an internal error). The page is served; the record carries no amount.
+  SETTLEMENT_AMOUNT_SKIP_REASON_SERVICE_ERROR = 6;
+  // `amount × rate` does not fit the wire's 64-bit units.
+  SETTLEMENT_AMOUNT_SKIP_REASON_AMOUNT_OVERFLOW = 7;
+  // Not a consumption record: the provider converts spending only.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION = 8;
+  // The record carries neither an initialization nor a settlement instant,
+  // so there is no instant to quote a rate at.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT = 9;
 }

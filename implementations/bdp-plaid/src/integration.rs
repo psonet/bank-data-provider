@@ -1205,6 +1205,7 @@ pub(crate) fn plaid_to_domain(err: PlaidError) -> DomainError {
 mod tests {
     use super::*;
     use crate::client::PersonalFinanceCategory;
+    use bdp_exchange_rate::ExchangeRateConfig;
     use bdp_fingerprint::FingerprintConfig;
     use bdp_integration::bank_identifier::BankIdentifierScheme;
     use bdp_metrics::ManagementConfig;
@@ -1560,6 +1561,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "https://example.com/callback".into(),
             webhook_url: None,
@@ -1616,6 +1618,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1706,6 +1709,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1765,6 +1769,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1824,6 +1829,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1910,6 +1916,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -1972,6 +1979,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -2057,6 +2065,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -2167,6 +2176,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -2459,6 +2469,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,
@@ -3552,6 +3563,7 @@ mod tests {
             commitment: Default::default(),
             tee: Default::default(),
             fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091"),
             callback_listen_address: "[::1]:8081".into(),
             callback_url: "http://localhost:8081/callback".into(),
             webhook_url: None,

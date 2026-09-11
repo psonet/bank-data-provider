@@ -634,6 +634,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdp-exchange-rate"
+version = "0.1.0"
+dependencies = [
+ "bdp-integration",
+ "chrono",
+ "pilota",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "volo",
+ "volo-build",
+ "volo-grpc",
+]
+
+[[package]]
 name = "bdp-fingerprint"
 version = "0.1.0"
 dependencies = [
@@ -657,8 +674,10 @@ dependencies = [
  "anyhow",
  "ark-ff 0.5.0",
  "bdp-core",
+ "bdp-exchange-rate",
  "bdp-sync-adapter",
  "bdp-sync-commitment",
+ "bdp-sync-exchange-rate",
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
  "chrono",
@@ -759,6 +778,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bdp-core",
+ "bdp-exchange-rate",
  "bdp-fingerprint",
  "bdp-grpc",
  "bdp-kv-store",
@@ -804,6 +824,7 @@ dependencies = [
  "b58",
  "base64 0.22.1",
  "bdp-core",
+ "bdp-exchange-rate",
  "bdp-fingerprint",
  "bdp-grpc",
  "bdp-institution-catalog",
@@ -978,6 +999,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdp-sync-exchange-rate"
+version = "0.1.0"
+dependencies = [
+ "bdp-exchange-rate",
+ "bdp-integration",
+ "bdp-metrics",
+ "bdp-sync-commitment",
+ "bdp-sync-fingerprint",
+ "bdp-sync-prover",
+ "chrono",
+ "futures",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "bdp-sync-fingerprint"
 version = "0.1.0"
 dependencies = [
@@ -1072,11 +1109,13 @@ dependencies = [
 name = "bdp-tee-boot"
 version = "0.1.0"
 dependencies = [
+ "bdp-exchange-rate",
  "bdp-fingerprint",
  "bdp-metrics",
  "bdp-ra-tls",
  "bdp-store",
  "bdp-sync-commitment-verkle",
+ "bdp-sync-exchange-rate",
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
  "bdp-tee-local",
@@ -1133,6 +1172,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bdp-core",
+ "bdp-exchange-rate",
  "bdp-fingerprint",
  "bdp-grpc",
  "bdp-kv-store",
@@ -1179,6 +1219,7 @@ dependencies = [
  "b58",
  "base64 0.22.1",
  "bdp-core",
+ "bdp-exchange-rate",
  "bdp-fingerprint",
  "bdp-grpc",
  "bdp-institution-catalog",

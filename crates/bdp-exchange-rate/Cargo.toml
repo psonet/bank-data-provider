@@ -1,0 +1,42 @@
+[package]
+name = "bdp-exchange-rate"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Domain money and currency types the rate applies to
+bdp-integration.workspace = true
+
+# gRPC transport (Volo framework)
+pilota.workspace = true
+volo.workspace = true
+# `rustls` brings in the client TLS stack: a deployment whose rate service
+# terminates TLS configures it, one whose service is plaintext does not.
+volo-grpc = { workspace = true, features = ["rustls"] }
+
+# Async runtime — per-call deadline
+tokio.workspace = true
+
+# Date/time — the instant a rate is quoted at
+chrono.workspace = true
+
+# Serialization — config deserialization
+serde.workspace = true
+
+# Observability
+tracing.workspace = true
+
+# Error handling
+thiserror.workspace = true
+
+[dev-dependencies]
+# Config deserialization tests and the conformance vectors in `vectors/`.
+serde_json.workspace = true
+
+[build-dependencies]
+# gRPC code generation from the exported contract IDL under `proto/`
+volo-build.workspace = true
+
+[lints]
+workspace = true

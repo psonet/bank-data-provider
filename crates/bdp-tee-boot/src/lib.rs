@@ -23,7 +23,7 @@ pub mod boot;
 pub mod config;
 
 pub use bdp_ra_tls::KeyDistributionServer;
-pub use boot::{boot_prover, boot_tee, upstream_pins, ProviderManifest, TeeBoot};
+pub use boot::{boot_prover, boot_tee, upstream_pins, BootedProver, ProviderManifest, TeeBoot};
 pub use config::{TeeConfig, TeeConfigError, TeePlatformKind};
 
 /// Why the TEE did not boot. Every variant is a startup failure: the

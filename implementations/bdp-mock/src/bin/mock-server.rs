@@ -5,6 +5,7 @@ use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
 use bdp_core::integration::instance::Quarantine;
+use bdp_exchange_rate::net::pso::sra::exchange_rate::v1::CurrencyExchangeRateServiceServer;
 use bdp_grpc::grpc::health::v1::HealthServer;
 use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
 use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
@@ -16,6 +17,7 @@ use bdp_mock::background_jobs;
 use bdp_mock::config::{ConfigRoot, MockConfig, StoreConfig};
 use bdp_mock::consent_page::{consent_page_router, ConsentPageState};
 use bdp_mock::data_store::MockBankDataStore;
+use bdp_mock::exchange_rate_stub::ExchangeRateStub;
 use bdp_mock::{MockIntegration, MockProviderData};
 use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
 use bdp_sync_adapter::{TransactionSyncAdapter, TransactionSyncOrchestrator};
@@ -148,6 +150,7 @@ async fn run_server<S>(
         },
         &config.tee,
         &config.fingerprint,
+        &config.exchange_rate,
         &config.commitment.srs,
         &stores.envelope,
         commitment,
@@ -197,6 +200,14 @@ async fn run_server<S>(
         HealthRegistry::with_provider_services().with_quarantine(quarantine.clone()),
     ))
     .build();
+    // RFC-0017: the stub exchange-rate service, on the same listener, so the
+    // mock's own `exchange_rate.endpoint` has something to dial.
+    let rates_grpc =
+        volo_grpc::server::ServiceBuilder::new(CurrencyExchangeRateServiceServer::new(
+            ExchangeRateStub::new(&config.exchange_rate_stub)
+                .unwrap_or_else(|e| panic!("Invalid `exchange_rate_stub` config: {e}")),
+        ))
+        .build();
 
     let grpc_handle = tokio::spawn(async move {
         config
@@ -206,6 +217,7 @@ async fn run_server<S>(
             .add_service(account_grpc)
             .add_service(consent_grpc)
             .add_service(health_grpc)
+            .add_service(rates_grpc)
             .run(volo::net::Address::from(grpc_addr))
             .await
             .expect("gRPC server exited with error");

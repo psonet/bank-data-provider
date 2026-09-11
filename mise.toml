@@ -9,6 +9,8 @@
 
 [tools]
 rust = "1.94"
+# Exports upstream gRPC contracts from the Buf Schema Registry (scripts/sync-idl.sh).
+buf = "1.63.0"
 
 [env]
 DATABASE_URL = "postgresql://bdp:bdp@localhost:5488/bdp"
@@ -64,3 +66,11 @@ run = "cargo test"
 [tasks.check]
 description = "Check workspace for compilation errors"
 run = "cargo check"
+
+[tasks."idl:sync"]
+description = "Re-export the upstream contract IDL from its pinned BSR commits"
+run = "scripts/sync-idl.sh"
+
+[tasks."idl:check"]
+description = "Verify the exported contract IDL matches its pinned BSR commits"
+run = "scripts/sync-idl.sh --check"

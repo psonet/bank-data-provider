@@ -19,6 +19,7 @@ use crate::bank_identifier::BankIdentifier;
 use crate::error::DomainError;
 use crate::processing_version::ProcessingVersion;
 use crate::transaction::{After, Transaction};
+use crate::types::Currency;
 
 /// Marker trait for provider-specific batch/pagination info.
 ///
@@ -34,6 +35,29 @@ use crate::transaction::{After, Transaction};
 /// only hold immutable infrastructure references (`Arc<Store>`, `Arc<Inner>`).
 pub trait BatchInfo: Debug + Send + Sync + Sized {
     fn try_from_after(after: After) -> Result<Self, DomainError>;
+
+    /// The starting state for a sync, with everything the request named
+    /// besides its starting position.
+    ///
+    /// `settlement_currency` is the currency the caller settles the consent
+    /// in, when it named one. It is per-sync state exactly as the starting
+    /// position is — constant across the pages of one sync and meaningless
+    /// outside it — so it travels the way this trait's contract says such
+    /// state travels: in the batch info, not in the stage. A stage that
+    /// converts amounts keeps it; every other stage forwards it to the stage
+    /// it wraps, so it reaches the one that needs it however deep that sits.
+    ///
+    /// The default ignores it and delegates to [`try_from_after`](Self::try_from_after),
+    /// which is right for a stage whose batch info wraps nothing. A stage
+    /// that *wraps* another's batch info must override this and forward, or
+    /// the currency is lost at that stage.
+    fn try_from_start(
+        after: After,
+        settlement_currency: Option<Currency>,
+    ) -> Result<Self, DomainError> {
+        let _ = settlement_currency;
+        Self::try_from_after(after)
+    }
 }
 
 /// Whether a batch load produced more pages or reached the end.
