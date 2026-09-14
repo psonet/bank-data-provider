@@ -177,6 +177,18 @@ RFC-0016 the fragment is signed by the release signing key, so "trusts the
 repository's releases" is a key a verifier pins rather than a download it
 believes.
 
+`deploy/snp/kata-guest.json` declares a second profile the same way: the
+Kata Containers `kata-qemu-snp` guest of one kata-deploy release
+(measured direct boot of Kata's `AMDSEV.fd`, confidential kernel and
+initrd, the runtime's command line with `nr_cpus={vcpus}`, `-cpu
+EPYC-v4` on every host). The profile pins the release tarball and the
+three files by path and SHA-256; the workflow extracts exactly those
+members and `scripts/measure-release.sh` refuses a file whose digest is
+not the pinned one, so a Kata upgrade is a reviewed change to the
+profile. Its rows carry the profile name in the label (`kata-qemu-snp
+3.25.0`), one per vCPU count. Both profiles are measured into one
+fragment (`--reference` per profile).
+
 What this does and does not prove: the launch digest covers the guest
 firmware and whatever else the profile names (the reference profile names
 nothing else: it pins the firmware and vCPU shape, and the kernel is pinned
@@ -217,8 +229,9 @@ Three stacked pull requests on RFC-0012's stack (PR #90).
 
 ### Stage 3 — Published measurements — *implemented*
 
-- `cli tee measure --json`; `deploy/snp/reference-guest.json`; the release
-  workflow's `measurements` job and release asset; documentation.
+- `cli tee measure --json`; `deploy/snp/reference-guest.json` and
+  `deploy/snp/kata-guest.json`; the release workflow's `measurements` job
+  and release asset; documentation.
 - **Milestone**: the workflow produces a registry fragment the CLI accepts
-  as `--registry`; the fragment lists one measurement per reference
-  profile entry and the digest of every release binary.
+  as `--registry`; the fragment lists one measurement per profile entry
+  (reference and Kata) and the digest of every release binary.
