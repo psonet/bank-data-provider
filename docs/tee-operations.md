@@ -546,7 +546,30 @@ rebuild that would drop a fragment the branch already serves is refused
 (delete it from the `registry` branch by hand first). The index is a
 directory, not a trust root: it is unsigned, and a verifier checks the
 fragment it points at under the release key exactly as it would one from
-the release page.
+the release page. The site is public while the repository is private:
+everything on it is already public by intent (measurements, binary
+digests, signatures), and nothing else is written to the branch.
+
+`releases.json`, field by field:
+
+| Field | Meaning |
+|---|---|
+| `format`, `format_version` | `bdp-release-registry-index`, `1`. A consumer refuses another format or a higher version. |
+| `source_repository` | The GitHub repository the listing was built from. |
+| `fragment_schema_version` | The `schema_version` every mirrored fragment has (`1`). |
+| `latest` | The newest release with a verified fragment, pre-releases included. |
+| `latest_stable` | The newest such release whose version carries no pre-release tag, or `null` while there is none. A production consumer follows this one. |
+| `releases[]` | Newest first: `version`, `tag`, `prerelease`, `published_at`, `fragment` (the mirrored file's path), `fragment_sha256`, `signers` (the keys whose signatures verified), and the fragment's `measurements` and `binaries` copied out for convenience. |
+| `measurements` | Launch measurement (lowercase hex) → `{platform, versions}`: every version whose fragment published it, oldest first. |
+| `unverifiable_fragments[]` | Releases whose fragment the publishing CLI could not read as its schema, or that only a key no longer accepted signed: `version`, `tag`, `reason`. Not mirrored. |
+| `releases_without_fragment[]` | Tags that published no fragment (releases before RFC-0013). |
+
+A tampered fragment is never listed under `unverifiable_fragments`: a
+signature that does not verify fails the whole publish, and the
+publisher trusts the CLI's "unreadable" verdict only when the reason
+names another schema. The `measurements` and `binaries` copied into the
+index are for lookup; a verifier still takes them from the signed
+fragment.
 
 ## 3. Removing an instance from an enclave
 
@@ -1787,6 +1810,12 @@ Upgrade the deployments first and the verifiers last.
      `RELEASE_SIGNING_PUBLIC_KEY` to the new key and add the old one to
      `RELEASE_SIGNING_RETIRED_PUBLIC_KEYS`, so the public release registry
      (section 2.4) keeps mirroring the fragments only the old key signed.
+     A key is retired by moving it to that list, never by deleting it:
+     with the key gone the fragments only it signed become unverifiable,
+     the build drops them, and the publisher refuses to remove a fragment
+     the branch already serves, so every later release fails to publish
+     the registry until the key is restored or those fragments are
+     deleted from the branch by hand (the compromise procedure below).
   4. Once every verifier has the new key, remove the old one from
      `release_signers`.
 

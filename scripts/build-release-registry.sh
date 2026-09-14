@@ -38,9 +38,24 @@ trap 'rm -rf "$tmpdir"' EXIT
 mkdir -p "$site/fragments"
 
 # Drafts are invisible to the public and have no assets worth mirroring.
-gh api --paginate "repos/$repo/releases" \
-  | jq -s 'add | map(select(.draft == false) | {tag: .tag_name, published_at, prerelease, assets: [.assets[].name]})' \
-  > "$tmpdir/releases.json"
+# The listing can trail a release created moments ago, so when a version
+# is expected the listing is fetched again until it shows up.
+list_releases() {
+  gh api --paginate "repos/$repo/releases" \
+    | jq -s 'add | map(select(.draft == false) | {tag: .tag_name, published_at, prerelease, assets: [.assets[].name]})' \
+    > "$tmpdir/releases.json"
+}
+for attempt in 1 2 3 4 5; do
+  list_releases
+  [ -n "$expect" ] || break
+  jq -e --arg tag "v$expect" '.[] | select(.tag == $tag)' "$tmpdir/releases.json" >/dev/null && break
+  if [ "$attempt" = 5 ]; then
+    echo "ERROR: release v$expect is not in $repo's release listing after $attempt attempts" >&2
+    exit 4
+  fi
+  echo "release v$expect not listed yet (attempt $attempt); retrying in 15 s" >&2
+  sleep 15
+done
 [ "$(jq length "$tmpdir/releases.json")" -gt 0 ] || { echo "ERROR: $repo has no published releases" >&2; exit 2; }
 
 entries=()
@@ -73,15 +88,26 @@ while IFS=$'\t' read -r tag published_at gh_prerelease; do
   status=$?
   set -e
   cat "$tmpdir/verify.err" >&2
+  reason=$(tail -n1 "$tmpdir/verify.err")
+  reason=${reason#"$fragment: "}
   case "$status" in
     0) ;;
     # Another schema (2) or a signature by a key no longer accepted (3) is
     # listed, not mirrored; a bad signature or field (1) fails the run.
-    2|3) reason=$(tail -n1 "$tmpdir/verify.err")
-       unverifiable+=("$(jq -cn --arg version "$version" --arg tag "$tag" --arg reason "${reason#"$fragment: "}" \
+    # Exit 2 is trusted only when the reason says the document is of
+    # another schema: an older CLI exits 2 for a bad signature too, and a
+    # tampered fragment must never be listed as merely unreadable.
+    2) if [[ "$reason" =~ unknown\ field|schema ]]; then
+         unverifiable+=("$(jq -cn --arg version "$version" --arg tag "$tag" --arg reason "$reason" \
+            '{version: $version, tag: $tag, reason: $reason}')")
+         continue
+       fi
+       echo "ERROR: $tag: $asset failed verification (cli exit 2: $reason); refusing to publish the registry" >&2
+       exit 3 ;;
+    3) unverifiable+=("$(jq -cn --arg version "$version" --arg tag "$tag" --arg reason "$reason" \
           '{version: $version, tag: $tag, reason: $reason}')")
        continue ;;
-    *) echo "ERROR: $tag: $asset failed verification (cli exit $status); refusing to publish the registry" >&2
+    *) echo "ERROR: $tag: $asset failed verification (cli exit $status: $reason); refusing to publish the registry" >&2
        exit 3 ;;
   esac
   cp "$fragment" "$site/fragments/$asset"
@@ -144,6 +170,10 @@ cat > "$site/index.html" <<EOF
 fragment's SEV-SNP launch measurements and release binary digests copied from it.
 Each entry's <code>fragment</code> is the path of the signed file itself, byte for
 byte as attached to the release.</p>
+<p><code>latest</code> is the newest release, pre-releases included;
+<code>latest_stable</code> is the newest release without a pre-release tag, or
+<code>null</code> when there is none yet. A production consumer follows
+<code>latest_stable</code>.</p>
 <p>The index is a directory, not a trust root. Anything security-relevant is in the
 fragment and covered by the release signature; verify a fragment with
 <code>cli release verify --registry &lt;fragment&gt; --signer &lt;release public key&gt;</code>
