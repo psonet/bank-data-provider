@@ -1,0 +1,42 @@
+{
+  "$comment": "RFC-0013: the Kata Containers confidential-guest profile (`kata-qemu-snp` RuntimeClass, as kata-deploy installs it) whose launch measurements each release publishes next to the reference profile's. A pod under this RuntimeClass boots Kata's own firmware, kernel, initrd and kernel command line by measured direct boot (QEMU `kernel-hashes=on`), so its measurement is this profile's, not reference-guest.json's. Change it deliberately: every entry becomes a measurement consumers pin.",
+  "schema_version": 1,
+  "profile": "kata-qemu-snp 3.25.0",
+  "kata": {
+    "version": "3.25.0",
+    "tarball": "https://github.com/kata-containers/kata-containers/releases/download/3.25.0/kata-static-3.25.0-amd64.tar.zst",
+    "$comment": "The kata-static release tarball kata-deploy unpacks onto a node under /opt/kata; the three files below are its members at the same paths. The release workflow extracts only those and the measure script checks their pins, so a tarball republished with other contents fails the release instead of moving the measurements."
+  },
+  "ovmf": {
+    "path": "/opt/kata/share/ovmf/AMDSEV.fd",
+    "sha256": "d9bbf4c9279c89e4dfc7b90d8a1d42440bc9b8022a9cdb86ab4d5449b51892a7"
+  },
+  "kernel": {
+    "path": "/opt/kata/share/kata-containers/vmlinuz-6.18.5-176-confidential",
+    "sha256": "773bfd9cd9d3be3cdde5ff591bfe4c72de08c7d6da679a3236c296b44c72ba14"
+  },
+  "initrd": {
+    "path": "/opt/kata/share/kata-containers/kata-ubuntu-noble-confidential.initrd",
+    "sha256": "e0b8ab19f458587fced42f787e6b7943333fb67d2a19016c4caadb645d4e06b9"
+  },
+  "cmdline": "tsc=reliable no_timer_check rcupdate.rcu_expedited=1 i8042.direct=1 i8042.dumbkbd=1 i8042.nopnp=1 i8042.noaux=1 noreplace-smp reboot=k cryptomgr.notests net.ifnames=0 pci=lastbus=0 console=hvc0 console=hvc1 quiet panic=1 nr_cpus={vcpus} selinux=0 scsi_mod.scan=none cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1",
+  "$comment_cmdline": "The `-append` string the Kata runtime hands QEMU: its fixed defaults, `nr_cpus=` set to the guest's vCPU count, then configuration-qemu-snp.toml's `kernel_params`. Captured from the running QEMU process (`ps`) on a kata-deploy 3.25.0 node; the guest's /proc/cmdline shows the same string behind an `initrd=initrd` the firmware prepends after measurement. A `kernel_params` override in the RuntimeClass configuration or a pod annotation changes the measurement.",
+  "vmm": "qemu",
+  "guest_features": "0x1",
+  "$comment_cpu": "Kata launches the guest with `-cpu EPYC-v4,pmu=off` whatever the host is, so one CPU model covers Milan, Genoa and Turin hosts: the VMSA carries the model's family/model/stepping (23/1/2), not the host's.",
+  "$comment_entries": "`size` names the row in the fragment's labels; `vcpus` is part of the launch digest (one VMSA per vCPU, and `nr_cpus=` in the command line). Kata sizes the guest from the pod's CPU request/limit (`static_sandbox_resource_mgmt`): the count it launched with is `-smp` on the host's QEMU line and `nr_cpus=` in the guest's /proc/cmdline; pick the row by that number. Memory is the pod's plus the runtime class default and is NOT part of the digest.",
+  "sizes": {
+    "xsmall":  { "vcpus": 1,  "memory_gib": 2 },
+    "small":   { "vcpus": 2,  "memory_gib": 4 },
+    "large":   { "vcpus": 4,  "memory_gib": 8 },
+    "xlarge":  { "vcpus": 8,  "memory_gib": 16 },
+    "xxlarge": { "vcpus": 16, "memory_gib": 32 }
+  },
+  "entries": [
+    { "size": "xsmall",  "cpu_type": "EPYC-v4" },
+    { "size": "small",   "cpu_type": "EPYC-v4" },
+    { "size": "large",   "cpu_type": "EPYC-v4" },
+    { "size": "xlarge",  "cpu_type": "EPYC-v4" },
+    { "size": "xxlarge", "cpu_type": "EPYC-v4" }
+  ]
+}

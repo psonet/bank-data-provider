@@ -365,14 +365,19 @@ On Kata (`kata-qemu-snp`) and similar guests, a volume inside the guest
 is a tmpfs copy, so `identity_cache_path` does not survive pod
 recreation; every recreated pod starts as a joiner and `peers` is what
 keeps the identity. The cache is a convenience there, not the source.
-Kata sizes the guest from the pod's CPU and memory limits (plus the
-runtime class default, one vCPU and 2 GiB); with no limits the enclave
-runs on one core and the batch prover cannot parallelise. Set
-`resources.limits.cpu` to the size you want (section 2.4) and pin the
-resulting measurement, since the vCPU count is part of it.
-The launch measurement is the Kata guest's, not a release-profile one,
-so record it from the boot log and pin it (`--accept-measurement`, the
-registration's measurement set); the released fragment cannot certify it.
+Kata sizes the guest from the pod's CPU and memory requests and limits
+(`static_sandbox_resource_mgmt`) on top of the runtime class default of
+one vCPU and 2 GiB; a pod that asks for no CPU runs on one core and the
+batch prover cannot parallelise. Ask for the vCPU count of the size you
+want (`resources.requests.cpu`, section 2.4; the test cluster's
+`requests.cpu: 8` boots an 8 vCPU guest) and check it in the guest
+(`nr_cpus=` in `/proc/cmdline`), since the vCPU count is part of the
+measurement. The launch measurement is the Kata guest's, not the
+reference profile's: the release fragment carries it as the
+`kata-qemu-snp` rows (section 2.4), one per vCPU count, for the Kata
+release the row's label names. On another Kata release, record the
+measurement from the boot log and pin it (`--accept-measurement`, the
+registration's measurement set).
 
 ### 2.3 Where a measurement comes from
 
@@ -454,14 +459,15 @@ only when the crate version does.
 ### 2.4 Published measurements
 
 Each release publishes `attestation-registry-<version>.json` (RFC-0013): the
-launch measurements of the **reference guest profile** in
-`deploy/snp/reference-guest.json` (Ubuntu's `/usr/share/ovmf/OVMF.amdsev.fd`, `qemu`,
+launch measurements of two guest profiles under `deploy/snp/` and the
+SHA-256 of every release binary. The **reference guest profile**
+(`reference-guest.json`: Ubuntu's `/usr/share/ovmf/OVMF.amdsev.fd`, `qemu`,
 `guest_features = 0x1`, one entry per **guest size** and CPU model; the
-label of every entry names the version, the size, its vCPU count, the CPU
-model, the guest features and the SHA-256 of the OVMF that was measured;
-the profile also records the `ovmf` package build and the archive URL so
-the OVMF can be fetched after Ubuntu drops the build)
-and the SHA-256 of every release binary.
+profile also records the `ovmf` package build and the archive URL so the
+OVMF can be fetched after Ubuntu drops the build) and the **Kata guest
+profile** (`kata-guest.json`, below). The label of every entry names the
+version, the profile (for Kata), the size, its vCPU count, the CPU model,
+the guest features and the SHA-256 of the OVMF that was measured.
 
 The sizes, published for `EPYC-Milan` and `EPYC-Genoa` each:
 
@@ -483,16 +489,34 @@ so pick the size by the batch sizes the deployment syncs, and remember
 that changing a running deployment's size changes its measurement: pin
 the new one, add it to the registration's measurement set, re-sign.
 
-A **Kata** guest (`kata-qemu-snp`) is a different profile — Kata's own
-firmware, kernel, initrd and command line — so its measurements are not
-in the fragment; pin them from the boot log (section 2.2). Its vCPU
-count is the runtime class default (one) plus the pod's CPU limit, so a
-pod with no `resources.limits.cpu` proves on one core. It is a verifier-registry
-fragment (section 5.1): a verifier passes it next to its own policy, an
-operator launching the reference profile lands on one of its
-measurements, and `scripts/measure-release.sh` reproduces it from the
-same inputs. The reference profile measures the firmware only (no kernel, initrd or command line: the CVM boots its encrypted image through the firmware's embedded loader), so the published number pins the firmware and the vCPU shape; the kernel is pinned by the image. A deployment that uses another firmware, kernel or vCPU
-count computes its own with `cli tee measure --json` and publishes that.
+A **Kata** guest (`kata-qemu-snp`, as kata-deploy installs it) is a
+different profile: measured direct boot (QEMU `kernel-hashes=on`) of
+Kata's own firmware (`/opt/kata/share/ovmf/AMDSEV.fd`), confidential
+kernel and initrd, with the command line the Kata runtime composes
+(`nr_cpus=<vCPUs>` in it, then the RuntimeClass's `kernel_params`), and
+`-cpu EPYC-v4` whatever the host, so one row per size covers Milan,
+Genoa and Turin hosts. `deploy/snp/kata-guest.json` pins one Kata
+release: the `kata-static` tarball, the three files by their node path
+and SHA-256, and the command line with `{vcpus}` for the count. The
+release workflow extracts exactly those members and the script refuses
+to measure a file whose digest is not the pinned one, so a Kata upgrade
+is a reviewed change to the profile, never a silent move of the rows.
+Labels read `bdp v3.0.0 · kata-qemu-snp 3.25.0 · xlarge · 8 vCPU ·
+EPYC-v4 · …`; pick the row by the vCPU count the guest booted with
+(section 2.2). A cluster on another Kata release, or with `kernel_params`
+overridden in the RuntimeClass or a pod annotation, has its own
+measurement: read it from the boot log and pin it.
+
+The fragment is a verifier-registry fragment (section 5.1): a verifier
+passes it next to its own policy, an operator launching either profile
+lands on one of its measurements, and `scripts/measure-release.sh`
+reproduces it from the same inputs (`--reference` per profile). The
+reference profile measures the firmware only (no kernel, initrd or
+command line: the CVM boots its encrypted image through the firmware's
+embedded loader), so its rows pin the firmware and the vCPU shape and the
+kernel is pinned by the image. A deployment that uses another firmware,
+kernel or vCPU count computes its own with `cli tee measure --json` and
+publishes that.
 The release fragment is signed by the release signing key (RFC-0016;
 section 10): a verifier that lists the key under `release_signers` counts
 measurements only from fragments it signed, so a self-computed fragment

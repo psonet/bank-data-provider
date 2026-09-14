@@ -114,12 +114,13 @@ jobs:
           tags: |
             ${{ env.IMAGE_REPO }}:${{ steps.version.outputs.version }}-${{ matrix.tag_suffix }}
 
-  # RFC-0013 stage 3: the launch measurements of the reference guest
-  # profile (deploy/snp/reference-guest.json) and the digests of the release
-  # binaries, as a verifier-registry fragment consumers pass to
-  # `cli … --registry`.
+  # RFC-0013 stage 3: the launch measurements of the guest profiles — the
+  # reference CVM (deploy/snp/reference-guest.json) and the Kata
+  # `kata-qemu-snp` guest (deploy/snp/kata-guest.json) — and the digests of
+  # the release binaries, as a verifier-registry fragment consumers pass to
+  # `cli … --release-fragment`.
   measurements:
-    name: Measure the reference guest profile
+    name: Measure the guest profiles
     # Pinned: the reference profile (deploy/snp/reference-guest.json) names
     # this distribution's OVMF; a floating runner would silently move the
     # published measurements.
@@ -141,12 +142,26 @@ jobs:
           shared-key: build-cli
           save-if: "false"
 
-      - name: Install the reference OVMF and jq
+      - name: Install the reference OVMF, jq and zstd
         run: |
           sudo apt-get update
-          sudo apt-get install -y ovmf jq
+          sudo apt-get install -y ovmf jq zstd
           dpkg-query -W -f='ovmf ${Version}\n' ovmf
           sha256sum "$(jq -r .ovmf.path deploy/snp/reference-guest.json)"
+
+      # The Kata profile names three members of one kata-static release
+      # tarball by their path on a node (/opt/kata/…); only those are
+      # extracted, to the same paths, and the measure script refuses to
+      # measure them if their digests are not the pinned ones.
+      - name: Install the Kata guest artifacts
+        run: |
+          profile=deploy/snp/kata-guest.json
+          members=$(jq -r '[.ovmf.path, .kernel.path, .initrd.path][] | "./" + ltrimstr("/")' "$profile")
+          echo "kata-static $(jq -r .kata.version "$profile"): $members"
+          # shellcheck disable=SC2086
+          curl -fsSL "$(jq -r .kata.tarball "$profile")" | sudo tar --zstd -x -C / $members
+          # shellcheck disable=SC2046
+          sha256sum $(jq -r '[.ovmf.path, .kernel.path, .initrd.path][]' "$profile")
 
       - name: Build the CLI
         run: cargo build --release -p cli
@@ -157,7 +172,7 @@ jobs:
           name: bins
           path: dist
 
-      - name: Measure the reference profile
+      - name: Measure the guest profiles
         env:
           TAG: ${{ env.RELEASE_TAG }}
         run: |
@@ -166,7 +181,7 @@ jobs:
             --cli target/release/cli \
             --version "$version" \
             --reference deploy/snp/reference-guest.json \
-            --ovmf "$(jq -r .ovmf.path deploy/snp/reference-guest.json)" \
+            --reference deploy/snp/kata-guest.json \
             --dist dist \
             --out "attestation-registry-${version}.json"
           cat "attestation-registry-${version}.json"
@@ -314,7 +329,8 @@ jobs:
             echo "## Attestation registry"
             echo
             echo "\`attestation-registry-${version}.json\` lists the SEV-SNP launch measurements of the"
-            echo "reference guest profile (\`deploy/snp/reference-guest.json\`) and the SHA-256 of every"
+            echo "reference guest profile (\`deploy/snp/reference-guest.json\`) and of the Kata \`kata-qemu-snp\`"
+            echo "guest (\`deploy/snp/kata-guest.json\`, one row per vCPU count; the label names the Kata release), and the SHA-256 of every"
             echo "release binary. Verifiers pass it to \`cli transaction load --release-fragment\` next to"
             echo "their own \`--registry\` policy (RFC-0013). It is signed by the release signing key;"
             echo "check it with \`cli release verify --registry attestation-registry-${version}.json --signer <key>\`"
