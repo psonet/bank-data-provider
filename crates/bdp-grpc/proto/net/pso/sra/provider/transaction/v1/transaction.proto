@@ -120,7 +120,8 @@ message CommitmentProof {
 // The bank data provider does not store any PII or PFI data —
 // it only processes transaction data in-flight.  The snapshot
 // stores only opaque content hashes, so Modified carries only
-// the current state (the previous state is not available).
+// the current state; what the previous state committed to is
+// `prev_value`, the field element the tree held before the change.
 //
 // Each change carries pre- and post-mutation commitment proofs
 // (RFC-0003) that allow the client to verify the change was
@@ -203,4 +204,23 @@ message TransactionChange {
   // deduplication network gains reasons, and an unrecognised one means only
   // "absent for a reason this build cannot name".
   FingerprintSkipReason fingerprint_skip_reason = 7;
+
+  // The value the commitment tree held at this key under
+  // `prev_commitment_root`, before the change: the BLS12-381 scalar the
+  // previous content hash was reduced to (32 bytes, little-endian). Set for
+  // MODIFIED and REMOVED; empty for ADDED, whose `prev_proof` opens the
+  // previous root to absence instead (RFC-0011).
+  //
+  // With it a verifier checks every `prev_proof`, not only ADDED ones: the
+  // key really was committed under the previous root with this value. A
+  // consumer that kept the previous content hash itself can reduce it the
+  // same way and compare.
+  //
+  // Not covered by `signature`, and it need not be: `prev_proof` is signed
+  // and opens the previous root to exactly one value, so a substituted
+  // `prev_value` can only fail verification, never pass with a different
+  // state. Empty on a MODIFIED or REMOVED change is a verification error
+  // (the prover always holds the value; omitting it hides the previous
+  // state), the same rule as an ADDED change without an absence proof.
+  bytes prev_value = 8;
 }

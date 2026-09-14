@@ -1918,9 +1918,11 @@ puts real digests there.
 - **Whole-cohort restart of an SNP deployment** whose members all lost
   their caches (for example a simultaneous host migration) is a re-genesis
   that must be re-registered; stagger such operations.
-- **Previous-state proofs of MODIFIED and REMOVED changes** cannot be
-  checked by a verifier that does not know the previous content hash; only
-  ADDED changes' absence proofs are verified end to end (RFC-0011).
+- **Previous-state proofs** are checked for every change: absence for
+  ADDED (RFC-0011), and for MODIFIED and REMOVED the `prev_value` the
+  change discloses, the field element the tree held under the previous
+  root. A stream from a provider before 3.0.0 carries no `prev_value`, and
+  its MODIFIED / REMOVED changes fail verification (`MissingPreviousValue`).
 
 ---
 

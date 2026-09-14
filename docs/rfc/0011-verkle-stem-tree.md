@@ -148,3 +148,12 @@ Two stacked pull requests on RFC-0010's stack (PR #84).
 - **Milestone**: a mock sync's `ADDED` changes all show
   `previous-state absence proofs` in the CLI; the validator rejects an
   `ADDED` whose previous proof opens to a value.
+- Since 3.0.0 (PL-411) a `MODIFIED` or `REMOVED` change also discloses
+  `prev_value`, the field element the tree held at the key under the
+  previous root, and the validator checks its previous proof as a
+  membership proof of that value (`VerifiedMembership`); one that carries a
+  previous proof without the value **fails** (`MissingPreviousValue`), by
+  the same reasoning as the `ADDED` rule. The value is not signed: the
+  signed proof opens to exactly one value, so a substituted `prev_value`
+  can only fail. The CLI reports `previous-state proofs: N absence, M
+  membership`.

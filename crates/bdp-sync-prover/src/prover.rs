@@ -548,6 +548,7 @@ mod tests {
         CommitmentChange {
             change: TransactionChange::Added(make_tx(id)),
             prev_proof: None,
+            prev_value: None,
             curr_proof: CommitmentProof {
                 proof_data: vec![0xBB; 16],
             },

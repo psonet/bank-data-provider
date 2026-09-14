@@ -323,6 +323,7 @@ where
                             fingerprint_skip_reason: skip_reason_to_proto(
                                 fingerprinted.fingerprint.err(),
                             ),
+                            prev_value: proved.prev_value.clone().unwrap_or_default().into(),
                             _unknown_fields: Default::default(),
                         },
                     )),
