@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "require_production": false,
+  "measurements": [
+    {
+      "measurement": "28fa05cdc73783cb51547ad88beb1e1ee57f51c568e7d49b3cbec256a0b39e657a95f5d001f16d29f55eb1667d5216a7",
+      "label": "bdp v3.0.0-rc.5 · 4 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "71e502b6a5194b3987dd7aee5baa925f8e6d1b168633cbb9e9170a29350d7dd5024c1b0d78b811f62d56df058ca1663c",
+      "label": "bdp v3.0.0-rc.5 · 2 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "84b3d464e96ba4d6bd475bee4e26ebc939b98315df2264c2dbb4f197e5f6ca33c8e236c39c7031784c16b502bb427d49",
+      "label": "bdp v3.0.0-rc.5 · 2 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "cfe5a838477d558bc09b6fe6f6ac148dda842dfc631a1369d430a64906bd53bec04e30d0bb28c8d7dede40b8becb8f44",
+      "label": "bdp v3.0.0-rc.5 · 4 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "d2f6679bff3270163905d058ced07fbfb2597054829c2b9b769a72d7d8a8f55737889c36a164e5089dc7b7e7f026a11f",
+      "label": "bdp v3.0.0-rc.5 · 1 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    }
+  ],
+  "revoked_measurements": [],
+  "tcb_floors": {},
+  "srs_digests": [],
+  "binaries": [
+    {
+      "name": "dev/plaid-server",
+      "sha256": "b6d280eda404448f49c7621703f63ed8aa4c117ef48556301ffd0cdd78f4ad78"
+    },
+    {
+      "name": "dev/teller-server",
+      "sha256": "1cb03fa9fa5be0beed3d2222ce6725ae59b70f94b54cca9fd92ae05df9cb6b0d"
+    },
+    {
+      "name": "dev/yapily-server",
+      "sha256": "97068546413a1bcff4c91d1fa3508c1f8d3bd971808bca1fb2c057e78645a8a6"
+    },
+    {
+      "name": "nondev/mock-server",
+      "sha256": "b03de5215873e6d95d7919506cf7e291788c29de853aef92c8afbd6027ad35a4"
+    },
+    {
+      "name": "nondev/plaid-server",
+      "sha256": "62394f13d15debb403eba7e492d21e2d019053df1498881146bd2a48b670c89f"
+    },
+    {
+      "name": "nondev/teller-server",
+      "sha256": "c9bfacf3db72729826efa0e105feca1224ad7e4e409d8f384ba682d54495bdd5"
+    },
+    {
+      "name": "nondev/yapily-server",
+      "sha256": "36172e9a07efa1597d8c81ab786011e8df192a7721859106a0bf18a7fac15e83"
+    }
+  ],
+  "upstream_pins": {},
+  "release_signers": [],
+  "signatures": [
+    {
+      "signer": "6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad",
+      "signature": "54f3e0ae622ce8237f89a7869acc7a0439a2a288a03327d2a3bd193deb6473b69039323a657d5e8d79256b7157913a48fd4ca7ca705e1603f159779a0c3da803",
+      "label": "release 3.0.0-rc.5"
+    }
+  ],
+  "revoked_chip_ids": [],
+  "amd_crls": [],
+  "local_attestation_keys": []
+}

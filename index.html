@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bank-data-provider release registry</title>
+<h1>bank-data-provider release registry</h1>
+<p><a href="releases.json">releases.json</a> lists every release of
+<code>psonet/bank-data-provider</code> that published a signed attestation-registry fragment, with the
+fragment's SEV-SNP launch measurements and release binary digests copied from it.
+Each entry's <code>fragment</code> is the path of the signed file itself, byte for
+byte as attached to the release.</p>
+<p><code>latest</code> is the newest release, pre-releases included;
+<code>latest_stable</code> is the newest release without a pre-release tag, or
+<code>null</code> when there is none yet. A production consumer follows
+<code>latest_stable</code>.</p>
+<p>The index is a directory, not a trust root. Anything security-relevant is in the
+fragment and covered by the release signature; verify a fragment with
+<code>cli release verify --registry &lt;fragment&gt; --signer &lt;release public key&gt;</code>
+and pin the key from a channel you trust.</p>

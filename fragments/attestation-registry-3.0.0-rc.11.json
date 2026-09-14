@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "require_production": false,
+  "measurements": [
+    {
+      "measurement": "28fa05cdc73783cb51547ad88beb1e1ee57f51c568e7d49b3cbec256a0b39e657a95f5d001f16d29f55eb1667d5216a7",
+      "label": "bdp v3.0.0-rc.11 · large · 4 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "4434a5ff88b82b4c3785b930f96ca31e7b56c6f60248207ef9ac9047e4356caba6430de7d0b9ee04b4552a547e5846cc",
+      "label": "bdp v3.0.0-rc.11 · xxlarge · 16 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "71e502b6a5194b3987dd7aee5baa925f8e6d1b168633cbb9e9170a29350d7dd5024c1b0d78b811f62d56df058ca1663c",
+      "label": "bdp v3.0.0-rc.11 · small · 2 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "81761f73e7c9fa0c9f3135b7f57870e68f0850c1ab6baad3d75024751b828278763f5f1274313ec00c941d660e80efc7",
+      "label": "bdp v3.0.0-rc.11 · xlarge · 8 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "84b3d464e96ba4d6bd475bee4e26ebc939b98315df2264c2dbb4f197e5f6ca33c8e236c39c7031784c16b502bb427d49",
+      "label": "bdp v3.0.0-rc.11 · small · 2 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "a1e68ed420e38495ee378189698c2ab7311c44b2a04ece96cd47f8fb35680d1c14209103095febaf2aaea59f1ac1276c",
+      "label": "bdp v3.0.0-rc.11 · xsmall · 1 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "b8cf5feb3eb0e8d0278cbc87b4c6f4ae5d7643a234acf7b9fb2b0f865410e6de3a20ae6fa864c9f3e3ceead27a4d587b",
+      "label": "bdp v3.0.0-rc.11 · xxlarge · 16 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "cdc119932f714c1fdaf1ce43c9395767c87b14aaae188861337621a494982a356498fb513fdf085388aa24f1b6220ebd",
+      "label": "bdp v3.0.0-rc.11 · xlarge · 8 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "cfe5a838477d558bc09b6fe6f6ac148dda842dfc631a1369d430a64906bd53bec04e30d0bb28c8d7dede40b8becb8f44",
+      "label": "bdp v3.0.0-rc.11 · large · 4 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    },
+    {
+      "measurement": "d2f6679bff3270163905d058ced07fbfb2597054829c2b9b769a72d7d8a8f55737889c36a164e5089dc7b7e7f026a11f",
+      "label": "bdp v3.0.0-rc.11 · xsmall · 1 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF e6f2503719f6",
+      "platform": "snp"
+    }
+  ],
+  "revoked_measurements": [],
+  "tcb_floors": {},
+  "srs_digests": [],
+  "binaries": [
+    {
+      "name": "dev/plaid-server",
+      "sha256": "f1f3cbb711dea6fc1e039eb1906f8f956713ce30d1ccfe19b84fe9fe6c30490b"
+    },
+    {
+      "name": "dev/teller-server",
+      "sha256": "6405394461bd0be70a52e60f44410c030dcda40cd6ffa8972a5f577f1cebb191"
+    },
+    {
+      "name": "dev/yapily-server",
+      "sha256": "0fc979aaa7dadefb60884900835bed08071dbbfd55d385020363d3963fa0e6ae"
+    },
+    {
+      "name": "nondev/mock-server",
+      "sha256": "a4d75124717d612e54205e4071d4398cedf42ad59720a0e6560fa6e1b1076738"
+    },
+    {
+      "name": "nondev/plaid-server",
+      "sha256": "c40b6d3d2a5a078fa822aa0114fa2b3205d516279652e1e289fcea76a08440d3"
+    },
+    {
+      "name": "nondev/teller-server",
+      "sha256": "6d5d6c26084771045c92e83cc99f7a9e793d93205a8d69c85d0c52959826648c"
+    },
+    {
+      "name": "nondev/yapily-server",
+      "sha256": "f6a322068077bf768117ed69c8de85dc5b37ddecb29d1da21aceff1c4336d657"
+    }
+  ],
+  "upstream_pins": {},
+  "release_signers": [],
+  "signatures": [
+    {
+      "signer": "6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad",
+      "signature": "dfc966a72d9cc6348b103e455518beb626affaa71327501efcda34b21c75617a3bac7fdab68b19cd255c81c143a253558fc4acf8e80e7f31cee1e3ce574f960d",
+      "label": "release 3.0.0-rc.11"
+    }
+  ],
+  "revoked_chip_ids": [],
+  "amd_crls": [],
+  "local_attestation_keys": []
+}
