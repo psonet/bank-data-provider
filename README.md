@@ -298,10 +298,11 @@ Each `TransactionChange` is independently verifiable. The client can:
 3. **Verify each change against the commitment roots** -- load the KZG
    SRS the prover disclosed (`runtime_manifest.srs_digest`, RFC-0010;
    the CLI takes `--srs <file|url> --srs-sha256 <pin>`), then check every
-   `curr_proof` against `commitment_root` and every `ADDED` change's
-   `prev_proof` against `prev_commitment_root` as an absence proof
-   (RFC-0011). A prover on the development SRS is rejected by the
-   production source policy.
+   `curr_proof` against `commitment_root` and every `prev_proof` against
+   `prev_commitment_root`: as an absence proof for an `ADDED` change
+   (RFC-0011), as a membership proof of the disclosed `prev_value` for a
+   `MODIFIED` or `REMOVED` one. A prover on the development SRS is
+   rejected by the production source policy.
 4. **Verify continuity** -- the `SyncCommitment` carries a signed
    per-account `sequence` (RFC-0012). Keep the last `(sequence,
    commitment_root)` you accepted and require the next stream to carry

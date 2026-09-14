@@ -14,10 +14,15 @@
 //!   swallowed and re-announced. Since RFC-0011 every key has an absence
 //!   proof, so an ADDED change without one **fails**
 //!   ([`ProofVerificationError::MissingPreviousProof`]): a prover that
-//!   omits it is hiding whether the key was new. For MODIFIED and REMOVED
-//!   the previous value is not on the wire, so the previous proof is
-//!   reported as not provided or unverifiable rather than checked against
-//!   a guess.
+//!   omits it is hiding whether the key was new.
+//! - `prev_proof`, for a MODIFIED or REMOVED change, opens
+//!   `prev_commitment_root` at the same key to `prev_value`, the field
+//!   element the tree held there before the change: the key really was
+//!   committed under the previous root, with that value. A previous proof
+//!   without a value **fails** ([`ProofVerificationError::MissingPreviousValue`])
+//!   for the same reason: the prover always holds it, and omitting it
+//!   hides the previous state. `prev_value` is not signed; it need not be,
+//!   since the signed proof opens to exactly one value.
 
 use std::fmt;
 
@@ -45,6 +50,10 @@ pub struct ProofFields<'a> {
     pub content_hash: &'a [u8; 32],
     /// Pre-mutation proof bytes, empty when the prover had none.
     pub prev_proof: &'a [u8],
+    /// The previous value the pre-mutation proof opens to (MODIFIED /
+    /// REMOVED): 32 little-endian bytes of the field element; empty for
+    /// ADDED and when the prover sent none.
+    pub prev_value: &'a [u8],
     /// Post-mutation proof bytes.
     pub curr_proof: &'a [u8],
 }
@@ -57,9 +66,9 @@ pub enum PreviousProof {
     NotProvided,
     /// An ADDED change's previous proof opens the previous root to absence.
     VerifiedAbsence,
-    /// The previous value is not on the wire (MODIFIED / REMOVED), so the
-    /// proof cannot be checked against it.
-    Unverifiable,
+    /// A MODIFIED or REMOVED change's previous proof opens the previous
+    /// root to `prev_value`.
+    VerifiedMembership,
 }
 
 /// Why a proof check failed.
@@ -83,10 +92,15 @@ pub enum ProofVerificationError {
     /// An ADDED change has no pre-mutation absence proof (RFC-0011): the
     /// prover cannot show the key was new.
     MissingPreviousProof,
+    /// A MODIFIED or REMOVED change carries a pre-mutation proof but no
+    /// `prev_value` to check it against: the prover hid the previous state.
+    MissingPreviousValue,
+    /// `prev_value` is not a 32-byte field element.
+    InvalidPreviousValue { len: usize },
     /// `curr_proof` does not open `commitment_root` to the change's value.
     CurrentProofInvalid,
-    /// `prev_proof` of an ADDED change does not open `prev_commitment_root`
-    /// to absence.
+    /// `prev_proof` does not open `prev_commitment_root` to the previous
+    /// state: absence for ADDED, `prev_value` for MODIFIED / REMOVED.
     PreviousProofInvalid,
 }
 
@@ -108,12 +122,18 @@ impl fmt::Display for ProofVerificationError {
             Self::MissingPreviousProof => f.write_str(
                 "ADDED change carries no previous-state absence proof (cannot show the key was new)",
             ),
+            Self::MissingPreviousValue => f.write_str(
+                "MODIFIED/REMOVED change carries a pre-mutation proof but no prev_value to check it against",
+            ),
+            Self::InvalidPreviousValue { len } => {
+                write!(f, "prev_value is {len} bytes, expected a 32-byte field element")
+            }
             Self::CurrentProofInvalid => {
                 f.write_str("post-mutation proof does not open the commitment root")
             }
-            Self::PreviousProofInvalid => {
-                f.write_str("pre-mutation proof does not open the previous root to absence")
-            }
+            Self::PreviousProofInvalid => f.write_str(
+                "pre-mutation proof does not open the previous root to the previous state",
+            ),
         }
     }
 }
@@ -192,15 +212,28 @@ pub fn verify_change_proof(
             Ok(PreviousProof::NotProvided)
         };
     }
-    if fields.change_type != CHANGE_ADDED {
-        return Ok(PreviousProof::Unverifiable);
-    }
+    // What the previous proof must open to: absence for ADDED, the value
+    // the prover disclosed for MODIFIED / REMOVED.
+    let (previous, verified) = if fields.change_type == CHANGE_ADDED {
+        (None, PreviousProof::VerifiedAbsence)
+    } else if fields.prev_value.is_empty() {
+        return Err(ProofVerificationError::MissingPreviousValue);
+    } else if fields.prev_value.len() != 32 {
+        return Err(ProofVerificationError::InvalidPreviousValue {
+            len: fields.prev_value.len(),
+        });
+    } else {
+        (
+            Some(BlsFr::from_le_bytes_mod_order(fields.prev_value)),
+            PreviousProof::VerifiedMembership,
+        )
+    };
     let prev_root = root_of(prev_commitment_root, "prev_commitment_root")?;
     let prev = CommitmentProof {
         proof_data: fields.prev_proof.to_vec(),
     };
-    if verify(&prev_root, fields.id_hash, None, &prev) {
-        Ok(PreviousProof::VerifiedAbsence)
+    if verify(&prev_root, fields.id_hash, previous.as_ref(), &prev) {
+        Ok(verified)
     } else {
         Err(ProofVerificationError::PreviousProofInvalid)
     }
@@ -238,6 +271,7 @@ mod tests {
             id_hash: &KEY,
             content_hash: &CONTENT,
             prev_proof: &[],
+            prev_value: &[],
             curr_proof: &curr,
         };
         assert_eq!(
@@ -305,6 +339,7 @@ mod tests {
             id_hash: &KEY,
             content_hash: &[0u8; 32],
             prev_proof: &[],
+            prev_value: &[],
             curr_proof: &curr,
         };
         assert_eq!(
@@ -342,6 +377,7 @@ mod tests {
             id_hash: &KEY,
             content_hash: &CONTENT,
             prev_proof: &prev,
+            prev_value: &[],
             curr_proof: &curr,
         };
         assert_eq!(
@@ -357,14 +393,95 @@ mod tests {
             verify_change_proof(&root, &root, &not_absent),
             Err(ProofVerificationError::PreviousProofInvalid)
         );
-        // MODIFIED: the previous value is unknown to the verifier.
+        // MODIFIED with a previous proof but no previous value: the prover
+        // hid the previous state.
         let modified = ProofFields {
             change_type: CHANGE_MODIFIED,
             ..added
         };
         assert_eq!(
             verify_change_proof(&root, &prev_root, &modified),
-            Ok(PreviousProof::Unverifiable)
+            Err(ProofVerificationError::MissingPreviousValue)
+        );
+    }
+
+    #[test]
+    fn test_modified_and_removed_previous_proofs_verify_against_prev_value() {
+        use ark_ff::BigInteger;
+        ensure_dev_srs();
+        // Previous tree: the key holds CONTENT.
+        let mut tree = VerkleSyncCommitment::new();
+        tree.insert(KEY, value(&CONTENT));
+        let prev_root = tree.root();
+        let prev = tree.prove(KEY).unwrap().proof_data;
+        let prev_value = value(&CONTENT).into_bigint().to_bytes_le();
+
+        // MODIFIED: the key now holds NEW.
+        let new_content = [0x99; 32];
+        tree.insert(KEY, value(&new_content));
+        let root = tree.root();
+        let curr = tree.prove(KEY).unwrap().proof_data;
+        let modified = ProofFields {
+            change_type: CHANGE_MODIFIED,
+            id_hash: &KEY,
+            content_hash: &new_content,
+            prev_proof: &prev,
+            prev_value: &prev_value,
+            curr_proof: &curr,
+        };
+        assert_eq!(
+            verify_change_proof(&root, &prev_root, &modified),
+            Ok(PreviousProof::VerifiedMembership)
+        );
+        // A tampered previous value does not open the previous root.
+        let wrong = value(&[0x78; 32]).into_bigint().to_bytes_le();
+        assert_eq!(
+            verify_change_proof(
+                &root,
+                &prev_root,
+                &ProofFields {
+                    prev_value: &wrong,
+                    ..modified
+                }
+            ),
+            Err(ProofVerificationError::PreviousProofInvalid)
+        );
+        // Nor does the right value under the wrong previous root.
+        assert_eq!(
+            verify_change_proof(&root, &root, &modified),
+            Err(ProofVerificationError::PreviousProofInvalid)
+        );
+        assert_eq!(
+            verify_change_proof(
+                &root,
+                &prev_root,
+                &ProofFields {
+                    prev_value: &prev_value[..31],
+                    ..modified
+                }
+            ),
+            Err(ProofVerificationError::InvalidPreviousValue { len: 31 })
+        );
+
+        // REMOVED: the key is cleared; its previous proof opens to CONTENT.
+        let mut tree = VerkleSyncCommitment::new();
+        tree.insert(KEY, value(&CONTENT));
+        let prev_root = tree.root();
+        let prev = tree.prove(KEY).unwrap().proof_data;
+        tree.remove(KEY);
+        let root = tree.root();
+        let curr = tree.prove(KEY).unwrap().proof_data;
+        let removed = ProofFields {
+            change_type: CHANGE_REMOVED,
+            id_hash: &KEY,
+            content_hash: &[0u8; 32],
+            prev_proof: &prev,
+            prev_value: &prev_value,
+            curr_proof: &curr,
+        };
+        assert_eq!(
+            verify_change_proof(&root, &prev_root, &removed),
+            Ok(PreviousProof::VerifiedMembership)
         );
     }
 

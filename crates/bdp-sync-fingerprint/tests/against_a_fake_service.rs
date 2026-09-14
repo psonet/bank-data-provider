@@ -837,6 +837,7 @@ fn proved(id: &str) -> CommitmentChange<TransactionChange> {
     CommitmentChange {
         change: spending(id),
         prev_proof: None,
+        prev_value: None,
         curr_proof: CommitmentProof {
             proof_data: vec![0xBB; 16],
         },

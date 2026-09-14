@@ -186,6 +186,7 @@ mod tests {
             prev_proof: Some(CommitmentProof {
                 proof_data: vec![0xAA; 16],
             }),
+            prev_value: None,
             curr_proof: CommitmentProof {
                 proof_data: vec![0xBB; 16],
             },
@@ -217,6 +218,7 @@ mod tests {
             prev_proof: Some(CommitmentProof {
                 proof_data: vec![0xAA; 16],
             }),
+            prev_value: None,
             curr_proof: CommitmentProof {
                 proof_data: vec![0xBB; 16],
             },
@@ -314,6 +316,7 @@ mod tests {
             prev_proof: Some(CommitmentProof {
                 proof_data: vec![0x01; 8],
             }),
+            prev_value: None,
             curr_proof: CommitmentProof {
                 proof_data: vec![0x02; 8],
             },
@@ -383,6 +386,7 @@ mod tests {
         let added_proved = CommitmentChange {
             change: TransactionChange::Added(tx),
             prev_proof: None,
+            prev_value: None,
             curr_proof: CommitmentProof {
                 proof_data: vec![0x03; 8],
             },

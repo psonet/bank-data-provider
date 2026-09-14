@@ -1474,6 +1474,9 @@ struct BufferedChange {
     content_hash: [u8; 32],
     /// Pre-mutation proof bytes.
     prev_proof: Vec<u8>,
+    /// The previous value the pre-mutation proof opens to (MODIFIED /
+    /// REMOVED), empty otherwise.
+    prev_value: Vec<u8>,
     /// Post-mutation proof bytes.
     curr_proof: Vec<u8>,
     /// Ed25519 signature (64 bytes).
@@ -1866,6 +1869,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             id_hash,
                             content_hash,
                             prev_proof: prev_proof_bytes,
+                            prev_value: change.prev_value.to_vec(),
                             curr_proof: curr_proof_bytes,
                             signature,
                         });
@@ -2082,6 +2086,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     id_hash: &bc.id_hash,
                     content_hash: &bc.content_hash,
                     prev_proof: &bc.prev_proof,
+                    prev_value: &bc.prev_value,
                     curr_proof: &bc.curr_proof,
                 },
             ));
@@ -2194,14 +2199,25 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     .iter()
                     .filter(|r| matches!(r, Ok(PreviousProof::VerifiedAbsence)))
                     .count();
+                let membership = proof_results
+                    .iter()
+                    .filter(|r| matches!(r, Ok(PreviousProof::VerifiedMembership)))
+                    .count();
                 let total = proof_results.len();
                 let mark = if ok == total { "\u{2713}" } else { "\u{2717}" };
+                // Every change's previous state is checked too: absence for
+                // ADDED, the disclosed prev_value for MODIFIED / REMOVED.
+                let previous: Vec<String> = [(absence, "absence"), (membership, "membership")]
+                    .into_iter()
+                    .filter(|(n, _)| *n > 0)
+                    .map(|(n, kind)| format!("{n} {kind}"))
+                    .collect();
                 eprintln!(
                     "  Proofs:         {ok}/{total} verified against the root {mark}{}",
-                    if absence > 0 {
-                        format!(" ({absence} with previous-state absence proofs)")
-                    } else {
+                    if previous.is_empty() {
                         String::new()
+                    } else {
+                        format!(" (previous-state proofs: {})", previous.join(", "))
                     }
                 );
                 for (i, r) in proof_results.iter().enumerate() {
@@ -2223,6 +2239,16 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     eprintln!(
                         "  Absence:        {added_without_absence} ADDED change(s) carry no \
                          previous-state absence proof \u{2717}"
+                    );
+                }
+                let without_prev_value = proof_results
+                    .iter()
+                    .filter(|r| matches!(r, Err(ProofVerificationError::MissingPreviousValue)))
+                    .count();
+                if without_prev_value > 0 {
+                    eprintln!(
+                        "  Previous:       {without_prev_value} MODIFIED/REMOVED change(s) carry no \
+                         prev_value for their previous-state proof \u{2717}"
                     );
                 }
             }

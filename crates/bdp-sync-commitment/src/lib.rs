@@ -192,6 +192,12 @@ pub struct CommitmentChange<C> {
     /// Proof of the key's state before this change was applied.
     /// `None` if the key's path did not yet exist in the tree.
     pub prev_proof: Option<CommitmentProof>,
+    /// The value the tree held at the key before this change, as the
+    /// field element's canonical little-endian bytes: what `prev_proof`
+    /// opens the previous root to for a `Modified` or `Removed` change.
+    /// `None` for `Added` (the previous proof is an absence proof) and
+    /// for changes built without a tree.
+    pub prev_value: Option<Vec<u8>>,
     /// Proof of the key's state after this change was applied.
     pub curr_proof: CommitmentProof,
 }

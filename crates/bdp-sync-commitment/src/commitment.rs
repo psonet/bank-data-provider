@@ -20,7 +20,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ark_ff::PrimeField;
+use ark_ff::{BigInteger, PrimeField};
 use rayon::prelude::*;
 use tracing::{info, warn};
 
@@ -327,11 +327,15 @@ where
     T: SyncCommitment,
     TransactionChange: CommitmentSupport<T::F>,
 {
-    let changes: Vec<TransactionChange> = coalesce_changes::<T::F>(changes)
+    // Each change with the value the tree holds for its key before the
+    // batch: a Modified / Removed change for a key the tree does not hold
+    // is dropped (the guard); for the rest that value is what the
+    // previous proof opens to, and it goes on the wire as `prev_value`.
+    let changes: Vec<(TransactionChange, Option<T::F>)> = coalesce_changes::<T::F>(changes)
         .into_iter()
-        .filter(|change| {
-            let known = tree.get(&change.key()).is_some();
-            if !known
+        .filter_map(|change| {
+            let previous = tree.get(&change.key());
+            if previous.is_none()
                 && matches!(
                     change,
                     TransactionChange::Modified(_) | TransactionChange::Removed { .. }
@@ -346,9 +350,9 @@ where
                     },
                     "Change for uncommitted transaction, skipping",
                 );
-                return false;
+                return None;
             }
-            true
+            Some((change, previous))
         })
         .collect();
 
@@ -359,7 +363,7 @@ where
     let prove_all = |tree: &T| -> Result<Vec<_>, DomainError> {
         changes
             .par_iter()
-            .map(|change| {
+            .map(|(change, _)| {
                 tree.prove(change.key())
                     .map_err(|e| DomainError::CommitmentError {
                         message: e.to_string(),
@@ -368,7 +372,7 @@ where
             .collect()
     };
     let prev_proofs = prove_all(tree)?;
-    for change in &changes {
+    for (change, _) in &changes {
         tree.insert_element(change);
     }
     let curr_proofs = prove_all(tree)?;
@@ -377,10 +381,19 @@ where
         .into_iter()
         .zip(prev_proofs)
         .zip(curr_proofs)
-        .map(|((change, prev_proof), curr_proof)| CommitmentChange {
-            change,
-            prev_proof: Some(prev_proof),
-            curr_proof,
+        .map(|(((change, previous), prev_proof), curr_proof)| {
+            // An Added change's previous proof is an absence proof; the
+            // value is only meaningful where the key was held.
+            let prev_value = match change {
+                TransactionChange::Added(_) => None,
+                _ => previous.map(|f| f.into_bigint().to_bytes_le()),
+            };
+            CommitmentChange {
+                change,
+                prev_proof: Some(prev_proof),
+                prev_value,
+                curr_proof,
+            }
         })
         .collect())
 }
