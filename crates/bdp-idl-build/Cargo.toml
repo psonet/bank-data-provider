@@ -1,0 +1,11 @@
+[package]
+name = "bdp-idl-build"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Build-script support: export a gRPC contract from the Buf Schema Registry for volo-build"
+
+[dependencies]
+
+[lints]
+workspace = true

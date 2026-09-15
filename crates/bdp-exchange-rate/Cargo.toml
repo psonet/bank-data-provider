@@ -35,7 +35,8 @@ thiserror.workspace = true
 serde_json.workspace = true
 
 [build-dependencies]
-# gRPC code generation from the exported contract IDL under `proto/`
+# gRPC code generation from the contract, exported from the BSR at build time
+bdp-idl-build.workspace = true
 volo-build.workspace = true
 
 [lints]

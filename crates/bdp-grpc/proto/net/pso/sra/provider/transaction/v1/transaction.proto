@@ -2,8 +2,8 @@ syntax = "proto3";
 package net.pso.sra.provider.transaction.v1;
 
 import "google/protobuf/timestamp.proto";
-import "net/pso/sra/provider/common/v1/currency.proto";
-import "net/pso/sra/provider/common/v1/money.proto";
+import "net/pso/common/v1/currency.proto";
+import "net/pso/common/v1/money.proto";
 
 option java_multiple_files = true;
 option java_outer_classname = "TransactionProto";
@@ -97,7 +97,7 @@ message Transaction {
   // The transaction amount and currency.
   // Positive values when money moves out of the account; negative values when money moves in.
   // For example, debit card purchases are positive; credit card payments, direct deposits, and refunds are negative.
-  net.pso.sra.provider.common.v1.Money amount = 10;
+  net.pso.common.v1.Money amount = 10;
 
   // Specifies if transaction is consumption. Null means "Not determined".
   bool is_consumption = 100;
@@ -237,7 +237,7 @@ message TransactionChange {
   // obtain for a *retryable* reason fails the request instead of serving a
   // page without amounts, so a consumer never has to tell a lost amount from
   // an absent one.
-  net.pso.sra.provider.common.v1.Money settlement_amount = 9;
+  net.pso.common.v1.Money settlement_amount = 9;
 
   // The rate `settlement_amount` was converted at. Delivered with the amount
   // so a consumer holding a previous amount for a MODIFIED record can convert
@@ -256,10 +256,10 @@ message TransactionChange {
 // an 18-decimal fixed point.
 message ExchangeRate {
   // The currency converted from — the record's own.
-  net.pso.sra.provider.common.v1.Currency source = 1;
+  net.pso.common.v1.Currency source = 1;
 
   // The rate, in the settlement currency.
-  net.pso.sra.provider.common.v1.Money rate = 2;
+  net.pso.common.v1.Money rate = 2;
 
   // The instant the rate stands for. The provider quotes at the record's
   // initialization time (its settlement time when it has none), and the

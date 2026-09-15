@@ -66,7 +66,7 @@ message ListTransactionsRequest {
   // whole batch converts, BatchSeal.certified_total. Absent: changes are
   // delivered without a settlement amount and with skip reason
   // NO_SETTLEMENT_CURRENCY, and the batch is not totalled.
-  net.pso.sra.provider.common.v1.Currency settlement_currency = 6;
+  net.pso.common.v1.Currency settlement_currency = 6;
 }
 ```
 
@@ -104,12 +104,12 @@ pso-currency-exchange-rate/                                        buf.build/pso
 `Currency`, `Money` and the `server_error` / `method_errors` options every
 PSO contract annotates its typed details with are one shared module,
 `pso-protobuf-common` (`net.pso.common.v1`), which the contract imports as
-a buf dependency rather than vendoring a copy. Those are the definitions
-this repository's `net.pso.sra.provider.common.v1` carries under the older
-package; moving the provider API itself onto the shared module is a
-breaking change of its own and outside this RFC. The service's
-`common.money.v1` file is dropped: `net.pso.common.v1.Money` is the money
-type of the contract.
+a buf dependency rather than vendoring a copy. The provider API imports the
+same module: its `net.pso.sra.provider.common.v1` package keeps only what is
+the provider's own — the typed error details and `Locale` — and its money
+and error-metadata types are the shared ones, so a rate, a record amount
+and a certified total are one `Money`. The service's `common.money.v1` file
+is dropped for the same reason.
 
 ```protobuf
 syntax = "proto3";
@@ -218,14 +218,16 @@ What remains different from the rest of the repository, kept on purpose:
   `quoted_at`. The same-currency case is answered locally as exactly one
   and never leaves the process.
 - One gRPC implementation of the contract above over bindings the crate
-  generates itself with volo-build, as `bdp-fingerprint` does. Its `proto/`
-  is the `buf export` of the contract's BSR module at the commit
-  `scripts/sync-idl.sh` pins — the module's own files plus its dependencies,
-  `pso-protobuf-common` and `google.type.Interval` — committed so a build
-  needs neither `buf` nor the registry, and checked in CI against the pin
-  so it cannot drift by hand. (buf's own `deps`/`buf.lock` cannot carry the
-  pin: no local module imports the contract, and buf refuses a dependency
-  nothing imports.) `Money` to `Rate` and `time_window.start_time` to
+  generates itself with volo-build, as `bdp-fingerprint` does — but from
+  nothing committed: `build.rs` exports the contract's BSR module at a
+  pinned commit into `OUT_DIR` with `buf export` — the module's own files
+  plus its dependencies, `pso-protobuf-common` and `google.type.Interval` —
+  and generates from there, so `buf` and the registry are build
+  prerequisites (`bdp-idl-build`). The provider API's own dependency on
+  `pso-protobuf-common` is declared in the workspace `buf.yaml` and pinned
+  by `buf.lock`, which `bdp-grpc`'s build reads; the contract is imported by
+  no local module, and buf refuses a dependency nothing imports, so its pin
+  is a commit in the build script. `Money` to `Rate` and `time_window.start_time` to
   `quoted_at` on the way back, and a `Status` — code plus trailer detail —
   decoded into `ExchangeRateError`.
 - `ExchangeRateError::is_retryable()` from the status code, as for the
@@ -313,7 +315,7 @@ message TransactionChange {
   // The record's amount in the request's settlement currency, rounded
   // half-up to 18 decimals. Equal to `transaction.amount` when the
   // currencies match. Absent when settlement_amount_skip_reason is set.
-  net.pso.sra.provider.common.v1.Money settlement_amount = 9;
+  net.pso.common.v1.Money settlement_amount = 9;
   // The rate the amount was converted at, so a consumer can convert a
   // previous amount it holds for a MODIFIED record with the same rate.
   ExchangeRate exchange_rate = 10;
@@ -324,8 +326,8 @@ message TransactionChange {
 // rate.currency is the settlement currency and (units, atto) the
 // 18-decimal fixed point — the same shape the rate service returns.
 message ExchangeRate {
-  net.pso.sra.provider.common.v1.Currency source = 1;
-  net.pso.sra.provider.common.v1.Money rate = 2;
+  net.pso.common.v1.Currency source = 1;
+  net.pso.common.v1.Money rate = 2;
   // The instant the rate stands for (the start of the service's time
   // window, not the wall clock of the reply).
   google.protobuf.Timestamp quoted_at = 3;
@@ -469,8 +471,8 @@ each other.
 - `settlement_currency` on the request, carried to the converting stage
   through `BatchInfo::try_from_start` (per-sync state travels in the batch
   info, as the trait's contract says; the fingerprint stage forwards it);
-  the contract's IDL exported from its BSR module at a pinned commit, with
-  the bindings generated in `bdp-exchange-rate` (the `ExchangeRateSource` trait, the
+  the contract's IDL exported from its BSR module at build time, at a pinned
+  commit, with the bindings generated in `bdp-exchange-rate` (the `ExchangeRateSource` trait, the
   gRPC adapter with status-plus-trailer decoding, the `exchange_rate`
   config section, `is_retryable`, three metrics); `bdp-sync-exchange-rate`
   between fingerprint and prover (`ConvertedChange`, `NotConverted`,
@@ -490,9 +492,7 @@ each other.
   remains outside it: the vectors run against the consumer's retiring
   implementation (stage 2), and manifest disclosure (follow-up).
 - **Follow-ups**: disclosing the rate service in the runtime manifest needs
-  a schema bump and a verifier update; moving the provider API's own
-  `Currency`, `Money` and error options onto `pso-protobuf-common` is a
-  breaking change to this repository's contract and wants its own RFC.
+  a schema bump and a verifier update.
 
 ### Stage 2 — The consumer adopts — *planned, external*
 
@@ -521,16 +521,27 @@ each other.
 
 ## Wire Compatibility
 
-Every change to this repository's API is additive: a new request field,
-three new fields on `TransactionChange`, one new enum and one new message.
-The exchange-rate contract is a separate module in its own repository and
-does not enter this one's buf module. A
+The settlement fields themselves are additive: a new request field, three
+new fields on `TransactionChange`, one new enum and one new message. A
 consumer that sends no `settlement_currency` sees the stream it sees today
-plus a skip reason it may ignore. `buf breaking` against the previous
-release passes, and the release is a minor version. The rate service's
-package rename is breaking for *its* callers (the method path changes), not
-for callers of the provider; the service serves both paths through the
-transition.
+plus a skip reason it may ignore. The exchange-rate contract is a separate
+module in its own repository and does not enter this one's buf module.
+
+What is not additive is the move of the provider API's `Currency`, `Money`
+and error metadata onto `pso-protobuf-common`, shipped in the same major.
+On the wire nothing changes — the same field numbers, enum values and
+extension numbers, so a 2.x client still decodes a 3.0 stream — but every
+generated client changes: `Money` and `Currency` are now
+`net.pso.common.v1` types, the `server_error` / `method_errors` options
+live there, and the `OperationError` detail's type URL is
+`type.googleapis.com/net.pso.common.v1.OperationError`. The provider's own
+typed details (`ConsentNotFoundError` and the rest) keep their package and
+type URLs. `buf breaking` against the 2.x line reports exactly this set —
+two deleted files, the metadata types deleted from the provider's
+`errors.proto`, two fields whose type name changed — and the release is
+the 3.0 major. The rate service's package rename is breaking for *its*
+callers (the method path changes), not for callers of the provider; the
+service serves both paths through the transition.
 
 ## Open Questions
 

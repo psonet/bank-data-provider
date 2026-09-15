@@ -49,6 +49,12 @@ jobs:
         with:
           shared-key: build-cli
 
+      # Build scripts export the gRPC contracts from the Buf Schema Registry.
+      - uses: bufbuild/buf-action@v1
+        if: inputs.cli-artifact == ''
+        with:
+          setup_only: true
+
       - name: Build the CLI
         if: inputs.cli-artifact == ''
         run: cargo build --release -p cli

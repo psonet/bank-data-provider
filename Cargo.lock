@@ -637,6 +637,7 @@ dependencies = [
 name = "bdp-exchange-rate"
 version = "0.1.0"
 dependencies = [
+ "bdp-idl-build",
  "bdp-integration",
  "chrono",
  "pilota",
@@ -675,6 +676,7 @@ dependencies = [
  "ark-ff 0.5.0",
  "bdp-core",
  "bdp-exchange-rate",
+ "bdp-idl-build",
  "bdp-sync-adapter",
  "bdp-sync-commitment",
  "bdp-sync-exchange-rate",
@@ -691,6 +693,10 @@ dependencies = [
  "volo-build",
  "volo-grpc",
 ]
+
+[[package]]
+name = "bdp-idl-build"
+version = "0.1.0"
 
 [[package]]
 name = "bdp-institution-catalog"

@@ -18,6 +18,7 @@ members = [
     "crates/bdp-sync-adapter",
     "crates/bdp-sync-fingerprint",
     "crates/bdp-exchange-rate",
+    "crates/bdp-idl-build",
     "crates/bdp-sync-exchange-rate",
     "crates/bdp-sync-prover",
     "crates/bdp-tee-local",
@@ -54,6 +55,8 @@ bdp-sync-commitment-verkle = { version = "0.1", path = "crates/bdp-sync-commitme
 bdp-sync-validator = { version = "0.1", path = "crates/bdp-sync-validator" }
 bdp-sync-fingerprint = { version = "0.1", path = "crates/bdp-sync-fingerprint" }
 bdp-exchange-rate = { version = "0.1", path = "crates/bdp-exchange-rate" }
+# Build-script support: `buf export` of a BSR contract for volo-build
+bdp-idl-build = { version = "0.1", path = "crates/bdp-idl-build" }
 bdp-sync-exchange-rate = { version = "0.1", path = "crates/bdp-sync-exchange-rate" }
 bdp-sync-prover = { version = "0.1", path = "crates/bdp-sync-prover" }
 bdp-tee-local = { version = "0.1", path = "crates/bdp-tee-local" }

@@ -30,22 +30,23 @@ That module depends on
 for `net.pso.common.v1.{Currency,Money}` and the error-detail options, and on
 googleapis for `google.type.Interval`.
 
-`proto/` is the `buf export` of that module at one BSR commit, dependencies
-included, and `build.rs` generates the volo bindings from it (`volo.yml`).
-Nothing under `proto/` is edited here:
+Nothing of the contract is committed here. `build.rs` exports the module at
+one pinned BSR commit — dependencies included — into `OUT_DIR` with
+`buf export` (through [`bdp-idl-build`](../bdp-idl-build/)) and generates the
+volo bindings from it. Building therefore needs the `buf` CLI and, on a cold
+build directory, the registry.
 
-- the pin — the module's BSR commit, with its release label beside it — is
-  the table in [`scripts/sync-idl.sh`](../../scripts/sync-idl.sh);
-- `scripts/sync-idl.sh` re-exports the tree, and `scripts/sync-idl.sh --check`
-  (run by CI) fails when the committed tree differs from the pinned export;
-- the tree is committed so a build needs neither `buf` nor the registry.
+The pin is the `CONTRACT_COMMIT` constant in `build.rs`, with its release
+label beside it. To take a new contract release, resolve the label:
 
-To take a new contract release, resolve its label to a commit with
-`buf registry module label info buf.build/psonet/pso-currency-exchange-rate:<label>`,
-update the table, run the script and `cargo check -p bdp-exchange-rate`.
+```sh
+buf registry module label info buf.build/psonet/pso-currency-exchange-rate:<label>
+```
 
-Why not `deps:` in `buf.yaml` with a `buf.lock`: buf resolves a dependency
-only for a module that imports it, and no `.proto` in this repository
-imports the contract — the provider API carries its own
-`net.pso.sra.provider.common.v1` money types. The script's pin plays the
-lock's role.
+and replace the commit; the next `cargo build` regenerates.
+
+Why a literal commit and not `deps:` in the workspace `buf.yaml`: buf
+resolves a dependency only for a module that imports it, and no `.proto` in
+this repository imports the contract — the provider is a client of the
+service. `pso-protobuf-common`, which the provider API does import, *is* a
+`buf.yaml` dependency and `bdp-grpc` reads its pin from `buf.lock`.

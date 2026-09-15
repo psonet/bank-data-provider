@@ -9,7 +9,8 @@
 
 [tools]
 rust = "1.94"
-# Exports upstream gRPC contracts from the Buf Schema Registry (scripts/sync-idl.sh).
+# Required to build: the gRPC bindings are generated from contracts the build
+# scripts export from the Buf Schema Registry (see crates/bdp-idl-build).
 buf = "1.63.0"
 
 [env]
@@ -66,11 +67,3 @@ run = "cargo test"
 [tasks.check]
 description = "Check workspace for compilation errors"
 run = "cargo check"
-
-[tasks."idl:sync"]
-description = "Re-export the upstream contract IDL from its pinned BSR commits"
-run = "scripts/sync-idl.sh"
-
-[tasks."idl:check"]
-description = "Verify the exported contract IDL matches its pinned BSR commits"
-run = "scripts/sync-idl.sh --check"

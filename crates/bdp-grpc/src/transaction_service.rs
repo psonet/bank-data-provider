@@ -14,12 +14,12 @@ use pilota::Bytes;
 
 use crate::error;
 use crate::google::protobuf::Timestamp;
+use crate::net::pso::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::attestation::v1::{
     AttestationReport as ProtoAttestationReport,
     DeploymentRegistration as ProtoDeploymentRegistration, RuntimeManifest as ProtoRuntimeManifest,
     TcbComponent as ProtoTcbComponent, TeePlatform as ProtoTeePlatform,
 };
-use crate::net::pso::sra::provider::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
 use crate::net::pso::sra::provider::transaction::v1::{
     list_transactions_response_item, BatchSeal as ProtoBatchSeal, ChangeType as ProtoChangeType,

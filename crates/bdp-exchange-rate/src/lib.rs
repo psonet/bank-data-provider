@@ -11,10 +11,10 @@
 //!
 //! The service speaks `net.pso.sra.exchange_rate.v1.CurrencyExchangeRateService`.
 //! The contract is published to the Buf Schema Registry as
-//! `buf.build/psonet/pso-currency-exchange-rate`; `proto/` is its `buf export`
-//! at the commit `scripts/sync-idl.sh` pins, and this crate generates the
-//! volo bindings from it at build time (everything under [`net`] and
-//! [`google`]). One call asks for one pair at one instant and gets back the
+//! `buf.build/psonet/pso-currency-exchange-rate`; `build.rs` exports it at a
+//! pinned commit and generates the volo bindings from it at build time
+//! (everything under [`net`] and [`google`]); nothing of it is committed
+//! here. One call asks for one pair at one instant and gets back the
 //! rate as the shared `net.pso.common.v1.Money`: `1 source = rate`,
 //! `rate.currency` the settlement currency, `(units, atto)` an 18-decimal
 //! fixed point. A

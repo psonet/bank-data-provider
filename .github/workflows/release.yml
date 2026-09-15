@@ -163,6 +163,11 @@ jobs:
           # shellcheck disable=SC2046
           sha256sum $(jq -r '[.ovmf.path, .kernel.path, .initrd.path][]' "$profile")
 
+      # Build scripts export the gRPC contracts from the Buf Schema Registry.
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+
       - name: Build the CLI
         run: cargo build --release -p cli
 

@@ -23,15 +23,11 @@ runs:
         shared-key: host-check
         save-if: ${{ inputs.save-cache }}
 
+    # The Rust build generates gRPC bindings from contracts on the Buf Schema
+    # Registry: build scripts run `buf export`, so buf must be on PATH.
     - uses: bufbuild/buf-action@v1
       with:
         setup_only: true
-
-    # The exported contract IDL under crates/*/proto is generated from pinned
-    # BSR commits; a hand edit or a stale export fails here.
-    - name: Exported IDL matches its pinned BSR commit
-      shell: bash
-      run: scripts/sync-idl.sh --check
 
     - name: cargo fmt --check
       shell: bash
