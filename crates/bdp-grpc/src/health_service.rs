@@ -17,7 +17,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use volo_grpc::{BoxStream, Request, Response, Status};
 
 use crate::grpc::health::v1::health_check_response::ServingStatus;
-use crate::grpc::health::v1::{Health, HealthCheckRequest, HealthCheckResponse};
+use crate::grpc::health::v1::{
+    Health, HealthCheckRequest, HealthCheckResponse, HealthListRequest, HealthListResponse,
+};
 
 /// Overall-server health name, per the gRPC health-checking protocol.
 pub const OVERALL_SERVICE_NAME: &str = "";
@@ -227,6 +229,26 @@ impl Health for HealthRegistry {
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
+
+    /// Reports every registered service with its current status — a snapshot, as the protocol
+    /// says, not atomic across sources. A name registered twice appears once, with the status of
+    /// its most recent registration, matching [`HealthRegistry::lookup`].
+    async fn list(
+        &self,
+        _req: Request<HealthListRequest>,
+    ) -> Result<Response<HealthListResponse>, Status> {
+        let mut statuses: ::pilota::AHashMap<::pilota::FastStr, HealthCheckResponse> =
+            Default::default();
+        for service in self.services.iter().rev() {
+            statuses
+                .entry(::pilota::FastStr::from(service.name().to_string()))
+                .or_insert_with(|| response_for(status_of(Some(&**service))));
+        }
+        Ok(Response::new(HealthListResponse {
+            statuses,
+            _unknown_fields: Default::default(),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +289,25 @@ mod tests {
             .map(Response::into_inner)
             .map_err(|status| status.to_string())
             .expect("watch is accepted for any name")
+    }
+
+    #[tokio::test]
+    async fn list_reports_every_registered_service_once() {
+        let registry = HealthRegistry::with_provider_services();
+        let statuses = registry
+            .list(Request::new(HealthListRequest::default()))
+            .await
+            .expect("list succeeds")
+            .into_inner()
+            .statuses;
+
+        assert_eq!(statuses.len(), 1 + PROVIDER_SERVICE_NAMES.len());
+        for name in std::iter::once(OVERALL_SERVICE_NAME).chain(PROVIDER_SERVICE_NAMES) {
+            let response = statuses
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} listed"));
+            assert_eq!(response.status, ServingStatus::SERVING);
+        }
     }
 
     #[tokio::test]

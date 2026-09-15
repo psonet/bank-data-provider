@@ -58,6 +58,15 @@ build directory, the registry. To take a new release of the shared module,
 change the label in `buf.yaml` and run `buf dep update`; the next build picks
 the lock up.
 
+`grpc.health.v1`, which every provider binary serves, is not part of the API
+module and is not committed either: `build.rs` exports `grpc/health/v1/health.proto`
+from `buf.build/grpc/grpc` at a commit pinned in the build script (nothing in
+the module imports it, so it cannot be a `buf.yaml` dependency). The module
+that reaches the Buf Schema Registry — `buf.build/psonet/pso-bank-data-provider`,
+pushed by CI on every merge and labelled on every release — therefore holds
+`net.pso.sra.provider.*` only; the BSR generates the client SDKs from it (see
+"Generated Clients" in the root README).
+
 ## Error handling
 
 All domain errors flow through a single `error::domain_error_to_status`

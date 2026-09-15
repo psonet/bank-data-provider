@@ -9,11 +9,11 @@ import "net/pso/sra/provider/attestation/v1/attestation.proto";
 import "net/pso/sra/provider/common/v1/errors.proto";
 import "net/pso/sra/provider/transaction/v1/transaction.proto";
 
+option csharp_namespace = "Net.Pso.Sra.Provider.Transaction.V1";
+option go_package = "net.pso.sra/provider/transaction/v1;transactionv1";
 option java_multiple_files = true;
 option java_outer_classname = "TransactionServiceProto";
 option java_package = "net.pso.sra.provider.api.transaction.v1";
-option go_package = "net.pso.sra/provider/transaction/v1;transactionv1";
-option csharp_namespace = "Net.Pso.Sra.Provider.Transaction.V1";
 option optimize_for = SPEED;
 
 service TransactionService {
@@ -24,12 +24,30 @@ service TransactionService {
   rpc ListTransactions(ListTransactionsRequest) returns (stream ListTransactionsResponseItem) {
     option (net.pso.common.v1.method_errors) = {
       errors: [
-        { grpc_code: GRPC_STATUS_CODE_NOT_FOUND, error_type: "net.pso.sra.provider.common.v1.ConsentNotFoundError" },
-        { grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION, error_type: "net.pso.sra.provider.common.v1.InvalidConsentStatus" },
-        { grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT, error_type: "net.pso.sra.provider.common.v1.InvalidRequestError" },
-        { grpc_code: GRPC_STATUS_CODE_UNAUTHENTICATED, error_type: "net.pso.sra.provider.common.v1.ReauthorizationRequired" },
-        { grpc_code: GRPC_STATUS_CODE_INTERNAL, error_type: "net.pso.common.v1.OperationError" },
-        { grpc_code: GRPC_STATUS_CODE_UNAVAILABLE, error_type: "net.pso.common.v1.OperationError" }
+        {
+          grpc_code: GRPC_STATUS_CODE_NOT_FOUND
+          error_type: "net.pso.sra.provider.common.v1.ConsentNotFoundError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION
+          error_type: "net.pso.sra.provider.common.v1.InvalidConsentStatus"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
+          error_type: "net.pso.sra.provider.common.v1.InvalidRequestError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_UNAUTHENTICATED
+          error_type: "net.pso.sra.provider.common.v1.ReauthorizationRequired"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_INTERNAL
+          error_type: "net.pso.common.v1.OperationError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_UNAVAILABLE
+          error_type: "net.pso.common.v1.OperationError"
+        }
       ]
     };
   }

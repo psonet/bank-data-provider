@@ -1,11 +1,11 @@
 syntax = "proto3";
 package net.pso.sra.provider.attestation.v1;
 
+option csharp_namespace = "Net.Pso.Sra.Provider.Attestation.V1";
+option go_package = "net.pso.sra/provider/attestation/v1;attestationv1";
 option java_multiple_files = true;
 option java_outer_classname = "AttestationProto";
 option java_package = "net.pso.sra.provider.api.attestation.v1";
-option go_package = "net.pso.sra/provider/attestation/v1;attestationv1";
-option csharp_namespace = "Net.Pso.Sra.Provider.Attestation.V1";
 option optimize_for = SPEED;
 
 // TEE platform that produced the attestation report.

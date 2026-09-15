@@ -5,11 +5,11 @@ import "google/protobuf/timestamp.proto";
 import "net/pso/common/v1/currency.proto";
 import "net/pso/common/v1/money.proto";
 
+option csharp_namespace = "Net.Pso.Sra.Provider.Transaction.V1";
+option go_package = "net.pso.sra/provider/transaction/v1;transactionv1";
 option java_multiple_files = true;
 option java_outer_classname = "TransactionProto";
 option java_package = "net.pso.sra.provider.api.transaction.v1";
-option go_package = "net.pso.sra/provider/transaction/v1;transactionv1";
-option csharp_namespace = "Net.Pso.Sra.Provider.Transaction.V1";
 option optimize_for = SPEED;
 
 // Why a TransactionChange carries no fingerprint.

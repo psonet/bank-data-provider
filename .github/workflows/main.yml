@@ -22,6 +22,27 @@ permissions:
   actions: write
 
 jobs:
+  # The API module goes to the Buf Schema Registry as
+  # buf.build/psonet/pso-bank-data-provider under the `main` label (and the
+  # commit's git metadata); release.yml labels it with the version tag. The
+  # BSR generates the Java, Kotlin and Go SDKs from it — no client code is
+  # built here. `push_create_visibility` creates the module on first push.
+  buf:
+    name: Buf lint & push
+    runs-on: ubuntu-latest
+    if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: bufbuild/buf-action@v1
+        with:
+          token: ${{ secrets.BUF_TOKEN }}
+          breaking: false
+          push_create_visibility: public
+
   check:
     name: Format & lint
     runs-on: ubuntu-latest
@@ -53,7 +74,7 @@ jobs:
   tag:
     name: Bump version & tag
     runs-on: ubuntu-latest
-    needs: [check, test, build]
+    needs: [buf, check, test, build]
     steps:
       - uses: actions/checkout@v6
         with:
