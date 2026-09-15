@@ -3,11 +3,11 @@ package net.pso.sra.provider.common.v1;
 
 import "net/pso/common/v1/errors.proto";
 
+option csharp_namespace = "Net.Pso.Sra.Provider.Common.V1";
+option go_package = "net.pso.sra/provider/common/v1;commonv1";
 option java_multiple_files = true;
 option java_outer_classname = "ErrorsProto";
 option java_package = "net.pso.sra.provider.api.common.v1";
-option go_package = "net.pso.sra/provider/common/v1;commonv1";
-option csharp_namespace = "Net.Pso.Sra.Provider.Common.V1";
 option optimize_for = SPEED;
 
 // The typed error details this API packs into the grpc-status-details-bin

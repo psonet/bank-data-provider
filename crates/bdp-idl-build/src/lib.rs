@@ -34,6 +34,17 @@ use std::process::Command;
 /// On a missing `buf` binary or a failed export, with the command's stderr:
 /// a build script has no better channel than a clear failure.
 pub fn export(module: &str, commit: &str, out_dir: &Path) -> PathBuf {
+    export_paths(module, commit, out_dir, &[])
+}
+
+/// [`export`] restricted to `paths` (files or directories within the module),
+/// for a large module of which a crate needs one file — `grpc/grpc` for
+/// `grpc/health/v1/health.proto`. Imports of the selected files come along.
+///
+/// # Panics
+///
+/// As [`export`].
+pub fn export_paths(module: &str, commit: &str, out_dir: &Path, paths: &[&str]) -> PathBuf {
     println!("cargo:rerun-if-env-changed=BUF");
     let name = module.rsplit('/').next().unwrap_or(module);
     let dir = out_dir.join("idl").join(name);
@@ -44,18 +55,19 @@ pub fn export(module: &str, commit: &str, out_dir: &Path) -> PathBuf {
 
     let buf = std::env::var("BUF").unwrap_or_else(|_| "buf".to_string());
     let reference = format!("{module}:{commit}");
-    let output = Command::new(&buf)
-        .args(["export", &reference, "-o"])
-        .arg(&dir)
-        .output()
-        .unwrap_or_else(|e| {
-            panic!(
-                "cannot run `{buf}` to export {reference}: {e}. The Rust build generates gRPC \
+    let mut command = Command::new(&buf);
+    command.args(["export", &reference, "-o"]).arg(&dir);
+    for path in paths {
+        command.args(["--path", path]);
+    }
+    let output = command.output().unwrap_or_else(|e| {
+        panic!(
+            "cannot run `{buf}` to export {reference}: {e}. The Rust build generates gRPC \
                  bindings from contracts on the Buf Schema Registry and needs the buf CLI \
                  (https://buf.build/docs/cli/installation, or `mise install`); set BUF to a \
                  path if it is not on PATH."
-            )
-        });
+        )
+    });
     if !output.status.success() {
         panic!(
             "`{buf} export {reference}` failed ({}): {}",

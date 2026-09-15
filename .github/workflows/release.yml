@@ -357,6 +357,30 @@ jobs:
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           generate_release_notes: true
 
+  # The API module on the Buf Schema Registry, labelled with this release's
+  # tag, so a consumer pins `buf.build/psonet/pso-bank-data-provider:vX.Y.Z`
+  # and the BSR serves the matching Java, Kotlin and Go SDKs. Independent of
+  # the binaries: the contract is worth publishing even when a later job
+  # fails, and it never touches the signing key.
+  publish-module:
+    name: Publish the API module to the BSR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+          token: ${{ secrets.BUF_TOKEN }}
+
+      - name: Buf push
+        run: buf push --git-metadata --label "${RELEASE_TAG}"
+
   # The public registry is rebuilt from the release listing, so the
   # release must exist first.
   release-registry:
