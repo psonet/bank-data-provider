@@ -324,14 +324,13 @@ pub struct SealAnswer {
 pub struct FingerprintClient {
     inner: FingerprintServiceClient,
     timeout: Duration,
-    timeout_secs: u64,
 }
 
 impl std::fmt::Debug for FingerprintClient {
     // The generated client is not `Debug`; the timeout is the only state worth showing.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FingerprintClient")
-            .field("timeout_secs", &self.timeout_secs)
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -395,7 +394,6 @@ impl FingerprintClient {
         Ok(Self {
             inner: builder.build(),
             timeout: Duration::from_secs(config.timeout_secs),
-            timeout_secs: config.timeout_secs,
         })
     }
 
@@ -453,7 +451,7 @@ impl FingerprintClient {
                 }
                 Err(_elapsed) => {
                     return Err(FingerprintError::Timeout {
-                        timeout_secs: self.timeout_secs,
+                        timeout_secs: self.timeout.as_secs(),
                     })
                 }
             };
@@ -598,7 +596,7 @@ impl FingerprintClient {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(status)) => Err(status_error(&status)),
             Err(_elapsed) => Err(FingerprintError::Timeout {
-                timeout_secs: self.timeout_secs,
+                timeout_secs: self.timeout.as_secs(),
             }),
         }
     }
@@ -887,9 +885,11 @@ mod tests {
         // connects at construction: an unresolvable name must not stop startup.
         // The name is also what volo-grpc sends as `:authority`, so a host-routed
         // gateway sees it rather than a resolved IP — see `FingerprintClient::new`.
-        let client = FingerprintClient::new(&FingerprintConfig::new("fingerprint.invalid:9090"))
-            .expect("plaintext needs no TLS setup");
-        assert_eq!(client.timeout_secs, 10);
+        let client = FingerprintClient::new(
+            &FingerprintConfig::new("fingerprint.invalid:9090").expect("valid endpoint"),
+        )
+        .expect("plaintext needs no TLS setup");
+        assert_eq!(client.timeout, Duration::from_secs(10));
     }
 
     #[test]
@@ -897,7 +897,7 @@ mod tests {
         // What a service behind an ingress needs: nothing but the flag.
         let secured = FingerprintConfig {
             tls_enabled: true,
-            ..FingerprintConfig::new("fingerprint.example:8443")
+            ..FingerprintConfig::new("fingerprint.example:8443").expect("valid endpoint")
         };
         assert!(secured.tls.is_none(), "no certificate settings required");
         assert_eq!(
@@ -907,7 +907,7 @@ mod tests {
         );
         assert!(FingerprintClient::new(&secured).is_ok());
 
-        let plaintext = FingerprintConfig::new("fingerprint.example:8443");
+        let plaintext = FingerprintConfig::new("fingerprint.example:8443").expect("valid endpoint");
         assert!(!plaintext.uses_tls(), "plaintext unless asked for");
         assert_eq!(plaintext.tls_server_name(), None);
         assert!(FingerprintClient::new(&plaintext).is_ok());
@@ -921,7 +921,7 @@ mod tests {
                 server_name: Some("fingerprint.internal".to_string()),
                 ..TlsConfig::default()
             }),
-            ..FingerprintConfig::new("10.0.0.7:8443")
+            ..FingerprintConfig::new("10.0.0.7:8443").expect("valid endpoint")
         };
         assert_eq!(renamed.tls_server_name(), Some("fingerprint.internal"));
         assert!(FingerprintClient::new(&renamed).is_ok());
@@ -937,7 +937,7 @@ mod tests {
                 ca_certificate: Some("/etc/ssl/fingerprint-ca.pem".to_string()),
                 ..TlsConfig::default()
             }),
-            ..FingerprintConfig::new("fingerprint.example:8443")
+            ..FingerprintConfig::new("fingerprint.example:8443").expect("valid endpoint")
         };
         let err = FingerprintClient::new(&contradictory).expect_err("a contradiction");
         assert_eq!(err.label(), "tls_settings_without_tls");
@@ -953,7 +953,7 @@ mod tests {
                 ca_certificate: Some("/nonexistent/ca.pem".to_string()),
                 ..TlsConfig::default()
             }),
-            ..FingerprintConfig::new("fingerprint.example:8443")
+            ..FingerprintConfig::new("fingerprint.example:8443").expect("valid endpoint")
         };
         let err = FingerprintClient::new(&config).expect_err("the CA file does not exist");
         assert_eq!(err.label(), "tls");
@@ -1051,7 +1051,7 @@ mod tests {
         // end at the deadline the rest of the client uses.
         let config = FingerprintConfig {
             timeout_secs: 1,
-            ..FingerprintConfig::new("127.0.0.1:9091")
+            ..FingerprintConfig::new("127.0.0.1:9091").expect("valid endpoint")
         };
         let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");
         let err = client
@@ -1069,7 +1069,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_page_makes_no_call() {
-        let config = FingerprintConfig::new("127.0.0.1:9090");
+        let config = FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint");
         let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");
         // Nothing is listening, so a call would fail; an empty page must not make one.
         let outcomes = client

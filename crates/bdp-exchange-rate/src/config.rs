@@ -23,7 +23,8 @@
 //! }
 //! ```
 
-use serde::{Deserialize, Deserializer};
+use bdp_misc::endpoint::endpoint_host;
+use serde::Deserialize;
 
 /// Per-call deadline in seconds when unset.
 ///
@@ -62,7 +63,7 @@ pub struct ExchangeRateConfig {
     /// here is refused at startup rather than trimmed to its authority: an
     /// `https://` in an endpoint that stays plaintext reads as a secured
     /// connection, which is the misreading this section exists to prevent.
-    #[serde(deserialize_with = "de_endpoint")]
+    #[serde(deserialize_with = "bdp_misc::endpoint::deserialize")]
     pub endpoint: String,
 
     /// Whether to connect over TLS.
@@ -111,51 +112,6 @@ pub struct TlsConfig {
     pub server_name: Option<String>,
 }
 
-/// The host of a `host:port` endpoint, or what is wrong with the endpoint.
-///
-/// The same rule the fingerprint section applies, restated here rather than
-/// shared because the two sections should be free to diverge in what they
-/// accept without one crate reaching into the other's validation.
-fn endpoint_host(endpoint: &str) -> Result<&str, String> {
-    if endpoint.contains("://") {
-        return Err(format!(
-            "endpoint is an address, not a URL: expected host:port, got {endpoint:?} \
-             (transport security is decided by tls_enabled)"
-        ));
-    }
-
-    let Some((host, port)) = endpoint.rsplit_once(':') else {
-        return Err(format!(
-            "endpoint must be host:port, got {endpoint:?} with no port"
-        ));
-    };
-
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    if host.is_empty() {
-        return Err(format!(
-            "endpoint must be host:port, got {endpoint:?} with no host"
-        ));
-    }
-
-    match port.parse::<u16>() {
-        Ok(0) | Err(_) => Err(format!(
-            "endpoint must be host:port, got {endpoint:?} whose port is not a port"
-        )),
-        Ok(_) => Ok(host),
-    }
-}
-
-fn de_endpoint<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    use serde::de::Error as _;
-
-    let endpoint = String::deserialize(deserializer)?;
-    endpoint_host(&endpoint).map_err(D::Error::custom)?;
-    Ok(endpoint)
-}
-
 fn default_timeout_secs() -> u64 {
     DEFAULT_TIMEOUT_SECS
 }
@@ -166,16 +122,24 @@ fn default_max_concurrent_calls() -> usize {
 
 impl ExchangeRateConfig {
     /// A configuration for one `host:port` endpoint with every optional field
-    /// at its default — plaintext. The test constructor; it does not validate
-    /// the endpoint the way the config-file path does.
-    pub fn new(endpoint: impl Into<String>) -> Self {
-        Self {
-            endpoint: endpoint.into(),
+    /// at its default — plaintext. The endpoint is checked the way the
+    /// config-file path checks it, so there is no way to hold a config this
+    /// type would have refused to read.
+    ///
+    /// # Errors
+    ///
+    /// An endpoint that is not `host:port`, with the message the config-file
+    /// path would give.
+    pub fn new(endpoint: impl Into<String>) -> Result<Self, String> {
+        let endpoint = endpoint.into();
+        endpoint_host(&endpoint)?;
+        Ok(Self {
+            endpoint,
             tls_enabled: false,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_concurrent_calls: DEFAULT_MAX_CONCURRENT_CALLS,
             tls: None,
-        }
+        })
     }
 
     /// The host the endpoint names, unbracketed.
@@ -241,6 +205,16 @@ mod tests {
         }
     }
 
+    /// The constructor applies the config-file rule: there is no back door
+    /// to a config holding an endpoint the file would have been refused for.
+    #[test]
+    fn the_constructor_refuses_what_the_config_file_refuses() {
+        let err = ExchangeRateConfig::new("https://rates.example:8443").expect_err("a URL");
+        assert!(err.contains("not a URL"), "{err}");
+        assert!(ExchangeRateConfig::new("rates.example").is_err());
+        assert!(ExchangeRateConfig::new("rates.example:8443").is_ok());
+    }
+
     #[test]
     fn tls_is_off_unless_the_flag_says_otherwise() {
         let secured: ExchangeRateConfig =
@@ -258,6 +232,11 @@ mod tests {
 
     #[test]
     fn an_ipv6_endpoint_is_dialled_bracketed_and_verified_unbracketed() {
-        assert_eq!(ExchangeRateConfig::new("[::1]:1234").host(), "::1");
+        assert_eq!(
+            ExchangeRateConfig::new("[::1]:1234")
+                .expect("valid endpoint")
+                .host(),
+            "::1"
+        );
     }
 }

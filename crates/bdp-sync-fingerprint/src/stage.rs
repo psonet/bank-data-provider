@@ -136,18 +136,6 @@ impl<BI: BatchInfo> BatchInfo for FingerprintBatchInfo<BI> {
             inner: BI::try_from_after(after)?,
         })
     }
-
-    /// Forwarded, not kept: the settlement currency is the exchange-rate
-    /// stage's concern, and that stage sits below this one.
-    fn try_from_start(
-        after: After,
-        settlement_currency: Option<bdp_integration::types::Currency>,
-    ) -> Result<Self, DomainError> {
-        Ok(Self {
-            after: after.clone(),
-            inner: BI::try_from_start(after, settlement_currency)?,
-        })
-    }
 }
 
 /// Derive the deduplication context for one batch.
@@ -301,6 +289,7 @@ where
         let LoadingOptions {
             batch_info,
             end_timestamp,
+            settlement_currency,
             processing_version,
             bank_identifier,
         } = options;
@@ -322,6 +311,7 @@ where
                 LoadingOptions {
                     batch_info: inner_batch_info,
                     end_timestamp,
+                    settlement_currency,
                     processing_version,
                     bank_identifier,
                 },
@@ -632,8 +622,10 @@ mod tests {
         // Nothing is listening on this port, so every call fails: exactly the
         // failure path under test.
         let client = Arc::new(
-            FingerprintClient::new(&bdp_fingerprint::FingerprintConfig::new("127.0.0.1:1"))
-                .expect("plaintext needs no TLS setup"),
+            FingerprintClient::new(
+                &bdp_fingerprint::FingerprintConfig::new("127.0.0.1:1").expect("valid endpoint"),
+            )
+            .expect("plaintext needs no TLS setup"),
         );
         TransactionSyncFingerprinter::new(
             inner,
@@ -661,6 +653,7 @@ mod tests {
                 inner: TestBatchInfo,
             },
             end_timestamp: Utc::now(),
+            settlement_currency: None,
             processing_version: Default::default(),
             bank_identifier: None,
         }

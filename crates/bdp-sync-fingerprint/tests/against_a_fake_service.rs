@@ -500,7 +500,7 @@ async fn serve_with_timeout(fake: FakeFs, timeout_secs: u64) -> FingerprintClien
 
     FingerprintClient::new(&FingerprintConfig {
         timeout_secs,
-        ..FingerprintConfig::new(format!("127.0.0.1:{port}"))
+        ..FingerprintConfig::new(format!("127.0.0.1:{port}")).expect("valid endpoint")
     })
     .expect("plaintext needs no TLS setup")
 }
@@ -576,6 +576,7 @@ fn options() -> LoadingOptions<FingerprintBatchInfo<TestBatchInfo>> {
             inner: TestBatchInfo,
         },
         end_timestamp: Utc::now(),
+        settlement_currency: None,
         processing_version: Default::default(),
         bank_identifier: None,
     }
@@ -711,6 +712,7 @@ async fn drive(stage: &TransactionSyncFingerprinter<MockInner>) -> usize {
                 options = LoadingOptions {
                     batch_info: next,
                     end_timestamp: Utc::now(),
+                    settlement_currency: None,
                     processing_version: Default::default(),
                     bank_identifier: None,
                 }
@@ -917,6 +919,7 @@ async fn sealed_sync(
                     inner: TestBatchInfo,
                 },
                 end_timestamp: Utc::now(),
+                settlement_currency: None,
                 processing_version: Default::default(),
                 bank_identifier: None,
             },

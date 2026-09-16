@@ -35,29 +35,6 @@ use crate::types::Currency;
 /// only hold immutable infrastructure references (`Arc<Store>`, `Arc<Inner>`).
 pub trait BatchInfo: Debug + Send + Sync + Sized {
     fn try_from_after(after: After) -> Result<Self, DomainError>;
-
-    /// The starting state for a sync, with everything the request named
-    /// besides its starting position.
-    ///
-    /// `settlement_currency` is the currency the caller settles the consent
-    /// in, when it named one. It is per-sync state exactly as the starting
-    /// position is — constant across the pages of one sync and meaningless
-    /// outside it — so it travels the way this trait's contract says such
-    /// state travels: in the batch info, not in the stage. A stage that
-    /// converts amounts keeps it; every other stage forwards it to the stage
-    /// it wraps, so it reaches the one that needs it however deep that sits.
-    ///
-    /// The default ignores it and delegates to [`try_from_after`](Self::try_from_after),
-    /// which is right for a stage whose batch info wraps nothing. A stage
-    /// that *wraps* another's batch info must override this and forward, or
-    /// the currency is lost at that stage.
-    fn try_from_start(
-        after: After,
-        settlement_currency: Option<Currency>,
-    ) -> Result<Self, DomainError> {
-        let _ = settlement_currency;
-        Self::try_from_after(after)
-    }
 }
 
 /// Whether a batch load produced more pages or reached the end.
@@ -85,6 +62,12 @@ pub struct DataBatch<BI: BatchInfo, S> {
 pub struct LoadingOptions<BI: BatchInfo> {
     pub batch_info: BI,
     pub end_timestamp: DateTime<Utc>,
+    /// The currency the caller settles the consent in, when the request
+    /// named one (RFC-0017). A request constant like `end_timestamp`:
+    /// the same on every page of a sync, forwarded unchanged by every
+    /// stage, read by the one that converts amounts. Not batch state — it
+    /// never changes between pages, so it does not travel in `BatchInfo`.
+    pub settlement_currency: Option<Currency>,
     /// Processing version from the consent. Controls behavioral changes
     /// across the pipeline (e.g. bank identifier hash format).
     pub processing_version: ProcessingVersion,

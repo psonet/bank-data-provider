@@ -13,7 +13,6 @@ pub mod consent_page;
 pub mod consent_url;
 pub mod data_lifecycle;
 pub mod data_store;
-pub mod exchange_rate_stub;
 pub mod generator;
 
 use std::sync::Arc;

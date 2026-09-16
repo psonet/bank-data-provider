@@ -42,13 +42,12 @@ pub trait ExchangeRateSource: Send + Sync {
 pub struct GrpcExchangeRateSource {
     inner: CurrencyExchangeRateServiceClient,
     timeout: Duration,
-    timeout_secs: u64,
 }
 
 impl std::fmt::Debug for GrpcExchangeRateSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GrpcExchangeRateSource")
-            .field("timeout_secs", &self.timeout_secs)
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -87,7 +86,6 @@ impl GrpcExchangeRateSource {
         Ok(Self {
             inner: builder.build(),
             timeout: Duration::from_secs(config.timeout_secs),
-            timeout_secs: config.timeout_secs,
         })
     }
 }
@@ -116,7 +114,7 @@ impl ExchangeRateSource for GrpcExchangeRateSource {
                 Ok(Err(status)) => return Err(status_error(&status, source, quote)),
                 Err(_elapsed) => {
                     return Err(ExchangeRateError::Timeout {
-                        timeout_secs: self.timeout_secs,
+                        timeout_secs: self.timeout.as_secs(),
                     })
                 }
             };
@@ -199,9 +197,21 @@ fn status_error(
             from: source as u16,
             to: quote as u16,
         },
-        None => ExchangeRateError::Status {
-            code: status_label(status),
-            message: status.message().to_string(),
+        // No decodable detail: the code alone. The two codes with a domain
+        // meaning are classified here, where the pair asked for is known, so
+        // nothing downstream needs to know what a gRPC status is.
+        None => match status.code() {
+            volo_grpc::Code::NotFound => ExchangeRateError::RateNotFound {
+                from: source as u16,
+                to: quote as u16,
+            },
+            volo_grpc::Code::InvalidArgument => ExchangeRateError::Refused {
+                message: status.message().to_string(),
+            },
+            code => ExchangeRateError::Status {
+                code,
+                message: status.message().to_string(),
+            },
         },
     }
 }
@@ -261,30 +271,6 @@ fn tls_connector(tls: Option<&TlsConfig>) -> Result<TlsConnector, ExchangeRateEr
         message: "building the TLS connector".to_string(),
         source,
     })
-}
-
-/// A stable lowercase label for a gRPC status code.
-fn status_label(status: &volo_grpc::Status) -> &'static str {
-    use volo_grpc::Code;
-    match status.code() {
-        Code::Ok => "ok",
-        Code::Cancelled => "cancelled",
-        Code::Unknown => "unknown",
-        Code::InvalidArgument => "invalid_argument",
-        Code::DeadlineExceeded => "deadline_exceeded",
-        Code::NotFound => "not_found",
-        Code::AlreadyExists => "already_exists",
-        Code::PermissionDenied => "permission_denied",
-        Code::ResourceExhausted => "resource_exhausted",
-        Code::FailedPrecondition => "failed_precondition",
-        Code::Aborted => "aborted",
-        Code::OutOfRange => "out_of_range",
-        Code::Unimplemented => "unimplemented",
-        Code::Internal => "internal",
-        Code::Unavailable => "unavailable",
-        Code::DataLoss => "data_loss",
-        Code::Unauthenticated => "unauthenticated",
-    }
 }
 
 #[cfg(test)]
@@ -365,7 +351,7 @@ mod tests {
         assert!(matches!(
             err,
             ExchangeRateError::Status {
-                code: "unavailable",
+                code: volo_grpc::Code::Unavailable,
                 ..
             }
         ));
@@ -399,6 +385,79 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_unknown_currency_detail_is_read_from_the_trailer() {
+        let detail = UnknownCurrencyError {
+            currency_code: WireCurrency::from(8),
+            _unknown_fields: Default::default(),
+        };
+        let any = Any {
+            type_url: "type.googleapis.com/net.pso.sra.exchange_rate.v1.UnknownCurrencyError"
+                .to_string(),
+            value: detail.encode_to_vec(&mut Default::default()),
+            ..Default::default()
+        };
+        let status = volo_grpc::Status::with_details(
+            volo_grpc::Code::InvalidArgument,
+            "unknown currency",
+            Bytes::from(any.write_to_bytes().expect("encode")),
+        );
+        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        assert!(matches!(
+            err,
+            ExchangeRateError::UnknownCurrency { code: 8 }
+        ));
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn a_typed_unsupported_settlement_currency_detail_is_read_from_the_trailer() {
+        let detail = UnsupportedSettlementCurrencyError {
+            provided_settlement_currency: WireCurrency::from(840),
+            supported_settlement_currencies: vec![WireCurrency::from(978)],
+            _unknown_fields: Default::default(),
+        };
+        let any = Any {
+            type_url:
+                "type.googleapis.com/net.pso.sra.exchange_rate.v1.UnsupportedSettlementCurrencyError"
+                    .to_string(),
+            value: detail.encode_to_vec(&mut Default::default()),
+            ..Default::default()
+        };
+        let status = volo_grpc::Status::with_details(
+            volo_grpc::Code::InvalidArgument,
+            "not quoted",
+            Bytes::from(any.write_to_bytes().expect("encode")),
+        );
+        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        assert!(matches!(
+            err,
+            ExchangeRateError::UnsupportedSettlementCurrency { code: 840 }
+        ));
+        assert!(!err.is_retryable());
+    }
+
+    /// A bare `NOT_FOUND` means the same as one carrying the typed detail:
+    /// the pair asked for has no rate. Classified here, not downstream.
+    #[test]
+    fn a_bare_not_found_is_the_pair_asked_for_having_no_rate() {
+        let status = volo_grpc::Status::new(volo_grpc::Code::NotFound, "no rate");
+        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        assert!(matches!(
+            err,
+            ExchangeRateError::RateNotFound { from: 978, to: 840 }
+        ));
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn a_bare_invalid_argument_is_a_refusal() {
+        let status = volo_grpc::Status::new(volo_grpc::Code::InvalidArgument, "bad request");
+        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        assert!(matches!(err, ExchangeRateError::Refused { .. }));
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
     fn garbage_in_the_trailer_falls_back_to_the_code() {
         let status = volo_grpc::Status::with_details(
             volo_grpc::Code::InvalidArgument,
@@ -406,13 +465,7 @@ mod tests {
             Bytes::from_static(b"not an Any"),
         );
         let err = status_error(&status, Currency::Euro, Currency::UsDollar);
-        assert!(matches!(
-            err,
-            ExchangeRateError::Status {
-                code: "invalid_argument",
-                ..
-            }
-        ));
+        assert!(matches!(err, ExchangeRateError::Refused { .. }));
     }
 
     #[test]

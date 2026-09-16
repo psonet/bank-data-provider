@@ -7,7 +7,6 @@
 
 use bdp_exchange_rate::ExchangeRateConfig;
 
-use crate::exchange_rate_stub::ExchangeRateStubConfig;
 use bdp_fingerprint::FingerprintConfig;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
@@ -90,12 +89,6 @@ pub struct MockConfig {
     /// request that names a settlement currency converts through it. See
     /// `bdp_exchange_rate::ExchangeRateConfig`.
     pub exchange_rate: ExchangeRateConfig,
-
-    /// The stand-in exchange-rate service the mock hosts on its own gRPC
-    /// listener (RFC-0017), so `exchange_rate.endpoint` can point at the
-    /// mock itself. See `crate::exchange_rate_stub`.
-    #[serde(default)]
-    pub exchange_rate_stub: ExchangeRateStubConfig,
 
     /// Address for the HTTP consent page server to bind to.
     ///
@@ -458,15 +451,56 @@ mod tests {
             .load_str(include_str!("../resources/default.conf"))
             .expect("default.conf is valid HOCON")
             .load_str(
-                r#"mock { fingerprint {
-                    endpoint = "fingerprint.example:8443"
-                    tls_enabled = true
-                    attester = "0x00112233445566778899aabbccddeeff00112233"
-                } }"#,
+                r#"mock {
+                    fingerprint {
+                        endpoint = "fingerprint.example:8443"
+                        tls_enabled = true
+                        attester = "0x00112233445566778899aabbccddeeff00112233"
+                    }
+                    exchange_rate { endpoint = "rates.example:8443" }
+                }"#,
             )
             .expect("the overlay is valid HOCON")
             .resolve()
             .expect("default.conf matches this schema");
         assert_eq!(root.mock.fingerprint.endpoint, "fingerprint.example:8443");
+        assert_eq!(root.mock.exchange_rate.endpoint, "rates.example:8443");
+    }
+
+    /// The mock supplies no rate service of its own: like `fingerprint`, the
+    /// section is required and the embedded default names nothing.
+    #[test]
+    fn the_embedded_default_config_has_no_exchange_rate_endpoint() {
+        let err = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .load_str(
+                r#"mock { fingerprint {
+                    endpoint = "fingerprint.example:8443"
+                    attester = "0x00112233445566778899aabbccddeeff00112233"
+                } }"#,
+            )
+            .expect("the overlay is valid HOCON")
+            .resolve::<ConfigRoot>()
+            .expect_err("no rate endpoint is supplied, and none is invented");
+        assert!(
+            err.to_string().contains("exchange_rate"),
+            "the error must name the missing section: {err}"
+        );
+    }
+
+    /// What `mise run mock:up` loads: the development file layered over the
+    /// embedded default must resolve, naming both stand-ins.
+    #[test]
+    fn the_development_config_layers_over_the_default() {
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .load_str(include_str!("../../../dev/mock-local.conf"))
+            .expect("dev/mock-local.conf is valid HOCON")
+            .resolve()
+            .expect("dev/mock-local.conf resolves over default.conf");
+        assert_eq!(root.mock.fingerprint.endpoint, "127.0.0.1:9443");
+        assert_eq!(root.mock.exchange_rate.endpoint, "127.0.0.1:9091");
     }
 }

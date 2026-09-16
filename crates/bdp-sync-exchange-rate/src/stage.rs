@@ -77,12 +77,9 @@ impl NotConverted {
         match error {
             ExchangeRateError::UnrepresentableCurrency { .. }
             | ExchangeRateError::UnknownCurrency { .. }
-            | ExchangeRateError::UnsupportedSettlementCurrency { .. } => Self::UnsupportedPair,
+            | ExchangeRateError::UnsupportedSettlementCurrency { .. }
+            | ExchangeRateError::Refused { .. } => Self::UnsupportedPair,
             ExchangeRateError::RateNotFound { .. } => Self::RateUnavailable,
-            ExchangeRateError::Status { code, .. } if *code == "not_found" => Self::RateUnavailable,
-            ExchangeRateError::Status { code, .. } if *code == "invalid_argument" => {
-                Self::UnsupportedPair
-            }
             _ => Self::ServiceError,
         }
     }
@@ -114,35 +111,6 @@ impl<C: ProvedChange> ProvedChange for ConvertedChange<C> {
 impl<C: ClaimedRecord> ClaimedRecord for ConvertedChange<C> {
     fn claimed(&self) -> Option<Claim> {
         self.change.claimed()
-    }
-}
-
-/// Per-sync state: the settlement currency the request named, plus the
-/// wrapped stage's own state.
-#[derive(Debug)]
-pub struct ConvertedBatchInfo<BI> {
-    /// The currency to convert into, when the request named one.
-    pub settlement_currency: Option<Currency>,
-    /// The wrapped stage's batch state.
-    pub inner: BI,
-}
-
-impl<BI: BatchInfo> BatchInfo for ConvertedBatchInfo<BI> {
-    fn try_from_after(after: After) -> Result<Self, DomainError> {
-        Ok(Self {
-            settlement_currency: None,
-            inner: BI::try_from_after(after)?,
-        })
-    }
-
-    fn try_from_start(
-        after: After,
-        settlement_currency: Option<Currency>,
-    ) -> Result<Self, DomainError> {
-        Ok(Self {
-            settlement_currency,
-            inner: BI::try_from_start(after, settlement_currency)?,
-        })
     }
 }
 
@@ -194,8 +162,11 @@ impl<B, R> TransactionSyncExchangeRate<B, R> {
 
 /// What one record needs from the service, decided before any call is made.
 enum Plan {
-    /// Nothing to ask: the outcome is known from the record alone.
-    Settled(Result<Settlement, NotConverted>),
+    /// The record is already in the settlement currency: a rate of exactly
+    /// one, decided here, no call made.
+    SameCurrency(Settlement),
+    /// Nothing to convert, and the reason the record will carry.
+    Skip(NotConverted),
     /// Ask for `source → quote` at `at`, then convert `amount`.
     Lookup {
         source: Currency,
@@ -205,29 +176,42 @@ enum Plan {
     },
 }
 
+/// A [`Plan`] after its lookup, if it needed one: what the settlement is
+/// built from. The variants are the plan's, with `Lookup` replaced by what
+/// came back, so a record whose lookup did not run has no representation.
+enum Resolved {
+    SameCurrency(Settlement),
+    Skip(NotConverted),
+    Looked {
+        source: Currency,
+        amount: Money,
+        result: Result<Rate, ExchangeRateError>,
+    },
+}
+
 /// Decide a record's fate from the record and the request alone.
 fn plan(record: Option<&Transaction>, settlement_currency: Option<Currency>) -> Plan {
     let Some(tx) = record else {
-        return Plan::Settled(Err(NotConverted::NoRecord));
+        return Plan::Skip(NotConverted::NoRecord);
     };
     let Some(quote) = settlement_currency else {
-        return Plan::Settled(Err(NotConverted::NoSettlementCurrency));
+        return Plan::Skip(NotConverted::NoSettlementCurrency);
     };
     if !tx.is_spending {
-        return Plan::Settled(Err(NotConverted::NotConsumption));
+        return Plan::Skip(NotConverted::NotConsumption);
     }
     // Initialization time first: when the bank booked the record and the
     // party saw the price. Settlement time only when there is nothing else.
     let Some(at) = tx.initiation_date.or(tx.settlement_date) else {
-        return Plan::Settled(Err(NotConverted::NoQuoteInstant));
+        return Plan::Skip(NotConverted::NoQuoteInstant);
     };
     let source = tx.amount.currency;
     if source == quote {
-        return Plan::Settled(Ok(Settlement {
+        return Plan::SameCurrency(Settlement {
             source,
             amount: tx.amount.clone(),
             rate: Rate::one(quote, at),
-        }));
+        });
     }
     Plan::Lookup {
         source,
@@ -260,7 +244,7 @@ where
     B::Change: HasRecord,
     R: ExchangeRateSource + 'static,
 {
-    type BatchInfo = ConvertedBatchInfo<B::BatchInfo>;
+    type BatchInfo = B::BatchInfo;
     type Change = ConvertedChange<B::Change>;
     type Summary = B::Summary;
 
@@ -274,14 +258,10 @@ where
         let LoadingOptions {
             batch_info,
             end_timestamp,
+            settlement_currency,
             processing_version,
             bank_identifier,
         } = options;
-        let ConvertedBatchInfo {
-            settlement_currency,
-            inner: inner_batch_info,
-        } = batch_info;
-
         let batch = self
             .inner
             .load_changes(
@@ -289,8 +269,9 @@ where
                 account_id,
                 consent_token,
                 LoadingOptions {
-                    batch_info: inner_batch_info,
+                    batch_info,
                     end_timestamp,
+                    settlement_currency,
                     processing_version,
                     bank_identifier,
                 },
@@ -305,30 +286,36 @@ where
             .collect();
 
         // One lookup per record that needs one, at that record's own instant,
-        // bounded in flight and kept in page order. The requests are copied
-        // out first so the futures own what they need rather than borrow it.
-        let requests: Vec<Option<(Currency, Currency, DateTime<Utc>)>> = plans
-            .iter()
-            .map(|p| match p {
-                Plan::Settled(_) => None,
-                Plan::Lookup {
-                    source, quote, at, ..
-                } => Some((*source, *quote, *at)),
-            })
-            .collect();
-        let lookups: Vec<Option<Result<Rate, ExchangeRateError>>> = stream::iter(requests)
-            .map(|request| async move {
-                let (source, quote, at) = request?;
-                let started = Instant::now();
-                let result = self.source.rate(source, quote, at).await;
-                self.metrics
-                    .exchange_rate_call_duration_seconds
-                    .observe(started.elapsed().as_secs_f64());
-                self.count_call(match &result {
-                    Ok(_) => "ok",
-                    Err(e) => e.label(),
-                });
-                Some(result)
+        // bounded in flight and kept in page order. Each plan is resolved in
+        // place — the futures own the plan they were given — so the result
+        // lines up with the changes by construction, not by a second vector.
+        let resolved: Vec<Resolved> = stream::iter(plans)
+            .map(|plan| async move {
+                match plan {
+                    Plan::SameCurrency(settled) => Resolved::SameCurrency(settled),
+                    Plan::Skip(reason) => Resolved::Skip(reason),
+                    Plan::Lookup {
+                        source,
+                        quote,
+                        at,
+                        amount,
+                    } => {
+                        let started = Instant::now();
+                        let result = self.source.rate(source, quote, at).await;
+                        self.metrics
+                            .exchange_rate_call_duration_seconds
+                            .observe(started.elapsed().as_secs_f64());
+                        self.count_call(match &result {
+                            Ok(_) => "ok",
+                            Err(e) => e.label(),
+                        });
+                        Resolved::Looked {
+                            source,
+                            amount,
+                            result,
+                        }
+                    }
+                }
             })
             .buffered(self.max_concurrent_calls)
             .collect()
@@ -339,10 +326,12 @@ where
         // permanent absence — skip the record, move its cursor — is the
         // wrong response to a service that was restarting, and a failed
         // request costs it one retry. See the crate docs.
-        if let Some(e) = lookups
+        if let Some(e) = resolved
             .iter()
-            .flatten()
-            .filter_map(|r| r.as_ref().err())
+            .filter_map(|r| match r {
+                Resolved::Looked { result: Err(e), .. } => Some(e),
+                _ => None,
+            })
             .find(|e| e.is_retryable())
         {
             warn!(
@@ -359,34 +348,29 @@ where
         let changes: Vec<Self::Change> = batch
             .changes
             .into_iter()
-            .zip(plans)
-            .zip(lookups)
-            .map(|((change, plan), lookup)| {
-                let settlement = match (plan, lookup) {
-                    (Plan::Settled(settled), _) => settled,
-                    (Plan::Lookup { source, amount, .. }, Some(Ok(rate))) => {
-                        settle(source, &amount, rate)
-                    }
-                    (Plan::Lookup { .. }, Some(Err(e))) => {
+            .zip(resolved)
+            .map(|(change, resolved)| {
+                // The metric outcome follows the plan, not the numbers: a
+                // foreign pair whose rate happens to be exactly one was still
+                // looked up and converted.
+                let (settlement, outcome) = match resolved {
+                    Resolved::SameCurrency(settled) => (Ok(settled), "same_currency"),
+                    Resolved::Skip(reason) => (Err(reason), reason.label()),
+                    Resolved::Looked {
+                        source,
+                        amount,
+                        result: Ok(rate),
+                    } => match settle(source, &amount, rate) {
+                        Ok(settled) => (Ok(settled), "converted"),
+                        Err(reason) => (Err(reason), reason.label()),
+                    },
+                    Resolved::Looked { result: Err(e), .. } => {
                         debug!(consent_id, account_id, error = %e, "record not converted");
-                        Err(NotConverted::from_permanent(&e))
+                        let reason = NotConverted::from_permanent(&e);
+                        (Err(reason), reason.label())
                     }
-                    // A lookup was planned and none ran: unreachable by
-                    // construction of `lookups`, so say so rather than guess.
-                    (Plan::Lookup { .. }, None) => Err(NotConverted::ServiceError),
                 };
-
-                self.count_record(match &settlement {
-                    Ok(s)
-                        if s.rate.units == 1
-                            && s.rate.atto == 0
-                            && s.source == s.amount.currency =>
-                    {
-                        "same_currency"
-                    }
-                    Ok(_) => "converted",
-                    Err(reason) => reason.label(),
-                });
+                self.count_record(outcome);
 
                 ConvertedChange { change, settlement }
             })
@@ -400,15 +384,10 @@ where
             "exchange-rate stage completed a page",
         );
 
-        let state = match batch.state {
-            BatchLoadingState::HasMore(next) => BatchLoadingState::HasMore(ConvertedBatchInfo {
-                settlement_currency,
-                inner: next,
-            }),
-            BatchLoadingState::Finished(summary) => BatchLoadingState::Finished(summary),
-        };
-
-        Ok(ChangeBatch { changes, state })
+        Ok(ChangeBatch {
+            changes,
+            state: batch.state,
+        })
     }
 }
 
@@ -460,8 +439,11 @@ mod tests {
     }
 
     /// A rate table, or a way to fail.
+    /// A quoted `(units, atto)` for a pair, or the error the lookup fails with.
+    type Quote = Result<(u64, u64), fn() -> ExchangeRateError>;
+
     struct TableSource {
-        rates: HashMap<(Currency, Currency), Result<(u64, u64), fn() -> ExchangeRateError>>,
+        rates: HashMap<(Currency, Currency), Quote>,
         calls: Mutex<Vec<(Currency, Currency, DateTime<Utc>)>>,
     }
 
@@ -490,10 +472,7 @@ mod tests {
     }
 
     fn unavailable() -> ExchangeRateError {
-        ExchangeRateError::Status {
-            code: "unavailable",
-            message: "down".into(),
-        }
+        ExchangeRateError::Timeout { timeout_secs: 5 }
     }
 
     fn unknown_currency() -> ExchangeRateError {
@@ -517,13 +496,22 @@ mod tests {
 
     fn stage(
         changes: Vec<TransactionChange>,
-        rates: Vec<(
-            (Currency, Currency),
-            Result<(u64, u64), fn() -> ExchangeRateError>,
-        )>,
+        rates: Vec<((Currency, Currency), Quote)>,
     ) -> (
         TransactionSyncExchangeRate<MockInner, TableSource>,
         Arc<TableSource>,
+    ) {
+        let (stage, source, _) = stage_with_metrics(changes, rates);
+        (stage, source)
+    }
+
+    fn stage_with_metrics(
+        changes: Vec<TransactionChange>,
+        rates: Vec<((Currency, Currency), Quote)>,
+    ) -> (
+        TransactionSyncExchangeRate<MockInner, TableSource>,
+        Arc<TableSource>,
+        Arc<Metrics>,
     ) {
         let inner = Arc::new(MockInner {
             batch: Mutex::new(Some(ChangeBatch {
@@ -535,22 +523,28 @@ mod tests {
             rates: rates.into_iter().collect(),
             calls: Mutex::new(Vec::new()),
         });
+        let metrics = Arc::new(Metrics::new());
         (
-            TransactionSyncExchangeRate::new(
-                inner,
-                Arc::clone(&source),
-                4,
-                Arc::new(Metrics::new()),
-            ),
+            TransactionSyncExchangeRate::new(inner, Arc::clone(&source), 4, Arc::clone(&metrics)),
             source,
+            metrics,
         )
     }
 
-    fn options(settlement: Option<Currency>) -> LoadingOptions<ConvertedBatchInfo<TestBatchInfo>> {
+    fn records_counted(metrics: &Metrics, outcome: &str) -> u64 {
+        metrics
+            .exchange_rate_records_total
+            .get_or_create(&OutcomeLabel {
+                outcome: outcome.to_string(),
+            })
+            .get()
+    }
+
+    fn options(settlement: Option<Currency>) -> LoadingOptions<TestBatchInfo> {
         LoadingOptions {
-            batch_info: ConvertedBatchInfo::try_from_start(After::Cursor("c1".into()), settlement)
-                .expect("batch info"),
+            batch_info: TestBatchInfo,
             end_timestamp: Utc::now(),
+            settlement_currency: settlement,
             processing_version: Default::default(),
             bank_identifier: None,
         }
@@ -616,6 +610,35 @@ mod tests {
         assert_eq!((s.amount.base, s.amount.atto), (42, 0));
         assert_eq!((s.rate.units, s.rate.atto), (1, 0));
         assert!(source.calls.lock().expect("lock").is_empty());
+    }
+
+    /// The record metric follows the plan: a foreign pair the service quotes
+    /// at exactly one was looked up and converted, and is counted as such; only
+    /// a record already in the settlement currency is `same_currency`.
+    #[tokio::test]
+    async fn a_foreign_rate_of_exactly_one_counts_as_converted() {
+        let (stage, source, metrics) = stage_with_metrics(
+            vec![
+                TransactionChange::Added(tx("t1", Currency::Euro, 100, true)),
+                TransactionChange::Added(tx("t2", Currency::UsDollar, 7, true)),
+            ],
+            vec![((Currency::Euro, Currency::UsDollar), Ok((1, 0)))],
+        );
+        let batch = stage
+            .load_changes(
+                "consent",
+                "account",
+                "token",
+                options(Some(Currency::UsDollar)),
+            )
+            .await
+            .expect("page");
+        let foreign = batch.changes[0].settlement.as_ref().expect("converted");
+        assert_eq!((foreign.rate.units, foreign.rate.atto), (1, 0));
+        assert_eq!(foreign.amount.currency, Currency::UsDollar);
+        assert_eq!(source.calls.lock().expect("lock").len(), 1);
+        assert_eq!(records_counted(&metrics, "converted"), 1);
+        assert_eq!(records_counted(&metrics, "same_currency"), 1);
     }
 
     #[tokio::test]
@@ -731,30 +754,5 @@ mod tests {
         );
         let s = batch.changes[2].settlement.as_ref().expect("converted");
         assert_eq!((s.amount.base, s.amount.atto), (2, 333_333_333_333_333_331));
-    }
-
-    #[tokio::test]
-    async fn the_settlement_currency_travels_with_the_batch_to_the_next_page() {
-        let inner = Arc::new(MockInner {
-            batch: Mutex::new(Some(ChangeBatch {
-                changes: vec![],
-                state: BatchLoadingState::HasMore(TestBatchInfo),
-            })),
-        });
-        let source = Arc::new(TableSource {
-            rates: HashMap::new(),
-            calls: Mutex::new(Vec::new()),
-        });
-        let stage = TransactionSyncExchangeRate::new(inner, source, 4, Arc::new(Metrics::new()));
-        let batch = stage
-            .load_changes("consent", "account", "token", options(Some(Currency::Euro)))
-            .await
-            .expect("empty page");
-        match batch.state {
-            BatchLoadingState::HasMore(next) => {
-                assert_eq!(next.settlement_currency, Some(Currency::Euro))
-            }
-            BatchLoadingState::Finished(_) => panic!("expected another page"),
-        }
     }
 }

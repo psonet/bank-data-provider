@@ -1,4 +1,5 @@
 pub mod category;
+pub mod endpoint;
 
 /// Decode hex that may carry a `0x`/`0X` prefix and surrounding whitespace.
 ///

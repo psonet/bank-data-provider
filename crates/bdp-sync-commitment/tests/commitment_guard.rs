@@ -29,9 +29,7 @@ use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_metrics::Metrics;
 use bdp_store::{CommitmentStoreKv, SyncHeadStoreKv};
 use bdp_sync_commitment::commitment::{CommitmentBatchInfo, TransactionSyncCommitment};
-use bdp_sync_commitment::{
-    CommitmentChange, CommitmentProof, CommitmentSupport, SyncCommitment, SyncCommitmentStore,
-};
+use bdp_sync_commitment::{CommitmentChange, CommitmentProof, CommitmentSupport, SyncCommitment};
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -168,6 +166,7 @@ async fn run_fresh(
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                settlement_currency: None,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
             },
@@ -207,6 +206,7 @@ async fn seed_store(store: Arc<TestStore>, seed_id: &str) {
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                settlement_currency: None,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
             },
@@ -244,6 +244,7 @@ async fn run_from_seed(
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                settlement_currency: None,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
             },
@@ -440,6 +441,7 @@ async fn test_commitment_metrics_batches_total_incremented() {
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                settlement_currency: None,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
             },
@@ -499,6 +501,7 @@ async fn test_commitment_metrics_tree_size_updated_after_added() {
             LoadingOptions {
                 batch_info,
                 end_timestamp: Utc::now(),
+                settlement_currency: None,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
             },
@@ -603,6 +606,7 @@ async fn test_proofs_open_the_batch_roots_across_pages() {
     let options = |bi| LoadingOptions {
         batch_info: bi,
         end_timestamp: Utc::now(),
+        settlement_currency: None,
         processing_version: ProcessingVersion::default(),
         bank_identifier: None,
     };
@@ -708,6 +712,7 @@ fn options() -> LoadingOptions<CommitmentBatchInfo<MockBatchInfo, VerkleSyncComm
     LoadingOptions {
         batch_info: CommitmentBatchInfo::try_from_after(After::StartDate(Utc::now())).unwrap(),
         end_timestamp: Utc::now(),
+        settlement_currency: None,
         processing_version: ProcessingVersion::default(),
         bank_identifier: None,
     }
@@ -904,6 +909,7 @@ async fn test_lease_is_renewed_between_pages_and_the_second_page_still_advances(
     let options_for_page2 = LoadingOptions {
         batch_info,
         end_timestamp: Utc::now(),
+        settlement_currency: None,
         processing_version: ProcessingVersion::default(),
         bank_identifier: None,
     };
@@ -1048,6 +1054,7 @@ async fn test_a_key_reported_on_two_pages_is_proved_once_with_the_last_content()
     let options = |bi| LoadingOptions {
         batch_info: bi,
         end_timestamp: Utc::now(),
+        settlement_currency: None,
         processing_version: ProcessingVersion::default(),
         bank_identifier: None,
     };

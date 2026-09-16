@@ -440,9 +440,9 @@ mod tests {
         let key = AttesterKey::from_seed([0x11; 32]).expect("a valid secp256k1 scalar");
         let attester = *key.address().as_bytes();
         let client = Arc::new(
-            bdp_fingerprint::FingerprintClient::new(&bdp_fingerprint::FingerprintConfig::new(
-                "127.0.0.1:9091",
-            ))
+            bdp_fingerprint::FingerprintClient::new(
+                &bdp_fingerprint::FingerprintConfig::new("127.0.0.1:9091").expect("valid endpoint"),
+            )
             .expect("plaintext needs no TLS setup"),
         );
         let sealer = FingerprintSealer::new(client, key, attester);
@@ -469,9 +469,9 @@ mod tests {
         let key = AttesterKey::from_seed([0x11; 32]).expect("a valid secp256k1 scalar");
         let attester = *key.address().as_bytes();
         let client = Arc::new(
-            bdp_fingerprint::FingerprintClient::new(&bdp_fingerprint::FingerprintConfig::new(
-                "127.0.0.1:9091",
-            ))
+            bdp_fingerprint::FingerprintClient::new(
+                &bdp_fingerprint::FingerprintConfig::new("127.0.0.1:9091").expect("valid endpoint"),
+            )
             .expect("plaintext needs no TLS setup"),
         );
         let shown = format!("{:?}", FingerprintSealer::new(client, key, attester));

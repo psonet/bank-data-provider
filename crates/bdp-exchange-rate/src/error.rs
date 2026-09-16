@@ -6,6 +6,7 @@
 //! carries on the wire when it should not.
 
 use thiserror::Error;
+use volo_grpc::Code;
 
 /// A failed rate lookup.
 #[derive(Debug, Error)]
@@ -61,8 +62,9 @@ pub enum ExchangeRateError {
         code: u16,
     },
 
-    /// The pair is known but the service holds no rate for the instant
-    /// (`ExchangeRateNotFoundError`, `NOT_FOUND`).
+    /// The service holds no rate for the pair at the instant: `NOT_FOUND`,
+    /// with the contract's `ExchangeRateNotFoundError` detail or without it.
+    /// The pair is the one this client asked for.
     #[error("exchange-rate service holds no {from}→{to} rate for the requested instant")]
     RateNotFound {
         /// ISO 4217 numeric code of the record's currency.
@@ -71,11 +73,24 @@ pub enum ExchangeRateError {
         to: u16,
     },
 
-    /// The service returned a gRPC status this client reads by code alone.
-    #[error("exchange-rate service returned {code}: {message}")]
+    /// The service rejected the request as malformed without saying which
+    /// part: a bare `INVALID_ARGUMENT`. Repeating it cannot help; the
+    /// pipeline treats it like a pair the service does not quote.
+    #[error("exchange-rate service refused the request: {message}")]
+    Refused {
+        /// The status message.
+        message: String,
+    },
+
+    /// A gRPC status this client reads by code alone, once the codes with a
+    /// domain meaning are taken out: the service is unavailable, overloaded,
+    /// slow, or broke. [`is_retryable`](Self::is_retryable) is the only
+    /// question the pipeline asks of it; the code itself stays here, as the
+    /// metric label and the word in the message.
+    #[error("exchange-rate service returned {}: {message}", status_label(*code))]
     Status {
-        /// The gRPC status code, as a stable label.
-        code: &'static str,
+        /// The gRPC status code.
+        code: Code,
         /// The status message.
         message: String,
     },
@@ -101,7 +116,8 @@ impl ExchangeRateError {
             Self::UnknownCurrency { .. } => "unknown_currency",
             Self::UnsupportedSettlementCurrency { .. } => "unsupported_settlement_currency",
             Self::RateNotFound { .. } => "rate_not_found",
-            Self::Status { code, .. } => code,
+            Self::Refused { .. } => "refused",
+            Self::Status { code, .. } => status_label(*code),
             Self::MalformedResponse { .. } => "malformed_response",
         }
     }
@@ -121,16 +137,16 @@ impl ExchangeRateError {
         match self {
             Self::Timeout { .. } => true,
             Self::Status { code, .. } => !matches!(
-                *code,
-                "invalid_argument"
-                    | "not_found"
-                    | "already_exists"
-                    | "permission_denied"
-                    | "failed_precondition"
-                    | "out_of_range"
-                    | "unimplemented"
-                    | "unauthenticated"
-                    | "internal"
+                code,
+                Code::InvalidArgument
+                    | Code::NotFound
+                    | Code::AlreadyExists
+                    | Code::PermissionDenied
+                    | Code::FailedPrecondition
+                    | Code::OutOfRange
+                    | Code::Unimplemented
+                    | Code::Unauthenticated
+                    | Code::Internal
             ),
             Self::TlsSettingsWithoutTls
             | Self::Tls { .. }
@@ -138,8 +154,33 @@ impl ExchangeRateError {
             | Self::UnknownCurrency { .. }
             | Self::UnsupportedSettlementCurrency { .. }
             | Self::RateNotFound { .. }
+            | Self::Refused { .. }
             | Self::MalformedResponse { .. } => false,
         }
+    }
+}
+
+/// A stable lowercase label for a gRPC status code: the metric dimension and
+/// the word in the error message.
+pub(crate) fn status_label(code: Code) -> &'static str {
+    match code {
+        Code::Ok => "ok",
+        Code::Cancelled => "cancelled",
+        Code::Unknown => "unknown",
+        Code::InvalidArgument => "invalid_argument",
+        Code::DeadlineExceeded => "deadline_exceeded",
+        Code::NotFound => "not_found",
+        Code::AlreadyExists => "already_exists",
+        Code::PermissionDenied => "permission_denied",
+        Code::ResourceExhausted => "resource_exhausted",
+        Code::FailedPrecondition => "failed_precondition",
+        Code::Aborted => "aborted",
+        Code::OutOfRange => "out_of_range",
+        Code::Unimplemented => "unimplemented",
+        Code::Internal => "internal",
+        Code::Unavailable => "unavailable",
+        Code::DataLoss => "data_loss",
+        Code::Unauthenticated => "unauthenticated",
     }
 }
 
@@ -151,10 +192,10 @@ mod tests {
     fn transport_trouble_is_retryable_and_refusals_are_not() {
         assert!(ExchangeRateError::Timeout { timeout_secs: 5 }.is_retryable());
         for code in [
-            "unavailable",
-            "resource_exhausted",
-            "deadline_exceeded",
-            "unknown",
+            Code::Unavailable,
+            Code::ResourceExhausted,
+            Code::DeadlineExceeded,
+            Code::Unknown,
         ] {
             assert!(
                 ExchangeRateError::Status {
@@ -162,17 +203,17 @@ mod tests {
                     message: String::new()
                 }
                 .is_retryable(),
-                "{code} should be retried"
+                "{code:?} should be retried"
             );
         }
-        for code in ["invalid_argument", "not_found", "internal"] {
+        for code in [Code::InvalidArgument, Code::NotFound, Code::Internal] {
             assert!(
                 !ExchangeRateError::Status {
                     code,
                     message: String::new()
                 }
                 .is_retryable(),
-                "{code} should not be retried"
+                "{code:?} should not be retried"
             );
         }
         assert!(!ExchangeRateError::RateNotFound { from: 978, to: 840 }.is_retryable());

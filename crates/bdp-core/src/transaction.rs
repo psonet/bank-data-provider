@@ -188,10 +188,7 @@ where
         let sync_start = Instant::now();
 
         let completion = spawn(async move {
-            // The settlement currency is per-sync state like the starting
-            // position, and travels the same way: in the batch info, down to
-            // the stage that converts (RFC-0017).
-            let mut batch_info = P::BatchInfo::try_from_start(after, settlement_currency)?;
+            let mut batch_info = P::BatchInfo::try_from_after(after)?;
             let mut total_count: usize = 0;
             let mut batch_number: u32 = 0;
 
@@ -206,6 +203,7 @@ where
                         LoadingOptions {
                             batch_info,
                             end_timestamp,
+                            settlement_currency,
                             processing_version,
                             bank_identifier: bank_identifier.clone(),
                         },
@@ -263,7 +261,7 @@ mod tests {
 
     use bdp_integration::bank_identifier::BankIdentifier;
     use bdp_integration::consent::{
-        ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult, ConsentStatus,
+        ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult,
     };
     use bdp_integration::error::DomainError;
     use bdp_integration::processing_version::ProcessingVersion;

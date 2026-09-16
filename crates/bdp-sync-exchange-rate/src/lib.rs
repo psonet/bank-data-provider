@@ -29,10 +29,10 @@
 //!
 //! A property of the request, not of the consent: the caller names it on
 //! every `ListTransactions`, the provider stores nothing about it, and it
-//! reaches this stage through the batch info
-//! ([`BatchInfo::try_from_start`](bdp_integration::BatchInfo::try_from_start))
-//! because that is where per-sync state travels. A request that names none
-//! gets every record back with [`NotConverted::NoSettlementCurrency`].
+//! reaches this stage in [`LoadingOptions`](bdp_integration::LoadingOptions)
+//! beside `end_timestamp` — a request constant every stage forwards, not
+//! batch state that changes between pages. A request that names none gets
+//! every record back with [`NotConverted::NoSettlementCurrency`].
 //!
 //! # The quote instant
 //!
@@ -58,6 +58,4 @@
 
 mod stage;
 
-pub use stage::{
-    ConvertedBatchInfo, ConvertedChange, NotConverted, Settlement, TransactionSyncExchangeRate,
-};
+pub use stage::{ConvertedChange, NotConverted, Settlement, TransactionSyncExchangeRate};

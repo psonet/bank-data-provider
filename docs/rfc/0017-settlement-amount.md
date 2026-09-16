@@ -469,8 +469,8 @@ each other.
 ### Stage 1 — The provider converts — *implemented*
 
 - `settlement_currency` on the request, carried to the converting stage
-  through `BatchInfo::try_from_start` (per-sync state travels in the batch
-  info, as the trait's contract says; the fingerprint stage forwards it);
+  in `LoadingOptions` beside `end_timestamp` (a request constant every
+  stage forwards unchanged, not batch state that changes between pages);
   the contract's IDL exported from its BSR module at build time, at a pinned
   commit, with the bindings generated in `bdp-exchange-rate` (the `ExchangeRateSource` trait, the
   gRPC adapter with status-plus-trailer decoding, the `exchange_rate`
@@ -480,9 +480,9 @@ each other.
   fails, permanent → a reason on the record); fields 9–11 on
   `TransactionChange` plus `ExchangeRate` and `SettlementAmountSkipReason`;
   `vectors/conversion.json` with fifteen half-up cases the crate's tests
-  pin; the mock provider hosts a stub rate service on its own listener so
-  its default configuration converts out of the box; every provider's
-  example and default configuration documents the section.
+  pin; the mock provider dials the service like any other upstream and
+  hosts nothing itself; every provider's example and default configuration
+  documents the section.
 - **Milestone**: met as far as this repository can show — the stage's tests
   cover the same-currency path, a foreign record quoted at its
   initialization instant, a request without a settlement currency, removals
