@@ -90,6 +90,12 @@ jobs:
           - bin: teller-server
             variant: dev
             tag_suffix: dev-teller-server
+          # The verifier CLI. Not a server: its own Dockerfile, no entrypoint
+          # script and no docker.conf.
+          - bin: cli
+            variant: nondev
+            tag_suffix: cli
+            dockerfile: Dockerfile.cli
     steps:
       - uses: actions/checkout@v6
         with:
@@ -108,6 +114,7 @@ jobs:
         with:
           bin: ${{ matrix.bin }}
           variant: ${{ matrix.variant }}
+          dockerfile: ${{ matrix.dockerfile || 'Dockerfile' }}
           registry: ${{ env.REGISTRY }}
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
@@ -163,14 +170,19 @@ jobs:
           # shellcheck disable=SC2046
           sha256sum $(jq -r '[.ovmf.path, .kernel.path, .initrd.path][]' "$profile")
 
-      - name: Build the CLI
-        run: cargo build --release -p cli
-
       - name: Download release binaries
         uses: actions/download-artifact@v4
         with:
           name: bins
           path: dist
+
+      # The same MUSL binary the image ships, not a second native build: the
+      # fragment records its digest, so the two must not be able to differ.
+      - name: Stage the CLI
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          install -m 0755 dist/nondev/cli target/release/cli
 
       - name: Measure the guest profiles
         env:
@@ -324,6 +336,7 @@ jobs:
             echo "docker pull ${IMAGE_REPO}:${version}-dev-plaid-server"
             echo "docker pull ${IMAGE_REPO}:${version}-dev-yapily-server"
             echo "docker pull ${IMAGE_REPO}:${version}-dev-teller-server"
+            echo "docker pull ${IMAGE_REPO}:${version}-cli"
             echo '```'
             echo
             echo "## Attestation registry"

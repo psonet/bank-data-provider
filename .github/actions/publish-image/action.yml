@@ -16,6 +16,10 @@ inputs:
       Newline-separated list of fully-qualified image tags to push. The caller
       owns the tag scheme (release vs. PR).
     required: true
+  dockerfile:
+    description: Dockerfile to build. The CLI image has no server entrypoint.
+    required: false
+    default: Dockerfile
   registry:
     description: Container registry hostname.
     required: false
@@ -60,7 +64,7 @@ runs:
       uses: docker/build-push-action@v6
       with:
         context: .
-        file: Dockerfile
+        file: ${{ inputs.dockerfile }}
         push: true
         platforms: linux/amd64
         build-args: |
