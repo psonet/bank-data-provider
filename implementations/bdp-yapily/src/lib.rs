@@ -97,7 +97,6 @@ pub(crate) fn api_to_domain(
 mod tests {
     use super::*;
 
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use crate::client::TransactionDirection;
@@ -387,6 +386,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -487,6 +487,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -512,6 +513,7 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -587,6 +589,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -612,6 +615,7 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -649,6 +653,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -749,6 +754,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -795,6 +801,7 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -864,6 +871,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: new_end,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -904,6 +912,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -957,6 +966,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1024,6 +1034,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1080,6 +1091,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1248,6 +1260,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1321,6 +1334,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1383,6 +1397,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1437,6 +1452,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1568,6 +1584,7 @@ mod tests {
                     LoadingOptions {
                         batch_info: current_batch_info,
                         end_timestamp,
+                        settlement_currency: None,
                         processing_version: ProcessingVersion::default(),
                         bank_identifier: None,
                     },
@@ -1660,6 +1677,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1686,6 +1704,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1712,6 +1731,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1802,6 +1822,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: new_end,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1829,6 +1850,7 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp: new_end,
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },

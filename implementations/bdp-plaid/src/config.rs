@@ -4,6 +4,7 @@
 //! a HOCON config file. Covers Plaid API credentials, gRPC server
 //! settings, consent store backend, and callback server address.
 
+use bdp_exchange_rate::ExchangeRateConfig;
 use bdp_fingerprint::FingerprintConfig;
 
 use bdp_grpc::config::GrpcServerConfig;
@@ -138,6 +139,13 @@ pub struct PlaidConfig {
     /// Required — there is no default endpoint, and no on/off switch. See
     /// `bdp_fingerprint::FingerprintConfig`.
     pub fingerprint: FingerprintConfig,
+
+    /// Exchange-rate service client configuration (RFC-0017).
+    ///
+    /// Required — there is no default endpoint, and no on/off switch: every
+    /// request that names a settlement currency converts through it. See
+    /// `bdp_exchange_rate::ExchangeRateConfig`.
+    pub exchange_rate: ExchangeRateConfig,
 
     /// Address for the HTTP callback server (consent redirect handler).
     ///
@@ -415,7 +423,8 @@ mod tests {
             store: StoreConfig::default(),
             commitment: CommitmentConfig::default(),
             tee: TeeConfig::default(),
-            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091").expect("valid endpoint"),
             callback_listen_address: "[::1]:8081".to_string(),
             callback_url: callback_url.to_string(),
             webhook_url: webhook_url.map(String::from),
@@ -489,7 +498,8 @@ mod tests {
             store: StoreConfig::default(),
             commitment: CommitmentConfig::default(),
             tee: TeeConfig::default(),
-            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091").expect("valid endpoint"),
             callback_listen_address: "[::1]:8081".to_string(),
             callback_url: "https://example.com/callback".to_string(),
             webhook_url: None,
@@ -691,10 +701,13 @@ mod tests {
     /// The one section `default.conf` refuses to supply, as a deployment's own
     /// file would.
     fn fingerprint_overlay() -> &'static str {
-        r#"plaid { fingerprint {
-            endpoint = "fingerprint.example:8443"
-            attester = "0x00112233445566778899aabbccddeeff00112233"
-        } }"#
+        r#"plaid {
+            fingerprint {
+                endpoint = "fingerprint.example:8443"
+                attester = "0x00112233445566778899aabbccddeeff00112233"
+            }
+            exchange_rate { endpoint = "rates.example:8443" }
+        }"#
     }
 
     /// The embedded `default.conf` names no fingerprint service, so it does not
@@ -721,6 +734,7 @@ mod tests {
                 secret = "test"
                 callback_url = "https://example.com/callback"
                 fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }}
+                exchange_rate {{ endpoint = "127.0.0.1:9091" }}
                 {plaid_body}
             }}"#,
         )

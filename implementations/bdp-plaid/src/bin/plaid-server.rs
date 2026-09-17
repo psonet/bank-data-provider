@@ -51,15 +51,19 @@ struct Cli {
     config: Vec<String>,
 }
 
-/// Namespace configuration for Path B providers.
+/// Namespace configuration.
 ///
-/// Path B providers do NOT use the `snapshots` namespace (no snapshot
-/// diffing). Only consent records, pending index, and sync state.
+/// Every namespace in `bdp_store::NAMESPACES`: the shared store wiring opens
+/// all of them for every provider, and on the SQL backend only a declared
+/// namespace has a table. Plaid's sync path writes no snapshots (it takes
+/// pre-computed changes, not pages to diff), but the consent eraser scans the
+/// namespace on every `DeleteConsent`, so it exists here and stays empty.
 fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
     vec![
         NamespaceConfig::new("consent_records"),
         NamespaceConfig::new("pending_index"),
         NamespaceConfig::new("provider_ref_index"),
+        NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
         NamespaceConfig::new("sync_heads"),
         NamespaceConfig::new("instances"),
@@ -154,6 +158,7 @@ async fn run_server<S>(
         },
         &config.tee,
         &config.fingerprint,
+        &config.exchange_rate,
         &config.commitment.srs,
         &stores.envelope,
         commitment,
@@ -362,4 +367,25 @@ async fn main() {
         },
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::store_namespaces;
+    use std::time::Duration;
+
+    /// The shared store wiring opens every namespace in `bdp_store::NAMESPACES`
+    /// for every provider, and on the SQL backend only a declared namespace
+    /// has a table — an omission here surfaces as a failed request, not a
+    /// failed start.
+    #[test]
+    fn declares_every_namespace_the_store_wiring_opens() {
+        let declared = store_namespaces(Duration::from_secs(60));
+        for required in bdp_store::NAMESPACES {
+            assert!(
+                declared.iter().any(|c| c.name == required),
+                "namespace {required:?} is opened by the store wiring but not declared here"
+            );
+        }
+    }
 }

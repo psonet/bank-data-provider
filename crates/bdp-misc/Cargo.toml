@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 hex = { workspace = true }
+# `endpoint::deserialize`, for `#[serde(deserialize_with)]` on config fields
+serde = { workspace = true }
 
 [lints]
 workspace = true

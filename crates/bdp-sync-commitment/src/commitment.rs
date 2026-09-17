@@ -467,6 +467,7 @@ where
     > {
         let start = Instant::now();
         let end_timestamp = options.end_timestamp;
+        let settlement_currency = options.settlement_currency;
         let processing_version = options.processing_version;
         let bank_identifier = options.bank_identifier;
         let mut commitment_info = options.batch_info;
@@ -513,6 +514,7 @@ where
                 LoadingOptions {
                     batch_info: commitment_info.inner,
                     end_timestamp,
+                    settlement_currency,
                     processing_version,
                     bank_identifier,
                 },

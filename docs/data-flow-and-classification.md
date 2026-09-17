@@ -182,6 +182,16 @@ transaction data is never persisted.
 | `is_consumption` | Metadata |
 | `is_mutable` | Metadata |
 
+Two derived values travel beside each change and are classified with the
+amount they derive from (RFC-0017): `settlement_amount` (the amount in the
+request's settlement currency) and `exchange_rate` (the rate it was
+converted at, and the instant). Both are computed in the pipeline and
+never persisted. What leaves the enclave to obtain them is the currency
+pair and the record's initialization instant — never the amount, the
+identifier or the account — so the exchange-rate service learns which
+pairs a deployment converts at which instants and nothing about whose
+records they were.
+
 ### 3.3 Transaction Changes
 
 Transaction changes are produced in one of two ways depending on the

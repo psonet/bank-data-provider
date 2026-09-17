@@ -12,6 +12,7 @@ use tracing::{info, warn};
 
 use bdp_integration::processing_version::ProcessingVersion;
 use bdp_integration::transaction::{After, TransactionChange};
+use bdp_integration::types::Currency;
 use bdp_integration::DomainError;
 use bdp_integration::{
     BatchInfo, BatchLoadingState, ConsentOperations, LoadingOptions, TransactionSyncIntegration,
@@ -98,8 +99,14 @@ where
         account_id: &str,
         after: After,
         end_timestamp: DateTime<Utc>,
+        settlement_currency: Option<Currency>,
     ) -> Result<SyncHandle<P::Change, P::Summary>, DomainError> {
-        info!(consent_id, account_id, "Loading transactions");
+        info!(
+            consent_id,
+            account_id,
+            settlement_currency = ?settlement_currency,
+            "Loading transactions"
+        );
 
         self.metrics.orchestrator_syncs_total.inc();
 
@@ -196,6 +203,7 @@ where
                         LoadingOptions {
                             batch_info,
                             end_timestamp,
+                            settlement_currency,
                             processing_version,
                             bank_identifier: bank_identifier.clone(),
                         },
@@ -253,7 +261,7 @@ mod tests {
 
     use bdp_integration::bank_identifier::BankIdentifier;
     use bdp_integration::consent::{
-        ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult, ConsentStatus,
+        ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult,
     };
     use bdp_integration::error::DomainError;
     use bdp_integration::processing_version::ProcessingVersion;
@@ -436,6 +444,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await
             .expect("load_transactions must succeed");
@@ -474,6 +483,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await
             .expect("load_transactions must succeed");
@@ -513,6 +523,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await;
 
@@ -552,6 +563,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await
             .expect("load_transactions must succeed");
@@ -595,6 +607,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await;
 

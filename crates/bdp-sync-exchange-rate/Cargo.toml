@@ -1,0 +1,31 @@
+[package]
+name = "bdp-sync-exchange-rate"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Workspace crates — domain, the rate source, observability, and the stages
+# this one sits between (the fingerprint stage's change type below it, the
+# prover's seams above it)
+bdp-integration.workspace = true
+bdp-exchange-rate.workspace = true
+bdp-metrics.workspace = true
+bdp-sync-commitment.workspace = true
+bdp-sync-fingerprint.workspace = true
+bdp-sync-prover.workspace = true
+
+# Bounded-concurrency rate lookups, in page order
+futures.workspace = true
+
+# Date/time — the instant a record is quoted at
+chrono.workspace = true
+
+# Observability
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

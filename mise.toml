@@ -9,6 +9,9 @@
 
 [tools]
 rust = "1.94"
+# Required to build: the gRPC bindings are generated from contracts the build
+# scripts export from the Buf Schema Registry (see crates/bdp-idl-build).
+buf = "1.63.0"
 
 [env]
 DATABASE_URL = "postgresql://bdp:bdp@localhost:5488/bdp"

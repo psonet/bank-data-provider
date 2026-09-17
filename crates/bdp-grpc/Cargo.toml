@@ -10,6 +10,8 @@ bdp-core.workspace = true
 bdp-sync-adapter.workspace = true
 bdp-sync-commitment.workspace = true
 bdp-sync-fingerprint.workspace = true
+bdp-sync-exchange-rate.workspace = true
+bdp-exchange-rate.workspace = true
 bdp-sync-prover.workspace = true
 
 # gRPC transport (Volo framework)
@@ -42,7 +44,8 @@ mockall.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
-# gRPC code generation
+# gRPC code generation; the API's buf dependency is exported from the BSR at build time
+bdp-idl-build.workspace = true
 volo-build.workspace = true
 
 [lints]

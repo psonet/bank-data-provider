@@ -127,6 +127,7 @@ where
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
         let start = Instant::now();
         let end_timestamp = options.end_timestamp;
+        let settlement_currency = options.settlement_currency;
         let processing_version = options.processing_version;
         let bank_identifier = options.bank_identifier;
         let mut tracked_info = options.batch_info;
@@ -150,6 +151,7 @@ where
                 LoadingOptions {
                     batch_info: tracked_info.inner,
                     end_timestamp,
+                    settlement_currency,
                     processing_version,
                     bank_identifier,
                 },
@@ -433,6 +435,7 @@ mod tests {
         LoadingOptions {
             batch_info: bi,
             end_timestamp: chrono::Utc::now(),
+            settlement_currency: None,
             processing_version: ProcessingVersion::default(),
             bank_identifier: None,
         }
@@ -710,6 +713,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: Utc::now(),
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -753,6 +757,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: Utc::now(),
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -820,6 +825,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: Utc::now(),
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },

@@ -559,6 +559,7 @@ mod tests {
         LoadingOptions {
             batch_info: TestBatchInfo,
             end_timestamp: Utc::now(),
+            settlement_currency: None,
             processing_version: ProcessingVersion::default(),
             bank_identifier: None,
         }

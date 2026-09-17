@@ -1,0 +1,226 @@
+{
+  "_comment": "Conformance vectors for settlement-amount conversion (RFC-0017): settlement = amount x rate, rounded HALF_UP to 18 decimals; both operands are 18-decimal fixed point (units + atto, atto in 10^-18). A consumer converting on its own must reproduce every 'expected' bit for bit; 'overflow' means the result's whole units exceed u64. Generated with Python Decimal at 80 digits.",
+  "rounding": "HALF_UP",
+  "scale": 18,
+  "cases": [
+    {
+      "name": "whole units, simple rate",
+      "amount": {
+        "units": 100,
+        "atto": 0
+      },
+      "rate": {
+        "units": 1,
+        "atto": 100000000000000000
+      },
+      "expected": {
+        "units": 110,
+        "atto": 0
+      }
+    },
+    {
+      "name": "fractional amount and rate",
+      "amount": {
+        "units": 12,
+        "atto": 340000000000000000
+      },
+      "rate": {
+        "units": 0,
+        "atto": 850000000000000000
+      },
+      "expected": {
+        "units": 10,
+        "atto": 489000000000000000
+      }
+    },
+    {
+      "name": "one unit at the smallest rate",
+      "amount": {
+        "units": 1,
+        "atto": 0
+      },
+      "rate": {
+        "units": 0,
+        "atto": 1
+      },
+      "expected": {
+        "units": 0,
+        "atto": 1
+      }
+    },
+    {
+      "name": "half-up rounds .5 atto upward",
+      "amount": {
+        "units": 0,
+        "atto": 3
+      },
+      "rate": {
+        "units": 0,
+        "atto": 500000000000000000
+      },
+      "expected": {
+        "units": 0,
+        "atto": 2
+      }
+    },
+    {
+      "name": "half-up rounds a single half atto upward",
+      "amount": {
+        "units": 0,
+        "atto": 1
+      },
+      "rate": {
+        "units": 0,
+        "atto": 500000000000000000
+      },
+      "expected": {
+        "units": 0,
+        "atto": 1
+      }
+    },
+    {
+      "name": "below half rounds down to nothing",
+      "amount": {
+        "units": 0,
+        "atto": 1
+      },
+      "rate": {
+        "units": 0,
+        "atto": 400000000000000000
+      },
+      "expected": {
+        "units": 0,
+        "atto": 0
+      }
+    },
+    {
+      "name": "carry across every atto digit",
+      "amount": {
+        "units": 999999,
+        "atto": 999999999999999999
+      },
+      "rate": {
+        "units": 1,
+        "atto": 999999999999999999
+      },
+      "expected": {
+        "units": 1999999,
+        "atto": 999999999998999998
+      }
+    },
+    {
+      "name": "zero amount",
+      "amount": {
+        "units": 0,
+        "atto": 0
+      },
+      "rate": {
+        "units": 1,
+        "atto": 230000000000000000
+      },
+      "expected": {
+        "units": 0,
+        "atto": 0
+      }
+    },
+    {
+      "name": "repeating fraction truncates at 18 places",
+      "amount": {
+        "units": 7,
+        "atto": 0
+      },
+      "rate": {
+        "units": 0,
+        "atto": 333333333333333333
+      },
+      "expected": {
+        "units": 2,
+        "atto": 333333333333333331
+      }
+    },
+    {
+      "name": "rate of exactly one is identity",
+      "amount": {
+        "units": 123456789,
+        "atto": 987654321000000000
+      },
+      "rate": {
+        "units": 1,
+        "atto": 0
+      },
+      "expected": {
+        "units": 123456789,
+        "atto": 987654321000000000
+      }
+    },
+    {
+      "name": "rate below one shrinks the amount",
+      "amount": {
+        "units": 250,
+        "atto": 0
+      },
+      "rate": {
+        "units": 0,
+        "atto": 4
+      },
+      "expected": {
+        "units": 0,
+        "atto": 1000
+      }
+    },
+    {
+      "name": "rate above one thousand",
+      "amount": {
+        "units": 3,
+        "atto": 500000000000000000
+      },
+      "rate": {
+        "units": 1234,
+        "atto": 567890123456789012
+      },
+      "expected": {
+        "units": 4320,
+        "atto": 987615432098761542
+      }
+    },
+    {
+      "name": "largest base that fits at rate one",
+      "amount": {
+        "units": 18446744073709551615,
+        "atto": 0
+      },
+      "rate": {
+        "units": 1,
+        "atto": 0
+      },
+      "expected": {
+        "units": 18446744073709551615,
+        "atto": 0
+      }
+    },
+    {
+      "name": "overflow past 64-bit units",
+      "amount": {
+        "units": 18446744073709551615,
+        "atto": 0
+      },
+      "rate": {
+        "units": 1,
+        "atto": 1
+      },
+      "expected": "overflow"
+    },
+    {
+      "name": "overflow from a huge rate",
+      "amount": {
+        "units": 1000000000000,
+        "atto": 0
+      },
+      "rate": {
+        "units": 100000000000,
+        "atto": 0
+      },
+      "expected": "overflow"
+    }
+  ]
+}

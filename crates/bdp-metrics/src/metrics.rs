@@ -143,6 +143,15 @@ pub struct Metrics {
     /// nothing branches on these.
     pub fingerprint_dedup_verdicts_total: Family<OutcomeLabel, Counter>,
 
+    // ── Exchange-Rate Stage ─────────────────────────────────────────────
+    /// Exchange-rate service call outcomes: `ok`, or the failure's label.
+    pub exchange_rate_calls_total: Family<OutcomeLabel, Counter>,
+    /// Per-call exchange-rate service time (seconds).
+    pub exchange_rate_call_duration_seconds: Histogram,
+    /// Per-record conversion outcomes: `converted`, `same_currency`, or why
+    /// the record carries no settlement amount (the wire's skip reasons).
+    pub exchange_rate_records_total: Family<OutcomeLabel, Counter>,
+
     // ── Orchestrator Stage ──────────────────────────────────────────────
     /// Total sync sessions initiated
     pub orchestrator_syncs_total: Counter,
@@ -329,6 +338,29 @@ impl Metrics {
             fingerprint_dedup_verdicts_total.clone(),
         );
 
+        // Exchange-rate stage
+        let exchange_rate_calls_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "exchange_rate_calls",
+            "Exchange-rate service call outcomes",
+            exchange_rate_calls_total.clone(),
+        );
+
+        let exchange_rate_call_duration_seconds =
+            Histogram::new(exponential_buckets(0.005, 2.0, 12));
+        registry.register(
+            "exchange_rate_call_duration_seconds",
+            "Per-call exchange-rate service time",
+            exchange_rate_call_duration_seconds.clone(),
+        );
+
+        let exchange_rate_records_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "exchange_rate_records",
+            "Per-record settlement-amount conversion outcomes",
+            exchange_rate_records_total.clone(),
+        );
+
         // Orchestrator stage
         let orchestrator_syncs_total = Counter::default();
         registry.register(
@@ -497,6 +529,9 @@ impl Metrics {
             fingerprint_records_total,
             fingerprint_call_duration_seconds,
             fingerprint_dedup_verdicts_total,
+            exchange_rate_calls_total,
+            exchange_rate_call_duration_seconds,
+            exchange_rate_records_total,
             orchestrator_syncs_total,
             orchestrator_transactions_total,
             orchestrator_auth_total,

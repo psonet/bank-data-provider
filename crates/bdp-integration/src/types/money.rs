@@ -19,7 +19,7 @@ pub use iso4217_static::{Currency, Error as CurrencyError};
 /// `atto` must always be in `[0, 10^18)`. All constructors and
 /// arithmetic operations enforce this. Direct field construction
 /// should maintain this invariant.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Money {
     pub currency: Currency,
     pub base: u64,

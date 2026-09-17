@@ -14,19 +14,20 @@ use pilota::Bytes;
 
 use crate::error;
 use crate::google::protobuf::Timestamp;
+use crate::net::pso::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::attestation::v1::{
     AttestationReport as ProtoAttestationReport,
     DeploymentRegistration as ProtoDeploymentRegistration, RuntimeManifest as ProtoRuntimeManifest,
     TcbComponent as ProtoTcbComponent, TeePlatform as ProtoTeePlatform,
 };
-use crate::net::pso::sra::provider::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
 use crate::net::pso::sra::provider::transaction::v1::{
     list_transactions_response_item, BatchSeal as ProtoBatchSeal, ChangeType as ProtoChangeType,
-    CommitmentProof as ProtoCommitmentProof, FingerprintSkipReason as ProtoFingerprintSkipReason,
-    ListTransactionsRequest, ListTransactionsResponseItem, SyncCommitment as ProtoSyncCommitment,
-    Transaction as ProtoTransaction, TransactionChange as ProtoTransactionChange,
-    TransactionStatus as ProtoTransactionStatus,
+    CommitmentProof as ProtoCommitmentProof, ExchangeRate as ProtoExchangeRate,
+    FingerprintSkipReason as ProtoFingerprintSkipReason, ListTransactionsRequest,
+    ListTransactionsResponseItem, SettlementAmountSkipReason as ProtoSettlementAmountSkipReason,
+    SyncCommitment as ProtoSyncCommitment, Transaction as ProtoTransaction,
+    TransactionChange as ProtoTransactionChange, TransactionStatus as ProtoTransactionStatus,
 };
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::instance::Quarantine;
@@ -34,13 +35,16 @@ use bdp_core::integration::transaction::{
     Transaction as DomainTransaction, TransactionChange as DomainTransactionChange,
     TransactionStatus as DomainTransactionStatus,
 };
+use bdp_core::integration::types::{Currency as DomainCurrency, Money as DomainMoney};
 use bdp_core::integration::TransactionSyncIntegration;
 use bdp_core::{consent::ConsentOperations, integration::transaction::After as DAfter};
+use bdp_exchange_rate::ExchangeRateSource;
 use bdp_sync_adapter::TransactionSyncOrchestrator;
 use bdp_sync_commitment::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment::{
     BatchCommitment, CommitmentChange, CommitmentSupport, SyncCommitment, SyncCommitmentState,
 };
+use bdp_sync_exchange_rate::{NotConverted, TransactionSyncExchangeRate};
 use bdp_sync_fingerprint::{NotFingerprinted, TransactionSyncFingerprinter};
 use bdp_sync_prover::{
     EnclaveOperations, TeePlatform, TransactionSyncProver, MANIFEST_SCHEMA_VERSION,
@@ -58,27 +62,32 @@ use volo_grpc::{BoxStream, Request, Response, Status};
 /// `Summary` type directly — no separate commitment reference or
 /// oneshot channel needed.
 /// The composed sync pipeline this service serves from, outermost stage first:
-/// prover over fingerprinter over commitment.
-type SyncPipeline<B, SS, T, HS, E> =
-    TransactionSyncProver<TransactionSyncFingerprinter<TransactionSyncCommitment<B, SS, T, HS>>, E>;
+/// prover over exchange-rate over fingerprinter over commitment (RFC-0017).
+type SyncPipeline<B, SS, T, HS, X, E> = TransactionSyncProver<
+    TransactionSyncExchangeRate<
+        TransactionSyncFingerprinter<TransactionSyncCommitment<B, SS, T, HS>>,
+        X,
+    >,
+    E,
+>;
 
-pub struct TransactionGrpcApi<C, B, SS, T, HS, E>
+pub struct TransactionGrpcApi<C, B, SS, T, HS, X, E>
 where
     T: SyncCommitment + SyncCommitmentState,
     E: EnclaveOperations,
 {
-    orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, E>>>,
+    orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, X, E>>>,
     /// RFC-0012: set by the instance heartbeat; syncs are refused while set.
     quarantine: Quarantine,
 }
 
-impl<C, B, SS, T, HS, E> TransactionGrpcApi<C, B, SS, T, HS, E>
+impl<C, B, SS, T, HS, X, E> TransactionGrpcApi<C, B, SS, T, HS, X, E>
 where
     T: SyncCommitment + SyncCommitmentState,
     E: EnclaveOperations,
 {
     pub fn new(
-        orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, E>>>,
+        orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, X, E>>>,
     ) -> Self {
         Self {
             orchestrator,
@@ -132,6 +141,38 @@ fn skip_reason_to_proto(reason: Option<NotFingerprinted>) -> ProtoFingerprintSki
     }
 }
 
+/// Convert the reason a record carries no settlement amount onto the wire.
+///
+/// `None` means the record has one, which is what UNSPECIFIED says here.
+fn settlement_skip_reason_to_proto(
+    reason: Option<NotConverted>,
+) -> ProtoSettlementAmountSkipReason {
+    use ProtoSettlementAmountSkipReason as P;
+    match reason {
+        None => P::SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED,
+        Some(NotConverted::NoRecord) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD,
+        Some(NotConverted::NoSettlementCurrency) => {
+            P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY
+        }
+        Some(NotConverted::NotConsumption) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION,
+        Some(NotConverted::NoQuoteInstant) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT,
+        Some(NotConverted::UnsupportedPair) => P::SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR,
+        Some(NotConverted::RateUnavailable) => P::SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE,
+        Some(NotConverted::ServiceError) => P::SETTLEMENT_AMOUNT_SKIP_REASON_SERVICE_ERROR,
+        Some(NotConverted::AmountOverflow) => P::SETTLEMENT_AMOUNT_SKIP_REASON_AMOUNT_OVERFLOW,
+    }
+}
+
+/// Convert a domain Money to a proto Money.
+fn money_to_proto(money: &DomainMoney) -> ProtoMoney {
+    ProtoMoney {
+        currency: ProtoCurrency::from(money.currency as u16 as i32),
+        units: money.base,
+        atto: money.atto,
+        _unknown_fields: Default::default(),
+    }
+}
+
 /// Convert a domain Transaction to a proto Transaction.
 fn domain_tx_to_proto(tx: &DomainTransaction) -> ProtoTransaction {
     let status = match tx.status {
@@ -149,12 +190,7 @@ fn domain_tx_to_proto(tx: &DomainTransaction) -> ProtoTransaction {
         }
     };
 
-    let amount = Some(ProtoMoney {
-        currency: ProtoCurrency::from(tx.amount.currency as u16 as i32),
-        units: tx.amount.base,
-        atto: tx.amount.atto,
-        _unknown_fields: Default::default(),
-    });
+    let amount = Some(money_to_proto(&tx.amount));
 
     let initialization_timestamp = tx.initiation_date.map(|dt| Timestamp {
         seconds: dt.timestamp(),
@@ -192,14 +228,15 @@ fn domain_platform_to_proto(platform: TeePlatform) -> ProtoTeePlatform {
     }
 }
 
-impl<C, B, SS, T, HS, E> crate::net::pso::sra::provider::transaction::v1::TransactionService
-    for TransactionGrpcApi<C, B, SS, T, HS, E>
+impl<C, B, SS, T, HS, X, E> crate::net::pso::sra::provider::transaction::v1::TransactionService
+    for TransactionGrpcApi<C, B, SS, T, HS, X, E>
 where
     C: ConsentOperations + 'static,
     B: TransactionSyncIntegration<Change = DomainTransactionChange> + 'static,
     SS: bdp_sync_commitment::SyncCommitmentStore<T::State> + 'static,
     HS: bdp_sync_commitment::SyncHeadStore + 'static,
     T: SyncCommitment + SyncCommitmentState + 'static,
+    X: ExchangeRateSource + 'static,
     E: EnclaveOperations + 'static,
     DomainTransactionChange: CommitmentSupport<T::F>,
     TransactionSyncCommitment<B, SS, T, HS>: TransactionSyncIntegration<
@@ -257,9 +294,30 @@ where
             },
         };
 
+        // RFC-0017: the currency the caller settles this consent in. Unset
+        // (UNSPECIFIED) is allowed and means "no settlement amounts"; a value
+        // that is not an ISO 4217 code is a request error.
+        let settlement_currency = match req.settlement_currency.inner() {
+            0 => None,
+            code => Some(
+                u16::try_from(code)
+                    .ok()
+                    .and_then(|code| DomainCurrency::from_u16(code).ok())
+                    .ok_or_else(|| {
+                        error::invalid_request("settlement_currency is not an ISO 4217 currency")
+                    })?,
+            ),
+        };
+
         let load = self
             .orchestrator
-            .load_transactions(consent_id, account_id, after, end_timestamp)
+            .load_transactions(
+                consent_id,
+                account_id,
+                after,
+                end_timestamp,
+                settlement_currency,
+            )
             .await
             .map_err(|e| {
                 warn!(consent_id, account_id, error = %e, "ListTransactions failed");
@@ -275,7 +333,8 @@ where
         tokio::spawn(async move {
             // Stream signed proved changes to the client.
             while let Some(signed_change) = change_rx.recv().await {
-                let fingerprinted = &signed_change.change;
+                let converted = &signed_change.change;
+                let fingerprinted = &converted.change;
                 let proved = &fingerprinted.change;
 
                 let (change_type, proto_tx) = match &proved.change {
@@ -324,6 +383,35 @@ where
                                 fingerprinted.fingerprint.err(),
                             ),
                             prev_value: proved.prev_value.clone().unwrap_or_default().into(),
+                            // RFC-0017: the amount in the request's settlement
+                            // currency and the rate it got there by, or why
+                            // the record has neither. Derived values beside
+                            // the change, like the fingerprint.
+                            settlement_amount: converted
+                                .settlement
+                                .as_ref()
+                                .ok()
+                                .map(|s| money_to_proto(&s.amount)),
+                            exchange_rate: converted.settlement.as_ref().ok().map(|s| {
+                                ProtoExchangeRate {
+                                    source: ProtoCurrency::from(s.source as u16 as i32),
+                                    rate: Some(ProtoMoney {
+                                        currency: ProtoCurrency::from(s.rate.quote as u16 as i32),
+                                        units: s.rate.units,
+                                        atto: s.rate.atto,
+                                        _unknown_fields: Default::default(),
+                                    }),
+                                    quoted_at: Some(Timestamp {
+                                        seconds: s.rate.quoted_at.timestamp(),
+                                        nanos: 0,
+                                        _unknown_fields: Default::default(),
+                                    }),
+                                    _unknown_fields: Default::default(),
+                                }
+                            }),
+                            settlement_amount_skip_reason: settlement_skip_reason_to_proto(
+                                converted.settlement.as_ref().err().copied(),
+                            ),
                             _unknown_fields: Default::default(),
                         },
                     )),

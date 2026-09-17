@@ -11,11 +11,13 @@
 
 use std::sync::Arc;
 
+use bdp_exchange_rate::{ExchangeRateConfig, GrpcExchangeRateSource};
 use bdp_fingerprint::{FingerprintClient, FingerprintConfig};
 use bdp_metrics::Metrics;
 use bdp_store::wiring::NS_CONSENT_RECORDS;
 use bdp_store::{EnvelopeRuntime, SealStrategy, StoreKek, STORE_EPOCH_WRAP_LABEL, STORE_KEK_LABEL};
 use bdp_sync_commitment_verkle::{install_srs_from_spec, SrsSpec};
+use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
 use bdp_sync_prover::manifest::{upstream_pins_from_pem, PinError};
 use bdp_sync_prover::{
@@ -115,13 +117,22 @@ pub struct ProviderManifest {
     pub upstream_pins: Vec<[u8; 32]>,
 }
 
+/// The pipeline [`boot_prover`] assembles: the prover over the exchange-rate
+/// stage over the fingerprint stage over the provider's commitment stage.
+pub type BootedProver<B> = TransactionSyncProver<
+    TransactionSyncExchangeRate<TransactionSyncFingerprinter<B>, GrpcExchangeRateSource>,
+    Box<dyn EnclaveOperations>,
+>;
+
 /// Boot the TEE and assemble the prover, the way every provider binary
-/// does it (RFC-0008/0009/0010/0014/0015).
+/// does it (RFC-0008/0009/0010/0014/0015/0017).
 ///
 /// In order: the fingerprint-service client and the fingerprinting stage
 /// over `inner` (the provider's commitment stage — `F` is derived, so it
 /// has no place in the commitment root and the prover signs straight
-/// through this stage), the KZG SRS the proofs are made under, installed
+/// through this stage), the exchange-rate client and the conversion stage
+/// over that (RFC-0017: the settlement amount is derived too, and the
+/// fingerprint does not depend on it), the KZG SRS the proofs are made under, installed
 /// process-wide before any commitment is computed and its digest bound
 /// into the runtime manifest, then [`boot_tee`] over that manifest and the
 /// prover it produces.
@@ -140,11 +151,12 @@ pub async fn boot_prover<B>(
     manifest: ProviderManifest,
     tee: &TeeConfig,
     fingerprint: &FingerprintConfig,
+    exchange_rate: &ExchangeRateConfig,
     srs: &SrsSpec,
     envelope: &EnvelopeRuntime,
     inner: Arc<B>,
     metrics: Arc<Metrics>,
-) -> Arc<TransactionSyncProver<TransactionSyncFingerprinter<B>, Box<dyn EnclaveOperations>>> {
+) -> Arc<BootedProver<B>> {
     let fingerprint_client = Arc::new(
         FingerprintClient::new(fingerprint)
             .expect("Failed to build fingerprint client from `fingerprint` config"),
@@ -161,6 +173,27 @@ pub async fn boot_prover<B>(
         Arc::clone(&fingerprint_client),
         fingerprint.attester,
         fingerprint.window(),
+        Arc::clone(&metrics),
+    ));
+
+    // RFC-0017: the settlement-amount stage over the fingerprint stage. The
+    // exchange-rate service is an upstream the enclave talks to; its
+    // endpoint and transport are logged at boot so an operator reading the
+    // log sees what the manifest does not yet disclose.
+    let rate_source = Arc::new(
+        GrpcExchangeRateSource::new(exchange_rate)
+            .expect("Failed to build exchange-rate client from `exchange_rate` config"),
+    );
+    info!(
+        endpoint = %exchange_rate.endpoint,
+        tls = exchange_rate.uses_tls(),
+        max_concurrent_calls = exchange_rate.max_concurrent_calls,
+        "Exchange-rate service configured (RFC-0017)",
+    );
+    let converter = Arc::new(TransactionSyncExchangeRate::new(
+        fingerprinter,
+        rate_source,
+        exchange_rate.max_concurrent_calls,
         Arc::clone(&metrics),
     ));
 
@@ -194,7 +227,7 @@ pub async fn boot_prover<B>(
     )
     .await
     .unwrap_or_else(|e| panic!("TEE boot failed: {e}"));
-    Arc::new(boot.prover(fingerprinter, metrics))
+    Arc::new(boot.prover(converter, metrics))
 }
 
 /// Boot the TEE for a provider binary.

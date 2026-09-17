@@ -24,6 +24,7 @@
 //! }
 //! ```
 
+use bdp_misc::endpoint::endpoint_host;
 use serde::{Deserialize, Deserializer};
 
 use crate::eligibility::{Window, DEFAULT_FUTURE_SKEW_SECS, MAX_SETTLEMENT_AGE_DAYS};
@@ -71,7 +72,7 @@ pub struct FingerprintConfig {
     ///
     /// A missing or unparseable port is rejected for a plainer reason: the
     /// value is dialled as-is, and a bare host names nothing to connect to.
-    #[serde(deserialize_with = "de_endpoint")]
+    #[serde(deserialize_with = "bdp_misc::endpoint::deserialize")]
     pub endpoint: String,
 
     /// Whether to connect over TLS.
@@ -187,61 +188,6 @@ pub struct TlsConfig {
     pub server_name: Option<String>,
 }
 
-/// The host of a `host:port` endpoint, or what is wrong with the endpoint.
-///
-/// The host comes back unbracketed, which is what a TLS server name wants; the
-/// endpoint itself keeps its brackets, which is what dialling an IPv6 address
-/// wants.
-fn endpoint_host(endpoint: &str) -> Result<&str, String> {
-    if endpoint.contains("://") {
-        return Err(format!(
-            "endpoint is an address, not a URL: expected host:port, got {endpoint:?} \
-             (transport security is decided by tls_enabled)"
-        ));
-    }
-
-    let Some((host, port)) = endpoint.rsplit_once(':') else {
-        return Err(format!(
-            "endpoint must be host:port, got {endpoint:?} with no port"
-        ));
-    };
-
-    let host = unbracket(host);
-    if host.is_empty() {
-        return Err(format!(
-            "endpoint must be host:port, got {endpoint:?} with no host"
-        ));
-    }
-
-    match port.parse::<u16>() {
-        Ok(0) | Err(_) => Err(format!(
-            "endpoint must be host:port, got {endpoint:?} whose port is not a port"
-        )),
-        Ok(_) => Ok(host),
-    }
-}
-
-/// An IPv6 literal without the brackets that make it dialable.
-fn unbracket(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host)
-}
-
-/// Accept `host:port`, and nothing else.
-///
-/// Checked here rather than at the first call because an endpoint that names
-/// no port is a deployment that never reaches the service at all: better to
-/// fail at startup, naming the key, than to fingerprint nothing until someone
-/// reads a log.
-fn de_endpoint<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    use serde::de::Error as _;
-
-    let endpoint = String::deserialize(deserializer)?;
-    endpoint_host(&endpoint).map_err(D::Error::custom)?;
-    Ok(endpoint)
-}
-
 /// Accept a 20-byte address as hex, with or without the `0x` prefix.
 ///
 /// Rejecting a malformed value here is the point: an attester that silently
@@ -282,12 +228,18 @@ impl FingerprintConfig {
     /// is fine for tests and wrong for a deployment — hence no `Default` impl
     /// and no serde default for the real field.
     ///
-    /// Unlike the config-file path this does not reject a malformed endpoint;
-    /// it is a test constructor, and a caller that hard-codes an address is in
-    /// a position to see it fail.
-    pub fn new(endpoint: impl Into<String>) -> Self {
-        Self {
-            endpoint: endpoint.into(),
+    /// The endpoint is checked the way the config-file path checks it, so
+    /// there is no way to hold a config this type would have refused to read.
+    ///
+    /// # Errors
+    ///
+    /// An endpoint that is not `host:port`, with the message the config-file
+    /// path would give.
+    pub fn new(endpoint: impl Into<String>) -> Result<Self, String> {
+        let endpoint = endpoint.into();
+        endpoint_host(&endpoint)?;
+        Ok(Self {
+            endpoint,
             tls_enabled: false,
             attester: [0u8; 20],
             timeout_secs: DEFAULT_TIMEOUT_SECS,
@@ -295,7 +247,7 @@ impl FingerprintConfig {
             future_skew_secs: DEFAULT_FUTURE_SKEW_SECS,
             tls: None,
             attester_key_file: None,
-        }
+        })
     }
 
     /// The host the endpoint names, unbracketed.
@@ -352,7 +304,7 @@ mod tests {
 
     #[test]
     fn a_new_config_sits_inside_the_safe_window() {
-        let cfg = FingerprintConfig::new("127.0.0.1:9090");
+        let cfg = FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint");
         assert!(!cfg.exceeds_safe_age_window());
         assert_eq!(cfg.window().max_age_days, MAX_SETTLEMENT_AGE_DAYS);
         assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
@@ -362,11 +314,15 @@ mod tests {
     fn the_host_is_the_endpoint_without_its_port() {
         // What the certificate is verified against, when nothing overrides it.
         assert_eq!(
-            FingerprintConfig::new("fs.internal:1234").host(),
+            FingerprintConfig::new("fs.internal:1234")
+                .expect("valid endpoint")
+                .host(),
             "fs.internal"
         );
         assert_eq!(
-            FingerprintConfig::new("[::1]:1234").host(),
+            FingerprintConfig::new("[::1]:1234")
+                .expect("valid endpoint")
+                .host(),
             "::1",
             "an IPv6 endpoint is dialled bracketed and verified unbracketed",
         );
@@ -376,7 +332,7 @@ mod tests {
     fn an_over_wide_age_window_is_detectable() {
         let cfg = FingerprintConfig {
             max_settlement_age_days: 27,
-            ..FingerprintConfig::new("h:1")
+            ..FingerprintConfig::new("h:1").expect("valid endpoint")
         };
         assert!(cfg.exceeds_safe_age_window());
     }
@@ -385,9 +341,19 @@ mod tests {
     fn a_tightened_age_window_is_not_flagged() {
         let cfg = FingerprintConfig {
             max_settlement_age_days: 14,
-            ..FingerprintConfig::new("h:1")
+            ..FingerprintConfig::new("h:1").expect("valid endpoint")
         };
         assert!(!cfg.exceeds_safe_age_window());
+    }
+
+    /// The constructor applies the config-file rule: there is no back door
+    /// to a config holding an endpoint the file would have been refused for.
+    #[test]
+    fn the_constructor_refuses_what_the_config_file_refuses() {
+        let err = FingerprintConfig::new("https://fs.example:8443").expect_err("a URL");
+        assert!(err.contains("not a URL"), "{err}");
+        assert!(FingerprintConfig::new("fs.example").is_err());
+        assert!(FingerprintConfig::new("fs.example:8443").is_ok());
     }
 
     #[test]

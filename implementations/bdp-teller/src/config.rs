@@ -5,6 +5,7 @@
 //! the hosted Teller Connect page, the webhook signing secret, gRPC/HTTP server
 //! settings, the consent/commitment stores, and the bank-id → institution map.
 
+use bdp_exchange_rate::ExchangeRateConfig;
 use bdp_fingerprint::FingerprintConfig;
 
 use base64::Engine;
@@ -118,6 +119,13 @@ pub struct TellerConfig {
     /// Required — there is no default endpoint, and no on/off switch. See
     /// `bdp_fingerprint::FingerprintConfig`.
     pub fingerprint: FingerprintConfig,
+
+    /// Exchange-rate service client configuration (RFC-0017).
+    ///
+    /// Required — there is no default endpoint, and no on/off switch: every
+    /// request that names a settlement currency converts through it. See
+    /// `bdp_exchange_rate::ExchangeRateConfig`.
+    pub exchange_rate: ExchangeRateConfig,
 
     /// Bind address for the HTTP server hosting the Teller Connect page,
     /// callback, and webhook endpoints. Defaults to `[::1]:8081`.
@@ -403,6 +411,7 @@ mod tests {
                 environment = "sandbox"
                 connect_base_url = "https://example.com"
                 fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
+                exchange_rate { endpoint = "127.0.0.1:9091" }
             }
         "#
     }
@@ -502,6 +511,7 @@ mod tests {
                 environment = "production"
                 connect_base_url = "https://example.com"
                 fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
+                exchange_rate { endpoint = "127.0.0.1:9091" }
             }
         "#;
         let root: ConfigRoot = HoconLoader::new()
@@ -525,6 +535,7 @@ mod tests {
                 webhook_signing_secret = "{webhook_secret}"
                 connect_base_url = "{connect_base_url}"
                 fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }}
+                exchange_rate {{ endpoint = "127.0.0.1:9091" }}
             }}
         "#
         )
@@ -561,6 +572,7 @@ mod tests {
                 connect_base_url = "https://x.example"
                 webhook_signing_secret = "whsec"
                 fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
+                exchange_rate { endpoint = "127.0.0.1:9091" }
             }
         "#;
         let cfg = resolve(hocon);
@@ -681,11 +693,14 @@ mod tests {
             .load_str(include_str!("../resources/default.conf"))
             .expect("default.conf is valid HOCON")
             .load_str(
-                r#"teller { fingerprint {
-                    endpoint = "fingerprint.example:8443"
-                    tls_enabled = true
-                    attester = "0x00112233445566778899aabbccddeeff00112233"
-                } }"#,
+                r#"teller {
+                    fingerprint {
+                        endpoint = "fingerprint.example:8443"
+                        tls_enabled = true
+                        attester = "0x00112233445566778899aabbccddeeff00112233"
+                    }
+                    exchange_rate { endpoint = "rates.example:8443" }
+                }"#,
             )
             .expect("the overlay is valid HOCON")
             .resolve()

@@ -3,6 +3,14 @@ modules:
   - path: crates/bdp-grpc/proto
     name: buf.build/psonet/pso-bank-data-provider
 
+# `buf dep update` records the resolved commit in buf.lock, and that commit is
+# what crates/bdp-grpc/build.rs exports from the registry for volo-build: the
+# lock is the one pin. Generated clients of this API resolve the dependency
+# themselves — see "Generated Clients" in the README.
+deps:
+  # Currency, Money and the error-detail options, pinned to a release label.
+  - buf.build/psonet/pso-protobuf-common:v0.1.0
+
 lint:
   use:
     - STANDARD
@@ -10,6 +18,16 @@ lint:
     # ListTransactionsResponseItem is a streaming wrapper, not a final
     # response — the buf default naming convention does not apply.
     - RPC_RESPONSE_STANDARD_NAME
+  ignore_only:
+    # The service files import the provider's errors.proto without referencing
+    # its messages as types: the typed details travel only in the
+    # grpc-status-details-bin trailer (each RPC names them by string in its
+    # method_errors option), and the import is what makes code generators emit
+    # them alongside the service.
+    IMPORT_USED:
+      - crates/bdp-grpc/proto/net/pso/sra/provider/account/v1/account_service.proto
+      - crates/bdp-grpc/proto/net/pso/sra/provider/consent/v1/consent_service.proto
+      - crates/bdp-grpc/proto/net/pso/sra/provider/transaction/v1/transaction_service.proto
 
 breaking:
   use:

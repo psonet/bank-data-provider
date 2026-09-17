@@ -23,6 +23,12 @@ runs:
         shared-key: host-check
         save-if: ${{ inputs.save-cache }}
 
+    # The Rust build generates gRPC bindings from contracts on the Buf Schema
+    # Registry: build scripts run `buf export`, so buf must be on PATH.
+    - uses: bufbuild/buf-action@v1
+      with:
+        setup_only: true
+
     - name: cargo fmt --check
       shell: bash
       run: cargo fmt --all -- --check

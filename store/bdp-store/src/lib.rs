@@ -34,6 +34,7 @@ pub use snapshot::SnapshotStoreKv;
 pub use sync_head::SyncHeadStoreKv;
 pub use wiring::{
     open_stores_and_run, redact_connection_string, wire_sealed_stores, RunWithStores, SealedStores,
+    NAMESPACES,
 };
 
 use bdp_integration::error::DomainError;

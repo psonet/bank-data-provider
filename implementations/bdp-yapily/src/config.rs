@@ -5,6 +5,7 @@
 //! settings, consent store backend, callback server address, and
 //! institution mappings.
 
+use bdp_exchange_rate::ExchangeRateConfig;
 use bdp_fingerprint::FingerprintConfig;
 
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
@@ -109,6 +110,13 @@ pub struct YapilyConfig {
     /// Required — there is no default endpoint, and no on/off switch. See
     /// `bdp_fingerprint::FingerprintConfig`.
     pub fingerprint: FingerprintConfig,
+
+    /// Exchange-rate service client configuration (RFC-0017).
+    ///
+    /// Required — there is no default endpoint, and no on/off switch: every
+    /// request that names a settlement currency converts through it. See
+    /// `bdp_exchange_rate::ExchangeRateConfig`.
+    pub exchange_rate: ExchangeRateConfig,
 
     /// Address for the HTTP callback server (consent redirect handler).
     ///
@@ -402,7 +410,8 @@ mod tests {
             commitment: CommitmentConfig::default(),
             consent: ConsentConfig::default(),
             tee: TeeConfig::default(),
-            fingerprint: FingerprintConfig::new("127.0.0.1:9090"),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091").expect("valid endpoint"),
             management: ManagementConfig::default(),
             callback_listen_address: default_callback_address(),
             callback_url: "https://example.com/callback".to_string(),
@@ -445,6 +454,7 @@ mod tests {
                         endpoint = "127.0.0.1:9090"
                         attester = "0x0000000000000000000000000000000000000000"
                     }}
+                    exchange_rate {{ endpoint = "127.0.0.1:9091" }}
                 }}"#
             );
             HoconLoader::new()
@@ -492,6 +502,7 @@ mod tests {
                     endpoint = "127.0.0.1:9090"
                     attester = "0x0000000000000000000000000000000000000000"
                 }
+                exchange_rate { endpoint = "127.0.0.1:9091" }
 
                 callback_listen_address = "0.0.0.0:8082"
 
@@ -542,6 +553,7 @@ mod tests {
                     endpoint = "127.0.0.1:9090"
                     attester = "0x0000000000000000000000000000000000000000"
                 }
+                exchange_rate { endpoint = "127.0.0.1:9091" }
 
                 accounts {
                     unsupported_types = ["LOAN", "SAVINGS"]
@@ -586,11 +598,14 @@ mod tests {
             .load_str(include_str!("../resources/default.conf"))
             .expect("default.conf is valid HOCON")
             .load_str(
-                r#"yapily { fingerprint {
-                    endpoint = "fingerprint.example:8443"
-                    tls_enabled = true
-                    attester = "0x00112233445566778899aabbccddeeff00112233"
-                } }"#,
+                r#"yapily {
+                    fingerprint {
+                        endpoint = "fingerprint.example:8443"
+                        tls_enabled = true
+                        attester = "0x00112233445566778899aabbccddeeff00112233"
+                    }
+                    exchange_rate { endpoint = "rates.example:8443" }
+                }"#,
             )
             .expect("the overlay is valid HOCON")
             .resolve()

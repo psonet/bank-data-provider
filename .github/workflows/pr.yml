@@ -19,6 +19,30 @@ env:
   IMAGE_REPO: ghcr.io/psonet/bank-data-provider
 
 jobs:
+  # The API module: `buf format` and `buf lint` gate; `buf breaking` against
+  # the base branch is reported but does not fail the PR, because this API
+  # takes breaking changes on a semver major (cog decides the version from
+  # `feat!:` commits) rather than by starting a new package version.
+  buf:
+    name: Buf format, lint, breaking
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+      - name: buf format
+        run: buf format -d --exit-code
+      - name: buf lint
+        run: buf lint
+      - name: buf breaking (informational)
+        continue-on-error: true
+        run: |
+          buf breaking --against ".git#branch=origin/${{ github.base_ref }}" \
+            || echo "::warning::buf breaking found wire or generated-code incompatibilities against ${{ github.base_ref }}; they must ship in a semver major."
+
   check:
     name: Format & lint
     runs-on: ubuntu-latest
