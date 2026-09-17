@@ -2,8 +2,8 @@ name: Build binaries
 description: >-
   Cross-compile server binaries statically linked against MUSL using
   cargo-zigbuild. Produces two variants: non-dev (default features) for all
-  four servers, and devmode for plaid, yapily, and teller. Outputs are placed
-  under dist/<variant>/<bin>.
+  four servers plus the verifier CLI, and devmode for plaid, yapily, and
+  teller. Outputs are placed under dist/<variant>/<bin>.
 
 inputs:
   cache-key:
@@ -77,10 +77,11 @@ runs:
           --bin plaid-server \
           --bin yapily-server \
           --bin mock-server \
-          --bin teller-server
+          --bin teller-server \
+          --bin cli
 
         mkdir -p dist/nondev
-        for bin in plaid-server yapily-server mock-server teller-server; do
+        for bin in plaid-server yapily-server mock-server teller-server cli; do
           strip "target/x86_64-unknown-linux-musl/release/${bin}"
           cp "target/x86_64-unknown-linux-musl/release/${bin}" "dist/nondev/${bin}"
         done
