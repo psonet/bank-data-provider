@@ -2,6 +2,349 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v3.0.0 - 2026-09-17
+#### Bug Fixes
+- (**store**) plaid declares the snapshots namespace the eraser scans; the SQL store refuses undeclared namespaces - (7a5061b) - Qooqoot
+- pass settlementCurrency via LoadingOptions instead of BatchInfo, and other small review fixes - (e06a748) - Qooqoot
+
+- - -
+
+## v3.0.0-rc.16.rates.4 - 2026-09-17
+#### Features
+- generate gRPC client using buf during publishing - (6e50a6e) - Qooqoot
+
+- - -
+
+## v3.0.0-rc.16.rates.2 - 2026-09-17
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>use common protobuf dependencies and remove exported proto files from this repo, building clients on-the-fly in build.rs - (11e6a3a) - Qooqoot
+
+- - -
+
+## v3.0.0-rc.16.rates - 2026-09-17
+#### Features
+- (**exchange-rate**) convert amounts to the settlement currency in the sync pipeline (RFC-0017) - (46b6ee8) - Qooqoot
+
+- - -
+
+## v3.0.0-rc.16 - 2026-09-17
+#### Features
+- (**release**) publish a public release registry of signed fragments - (b0cb3f5) - Eduard Ruzsa
+#### Bug Fixes
+- (**release**) the registry publisher fails closed on exit 2 unless the reason is another schema; retries the listing; documents the index and key retirement - (74cf9c8) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.15 - 2026-09-17
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**commitment**) disclose prev_value so MODIFIED and REMOVED previous-state proofs verify end to end (PL-411) - (9b06c87) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.14 - 2026-09-17
+#### Features
+- (**release**) publish the Kata kata-qemu-snp guest measurements in the signed release fragment (PL-410) - (e9f411e) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.13 - 2026-09-17
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**seal**) one seal per claim pool — a sync straddling an epoch boundary is sealed once per epoch (PL-408) - (8662e59) - Anton Velichko
+- (**seal**) the worldwide_day check is soft: sign through, warn, count prover_seal_day_mismatches_total{reason} - (f3f9b6e) - Anton Velichko
+- (**seal**) refuse a committee handle dated to a day the batch cannot belong to (PL-405) - (e567db6) - Anton Velichko
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**store**) seal every namespace; per-namespace strategy, daily epoch keys, erase by dropping the epoch - (84eb876) - Anton Velichko
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**store**) consent provider_data is tagged, self-describing CBOR (PL-403) - (b14fa1f) - Anton Velichko
+#### Documentation
+- (**seal**) reword a doc line clippy read as a list - (5ca6792) - Anton Velichko
+#### Refactoring
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**kv-store**) drop rewrite_if_version, the re-wrap sweep's only reason to exist - (83b4f57) - Anton Velichko
+- (**store**) one codec for the consent record — tagged CBOR end to end - (b4db7ec) - Anton Velichko
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**tee**) split the enclave profiles from the boot — bdp-tee-local, bdp-tee-snp, bdp-tee-boot - (e7343ef) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.12 - 2026-09-17
+#### Miscellaneous Chores
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>drop the paths that read data written by earlier builds - (7f23dd3) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.11 - 2026-09-17
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**manifest**) drop the reserved fs_committee field; runtime manifest schema 6 - (66b7447) - Anton Velichko
+- (**release**) publish launch measurements per guest size (xsmall … xxlarge) - (0b44ceb) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.10 - 2026-09-17
+#### Continuous Integration
+- free runner disk before the test job; drop a doc comment on a macro invocation - (87f9db6) - Anton Velichko
+- run the PR checks for pull requests into release branches - (48812ed) - Anton Velichko
+#### Refactoring
+- (**bins,config**) one store, commitment and consent config and one boot path for the four providers - (93f7e73) - Anton Velichko
+- (**providers**) one cursor, one retry loop and one CA pin for the HTTP providers - (bde48eb) - Anton Velichko
+#### Miscellaneous Chores
+- delete the BN254 KZG backend, single-implementation trait seams, dead RPC and MCC surface; share AttesterAddress and decode_hex0x - (54e9f11) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.9 - 2026-09-17
+#### Features
+- (**sync-fingerprint**) the stand-in fingerprint service certifies seals - (2c3529c) - Anton Velichko
+#### Bug Fixes
+- (**config**) accept --config more than once and layer the files - (d4b8ace) - Ivan Drygin
+- (**docker**) create the SEV-SNP device node before starting the server - (0586eab) - Ivan Drygin
+- (**mock**) keep pending records in a continuation window until they settle - (b9d8a49) - Anton Velichko
+- (**snp**) request the sealing key as MSG_KEY_REQ version 1 - (3d4d177) - Anton Velichko
+- (**tee**) act on the SEV-SNP e2e findings; quieter, truer logs - (8578800) - Anton Velichko
+#### Performance Improvements
+- (**commitment**) prove a batch in parallel; share KZG openings across proofs - (6b86af2) - Anton Velichko
+#### Documentation
+- the continuation window contract for mutable records (mock, Yapily, Teller) - (65a1604) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.8 - 2026-09-17
+#### Bug Fixes
+- (**snp**) take the KDS product and the certificate chain from sev - (7d4857d) - Anton Velichko
+- (**store**) re-wrap reads keys only and keeps every row's TTL deadline - (ed9c8fa) - Anton Velichko
+#### Performance Improvements
+- (**verkle,validator**) hash the SRS digest once, verify a CRL once, reuse hex - (dd24174) - Anton Velichko
+#### Documentation
+- (**fingerprint**) record the vendored IDL revision as fingerprint-service v0.13.0 - (bcdb8bb) - Anton Velichko
+#### Refactoring
+- (**bin**) one TEE boot and one store wiring for the four providers - (aeb7fb4) - Anton Velichko
+- (**seal**) one codec crate for the bytes the enclave and verifiers share - (c97e8b7) - Anton Velichko
+- (**snp,ra-tls**) reuse hex and x509, one KDS client, verify a peer once - (231b42f) - Anton Velichko
+#### Miscellaneous Chores
+- (**seal**) clear the clippy warnings in the seal and signing modules - (3c91eb9) - Anton Velichko
+- (**store**) derive Debug on the public store adapters - (4d6eafc) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.7 - 2026-09-17
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**seal**) bind the batch seal certificate to the batch contents - (5974666) - Anton Velichko
+#### Documentation
+- (**rfc-0015**) the v3 handle, the disclosed batch contents, the retry rule - (98ecba2) - Anton Velichko
+#### Build system
+- (**fingerprint**) re-vendor the service IDL at the v3 handle contract - (287396e) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.6 - 2026-09-17
+#### Features
+- (**fingerprint**) propose and recover a batch seal on the v2 client - (2b47a6d) - Anton Velichko
+- (**fingerprint**) vendor the seal contract from fingerprint-service-next PR #51 - (d8d44f1) - Anton Velichko
+- (**server**) seal batches when the deployment holds an attester key - (9b78e13) - Anton Velichko
+- (**sync-fingerprint**) propose batch seals with the attester key - (2e2f0c0) - Anton Velichko
+- (**sync-prover**) fold the claimed fingerprints into a batch seal - (d0905c8) - Anton Velichko
+#### Bug Fixes
+- (**bin**) handle the fallible attester seed on the server binaries - (25ad50c) - Anton Velichko
+#### Documentation
+- (**rfc-0015**) write down the seal proposal now that it is sent - (b2772fb) - Anton Velichko
+- retire the "the committee does not serve seals yet" wording - (3c5ef06) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.5 - 2026-09-17
+#### Features
+- (**attestation**) make the attester key the SRA's secp256k1 wallet key - (db6b2b0) - Anton Velichko
+#### Documentation
+- (**attestation**) describe the attester key as the SRA's wallet key - (115507e) - Anton Velichko
+#### Tests
+- (**seal**) pin the hash-to-curve vector shared with the fingerprint service - (d75c958) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.4 - 2026-09-17
+#### Features
+- (**fingerprint**) vendor the seal contract from fingerprint-service-next PR #49 - (9c0a8ae) - Anton Velichko
+- (**seal**) the committee's handle carries the key and tag it verifies under - (d811c07) - Anton Velichko
+- (**verifier**) check a seal under the committee key it discloses - (bf1be55) - Anton Velichko
+#### Documentation
+- (**config**) drop the fingerprint.committee block from the examples - (fd705db) - Anton Velichko
+- (**rfc-0015**) the handle message the service signs is v2; requests carry the attester signature - (92a1be5) - Anton Velichko
+- (**rfc-0015**) the committee is disclosed per seal, not configured - (ddb45d9) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.2 - 2026-09-17
+#### Tests
+- (**validator**) keep the key binding where the registration test uses it - (1660dd2) - Anton Velichko
+- (**validator**) silence the unused key in the registration test - (b31e7fa) - Anton Velichko
+#### Refactoring
+- (**validator**) drop the attester list from the verifier registry - (eac5983) - Anton Velichko
+- (**validator**) drop the verifier-side trusted-attester list - (53d0e08) - Anton Velichko
+#### Style
+- (**tee**) rustfmt - (2d9fd7e) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.1 - 2026-09-17
+#### Features
+- (**validator**) the attester list is an offline mirror of the L2 AttesterRegistry - (7487b3d) - Anton Velichko
+#### Bug Fixes
+- (**cli,ci**) close the fail-open corners in the new fail-closed rules - (65e81df) - Anton Velichko
+- (**commitment**) coalesce a Removed/Modified then Added into a Modified - (95edadc) - Anton Velichko
+- (**commitment-verkle**) keep presigned SRS URLs out of logs and errors - (b32e7ab) - Anton Velichko
+- (**consent**) erase a missing consent's leftovers and check the lease first - (ed34131) - Anton Velichko
+- (**store**) re-wrap every retiring epoch, defer instead of erasing - (47b5b1b) - Anton Velichko
+- (**store**) tolerate one lease of clock skew before stealing a lease - (7cf2d9e) - Anton Velichko
+- (**tee**) byte-wise hex parsing; say what peer_measurements discloses - (000b808) - Anton Velichko
+- (**validator**) committee keys must be G2 points, and committees match by pin - (203d724) - Anton Velichko
+#### Documentation
+- (**reviews**) round-3 review of the section PRs at v3.0.0-rc.0 - (3913166) - Anton Velichko
+- (**seal**) what the curve checks buy, and how a verifier matches a committee - (8426df5) - Anton Velichko
+- (**srs**) generator check, the bdp-srs-bin producer, verify's missing-SRS result - (963c6df) - Anton Velichko
+- (**store**) describe retirement as it now behaves - (04ac7bd) - Anton Velichko
+- (**store**) state that consent erasure is best-effort against a live sync - (af50508) - Anton Velichko
+- (**tee**) DeleteConsent on an absent record, the lease window, the retired-read log line - (80d1eb7) - Anton Velichko
+- (**tee**) correct the stuck-lease recovery, the clock bound and 8.2 - (13420eb) - Anton Velichko
+- (**validator**) state why a VLEK is refused, and what a masked id is - (f69fa55) - Anton Velichko
+- correct the paragraphs that describe the code before its fix - (2acc8ad) - Anton Velichko
+#### Tests
+- (**cli**) the seal summary as a pure function with a table test - (17b71bc) - Anton Velichko
+- (**commitment-verkle**) both G1 backends reject the same off-subgroup point - (4baf7f4) - Anton Velichko
+- (**tee**) hex_decode refuses non-ASCII input without panicking - (94c835d) - Anton Velichko
+- (**validator**) cover the hwID encodings a VCEK may not carry - (24ada02) - Anton Velichko
+- make the heartbeat and KDS body-cap tests able to fail - (c94cd36) - Anton Velichko
+#### Continuous Integration
+- (**rust**) compile the blst backend and the validator C ABI - (eda1ad9) - Anton Velichko
+#### Refactoring
+- (**cli**) make --after parsing and the continuity verdict testable - (57f80d2) - Anton Velichko
+- (**commitment-verkle**) install_embedded_dev_srs stops re-parsing the dev SRS - (0c6a6fe) - Anton Velichko
+- (**prover**) SealError::Config for boot-time committee refusals - (9c0de20) - Anton Velichko
+- (**validator**) drop the unused `summarise_snp_report` - (8fdeaa6) - Anton Velichko
+#### Style
+- (**cli**) borrow the flag slices in the policy tests - (27a5f8e) - Anton Velichko
+- (**tee**) rustfmt - (75dec94) - Anton Velichko
+
+- - -
+
+## v3.0.0-rc.0 - 2026-09-17
+#### Features
+- (**cli**) tee measure — precompute the SEV-SNP launch measurement of a guest image - (03949ac) - Anton Velichko
+- (**commitment**) RFC-0012 stage 2 — sync head, per-account lease, commitment sequence - (2e1dc88) - Anton Velichko
+- (**commitment**) RFC-0010 stage 1 — Verkle SRS from a pinned trusted source, disclosed in the manifest - (700f291) - Anton Velichko
+- (**consent**) RFC-0014 stage 2 — cascading erasure and consent retention - (2f2b140) - Anton Velichko
+- (**fingerprint**) integrate fingerprinting into sync pipeline - (e1b9c98) - Qooqoot
+- (**release**) RFC-0013 stage 3 — publish the reference profile's launch measurements per release - (608a6ea) - Anton Velichko
+- (**seal**) RFC-0015 stage 2 — the enclave side: committee handle verification, pinned committee, seal source - (7789862) - Anton Velichko
+- (**seal**) RFC-0015 stage 1 — the aligned BatchSeal, settle_sig under tag 0x12, verification - (4473daf) - Anton Velichko
+- (**snp**) RFC-0013 stage 1 — fetch the VCEK chain from AMD's KDS when the host provisions none - (cbf369d) - Anton Velichko
+- (**store**) RFC-0014 stage 1 — epoch keys, rotation with in-place re-wrap, epoch retirement - (2fd980b) - Anton Velichko
+- (**store**) RFC-0012 stage 3 — instance heartbeat and quarantine; operations guide - (412d052) - Anton Velichko
+- (**store**) RFC-0012 stage 1 — versioned compare-and-swap in the KV layer - (6b0f5d1) - Anton Velichko
+- (**store**) RFC-0010 stage 2 — seal consent records under an enclave-derived key - (e59ccd6) - Anton Velichko
+- (**tee**) chain and chip revocation, pinned local signing keys (RFC-0016 stage 3) - (d821353) - Anton Velichko
+- (**tee**) sign release registry fragments with the devlab key (RFC-0016 stage 2) - (0fda2cc) - Anton Velichko
+- (**tee**) disclose jurisdiction and upstream CA pins in the runtime manifest (RFC-0016 stage 1) - (ce9267b) - Anton Velichko
+- (**tee**) key distribution over RA-TLS and the cache -> peers -> genesis boot order - (d8a5b3d) - Anton Velichko
+- (**tee**) RA-TLS between enclave instances - (5aa97ff) - Anton Velichko
+- (**tee**) sealed identity cache for the SEV-SNP enclave key - (7ef82d3) - Anton Velichko
+- (**tee**) attester certification of the enclave key (deployment registration) - (cf2a1ad) - Anton Velichko
+- (**tee**) AMD SEV-SNP enclave profile and verifier policy engine - (dd1f140) - Anton Velichko
+- (**tee**) attested runtime manifest bound into the boot identity - (0614a5b) - Anton Velichko
+- (**tee**) abstract attestation contract, one IDENTITY report per boot, session-bound signatures - (f5fcbc5) - Anton Velichko
+- (**tee**) share TeeConfig and refuse the all-zero sealing key at startup - (c09f519) - Anton Velichko
+- (**validator**) RFC-0013 stage 2 — the verifier registry document and cli --registry - (375e018) - Anton Velichko
+- (**verkle**) RFC-0011 stage 2 — verifiers require absence proofs on ADDED changes; docs - (bd79d3d) - Anton Velichko
+- (**verkle**) RFC-0011 stage 1 — variable-depth stem tree, absence proofs, state v2 - (88bb97f) - Anton Velichko
+- (**volo-grpc**) add `volo-grpc` gRPC framework to third-party dependencies - (f10be93) - Qooqoot
+#### Bug Fixes
+- (**cli**) name a malformed upstream pin and wipe the release seed - (0d078df) - Anton Velichko
+- (**cli**) a seal nobody could check does not earn the tick - (46ab78a) - Anton Velichko
+- (**commitment**) coalesce a sync's changes by key before proving - (4445fc6) - Anton Velichko
+- (**commitment**) require standard generators and an explicit SRS install - (97ee2bb) - Anton Velichko
+- (**commitment**) prove every change against the sync's two roots - (660d522) - Anton Velichko
+- (**release**) the reference OVMF lives under /usr/share/ovmf, not /usr/share/OVMF - (fc818de) - Anton Velichko
+- (**seal**) make the manifest committee pin verifiable (RFC-0015) - (525c324) - Anton Velichko
+- (**seal**) validate the handle DST and refuse a foreign attester - (330f679) - Anton Velichko
+- (**seal**) the enclave certifies only what was verified (F5) - (a81a346) - Anton Velichko
+- (**snp**) the prover checks at boot what it promised to check (F3) - (9e4a9db) - Anton Velichko
+- (**store**) load the attester seed through one zeroizing path - (e8a0ea2) - Anton Velichko
+- (**store**) re-wrap before retiring an epoch, and never brick the ledger - (2d919fc) - Anton Velichko
+- (**store**) pending retention from the last update; retired reads as absent; erasure honours leases - (42734f0) - Anton Velichko
+- (**store**) --after fails closed without a commitment; stale far-future leases - (d46b75b) - Anton Velichko
+- (**store**) validate the retention policy at startup - (d2e8af8) - Anton Velichko
+- (**store**) continuity and rotation behave under real operations (F4) - (5356c57) - Anton Velichko
+- (**tee**) harden the KDS client and name what it cannot serve; measure guest features - (13c7ce3) - Anton Velichko
+- (**tee**) hygiene, CI and documentation drift from the stack review (F6) - (7e1c87c) - Anton Velichko
+- (**tee**) close the three code blockers of the stack review - (279b00a) - Anton Velichko
+- (**validator**) refuse a CRL with a critical extension we do not implement - (3357fed) - Anton Velichko
+- (**validator**) accept only revocation lists in crl_ders - (fde4198) - Anton Velichko
+- (**validator**) take the chip id from the VCEK hwID, refuse masked ids - (a211c24) - Anton Velichko
+- (**validator**) verify a host-provisioned certificate chain at boot - (c562382) - Anton Velichko
+- (**validator**) fail closed on unchecked fragments and withdrawn measurements - (28a59c1) - Anton Velichko
+- (**validator**) C exports behind the ffi feature (from stack/1) - (45e3b1f) - Anton Velichko
+- (**validator**) C exports behind the ffi feature (from stack/1) - (b3df0d4) - Anton Velichko
+- (**validator**) put the C exports behind an `ffi` feature - (6bdd1db) - Anton Velichko
+- (**validator**) C exports behind the ffi feature (from stack/1) - (4e8ae0b) - Anton Velichko
+- (**validator**) C exports behind the ffi feature (from stack/1) - (9605d0b) - Anton Velichko
+- (**validator**) C exports behind the ffi feature (from stack/1) - (9f57b69) - Anton Velichko
+- (**validator**) C exports behind the ffi feature (from stack/1) - (792733b) - Anton Velichko
+- (**validator**) C exports behind the ffi feature (from stack/1) - (cc8760c) - Anton Velichko
+- (**validator**) the verifier fails closed (F2) - (6f2ea42) - Anton Velichko
+#### Documentation
+- (**commitment**) SRS generator check, ceremony digest, dedupe rule, envelope scope - (fc32240) - Anton Velichko
+- (**reviews**) second review of the section PRs #111–#118 - (3dad2a6) - Anton Velichko
+- (**runbooks**) improve troubleshooting steps for provider errors and consent issues - (c256adf) - Qooqoot
+- (**seal**) put the prover's rustdoc back on the prover - (59f8018) - Anton Velichko
+- (**seal**) modified records, the proposal gap, and key retirement - (69e811c) - Anton Velichko
+- (**seal**) the seal id is not a secret - (fd582d7) - Anton Velichko
+- (**seal**) RFC-0015 stage 3 — the sealing plan revised, the attester key model, operations guide - (118bfed) - Anton Velichko
+- (**tee**) correct the operations guide behind the F1–F6 fixes - (79a0872) - Anton Velichko
+- (**tee**) pin provenance, CA rotation, masked chip ids and VLEK - (168fb7b) - Anton Velichko
+- (**tee**) the validator's C FFI is built with --features ffi - (f5b7403) - Anton Velichko
+- (**tee**) describe RFC-0016 across the guides, design and earlier RFCs - (173f27f) - Anton Velichko
+- (**tee**) section 2 reflects RFC-0009 join and RFC-0012 serialization - (e899f1e) - Anton Velichko
+- (**tee**) bring the operations-facing docs in line with RFC-0010 to RFC-0012 - (dd5a9c3) - Anton Velichko
+- (**tee**) explain where SEV-SNP measurements come from and how to obtain them - (586d249) - Anton Velichko
+- (**tee**) bring the operations guide in line with RFC-0009 - (3800450) - Anton Velichko
+- (**tee**) operations guide for enclave lifecycle, registration, verification and storage - (94e3864) - Anton Velichko
+- (**tee**) add TEE state-integrity design and RFC-0008 staged plan - (d552b6a) - Anton Velichko
+- bring the operations-facing docs in line with RFC-0014 - (abd8b6e) - Anton Velichko
+#### Tests
+- (**cli**) cover write_secret_file 0600 mode and create_new refusal - (41e5d25) - Anton Velichko
+- (**commitment-verkle**) cover proof depth bound and corrupted v2 migration commitments - (069c613) - Anton Velichko
+- (**grpc**) cover HealthRegistry::with_quarantine service-scoped NOT_SERVING - (74648e7) - Anton Velichko
+- (**kv-store**) add list_keys_with_prefix contract test and prefix_upper_bound units - (3bab85f) - Anton Velichko
+- (**ra-tls**) cover local_attestation_keys and crls wiring in verify_peer_certificate - (63dfe0b) - Anton Velichko
+- (**store**) cover versioned::deserialize magic collision and cross-type mismatch - (414dc19) - Anton Velichko
+- (**store**) cover ConsentStoreKv::delete pending-index cleanup - (44f80b7) - Anton Velichko
+- (**store**) cover heartbeat StoreRolledBack and transient-error retry without quarantine - (a281166) - Anton Velichko
+- (**store**) cover SyncHeadStoreKv::renew expiry bump and takeover conflict - (b35990a) - Anton Velichko
+- (**sync-commitment**) cover lease renewal across a two-page batch - (1e2a4e0) - Anton Velichko
+- (**sync-prover**) cover IdentityRequest JSON round trip - (f2658db) - Anton Velichko
+- (**tee**) verify a genuine AMD Milan report against AMD's real roots - (7d6e5ca) - Anton Velichko
+- (**teller**) pinning the upstream CA keeps hostname verification - (2891ee0) - Anton Velichko
+- (**validator**) read chip-id rejections through one helper - (be52300) - Anton Velichko
+#### Build system
+- (**cli**) record tempfile dev-dependency in Cargo.lock - (9b53702) - Anton Velichko
+- (**deps**) replace vendored volo-grpc with git patch on fork branch - (5b02c57) - Anton Velichko
+#### Continuous Integration
+- (**release**) sign the registry fragment under the release environment - (bb75081) - Anton Velichko
+- run the PR checks for stacked pull requests (from #119) - (4bf4d52) - Anton Velichko
+- run the PR checks for stacked pull requests (from #119) - (2b64e0f) - Anton Velichko
+- run the PR checks for stacked pull requests (from #119) - (2cb16bc) - Anton Velichko
+- run the PR checks for stacked pull requests (from #119) - (55be55b) - Anton Velichko
+- run the PR checks for stacked pull requests (from #119) - (d6ba958) - Anton Velichko
+- run the PR checks for stacked pull requests - (06242e3) - Anton Velichko
+- run the PR checks for stacked pull requests (from #119) - (3ed1999) - Anton Velichko
+- run the PR checks for stacked pull requests (from #119) - (9e3edb5) - Anton Velichko
+- also run the PR checks for stack/** targets - (f5bb780) - Anton Velichko
+- run the PR checks for stacked pull requests - (2f9a00f) - Anton Velichko
+#### Refactoring
+- (**grpc**) carry each fact once in SyncCommitment - (eb42fcd) - Anton Velichko
+- (**validator**) drop the no-CRL verify_snp_attestation wrapper - (d044f9f) - Anton Velichko
+#### Style
+- (**cli**) use contains() for the accepted-measurement check - (413c3af) - Anton Velichko
+- (**commitment**) rustfmt - (c6399d9) - Anton Velichko
+- (**snp**) build the XChaCha nonce from an array instead of the deprecated from_slice - (abc6b68) - Anton Velichko
+
+- - -
+
 ## v2.2.0 - 2026-08-21
 #### Features
 - add gRPC health service implementation for all providers - (bae53ab) - Qooqoot
