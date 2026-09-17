@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
 
-use bdp_kv_store::{KvError, KvStore, NamespaceConfig};
+use bdp_kv_store::{CasOutcome, KvError, KvStore, NamespaceConfig, Versioned};
 
 // ── InMemoryBackend ────────────────────────────────────────────────────
 
@@ -57,9 +57,12 @@ impl InMemoryBackend {
 /// A single namespace within the in-memory backend.
 ///
 /// Cheap to clone (wraps `Arc`).
+/// A stored value: bytes, write time, version.
+type Entry = (Vec<u8>, Instant, u64);
+
 #[derive(Clone)]
 pub struct InMemoryNamespace {
-    data: Arc<RwLock<HashMap<Vec<u8>, (Vec<u8>, Instant)>>>,
+    data: Arc<RwLock<HashMap<Vec<u8>, Entry>>>,
     ttl: Option<Duration>,
 }
 
@@ -77,7 +80,7 @@ impl KvStore for InMemoryNamespace {
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
         let data = self.data.read().await;
         match data.get(key) {
-            Some((value, stored_at)) => {
+            Some((value, stored_at, _)) => {
                 if self.is_expired(*stored_at) {
                     Ok(None)
                 } else {
@@ -90,11 +93,15 @@ impl KvStore for InMemoryNamespace {
 
     async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), KvError> {
         let mut data = self.data.write().await;
-        data.insert(key.to_vec(), (value.to_vec(), Instant::now()));
+        let version = match data.get(key) {
+            Some((_, stored_at, v)) if !self.is_expired(*stored_at) => v + 1,
+            _ => 1,
+        };
+        data.insert(key.to_vec(), (value.to_vec(), Instant::now(), version));
 
         // Evict expired entries on write (amortized cleanup).
         if self.ttl.is_some() {
-            data.retain(|_, (_, stored_at)| !self.is_expired(*stored_at));
+            data.retain(|_, (_, stored_at, _)| !self.is_expired(*stored_at));
         }
 
         Ok(())
@@ -110,10 +117,52 @@ impl KvStore for InMemoryNamespace {
         let data = self.data.read().await;
         let entries = data
             .iter()
-            .filter(|(_, (_, stored_at))| !self.is_expired(*stored_at))
-            .map(|(k, (v, _))| (k.clone(), v.clone()))
+            .filter(|(_, (_, stored_at, _))| !self.is_expired(*stored_at))
+            .map(|(k, (v, _, _))| (k.clone(), v.clone()))
             .collect();
         Ok(entries)
+    }
+
+    async fn list_keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, KvError> {
+        let data = self.data.read().await;
+        Ok(data
+            .iter()
+            .filter(|(k, (_, stored_at, _))| k.starts_with(prefix) && !self.is_expired(*stored_at))
+            .map(|(k, _)| k.clone())
+            .collect())
+    }
+
+    async fn get_versioned(&self, key: &[u8]) -> Result<Option<Versioned>, KvError> {
+        let data = self.data.read().await;
+        Ok(match data.get(key) {
+            Some((value, stored_at, version)) if !self.is_expired(*stored_at) => Some(Versioned {
+                value: value.clone(),
+                version: *version,
+            }),
+            _ => None,
+        })
+    }
+
+    async fn put_if_version(
+        &self,
+        key: &[u8],
+        expected: Option<u64>,
+        value: &[u8],
+    ) -> Result<CasOutcome, KvError> {
+        let mut data = self.data.write().await;
+        let current = match data.get(key) {
+            Some((v, stored_at, version)) if !self.is_expired(*stored_at) => Some(Versioned {
+                value: v.clone(),
+                version: *version,
+            }),
+            _ => None,
+        };
+        if current.as_ref().map(|c| c.version) != expected {
+            return Ok(CasOutcome::Conflict { current });
+        }
+        let version = expected.map_or(1, |v| v + 1);
+        data.insert(key.to_vec(), (value.to_vec(), Instant::now(), version));
+        Ok(CasOutcome::Stored { version })
     }
 }
 
@@ -168,9 +217,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cas_contract() {
+        let b = make_backend(None);
+        test_utils::test_cas_insert_only_when_absent(&b.namespace("test")).await;
+        let b = make_backend(None);
+        test_utils::test_cas_update_requires_current_version(&b.namespace("test")).await;
+        let b = make_backend(None);
+        test_utils::test_plain_put_bumps_version(&b.namespace("test")).await;
+    }
+
+    #[tokio::test]
+    async fn test_cas_treats_expired_as_absent() {
+        let b = InMemoryBackend::open(&[
+            NamespaceConfig::new("ttl").with_ttl(std::time::Duration::from_millis(20))
+        ]);
+        let ns = b.namespace("ttl");
+        assert_eq!(
+            ns.put_if_version(b"k", None, b"v1").await.unwrap(),
+            CasOutcome::Stored { version: 1 }
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(ns.get_versioned(b"k").await.unwrap(), None);
+        assert_eq!(
+            ns.put_if_version(b"k", Some(1), b"v2").await.unwrap(),
+            CasOutcome::Conflict { current: None }
+        );
+        assert_eq!(
+            ns.put_if_version(b"k", None, b"v2").await.unwrap(),
+            CasOutcome::Stored { version: 1 }
+        );
+    }
+
+    #[tokio::test]
     async fn test_list_all_empty() {
         let b = make_backend(None);
         test_utils::test_list_all_empty(&b.namespace("test")).await;
+    }
+
+    #[tokio::test]
+    async fn test_list_keys_with_prefix() {
+        // A one-second TTL: the shared contract test sleeps past it to
+        // assert expired rows are excluded.
+        let b = InMemoryBackend::open(&[
+            NamespaceConfig::new("prefix").with_ttl(Duration::from_secs(1))
+        ]);
+        test_utils::test_list_keys_with_prefix(&b.namespace("prefix")).await;
     }
 
     #[tokio::test]

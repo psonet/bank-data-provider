@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package net.pso.transaction_fingerprinting.common.v1;
+
+// Typed gRPC error details for the fingerprint service. Each is packed as a
+// `google.protobuf.Any` into the `grpc-status-details-bin` trailer alongside the
+// `Status` code/message (mirrors the Bank Data Provider's error-detail convention),
+// so a client can branch on the concrete error type, not just the numeric code.
+//
+// Mapping (domain error → gRPC code → detail) is owned by `crate::error`:
+//   InvalidArgumentError       INVALID_ARGUMENT
+//   KeyUnavailableError        FAILED_PRECONDITION
+//   CommitteeUnavailableError  UNAVAILABLE
+//   ComputationAbortedError    ABORTED
+//   DedupNotConfiguredError    FAILED_PRECONDITION
+//   DedupOverloadedError       RESOURCE_EXHAUSTED
+//   DedupRejectedError         ABORTED
+//   AttesterRejectedError      PERMISSION_DENIED
+//   InternalError              INTERNAL
+
+// Malformed / unfingerprintable request input.
+message InvalidArgumentError {
+  string message = 1;
+}
+
+// The transaction's key epoch has no served key — not yet born, or destroyed past
+// the retention window `W`.
+message KeyUnavailableError {
+  uint32 epoch = 1;
+  string message = 2;
+}
+
+// The threshold committee could not be reached, or too few nodes responded.
+message CommitteeUnavailableError {
+  string message = 1;
+}
+
+// The fingerprint computation could not complete (a non-transport OPRF failure).
+message ComputationAbortedError {
+  string message = 1;
+}
+
+// Dedup/seal is not configured on this node (a compute-only deployment).
+message DedupNotConfiguredError {
+  string message = 1;
+}
+
+// The node is overloaded (consensus mempool at capacity); retry later.
+message DedupOverloadedError {
+  string message = 1;
+}
+
+// A claim or seal was rejected or could not be finalized by consensus.
+message DedupRejectedError {
+  string message = 1;
+}
+
+// The request was not authenticated as a trusted attester: its `attester_sig` did not
+// recover a signer (malformed, high-s, bad recovery byte), recovered an address other
+// than the one the request declared in `attester`, or recovered an address the service
+// does not hold as an active attester.
+//
+// `reason` names WHICH of those it was, in service terms, and carries no key material and
+// no secret: the address is public (L2 lists it) and the signature travelled on the wire.
+// It is deliberately specific — an operator debugging a rejected seal otherwise cannot
+// tell a wrong key from an unregistered organisation from an encoder bug.
+message AttesterRejectedError {
+  string reason = 1;
+}
+
+// An unexpected internal failure.
+message InternalError {
+  string message = 1;
+}

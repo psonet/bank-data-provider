@@ -604,6 +604,7 @@ mod tests {
                         start_date: None,
                     },
                     end_timestamp: Utc::now(),
+                    settlement_currency: None,
                     processing_version: ProcessingVersion::current(),
                     bank_identifier: Some(BankIdentifier::new(
                         BankIdentifierScheme::Aba,

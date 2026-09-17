@@ -1,0 +1,1081 @@
+//! The fingerprint-service client.
+//!
+//! One call per page: the service evaluates a whole batch in a single committee
+//! round, so per-record calls would multiply the expensive part.
+//!
+//! # What this client does not do
+//!
+//! It does **not** blind the records it sends. The service's front door takes raw
+//! record data because it also enforces the deployment's accepted identifier
+//! schemes and owns canonicalization; handing it blinded points would move both
+//! into the party whose output is being checked.
+//!
+//! It also cannot verify that an evaluation was performed correctly — the response
+//! carries the fingerprint and nothing to check it against. That verification
+//! happens inside the service today and is not exportable.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use pilota::pb::well_known_types::any::Any;
+use pilota::pb::{Message, PbMessage};
+use pilota::Bytes;
+use tracing::debug;
+use volo::net::tls::{ClientTlsConfig, TlsConnector};
+
+use crate::config::{FingerprintConfig, TlsConfig};
+use crate::eligibility::{self, Ineligible, Window};
+use crate::error::FingerprintError;
+use crate::net::pso::transaction_fingerprinting::common::v1::{
+    AttesterRejectedError, DedupRejectedError,
+};
+use crate::net::pso::transaction_fingerprinting::common::v1::{Currency, Money};
+use crate::net::pso::transaction_fingerprinting::fingerprint::v2::{
+    compute_batch_fingerprint_request::Item, ComputeBatchFingerprintRequest, DedupStatus,
+    Direction, FingerprintServiceClient, FingerprintServiceClientBuilder, GetSealedBatchRequest,
+    SealBatchRequest, TransactionFingerprintData,
+};
+
+/// A record's fingerprint: the 32-byte field element the service returned.
+///
+/// Carried and compared as opaque bytes — it is already the canonical big-endian
+/// encoding that downstream consumers expect as a record identifier, so it is never
+/// re-encoded here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RecordFingerprint {
+    bytes: [u8; 32],
+    /// The claim pool the service recorded the fingerprint in: the key epoch
+    /// its settlement date selected. A batch is sealed once per pool
+    /// (RFC-0015), so this is what the tally groups by.
+    fs_epoch: u32,
+}
+
+impl RecordFingerprint {
+    /// A fingerprint the service recorded in the `fs_epoch` pool.
+    pub fn new(bytes: [u8; 32], fs_epoch: u32) -> Self {
+        Self { bytes, fs_epoch }
+    }
+
+    /// The raw 32 bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+
+    /// Consume into the raw 32 bytes.
+    pub fn into_bytes(self) -> [u8; 32] {
+        self.bytes
+    }
+
+    /// The claim pool the service recorded this fingerprint in.
+    pub fn fs_epoch(&self) -> u32 {
+        self.fs_epoch
+    }
+}
+
+/// Why a record cannot be sent to the service.
+///
+/// Both reasons are *filters*, not failures: the caller drops the record and
+/// sends the rest of the page. Sending one anyway would cost every record on
+/// that page its fingerprint, which is why neither condition is reachable —
+/// see [`FingerprintRequestItem::new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsendable {
+    /// Outside the settlement window the service serves.
+    Ineligible(Ineligible),
+    /// The currency is not an ISO-4217 code the service's enum knows. It is part
+    /// of the fingerprint preimage, so it can be neither defaulted nor dropped:
+    /// an unrecognised code would silently fork the fingerprint.
+    UnsupportedCurrency {
+        /// The numeric code that was not recognised.
+        code: i32,
+    },
+}
+
+impl Unsendable {
+    /// A short stable label, for metric dimensions and log fields.
+    pub fn label(&self) -> &'static str {
+        match self {
+            // The window reasons keep their own labels, so `too_old` (permanent)
+            // stays distinguishable from `not_settled` (resolves on its own).
+            Self::Ineligible(reason) => reason.label(),
+            Self::UnsupportedCurrency { .. } => "unsupported_currency",
+        }
+    }
+}
+
+/// One record to fingerprint.
+///
+/// # An unsendable item cannot exist
+///
+/// The service rejects a claim batch **whole** when any record in it names an
+/// epoch outside the served window, so one stale record costs an entire page
+/// its fingerprints. The fields are therefore private and
+/// [`new`](Self::new) is the only way to obtain one: it applies the window and
+/// currency checks, so by the time a caller holds an item, the reasons a page
+/// could be refused for its contents are already ruled out.
+///
+/// That is why nothing re-checks these conditions later. A boundary assertion
+/// in [`compute_batch`](FingerprintClient::compute_batch) could only fail a
+/// page the service would likely have accepted — its true window is wider than
+/// the conservative one applied here — which is the loss the checks exist to
+/// prevent.
+///
+/// The mapping from a provider record to these fields is the part that must
+/// match every other producer byte for byte, so it stays in the pipeline stage
+/// where it can be tested against that contract.
+#[derive(Debug, Clone)]
+pub struct FingerprintRequestItem {
+    /// Correlates the response back to the record. The provider's transaction id.
+    item_id: String,
+    /// Scheme-prefixed bank identifier, forwarded verbatim — the service owns
+    /// scheme validation and rejects anything outside its configured set.
+    bank_identifier: String,
+    /// Validated at construction, never a raw code: `From<i32>` would accept an
+    /// unknown one and put it on the wire.
+    currency: Currency,
+    /// Whole currency units.
+    base: u64,
+    /// Fractional atto (10^-18) units.
+    atto: u64,
+    /// Settlement instant as Unix seconds, at full precision — never the
+    /// initiation instant, or cross-provider deduplication forks.
+    settlement_secs: u64,
+}
+
+impl FingerprintRequestItem {
+    /// Build an item for one record, or say why the record cannot be sent.
+    ///
+    /// `now` is passed in rather than read here so a whole page is judged
+    /// against a single instant: the settlement window is time-dependent, and a
+    /// page evaluated across a day boundary would otherwise apply two different
+    /// cut-offs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        item_id: impl Into<String>,
+        bank_identifier: impl Into<String>,
+        currency_iso_numeric: i32,
+        base: u64,
+        atto: u64,
+        settlement: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+        window: Window,
+    ) -> Result<Self, Unsendable> {
+        let currency = Currency::try_from_i32(currency_iso_numeric).ok_or(
+            Unsendable::UnsupportedCurrency {
+                code: currency_iso_numeric,
+            },
+        )?;
+
+        // Yields the settlement instant in the form the wire wants.
+        let settlement_secs =
+            eligibility::check(settlement, now, window).map_err(Unsendable::Ineligible)?;
+
+        Ok(Self {
+            item_id: item_id.into(),
+            bank_identifier: bank_identifier.into(),
+            currency,
+            base,
+            atto,
+            settlement_secs,
+        })
+    }
+
+    /// The provider's transaction id, which correlates the response back.
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+}
+
+/// One record's outcome.
+#[derive(Debug, Clone, Copy)]
+pub struct FingerprintOutcome {
+    /// The fingerprint.
+    pub fingerprint: RecordFingerprint,
+    /// The service's first/duplicate verdict for this record.
+    ///
+    /// **Log and measure only.** The deduplication plane is not yet authoritative,
+    /// and this client is not the only party claiming fingerprints; branching on
+    /// this value would act on a verdict that is still being validated against
+    /// on-chain ground truth.
+    pub dedup: DedupVerdict,
+}
+
+/// The service's deduplication verdict, narrowed to the cases it documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedupVerdict {
+    /// Deduplication did not run.
+    NotRun,
+    /// First claim of this fingerprint in this epoch — recorded.
+    First,
+    /// Already claimed under a different batch context.
+    Duplicate,
+    /// Re-claimed under the same context, i.e. a retry.
+    Idempotent,
+    /// A status this client does not know. Forward-compatibility: the service may
+    /// add verdicts, and an unrecognised one must not be mistaken for `NotRun`.
+    Unknown(i32),
+}
+
+impl DedupVerdict {
+    fn from_wire(status: DedupStatus) -> Self {
+        match status {
+            DedupStatus::DEDUP_STATUS_UNSPECIFIED => Self::NotRun,
+            DedupStatus::DEDUP_STATUS_FIRST => Self::First,
+            DedupStatus::DEDUP_STATUS_DUPLICATE => Self::Duplicate,
+            DedupStatus::DEDUP_STATUS_IDEMPOTENT => Self::Idempotent,
+            other => Self::Unknown(other.inner()),
+        }
+    }
+
+    /// Whether this verdict means the record entered *this* batch's claim pool.
+    ///
+    /// Only these records are the batch's own: they are what the seal's `count`
+    /// and `f_fold` range over, and therefore what a settled total may include.
+    /// A [`Duplicate`](Self::Duplicate) belongs to another SRA's batch, and a
+    /// verdict of [`NotRun`](Self::NotRun) or one this client does not know
+    /// cannot be assumed to have been recorded at all.
+    pub fn is_claimed(&self) -> bool {
+        matches!(self, Self::First | Self::Idempotent)
+    }
+
+    /// A short stable label, for metric dimensions.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::First => "first",
+            Self::Duplicate => "duplicate",
+            Self::Idempotent => "idempotent",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// Length of a recoverable secp256k1 attester signature: `r(32) ‖ s(32) ‖ v(1)`.
+pub const ATTESTER_SIG_LEN: usize = 65;
+
+/// Length of an attester's Ethereum address.
+pub const ATTESTER_ADDRESS_LEN: usize = 20;
+
+/// A seal the caller proposes for one batch (RFC-0015).
+///
+/// Every field is the caller's own statement about a batch it claimed, and all
+/// but `attester` are covered by `attester_sig`, so nothing here can be
+/// altered in flight without the service recovering another signer and
+/// refusing the seal. The signature is produced where the attester key is —
+/// this client holds none — which is why the proposal arrives already signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealProposal {
+    /// The batch cursor being sealed.
+    pub ctx: [u8; 32],
+    /// The claim pool being sealed: a cursor whose records settled in two
+    /// epochs is sealed once per pool, and the request names which.
+    pub fs_epoch: u32,
+    /// This batch's seal id. Derived from the cursor and the account's
+    /// commitment sequence, so a re-run of a failed sync proposes the same
+    /// one and the service answers it idempotently.
+    pub seal_id: [u8; 32],
+    /// Distinct fingerprints the batch won under `ctx`.
+    pub count: u64,
+    /// The fold of those fingerprints, which the service recomputes from its
+    /// own finalized claims.
+    pub f_fold: [u8; 32],
+    /// The Ethereum address of the attester the request claims to be.
+    pub attester: [u8; ATTESTER_ADDRESS_LEN],
+    /// The attester's recoverable signature over the request's canonical
+    /// bytes.
+    pub attester_sig: [u8; ATTESTER_SIG_LEN],
+}
+
+/// What the service returns about a sealed batch: the committee's certificate,
+/// plus the height the seal applied at.
+///
+/// The certificate travels with the key and the tag it verifies under, because
+/// the caller pins no committee. Nothing here is checked by this client: the
+/// bytes are handed on to the enclave, which verifies the handle under exactly
+/// these two values and discloses both with the seal it signs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealAnswer {
+    /// The finalized height the seal was applied at.
+    pub applied_height: u64,
+    /// The committee **signing epoch** that produced `handle_sig`: the epoch
+    /// of the key the certificate is verified under, as it stood when the
+    /// batch was certified. It is not the epoch of the claim pool the batch
+    /// accumulated in, and a caller must not read it as one.
+    pub fs_epoch: u32,
+    /// The settlement day the committee dates the batch to.
+    pub worldwide_day: u64,
+    /// The committee's threshold public key: BLS12-381 G2, compressed.
+    pub group_key: Vec<u8>,
+    /// The RFC 9380 hash-to-curve tag `handle_sig` verifies under.
+    pub dst: String,
+    /// The committee's threshold signature over the handle message:
+    /// BLS12-381 G1, compressed. **Empty means not yet certified** — the batch
+    /// is sealed, but the committee could not sign for its epoch — which is an
+    /// answer, not an error. It is not a final answer either: the batch stays
+    /// sealed, and a later recovery read
+    /// ([`get_sealed_batch`](FingerprintClient::get_sealed_batch)) may return
+    /// a certificate for it. The sync that proposed it completes without one.
+    pub handle_sig: Vec<u8>,
+}
+
+/// A client of the fingerprint service's v2 surface.
+#[derive(Clone)]
+pub struct FingerprintClient {
+    inner: FingerprintServiceClient,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for FingerprintClient {
+    // The generated client is not `Debug`; the timeout is the only state worth showing.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FingerprintClient")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FingerprintClient {
+    /// Build a client for the configured endpoint.
+    ///
+    /// Constructs the client only; nothing is resolved or connected here, so a
+    /// service that is down — or a name that does not resolve — at startup does
+    /// not prevent the process from starting. Both surface per call, where a
+    /// retryable failure fails the sync request so the caller can retry it.
+    ///
+    /// # Why the endpoint is the service name
+    ///
+    /// `host:port` is passed as volo's *service name* and no address is set:
+    /// volo's default client discover is a DNS resolver keyed on exactly that
+    /// value. Setting an address instead would take precedence over discovery
+    /// and require the endpoint to already be an IP — which the service, being
+    /// addressed by domain name, is not.
+    ///
+    /// # Why the endpoint also ends up as the `:authority`
+    ///
+    /// Released volo-grpc derives the HTTP/2 `:authority` from the *resolved*
+    /// peer address, so a service fronted by a host-routed gateway is asked for
+    /// `10.42.3.17:8443` and the gateway, matching on virtual host, has no route
+    /// by that name. It cannot be corrected with a `host` header — HTTP/2 takes
+    /// `:authority` solely from the request URI. The patched volo-grpc pinned in
+    /// the workspace `[patch.crates-io]` sends the TLS server name (plus the
+    /// dialled port unless it is 443) when TLS is on, and the service name — this
+    /// `host:port` — otherwise; an endpoint that is already an `ip:port` is
+    /// unaffected.
+    ///
+    /// # Errors
+    ///
+    /// Only a TLS configuration that cannot be honoured: a CA file that is
+    /// missing, unreadable or not a certificate, or `tls` settings supplied
+    /// without `tls_enabled`. Both are deployment faults worth failing at
+    /// startup for — the alternatives are a provider that starts and cannot
+    /// reach the service at all, and one that reads as secured while speaking
+    /// plaintext.
+    pub fn new(config: &FingerprintConfig) -> Result<Self, FingerprintError> {
+        let endpoint = &config.endpoint;
+        let mut builder = FingerprintServiceClientBuilder::new(endpoint);
+
+        if !config.uses_tls() && config.tls.is_some() {
+            return Err(FingerprintError::TlsSettingsWithoutTls);
+        }
+
+        if config.uses_tls() {
+            let server_name = config
+                .tls_server_name()
+                .expect("a TLS connection always yields a server name")
+                .to_string();
+            let connector = tls_connector(config.tls.as_ref())?;
+            builder = builder.tls_config(ClientTlsConfig::new(server_name.clone(), connector));
+            debug!(endpoint = %endpoint, %server_name, "fingerprint client will use TLS");
+        }
+
+        debug!(endpoint = %endpoint, timeout_secs = config.timeout_secs, "fingerprint client built");
+
+        Ok(Self {
+            inner: builder.build(),
+            timeout: Duration::from_secs(config.timeout_secs),
+        })
+    }
+
+    /// Fingerprint one page of records under a batch context.
+    ///
+    /// `ctx` is the 32-byte batch cursor every record on this page is claimed
+    /// under. It spans the whole batch, not this page: a batch is every record in
+    /// the requested window, which pages many times, and all of those pages share
+    /// one context.
+    ///
+    /// # Errors
+    ///
+    /// Nothing here checks whether an item may be sent: the service rejects a
+    /// claim batch whole on epoch grounds, and
+    /// [`FingerprintRequestItem::new`] is what makes such an item impossible to
+    /// hold in the first place.
+    ///
+    /// Every error means the page has no fingerprints. None is fatal to a sync:
+    /// the fingerprint is an optional enrichment, and a consumer that does not
+    /// receive one computes its own.
+    pub async fn compute_batch(
+        &self,
+        ctx: &[u8; 32],
+        items: &[FingerprintRequestItem],
+    ) -> Result<HashMap<String, FingerprintOutcome>, FingerprintError> {
+        if items.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let request = ComputeBatchFingerprintRequest {
+            transaction_batch: items.iter().map(build_item).collect(),
+            loader_context: ctx.to_vec().into(),
+            // Identity fields: the wire carries them and the service does not
+            // verify them yet. `attester_sig`/`attester` are the organisation's
+            // attester-key signature over the page and its address (checked by
+            // the service against the L2 AttesterRegistry, never an enclave key);
+            // this client holds no attester key, so they stay empty until the
+            // page canonicalisation is pinned with the service.
+            attester_sig: Default::default(),
+            attester: Default::default(),
+            page_sig: Default::default(),
+            _unknown_fields: Default::default(),
+        };
+
+        let response =
+            match tokio::time::timeout(self.timeout, self.inner.compute_batch_fingerprint(request))
+                .await
+            {
+                Ok(Ok(response)) => response.into_inner(),
+                Ok(Err(status)) => {
+                    return Err(FingerprintError::Status {
+                        code: status_label(&status),
+                        message: status.message().to_string(),
+                    })
+                }
+                Err(_elapsed) => {
+                    return Err(FingerprintError::Timeout {
+                        timeout_secs: self.timeout.as_secs(),
+                    })
+                }
+            };
+
+        // Results are explicitly unordered, so correlate by id rather than position.
+        let mut by_id: HashMap<&str, _> = HashMap::with_capacity(response.results.len());
+        for result in &response.results {
+            by_id.insert(result.item_id.as_ref(), result);
+        }
+
+        let mut outcomes = HashMap::with_capacity(items.len());
+        for item in items {
+            let result = by_id.get(item.item_id.as_str()).ok_or_else(|| {
+                FingerprintError::MissingResult {
+                    item_id: item.item_id.clone(),
+                }
+            })?;
+
+            let bytes = result
+                .fingerprint
+                .as_ref()
+                .map(|f| f.fingerprint.as_ref())
+                .unwrap_or_default();
+            let fingerprint: [u8; 32] =
+                bytes
+                    .try_into()
+                    .map_err(|_| FingerprintError::MalformedFingerprint {
+                        item_id: item.item_id.clone(),
+                        len: bytes.len(),
+                    })?;
+
+            outcomes.insert(
+                item.item_id.clone(),
+                FingerprintOutcome {
+                    fingerprint: RecordFingerprint::new(fingerprint, result.fs_epoch),
+                    dedup: DedupVerdict::from_wire(result.dedup_status),
+                },
+            );
+        }
+
+        Ok(outcomes)
+    }
+
+    /// Propose a seal for one batch (RFC-0015 `SealBatch`).
+    ///
+    /// The service verifies `attester_sig` before anything is submitted: it
+    /// recovers the signer's address from the signature over the request's
+    /// canonical bytes and requires it to equal `attester` and to be an active
+    /// attester in its registry. Only then is the batch's `count` and `f_fold`
+    /// checked against the claims it finalized for the context, and the
+    /// committee asked to certify the result.
+    ///
+    /// # Errors
+    ///
+    /// [`FingerprintError::AttesterRejected`] when the request did not
+    /// authenticate, [`FingerprintError::SealRejected`] when the service
+    /// refused the batch on its merits, and [`FingerprintError::Timeout`] when
+    /// the deadline elapsed — which says nothing about whether the seal
+    /// happened, so a caller recovers with
+    /// [`get_sealed_batch`](Self::get_sealed_batch) rather than proposing
+    /// again.
+    pub async fn seal_batch(
+        &self,
+        proposal: &SealProposal,
+    ) -> Result<SealAnswer, FingerprintError> {
+        let request = SealBatchRequest {
+            loader_context: Bytes::copy_from_slice(&proposal.ctx),
+            fs_epoch: proposal.fs_epoch,
+            count: proposal.count,
+            f_fold: Bytes::copy_from_slice(&proposal.f_fold),
+            attester_sig: Bytes::copy_from_slice(&proposal.attester_sig),
+            attester: Bytes::copy_from_slice(&proposal.attester),
+            seal_id: Bytes::copy_from_slice(&proposal.seal_id),
+            // The enclave quote the identity milestone will carry. The service
+            // does not verify it yet and this client does not hold one.
+            attestation: Bytes::new(),
+            _unknown_fields: Default::default(),
+        };
+
+        let response = self.call(self.inner.seal_batch(request)).await?;
+        if !response.sealed {
+            // The service answers a refusal with an error status, so this is
+            // reachable only from a service that reports a batch it did not
+            // seal. Treated as the refusal it says it is rather than read as a
+            // certificate over nothing.
+            return Err(FingerprintError::SealRejected {
+                reason: "the service answered that the batch was not sealed".to_string(),
+            });
+        }
+        Ok(SealAnswer {
+            applied_height: response.applied_height,
+            fs_epoch: response.fs_epoch,
+            worldwide_day: response.worldwide_day,
+            group_key: response.group_key.to_vec(),
+            dst: response.dst.to_string(),
+            handle_sig: response.handle_sig.to_vec(),
+        })
+    }
+
+    /// Read a batch's finalized seal record by cursor (RFC-0015
+    /// `GetSealedBatch`), certificate included.
+    ///
+    /// A pure read of finalized state: nothing is submitted, and the answer is
+    /// the same certificate `seal_batch` returned — the committee re-signs a
+    /// message it rebuilds from the record's own facts, and threshold BLS is
+    /// deterministic, so the bytes are identical. That is what makes a lost
+    /// `SealBatch` response recoverable rather than a batch to propose again.
+    ///
+    /// `Ok(None)` means the cursor is not sealed.
+    pub async fn get_sealed_batch(
+        &self,
+        ctx: &[u8; 32],
+        fs_epoch: u32,
+    ) -> Result<Option<SealAnswer>, FingerprintError> {
+        let request = GetSealedBatchRequest {
+            loader_context: Bytes::copy_from_slice(ctx),
+            fs_epoch,
+            _unknown_fields: Default::default(),
+        };
+
+        let response = self.call(self.inner.get_sealed_batch(request)).await?;
+        if !response.sealed {
+            return Ok(None);
+        }
+        Ok(Some(SealAnswer {
+            applied_height: response.applied_height,
+            fs_epoch: response.fs_epoch,
+            worldwide_day: response.worldwide_day,
+            group_key: response.group_key.to_vec(),
+            dst: response.dst.to_string(),
+            handle_sig: response.handle_sig.to_vec(),
+        }))
+    }
+
+    /// Run one call under the configured deadline, mapping a status — typed
+    /// detail included — onto a [`FingerprintError`].
+    async fn call<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<volo_grpc::Response<T>, volo_grpc::Status>>,
+    ) -> Result<T, FingerprintError> {
+        match tokio::time::timeout(self.timeout, call).await {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => Err(status_error(&status)),
+            Err(_elapsed) => Err(FingerprintError::Timeout {
+                timeout_secs: self.timeout.as_secs(),
+            }),
+        }
+    }
+}
+
+/// Map a status onto an error, reading the typed detail the service packs into
+/// the `grpc-status-details-bin` trailer where there is one this caller acts
+/// on.
+///
+/// Branching on the detail rather than on the code is what separates "this
+/// deployment's attester is not one the service accepts" from "the batch you
+/// described is not the batch the service holds" — two operator-facing faults
+/// with entirely different fixes, and both `PERMISSION_DENIED`/`ABORTED` on
+/// the code alone.
+fn status_error(status: &volo_grpc::Status) -> FingerprintError {
+    match typed_reason(status) {
+        Some(TypedReason::AttesterRejected(reason)) => {
+            FingerprintError::AttesterRejected { reason }
+        }
+        Some(TypedReason::SealRejected(reason)) => FingerprintError::SealRejected { reason },
+        None => FingerprintError::Status {
+            code: status_label(status),
+            message: status.message().to_string(),
+        },
+    }
+}
+
+/// A typed error detail this client acts on.
+enum TypedReason {
+    AttesterRejected(String),
+    SealRejected(String),
+}
+
+/// Decode the `google.protobuf.Any` in the status trailer, if it holds one of
+/// the two seal-path details.
+///
+/// Anything else — no trailer, a detail this build does not know, bytes that
+/// do not parse — is `None`, and the caller falls back to the status code. A
+/// malformed trailer must not turn a refusal into a decode failure.
+fn typed_reason(status: &volo_grpc::Status) -> Option<TypedReason> {
+    let details = status.details();
+    if details.is_empty() {
+        return None;
+    }
+    let any = Any::parse_from_bytes(details).ok()?;
+    let value = Bytes::from(any.value);
+    // `type.googleapis.com/net.pso.transaction_fingerprinting.common.v1.<Name>`
+    match any.type_url.rsplit('.').next()? {
+        "AttesterRejectedError" => AttesterRejectedError::decode(value)
+            .ok()
+            .map(|e| TypedReason::AttesterRejected(e.reason.to_string())),
+        "DedupRejectedError" => DedupRejectedError::decode(value)
+            .ok()
+            .map(|e| TypedReason::SealRejected(e.message.to_string())),
+        _ => None,
+    }
+}
+
+/// Map one record onto the wire message.
+///
+/// `direction` is always debit. The canonical-transaction spec makes direction
+/// intrinsic to the record — debit is money out, credit is money in — and keeps
+/// it separate from spending classification, which it expresses by *batch
+/// inclusion* instead. This provider's domain amount is unsigned and its only
+/// direction signal is the consumption flag, so it includes consumption records
+/// and no others, and every record it includes is money out. Sending anything
+/// else here would produce a different fingerprint for the same transaction and
+/// fork deduplication.
+fn build_item(item: &FingerprintRequestItem) -> Item {
+    Item {
+        item_id: item.item_id.clone().into(),
+        transaction_data: Some(TransactionFingerprintData {
+            bank_identifier: item.bank_identifier.clone().into(),
+            amount: Some(Money {
+                currency: item.currency,
+                units: item.base,
+                atto: item.atto,
+                _unknown_fields: Default::default(),
+            }),
+            settlement_date: item.settlement_secs,
+            direction: Direction::DIRECTION_DEBIT,
+            _unknown_fields: Default::default(),
+        }),
+    }
+}
+
+/// Build the TLS connector, with or without extra settings.
+///
+/// `None` — the usual case — verifies the service against the platform's root
+/// certificates, which is all a publicly issued certificate needs. Two things
+/// here are not defaults and would fail silently or obscurely if left out:
+///
+/// - **ALPN `h2`.** volo advertises no protocols unless told to, and a gRPC
+///   server behind TLS negotiates HTTP/2 through ALPN. Without it the handshake
+///   either fails or downgrades to something that cannot carry gRPC.
+/// - **Keeping the platform roots.** A configured CA is *added* to the trust
+///   set rather than replacing it, so a service that later moves to a publicly
+///   issued certificate keeps working.
+fn tls_connector(tls: Option<&TlsConfig>) -> Result<TlsConnector, FingerprintError> {
+    let mut builder = TlsConnector::builder().with_alpn_protocols(["h2"]);
+
+    if let Some(path) = tls.and_then(|tls| tls.ca_certificate.as_ref()) {
+        builder = builder
+            .add_pem_from_file(path)
+            .map_err(|source| FingerprintError::Tls {
+                message: format!("reading CA certificate {path:?}"),
+                source,
+            })?;
+    }
+
+    builder.build().map_err(|source| FingerprintError::Tls {
+        message: "building the TLS connector".to_string(),
+        source,
+    })
+}
+
+/// A stable lowercase label for a gRPC status code, for metrics and error text.
+fn status_label(status: &volo_grpc::Status) -> &'static str {
+    use volo_grpc::Code;
+    match status.code() {
+        Code::Ok => "ok",
+        Code::Cancelled => "cancelled",
+        Code::Unknown => "unknown",
+        Code::InvalidArgument => "invalid_argument",
+        Code::DeadlineExceeded => "deadline_exceeded",
+        Code::NotFound => "not_found",
+        Code::AlreadyExists => "already_exists",
+        Code::PermissionDenied => "permission_denied",
+        Code::ResourceExhausted => "resource_exhausted",
+        Code::FailedPrecondition => "failed_precondition",
+        Code::Aborted => "aborted",
+        Code::OutOfRange => "out_of_range",
+        Code::Unimplemented => "unimplemented",
+        Code::Internal => "internal",
+        Code::Unavailable => "unavailable",
+        Code::DataLoss => "data_loss",
+        Code::Unauthenticated => "unauthenticated",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A settled-two-days-ago GBP record, built the only way one can be.
+    fn item() -> FingerprintRequestItem {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
+        FingerprintRequestItem::new(
+            "tx-1",
+            "dbc:GB:NWBK",
+            826,
+            12,
+            340_000_000_000_000_000,
+            Some(now - chrono::Duration::days(2)),
+            now,
+            Window::default(),
+        )
+        .expect("inside the window, in a known currency")
+    }
+
+    #[test]
+    fn a_record_maps_onto_the_wire_unchanged() {
+        let wire = build_item(&item());
+        assert_eq!(wire.item_id.as_str(), "tx-1");
+
+        let data = wire
+            .transaction_data
+            .expect("transaction data is always set");
+        // Forwarded verbatim — no normalization on this side.
+        assert_eq!(data.bank_identifier.as_str(), "dbc:GB:NWBK");
+        assert_eq!(
+            data.settlement_date,
+            1_800_000_000 - 2 * 86_400,
+            "the settlement instant, at full precision",
+        );
+
+        let amount = data.amount.expect("amount is always set");
+        assert_eq!(amount.currency.inner(), 826);
+        assert_eq!(amount.units, 12);
+        assert_eq!(amount.atto, 340_000_000_000_000_000);
+    }
+
+    #[test]
+    fn direction_is_always_debit() {
+        // Only consumption records are fingerprinted, and the consuming processor
+        // sends debit unconditionally. Any divergence here forks the fingerprint.
+        let data = build_item(&item()).transaction_data.expect("set");
+        assert_eq!(data.direction, Direction::DIRECTION_DEBIT);
+    }
+
+    #[test]
+    fn unrecognised_dedup_verdicts_are_preserved_not_flattened() {
+        assert_eq!(
+            DedupVerdict::from_wire(DedupStatus::DEDUP_STATUS_FIRST),
+            DedupVerdict::First
+        );
+        assert_eq!(
+            DedupVerdict::from_wire(DedupStatus::DEDUP_STATUS_UNSPECIFIED),
+            DedupVerdict::NotRun
+        );
+        // A verdict added upstream must not read as "dedup did not run".
+        assert_eq!(
+            DedupVerdict::from_wire(DedupStatus::from(99)),
+            DedupVerdict::Unknown(99)
+        );
+    }
+
+    #[test]
+    fn an_item_outside_the_window_cannot_be_built() {
+        // The reason nothing re-checks this later: it cannot reach the wire,
+        // so a page can never be refused for containing one.
+        let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
+        let reason = FingerprintRequestItem::new(
+            "tx-1",
+            "dbc:GB:NWBK",
+            826,
+            12,
+            0,
+            Some(now - chrono::Duration::days(30)),
+            now,
+            Window::default(),
+        )
+        .expect_err("30 days is past every epoch's window");
+        assert_eq!(reason.label(), "too_old");
+        assert!(matches!(reason, Unsendable::Ineligible(_)));
+    }
+
+    #[test]
+    fn an_item_in_an_unknown_currency_cannot_be_built() {
+        // The currency is in the fingerprint preimage, so an unrecognised code
+        // would silently fork the fingerprint rather than fail loudly.
+        let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
+        let reason = FingerprintRequestItem::new(
+            "tx-1",
+            "dbc:GB:NWBK",
+            9_999,
+            12,
+            0,
+            Some(now),
+            now,
+            Window::default(),
+        )
+        .expect_err("9999 is not an ISO-4217 code the service knows");
+        assert_eq!(reason.label(), "unsupported_currency");
+        assert_eq!(reason, Unsendable::UnsupportedCurrency { code: 9_999 });
+    }
+
+    #[test]
+    fn a_pending_record_cannot_be_built() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
+        let reason = FingerprintRequestItem::new(
+            "tx-1",
+            "dbc:GB:NWBK",
+            826,
+            12,
+            0,
+            None,
+            now,
+            Window::default(),
+        )
+        .expect_err("a pending record has no settlement date");
+        assert_eq!(reason.label(), "not_settled");
+    }
+
+    #[test]
+    fn only_claimed_verdicts_count_as_this_batch_s_own() {
+        assert!(DedupVerdict::First.is_claimed());
+        assert!(
+            DedupVerdict::Idempotent.is_claimed(),
+            "a re-claim under our own context is still ours, counted once",
+        );
+        assert!(
+            !DedupVerdict::Duplicate.is_claimed(),
+            "another SRA holds this record; settling it would double-settle",
+        );
+        assert!(!DedupVerdict::NotRun.is_claimed());
+        assert!(
+            !DedupVerdict::Unknown(99).is_claimed(),
+            "an unrecognised verdict must not be assumed to be a claim",
+        );
+    }
+
+    #[test]
+    fn a_domain_name_endpoint_builds_without_resolving() {
+        // The deployed service is addressed by name, and nothing resolves or
+        // connects at construction: an unresolvable name must not stop startup.
+        // The name is also what volo-grpc sends as `:authority`, so a host-routed
+        // gateway sees it rather than a resolved IP — see `FingerprintClient::new`.
+        let client = FingerprintClient::new(
+            &FingerprintConfig::new("fingerprint.invalid:9090").expect("valid endpoint"),
+        )
+        .expect("plaintext needs no TLS setup");
+        assert_eq!(client.timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_flag_alone_is_the_whole_tls_configuration() {
+        // What a service behind an ingress needs: nothing but the flag.
+        let secured = FingerprintConfig {
+            tls_enabled: true,
+            ..FingerprintConfig::new("fingerprint.example:8443").expect("valid endpoint")
+        };
+        assert!(secured.tls.is_none(), "no certificate settings required");
+        assert_eq!(
+            secured.tls_server_name(),
+            Some("fingerprint.example"),
+            "verified against the host being dialled, as a browser would",
+        );
+        assert!(FingerprintClient::new(&secured).is_ok());
+
+        let plaintext = FingerprintConfig::new("fingerprint.example:8443").expect("valid endpoint");
+        assert!(!plaintext.uses_tls(), "plaintext unless asked for");
+        assert_eq!(plaintext.tls_server_name(), None);
+        assert!(FingerprintClient::new(&plaintext).is_ok());
+    }
+
+    #[test]
+    fn a_certificate_may_name_something_other_than_the_address_dialled() {
+        let renamed = FingerprintConfig {
+            tls_enabled: true,
+            tls: Some(TlsConfig {
+                server_name: Some("fingerprint.internal".to_string()),
+                ..TlsConfig::default()
+            }),
+            ..FingerprintConfig::new("10.0.0.7:8443").expect("valid endpoint")
+        };
+        assert_eq!(renamed.tls_server_name(), Some("fingerprint.internal"));
+        assert!(FingerprintClient::new(&renamed).is_ok());
+    }
+
+    #[test]
+    fn tls_settings_without_the_flag_are_refused() {
+        // Reading as secured while speaking plaintext is the failure worth
+        // refusing to start over.
+        let contradictory = FingerprintConfig {
+            tls_enabled: false,
+            tls: Some(TlsConfig {
+                ca_certificate: Some("/etc/ssl/fingerprint-ca.pem".to_string()),
+                ..TlsConfig::default()
+            }),
+            ..FingerprintConfig::new("fingerprint.example:8443").expect("valid endpoint")
+        };
+        let err = FingerprintClient::new(&contradictory).expect_err("a contradiction");
+        assert_eq!(err.label(), "tls_settings_without_tls");
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn an_unreadable_ca_certificate_is_a_startup_fault() {
+        // Better to refuse to start than to start and never reach the service.
+        let config = FingerprintConfig {
+            tls_enabled: true,
+            tls: Some(TlsConfig {
+                ca_certificate: Some("/nonexistent/ca.pem".to_string()),
+                ..TlsConfig::default()
+            }),
+            ..FingerprintConfig::new("fingerprint.example:8443").expect("valid endpoint")
+        };
+        let err = FingerprintClient::new(&config).expect_err("the CA file does not exist");
+        assert_eq!(err.label(), "tls");
+        assert!(
+            !err.is_retryable(),
+            "a misconfiguration does not fix itself"
+        );
+    }
+
+    /// Pack a typed detail the way the service does: a bare
+    /// `google.protobuf.Any` in the `grpc-status-details-bin` trailer.
+    fn with_detail(code: volo_grpc::Code, name: &str, detail: &impl Message) -> volo_grpc::Status {
+        let any = Any {
+            type_url: format!(
+                "type.googleapis.com/net.pso.transaction_fingerprinting.common.v1.{name}"
+            ),
+            value: detail.encode_to_vec(&mut Default::default()),
+            ..Default::default()
+        };
+        volo_grpc::Status::with_details(
+            code,
+            "refused",
+            Bytes::from(any.write_to_bytes().expect("Any serializes")),
+        )
+    }
+
+    #[test]
+    fn a_rejected_attester_is_named_by_the_services_own_reason() {
+        // The reason is what tells a wrong key from an unregistered
+        // organisation from an encoder bug, and no status code carries it.
+        let status = with_detail(
+            volo_grpc::Code::PermissionDenied,
+            "AttesterRejectedError",
+            &AttesterRejectedError {
+                reason: "recovered address is not an active attester".into(),
+                ..Default::default()
+            },
+        );
+        let err = status_error(&status);
+        assert_eq!(err.label(), "attester_rejected");
+        assert!(!err.is_retryable(), "the same request is refused again");
+        assert!(err.to_string().contains("not an active attester"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_seal_is_named_by_the_services_own_reason() {
+        let status = with_detail(
+            volo_grpc::Code::Aborted,
+            "DedupRejectedError",
+            &DedupRejectedError {
+                message: "declared fold does not match the finalized claims".into(),
+                ..Default::default()
+            },
+        );
+        let err = status_error(&status);
+        assert_eq!(err.label(), "seal_rejected");
+        assert!(!err.is_retryable());
+        assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn a_status_without_a_detail_this_build_reads_keeps_its_code() {
+        // A detail from a newer service, and no detail at all: neither may
+        // turn a refusal into a decode failure or into the wrong fault.
+        let unknown = with_detail(
+            volo_grpc::Code::Aborted,
+            "SomeLaterError",
+            &DedupRejectedError {
+                message: "not this build's business".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(status_error(&unknown).label(), "aborted");
+
+        let bare = volo_grpc::Status::new(volo_grpc::Code::Unavailable, "no committee");
+        let err = status_error(&bare);
+        assert_eq!(err.label(), "unavailable");
+        assert!(
+            err.is_retryable(),
+            "an unreachable committee is worth a retry"
+        );
+
+        // Bytes in the trailer that are not an `Any`.
+        let garbage = volo_grpc::Status::with_details(
+            volo_grpc::Code::Aborted,
+            "refused",
+            Bytes::from_static(&[0xFF, 0xFF, 0xFF]),
+        );
+        assert_eq!(status_error(&garbage).label(), "aborted");
+    }
+
+    #[tokio::test]
+    async fn a_seal_call_that_cannot_connect_times_out_rather_than_hanging() {
+        // The seal runs inside the sync's lease, so an unanswered call must
+        // end at the deadline the rest of the client uses.
+        let config = FingerprintConfig {
+            timeout_secs: 1,
+            ..FingerprintConfig::new("127.0.0.1:9091").expect("valid endpoint")
+        };
+        let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");
+        let err = client
+            .get_sealed_batch(&[0u8; 32], 1)
+            .await
+            .expect_err("nothing is listening");
+        assert!(
+            matches!(
+                err,
+                FingerprintError::Timeout { .. } | FingerprintError::Status { .. }
+            ),
+            "{err}",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_page_makes_no_call() {
+        let config = FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint");
+        let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");
+        // Nothing is listening, so a call would fail; an empty page must not make one.
+        let outcomes = client
+            .compute_batch(&[0u8; 32], &[])
+            .await
+            .expect("no call attempted");
+        assert!(outcomes.is_empty());
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "bdp-seal-codec"
+version = "0.1.0"
+edition = "2021"
+description = "Byte layouts the enclave and every verifier must agree on: domain tags, the wire cursor, the settlement statement, the committee handle and the committee key"
+license.workspace = true
+
+# A leaf crate on purpose: `bdp-sync-prover` (the enclave) and
+# `bdp-sync-validator` (verifiers) both depend on it and on nothing of each
+# other, so a verifier can still be built without the prover.
+
+[dependencies]
+# RFC-0015: the committee key is a compressed BLS12-381 G2 point
+ark-bls12-381.workspace = true
+ark-ec.workspace = true
+ark-serialize.workspace = true
+
+# The attester address: secp256k1 keys, keccak-256 and hex
+hex.workspace = true
+k256.workspace = true
+sha3.workspace = true
+
+[lints]
+workspace = true

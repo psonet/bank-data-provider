@@ -1,0 +1,44 @@
+[package]
+name = "bdp-tee-boot"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Workspace crates — the enclave trait, the two enclave profiles `tee.platform`
+# selects between, and the RA-TLS key-distribution listener of a clustered
+# SEV-SNP member
+bdp-sync-prover.workspace = true
+bdp-tee-local.workspace = true
+bdp-tee-snp.workspace = true
+bdp-ra-tls.workspace = true
+
+# The boot sequence the provider binaries share (`boot_tee`): the committee
+# sealer over the fingerprint client, the store envelope keys, metrics for
+# the prover it assembles
+bdp-fingerprint.workspace = true
+bdp-sync-fingerprint.workspace = true
+# RFC-0017: the exchange-rate client and the conversion stage over the
+# fingerprint stage
+bdp-exchange-rate.workspace = true
+bdp-sync-exchange-rate.workspace = true
+# The KZG SRS the commitment proofs are made under (RFC-0010).
+bdp-sync-commitment-verkle.workspace = true
+bdp-store.workspace = true
+bdp-metrics.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+# The `tee` config section — HOCON/serde deserialization + hex key
+serde.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+# Observability
+tracing.workspace = true
+
+[dev-dependencies]
+hocon = { version = "0.9", features = ["serde-support"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

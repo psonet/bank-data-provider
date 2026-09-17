@@ -1,11 +1,11 @@
 syntax = "proto3";
 package net.pso.sra.provider.attestation.v1;
 
+option csharp_namespace = "Net.Pso.Sra.Provider.Attestation.V1";
+option go_package = "net.pso.sra/provider/attestation/v1;attestationv1";
 option java_multiple_files = true;
 option java_outer_classname = "AttestationProto";
 option java_package = "net.pso.sra.provider.api.attestation.v1";
-option go_package = "net.pso.sra/provider/attestation/v1;attestationv1";
-option csharp_namespace = "Net.Pso.Sra.Provider.Attestation.V1";
 option optimize_for = SPEED;
 
 // TEE platform that produced the attestation report.
@@ -19,37 +19,183 @@ enum TeePlatform {
   TEE_PLATFORM_LOCAL = 255;
 }
 
-// Hardware-backed attestation report binding a commitment root and
-// enclave signing key to a measured binary running inside a TEE.
+// One versioned component of the platform's trusted computing base, as
+// recorded in a DeploymentRegistration. Names follow the SEV-SNP report:
+// `bootloader`, `tee`, `snp`, `microcode` (and `fmc` where present).
+message TcbComponent {
+  string name = 1;
+  uint32 version = 2;
+}
+
+// The runtime manifest the enclave booted with (RFC-0008, design §4.5).
 //
-// The `report` field contains the platform-specific attestation
-// document (e.g. COSE_Sign1-encoded Nitro attestation document).
-// The remaining fields are convenience extractions from the report
-// for consumers that do not need to parse the raw document.
+// Attestation proves code; this discloses WHICH DATA SOURCE the code was
+// configured against, so a consumer can tell production from sandbox or
+// mock. It holds no secrets. Its digest
+//
+//   rm_digest = SHA-256(
+//       u16le(schema_version)
+//       || u32le(len) || provider
+//       || u32le(len) || build_profile
+//       || u32le(len) || effective_base_url
+//       || u32le(len) || provider_environment
+//       || u32le(len) || bank_identifier_scheme
+//       || u32le(len) || credential_id
+//       || sealing_key_is_zero (1 byte)
+//       || u32le(n) || [u32le(len) || peer_measurement]*
+//       || srs_digest
+//       || u32le(len) || jurisdiction
+//       || u32le(n) || [upstream_pin (32 bytes)]*)
+//
+// is bound into the enclave's IDENTITY report (AttestationReport.report_data),
+// so a verifier recomputes it and rejects a manifest that does not match.
+message RuntimeManifest {
+  // Version of the canonical form above. Currently 6.
+  uint32 schema_version = 1;
+  // Provider type: "mock", "plaid", "yapily", "teller". "mock" means
+  // fabricated data.
+  string provider = 2;
+  // "release" or "devmode". A devmode build can override the upstream URL
+  // at runtime.
+  string build_profile = 3;
+  // The upstream host actually in use. In a release build this is the
+  // provider's production constant; anything else is non-production.
+  string effective_base_url = 4;
+  // The provider's own sandbox/production selector: Teller `environment`
+  // verbatim; Yapily "fix_sandbox_iban_checksums=<bool>"; Plaid
+  // `jurisdiction`; "mock" for the mock provider.
+  string provider_environment = 5;
+  // Effective bank identifier scheme ("bic", "aba", "dbc", ...).
+  string bank_identifier_scheme = 6;
+  // Non-secret identity of the API credential in use (Plaid client_id,
+  // Teller application_id) or a one-way commitment to it (Yapily). Never
+  // the secret.
+  string credential_id = 7;
+  // Whether the enclave runs on the all-zero development sealing key.
+  bool sealing_key_is_zero = 8;
+  // Launch measurements this instance hands the deployment's enclave key to
+  // over RA-TLS (RFC-0009), as configured. The instance's own measurement is
+  // always admitted and never listed; an empty list does not mean no key is
+  // distributed (whether a listener runs is not disclosed), and the local
+  // profile stamps but never enforces it. Part of the canonical form (schema 2):
+  //   ... || sealing_key_is_zero || u32le(n) || [u32le(len) || measurement]*
+  repeated bytes peer_measurements = 9;
+  // SHA-256 of the canonical KZG SRS the commitment proofs are made under
+  // (RFC-0010). Verifiers load the same SRS by digest before checking
+  // proofs; the development SRS has a known digest that production
+  // policies reject. Part of the canonical form (schema 3): appended after
+  // the peer measurements.
+  bytes srs_digest = 10;
+  // Was `fs_committee`, the pin of the deduplication committee a deployment
+  // sealed batches against. A deployment configures no committee: the
+  // fingerprint service discloses the group key and the hash-to-curve tag
+  // with every seal it signs, the enclave verifies the handle under exactly
+  // those and carries both in the `BatchSeal`, and whether the key is the
+  // committee's is L2's check against the committee's epoch directory.
+  // Dropped from the canonical form in schema 6 (RFC-0015).
+  reserved 11;
+  // The deployment's configured jurisdiction (RFC-0016): `US`, `GB`, `EU`,
+  // an ISO 3166-1 alpha-2 code, or `mock`. A verifier pairs it with
+  // bank_identifier_scheme. Part of the canonical form (schema 5).
+  string jurisdiction = 12;
+  // SHA-256 of each DER CA certificate the upstream HTTP client trusts
+  // exclusively (RFC-0016; `<provider>.upstream_ca_file`). Empty when the
+  // client trusts the platform root store. Sorted; part of the canonical
+  // form (schema 5).
+  repeated bytes upstream_pins = 13;
+}
+
+// The SRA's attester key certifying the enclave key (RFC-0008, design
+// §2.2). Identity is a two-level delegation: the SRA's long-lived
+// secp256k1 wallet key — whose Ethereum address is its identity in L2's
+// AttesterRegistry — signs the in-TEE Ed25519 enclave key, its accepted
+// measurement set, the TCB level and the runtime-manifest digest. A
+// verifier checks the signature, that the registration covers the enclave
+// that produced the stream, and that the attester address is a registered
+// one (L2's question, not this stream's).
+//
+//   attester_address = keccak256(uncompressed attester_public_key without
+//                                its 0x04 prefix, 64 bytes)[12..32]
+//                      -- the standard Ethereum derivation
+//   payload = 0x01 || enclave_public_key || rm_digest        (from the SyncCommitment)
+//           || u32le(n) || [u32le(len) || measurement]*
+//           || u32le(n) || [u32le(len) || name || u32le(version)]*
+//           || attester_public_key                            (33, compressed)
+//   signature = secp256k1_recoverable(keccak256(
+//                   "bdp-enclave-v1" || 0x21 || payload))
+//
+// The message is NOT wrapped in an EIP-191 envelope: the domain tag
+// separates it, and L2 verifies it the same keccak-then-ecrecover way.
+message DeploymentRegistration {
+  // Removed by RFC-0008: `enclave_public_key` (1) and `rm_digest` (4) are
+  // the SyncCommitment's `enclave_public_key` and
+  // SHA-256(canonical(runtime_manifest)); the verifier rebuilds the signed
+  // payload with those, so a registration for another key or manifest
+  // fails the signature check.
+  reserved 1, 4;
+  reserved "enclave_public_key", "rm_digest";
+
+  // Accepted launch measurements (several allow a rolling upgrade).
+  repeated bytes measurements = 2;
+  // TCB level recorded from the identity report at registration.
+  repeated TcbComponent platform_tcb = 3;
+  // The attester's secp256k1 public key: 33 bytes, SEC1 compressed
+  // (0x02/0x03 || x). Carried for verifiers that have no key recovery; the
+  // address the signature recovers to must be this key's.
+  bytes attester_public_key = 5;
+  // Recoverable ECDSA signature over the payload above: 65 bytes,
+  // r(32) || s(32) || v(1), with v in {27, 28} and s in the lower half of
+  // the group order. `ecrecover(keccak256(message), signature)` yields the
+  // attester address.
+  bytes signature = 6;
+}
+
+// Hardware-backed attestation report binding the enclave signing key and
+// the runtime-manifest digest to a measured binary running inside a TEE.
+//
+// ONE report is taken per enclave boot (RFC-0008), and every
+// SyncCommitment of that boot carries the same report. Everything the
+// enclave produces afterwards is a signature under the boot-attested key;
+// consumers may cache the result of verifying this report per
+// (enclave_public_key, runtime manifest).
+//
+// The wire carries the platform-native document and the certificates that
+// root it; a verifier extracts measurement, policy bits, TCB level and
+// REPORT_DATA from the document itself. Convenience copies of those values
+// are deliberately not sent: a value the prover wrote is not evidence until
+// the verifier has re-derived it, and carrying both invites trusting the
+// wrong one. What the verifier must find in the document:
+//
+//   REPORT_DATA (user_data for TEE_PLATFORM_LOCAL) =
+//     SHA-512("bdp-enclave-v1" || 0x01 || enclave_public_key
+//             || SHA-256(canonical(runtime_manifest)))
+//
+// with enclave_public_key and runtime_manifest taken from the SyncCommitment.
 message AttestationReport {
   // Platform that produced this report.
   TeePlatform platform = 1;
 
   // Raw platform-specific attestation document.
-  // For AWS Nitro: CBOR-encoded COSE_Sign1 structure containing the
-  // attestation document with PCRs, user_data, and certificate chain.
+  //   TEE_PLATFORM_AMD_SEV_SNP: the 1184-byte ATTESTATION_REPORT.
+  //   TEE_PLATFORM_LOCAL: a self-signed CBOR COSE_Sign1 (Nitro-shaped).
   bytes report = 2;
 
-  // Hash of the enclave binary (extracted from PCR0 / measurement).
-  bytes measurement = 3;
-
-  // Enclave-chosen data bound into the attestation report.
-  // Layout (64 bytes):
-  //   [0..32)  SHA-256(commitment_root)
-  //   [32..64) Ed25519 verifying key
-  bytes report_data = 4;
+  // Removed by RFC-0008: `measurement` (3), `report_data` (4),
+  // `platform_tcb` (7) and `policy_bits` (8) were copies of values that
+  // live in `report`; verifiers read them from the verified document.
+  reserved 3, 4, 7, 8;
+  reserved "measurement", "report_data", "platform_tcb", "policy_bits";
 
   // Enclave software implementation identifier.
   // Together with `platform`, uniquely identifies the attestation source.
-  // Convention: crate name, e.g. "bdp-sync-prover-local".
+  // Convention: crate name, e.g. "bdp-tee-local".
   string enclave_type_id = 5;
 
   // Semantic version of the enclave implementation (e.g. "0.1.0").
   // The verifier uses this to select the expected measurement.
   string enclave_type_version = 6;
+
+  // Certificates rooting the report to the platform vendor, DER encoded,
+  // leaf first (SEV-SNP: VCEK, ASK, ARK). Empty for TEE_PLATFORM_LOCAL.
+  repeated bytes cert_chain = 9;
 }

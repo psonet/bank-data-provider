@@ -5,6 +5,7 @@ license = "GPL-3.0-only"
 members = [
     "cli",
     "crates/bdp-grpc",
+    "crates/bdp-fingerprint",
     "crates/bdp-core",
     "crates/bdp-integration",
     "crates/bdp-metrics",
@@ -12,10 +13,18 @@ members = [
     "crates/bdp-institution-catalog",
     "crates/bdp-sync-commitment",
     "crates/bdp-sync-commitment-verkle",
+    "crates/bdp-seal-codec",
     "crates/bdp-sync-validator",
     "crates/bdp-sync-adapter",
+    "crates/bdp-sync-fingerprint",
+    "crates/bdp-exchange-rate",
+    "crates/bdp-idl-build",
+    "crates/bdp-sync-exchange-rate",
     "crates/bdp-sync-prover",
-    "crates/bdp-sync-prover-local",
+    "crates/bdp-tee-local",
+    "crates/bdp-tee-snp",
+    "crates/bdp-tee-boot",
+    "crates/bdp-ra-tls",
     "store/bdp-kv-store",
     "store/bdp-kv-store-inmemory",
     "store/bdp-kv-store-sql",
@@ -31,8 +40,10 @@ resolver = "2"
 # Workspace crates — core domain logic
 bdp-integration = { version = "0.1", path = "crates/bdp-integration" }
 bdp-core = { version = "0.1", path = "crates/bdp-core" }
+bdp-seal-codec = { version = "0.1", path = "crates/bdp-seal-codec" }
 bdp-misc = { version = "0.1", path = "crates/bdp-misc" }
 bdp-grpc = { version = "0.1", path = "crates/bdp-grpc" }
+bdp-fingerprint = { version = "0.1", path = "crates/bdp-fingerprint" }
 
 # Workspace crates — observability
 bdp-metrics = { version = "0.1", path = "crates/bdp-metrics" }
@@ -42,8 +53,16 @@ bdp-sync-adapter = { version = "0.1", path = "crates/bdp-sync-adapter" }
 bdp-sync-commitment = { version = "0.1", path = "crates/bdp-sync-commitment" }
 bdp-sync-commitment-verkle = { version = "0.1", path = "crates/bdp-sync-commitment-verkle" }
 bdp-sync-validator = { version = "0.1", path = "crates/bdp-sync-validator" }
+bdp-sync-fingerprint = { version = "0.1", path = "crates/bdp-sync-fingerprint" }
+bdp-exchange-rate = { version = "0.1", path = "crates/bdp-exchange-rate" }
+# Build-script support: `buf export` of a BSR contract for volo-build
+bdp-idl-build = { version = "0.1", path = "crates/bdp-idl-build" }
+bdp-sync-exchange-rate = { version = "0.1", path = "crates/bdp-sync-exchange-rate" }
 bdp-sync-prover = { version = "0.1", path = "crates/bdp-sync-prover" }
-bdp-sync-prover-local = { version = "0.1", path = "crates/bdp-sync-prover-local" }
+bdp-tee-local = { version = "0.1", path = "crates/bdp-tee-local" }
+bdp-tee-snp = { version = "0.1", path = "crates/bdp-tee-snp" }
+bdp-tee-boot = { version = "0.1", path = "crates/bdp-tee-boot" }
+bdp-ra-tls = { version = "0.1", path = "crates/bdp-ra-tls" }
 
 # Workspace crates — persistence
 bdp-kv-store = { version = "0.1", path = "store/bdp-kv-store" }
@@ -54,6 +73,9 @@ bdp-store = { version = "0.1", path = "store/bdp-store" }
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
+futures = "0.3"
+
+rayon = "1"
 
 # Cryptography — KZG polynomial commitments over BLS12-381
 ark-bls12-381 = "0.5"
@@ -61,13 +83,48 @@ ark-ec = "0.5"
 ark-ff = { version = "0.5", features = ["asm"] }
 ark-serialize = "0.5"
 
+# Cryptography — the BN254 Poseidon2 fold a batch seal declares (RFC-0015
+# `f_fold`). The fingerprint service computes it with these exact crates
+# (`fp-core`'s `PsoFpV1`: `pso-poseidon` over `ark_bn254::Fr`), and a batch
+# whose fold differs by a bit is refused, so the instance is pinned to the
+# service's rather than re-derived. It is a major ahead of the BLS12-381
+# stack above; the two coexist as separate crates, which is why `ark-ff` is
+# taken twice under two names. Nothing of the 0.6 line appears in a public
+# API — see `bdp_sync_prover::fold`.
+pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" }
+ark-bn254 = "0.6"
+ark-ff-bn254 = { package = "ark-ff", version = "0.6" }
+
 # Cryptography — per-change signing, key derivation, attestation
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hkdf = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
 p384 = { version = "0.13", features = ["ecdsa"] }
+# Cryptography — secp256k1 for the attester (wallet) key: recoverable ECDSA
+# over Keccak-256, so L2 can `ecrecover` the signer of a registration
+# (RFC-0008). Keccak-256 comes from `sha3`; the address is the standard
+# Ethereum derivation from the uncompressed public key.
+k256 = { version = "0.13", features = ["ecdsa"] }
+sha3 = "0.10"
 ciborium = "0.2"
+rand_core = { version = "0.6", features = ["getrandom"] }
+chacha20poly1305 = "0.10"
+# Wiping secret material that passed through intermediates (seed files)
+zeroize = "1"
+
+# RA-TLS between enclave instances (RFC-0009): rustls with the ring provider,
+# self-issued certificates carrying attestation evidence, X.509 parsing.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = "1"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+x509-cert = "0.2"
+
+# AMD SEV-SNP — guest report retrieval (/dev/sev-guest, Linux only) and
+# VCEK -> ASK -> ARK chain verification with pure-Rust crypto (no OpenSSL),
+# so it links into the static musl image and the validator cdylib.
+sev = { version = "8", default-features = false, features = ["snp", "crypto_nossl"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -166,3 +223,15 @@ enum_glob_use = "warn"
 lto = "fat"
 codegen-units = 1
 opt-level = 3
+
+# ── Dependency patches ──────────────────────────────────────────────────
+# volo-grpc 0.12.2 derives the HTTP/2 `:authority` pseudo-header from the
+# resolved peer address, so calls cannot be routed by a proxy that matches on
+# virtual host. The fix (`:authority` from the callee endpoint: TLS server
+# name, else service name, else dialed address) is on a fork branch pending
+# upstream release. `volo` is patched from the same revision because the
+# branch's volo-grpc builds on the transport pool it adds to `volo`.
+# Drop both once a volo-grpc release carries the change.
+[patch.crates-io]
+volo = { git = "https://github.com/tonyvelichko/volo.git", rev = "8d7d6528353306c700b18c3e2ee333433b05ac44" }
+volo-grpc = { git = "https://github.com/tonyvelichko/volo.git", rev = "8d7d6528353306c700b18c3e2ee333433b05ac44" }

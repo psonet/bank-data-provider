@@ -7,10 +7,16 @@ license.workspace = true
 [dependencies]
 # Workspace crates — domain types and store traits
 bdp-kv-store = { version = "0.1", path = "../bdp-kv-store" }
-bdp-core.workspace = true
+# The two backends a provider binary picks between at boot.
+bdp-kv-store-inmemory.workspace = true
+bdp-kv-store-sql.workspace = true
+# `serde` for the shared config sections (`consent.retention`).
+bdp-core = { workspace = true, features = ["serde"] }
 bdp-integration.workspace = true
 bdp-sync-adapter.workspace = true
 bdp-sync-commitment.workspace = true
+# The `commitment { srs = … }` section names a KZG SRS (RFC-0010).
+bdp-sync-commitment-verkle.workspace = true
 
 # Date/time (needed for legacy consent deserialization fallback)
 chrono.workspace = true
@@ -18,18 +24,27 @@ chrono.workspace = true
 # Logging
 tracing.workspace = true
 
+# Store envelope (RFC-0010): XChaCha20-Poly1305 under an enclave-derived key
+chacha20poly1305.workspace = true
+rand_core.workspace = true
+tokio = { workspace = true, features = ["time"] }
+sha2.workspace = true
+hex.workspace = true
+
 # Serialization
 bincode.workspace = true
+# `provider_data` is self-describing CBOR (PL-403).
+ciborium.workspace = true
 serde.workspace = true
-# Consent records are stored as protobuf (prost); provider_data stays opaque bincode.
-prost.workspace = true
+# Consent records are one tagged CBOR document (consent_codec).
 url.workspace = true
 
 [dev-dependencies]
 # Testing — async runtime, date/time, and in-memory store
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 chrono.workspace = true
-bdp-kv-store-inmemory = { version = "0.1", path = "../bdp-kv-store-inmemory" }
+bdp-kv-store = { version = "0.1", path = "../bdp-kv-store", features = ["test-utils"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

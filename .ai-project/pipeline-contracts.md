@@ -28,7 +28,7 @@ Each pipeline stage must satisfy documented invariants at its boundary:
 |-------|--------------|----------------|-----------|
 | `TransactionSyncAdapter` | Raw `DataBatch` from provider | All changes are `Added`, `Modified`, or `Removed` | `seen_ids ∪ removed_ids = previous_snapshot.keys()` for the final batch |
 | `TransactionSyncCommitment` | `TransactionChange` stream | Every change has `prev_proof` + `curr_proof` | Replaying changes against `prev_root` produces `curr_root` |
-| `TransactionSyncProver` | `CommitmentChange` stream | Every change has a valid Ed25519 signature | `verify(public_key, signing_payload(change), signature)` holds |
+| `TransactionSyncProver` | `CommitmentChange` stream | Every change has a valid Ed25519 signature; the summary carries the boot identity report and a commitment signature | `verify(public_key, change_signing_message(ctx, signing_payload(change)), signature)` holds with `ctx = SHA-256(consent_id) ‖ SHA-256(account_id)` (RFC-0008) |
 | `TransactionSyncOrchestrator` | Proved changes | Changes streamed via bounded channel | All changes forwarded; none dropped or reordered |
 
 ### REQ-P3: Trait dependency graph `[COMPILER]`

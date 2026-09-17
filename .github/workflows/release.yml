@@ -21,9 +21,11 @@ concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+# Minimal by default; every job that needs more asks for it. The job that
+# reads the release signing seed keeps `contents: read` and lives in the
+# `release` environment (docs/tee-operations.md section 10, custody model).
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   REGISTRY: ghcr.io
@@ -37,6 +39,8 @@ jobs:
   build:
     name: Build server binaries (non-dev + devmode)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -58,6 +62,9 @@ jobs:
     name: Build & push images
     runs-on: ubuntu-latest
     needs: build
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -107,11 +114,203 @@ jobs:
           tags: |
             ${{ env.IMAGE_REPO }}:${{ steps.version.outputs.version }}-${{ matrix.tag_suffix }}
 
+  # RFC-0013 stage 3: the launch measurements of the guest profiles — the
+  # reference CVM (deploy/snp/reference-guest.json) and the Kata
+  # `kata-qemu-snp` guest (deploy/snp/kata-guest.json) — and the digests of
+  # the release binaries, as a verifier-registry fragment consumers pass to
+  # `cli … --release-fragment`.
+  measurements:
+    name: Measure the guest profiles
+    # Pinned: the reference profile (deploy/snp/reference-guest.json) names
+    # this distribution's OVMF; a floating runner would silently move the
+    # published measurements.
+    runs-on: ubuntu-24.04
+    needs: build
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-cli
+          save-if: "false"
+
+      - name: Install the reference OVMF, jq and zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ovmf jq zstd
+          dpkg-query -W -f='ovmf ${Version}\n' ovmf
+          sha256sum "$(jq -r .ovmf.path deploy/snp/reference-guest.json)"
+
+      # The Kata profile names three members of one kata-static release
+      # tarball by their path on a node (/opt/kata/…); only those are
+      # extracted, to the same paths, and the measure script refuses to
+      # measure them if their digests are not the pinned ones.
+      - name: Install the Kata guest artifacts
+        run: |
+          profile=deploy/snp/kata-guest.json
+          members=$(jq -r '[.ovmf.path, .kernel.path, .initrd.path][] | "./" + ltrimstr("/")' "$profile")
+          echo "kata-static $(jq -r .kata.version "$profile"): $members"
+          # shellcheck disable=SC2086
+          curl -fsSL "$(jq -r .kata.tarball "$profile")" | sudo tar --zstd -x -C / $members
+          # shellcheck disable=SC2046
+          sha256sum $(jq -r '[.ovmf.path, .kernel.path, .initrd.path][]' "$profile")
+
+      # Build scripts export the gRPC contracts from the Buf Schema Registry.
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+
+      - name: Build the CLI
+        run: cargo build --release -p cli
+
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: bins
+          path: dist
+
+      - name: Measure the guest profiles
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          version="${TAG#v}"
+          scripts/measure-release.sh \
+            --cli target/release/cli \
+            --version "$version" \
+            --reference deploy/snp/reference-guest.json \
+            --reference deploy/snp/kata-guest.json \
+            --dist dist \
+            --out "attestation-registry-${version}.json"
+          cat "attestation-registry-${version}.json"
+
+      - name: Upload the unsigned registry fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: attestation-registry-unsigned
+          path: attestation-registry-*.json
+          retention-days: 7
+
+      # The signing and publishing jobs run the same CLI this commit builds,
+      # so neither of them needs a toolchain or the repository.
+      - name: Upload the CLI
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cli
+          path: target/release/cli
+          retention-days: 7
+
+  # RFC-0016 stage 2: the release signing key signs the fragment's
+  # measurements and binaries. Verifiers that list the key under
+  # `release_signers` count measurements only from signed fragments.
+  #
+  # This is the only job that can read the seed: it runs in the `release`
+  # environment (which holds the secret, the required reviewers and the tag
+  # rule), it cannot write to the repository (`contents: read`), it builds
+  # nothing, and it hands the signed fragment on as an artifact. The seed
+  # never touches the disk: the CLI reads it from the environment. See the
+  # custody model in docs/tee-operations.md section 10.
+  sign-fragment:
+    name: Sign the attestation registry fragment
+    runs-on: ubuntu-latest
+    needs: measurements
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Download the CLI
+        uses: actions/download-artifact@v4
+        with:
+          name: release-cli
+          path: bin
+
+      - name: Download the unsigned registry fragment
+        uses: actions/download-artifact@v4
+        with:
+          name: attestation-registry-unsigned
+          path: .
+
+      # A release without the seed is refused: an unsigned fragment on a
+      # release page would be indistinguishable from a tampered one. The
+      # public key is pinned in the repository variable
+      # RELEASE_SIGNING_PUBLIC_KEY so a wrong seed is caught here; it is
+      # not a secret, and an unset one is an error rather than a fallback
+      # to verifying the signature against the key it was made with.
+      - name: Sign with the release signing key
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+          RELEASE_SIGNING_SEED: ${{ secrets.RELEASE_SIGNING_SEED }}
+          RELEASE_SIGNING_PUBLIC_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          chmod +x bin/cli
+          version="${TAG#v}"
+          if [ -z "${RELEASE_SIGNING_SEED:-}" ]; then
+            echo "::error::RELEASE_SIGNING_SEED is not set; refusing to publish an unsigned attestation-registry-${version}.json"
+            exit 1
+          fi
+          if [ -z "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
+            echo "::error::RELEASE_SIGNING_PUBLIC_KEY is not set; without the pinned key a wrong seed would sign a fragment that still verifies against itself"
+            exit 1
+          fi
+          bin/cli release sign \
+            --registry "attestation-registry-${version}.json" \
+            --key-env RELEASE_SIGNING_SEED \
+            --label "release ${version}"
+          bin/cli release verify --registry "attestation-registry-${version}.json" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
+
+      - name: Upload the signed registry fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: attestation-registry
+          path: attestation-registry-*.json
+          retention-days: 7
+
+  # The only job that can write to the repository, and it holds no secret
+  # of its own: it re-verifies the fragment it publishes under the pinned
+  # public key, so a fragment that was not signed by the release key never
+  # reaches a release page.
   github-release:
     name: Create GitHub release
     runs-on: ubuntu-latest
-    needs: images
+    needs: [images, sign-fragment]
+    permissions:
+      contents: write
     steps:
+      - name: Download registry fragment
+        uses: actions/download-artifact@v4
+        with:
+          name: attestation-registry
+          path: registry
+
+      - name: Download the CLI
+        uses: actions/download-artifact@v4
+        with:
+          name: release-cli
+          path: bin
+
+      - name: Verify the fragment's signature before publishing
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+          RELEASE_SIGNING_PUBLIC_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          chmod +x bin/cli
+          version="${TAG#v}"
+          fragment="registry/attestation-registry-${version}.json"
+          if [ -z "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
+            echo "::error::RELEASE_SIGNING_PUBLIC_KEY is not set; refusing to publish a fragment that was only checked against itself"
+            exit 1
+          fi
+          bin/cli release verify --registry "$fragment" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
+
       - name: Compose release body
         id: body
         env:
@@ -131,6 +330,21 @@ jobs:
             echo "docker pull ${IMAGE_REPO}:${version}-dev-yapily-server"
             echo "docker pull ${IMAGE_REPO}:${version}-dev-teller-server"
             echo '```'
+            echo
+            echo "## Attestation registry"
+            echo
+            echo "\`attestation-registry-${version}.json\` lists the SEV-SNP launch measurements of the"
+            echo "reference guest profile (\`deploy/snp/reference-guest.json\`) and of the Kata \`kata-qemu-snp\`"
+            echo "guest (\`deploy/snp/kata-guest.json\`, one row per vCPU count; the label names the Kata release), and the SHA-256 of every"
+            echo "release binary. Verifiers pass it to \`cli transaction load --release-fragment\` next to"
+            echo "their own \`--registry\` policy (RFC-0013). It is signed by the release signing key;"
+            echo "check it with \`cli release verify --registry attestation-registry-${version}.json --signer <key>\`"
+            echo "and list the key under \`release_signers\` in your policy so only signed measurements count (RFC-0016)."
+            echo
+            echo "The asset attached here is the copy of record. Once this run's registry job has published,"
+            echo "the public release registry also mirrors it, together with every earlier one:"
+            echo "https://psonet.github.io/bank-data-provider/releases.json (index) and"
+            echo "https://psonet.github.io/bank-data-provider/fragments/attestation-registry-${version}.json."
           } > body.md
           cat body.md
 
@@ -139,4 +353,45 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           body_path: body.md
+          files: registry/attestation-registry-*.json
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           generate_release_notes: true
+
+  # The API module on the Buf Schema Registry, labelled with this release's
+  # tag, so a consumer pins `buf.build/psonet/pso-bank-data-provider:vX.Y.Z`
+  # and the BSR serves the matching Java, Kotlin and Go SDKs. Independent of
+  # the binaries: the contract is worth publishing even when a later job
+  # fails, and it never touches the signing key.
+  publish-module:
+    name: Publish the API module to the BSR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+          token: ${{ secrets.BUF_TOKEN }}
+
+      # `--create` makes the first push create the module, as buf-action's
+      # `push_create_visibility` does for the main.yml push; a no-op after.
+      - name: Buf push
+        run: buf push --git-metadata --create --create-visibility public --label "${RELEASE_TAG}"
+
+  # The public registry is rebuilt from the release listing, so the
+  # release must exist first.
+  release-registry:
+    name: Publish the public release registry
+    needs: github-release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-registry.yml
+    with:
+      # `env` is not available in a reusable workflow's `with`.
+      expect-version: ${{ inputs.tag || github.ref_name }}
+      cli-artifact: release-cli

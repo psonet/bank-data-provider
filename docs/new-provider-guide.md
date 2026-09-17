@@ -64,9 +64,13 @@ bdp-kv-store-inmemory.workspace = true
 bdp-kv-store-sql.workspace = true
 bdp-store.workspace = true
 
-# Sync pipeline (commitment + attestation)
+# Sync pipeline (commitment + fingerprinting + conversion + attestation)
+bdp-fingerprint.workspace = true
+bdp-sync-fingerprint.workspace = true
+bdp-exchange-rate.workspace = true
+bdp-sync-exchange-rate.workspace = true
 bdp-sync-prover.workspace = true
-bdp-sync-prover-local.workspace = true
+bdp-tee-boot.workspace = true
 
 tokio.workspace = true
 anyhow.workspace = true
@@ -437,6 +441,19 @@ impl TransactionIntegration for AcmeIntegration {
   not support server-side date filtering.
 - Set `transaction.is_mutable` appropriately -- mutable transactions are
   tracked by the delta sync snapshot system.
+- **A continuation must keep returning mutable records.** The snapshot
+  diff reports a mutable (pending) record that stops appearing in a
+  fetch as `Removed`, and drops an immutable one that leaves the window
+  silently. So a cursor that resumes from the previous window's end and
+  filters on the initiation date alone loses every pending record on the
+  first continuation, and never reports its settlement. Resume from the
+  oldest still-mutable record instead (Yapily and Teller carry
+  `oldest_mutable_tx` in their cursor), or widen the query the way the
+  mock does: the window on the initiation date **plus every still-pending
+  record and every record settled since the window start**, so a record
+  appears while pending, once more when it settles (a `Modified`), and
+  then leaves the window as an immutable record. Exclude cancelled
+  records outright; that reads as `Removed`, which is right.
 
 ### Path B: TransactionSyncIntegration (native sync)
 
@@ -604,8 +621,12 @@ use bdp_kv_store::NamespaceConfig;
 use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_kv_store_sql::SqlKvStore;
 use bdp_store::{ConsentStoreKv, SnapshotStoreKv, CommitmentStoreKv};
+use bdp_fingerprint::FingerprintClient;
+use bdp_sync_fingerprint::TransactionSyncFingerprinter;
+use bdp_exchange_rate::GrpcExchangeRateSource;
+use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_prover::TransactionSyncProver;
-use bdp_sync_prover_local::LocalEnclave;
+use bdp_tee_local::LocalEnclave;
 
 /// Default configuration embedded at compile time.
 const DEFAULT_CONFIG: &str = include_str!("../../resources/default.conf");
@@ -617,6 +638,9 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("pending_index"),
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
+        NamespaceConfig::new("sync_heads"), // RFC-0012: per-account lease and sequence
+        NamespaceConfig::new("instances"),  // RFC-0012: instance heartbeat
+        NamespaceConfig::new("store_meta"), // RFC-0014: envelope epoch ledger
     ]
 }
 
@@ -651,18 +675,75 @@ async fn run_server<CS, SS, SSS>(
         TransactionSyncCommitment::new(tracked_integration, commitment_store)
     );
 
-    // 4. Wrap with TEE attestation + per-change signing (RFC-0004)
-    let enclave = Arc::new(LocalEnclave::new(config.sealing_key));
-    let prover_pipeline = Arc::new(
-        TransactionSyncProver::new(commitment_pipeline, enclave)
+    // 4. Wrap with cross-provider deduplication fingerprints
+    let fingerprint_client = Arc::new(FingerprintClient::new(&config.fingerprint));
+    let fingerprint_pipeline = Arc::new(
+        TransactionSyncFingerprinter::new(
+            commitment_pipeline,
+            fingerprint_client,
+            config.fingerprint.attester,
+            config.fingerprint.window(),
+            metrics.clone(),
+        )
     );
 
-    // 5. Account service
+    // 4b. Wrap with settlement-amount conversion (RFC-0017). Sits above the
+    // fingerprint stage — the fingerprint does not depend on the rate — and
+    // below the prover. `exchange_rate` is a required config section with the
+    // same shape as `fingerprint`; the conversion happens only for requests
+    // that name a `settlement_currency`.
+    let rate_source = Arc::new(GrpcExchangeRateSource::new(&config.exchange_rate)?);
+    let converted_pipeline = Arc::new(
+        TransactionSyncExchangeRate::new(
+            fingerprint_pipeline,
+            rate_source,
+            config.exchange_rate.max_concurrent_calls,
+            metrics.clone(),
+        )
+    );
+
+    // 5. Wrap with TEE attestation + per-change signing (RFC-0004)
+    // The runtime manifest discloses the data source (RFC-0008 §4.5); the
+    // enclave binds its digest into the boot identity report. Refuses the
+    // all-zero key unless `tee.allow_insecure_sealing_key` is set.
+    let runtime_manifest = RuntimeManifest {
+        provider: "myprovider".to_string(),
+        build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
+        effective_base_url: config.effective_base_url().to_string(),
+        provider_environment: config.environment.clone(),
+        bank_identifier_scheme: config.bank_identifier_scheme.to_string(),
+        credential_id: config.public_client_id.clone(), // never a secret
+        sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+        peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
+        srs_digest, // from install_srs_from_spec(&config.commitment.srs).await
+        // No committee field: the committee is disclosed per seal (RFC-0015).
+        // RFC-0016: the jurisdiction the provider serves (the production
+        // policy requires bank_identifier_scheme to fit it) and the digests
+        // of the CA bundle in `upstream_ca_file`; build the HTTP client with
+        // the same bundle (`tls_certs_only`) so the pins mean something.
+        jurisdiction: config.jurisdiction.clone(),
+        upstream_pins, // upstream_pins_from_pem(&ca_pem), or empty for the platform store
+    };
+    // RFC-0012: the commitment stage takes `SyncHeadStoreKv` over the
+    // `sync_heads` namespace and a lease duration, and serializes syncs
+    // per (consent, account); see the `-server.rs` binaries.
+    // RFC-0014: the consent service takes `.with_eraser(KvConsentEraser over
+    // snapshots / sync_state / sync_heads)` so deletes cascade, and the binary
+    // spawns `run_retention_janitor` with `consent.retention`; the sealed
+    // namespaces go into an `EnvelopeRuntime` with a `KvEpochLedger` over
+    // `store_meta` so the key can rotate.
+    // `tee.platform` picks the software enclave or the AMD SEV-SNP profile.
+    let enclave = Arc::new(build_enclave(&config.tee, runtime_manifest).expect("tee config"));
+    let prover_pipeline = Arc::new(
+        TransactionSyncProver::new(converted_pipeline, enclave)
+    );
+
+    // 6. Account service
     let account_service = Arc::new(
         AccountServiceOrchestrator::new(consent_service.clone(), integration.clone())
     );
 
-    // 6. gRPC wrappers and server startup ...
+    // 7. gRPC wrappers and server startup ...
     // Use prover_pipeline as the TransactionSyncIntegration for
     // the TransactionSyncOrchestrator.
 }
@@ -671,8 +752,12 @@ async fn run_server<CS, SS, SSS>(
 ### Path B wiring (TransactionSyncIntegration — native sync)
 
 ```rust
+use bdp_fingerprint::FingerprintClient;
+use bdp_sync_fingerprint::TransactionSyncFingerprinter;
+use bdp_exchange_rate::GrpcExchangeRateSource;
+use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_prover::TransactionSyncProver;
-use bdp_sync_prover_local::LocalEnclave;
+use bdp_tee_local::LocalEnclave;
 
 async fn run_server<CS, SSS>(
     config: AcmeConfig,
@@ -698,9 +783,47 @@ async fn run_server<CS, SSS>(
         TransactionSyncCommitment::new(integration.clone(), commitment_store)
     );
 
-    let enclave = Arc::new(LocalEnclave::new(config.sealing_key));
+    let fingerprint_client = Arc::new(FingerprintClient::new(&config.fingerprint));
+    let fingerprint_pipeline = Arc::new(
+        TransactionSyncFingerprinter::new(
+            commitment_pipeline,
+            fingerprint_client,
+            config.fingerprint.attester,
+            config.fingerprint.window(),
+            metrics.clone(),
+        )
+    );
+
+    // Settlement-amount conversion above the fingerprint stage (RFC-0017).
+    let rate_source = Arc::new(GrpcExchangeRateSource::new(&config.exchange_rate)?);
+    let converted_pipeline = Arc::new(
+        TransactionSyncExchangeRate::new(
+            fingerprint_pipeline,
+            rate_source,
+            config.exchange_rate.max_concurrent_calls,
+            metrics.clone(),
+        )
+    );
+
+    // The runtime manifest discloses the data source (RFC-0008 §4.5); the
+    // enclave binds its digest into the boot identity report. Refuses the
+    // all-zero key unless `tee.allow_insecure_sealing_key` is set.
+    let runtime_manifest = RuntimeManifest {
+        provider: "myprovider".to_string(),
+        build_profile: BuildProfile::from_devmode(cfg!(feature = "devmode")),
+        effective_base_url: config.effective_base_url().to_string(),
+        provider_environment: config.environment.clone(),
+        bank_identifier_scheme: config.bank_identifier_scheme.to_string(),
+        credential_id: config.public_client_id.clone(), // never a secret
+        sealing_key_is_zero: config.tee.sealing_key_is_zero(),
+        peer_measurements: config.tee.snp.peer_measurement_bytes().expect("hex"),
+        srs_digest,
+        jurisdiction: config.jurisdiction.clone(), // RFC-0016
+        upstream_pins,                             // RFC-0016
+    };
+    let enclave = Arc::new(bdp_tee_boot::local_enclave(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
-        TransactionSyncProver::new(commitment_pipeline, enclave)
+        TransactionSyncProver::new(converted_pipeline, enclave)
     );
 
     let account_service = Arc::new(
@@ -726,9 +849,12 @@ async fn main() {
     match config.store_type.as_str() {
         "inmemory" => {
             let backend = InMemoryBackend::open(&store_namespaces(retention));
+            // RFC-0010: seal the consent namespaces under the enclave-derived
+            // key (an `EnvelopeKeyring` filled in after `build_enclave`).
             let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records"),
-                backend.namespace("pending_index"),
+                EnvelopeKvStore::new(backend.namespace("consent_records"), "consent_records", envelope.clone(), envelope_config),
+                EnvelopeKvStore::new(backend.namespace("pending_index"), "pending_index", envelope.clone(), envelope_config),
+                EnvelopeKvStore::new(backend.namespace("provider_ref_index"), "provider_ref_index", envelope.clone(), envelope_config),
             ));
             let snapshot_store = Arc::new(SnapshotStoreKv::new(
                 backend.namespace("snapshots"),
@@ -773,10 +899,16 @@ async fn main() {
 - **Path B**: No `SnapshotStore` or `TransactionSyncAdapter` needed.
   Your integration is passed directly to the commitment pipeline because
   it already implements `TransactionSyncIntegration`.
-- **Both paths**: The `TransactionSyncProver` wraps the commitment
-  pipeline to add per-change Ed25519 signing and TEE attestation
-  (RFC-0004). The `LocalEnclave` is used for development; production
-  deployments will use a platform-specific enclave implementation.
+- **Both paths**: `TransactionSyncFingerprinter` wraps the commitment
+  pipeline to add each claimed record's cross-provider deduplication
+  fingerprint, and `TransactionSyncProver` wraps that to add per-change
+  Ed25519 signing and TEE attestation (RFC-0004). An unreachable fingerprint
+  service fails the sync request with `UNAVAILABLE` so the consumer can retry
+  it, rather than delivering records it cannot claim and will never be sent
+  again; the stage signs straight through to the prover, so the signing
+  payload is the same whether it is present or not. The `LocalEnclave` is
+  used for development; production deployments will use a
+  platform-specific enclave implementation.
 - Store backends are selected via HOCON config: `InMemoryBackend` for
   testing, `SqlKvStore` (Postgres-backed) for production (with
   per-namespace TTL for automatic retention cleanup).
@@ -789,17 +921,21 @@ graph TD
     INT["AcmeIntegration<br/><i>ConsentIntegration +<br/>TransactionIntegration +<br/>AccountIntegration</i>"]
     TSA["TransactionSyncAdapter<br/><i>adds delta sync via snapshots</i>"]
     TSC["TransactionSyncCommitment<br/><i>Verkle tree proofs</i>"]
+    TSF["TransactionSyncFingerprinter<br/><i>deduplication fingerprints</i>"]
     TSP["TransactionSyncProver<br/><i>Ed25519 signing + TEE attestation</i>"]
     CS["ConsentService"]
     AS["AccountService"]
     STORES["ConsentStoreKv / SnapshotStoreKv / CommitmentStoreKv<br/><i>bdp-store</i>"]
     KV["KvStore<br/><i>InMemoryBackend or SqlKvStore</i>"]
+    FS["Fingerprint Service<br/><i>cross-provider dedup</i>"]
 
     CLIENT --> INT
     INT --> CS
     INT --> TSA
     TSA --> TSC
-    TSC --> TSP
+    TSC --> TSF
+    TSF --> TSP
+    TSF --> FS
     INT --> AS
     CS --> STORES
     TSA --> STORES
@@ -814,16 +950,20 @@ graph TD
     CLIENT["AcmeClient"]
     INT["AcmeIntegration<br/><i>ConsentIntegration +<br/>TransactionSyncIntegration +<br/>AccountIntegration</i>"]
     TSC["TransactionSyncCommitment<br/><i>Verkle tree proofs</i>"]
+    TSF["TransactionSyncFingerprinter<br/><i>deduplication fingerprints</i>"]
     TSP["TransactionSyncProver<br/><i>Ed25519 signing + TEE attestation</i>"]
     CS["ConsentService"]
     AS["AccountService"]
     STORES["ConsentStoreKv / CommitmentStoreKv<br/><i>bdp-store</i>"]
     KV["KvStore<br/><i>InMemoryBackend or SqlKvStore</i>"]
+    FS["Fingerprint Service<br/><i>cross-provider dedup</i>"]
 
     CLIENT --> INT
     INT --> CS
     INT --> TSC
-    TSC --> TSP
+    TSC --> TSF
+    TSF --> TSP
+    TSF --> FS
     INT --> AS
     CS --> STORES
     TSC --> STORES
@@ -967,6 +1107,8 @@ responsible for producing correct Added/Modified/Removed items.
 - [ ] Server binary wiring with `NamespaceConfig` + `ConsentStoreKv` / `CommitmentStoreKv`:
   - Path A: additionally requires `SnapshotStoreKv` + `TransactionSyncAdapter` wrapping the integration
   - Path B: integration passed directly to `TransactionSyncCommitment` (no `SnapshotStoreKv`, no `TransactionSyncAdapter`)
+- [ ] Runtime manifest assembled from the resolved config (RFC-0008 §4.5), including `jurisdiction` and `upstream_pins` (RFC-0016)
+- [ ] `upstream_ca_file` honoured by the HTTP client (`reqwest` `tls_certs_only` over the same bundle the manifest discloses) and a production `SourcePolicy` entry for the provider's host, environment and jurisdiction → scheme pair
 - [ ] Unit tests for domain mapping
 - [ ] Integration tests with mocked HTTP API
 - [ ] End-to-end consent flow test

@@ -1,0 +1,739 @@
+//! The fingerprinting decorator and the types it threads through the pipeline.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use tracing::{debug, warn};
+
+use bdp_fingerprint::eligibility::Window;
+use bdp_fingerprint::{FingerprintClient, FingerprintRequestItem, RecordFingerprint};
+use bdp_integration::error::DomainError;
+use bdp_integration::transaction::{After, Transaction, TransactionChange};
+use bdp_integration::{
+    BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
+};
+use bdp_metrics::{Metrics, OutcomeLabel};
+use bdp_sync_commitment::CommitmentChange;
+use bdp_sync_prover::{Claim, ProvedChange};
+
+use crate::claim::{self, NotFingerprinted};
+
+/// Domain separation for batch-context derivation, so no other hash over the
+/// same bytes can coincide with a context. Named in the deduplication network's
+/// own tag style, since the derivation is a contract shared with it.
+const CTX_DOMAIN: &[u8] = b"PSO-FP-v1-BDP-CTX";
+
+/// A pipeline item this stage can read a record out of.
+///
+/// The stage needs the record's own fields — identifier, amount, settlement date —
+/// which are wrapped differently depending on how many stages have run. Rather
+/// than constrain the inner stage to one concrete change type, this trait names
+/// the one thing required of it.
+pub trait HasRecord {
+    /// The record this item concerns, or `None` when it carries no record.
+    ///
+    /// A removal names only a transaction id, so there is nothing to fingerprint.
+    fn record(&self) -> Option<&Transaction>;
+}
+
+impl HasRecord for TransactionChange {
+    fn record(&self) -> Option<&Transaction> {
+        match self {
+            Self::Added(tx) | Self::Modified(tx) => Some(tx),
+            Self::Removed { .. } => None,
+        }
+    }
+}
+
+impl<C: HasRecord> HasRecord for CommitmentChange<C> {
+    fn record(&self) -> Option<&Transaction> {
+        self.change.record()
+    }
+}
+
+/// A change carrying the fingerprint of the record it concerns, or the reason
+/// it has none.
+///
+/// A reason rather than a bare absence, and a `Result` rather than two fields,
+/// because every record has exactly one of the two: pairing them in one value
+/// makes "absent, and nobody recorded why" unrepresentable instead of merely
+/// discouraged.
+///
+/// An `Err` is the common case rather than the exceptional one — see the crate
+/// docs.
+#[derive(Debug, Clone)]
+pub struct FingerprintedChange<C> {
+    /// The change this stage received.
+    pub change: C,
+    /// The record's fingerprint, or why it has none.
+    pub fingerprint: Result<RecordFingerprint, NotFingerprinted>,
+    /// The deduplication context the record was claimed under (RFC-0015):
+    /// what a batch seal is made for.
+    pub ctx: [u8; 32],
+}
+
+impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedChange<C> {
+    fn claimed(&self) -> Option<Claim> {
+        // The fingerprint is the claim's identity, not an attribute of it: the
+        // seal's count and fold range over the distinct fingerprints the batch
+        // won, so a record with none is not in the batch at all.
+        let Ok(fingerprint) = &self.fingerprint else {
+            return None;
+        };
+        let tx = match &self.change.commitment_change().change {
+            TransactionChange::Added(tx) | TransactionChange::Modified(tx) => tx,
+            TransactionChange::Removed { .. } => return None,
+        };
+        // A record with no settlement instant is ineligible and so never
+        // fingerprinted; the `?` states that rather than assuming it, since
+        // the batch's earliest settlement is what bounds the day the seal
+        // may be dated to (RFC-0015).
+        let settlement = tx.settlement_date?;
+        Some(Claim {
+            ctx: self.ctx,
+            fs_epoch: fingerprint.fs_epoch(),
+            fingerprint: *fingerprint.as_bytes(),
+            currency: tx.amount.currency as u16,
+            units: tx.amount.base,
+            atto: tx.amount.atto,
+            settlement,
+        })
+    }
+}
+
+impl<C: HasRecord> HasRecord for FingerprintedChange<C> {
+    fn record(&self) -> Option<&Transaction> {
+        self.change.record()
+    }
+}
+
+impl<C: ProvedChange> ProvedChange for FingerprintedChange<C> {
+    fn commitment_change(&self) -> &CommitmentChange<TransactionChange> {
+        self.change.commitment_change()
+    }
+}
+
+/// Per-batch state: the batch's starting position, plus the inner stage's own state.
+///
+/// The starting position is what the context is derived from, so it travels with
+/// the batch — every page of one batch derives the same context from the same
+/// `after`, rather than one page minting a value the others inherit.
+#[derive(Debug)]
+pub struct FingerprintBatchInfo<BI> {
+    /// Where this batch started: the cursor being resumed from, or the initial
+    /// load's start instant.
+    pub after: After,
+    /// The wrapped stage's batch state.
+    pub inner: BI,
+}
+
+impl<BI: BatchInfo> BatchInfo for FingerprintBatchInfo<BI> {
+    fn try_from_after(after: After) -> Result<Self, DomainError> {
+        Ok(Self {
+            after: after.clone(),
+            inner: BI::try_from_after(after)?,
+        })
+    }
+}
+
+/// Derive the deduplication context for one batch.
+///
+/// The settled protocol defines it as
+///
+/// ```text
+/// ctx = batch_id = hash(attester ‖ prev_cursor)
+/// ```
+///
+/// and this is that, with `prev_cursor` spelled out as what a batch's starting
+/// position actually is here:
+///
+/// ```text
+/// ctx          = SHA-256( CTX_DOMAIN ‖ attester ‖ prev_cursor )
+/// prev_cursor  = kind ‖ lp(consent_id) ‖ lp(account_id) ‖ lp(position)
+/// kind         = 0x01 resumed cursor · 0x02 initial load
+/// position     = the cursor's bytes, or the start instant as i64 big-endian
+/// lp(x)        = len(x) as u64 big-endian ‖ x
+/// ```
+///
+/// The attester is bound in because two SRAs must never share a claim pool, and
+/// the starting position because a batch *is* its starting cursor — which is
+/// also what keeps this off the clock. A retried sync re-derives the same
+/// context and its records re-claim idempotently; deriving from the current
+/// instant would mint a fresh context per attempt and lose every record of the
+/// retry to the attempt that failed, for the full claim window, with no way to
+/// recover what was stranded there.
+///
+/// # What `prev_cursor` is here, and why it is qualified
+///
+/// The protocol assumes one cursor chain per attester: `prev_cursor →
+/// collect_txs → next_cursor`, the chosen attempt's `next_cursor` becoming the
+/// next batch's `prev_cursor`. This provider has no such chain. Its cursor is
+/// per `(consent_id, account_id)` and opaque to it — RFC-0005 keys stored state
+/// by that triple precisely because the cursor alone does not identify anything
+/// — so hashing the bare cursor would give two accounts of one SRA the same
+/// context whenever their providers' cursors coincided, merging two batches'
+/// claim pools into one that the service would bind to a single owner.
+///
+/// Qualifying the cursor with the consent and account is therefore not an
+/// embellishment of the formula but a statement of which starting position is
+/// meant, in a provider whose batches are per-account. If the batch boundary
+/// moves to the consumer — which owns the ingestion this provider only ever
+/// sees one account of — the context should come in on the request and this
+/// derivation should go away entirely.
+///
+/// The `kind` byte covers the other thing the chain model assumes: that a
+/// starting cursor always exists. An initial load has none, and the byte keeps
+/// a date-started batch from ever colliding with a cursor-started one.
+///
+/// # Cross-repo contract
+///
+/// The protocol pins neither the hash nor the encoding, so both are pinned
+/// here: SHA-256, which this pipeline already uses everywhere, under a domain
+/// tag in the network's own style so that no other hash over the same bytes can
+/// ever coincide with a context. Length-prefixing is what makes the qualified
+/// cursor unambiguous — without it `("ab", "c")` and `("a", "bc")` are the same
+/// preimage. A consumer deriving this value independently must reproduce these
+/// bytes exactly; a single byte of disagreement is a silently split claim pool.
+fn derive_ctx(attester: &[u8; 20], consent_id: &str, account_id: &str, after: &After) -> [u8; 32] {
+    /// Distinguishes a resumed cursor from an initial load's start instant.
+    const KIND_CURSOR: u8 = 0x01;
+    const KIND_INITIAL_LOAD: u8 = 0x02;
+
+    let (kind, position): (u8, Vec<u8>) = match after {
+        After::Cursor(cursor) => (KIND_CURSOR, cursor.as_bytes().to_vec()),
+        After::StartDate(start) => (KIND_INITIAL_LOAD, start.timestamp().to_be_bytes().to_vec()),
+    };
+
+    // `prev_cursor`: this batch's starting position, qualified by the account
+    // whose cursor it is.
+    let mut prev_cursor = vec![kind];
+    for part in [consent_id.as_bytes(), account_id.as_bytes(), &position] {
+        prev_cursor.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        prev_cursor.extend_from_slice(part);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(CTX_DOMAIN);
+    hasher.update(attester);
+    hasher.update(&prev_cursor);
+    hasher.finalize().into()
+}
+
+/// Fingerprinting pipeline stage.
+///
+/// Wraps any stage whose changes expose a record and adds that record's
+/// fingerprint. See the crate docs for placement and failure behaviour.
+pub struct TransactionSyncFingerprinter<B> {
+    inner: Arc<B>,
+    client: Arc<FingerprintClient>,
+    /// This SRA's attester address, bound into every batch context.
+    attester: [u8; 20],
+    window: Window,
+    metrics: Arc<Metrics>,
+}
+
+impl<B> TransactionSyncFingerprinter<B> {
+    pub fn new(
+        inner: Arc<B>,
+        client: Arc<FingerprintClient>,
+        attester: [u8; 20],
+        window: Window,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            inner,
+            client,
+            attester,
+            window,
+            metrics,
+        }
+    }
+
+    fn count_record(&self, outcome: &str) {
+        self.metrics
+            .fingerprint_records_total
+            .get_or_create(&OutcomeLabel {
+                outcome: outcome.to_string(),
+            })
+            .inc();
+    }
+
+    fn count_page(&self, outcome: &str) {
+        self.metrics
+            .fingerprint_pages_total
+            .get_or_create(&OutcomeLabel {
+                outcome: outcome.to_string(),
+            })
+            .inc();
+    }
+}
+
+impl<B> TransactionSyncIntegration for TransactionSyncFingerprinter<B>
+where
+    B: TransactionSyncIntegration + 'static,
+    B::Change: HasRecord,
+{
+    type BatchInfo = FingerprintBatchInfo<B::BatchInfo>;
+    type Change = FingerprintedChange<B::Change>;
+    type Summary = B::Summary;
+
+    async fn load_changes(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: LoadingOptions<Self::BatchInfo>,
+    ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        let LoadingOptions {
+            batch_info,
+            end_timestamp,
+            settlement_currency,
+            processing_version,
+            bank_identifier,
+        } = options;
+        let FingerprintBatchInfo {
+            after,
+            inner: inner_batch_info,
+        } = batch_info;
+
+        // Derived, not minted: every page of this batch — and every retry of it —
+        // claims under the same context.
+        let ctx = derive_ctx(&self.attester, consent_id, account_id, &after);
+
+        let batch = self
+            .inner
+            .load_changes(
+                consent_id,
+                account_id,
+                consent_token,
+                LoadingOptions {
+                    batch_info: inner_batch_info,
+                    end_timestamp,
+                    settlement_currency,
+                    processing_version,
+                    bank_identifier,
+                },
+            )
+            .await?;
+
+        // One instant for the whole page, taken after the provider call rather
+        // than before it: the settlement window is time-dependent, so a page
+        // judged against the instant the fetch *started* would send records
+        // that have since aged past the window, and one stale record costs the
+        // whole page its fingerprints. Reading the clock here also keeps a page
+        // that straddles a day boundary on a single cut-off.
+        let now = Utc::now();
+
+        // Decide every record's fate before the call, in one place: `claim`
+        // owns both the rules and the vocabulary they are reported in. The
+        // window and currency checks are filters rather than errors because the
+        // service rejects a claim batch *whole* — one unsendable record would
+        // cost every record on the page its fingerprint.
+        let prepared: Vec<Result<FingerprintRequestItem, NotFingerprinted>> = batch
+            .changes
+            .iter()
+            .map(|change| claim::request_for(change.record(), now, self.window))
+            .collect();
+        let items: Vec<FingerprintRequestItem> = prepared
+            .iter()
+            .filter_map(|prepared| prepared.as_ref().ok().cloned())
+            .collect();
+
+        // `None` once the page has been through the service and lost: every
+        // record it carried is a service fault rather than an unclaimed record.
+        let outcomes = if items.is_empty() {
+            // Routine: a page of removals, or one entirely outside the window.
+            self.count_page("nothing_to_send");
+            Some(Default::default())
+        } else {
+            let started = Instant::now();
+            let result = self.client.compute_batch(&ctx, &items).await;
+            self.metrics
+                .fingerprint_call_duration_seconds
+                .observe(started.elapsed().as_secs_f64());
+
+            match result {
+                Ok(outcomes) => {
+                    self.count_page("ok");
+                    for outcome in outcomes.values() {
+                        self.metrics
+                            .fingerprint_dedup_verdicts_total
+                            .get_or_create(&OutcomeLabel {
+                                outcome: outcome.dedup.label().to_string(),
+                            })
+                            .inc();
+                    }
+                    Some(outcomes)
+                }
+
+                // Retryable: fail the whole request rather than serve a page
+                // whose fingerprints are merely missing for now.
+                //
+                // Serving it would hand a consumer an absence indistinguishable
+                // from a permanent one, and the consumer's response to a
+                // permanent absence — skip the record and let its cursor move
+                // past it — is irreversible: this batch's claims are keyed to
+                // the cursor it started from, so once that cursor advances the
+                // records it covered can never be claimed again. Failing here
+                // costs a retry. Serving here costs the records.
+                //
+                // The retry is free of side effects by construction: the
+                // context derives from the batch's starting cursor, so a
+                // re-fetch re-derives it and whatever this page already claimed
+                // comes back as an idempotent re-claim.
+                Err(e) if e.is_retryable() => {
+                    warn!(
+                        consent_id,
+                        account_id,
+                        records = items.len(),
+                        error = %e,
+                        "fingerprinting failed retryably; failing the request so it can be retried",
+                    );
+                    self.count_page(e.label());
+                    // `TemporarilyUnavailable`, not `Internal`: it reaches the
+                    // consumer as `UNAVAILABLE`, the status a retry policy acts
+                    // on. Under `INTERNAL` a conforming client would treat the
+                    // batch as permanently failed and never come back for the
+                    // records this page could not fingerprint.
+                    return Err(DomainError::TemporarilyUnavailable {
+                        message: format!("fingerprinting unavailable: {e}"),
+                    });
+                }
+
+                // Not retryable: a bug on one side or the other, which retrying
+                // only repeats. The page is served, and every record on it says
+                // the fingerprint is missing because the service failed.
+                Err(e) => {
+                    warn!(
+                        consent_id,
+                        account_id,
+                        records = items.len(),
+                        error = %e,
+                        "fingerprinting failed permanently; page carries no fingerprints",
+                    );
+                    self.count_page(e.label());
+                    None
+                }
+            }
+        };
+
+        let changes: Vec<Self::Change> = batch
+            .changes
+            .into_iter()
+            .zip(prepared)
+            .map(|(change, prepared)| {
+                let fingerprint =
+                    prepared.and_then(|item| claim::outcome_for(item.item_id(), outcomes.as_ref()));
+
+                self.count_record(match fingerprint {
+                    Ok(_) => "delivered",
+                    Err(reason) => reason.label(),
+                });
+
+                FingerprintedChange {
+                    change,
+                    fingerprint,
+                    ctx,
+                }
+            })
+            .collect();
+
+        debug!(
+            consent_id,
+            account_id,
+            page_size = changes.len(),
+            fingerprinted = changes.iter().filter(|c| c.fingerprint.is_ok()).count(),
+            "fingerprinting stage completed a page",
+        );
+
+        let state = match batch.state {
+            BatchLoadingState::HasMore(next) => {
+                BatchLoadingState::HasMore(FingerprintBatchInfo { after, inner: next })
+            }
+            BatchLoadingState::Finished(summary) => BatchLoadingState::Finished(summary),
+        };
+
+        Ok(ChangeBatch { changes, state })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use bdp_integration::transaction::TransactionStatus;
+    use bdp_integration::types::{Currency, Money};
+    use chrono::Duration;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestBatchInfo;
+
+    impl BatchInfo for TestBatchInfo {
+        fn try_from_after(_after: After) -> Result<Self, DomainError> {
+            Ok(TestBatchInfo)
+        }
+    }
+
+    /// Inner stage returning one prepared page of domain changes.
+    struct MockInner {
+        batch: Mutex<Option<ChangeBatch<TransactionChange, TestBatchInfo, ()>>>,
+    }
+
+    impl TransactionSyncIntegration for MockInner {
+        type BatchInfo = TestBatchInfo;
+        type Change = TransactionChange;
+        type Summary = ();
+
+        async fn load_changes(
+            &self,
+            _consent_id: &str,
+            _account_id: &str,
+            _consent_token: &str,
+            _options: LoadingOptions<Self::BatchInfo>,
+        ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>
+        {
+            self.batch
+                .lock()
+                .expect("lock poisoned")
+                .take()
+                .ok_or(DomainError::Internal {
+                    message: "no batch prepared".into(),
+                })
+        }
+    }
+
+    fn tx(id: &str, settled: Option<DateTime<Utc>>, is_spending: bool) -> Transaction {
+        Transaction::new(
+            id.to_string(),
+            "dbc:GB:NWBK".to_string(),
+            Money::new(Currency::Euro, 12, 0).expect("valid money"),
+            None,
+            settled,
+            "a purchase".to_string(),
+            TransactionStatus::TransactionStatusPosted,
+            is_spending,
+            false,
+        )
+    }
+
+    fn window() -> Window {
+        Window::default()
+    }
+
+    // ── batch context ───────────────────────────────────────────────────
+
+    const ATTESTER: [u8; 20] = [0xAB; 20];
+    const OTHER_ATTESTER: [u8; 20] = [0xCD; 20];
+
+    fn cursor(value: &str) -> After {
+        After::Cursor(value.to_string())
+    }
+
+    #[test]
+    fn the_same_batch_always_derives_the_same_context() {
+        // The property the whole design rests on: a retried sync re-claims its
+        // records idempotently instead of losing them to an abandoned attempt.
+        assert_eq!(
+            derive_ctx(&ATTESTER, "consent", "account", &cursor("c1")),
+            derive_ctx(&ATTESTER, "consent", "account", &cursor("c1")),
+        );
+    }
+
+    #[test]
+    fn two_accounts_never_share_a_batch_context() {
+        assert_ne!(
+            derive_ctx(&ATTESTER, "consent", "account-a", &cursor("c1")),
+            derive_ctx(&ATTESTER, "consent", "account-b", &cursor("c1")),
+            "a shared context would merge two accounts' claim pools — and a \
+             provider cursor is not unique on its own (RFC-0005)",
+        );
+
+        assert_ne!(
+            derive_ctx(&ATTESTER, "consent-a", "account", &cursor("c1")),
+            derive_ctx(&ATTESTER, "consent-b", "account", &cursor("c1")),
+        );
+    }
+
+    #[test]
+    fn two_attesters_never_share_a_batch_context() {
+        assert_ne!(
+            derive_ctx(&ATTESTER, "consent", "account", &cursor("c1")),
+            derive_ctx(&OTHER_ATTESTER, "consent", "account", &cursor("c1")),
+            "the context is bound to the SRA that claims under it",
+        );
+    }
+
+    #[test]
+    fn a_later_sync_of_the_same_account_is_a_new_batch() {
+        // Distinct because the batch resumes from a different cursor, not
+        // because time passed.
+        assert_ne!(
+            derive_ctx(&ATTESTER, "consent", "account", &cursor("c1")),
+            derive_ctx(&ATTESTER, "consent", "account", &cursor("c2")),
+        );
+    }
+
+    #[test]
+    fn the_attester_is_bound_at_a_fixed_width() {
+        // The protocol's `hash(attester ‖ prev_cursor)` needs no prefix on the
+        // attester because an address is exactly 20 bytes; this pins that, since
+        // a variable-width attester would need one to stay unambiguous.
+        assert_eq!(ATTESTER.len(), 20);
+        assert_ne!(
+            derive_ctx(&ATTESTER, "consent", "account", &cursor("c1")),
+            derive_ctx(&OTHER_ATTESTER, "consent", "account", &cursor("c1")),
+        );
+    }
+
+    #[test]
+    fn the_context_is_length_prefixed_against_boundary_collisions() {
+        assert_ne!(
+            derive_ctx(&ATTESTER, "ab", "c", &cursor("c1")),
+            derive_ctx(&ATTESTER, "a", "bc", &cursor("c1")),
+            "concatenation without length prefixes would collide here",
+        );
+    }
+
+    #[test]
+    fn a_cursor_cannot_collide_with_an_initial_load() {
+        // The tag is what separates them: an initial load whose start instant
+        // encoded to the same bytes as some cursor would otherwise share a pool.
+        let start = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
+        let as_bytes = String::from_utf8_lossy(&start.timestamp().to_be_bytes()).to_string();
+        assert_ne!(
+            derive_ctx(&ATTESTER, "consent", "account", &After::StartDate(start)),
+            derive_ctx(&ATTESTER, "consent", "account", &After::Cursor(as_bytes)),
+        );
+    }
+
+    // ── the stage: failure handling, and context threading ───────────────
+
+    fn stage(
+        changes: Vec<TransactionChange>,
+        state: BatchLoadingState<TestBatchInfo, ()>,
+    ) -> TransactionSyncFingerprinter<MockInner> {
+        let inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(ChangeBatch { changes, state })),
+        });
+        // Nothing is listening on this port, so every call fails: exactly the
+        // failure path under test.
+        let client = Arc::new(
+            FingerprintClient::new(
+                &bdp_fingerprint::FingerprintConfig::new("127.0.0.1:1").expect("valid endpoint"),
+            )
+            .expect("plaintext needs no TLS setup"),
+        );
+        TransactionSyncFingerprinter::new(
+            inner,
+            client,
+            ATTESTER,
+            Window::default(),
+            Arc::new(Metrics::new()),
+        )
+    }
+
+    /// The next page's batch state, if the batch has one.
+    fn next_page<S>(
+        state: BatchLoadingState<FingerprintBatchInfo<TestBatchInfo>, S>,
+    ) -> Option<FingerprintBatchInfo<TestBatchInfo>> {
+        match state {
+            BatchLoadingState::HasMore(next) => Some(next),
+            BatchLoadingState::Finished(_) => None,
+        }
+    }
+
+    fn options() -> LoadingOptions<FingerprintBatchInfo<TestBatchInfo>> {
+        LoadingOptions {
+            batch_info: FingerprintBatchInfo {
+                after: cursor("c1"),
+                inner: TestBatchInfo,
+            },
+            end_timestamp: Utc::now(),
+            settlement_currency: None,
+            processing_version: Default::default(),
+            bank_identifier: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_service_fails_the_request_rather_than_the_records() {
+        // The claim is keyed to the cursor this batch started from, so serving
+        // the page would let a consumer advance past records that could still
+        // have been claimed a minute later. Failing costs a retry; serving
+        // costs the records.
+        let now = Utc::now();
+        let changes = vec![TransactionChange::Added(tx(
+            "t1",
+            Some(now - Duration::days(1)),
+            true,
+        ))];
+        let stage = stage(changes, BatchLoadingState::Finished(()));
+
+        let error = stage
+            .load_changes("consent", "account", "token", options())
+            .await
+            .expect_err("an unreachable service is retryable, so the request must fail");
+
+        assert!(
+            matches!(error, DomainError::TemporarilyUnavailable { .. }),
+            "the consumer retries the request, so it must arrive as a retryable status: {error:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_with_nothing_eligible_makes_no_call_and_still_streams() {
+        // Every record outside the window: the service is never contacted, and
+        // sending even one of these would have failed the whole claim batch.
+        let now = Utc::now();
+        let changes = vec![
+            TransactionChange::Added(tx("old", Some(now - Duration::days(60)), true)),
+            TransactionChange::Removed {
+                id: "gone".to_string(),
+                id_hash: [1u8; 32],
+            },
+        ];
+        let stage = stage(changes, BatchLoadingState::Finished(()));
+
+        let batch = stage
+            .load_changes("consent", "account", "token", options())
+            .await
+            .expect("no eligible records is routine");
+
+        assert_eq!(batch.changes.len(), 2);
+        assert_eq!(
+            batch
+                .changes
+                .iter()
+                .map(|c| c.fingerprint.expect_err("no fingerprint"))
+                .collect::<Vec<_>>(),
+            vec![
+                NotFingerprinted::SettledTooLongAgo,
+                NotFingerprinted::NoRecord
+            ],
+            "each record says why it has none, and neither reason is a service fault",
+        );
+    }
+
+    #[tokio::test]
+    async fn the_next_page_derives_the_same_context_as_this_one() {
+        let stage = stage(Vec::new(), BatchLoadingState::HasMore(TestBatchInfo));
+
+        let batch = stage
+            .load_changes("consent", "account", "token", options())
+            .await
+            .expect("empty page");
+
+        let next = next_page(batch.state).expect("expected another page");
+        assert_eq!(
+            next.after,
+            options().batch_info.after,
+            "the starting position travels with the batch, so every page of it \
+             derives one context — splitting a batch across two claim pools \
+             would make its seal unbindable",
+        );
+    }
+}

@@ -10,9 +10,10 @@ The following parts of this RFC are implemented:
 
 - ✅ Attestation domain types (`TeePlatform`, `EnclaveType`, `AttestationReport`) — in `bdp-sync-prover`
 - ✅ `EnclaveOperations` trait (sync, not async; no seal/unseal)
-- ✅ `LocalEnclave` (development enclave in `bdp-sync-prover-local`)
+- ✅ `LocalEnclave` (development enclave in `bdp-tee-local`)
 - ✅ Ed25519 signing key derivation via HKDF-SHA256
-- ✅ Per-change Ed25519 signing (`SignedChange`, `signing_payload`)
+- ✅ Per-change Ed25519 signing (`SignedChange`, `signing_payload`) — session-bound and domain-separated since RFC-0008
+- ✅ One IDENTITY report per boot + commitment signature (RFC-0008 Stage 2)
 - ✅ `TransactionSyncProver` pipeline stage (signs changes + generates attestation)
 - ✅ `EnclaveVerifierRegistry` for multi-enclave attestation verification dispatch
 - ✅ Proto wire format (`attestation.proto` with `enclave_type_id`/`enclave_type_version`)
@@ -20,16 +21,23 @@ The following parts of this RFC are implemented:
 
 Not yet implemented:
 
-- ⬜ Sealed KV storage (`SealedKvStore` wrapper, `seal`/`unseal` on `EnclaveOperations`)
-- ⬜ Certificate pinning configuration (embedded CA certs in binary)
-- ⬜ Production TEE backends (Intel TDX, AWS Nitro, AMD SEV-SNP)
+- ✅ Sealed consent storage — as the store envelope with epoch keys (RFC-0010, RFC-0014), not a `SealedKvStore` wrapper
+- ✅ Certificate pinning — `<provider>.upstream_ca_file` makes the client trust only that CA bundle and the manifest discloses its digests (`upstream_pins`, RFC-0016); the CA is configured, not embedded
+- ✅ AMD SEV-SNP backend (RFC-0008, RFC-0009, RFC-0013); ⬜ Intel TDX, AWS Nitro
 - ✅ Client-side attestation verification library (`bdp-sync-validator`)
-- ⬜ Reproducible build pipeline
+- ⬜ Reproducible build pipeline — measurements are published and release-signed per release (RFC-0013, RFC-0016); the build is not yet reproducible by others
+
+> **Superseded in part by [RFC-0008](0008-tee-attestation-plane.md)**,
+> which hardens the enclave identity (zero-key refusal), replaces the
+> per-sync `report_data` with one IDENTITY report per boot, domain-separates
+> and session-binds the signatures, adds the attested runtime manifest, and
+> introduces the AMD SEV-SNP profile. Read RFC-0008 for the current wire and
+> verification contract; the sections below describe the original design.
 
 > **Note:** Some code examples below still reflect the RFC's original
 > design. Where the implementation diverges, a callout box notes the
 > actual code. See the source files in `crates/bdp-sync-prover/` and
-> `crates/bdp-sync-prover-local/` for the canonical implementation.
+> `crates/bdp-tee-local/` for the canonical implementation.
 
 ## Problem Statement
 
@@ -371,7 +379,7 @@ pub enum TeePlatform {
 /// enables a verifier to dispatch to the correct verification logic.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnclaveType {
-    /// Crate name, e.g. `"bdp-sync-prover-local"`.
+    /// Crate name, e.g. `"bdp-tee-local"`.
     pub id: String,
     /// Semantic version, e.g. `"0.1.0"`.
     pub version: String,
@@ -423,7 +431,7 @@ message AttestationReport {
   // [0..32) = SHA-256(commitment_root)
   // [32..64) = Ed25519 verifying key
   bytes report_data = 4;
-  // Enclave software implementation identifier (e.g. "bdp-sync-prover-local").
+  // Enclave software implementation identifier (e.g. "bdp-tee-local").
   string enclave_type_id = 5;
   // Semantic version of the enclave implementation (e.g. "0.1.0").
   string enclave_type_version = 6;
@@ -596,6 +604,22 @@ Length-prefixing the proofs prevents ambiguity when proof sizes vary.
 When `prev_proof` is absent (e.g. `ADDED` changes during initial sync
 where the key path does not yet exist in the tree), `prev_proof_len` is
 zero and no proof bytes follow.
+
+**What the payload does not cover yet.** `TransactionChange.fingerprint`
+— the cross-provider deduplication fingerprint — is *not* covered by this
+signature, even though the stage that produces it runs before the prover.
+Binding it belongs to the wider attestation and identity work, not here:
+it changes these bytes for every change on the wire, so every verifier
+has to move in the same release, and that coordination is that feature's
+to carry. Until it lands, a consumer that needs a fingerprint bound to
+the enclave identity cannot rely on this field.
+
+The pipeline stage that adds it therefore signs *through* the prover
+rather than around it: it implements `ProvedChange`, which yields the
+`CommitmentChange` the payload is built from, so inserting it leaves
+these bytes untouched. `crates/bdp-sync-prover/src/signing.rs` pins the
+layout in a test for exactly that reason — any stage added between the
+commitment stage and the prover must not be able to move a signature.
 
 **3rd-party verification of a single change:**
 
@@ -1198,7 +1222,7 @@ transactions.
 ### Development: Local Enclave
 
 > **Implemented.** The `LocalEnclave` lives in the separate
-> `bdp-sync-prover-local` crate (keeps heavy crypto deps out of
+> `bdp-tee-local` crate (keeps heavy crypto deps out of
 > `bdp-sync-prover`). It uses `TeePlatform::Local` instead of a
 > `Mock` variant.
 
@@ -1211,7 +1235,7 @@ For local development and CI, the `LocalEnclave` provides a software-only
   (same structure as AWS Nitro) signed with the P-384 key.
   `TeePlatform::Local` signals to verifiers that there is no
   hardware root of trust.
-- **Enclave type**: Returns `EnclaveType { id: "bdp-sync-prover-local",
+- **Enclave type**: Returns `EnclaveType { id: "bdp-tee-local",
   version: env!("CARGO_PKG_VERSION") }`.
 
 ```rust
@@ -1228,7 +1252,7 @@ impl LocalEnclave {
 impl EnclaveOperations for LocalEnclave {
     fn enclave_type(&self) -> EnclaveType {
         EnclaveType {
-            id: "bdp-sync-prover-local".to_string(),
+            id: "bdp-tee-local".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
@@ -1277,14 +1301,14 @@ cadence.
 2. ~~**Attestation types**~~ — ✅ `TeePlatform`, `EnclaveType`, `AttestationReport` in `bdp-sync-prover`.
 3. ~~**Proto definitions**~~ — ✅ `attestation.proto` with `enclave_type_id`/`enclave_type_version`, `SyncCommitment` extended.
 4. ~~**`EnclaveOperations` trait**~~ — ✅ Synchronous trait with `enclave_type()`, attestation, signing, public key.
-5. ~~**Signing key derivation**~~ — ✅ `derive_signing_key()` via HKDF-SHA256 in `bdp-sync-prover-local`.
+5. ~~**Signing key derivation**~~ — ✅ `derive_signing_key()` via HKDF-SHA256 in `bdp-tee-local`.
 6. ~~**`LocalEnclave`**~~ — ✅ Development implementation with Ed25519 signing, P-384 COSE_Sign1 attestation, HKDF key derivation.
 7. ~~**Per-change signing**~~ — ✅ `SignedChange`, `signing_payload()` in `bdp-sync-prover`.
 8. ~~**`TransactionSyncProver` pipeline stage**~~ — ✅ Signs changes + generates attestation at sync completion.
 9. ~~**`EnclaveVerifierRegistry`**~~ — ✅ Multi-enclave verification dispatch keyed by `(TeePlatform, enclave_type_id)`.
 10. ~~**gRPC mapping**~~ — ✅ `TransactionChange` includes `signature`; `SyncCommitment` includes attestation, `enclave_public_key`, `sync_timestamp`.
 11. **`SealedKvStore`** — enclave-side seal/unseal wrapper over `KvStore`.
-12. **Certificate pinning** — embed provider CA cert, configure `reqwest` client.
+12. ~~**Certificate pinning**~~ — ✅ RFC-0016: `upstream_ca_file` per provider, `reqwest` trusts only that bundle, digests disclosed in the runtime manifest.
 13. **Verification library** — client-side attestation + per-change signature
     verification. Include `verify_signed_change()` for independent single-change
     verification by the transaction processor.

@@ -58,9 +58,10 @@ pub enum ConsentFeature {
 /// when it refetches the consent record. The wire format is a stable
 /// UPPER_SNAKE_CASE string; new variants are appended and clients should
 /// treat unknown values as [`ConsentErrorCode::Unknown`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ConsentErrorCode {
+    #[default]
     Unspecified,
     Unknown,
     UrlExpired,
@@ -79,12 +80,6 @@ pub enum ConsentErrorCode {
     /// Plaid-specific today, but applicable to any provider that lets
     /// the user choose the institution mid-flow.
     UnsupportedInstitution,
-}
-
-impl Default for ConsentErrorCode {
-    fn default() -> Self {
-        Self::Unspecified
-    }
 }
 
 impl ConsentErrorCode {
@@ -268,9 +263,8 @@ pub struct ConsentRecord<D: Clone> {
     pub redirect_url: Url,
     /// Capabilities supported by this consent.
     ///
-    /// Populated from [`ConsentInitResult::features`] during initialization.
-    /// Uses `#[serde(default)]` so legacy records without this field
-    /// deserialize to an empty vec (treat as no features supported).
+    /// Populated from [`ConsentInitResult::features`] during initialization;
+    /// empty means no features supported.
     #[cfg_attr(feature = "serde", serde(default))]
     pub features: Vec<ConsentFeature>,
 
@@ -340,10 +334,10 @@ pub struct ErrorConsentState {
     pub failed_at: DateTime<Utc>,
     /// Error classification, populated when `status` transitions to `Error`.
     /// Surfaces as the gRPC `ConsentIntegrationDetails.error_code`.
-    /// Back-compat is handled by the storage layer (bdp-store): bincode is not
-    /// self-describing, so appending this field does NOT keep older records
-    /// readable on its own — they are decoded via dedicated legacy readers and
-    /// re-stamped. Do not rely on append-only field addition for compatibility.
+    /// The record is stored as a proto message (bdp-store), so a field added
+    /// here needs a proto field of its own — this state lives in the proto,
+    /// not in `provider_data`. Only `provider_data` is a tagged,
+    /// self-describing CBOR blob that a provider may evolve on its own.
     #[cfg_attr(feature = "serde", serde(default))]
     pub error_code: ConsentErrorCode,
     /// Error detail message (populated when status is Error).
@@ -581,8 +575,8 @@ pub trait ConsentOperations: Send + Sync {
 
     /// Resolve the bank identifier for a specific account under a consent.
     ///
-    /// Returns `None` for legacy consents (V0) or when the provider does
-    /// not support bank identifier resolution.
+    /// Returns `None` when the provider does not support bank identifier
+    /// resolution.
     fn get_bank_identifier(
         &self,
         consent_id: &str,
@@ -590,8 +584,6 @@ pub trait ConsentOperations: Send + Sync {
     ) -> impl Future<Output = Result<Option<BankIdentifier>, DomainError>> + Send;
 
     /// Retrieve the processing version for a consent.
-    ///
-    /// Returns `ProcessingVersion::V0` for legacy consents.
     fn get_processing_version(
         &self,
         consent_id: &str,

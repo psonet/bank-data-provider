@@ -14,16 +14,19 @@
 
 use std::time::Duration;
 
+use bdp_sync_adapter::http::{pin_upstream, with_retry, Attempt, RetryPolicy};
 use reqwest::StatusCode;
 use serde::Deserialize;
-use tracing::warn;
 
 /// Production base URL. Overridable only under the `devmode` feature / tests.
 pub const DEFAULT_BASE_URL: &str = "https://api.teller.io";
 
-const MAX_RETRIES: u32 = 3;
-const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-const MAX_BACKOFF: Duration = Duration::from_secs(8);
+/// Exponential backoff for HTTP 429 responses.
+const RETRY_POLICY: RetryPolicy = RetryPolicy {
+    max_retries: 3,
+    initial_backoff: Duration::from_secs(1),
+    max_backoff: Duration::from_secs(8),
+};
 
 // ── Provider-native response types ──────────────────────────────────────────
 
@@ -183,7 +186,21 @@ impl TellerClient {
     /// certificate and its private key in PEM form, used for mTLS. Pass `None`
     /// in the sandbox, where a client certificate is optional.
     pub fn new(base_url: &str, client_cert_pem: Option<&[u8]>) -> anyhow::Result<Self> {
+        Self::new_pinned(base_url, client_cert_pem, None)
+    }
+
+    /// [`Self::new`] with the upstream CA pinned: when `upstream_ca_pem`
+    /// is given the client trusts only the certificates in it (RFC-0016).
+    pub fn new_pinned(
+        base_url: &str,
+        client_cert_pem: Option<&[u8]>,
+        upstream_ca_pem: Option<&[u8]>,
+    ) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder().use_rustls_tls();
+        if let Some(pem) = upstream_ca_pem {
+            builder = pin_upstream(builder, pem)
+                .map_err(|e| anyhow::anyhow!("invalid Teller upstream CA bundle: {e}"))?;
+        }
         if let Some(pem) = client_cert_pem {
             let identity = reqwest::Identity::from_pem(pem)
                 .map_err(|e| anyhow::anyhow!("invalid Teller client certificate PEM: {e}"))?;
@@ -299,33 +316,29 @@ impl TellerClient {
         op: &str,
         make: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, TellerError> {
-        for attempt in 0..=MAX_RETRIES {
-            let resp = make().send().await?;
-            let status = resp.status();
-
-            if status == StatusCode::TOO_MANY_REQUESTS && attempt < MAX_RETRIES {
-                let backoff = (INITIAL_BACKOFF * 2u32.pow(attempt)).min(MAX_BACKOFF);
-                warn!(
-                    op,
-                    attempt = attempt + 1,
-                    backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
-                    "Teller API rate limited (HTTP 429), retrying after backoff",
-                );
-                tokio::time::sleep(backoff).await;
-                continue;
-            }
-
-            if status.is_success() {
-                return Ok(resp);
-            }
-
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                return Err(TellerError::RateLimited);
-            }
-
-            return Err(error_from_response(resp).await);
-        }
-        Err(TellerError::RateLimited)
+        let make = &make;
+        with_retry(
+            RETRY_POLICY,
+            op,
+            "Teller API rate limited (HTTP 429), retrying after backoff",
+            move || async move {
+                let resp = match make().send().await {
+                    Ok(resp) => resp,
+                    Err(e) => return Attempt::Done(Err(e.into())),
+                };
+                if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                    return Attempt::Retry {
+                        after: None,
+                        exhausted: Err(TellerError::RateLimited),
+                    };
+                }
+                if resp.status().is_success() {
+                    return Attempt::Done(Ok(resp));
+                }
+                Attempt::Done(Err(error_from_response(resp).await))
+            },
+        )
+        .await
     }
 }
 

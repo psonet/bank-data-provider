@@ -113,6 +113,38 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
         DomainError::CommitmentError { message } => {
             internal_error(format!("Commitment error: {message}"))
         }
+        DomainError::TemporarilyUnavailable { message } => unavailable_error(message),
+        // ABORTED: the client retries after the lease window (RFC-0012).
+        DomainError::SyncInProgress {
+            consent_id,
+            account_id,
+            retry_after_secs,
+        } => Status::new(
+            Code::Aborted,
+            format!(
+                "a sync of consent {consent_id} account {account_id} is in progress; \
+                 retry in {retry_after_secs}s"
+            ),
+        ),
+        // UNAVAILABLE: another instance of the deployment serves; this one
+        // waits for an operator.
+        DomainError::Quarantined { reason } => {
+            unavailable_error(format!("instance quarantined: {reason}"))
+        }
+        // Not retryable: the deployment's store went backwards.
+        DomainError::StateRegressed {
+            consent_id,
+            account_id,
+            expected,
+            actual,
+        } => Status::new(
+            Code::FailedPrecondition,
+            format!(
+                "sync head of consent {consent_id} account {account_id} regressed: \
+                 this enclave advanced it to {expected}, the store holds {actual}"
+            ),
+        ),
+
         DomainError::ProviderError { message } | DomainError::Internal { message } => {
             internal_error(message)
         }
@@ -228,11 +260,31 @@ pub fn internal_error(message: impl Into<String>) -> Status {
     Status::new(Code::Internal, message)
 }
 
+/// Returns `UNAVAILABLE` — no typed detail.
+///
+/// The status a client's retry policy acts on, so it belongs only to failures a
+/// retry can actually clear.
+pub fn unavailable_error(message: impl Into<String>) -> Status {
+    Status::new(Code::Unavailable, message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // ── domain_error_to_status mapping tests ────────────────────────────
+
+    /// A transient failure must arrive as the status a retry policy acts on.
+    /// `INTERNAL` would tell a conforming client the request is not worth
+    /// repeating, which is the opposite of what this variant means.
+    #[test]
+    fn temporarily_unavailable_maps_to_unavailable() {
+        let status = domain_error_to_status(DomainError::TemporarilyUnavailable {
+            message: "fingerprinting unavailable".into(),
+        });
+        assert_eq!(status.code(), Code::Unavailable);
+        assert!(status.message().contains("fingerprinting unavailable"));
+    }
 
     #[test]
     fn test_pending_consent_exists_maps_to_already_exists() {

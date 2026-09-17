@@ -7,7 +7,7 @@
 //! generation logic or `NODE_WIDTH` changes:
 //!
 //! ```bash
-//! cargo run --bin generate-srs --release --features bn254,bls12_381
+//! cargo run --bin generate-srs --release
 //! ```
 //!
 //! The current dev SRS is derived from `SHA-256("verkle-kzg-dev-srs")` and
@@ -18,7 +18,6 @@ use std::fs;
 use std::path::PathBuf;
 
 use ark_bls12_381::Bls12_381;
-use ark_bn254::Bn254;
 
 use bdp_sync_commitment_verkle::kzg::{
     compute_lagrange_weights, generate_dev_srs, serialize_srs, serialize_weights,
@@ -52,36 +51,9 @@ fn main() {
         bls_weights_bytes.len()
     );
 
-    // ── BN254 ────────────────────────────────────────────────────────────
-
-    println!("Generating BN254 SRS...");
-    let bn254_srs = generate_dev_srs::<Bn254>();
-    let bn254_srs_bytes = serialize_srs(&bn254_srs);
-    let bn254_srs_path = data_dir.join("bn254_srs.bin");
-    fs::write(&bn254_srs_path, &bn254_srs_bytes).expect("Failed to write BN254 SRS");
-    println!(
-        "  {} ({} bytes)",
-        bn254_srs_path.display(),
-        bn254_srs_bytes.len()
-    );
-
-    println!("Generating BN254 Lagrange weights...");
-    let bn254_weights = compute_lagrange_weights::<ark_bn254::Fr>();
-    let bn254_weights_bytes = serialize_weights(&bn254_weights);
-    let bn254_weights_path = data_dir.join("bn254_weights.bin");
-    fs::write(&bn254_weights_path, &bn254_weights_bytes).expect("Failed to write BN254 weights");
-    println!(
-        "  {} ({} bytes)",
-        bn254_weights_path.display(),
-        bn254_weights_bytes.len()
-    );
-
     // ── Summary ──────────────────────────────────────────────────────────
 
-    let total = bls_srs_bytes.len()
-        + bls_weights_bytes.len()
-        + bn254_srs_bytes.len()
-        + bn254_weights_bytes.len();
+    let total = bls_srs_bytes.len() + bls_weights_bytes.len();
     println!(
         "\nAll SRS and weight files generated ({} bytes total)",
         total

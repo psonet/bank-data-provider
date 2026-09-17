@@ -11,6 +11,7 @@ use crate::{deserialize, kv_to_domain, serialize};
 ///
 /// Key format: `{consent_id}:{account_id}:{cursor}`.
 /// Value format: bincode-serialized [`Snapshot`].
+#[derive(Debug)]
 pub struct SnapshotStoreKv<S> {
     store: S,
 }

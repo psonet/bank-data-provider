@@ -1,0 +1,123 @@
+name: Release registry
+
+# Builds scripts/build-release-registry.sh's site and commits it to the `registry`
+# branch that GitHub Pages serves; called by release.yml, run by hand to rebuild.
+on:
+  workflow_call:
+    inputs:
+      expect-version:
+        description: Release that must be in the listing, e.g. "v1.2.3"; the run fails otherwise.
+        required: false
+        type: string
+      cli-artifact:
+        description: Artifact of the calling run that holds the release CLI; built here when empty.
+        required: false
+        type: string
+  workflow_dispatch:
+
+# Every run rebuilds the whole site from the release listing, so two runs
+# must not interleave: the older snapshot would win if it pushed last.
+concurrency:
+  group: release-registry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Assemble and publish the release registry
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Download the release run's CLI
+        if: inputs.cli-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.cli-artifact }}
+          path: target/release
+
+      - name: Rust cache
+        if: inputs.cli-artifact == ''
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-cli
+
+      # Build scripts export the gRPC contracts from the Buf Schema Registry.
+      - uses: bufbuild/buf-action@v1
+        if: inputs.cli-artifact == ''
+        with:
+          setup_only: true
+
+      - name: Build the CLI
+        if: inputs.cli-artifact == ''
+        run: cargo build --release -p cli
+
+      # RELEASE_SIGNING_RETIRED_PUBLIC_KEYS (whitespace-separated) keeps the
+      # fragments a rotated-out key signed in the registry.
+      - name: Assemble the site
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SIGNING_PUBLIC_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
+          RELEASE_SIGNING_RETIRED_PUBLIC_KEYS: ${{ vars.RELEASE_SIGNING_RETIRED_PUBLIC_KEYS }}
+          EXPECT_VERSION: ${{ inputs.expect-version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_PUBLIC_KEY:-}" ]; then
+            echo "::error::RELEASE_SIGNING_PUBLIC_KEY is not set; refusing to publish fragments that were only checked against themselves"
+            exit 1
+          fi
+          chmod +x target/release/cli
+          args=(--signer "$RELEASE_SIGNING_PUBLIC_KEY")
+          for key in ${RELEASE_SIGNING_RETIRED_PUBLIC_KEYS:-}; do args+=(--signer "$key"); done
+          [ -n "${EXPECT_VERSION:-}" ] && args+=(--expect-version "$EXPECT_VERSION")
+          scripts/build-release-registry.sh \
+            --cli target/release/cli \
+            --repo "$REPO" \
+            --site site \
+            "${args[@]}"
+          jq '{latest, latest_stable, releases: [.releases[].version], measurements: (.measurements | length)}' site/releases.json
+
+      # The branch is the registry's history: every publish is a commit a
+      # consumer can pin, and the diff shows what changed.
+      - name: Commit the site to the registry branch
+        env:
+          REGISTRY_BRANCH: registry
+          SITE_URL: ${{ github.server_url }}/${{ github.repository }}/tree/registry
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if git fetch -q origin "$REGISTRY_BRANCH"; then
+            git worktree add -q pub "origin/$REGISTRY_BRANCH"
+          else
+            git worktree add -q --orphan pub
+          fi
+          # A fragment the branch already serves has a stable URL; a rebuild
+          # that lost one is wrong, whatever the listing says.
+          for published in pub/fragments/*.json; do
+            [ -e "$published" ] || continue
+            [ -e "site/fragments/${published##*/}" ] || {
+              echo "::error::${published##*/} is published but missing from this build; refusing to remove it"
+              exit 1
+            }
+          done
+          rsync -a --delete --exclude .git site/ pub/
+          touch pub/.nojekyll
+          git -C pub add -A
+          if git -C pub diff --cached --quiet; then
+            echo "registry unchanged; nothing to publish"
+            exit 0
+          fi
+          latest=$(jq -r .latest site/releases.json)
+          git -C pub -c user.name='github-actions[bot]' \
+                     -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                     commit -q -m "registry: latest release ${latest}" -m "Built by run ${RUN_ID}."
+          git -C pub push -q origin "HEAD:refs/heads/$REGISTRY_BRANCH"
+          echo "published $(git -C pub rev-parse --short HEAD) to $SITE_URL"

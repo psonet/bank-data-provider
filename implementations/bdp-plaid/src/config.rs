@@ -4,12 +4,16 @@
 //! a HOCON config file. Covers Plaid API credentials, gRPC server
 //! settings, consent store backend, and callback server address.
 
-use std::collections::HashMap;
+use bdp_exchange_rate::ExchangeRateConfig;
+use bdp_fingerprint::FingerprintConfig;
 
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_integration::bank_identifier::BankIdentifierScheme;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
+
+// The `consent.retention` section is shared by every provider (RFC-0014).
+pub use bdp_core::consent::RetentionConfig;
 
 /// Plaid production API base URL.
 ///
@@ -32,164 +36,17 @@ pub(crate) const EU_COUNTRY_CODES: [&str; 15] = [
 
 // ── Store config ──────────────────────────────────────────────────────
 
-/// Configuration for the store backend.
-///
-/// Selects between in-memory (default, no persistence) and SQL
-/// (persistent, Postgres-backed) storage.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum StoreConfig {
-    #[serde(rename = "inmemory")]
-    InMemory,
-    #[serde(rename = "sql")]
-    Sql {
-        connection_string: String,
-        #[serde(default)]
-        sql: SqlStoreConfig,
-    },
-}
-
-/// SQL-specific configuration options.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SqlStoreConfig {
-    #[serde(default = "default_pool_size")]
-    pub pool_size: u32,
-    #[serde(default = "default_pool_idle_timeout")]
-    pub pool_idle_timeout: u64,
-    #[serde(default = "default_cleanup_interval")]
-    pub cleanup_interval_secs: u64,
-}
-
-impl Default for SqlStoreConfig {
-    fn default() -> Self {
-        Self {
-            pool_size: default_pool_size(),
-            pool_idle_timeout: default_pool_idle_timeout(),
-            cleanup_interval_secs: default_cleanup_interval(),
-        }
-    }
-}
-
-fn default_pool_size() -> u32 {
-    16
-}
-
-fn default_pool_idle_timeout() -> u64 {
-    300
-}
-
-fn default_cleanup_interval() -> u64 {
-    300
-}
-
-#[allow(clippy::derivable_impls)] // Default must be InMemory — kept explicit for clarity
-impl Default for StoreConfig {
-    fn default() -> Self {
-        StoreConfig::InMemory
-    }
-}
-
-// ── Commitment config ─────────────────────────────────────────────────
-
-/// Configuration for the commitment tree.
-///
-/// Controls how long commitment tree states are retained per cursor.
-///
-/// # HOCON
-///
-/// ```hocon
-/// commitment {
-///     retention_days = 21
-/// }
-/// ```
-#[derive(Debug, Clone, Deserialize)]
-pub struct CommitmentConfig {
-    /// Number of days to retain commitment tree states per cursor.
-    ///
-    /// Each sync produces a tree state keyed to its outgoing cursor.
-    /// States older than this are evicted. Defaults to 21 days.
-    #[serde(default = "default_commitment_retention_days")]
-    pub retention_days: u32,
-}
-
-impl Default for CommitmentConfig {
-    fn default() -> Self {
-        Self {
-            retention_days: default_commitment_retention_days(),
-        }
-    }
-}
+// The `store { … }` and `commitment { … }` sections are the same for every
+// provider, and are defined with the store wiring they configure. See
+// `bdp_store::config`.
+pub use bdp_store::{CommitmentConfig, CommonConsentConfig, SqlStoreConfig, StoreConfig};
 
 // ── TEE config ────────────────────────────────────────────────────────
 
-/// Configuration for the TEE (Trusted Execution Environment).
-///
-/// The local enclave derives all cryptographic keys deterministically
-/// from the sealing key via HKDF-SHA256 (see RFC-0004):
-///
-/// - **Ed25519 signing key** — per-change signatures.
-/// - **P-384 attestation key** — COSE_Sign1 attestation document signing.
-///
-/// The same sealing key always produces the same enclave identity.
-///
-/// # HOCON
-///
-/// ```hocon
-/// tee {
-///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
-/// }
-/// ```
-#[derive(Clone, Deserialize)]
-pub struct TeeConfig {
-    /// 32-byte sealing key in hexadecimal (64 hex characters).
-    ///
-    /// All enclave keys are derived deterministically from this key.
-    /// Default: all zeros (development only — **must** be overridden
-    /// in production with cryptographically random key material).
-    #[serde(default = "default_sealing_key")]
-    pub sealing_key: String,
-}
-
-// Hand-written `Debug` is mandatory: `sealing_key` is secret key material
-// (all enclave keys derive from it), so `#[derive(Debug)]` would leak it
-// into logs (DH-3). Update this impl in place rather than regenerating it.
-impl std::fmt::Debug for TeeConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TeeConfig")
-            .field("sealing_key", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl Default for TeeConfig {
-    fn default() -> Self {
-        Self {
-            sealing_key: default_sealing_key(),
-        }
-    }
-}
-
-impl TeeConfig {
-    /// Parse the hex-encoded sealing key into a 32-byte array.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key is not valid hex or not exactly 32 bytes.
-    // Startup-boundary function: panics are acceptable here because this
-    // is called once during initialization in main(). Invalid sealing keys
-    // must fail fast with a clear error message.
-    #[allow(clippy::panic)]
-    pub fn parse_sealing_key(&self) -> [u8; 32] {
-        let bytes = hex::decode(&self.sealing_key)
-            .unwrap_or_else(|e| panic!("invalid tee.sealing_key hex: {e}"));
-        bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!(
-                "tee.sealing_key must be exactly 32 bytes (64 hex chars), got {} bytes",
-                v.len()
-            )
-        })
-    }
-}
+// The `tee { ... }` section is shared by every provider, and the sealing-key
+// policy (the all-zero key is refused unless explicitly allowed) lives with
+// the boot. See `bdp_tee_boot::TeeConfig`.
+pub use bdp_tee_boot::TeeConfig;
 
 // ── Root config ───────────────────────────────────────────────────────
 
@@ -247,6 +104,14 @@ pub struct PlaidConfig {
     /// - anything else → rejected at startup by [`validate`](Self::validate).
     pub jurisdiction: String,
 
+    /// PEM bundle of the CA certificate(s) the Plaid API is reached
+    /// through (RFC-0016). When set, the HTTP client trusts **only** these
+    /// certificates for the upstream and the manifest discloses their
+    /// digests as `upstream_pins`; a verifier's production policy requires
+    /// it. Unset means the platform root store.
+    #[serde(default)]
+    pub upstream_ca_file: Option<String>,
+
     /// Language for the Plaid Link UI (ISO 639-1).
     #[serde(default = "default_language")]
     pub language: String,
@@ -268,6 +133,19 @@ pub struct PlaidConfig {
     /// TEE (Trusted Execution Environment) configuration.
     #[serde(default)]
     pub tee: TeeConfig,
+
+    /// Fingerprint-service client configuration.
+    ///
+    /// Required — there is no default endpoint, and no on/off switch. See
+    /// `bdp_fingerprint::FingerprintConfig`.
+    pub fingerprint: FingerprintConfig,
+
+    /// Exchange-rate service client configuration (RFC-0017).
+    ///
+    /// Required — there is no default endpoint, and no on/off switch: every
+    /// request that names a settlement currency converts through it. See
+    /// `bdp_exchange_rate::ExchangeRateConfig`.
+    pub exchange_rate: ExchangeRateConfig,
 
     /// Address for the HTTP callback server (consent redirect handler).
     ///
@@ -454,12 +332,9 @@ impl std::fmt::Debug for PlaidConfig {
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConsentConfig {
-    /// Maximum age in seconds for `user_confirmed_at` in `ExtendConsent`
-    /// requests. Requests with older timestamps are rejected.
-    ///
-    /// Default: 300 (5 minutes).
-    #[serde(default = "default_max_confirmation_age_secs")]
-    pub max_confirmation_age_secs: u64,
+    /// The consent keys every provider shares.
+    #[serde(flatten)]
+    pub common: CommonConsentConfig,
 
     /// Default consent expiration period in days.
     ///
@@ -475,14 +350,10 @@ pub struct ConsentConfig {
 impl Default for ConsentConfig {
     fn default() -> Self {
         Self {
-            max_confirmation_age_secs: default_max_confirmation_age_secs(),
+            common: CommonConsentConfig::default(),
             default_consent_expiration_days: default_consent_expiration_days(),
         }
     }
-}
-
-fn default_max_confirmation_age_secs() -> u64 {
-    300
 }
 
 fn default_consent_expiration_days() -> u64 {
@@ -493,14 +364,6 @@ fn default_consent_expiration_days() -> u64 {
 
 fn default_callback_address() -> String {
     "[::1]:8081".to_string()
-}
-
-fn default_commitment_retention_days() -> u32 {
-    21
-}
-
-fn default_sealing_key() -> String {
-    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
 }
 
 fn default_language() -> String {
@@ -535,51 +398,6 @@ mod tests {
         assert_eq!(config.retention_days, 21);
     }
 
-    // ── TeeConfig ────────────────────────────────────────────────────
-
-    #[test]
-    fn test_tee_default_sealing_key_is_all_zeros() {
-        let config = TeeConfig::default();
-        assert_eq!(config.sealing_key.len(), 64);
-        assert!(config.sealing_key.chars().all(|c| c == '0'));
-    }
-
-    #[test]
-    fn test_parse_sealing_key_valid() {
-        let config = TeeConfig {
-            sealing_key: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
-                .to_string(),
-        };
-        let key = config.parse_sealing_key();
-        assert_eq!(key[0], 0x01);
-        assert_eq!(key[31], 0x20);
-    }
-
-    #[test]
-    fn test_parse_sealing_key_all_zeros() {
-        let config = TeeConfig::default();
-        let key = config.parse_sealing_key();
-        assert_eq!(key, [0u8; 32]);
-    }
-
-    #[test]
-    #[should_panic(expected = "invalid tee.sealing_key hex")]
-    fn test_parse_sealing_key_invalid_hex() {
-        let config = TeeConfig {
-            sealing_key: "not-valid-hex".to_string(),
-        };
-        config.parse_sealing_key();
-    }
-
-    #[test]
-    #[should_panic(expected = "must be exactly 32 bytes")]
-    fn test_parse_sealing_key_wrong_length() {
-        let config = TeeConfig {
-            sealing_key: "0102030405".to_string(), // 5 bytes instead of 32
-        };
-        config.parse_sealing_key();
-    }
-
     // ── PlaidConfig Debug ────────────────────────────────────────────
 
     // ── PlaidConfig validation ────────────────────────────────────────
@@ -599,11 +417,14 @@ mod tests {
             client_id: "test".to_string(),
             secret: "test".to_string(),
             jurisdiction: jurisdiction.to_string(),
+            upstream_ca_file: None,
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
             commitment: CommitmentConfig::default(),
             tee: TeeConfig::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091").expect("valid endpoint"),
             callback_listen_address: "[::1]:8081".to_string(),
             callback_url: callback_url.to_string(),
             webhook_url: webhook_url.map(String::from),
@@ -671,11 +492,14 @@ mod tests {
             client_id: "test-client-id".to_string(),
             secret: "super-secret-value".to_string(),
             jurisdiction: "US".to_string(),
+            upstream_ca_file: None,
             language: "en".to_string(),
             grpc: GrpcServerConfig::default(),
             store: StoreConfig::default(),
             commitment: CommitmentConfig::default(),
             tee: TeeConfig::default(),
+            fingerprint: FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint"),
+            exchange_rate: ExchangeRateConfig::new("127.0.0.1:9091").expect("valid endpoint"),
             callback_listen_address: "[::1]:8081".to_string(),
             callback_url: "https://example.com/callback".to_string(),
             webhook_url: None,
@@ -705,19 +529,6 @@ mod tests {
         assert!(debug.contains("\"DE\""));
         assert!(!debug.contains("country_code"));
         assert!(!debug.contains("bank_identifier_scheme"));
-    }
-
-    /// The `TeeConfig` `Debug` impl must redact the secret `sealing_key`
-    /// rather than printing the raw key material (DH-3).
-    #[test]
-    fn test_tee_config_debug_redacts_sealing_key() {
-        let config = TeeConfig {
-            sealing_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
-        };
-        let debug = format!("{config:?}");
-        assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains("0123456789abcdef"));
     }
 
     // ── jurisdiction → country_codes() expansion ─────────────────────
@@ -887,6 +698,33 @@ mod tests {
             .and_then(|l| l.resolve())
     }
 
+    /// The one section `default.conf` refuses to supply, as a deployment's own
+    /// file would.
+    fn fingerprint_overlay() -> &'static str {
+        r#"plaid {
+            fingerprint {
+                endpoint = "fingerprint.example:8443"
+                attester = "0x00112233445566778899aabbccddeeff00112233"
+            }
+            exchange_rate { endpoint = "rates.example:8443" }
+        }"#
+    }
+
+    /// The embedded `default.conf` names no fingerprint service, so it does not
+    /// deserialize on its own — a deployment must say what it claims against,
+    /// and the process refuses to start until it does. A placeholder endpoint
+    /// would start cleanly and fingerprint nothing, which is the failure this
+    /// absence exists to prevent.
+    #[test]
+    fn the_embedded_default_config_has_no_fingerprint_endpoint() {
+        let err = load_hocon(include_str!("../resources/default.conf"))
+            .expect_err("no endpoint is supplied, and none is invented");
+        assert!(
+            err.to_string().contains("fingerprint"),
+            "the error must name the missing section: {err}"
+        );
+    }
+
     /// Minimal HOCON envelope wrapping the contents of a `plaid { ... }`
     /// block. Tests pass just the body.
     fn hocon_envelope(plaid_body: &str) -> String {
@@ -895,6 +733,8 @@ mod tests {
                 client_id = "test"
                 secret = "test"
                 callback_url = "https://example.com/callback"
+                fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }}
+                exchange_rate {{ endpoint = "127.0.0.1:9091" }}
                 {plaid_body}
             }}"#,
         )
@@ -1036,10 +876,16 @@ mod tests {
     /// verifies only that the embedded HOCON parses against the new
     /// schema (i.e. release-sequencing constraint between P1 and P4 is
     /// upheld).
+    ///
+    /// The fingerprint endpoint is supplied here rather than by the file:
+    /// `default.conf` deliberately names no service to claim against, so a
+    /// deployment that omits it fails to start. See
+    /// `the_embedded_default_config_has_no_fingerprint_endpoint`.
     #[test]
     fn test_default_conf_deserializes_with_new_schema() {
         let raw = include_str!("../resources/default.conf");
-        let root = load_hocon(raw).expect("default.conf must deserialize against the new schema");
+        let root = load_hocon(&format!("{raw}\n{}", fingerprint_overlay()))
+            .expect("default.conf must deserialize against the new schema");
 
         assert_eq!(
             root.plaid.jurisdiction, "US",

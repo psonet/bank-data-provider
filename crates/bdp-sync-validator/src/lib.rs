@@ -1,14 +1,26 @@
-//! Sync validation library (RFC-0003, RFC-0004).
+//! Sync validation library (RFC-0003, RFC-0004, RFC-0008).
 //!
-//! Provides standalone verification of the three cryptographic artifacts
+//! Provides standalone verification of the cryptographic artifacts
 //! produced by the sync pipeline:
 //!
 //! - **Commitment proofs** — Verkle tree KZG proofs proving that a key
 //!   maps to a value (or is absent) under a given root.
 //! - **Per-change signatures** — Ed25519 signatures binding each change
-//!   to the enclave's attestation identity.
-//! - **Attestation reports** — TEE attestation documents binding the
-//!   commitment root and Ed25519 public key to the enclave measurement.
+//!   to the enclave identity and to the sync session it was served in.
+//! - **Commitment signatures** — the enclave's signature over the
+//!   session-level facts of the final `SyncCommitment`.
+//! - **Attestation reports** — the enclave's boot IDENTITY report binding
+//!   its Ed25519 public key and runtime-manifest digest to the measurement.
+//! - **Runtime manifests** — the disclosed data-source manifest: digest
+//!   recomputation and a consumer-chosen source policy (production vs
+//!   sandbox/mock).
+//! - **AMD SEV-SNP reports** — VCEK → ASK → ARK chain to a trusted root,
+//!   report signature, identity binding, and the platform-neutral
+//!   attestation policy (measurements, policy bits, TCB floors).
+//! - **Deployment registrations** — the SRA's attester (secp256k1 wallet)
+//!   key certifying the enclave key: the recoverable signature and the
+//!   address it recovers to, coverage of the presented enclave, and
+//!   membership of the attester in the consumer's trusted set.
 //!
 //! The crate is designed for dual use:
 //!
@@ -19,14 +31,59 @@
 #![allow(unsafe_code)] // C FFI boundary (cdylib) requires unsafe + #[no_mangle]
 
 pub mod attestation;
+pub mod crl;
+pub mod domain;
 pub mod error;
+pub mod manifest;
+pub mod policy;
+pub mod proof;
+pub mod registration;
+pub mod registry;
 pub mod signature;
+pub mod snp;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_pki;
 
 // Re-export key public types and functions for convenience.
-pub use attestation::{verify_local_attestation, verify_report_data_binding};
+pub use attestation::{
+    identity_report_data, verify_identity_binding, verify_local_attestation, verify_local_document,
+    LocalAttestationSummary,
+};
+pub use crl::{check_revocation, crl_der, crl_ders, CrlError, RevocationCheck};
 pub use error::{AttestationVerificationError, SignatureVerificationError};
+pub use manifest::{
+    manifest_digest, verify_manifest_digest, ManifestFields, ManifestVerificationError,
+    SourcePolicy, SourceViolation, MANIFEST_SCHEMA_VERSION,
+};
+pub use policy::{
+    AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts, ReportSigningKey, RevocationFacts,
+};
+pub use proof::{
+    check_srs_digest, is_dev_srs, verify_change_proof, PreviousProof, ProofFields,
+    ProofVerificationError,
+};
+pub use registration::{
+    verify_registration, AttesterAddress, RegistrationFields, RegistrationVerificationError,
+    ATTESTER_ADDRESS_LEN, ATTESTER_PUBLIC_KEY_LEN, SIGNATURE_LEN,
+};
+pub use registry::{
+    BinaryEntry, MeasurementEntry, RegistryError, VerifierRegistry, REGISTRY_SCHEMA_VERSION,
+};
 pub use signature::{
-    build_signing_payload, compute_content_hash, compute_id_hash, verify_change_signature,
+    build_change_signing_message, build_commitment_signing_message, build_handle_message,
+    build_settlement_signing_message, build_signing_payload, compute_content_hash, compute_id_hash,
+    decode_committee_key, decode_seal_fold, verify_change_signature, verify_commitment_signature,
+    verify_settlement_signature, ChangeFields, CommitmentFields, SettlementFields, HANDLE_DOMAIN,
+};
+pub use snp::{
+    verify_snp_attestation_with_crls, verify_snp_report, SnpReportSummary, SnpRoots,
+    SnpVerificationError,
+};
+// The SRS loader, so a verifier can install the prover's SRS by digest
+// (RFC-0010) without depending on the verkle crate directly.
+pub use bdp_sync_commitment_verkle::{
+    dev_srs_digest, explicit_srs_digest, install_bls12_381_srs, install_embedded_dev_srs,
+    install_srs_from_spec, installed_srs_digest, load_srs, SrsError, SrsFormat, SrsSpec,
 };
 
 // ── Commitment proof verification ───────────────────────────────────────
@@ -45,6 +102,12 @@ pub type Commitment = <VerkleSyncCommitment as SyncCommitment>::Commitment;
 /// Returns `true` if the proof proves that `key` maps to `value` (or
 /// is absent if `value` is `None`) under the given root commitment.
 ///
+/// Returns `false` when no SRS was installed in this process, which is
+/// indistinguishable here from a forged proof: a consumer that forgot
+/// [`install_srs_from_spec`] (or [`install_embedded_dev_srs`] for
+/// development) sees every proof fail. Call [`explicit_srs_digest`] first
+/// to tell the two apart.
+///
 /// # Arguments
 ///
 /// * `root` — serialized root commitment (48-byte compressed BLS12-381 G1).
@@ -57,10 +120,54 @@ pub fn verify(
     value: Option<&BlsFr>,
     proof: &CommitmentProof,
 ) -> bool {
+    // Never verify under a defaulted SRS: the caller must have installed one
+    // (`install_srs_from_spec`, or `install_embedded_dev_srs` for development).
+    if explicit_srs_digest().is_none() {
+        return false;
+    }
     VerkleSyncCommitment::verify(root, key, value, proof)
 }
 
 // ── FFI bindings ────────────────────────────────────────────────────────
+//
+// Compiled only with the `ffi` feature, which the C library build enables
+// (`cargo build -p bdp-sync-validator --features ffi`). Without it the
+// crate exports no `#[no_mangle]` symbols, so a Rust dependency graph that
+// links this crate twice (its own tests do, through the local prover and
+// RA-TLS) does not end in duplicate symbols at link time.
+
+/// Install the embedded development SRS for this process (C ABI).
+///
+/// Verification refuses to run until an SRS is installed. Returns 1 on
+/// success and 0 if another SRS is already installed.
+#[cfg(feature = "ffi")]
+#[no_mangle]
+pub extern "C" fn bdp_install_dev_srs() -> i32 {
+    i32::from(install_embedded_dev_srs().is_ok())
+}
+
+/// Install an SRS from its canonical bytes (the `bdp-srs-bin` layout) for
+/// this process (C ABI). The caller pins the bytes; this checks the
+/// setup is genuine (standard generators, shared `τ`) and installs it once.
+///
+/// # Safety
+///
+/// `srs_ptr` must point to `srs_len` readable bytes.
+///
+/// Returns 1 on success, 0 if the bytes do not parse, the setup is
+/// inconsistent, or an SRS is already installed.
+#[cfg(feature = "ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn bdp_install_srs(srs_ptr: *const u8, srs_len: usize) -> i32 {
+    if srs_ptr.is_null() {
+        return 0;
+    }
+    let bytes = std::slice::from_raw_parts(srs_ptr, srs_len);
+    let Ok(srs) = bdp_sync_commitment_verkle::KzgSrs::from_canonical_bytes(bytes) else {
+        return 0;
+    };
+    i32::from(install_bls12_381_srs(srs).is_ok())
+}
 
 /// FFI-compatible proof verification.
 ///
@@ -74,6 +181,7 @@ pub fn verify(
 /// - `proof_ptr` + `proof_len`: contiguous byte slice
 ///
 /// Returns 1 for valid proof, 0 for invalid proof.
+#[cfg(feature = "ffi")]
 #[no_mangle]
 pub unsafe extern "C" fn bdp_verify_proof(
     root_ptr: *const u8,

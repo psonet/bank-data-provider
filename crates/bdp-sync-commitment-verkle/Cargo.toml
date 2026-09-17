@@ -7,21 +7,24 @@ license.workspace = true
 
 [features]
 default = ["bls12_381"]
-bn254 = ["dep:ark-bn254"]
 bls12_381 = ["dep:ark-bls12-381"]
 blst = ["bls12_381", "dep:blst"]
+# Fetch the SRS from http(s) sources at startup (RFC-0010). Off for the
+# validator cdylib; on in binaries and the CLI.
+fetch = ["dep:reqwest"]
 
 [dependencies]
+bdp-misc.workspace = true
 # Workspace crates — commitment tree traits
 bdp-sync-commitment = { workspace = true }
 
 # Cryptography — elliptic curves and polynomial commitments
 ark-bls12-381 = { workspace = true, optional = true }
-ark-bn254 = { version = "0.5", optional = true }
 ark-ff = { workspace = true, features = ["parallel"] }
 ark-ec = { workspace = true, features = ["parallel"] }
 ark-serialize = { workspace = true }
 sha2 = { workspace = true }
+hex = { workspace = true }
 
 # BLST — optimised BLS12-381 (optional, enabled by `blst` feature)
 blst = { version = "0.3", optional = true }
@@ -33,10 +36,17 @@ hashbrown = "0.16"
 # Serialization
 serde = { workspace = true }
 bincode = { workspace = true }
+serde_json.workspace = true
+
+# SRS provenance (RFC-0010): errors, startup logging, optional fetching
+thiserror.workspace = true
+tracing.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 
 [dev-dependencies]
 # Cryptography — hashing (test fixtures)
 sha2 = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 # Benchmarking
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -44,7 +54,7 @@ criterion = { version = "0.5", features = ["html_reports"] }
 [[bin]]
 name = "generate-srs"
 path = "src/bin/generate_srs.rs"
-required-features = ["bn254", "bls12_381"]
+required-features = ["bls12_381"]
 
 [[bench]]
 name = "bench"

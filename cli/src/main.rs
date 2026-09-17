@@ -47,8 +47,13 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    compute_content_hash, compute_id_hash, verify_change_signature, verify_local_attestation,
-    verify_report_data_binding,
+    check_srs_digest, compute_content_hash, compute_id_hash, crl_ders, decode_committee_key,
+    decode_seal_fold, install_srs_from_spec, is_dev_srs, manifest_digest, verify_change_proof,
+    verify_change_signature, verify_commitment_signature, verify_local_attestation,
+    verify_registration, verify_settlement_signature, verify_snp_attestation_with_crls,
+    AttestationPolicy, ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
+    ProofVerificationError, RegistrationFields, RevocationFacts, SettlementFields, SnpRoots,
+    SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
 };
 
 // ── CLI argument definitions ────────────────────────────────────────────────
@@ -80,6 +85,165 @@ enum Command {
     Transaction {
         #[command(subcommand)]
         action: TransactionAction,
+    },
+    /// Operator attester key: certify an enclave's identity (RFC-0008 §2.2)
+    Attester {
+        #[command(subcommand)]
+        action: AttesterAction,
+    },
+    /// TEE image tooling
+    Tee {
+        #[command(subcommand)]
+        action: TeeAction,
+    },
+    /// Release signing of verifier-registry fragments (RFC-0016)
+    Release {
+        #[command(subcommand)]
+        action: ReleaseAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseAction {
+    /// Generate a release signing key. Writes the 32-byte Ed25519 seed as
+    /// hex to `--out`; prints the public key verifiers list under
+    /// `release_signers`.
+    Keygen {
+        #[arg(long)]
+        out: String,
+    },
+    /// Sign a registry fragment's measurements and binaries. Appends to
+    /// its `signatures`; other fields are left as they are.
+    Sign {
+        /// The fragment to sign (e.g. attestation-registry-<version>.json).
+        #[arg(long, value_name = "FILE")]
+        registry: String,
+        /// Seed file written by `release keygen`.
+        #[arg(long, value_name = "FILE", conflicts_with = "key_env")]
+        key: Option<String>,
+        /// Name of an environment variable holding the hex seed (for CI,
+        /// where the secret should not touch the disk).
+        #[arg(long = "key-env", value_name = "VAR")]
+        key_env: Option<String>,
+        /// Label recorded with the signature.
+        #[arg(long, value_name = "TEXT", default_value = "")]
+        label: String,
+        /// Where to write the signed fragment. Default: in place.
+        #[arg(long, value_name = "FILE")]
+        out: Option<String>,
+    },
+    /// Check a fragment's signatures; with `--signer`, require one of them
+    /// to be by that key. Exit 1 when a signature or field is missing or
+    /// wrong; exit 2 when the file cannot be read as a registry of this
+    /// schema; exit 3 when it is signed, but by none of the accepted keys.
+    Verify {
+        #[arg(long, value_name = "FILE")]
+        registry: String,
+        /// Accepted signer public key, hex (repeatable).
+        #[arg(long, value_name = "HEX")]
+        signer: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TeeAction {
+    /// Precompute the SEV-SNP launch measurement of a guest image, before it
+    /// ever boots: the value for `tee.snp.peer_measurements`, for
+    /// `attester sign --measurement`, and for `--accept-measurement`.
+    ///
+    /// The measurement covers the whole initial guest memory (OVMF, and with
+    /// measured direct boot the kernel, initrd and command line) plus the
+    /// vCPU count and model — not just the BDP binary. Use the exact files
+    /// and settings the VMM will launch with.
+    Measure {
+        /// OVMF firmware image (the AmdSev/SEV-SNP build with metadata).
+        #[arg(long, value_name = "PATH")]
+        ovmf: String,
+        /// Kernel image, for measured direct boot.
+        #[arg(long, value_name = "PATH")]
+        kernel: Option<String>,
+        /// Initrd, for measured direct boot (requires --kernel).
+        #[arg(long, value_name = "PATH", requires = "kernel")]
+        initrd: Option<String>,
+        /// Kernel command line, for measured direct boot (requires --kernel).
+        #[arg(long, value_name = "STRING", requires = "kernel")]
+        cmdline: Option<String>,
+        /// Number of vCPUs the guest is launched with.
+        #[arg(long, default_value_t = 1)]
+        vcpus: u32,
+        /// vCPU model as the `sev` crate names it, e.g. EPYC-Milan, EPYC-Genoa,
+        /// EPYC-Turin, EPYC-v4.
+        #[arg(long = "cpu-type", default_value = "EPYC-Milan")]
+        cpu_type: String,
+        /// Virtual machine monitor: qemu, ec2 or krun.
+        #[arg(long, default_value = "qemu")]
+        vmm: String,
+        /// Emit a verifier-registry fragment (RFC-0013) with this one
+        /// measurement on stdout instead of the bare hex.
+        #[arg(long)]
+        json: bool,
+        /// Label for the registry entry (with --json). Default: the profile.
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+        /// Precomputed OVMF hash (hex) to use instead of hashing --ovmf's pages.
+        #[arg(long = "ovmf-hash", value_name = "HEX")]
+        ovmf_hash: Option<String>,
+        /// The guest's SEV_FEATURES (VMSA guest features) as a hex value,
+        /// e.g. 0x1 (SNPActive only, the default) or 0x21 (with debug-swap).
+        /// They are part of the launch digest: a guest launched with other
+        /// features never lands on a measurement computed without them.
+        #[arg(long = "guest-features", value_name = "HEX", default_value = "0x1")]
+        guest_features: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AttesterAction {
+    /// Generate an attester key: the SRA's secp256k1 wallet key. Writes the
+    /// 32-byte scalar as hex to `--out`; prints the compressed public key
+    /// and the EIP-55 checksummed Ethereum address that is the SRA's L2
+    /// identity.
+    Keygen {
+        /// Where to write the seed. The attester key is the SRA's secp256k1
+        /// wallet key — the organisation's credential (RFC-0015): keep it in
+        /// the secret store, from which the BDP (`fingerprint.attester_key_file`),
+        /// the submitter and this CLI load it.
+        #[arg(long)]
+        out: String,
+    },
+    /// Sign a deployment registration from an enclave's identity request
+    /// (`tee.identity_request_file`): the attestation document in it is
+    /// verified first, and the enclave key, measurement, manifest digest and
+    /// TCB are taken from the verified document, never from the command line.
+    Sign {
+        /// Attester seed file from `keygen` (32-byte secp256k1 scalar, hex).
+        #[arg(long)]
+        key: String,
+        /// The identity request the enclave wrote at boot (JSON).
+        #[arg(long = "identity-request", value_name = "FILE")]
+        identity_request: String,
+        /// Additional accepted launch measurement, hex (repeatable): the
+        /// next release during a rolling upgrade. The verified document's
+        /// own measurement is always included.
+        #[arg(long = "also-measurement", value_name = "HEX")]
+        also_measurement: Vec<String>,
+        /// AMD CRL(s), PEM or DER, consulted for the SEV-SNP chain (repeatable).
+        #[arg(long = "amd-crl", value_name = "FILE")]
+        amd_crl: Vec<String>,
+        /// Sign for a local-profile (software) enclave. Development only: the
+        /// document is self-signed, so this certifies configuration, not
+        /// hardware.
+        #[arg(long = "allow-local")]
+        allow_local: bool,
+        /// Where to write the hex registration (`tee.deployment_registration_file`).
+        #[arg(long)]
+        out: String,
+    },
+    /// Decode and check a registration file.
+    Show {
+        /// Registration hex file.
+        #[arg(long)]
+        registration: String,
     },
 }
 
@@ -165,6 +329,62 @@ enum TransactionAction {
         /// End date: "now", -Nd/-Nw/-Nh/-Nm, DD.MM.YYYY, YYYY-MM-DD, or epoch seconds
         #[arg(long, value_parser = parse_timestamp)]
         end: i64,
+        /// Reject the stream unless the disclosed runtime manifest passes the
+        /// production source policy (RFC-0008 §4.5): real provider, release
+        /// build, production host and environment, non-zero sealing key.
+        #[arg(long)]
+        require_production: bool,
+        /// Accept only these launch measurements (hex; repeatable). With none
+        /// given any measurement passes (development).
+        #[arg(long = "accept-measurement", value_name = "HEX")]
+        accept_measurement: Vec<String>,
+        /// Minimum TCB component version, `name=version` (repeatable), e.g.
+        /// `snp=21`, `microcode=209`. SEV-SNP only.
+        #[arg(long = "tcb-floor", value_name = "NAME=VER")]
+        tcb_floor: Vec<String>,
+        /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010): a file
+        /// path, `file://` or `http(s)://` URL of the Ethereum KZG ceremony
+        /// file. Without it the embedded development SRS is used, which a
+        /// production prover does not run.
+        #[arg(long = "srs", value_name = "PATH|URL")]
+        srs: Option<String>,
+        /// Layout of `--srs`: `ethereum-kzg-json` (default) or
+        /// `bdp-srs-bin` — the canonical bytes of
+        /// `bdp-sync-commitment-verkle` (`KzgSrs::canonical_bytes`, i.e.
+        /// `parse_ethereum_kzg_json(..)?.canonical_bytes()`), which no
+        /// shipped tool writes today; the validator's C ABI
+        /// `bdp_install_srs` accepts only that format.
+        #[arg(
+            long = "srs-format",
+            value_name = "FORMAT",
+            default_value = "ethereum-kzg-json"
+        )]
+        srs_format: String,
+        /// SHA-256 (hex) of the `--srs` bytes. Required with `--srs`.
+        #[arg(long = "srs-sha256", value_name = "HEX")]
+        srs_sha256: Option<String>,
+        /// The last commitment accepted for this account, as
+        /// `<sequence>:<commitment_root hex>` (RFC-0012): the stream must
+        /// carry sequence + 1 with that root as its previous root.
+        #[arg(long = "after", value_name = "SEQ:ROOT")]
+        after: Option<String>,
+        /// Verifier registry file (RFC-0013; repeatable, merged): YOUR
+        /// policy — accepted measurements, TCB floors,
+        /// accepted SRS digests, release signers, require_production. The
+        /// flags above add to it.
+        #[arg(long = "registry", value_name = "FILE")]
+        registry: Vec<String>,
+        /// A release's published registry fragment (RFC-0016; repeatable):
+        /// contributes measurements and binaries only, and only when a key
+        /// listed under your policy's `release_signers` signed it.
+        #[arg(long = "release-fragment", value_name = "FILE")]
+        release_fragment: Vec<String>,
+        /// AMD certificate revocation list, PEM or DER (RFC-0016;
+        /// repeatable; the registry's `amd_crls` add to it). The one issued
+        /// by the chain's ARK is verified and consulted; the production
+        /// policy rejects a chain it cannot check.
+        #[arg(long = "amd-crl", value_name = "FILE")]
+        amd_crl: Vec<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -177,7 +397,391 @@ enum TransactionAction {
         end: i64,
         #[arg(long)]
         cursor: String,
+        /// Reject the stream unless the disclosed runtime manifest passes the
+        /// production source policy (RFC-0008 §4.5).
+        #[arg(long)]
+        require_production: bool,
+        /// Accept only these launch measurements (hex; repeatable).
+        #[arg(long = "accept-measurement", value_name = "HEX")]
+        accept_measurement: Vec<String>,
+        /// Minimum TCB component version, `name=version` (repeatable).
+        #[arg(long = "tcb-floor", value_name = "NAME=VER")]
+        tcb_floor: Vec<String>,
+        /// KZG SRS to verify the RFC-0003 proofs under (RFC-0010).
+        #[arg(long = "srs", value_name = "PATH|URL")]
+        srs: Option<String>,
+        /// Layout of `--srs`: `ethereum-kzg-json` (default) or
+        /// `bdp-srs-bin` — the canonical bytes of
+        /// `bdp-sync-commitment-verkle` (`KzgSrs::canonical_bytes`, i.e.
+        /// `parse_ethereum_kzg_json(..)?.canonical_bytes()`), which no
+        /// shipped tool writes today; the validator's C ABI
+        /// `bdp_install_srs` accepts only that format.
+        #[arg(
+            long = "srs-format",
+            value_name = "FORMAT",
+            default_value = "ethereum-kzg-json"
+        )]
+        srs_format: String,
+        /// SHA-256 (hex) of the `--srs` bytes. Required with `--srs`.
+        #[arg(long = "srs-sha256", value_name = "HEX")]
+        srs_sha256: Option<String>,
+        /// The last commitment accepted, `<sequence>:<commitment_root hex>`
+        /// (RFC-0012).
+        #[arg(long = "after", value_name = "SEQ:ROOT")]
+        after: Option<String>,
+        /// Verifier registry file (RFC-0013; repeatable, merged).
+        #[arg(long = "registry", value_name = "FILE")]
+        registry: Vec<String>,
+        /// A release's published registry fragment (RFC-0016; repeatable).
+        #[arg(long = "release-fragment", value_name = "FILE")]
+        release_fragment: Vec<String>,
+        /// AMD certificate revocation list, PEM or DER (RFC-0016; repeatable).
+        #[arg(long = "amd-crl", value_name = "FILE")]
+        amd_crl: Vec<String>,
     },
+}
+
+/// Load and merge the verifier's `--registry` policy files and the
+/// `--release-fragment` files it was handed (RFC-0016): fragments
+/// contribute measurements and binaries only, and only when a listed
+/// release signer signed them.
+///
+/// A `--registry` file carrying `signatures` is a release fragment and is
+/// refused: as policy its trust-expanding fields would be taken at face
+/// value. Under production — the `--require-production` flag or any
+/// policy file's `require_production`, since the two are OR-ed — fragments
+/// without a `release_signers` entry to check them against are refused
+/// too. Both exit 2 (configuration).
+fn load_registries(
+    require_production: bool,
+    policy_paths: &[String],
+    fragment_paths: &[String],
+) -> VerifierRegistry {
+    let load = |flag: &str, path: &String| {
+        VerifierRegistry::load(path).unwrap_or_else(|e| {
+            eprintln!("{flag} {path}: {e}");
+            std::process::exit(2);
+        })
+    };
+    let mut policy: Vec<VerifierRegistry> = Vec::with_capacity(policy_paths.len() + 1);
+    for (path, registry) in policy_paths
+        .iter()
+        .map(|p| (p, load("--registry", p)))
+        .collect::<Vec<_>>()
+    {
+        if registry.is_fragment() {
+            eprintln!(
+                "--registry {path}: this file carries release signatures, so it is a release \
+                 fragment, not a policy; pass it as --release-fragment"
+            );
+            std::process::exit(2);
+        }
+        policy.push(registry);
+    }
+    if require_production {
+        // The flag is OR-ed into the registry below; the merge must see it
+        // so an unsigned fragment is refused for a flag-only production run.
+        policy.push(VerifierRegistry {
+            require_production: true,
+            ..VerifierRegistry::default()
+        });
+    }
+    let fragments = fragment_paths
+        .iter()
+        .map(|p| load("--release-fragment", p))
+        .collect();
+    let merged = VerifierRegistry::merge_all(policy, fragments).unwrap_or_else(|e| {
+        eprintln!("--registry: {e}");
+        std::process::exit(2);
+    });
+    for ignored in &merged.ignored {
+        eprintln!(
+            "--release-fragment {}: {} measurement(s) and {} binar{} ignored: {}",
+            fragment_paths[ignored.index],
+            ignored.measurements,
+            ignored.binaries,
+            if ignored.binaries == 1 { "y" } else { "ies" },
+            ignored.reason
+        );
+    }
+    for index in &merged.stripped {
+        eprintln!(
+            "--release-fragment {}: carries policy fields (attesters, signers, pins, keys, \
+             floors); a fragment has no say over them, dropped",
+            fragment_paths[*index]
+        );
+    }
+    if merged.unsigned_fragments_accepted && !fragment_paths.is_empty() {
+        eprintln!(
+            "warning: no release_signers listed in --registry; the release fragments' \
+             measurements were accepted without a signature check"
+        );
+    }
+    merged.registry
+}
+
+fn handle_release(action: ReleaseAction) {
+    use ed25519_dalek::SigningKey;
+    use zeroize::Zeroize as _;
+
+    fn load_signing_key(key: Option<String>, key_env: Option<String>) -> SigningKey {
+        let mut seed_hex = match (key, key_env) {
+            (Some(path), _) => std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(1);
+            }),
+            (None, Some(var)) => std::env::var(&var).unwrap_or_else(|_| {
+                eprintln!("environment variable {var} is not set");
+                std::process::exit(1);
+            }),
+            (None, None) => {
+                eprintln!("pass --key <file> or --key-env <VAR>");
+                std::process::exit(2);
+            }
+        };
+        let mut seed = decode_hex32("release signing seed", &seed_hex);
+        let signing_key = SigningKey::from_bytes(&seed);
+        // The release identity lives no longer in this process than
+        // building the key takes.
+        seed.zeroize();
+        seed_hex.zeroize();
+        signing_key
+    }
+
+    match action {
+        ReleaseAction::Keygen { out } => {
+            let key = SigningKey::generate(&mut rand_core::OsRng);
+            if let Err(e) = write_secret_file(&out, &hex::encode(key.to_bytes())) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!("Release signing seed written to {out} (secret)");
+            eprintln!(
+                "  Public key: {}  (verifiers list it under release_signers)",
+                hex::encode(key.verifying_key().as_bytes())
+            );
+        }
+        ReleaseAction::Sign {
+            registry,
+            key,
+            key_env,
+            label,
+            out,
+        } => {
+            let signing_key = load_signing_key(key, key_env);
+            let mut fragment = VerifierRegistry::load(&registry).unwrap_or_else(|e| {
+                eprintln!("{registry}: {e}");
+                std::process::exit(2);
+            });
+            if let Err(e) = fragment.sign_release(&signing_key, &label) {
+                eprintln!("{registry}: {e}");
+                std::process::exit(2);
+            }
+            let out = out.unwrap_or(registry);
+            if let Err(e) = std::fs::write(&out, fragment.to_json()) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!(
+                "Signed {} measurement(s) and {} binar{} in {out} as {}",
+                fragment.measurements.len(),
+                fragment.binaries.len(),
+                if fragment.binaries.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                hex::encode(signing_key.verifying_key().as_bytes())
+            );
+        }
+        ReleaseAction::Verify { registry, signer } => {
+            let accepted: Vec<[u8; 32]> =
+                signer.iter().map(|s| decode_hex32("--signer", s)).collect();
+            // `load` already refuses a signature that does not verify.
+            let fragment = VerifierRegistry::load(&registry).unwrap_or_else(|e| {
+                eprintln!("{registry}: {e}");
+                std::process::exit(if e.is_content_failure() { 1 } else { 2 });
+            });
+            let signers = fragment
+                .verified_release_signers()
+                .expect("validated on load");
+            if signers.is_empty() {
+                eprintln!("{registry}: unsigned");
+                std::process::exit(1);
+            }
+            for s in &signers {
+                eprintln!(
+                    "{registry}: signature by {} verified \u{2713}",
+                    hex::encode(s)
+                );
+            }
+            if !accepted.is_empty() && !signers.iter().any(|s| accepted.contains(s)) {
+                eprintln!("{registry}: signed, but by none of the --signer keys");
+                std::process::exit(3);
+            }
+        }
+    }
+}
+
+/// Parse `--after <sequence>:<root hex>` into the last accepted head.
+///
+/// The error is the message to print; the caller decides what to do with it
+/// (the CLI prints it and exits 2).
+fn parse_after(after: &str) -> Result<(u64, [u8; 48]), String> {
+    let (seq, root) = after
+        .split_once(':')
+        .ok_or_else(|| "--after must be <sequence>:<commitment_root hex>".to_string())?;
+    let seq: u64 = seq
+        .parse()
+        .map_err(|_| format!("--after: '{seq}' is not a sequence number"))?;
+    let root =
+        bdp_misc::decode_hex0x(root).map_err(|_| "--after: the root must be hex".to_string())?;
+    let root: [u8; 48] = root.as_slice().try_into().map_err(|_| {
+        format!(
+            "--after: the root must be a 48-byte compressed commitment (got {} bytes)",
+            root.len()
+        )
+    })?;
+    Ok((seq, root))
+}
+
+/// [`parse_after`] on the optional flag; a malformed value exits 2.
+fn parse_after_or_exit(after: Option<String>) -> Option<(u64, [u8; 48])> {
+    after
+        .map(|a| parse_after(&a))
+        .transpose()
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        })
+}
+
+/// The RFC-0012 continuity verdict for a finished stream.
+///
+/// `commitment` is the `(sequence, prev_commitment_root)` of the stream's
+/// last `SyncCommitment`, or `None` when the stream ended without one, in
+/// which case there is nothing a consumer can check continuity or policy
+/// against: under `--after` (the caller expects a successor) or
+/// `--require-production` that is a refusal, not a pass. `after` is what
+/// `--after` last accepted; the next commitment must be its successor.
+fn continuity_verdict(
+    after: Option<&(u64, [u8; 48])>,
+    commitment: Option<(u64, &[u8])>,
+    require_production: bool,
+) -> Result<(), String> {
+    let Some((sequence, prev_root)) = commitment else {
+        return if after.is_some() || require_production {
+            Err("the stream ended without a SyncCommitment".to_string())
+        } else {
+            Ok(())
+        };
+    };
+    let Some((after_seq, after_root)) = after else {
+        return Ok(());
+    };
+    if sequence == after_seq.saturating_add(1) && prev_root == after_root.as_slice() {
+        Ok(())
+    } else {
+        Err(format!(
+            "commitment #{sequence} does not follow #{after_seq} (prev root {})",
+            hex::encode(prev_root)
+        ))
+    }
+}
+
+/// Build the SRS spec from the CLI flags.
+fn srs_spec(srs: Option<String>, srs_format: &str, srs_sha256: Option<String>) -> SrsSpec {
+    let Some(source) = srs else {
+        if srs_sha256.is_some() {
+            eprintln!("--srs-sha256 given without --srs: nothing to pin");
+            std::process::exit(2);
+        }
+        if srs_format != "ethereum-kzg-json" {
+            eprintln!("--srs-format given without --srs: nothing to parse");
+            std::process::exit(2);
+        }
+        return SrsSpec::default();
+    };
+    let format = match srs_format {
+        "ethereum-kzg-json" => SrsFormat::EthereumKzgJson,
+        "bdp-srs-bin" => SrsFormat::BdpSrsBin,
+        other => {
+            eprintln!("Unknown --srs-format '{other}' (expected ethereum-kzg-json or bdp-srs-bin)");
+            std::process::exit(2);
+        }
+    };
+    if srs_sha256.is_none() {
+        eprintln!("--srs requires --srs-sha256 <hex>: the SRS bytes must be pinned");
+        std::process::exit(2);
+    }
+    SrsSpec {
+        source,
+        format,
+        sha256: srs_sha256,
+    }
+}
+
+/// Build the attestation policy from the CLI flags.
+///
+/// With `--require-production` debugging and migration must be disabled;
+/// without it only the explicitly given measurements and floors apply.
+///
+/// A `--accept-measurement` naming a measurement the registry revokes is
+/// refused: RFC-0016 says a revoked measurement is never accepted, and the
+/// registry's own policy filters them, so a flag that re-admitted one
+/// would be the single way around a withdrawal.
+fn attestation_policy(
+    require_production: bool,
+    accept_measurement: &[String],
+    tcb_floor: &[String],
+    registry: &VerifierRegistry,
+) -> Result<AttestationPolicy, String> {
+    let revoked = registry
+        .revoked_measurement_bytes()
+        .map_err(|e| e.to_string())?;
+    let mut measurements: Vec<Vec<u8>> = registry
+        .measurement_bytes()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|m| !revoked.contains(m))
+        .collect();
+    for m in accept_measurement {
+        let bytes =
+            bdp_misc::decode_hex0x(m).map_err(|e| format!("--accept-measurement {m}: {e}"))?;
+        if revoked.contains(&bytes) {
+            return Err(format!(
+                "--accept-measurement {m}: the registry revokes this measurement \
+                 (revoked_measurements); a withdrawn release is never accepted"
+            ));
+        }
+        measurements.push(bytes);
+    }
+    let mut floor = registry.tcb_floors.clone();
+    for f in tcb_floor {
+        let (name, ver) = f
+            .split_once('=')
+            .ok_or_else(|| format!("--tcb-floor {f}: expected name=version"))?;
+        let ver: u32 = ver.parse().map_err(|e| format!("--tcb-floor {f}: {e}"))?;
+        let entry = floor.entry(name.to_string()).or_insert(0);
+        *entry = (*entry).max(ver);
+    }
+    let mut policy = if require_production {
+        AttestationPolicy::production(measurements, floor)
+    } else {
+        AttestationPolicy {
+            accepted_measurements: measurements,
+            tcb_floor: floor,
+            ..AttestationPolicy::permissive()
+        }
+    };
+    // RFC-0016: the verifier's own revocations and trusted local keys.
+    policy.revoked_chip_ids = registry
+        .revoked_chip_id_bytes()
+        .map_err(|e| e.to_string())?;
+    policy.local_attestation_keys = registry
+        .local_attestation_key_bytes()
+        .map_err(|e| e.to_string())?;
+    Ok(policy)
 }
 
 #[derive(Clone, ValueEnum)]
@@ -211,6 +815,399 @@ async fn main() {
         Command::Consent { action } => handle_consent(cli.addr, action).await,
         Command::Account { action } => handle_account(cli.addr, action).await,
         Command::Transaction { action } => handle_transaction(cli.addr, action).await,
+        Command::Attester { action } => handle_attester(action),
+        Command::Tee { action } => handle_tee(action),
+        Command::Release { action } => handle_release(action),
+    }
+}
+
+fn handle_tee(action: TeeAction) {
+    use std::path::PathBuf;
+
+    use sev::measurement::snp::{snp_calc_launch_digest, SnpMeasurementArgs};
+    use sev::measurement::vcpu_types::CpuType;
+    use sev::measurement::vmsa::{GuestFeatures, VMMType};
+
+    match action {
+        TeeAction::Measure {
+            ovmf,
+            kernel,
+            initrd,
+            cmdline,
+            vcpus,
+            cpu_type,
+            vmm,
+            json,
+            label,
+            ovmf_hash,
+            guest_features,
+        } => {
+            let features = u64::from_str_radix(
+                guest_features
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X"),
+                16,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("--guest-features {guest_features}: not a hex value: {e}");
+                std::process::exit(2);
+            });
+            if features & 1 == 0 {
+                eprintln!(
+                    "--guest-features {features:#x}: bit 0 (SNPActive) is clear; no SEV-SNP guest \
+                     launches with these features, so the digest could never be reported"
+                );
+                std::process::exit(2);
+            }
+            let guest_features_value = {
+                use sev::parser::Decoder;
+                GuestFeatures::decode(&mut std::io::Cursor::new(features.to_le_bytes()), ())
+                    .unwrap_or_else(|e| {
+                        eprintln!("--guest-features: {e}");
+                        std::process::exit(2);
+                    })
+            };
+            let vcpu_type = CpuType::try_from(cpu_type.as_str()).unwrap_or_else(|e| {
+                eprintln!("--cpu-type {cpu_type}: {e}");
+                std::process::exit(2);
+            });
+            let vmm_type: VMMType = vmm.parse().unwrap_or_else(|e| {
+                eprintln!("--vmm {vmm}: {e}");
+                std::process::exit(2);
+            });
+            let args = SnpMeasurementArgs {
+                vcpus,
+                vcpu_type,
+                ovmf_file: PathBuf::from(&ovmf),
+                guest_features: guest_features_value,
+                kernel_file: kernel.as_ref().map(PathBuf::from),
+                initrd_file: initrd.as_ref().map(PathBuf::from),
+                append: cmdline.as_deref(),
+                ovmf_hash_str: ovmf_hash.as_deref(),
+                vmm_type: Some(vmm_type),
+            };
+            let digest = snp_calc_launch_digest(args).unwrap_or_else(|e| {
+                eprintln!("cannot compute the launch measurement: {e}");
+                std::process::exit(1);
+            });
+            eprintln!("SEV-SNP launch measurement");
+            eprintln!("  OVMF:       {ovmf}");
+            if let Some(k) = &kernel {
+                eprintln!("  Kernel:     {k}");
+            }
+            if let Some(i) = &initrd {
+                eprintln!("  Initrd:     {i}");
+            }
+            if let Some(c) = &cmdline {
+                eprintln!("  Cmdline:    {c}");
+            }
+            eprintln!("  vCPUs:      {vcpus} × {cpu_type} on {vmm}");
+            eprintln!("  Features:   {features:#x} (SEV_FEATURES)");
+            if json {
+                // A registry fragment: what a release publishes and a
+                // verifier passes to --registry (RFC-0013).
+                let label = label.unwrap_or_else(|| {
+                    let boot = if kernel.is_some() {
+                        "direct boot"
+                    } else {
+                        "OVMF"
+                    };
+                    format!("{vcpus} vCPU · {cpu_type} · {vmm} · {boot} · features {features:#x}")
+                });
+                let fragment = VerifierRegistry {
+                    measurements: vec![bdp_sync_validator::MeasurementEntry {
+                        measurement: format!("{digest:x}"),
+                        label,
+                        platform: Some("snp".to_string()),
+                    }],
+                    ..VerifierRegistry::default()
+                };
+                eprintln!("  Registry fragment (JSON, stdout):");
+                println!("{}", fragment.to_json());
+            } else {
+                eprintln!("  Measurement (hex, stdout):");
+                println!("{digest:x}");
+            }
+        }
+    }
+}
+
+/// Write a secret (a seed) readable by its owner only, refusing to overwrite.
+fn write_secret_file(path: &str, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(contents.as_bytes())
+}
+
+/// The disclosed manifest's `upstream_pins` as SHA-256 digests.
+///
+/// A pin of any other length is not a digest this verifier can compare,
+/// and silently dropping it would surface later as an unexplained
+/// manifest digest mismatch: name the entry and stop.
+fn disclosed_upstream_pins<B: AsRef<[u8]>>(pins: &[B]) -> Vec<[u8; 32]> {
+    pins.iter()
+        .enumerate()
+        .map(|(index, pin)| {
+            let pin = pin.as_ref();
+            pin.try_into().unwrap_or_else(|_| {
+                eprintln!(
+                    "runtime manifest: upstream_pins[{index}] is {} bytes, expected a 32-byte SHA-256 digest",
+                    pin.len()
+                );
+                std::process::exit(2);
+            })
+        })
+        .collect()
+}
+
+fn decode_hex32(what: &str, text: &str) -> [u8; 32] {
+    let bytes = bdp_misc::decode_hex0x(text).unwrap_or_else(|e| {
+        eprintln!("{what}: invalid hex: {e}");
+        std::process::exit(2);
+    });
+    bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
+        eprintln!("{what}: expected 32 bytes, got {}", v.len());
+        std::process::exit(2);
+    })
+}
+
+fn handle_attester(action: AttesterAction) {
+    use bdp_sync_prover::attestation::TcbComponent;
+    use bdp_sync_prover::registration::ATTESTER_PUBLIC_KEY_LEN;
+    use bdp_sync_prover::{AttesterKey, DeploymentRegistration, RegistrationPayload};
+
+    match action {
+        AttesterAction::Keygen { out } => {
+            let key = AttesterKey::generate();
+            if let Err(e) = write_secret_file(&out, &hex::encode(key.seed().as_slice())) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!("Attester seed written to {out} (secret — the SRA's wallet key, the organisation's credential)");
+            eprintln!("  Public key:       {}", hex::encode(key.public_key()));
+            eprintln!("  Attester address: {}", key.address().to_checksum());
+        }
+        AttesterAction::Sign {
+            key,
+            identity_request,
+            also_measurement,
+            amd_crl,
+            allow_local,
+            out,
+        } => {
+            let attester = AttesterKey::from_seed_file(&key).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            });
+            let text = std::fs::read_to_string(&identity_request).unwrap_or_else(|e| {
+                eprintln!("cannot read {identity_request}: {e}");
+                std::process::exit(1);
+            });
+            let request = bdp_sync_prover::IdentityRequest::from_json(&text).unwrap_or_else(|e| {
+                eprintln!("{identity_request}: not an identity request: {e}");
+                std::process::exit(2);
+            });
+            let enclave_pk = decode_hex32(
+                "identity request enclave_public_key",
+                &request.enclave_public_key,
+            );
+            let rm_digest = decode_hex32("identity request rm_digest", &request.rm_digest);
+            let report = hex::decode(&request.report).unwrap_or_else(|e| {
+                eprintln!("identity request report: invalid hex: {e}");
+                std::process::exit(2);
+            });
+
+            // The registration certifies what the verified document says, not
+            // what the file claims: a host cannot obtain a certification for
+            // an enclave key no measured enclave produced.
+            let (measurement, platform_tcb): (Vec<u8>, Vec<TcbComponent>) = match request
+                .platform
+                .as_str()
+            {
+                "local" => {
+                    if !allow_local {
+                        eprintln!(
+                            "{identity_request}: a local-profile (software) enclave; its document \
+                                 is self-signed and certifies configuration, not hardware. Pass \
+                                 --allow-local to sign it for development."
+                        );
+                        std::process::exit(1);
+                    }
+                    let summary = verify_local_attestation(
+                        &report,
+                        &request.enclave_type_version,
+                        &enclave_pk,
+                        &rm_digest,
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!("{identity_request}: the local document does not verify: {e}");
+                        std::process::exit(1);
+                    });
+                    eprintln!(
+                        "Local document verified (self-signed by {})",
+                        hex::encode(&summary.signing_key)
+                    );
+                    (summary.measurement, Vec::new())
+                }
+                "snp" => {
+                    let chain: Vec<Vec<u8>> = request
+                        .cert_chain
+                        .iter()
+                        .map(|c| {
+                            hex::decode(c).unwrap_or_else(|e| {
+                                eprintln!("identity request cert_chain: invalid hex: {e}");
+                                std::process::exit(2);
+                            })
+                        })
+                        .collect();
+                    let mut crls = Vec::new();
+                    for path in &amd_crl {
+                        let bytes = std::fs::read(path).unwrap_or_else(|e| {
+                            eprintln!("--amd-crl {path}: {e}");
+                            std::process::exit(2);
+                        });
+                        crls.extend(crl_ders(&bytes).unwrap_or_else(|e| {
+                            eprintln!("--amd-crl {path}: {e}");
+                            std::process::exit(2);
+                        }));
+                    }
+                    // The signer asks "is this a genuine report of this key
+                    // and manifest on a non-debug guest"; which measurements
+                    // and floors verifiers accept is their policy, applied
+                    // later against what is signed here.
+                    let mut policy = AttestationPolicy::permissive();
+                    policy.require_debug_disabled = true;
+                    policy.require_migration_disabled = true;
+                    policy.require_revocation_check = !crls.is_empty();
+                    let roots = SnpRoots::amd().expect("AMD root certificates ship with the CLI");
+                    let summary = verify_snp_attestation_with_crls(
+                        &report,
+                        &chain,
+                        &roots,
+                        &enclave_pk,
+                        &rm_digest,
+                        &policy,
+                        &crls,
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!("{identity_request}: the SEV-SNP report does not verify: {e}");
+                        std::process::exit(1);
+                    });
+                    eprintln!(
+                            "SEV-SNP report verified: chain to AMD's roots, identity binding, debug and \
+                             migration off{}",
+                            if crls.is_empty() {
+                                " (no CRL passed: revocation not checked)"
+                            } else {
+                                ", chain not revoked"
+                            }
+                        );
+                    let tcb = summary
+                        .platform_tcb
+                        .iter()
+                        .map(|(name, version)| TcbComponent {
+                            name: name.clone(),
+                            version: *version,
+                        })
+                        .collect();
+                    (summary.measurement, tcb)
+                }
+                other => {
+                    eprintln!(
+                        "{identity_request}: platform '{other}' cannot be verified by this CLI"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            if hex::encode(&measurement) != request.measurement.to_lowercase() {
+                eprintln!(
+                    "{identity_request}: the file's measurement differs from the verified document's \
+                     ({} vs {}); signing the verified one",
+                    request.measurement,
+                    hex::encode(&measurement)
+                );
+            }
+            let mut measurements = vec![measurement.clone()];
+            for m in &also_measurement {
+                let bytes = hex::decode(m).unwrap_or_else(|e| {
+                    eprintln!("--also-measurement {m}: invalid hex: {e}");
+                    std::process::exit(2);
+                });
+                if bytes.len() != measurement.len() {
+                    eprintln!(
+                        "--also-measurement {m}: {} bytes, the verified measurement has {}",
+                        bytes.len(),
+                        measurement.len()
+                    );
+                    std::process::exit(2);
+                }
+                if !measurements.contains(&bytes) {
+                    measurements.push(bytes);
+                }
+            }
+            let registration = attester.sign(RegistrationPayload {
+                enclave_public_key: enclave_pk,
+                measurements,
+                platform_tcb,
+                rm_digest,
+                // Overwritten by `sign` with this key's compressed point.
+                attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
+            });
+            if let Err(e) = std::fs::write(&out, registration.to_hex()) {
+                eprintln!("cannot write {out}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!("Registration written to {out}");
+            eprintln!("  Attester address: {}", attester.address().to_checksum());
+            eprintln!("  Enclave key:      {}", request.enclave_public_key);
+            eprintln!("  Measurement:      {}", hex::encode(&measurement));
+            eprintln!("  Manifest digest:  {}", request.rm_digest);
+        }
+        AttesterAction::Show { registration } => {
+            let text = std::fs::read_to_string(&registration).unwrap_or_else(|e| {
+                eprintln!("cannot read {registration}: {e}");
+                std::process::exit(1);
+            });
+            let reg = DeploymentRegistration::from_hex(&text).unwrap_or_else(|e| {
+                eprintln!("{registration}: {e}");
+                std::process::exit(1);
+            });
+            // The address is what the signature recovers to; an
+            // unverifiable registration has no attester to name.
+            let (sig, address) = match reg.verify_signature() {
+                Ok(address) => ("valid \u{2713}".to_string(), address.to_checksum()),
+                Err(e) => (
+                    format!("INVALID \u{2717} ({e})"),
+                    reg.attester_address()
+                        .map_or_else(|| "unknown".to_string(), |a| a.to_checksum()),
+                ),
+            };
+            eprintln!("Deployment registration");
+            eprintln!("  Attester address: {address}");
+            eprintln!(
+                "  Attester key:     {}",
+                hex::encode(reg.payload.attester_public_key)
+            );
+            eprintln!("  Signature:        {sig}");
+            eprintln!(
+                "  Enclave key:      {}",
+                hex::encode(reg.payload.enclave_public_key)
+            );
+            eprintln!("  rm_digest:        {}", hex::encode(reg.payload.rm_digest));
+            for m in &reg.payload.measurements {
+                eprintln!("  Measurement:      {}", hex::encode(m));
+            }
+            for c in &reg.payload.platform_tcb {
+                eprintln!("  TCB:              {}={}", c.name, c.version);
+            }
+        }
     }
 }
 
@@ -479,6 +1476,9 @@ struct BufferedChange {
     content_hash: [u8; 32],
     /// Pre-mutation proof bytes.
     prev_proof: Vec<u8>,
+    /// The previous value the pre-mutation proof opens to (MODIFIED /
+    /// REMOVED), empty otherwise.
+    prev_value: Vec<u8>,
     /// Post-mutation proof bytes.
     curr_proof: Vec<u8>,
     /// Ed25519 signature (64 bytes).
@@ -492,12 +1492,34 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             .address(volo::net::Address::from(addr))
             .build();
 
-    let (consent_id, account_id, end, after) = match action {
+    let (
+        consent_id,
+        account_id,
+        end,
+        after,
+        require_production,
+        accept_measurement,
+        tcb_floor,
+        srs,
+        after_head,
+        registry,
+        amd_crl,
+    ) = match action {
         TransactionAction::Load {
             consent,
             account,
             start,
             end,
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            srs,
+            srs_format,
+            srs_sha256,
+            after,
+            registry,
+            release_fragment,
+            amd_crl,
         } => (
             consent,
             account,
@@ -507,13 +1529,99 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 nanos: 0,
                 ..Default::default()
             }),
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            srs_spec(srs, &srs_format, srs_sha256),
+            parse_after_or_exit(after),
+            load_registries(require_production, &registry, &release_fragment),
+            amd_crl,
         ),
         TransactionAction::Continue {
             consent,
             account,
             end,
             cursor,
-        } => (consent, account, end, After::Cursor(cursor.into())),
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            srs,
+            srs_format,
+            srs_sha256,
+            after,
+            registry,
+            release_fragment,
+            amd_crl,
+        } => (
+            consent,
+            account,
+            end,
+            After::Cursor(cursor.into()),
+            require_production,
+            accept_measurement,
+            tcb_floor,
+            srs_spec(srs, &srs_format, srs_sha256),
+            parse_after_or_exit(after),
+            load_registries(require_production, &registry, &release_fragment),
+            amd_crl,
+        ),
+    };
+    // RFC-0016: revocation lists from the registry and the flags.
+    let mut amd_crls = registry
+        .amd_crl_bytes()
+        .expect("registry validated on load");
+    for path in &amd_crl {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| {
+            eprintln!("--amd-crl {path}: {e}");
+            std::process::exit(2);
+        });
+        amd_crls.extend(crl_ders(&bytes).unwrap_or_else(|e| {
+            eprintln!("--amd-crl {path}: {e}");
+            std::process::exit(2);
+        }));
+    }
+    // RFC-0013: the registry is the base; the flags add to it.
+    let require_production = require_production || registry.require_production;
+    if !registry.measurements.is_empty()
+        || !registry.tcb_floors.is_empty()
+        || !registry.srs_digests.is_empty()
+    {
+        eprintln!(
+            "Verifier registry: {} measurement(s), {} TCB floor(s), {} SRS digest(s){}",
+            registry.measurements.len(),
+            registry.tcb_floors.len(),
+            registry.srs_digests.len(),
+            if registry.require_production {
+                ", require_production"
+            } else {
+                ""
+            }
+        );
+    }
+
+    // Load the SRS the proofs will be checked under (RFC-0010) before the
+    // stream so a bad pin fails fast and the digest is known for the
+    // manifest comparison below.
+    let srs_load_start = Instant::now();
+    let loaded_srs_digest = match install_srs_from_spec(&srs).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Failed to load the SRS from --srs: {e}");
+            std::process::exit(2);
+        }
+    };
+    let srs_load_elapsed = srs_load_start.elapsed();
+    let policy = match attestation_policy(
+        require_production,
+        &accept_measurement,
+        &tcb_floor,
+        &registry,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
     };
 
     eprintln!("Connecting to {addr} ...");
@@ -521,8 +1629,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     eprintln!();
 
     let req = ListTransactionsRequest {
-        consent_id: consent_id.into(),
-        account_id: account_id.into(),
+        consent_id: consent_id.clone().into(),
+        account_id: account_id.clone().into(),
         after: Some(after),
         end_timestamp: Some(Timestamp {
             seconds: end,
@@ -548,6 +1656,29 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let mut next_cursor = String::new();
     let mut commitment_root = Vec::new();
     let mut prev_commitment_root = Vec::new();
+    let mut commitment_sequence: u64 = 0;
+    struct DisclosedSeal {
+        context: [u8; 32],
+        seal_id: Vec<u8>,
+        fs_epoch: u32,
+        /// The committee key the enclave verified the handle under, as the
+        /// seal discloses it (RFC-0015).
+        fs_group_key: Vec<u8>,
+        /// The hash-to-curve tag that key was used with.
+        handle_dst: String,
+        /// The distinct fingerprints the batch claimed, as the seal
+        /// discloses them (RFC-0015 v3).
+        count: u64,
+        /// Their fold under the context, as disclosed — 32 bytes, or
+        /// absent on a seal older than the v3 contract.
+        f_fold: Vec<u8>,
+        currency: u16,
+        units: u64,
+        atto: u64,
+        worldwide_day: u64,
+        settle_sig: Vec<u8>,
+    }
+    let mut disclosed_seals: Vec<DisclosedSeal> = Vec::new();
     let mut commitment_tx_count = 0u64;
 
     // Timing accumulators.
@@ -560,9 +1691,73 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     // Attestation data (populated when SyncCommitment arrives).
     let mut enclave_public_key: Option<[u8; 32]> = None;
+    let mut commitment_signature: Option<[u8; 64]> = None;
+    let mut sync_timestamp_secs: Option<i64> = None;
+
+    /// The disclosed runtime manifest, owned so it outlives the stream.
+    struct DisclosedManifest {
+        schema_version: u16,
+        provider: String,
+        build_profile: String,
+        effective_base_url: String,
+        provider_environment: String,
+        bank_identifier_scheme: String,
+        credential_id: String,
+        sealing_key_is_zero: bool,
+        peer_measurements: Vec<Vec<u8>>,
+        srs_digest: [u8; 32],
+        jurisdiction: String,
+        upstream_pins: Vec<[u8; 32]>,
+    }
+    impl DisclosedManifest {
+        fn fields(&self) -> ManifestFields<'_> {
+            ManifestFields {
+                schema_version: self.schema_version,
+                provider: &self.provider,
+                build_profile: &self.build_profile,
+                effective_base_url: &self.effective_base_url,
+                provider_environment: &self.provider_environment,
+                bank_identifier_scheme: &self.bank_identifier_scheme,
+                credential_id: &self.credential_id,
+                sealing_key_is_zero: self.sealing_key_is_zero,
+                peer_measurements: &self.peer_measurements,
+                srs_digest: &self.srs_digest,
+                jurisdiction: &self.jurisdiction,
+                upstream_pins: &self.upstream_pins,
+            }
+        }
+    }
+    let mut runtime_manifest: Option<DisclosedManifest> = None;
+
+    /// The disclosed deployment registration, owned. The enclave key and
+    /// manifest digest it certifies are the commitment's own (RFC-0008).
+    struct DisclosedRegistration {
+        measurements: Vec<Vec<u8>>,
+        platform_tcb: Vec<(String, u32)>,
+        /// The compressed secp256k1 attester key, as it arrived: a wrong
+        /// length is a rejection with a reason, not a dropped field.
+        attester_public_key: Vec<u8>,
+        signature: Vec<u8>,
+    }
+    impl DisclosedRegistration {
+        fn fields<'a>(
+            &'a self,
+            enclave_public_key: &'a [u8; 32],
+            rm_digest: &'a [u8; 32],
+        ) -> RegistrationFields<'a> {
+            RegistrationFields {
+                enclave_public_key,
+                measurements: &self.measurements,
+                platform_tcb: &self.platform_tcb,
+                rm_digest,
+                attester_public_key: &self.attester_public_key,
+                signature: &self.signature,
+            }
+        }
+    }
+    let mut deployment_registration: Option<DisclosedRegistration> = None;
     let mut attestation_report: Option<Vec<u8>> = None;
-    let mut attestation_measurement: Option<[u8; 32]> = None;
-    let mut attestation_report_data: Option<[u8; 64]> = None;
+    let mut attestation_cert_chain: Vec<Vec<u8>> = Vec::new();
     let mut attestation_platform: Option<ProtoTeePlatform> = None;
     let mut attestation_enclave_type_id: Option<String> = None;
     let mut attestation_enclave_type_version: Option<String> = None;
@@ -676,6 +1871,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             id_hash,
                             content_hash,
                             prev_proof: prev_proof_bytes,
+                            prev_value: change.prev_value.to_vec(),
                             curr_proof: curr_proof_bytes,
                             signature,
                         });
@@ -732,6 +1928,30 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     commitment_root = commitment.commitment_root.to_vec();
                     prev_commitment_root = commitment.prev_commitment_root.to_vec();
                     commitment_tx_count = commitment.transaction_count;
+                    commitment_sequence = commitment.sequence;
+                    // RFC-0015: the settlement certificates of this sync.
+                    disclosed_seals = commitment
+                        .seals
+                        .iter()
+                        .map(|seal| DisclosedSeal {
+                            context: seal.context.as_ref().try_into().unwrap_or([0u8; 32]),
+                            seal_id: seal.seal_id.to_vec(),
+                            fs_epoch: seal.fs_epoch,
+                            fs_group_key: seal.fs_group_key.to_vec(),
+                            handle_dst: seal.handle_dst.to_string(),
+                            count: seal.count,
+                            f_fold: seal.f_fold.to_vec(),
+                            currency: seal
+                                .certified_total
+                                .as_ref()
+                                .map(|m| m.currency.inner() as u16)
+                                .unwrap_or(0),
+                            units: seal.certified_total.as_ref().map(|m| m.units).unwrap_or(0),
+                            atto: seal.certified_total.as_ref().map(|m| m.atto).unwrap_or(0),
+                            worldwide_day: seal.worldwide_day,
+                            settle_sig: seal.settle_sig.to_vec(),
+                        })
+                        .collect();
 
                     // Extract enclave public key.
                     let pk_bytes: &[u8] = commitment.enclave_public_key.as_ref();
@@ -741,6 +1961,51 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         enclave_public_key = Some(pk);
                     }
 
+                    // Extract the identity binding inputs and the commitment
+                    // signature (RFC-0008).
+                    let cs_bytes: &[u8] = commitment.commitment_signature.as_ref();
+                    if cs_bytes.len() == 64 {
+                        let mut cs = [0u8; 64];
+                        cs.copy_from_slice(cs_bytes);
+                        commitment_signature = Some(cs);
+                    }
+                    sync_timestamp_secs = commitment.sync_timestamp.as_ref().map(|t| t.seconds);
+                    deployment_registration =
+                        commitment.deployment_registration.as_ref().map(|r| {
+                            DisclosedRegistration {
+                                measurements: r.measurements.iter().map(|m| m.to_vec()).collect(),
+                                platform_tcb: r
+                                    .platform_tcb
+                                    .iter()
+                                    .map(|c| (c.name.to_string(), c.version))
+                                    .collect(),
+                                attester_public_key: r.attester_public_key.to_vec(),
+                                signature: r.signature.to_vec(),
+                            }
+                        });
+                    runtime_manifest =
+                        commitment
+                            .runtime_manifest
+                            .as_ref()
+                            .map(|m| DisclosedManifest {
+                                schema_version: u16::try_from(m.schema_version).unwrap_or(u16::MAX),
+                                provider: m.provider.to_string(),
+                                build_profile: m.build_profile.to_string(),
+                                effective_base_url: m.effective_base_url.to_string(),
+                                provider_environment: m.provider_environment.to_string(),
+                                bank_identifier_scheme: m.bank_identifier_scheme.to_string(),
+                                credential_id: m.credential_id.to_string(),
+                                sealing_key_is_zero: m.sealing_key_is_zero,
+                                peer_measurements: m
+                                    .peer_measurements
+                                    .iter()
+                                    .map(|pm| pm.to_vec())
+                                    .collect(),
+                                srs_digest: m.srs_digest.as_ref().try_into().unwrap_or([0u8; 32]),
+                                jurisdiction: m.jurisdiction.to_string(),
+                                upstream_pins: disclosed_upstream_pins(&m.upstream_pins),
+                            });
+
                     // Extract attestation fields.
                     if let Some(att) = commitment.attestation.as_ref() {
                         attestation_report = Some(att.report.to_vec());
@@ -749,19 +2014,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         attestation_enclave_type_version =
                             Some(att.enclave_type_version.to_string());
 
-                        let meas_bytes: &[u8] = att.measurement.as_ref();
-                        if meas_bytes.len() == 32 {
-                            let mut m = [0u8; 32];
-                            m.copy_from_slice(meas_bytes);
-                            attestation_measurement = Some(m);
-                        }
-
-                        let rd_bytes: &[u8] = att.report_data.as_ref();
-                        if rd_bytes.len() == 64 {
-                            let mut rd = [0u8; 64];
-                            rd.copy_from_slice(rd_bytes);
-                            attestation_report_data = Some(rd);
-                        }
+                        attestation_cert_chain =
+                            att.cert_chain.iter().map(|c| c.to_vec()).collect();
                     }
                 }
                 None => {}
@@ -788,11 +2042,15 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             let ok = if sig.len() == 64 {
                 let sig_arr: &[u8; 64] = sig.try_into().expect("length checked");
                 verify_change_signature(
-                    bc.change_type,
-                    &bc.id_hash,
-                    &bc.content_hash,
-                    &bc.prev_proof,
-                    &bc.curr_proof,
+                    &consent_id,
+                    &account_id,
+                    &ChangeFields {
+                        change_type: bc.change_type,
+                        id_hash: &bc.id_hash,
+                        content_hash: &bc.content_hash,
+                        prev_proof: &bc.prev_proof,
+                        curr_proof: &bc.curr_proof,
+                    },
                     sig_arr,
                     pubkey,
                 )
@@ -808,10 +2066,41 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     }
     let sig_verify_elapsed = sig_verify_start.elapsed();
 
+    // -- Verify commitment proofs (RFC-0003 under the RFC-0010 SRS) --
+    //
+    // Proofs are only meaningful under the SRS the prover disclosed; when it
+    // differs from the loaded one they are reported as unchecked rather
+    // than as failed.
+    let disclosed_srs_digest = runtime_manifest.as_ref().map(|m| m.srs_digest);
+    let srs_matches = disclosed_srs_digest.as_ref().map(check_srs_digest);
+    let proof_verify_start = Instant::now();
+    let mut proof_results: Vec<Result<PreviousProof, ProofVerificationError>> =
+        Vec::with_capacity(buffered_changes.len());
+    if commitment_root.is_empty() {
+        // No commitment: nothing to verify against.
+    } else if matches!(srs_matches, Some(Ok(()))) {
+        for bc in &buffered_changes {
+            proof_results.push(verify_change_proof(
+                &commitment_root,
+                &prev_commitment_root,
+                &ProofFields {
+                    change_type: bc.change_type,
+                    id_hash: &bc.id_hash,
+                    content_hash: &bc.content_hash,
+                    prev_proof: &bc.prev_proof,
+                    prev_value: &bc.prev_value,
+                    curr_proof: &bc.curr_proof,
+                },
+            ));
+        }
+    }
+    let proofs_checked = !proof_results.is_empty();
+    let proof_verify_elapsed = proof_verify_start.elapsed();
+
     // -- Print table with SIG column --
 
     let mut table =
-        Table::new("{:>}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}");
+        Table::new("{:>}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}");
     table.add_row(
         Row::new()
             .with_cell("#")
@@ -825,7 +2114,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             .with_cell("CONS")
             .with_cell("PROOF")
             .with_cell("NAME")
-            .with_cell("SIG"),
+            .with_cell("SIG")
+            .with_cell("PRF"),
     );
 
     for (i, row) in display_rows.iter().enumerate() {
@@ -833,6 +2123,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             "\u{2713}" // ✓
         } else {
             "\u{2717}" // ✗
+        };
+        let proof_icon = match proof_results.get(i) {
+            Some(Ok(_)) => "\u{2713}",  // ✓
+            Some(Err(_)) => "\u{2717}", // ✗
+            None => "-",                // not checked
         };
         let tx_type = if row.is_consumption { "\u{2713}" } else { "" };
 
@@ -849,30 +2144,148 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 .with_cell(tx_type)
                 .with_cell(&row.proof_str)
                 .with_cell(&row.name)
-                .with_cell(sig_icon),
+                .with_cell(sig_icon)
+                .with_cell(proof_icon),
         );
     }
 
     print!("{table}");
     eprintln!("--- Stream complete: {count} change(s) ---");
 
+    let mut source_policy_failed = false;
+
+    // RFC-0012: continuity against what the caller last accepted, decided
+    // once for both shapes of the stream (with and without a commitment).
+    let continuity = continuity_verdict(
+        after_head.as_ref(),
+        (!commitment_root.is_empty())
+            .then_some((commitment_sequence, prev_commitment_root.as_slice())),
+        require_production,
+    );
+    if continuity.is_err() {
+        source_policy_failed = true;
+    }
+
     if !commitment_root.is_empty() {
         eprintln!();
-        eprintln!("--- Sync Commitment (RFC-0003) ---");
+        eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
         eprintln!("  Root:           {}", hex::encode(&commitment_root));
         eprintln!("  Prev root:      {}", hex::encode(&prev_commitment_root));
         eprintln!("  Transactions:   {commitment_tx_count}");
+        eprintln!("  Sequence:       {commitment_sequence}");
+        if let Some((after_seq, _)) = &after_head {
+            if continuity.is_ok() {
+                eprintln!("  Continuity:     follows #{after_seq} \u{2713}");
+            } else {
+                eprintln!(
+                    "  Continuity:     does NOT follow #{after_seq} \u{2717} (sequence {commitment_sequence}, prev root {})",
+                    hex::encode(&prev_commitment_root)
+                );
+            }
+        }
+
+        // RFC-0010: which SRS the proofs are under, and whether they hold.
+        let srs_label = |d: &[u8; 32]| {
+            if is_dev_srs(d) {
+                format!("{} (DEVELOPMENT SRS, public trapdoor)", hex::encode(d))
+            } else {
+                hex::encode(d)
+            }
+        };
+        eprintln!("  SRS loaded:     {}", srs_label(&loaded_srs_digest));
+        match (disclosed_srs_digest.as_ref(), &srs_matches) {
+            (Some(d), Some(Ok(()))) => {
+                eprintln!("  SRS disclosed:  {} (matches) \u{2713}", srs_label(d));
+                let ok = proof_results.iter().filter(|r| r.is_ok()).count();
+                let absence = proof_results
+                    .iter()
+                    .filter(|r| matches!(r, Ok(PreviousProof::VerifiedAbsence)))
+                    .count();
+                let membership = proof_results
+                    .iter()
+                    .filter(|r| matches!(r, Ok(PreviousProof::VerifiedMembership)))
+                    .count();
+                let total = proof_results.len();
+                let mark = if ok == total { "\u{2713}" } else { "\u{2717}" };
+                // Every change's previous state is checked too: absence for
+                // ADDED, the disclosed prev_value for MODIFIED / REMOVED.
+                let previous: Vec<String> = [(absence, "absence"), (membership, "membership")]
+                    .into_iter()
+                    .filter(|(n, _)| *n > 0)
+                    .map(|(n, kind)| format!("{n} {kind}"))
+                    .collect();
+                eprintln!(
+                    "  Proofs:         {ok}/{total} verified against the root {mark}{}",
+                    if previous.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (previous-state proofs: {})", previous.join(", "))
+                    }
+                );
+                for (i, r) in proof_results.iter().enumerate() {
+                    if let Err(e) = r {
+                        eprintln!("    - change #{}: {e}", i + 1);
+                    }
+                }
+                if ok != total {
+                    source_policy_failed = true;
+                }
+                // RFC-0011: every ADDED change can prove the key was absent
+                // before; one that does not fails verification above
+                // (`MissingPreviousProof`), whatever the policy flags say.
+                let added_without_absence = proof_results
+                    .iter()
+                    .filter(|r| matches!(r, Err(ProofVerificationError::MissingPreviousProof)))
+                    .count();
+                if added_without_absence > 0 {
+                    eprintln!(
+                        "  Absence:        {added_without_absence} ADDED change(s) carry no \
+                         previous-state absence proof \u{2717}"
+                    );
+                }
+                let without_prev_value = proof_results
+                    .iter()
+                    .filter(|r| matches!(r, Err(ProofVerificationError::MissingPreviousValue)))
+                    .count();
+                if without_prev_value > 0 {
+                    eprintln!(
+                        "  Previous:       {without_prev_value} MODIFIED/REMOVED change(s) carry no \
+                         prev_value for their previous-state proof \u{2717}"
+                    );
+                }
+            }
+            (Some(d), Some(Err(_))) => {
+                eprintln!(
+                    "  SRS disclosed:  {} (DIFFERS from the loaded SRS) \u{2717}",
+                    srs_label(d)
+                );
+                eprintln!("  Proofs:         not checked; pass --srs with the prover's SRS");
+                if require_production {
+                    source_policy_failed = true;
+                }
+            }
+            _ => {
+                eprintln!("  SRS disclosed:  none (manifest not disclosed)");
+                eprintln!("  Proofs:         not checked");
+            }
+        }
+    } else if continuity.is_err() {
+        // A stream that ends without a SyncCommitment was refused above
+        // (--after or --require-production); say so where the commitment
+        // would have been printed.
+        eprintln!();
+        eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
+        eprintln!("  Root:           none (the stream ended without a SyncCommitment) \u{2717}");
     }
 
     // -- Verify attestation and print verification summary --
 
     let attestation_start = Instant::now();
-    let mut report_data_ok = false;
     let mut attestation_ok = false;
 
-    if enclave_public_key.is_some() || attestation_report_data.is_some() {
+    if let Some(pk) = enclave_public_key {
         eprintln!();
-        eprintln!("--- Verification (RFC-0004) ---");
+        eprintln!("--- Verification (RFC-0004 / RFC-0008) ---");
 
         // Signature summary.
         let verified = sig_results.iter().filter(|v| **v).count();
@@ -881,67 +2294,432 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             eprintln!("  Signatures:     {verified}/{total} verified \u{2713}");
         } else {
             eprintln!("  Signatures:     {verified}/{total} verified \u{2717}");
+            // A forged or missing signature is a rejection, whatever the
+            // policy flags say.
+            if total > 0 {
+                source_policy_failed = true;
+            }
         }
 
-        // Report-data binding.
-        if let (Some(ref rd), Some(ref pk)) = (&attestation_report_data, &enclave_public_key) {
-            match verify_report_data_binding(&commitment_root, pk, rd) {
-                Ok(()) => {
-                    report_data_ok = true;
-                    eprintln!("  Report data:    root + pubkey binding verified \u{2713}");
+        // Runtime manifest: its digest is not on the wire; recompute it, then
+        // apply the source policy. Everything below that binds the manifest
+        // (identity report, commitment signature, registration) uses this
+        // digest, so a swapped manifest fails all of them.
+        let rm_digest: Option<[u8; 32]> = if let Some(m) = &runtime_manifest {
+            let fields = m.fields();
+            eprintln!(
+                "  Manifest:       provider={} build={} base_url={} env={} jurisdiction={} scheme={} credential={} zero_key={}",
+                m.provider,
+                m.build_profile,
+                if m.effective_base_url.is_empty() {
+                    "-"
+                } else {
+                    &m.effective_base_url
+                },
+                m.provider_environment,
+                if m.jurisdiction.is_empty() {
+                    "-"
+                } else {
+                    &m.jurisdiction
+                },
+                m.bank_identifier_scheme,
+                if m.credential_id.is_empty() {
+                    "-"
+                } else {
+                    &m.credential_id
+                },
+                m.sealing_key_is_zero,
+            );
+            if !m.peer_measurements.is_empty() {
+                eprintln!(
+                    "    peer admission: {}",
+                    m.peer_measurements
+                        .iter()
+                        .map(hex::encode)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            eprintln!(
+                "    upstream pins:  {}",
+                if m.upstream_pins.is_empty() {
+                    "none (platform root store)".to_string()
+                } else {
+                    m.upstream_pins
+                        .iter()
+                        .map(hex::encode)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 }
-                Err(e) => eprintln!("  Report data:    FAILED \u{2717} ({e})"),
+            );
+            let mut source_policy = if require_production {
+                SourcePolicy::production()
+            } else {
+                SourcePolicy::permissive()
+            };
+            source_policy.accepted_srs_digests = registry
+                .srs_digest_bytes()
+                .expect("registry validated on load");
+            source_policy.accepted_upstream_pins = registry
+                .upstream_pin_bytes()
+                .expect("registry validated on load");
+            match source_policy.evaluate(&fields) {
+                Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),
+                Ok(()) => {
+                    eprintln!("  Source policy:  permissive (pass --require-production to enforce)")
+                }
+                Err(violations) => {
+                    source_policy_failed = true;
+                    eprintln!("  Source policy:  REJECTED \u{2717}");
+                    for v in violations {
+                        eprintln!("    - {v}");
+                    }
+                }
+            }
+            match manifest_digest(&fields) {
+                Ok(rm) => Some(rm),
+                Err(e) => {
+                    eprintln!("  Manifest:       REJECTED \u{2717} ({e})");
+                    source_policy_failed = true;
+                    None
+                }
             }
         } else {
-            eprintln!("  Report data:    not available");
+            eprintln!("  Manifest:       not disclosed");
+            if require_production {
+                source_policy_failed = true;
+            }
+            None
+        };
+
+        // Commitment signature over the session-level facts.
+        match (&rm_digest, &commitment_signature, sync_timestamp_secs) {
+            (Some(rm), Some(cs), Some(ts)) => {
+                let fields = CommitmentFields {
+                    prev_commitment_root: &prev_commitment_root,
+                    commitment_root: &commitment_root,
+                    next_cursor: &next_cursor,
+                    transaction_count: commitment_tx_count,
+                    sync_timestamp_secs: ts,
+                    rm_digest: rm,
+                    sequence: commitment_sequence,
+                };
+                match verify_commitment_signature(&consent_id, &account_id, &fields, cs, &pk) {
+                    Ok(()) => eprintln!(
+                        "  Commitment sig: roots + cursor + count + time + manifest verified \u{2713}"
+                    ),
+                    Err(e) => {
+                        eprintln!("  Commitment sig: FAILED \u{2717} ({e})");
+                        source_policy_failed = true;
+                    }
+                }
+            }
+            _ => {
+                eprintln!("  Commitment sig: not available");
+                if require_production {
+                    source_policy_failed = true;
+                }
+            }
         }
 
-        // Platform-specific attestation verification.
-        if let (
-            Some(ref report_bytes),
-            Some(ref meas),
-            Some(ref rd),
-            Some(ref version),
-            Some(ref pk),
-            Some(platform),
-        ) = (
+        // Platform attestation. The measurement comes out of the verified
+        // document, never off the wire; the identity binding of `pk` and the
+        // manifest digest is checked inside.
+        let mut verified_measurement: Option<Vec<u8>> = None;
+        if let (Some(ref report_bytes), Some(ref version), Some(ref rm), Some(platform)) = (
             &attestation_report,
-            &attestation_measurement,
-            &attestation_report_data,
             &attestation_enclave_type_version,
-            &enclave_public_key,
+            &rm_digest,
             attestation_platform,
         ) {
             let enclave_label = attestation_enclave_type_id.as_deref().unwrap_or("unknown");
 
             if platform == ProtoTeePlatform::TEE_PLATFORM_LOCAL {
-                match verify_local_attestation(
-                    report_bytes,
-                    meas,
-                    rd,
-                    version,
-                    &commitment_root,
-                    pk,
-                ) {
-                    Ok(()) => {
+                match verify_local_attestation(report_bytes, version, &pk, rm) {
+                    Ok(summary) => {
                         attestation_ok = true;
-                        eprintln!("  Attestation:    Local TEE COSE_Sign1 verified \u{2713}");
-                        eprintln!("  Measurement:    {enclave_label}@{version} \u{2713}");
+                        eprintln!("  Attestation:    Local TEE COSE_Sign1 + identity binding verified \u{2713} (self-signed, no hardware root)");
+                        eprintln!(
+                            "  Measurement:    {enclave_label}@{version} {}",
+                            hex::encode(&summary.measurement)
+                        );
+                        // RFC-0016: whose statement this is. A listed set of
+                        // keys turns "some holder of a sealing key" into a
+                        // party the verifier chose to trust.
+                        eprintln!(
+                            "  Local key:      {}{}",
+                            hex::encode(&summary.signing_key),
+                            if policy.local_attestation_keys.is_empty() {
+                                " (any key accepted; list local_attestation_keys to pin)"
+                            } else if policy.accepts_local_key(&summary.signing_key) {
+                                " (listed in local_attestation_keys \u{2713})"
+                            } else {
+                                ""
+                            }
+                        );
+                        // The Local profile runs through the same policy
+                        // engine as hardware: honest flags of a software
+                        // enclave (nothing enforced), no TCB, no chip, no
+                        // CRL, its signing key.
+                        let facts = bdp_sync_validator::ReportFacts {
+                            measurement: &summary.measurement,
+                            platform_tcb: &[],
+                            policy_bits: bdp_sync_validator::PolicyBits {
+                                debug_enabled: true,
+                                migration_enabled: true,
+                                smt_enabled: true,
+                            },
+                            chip_id: None,
+                            cert_chip_id: None,
+                            signing_key: None,
+                            revocation: RevocationFacts::NotChecked,
+                            local_signing_key: Some(&summary.signing_key),
+                        };
+                        if let Err(violations) = policy.evaluate(&facts) {
+                            eprintln!("  Policy:         REJECTED \u{2717}");
+                            for v in violations {
+                                eprintln!("    - {v}");
+                            }
+                            source_policy_failed = true;
+                        } else {
+                            eprintln!("  Policy:         passed");
+                        }
+                        verified_measurement = Some(summary.measurement);
                     }
                     Err(e) => {
                         eprintln!("  Attestation:    FAILED \u{2717} ({e})");
+                        source_policy_failed = true;
+                    }
+                }
+                if require_production {
+                    eprintln!(
+                        "  Platform:       REJECTED \u{2717} Local profile is not a hardware TEE"
+                    );
+                    source_policy_failed = true;
+                }
+            } else if platform == ProtoTeePlatform::TEE_PLATFORM_AMD_SEV_SNP {
+                let roots = SnpRoots::amd().expect("AMD root certificates ship with the verifier");
+                match verify_snp_attestation_with_crls(
+                    report_bytes,
+                    &attestation_cert_chain,
+                    &roots,
+                    &pk,
+                    rm,
+                    &policy,
+                    &amd_crls,
+                ) {
+                    Ok(summary) => {
+                        attestation_ok = true;
+                        eprintln!("  Attestation:    AMD SEV-SNP chain + report signature + identity binding verified \u{2713}");
+                        eprintln!(
+                            "  Measurement:    {enclave_label}@{version} {}",
+                            hex::encode(&summary.measurement)
+                        );
+                        eprintln!(
+                            "  Guest policy:   debug={} migration={} smt={}",
+                            summary.policy_bits.debug_enabled,
+                            summary.policy_bits.migration_enabled,
+                            summary.policy_bits.smt_enabled
+                        );
+                        let tcb: Vec<String> = summary
+                            .platform_tcb
+                            .iter()
+                            .map(|(n, v)| format!("{n}={v}"))
+                            .collect();
+                        eprintln!("  Reported TCB:   {}", tcb.join(" "));
+                        // The chip id AMD certified (the VCEK's hwID) is the
+                        // one revocation is judged on; the report's own field
+                        // is zero when the host set MASK_CHIP_ID (RFC-0016).
+                        match summary.cert_chip_id {
+                            Some(hw_id) if hw_id == summary.chip_id => eprintln!(
+                                "  Chip id:        {} (VCEK hwID \u{2713})",
+                                hex::encode(hw_id)
+                            ),
+                            Some(hw_id) => eprintln!(
+                                "  Chip id:        {} (VCEK hwID; the report says {})",
+                                hex::encode(hw_id),
+                                hex::encode(summary.chip_id)
+                            ),
+                            None => eprintln!(
+                                "  Chip id:        {} (report only: the certificate carries no hwID)",
+                                hex::encode(summary.chip_id)
+                            ),
+                        }
+                        match &summary.revocation {
+                            RevocationFacts::Checked { current } => {
+                                eprintln!(
+                                    "  Revocation:     CRL by the chain's ARK consulted \u{2713}{}",
+                                    if *current {
+                                        ""
+                                    } else {
+                                        " (past its next update: refresh it)"
+                                    }
+                                );
+                            }
+                            RevocationFacts::NotChecked => eprintln!(
+                                "  Revocation:     not checked (no CRL for the chain's ARK; pass --amd-crl)"
+                            ),
+                            RevocationFacts::Revoked { .. } => {
+                                unreachable!("a revoked chain fails the policy above")
+                            }
+                        }
+                        verified_measurement = Some(summary.measurement);
+                    }
+                    Err(e) => {
+                        eprintln!("  Attestation:    FAILED \u{2717} ({e})");
+                        source_policy_failed = true;
                     }
                 }
             } else {
                 eprintln!(
                     "  Attestation:    {enclave_label}@{version} (platform verification not implemented)"
                 );
+                if require_production {
+                    source_policy_failed = true;
+                }
+            }
+        } else {
+            eprintln!("  Attestation:    not available");
+            if require_production {
+                source_policy_failed = true;
+            }
+        }
+
+        // Deployment registration: which operator stands behind this enclave.
+        // It certifies the commitment's key and manifest digest and the
+        // measurement the verified report carries.
+        if let (Some(reg), Some(meas), Some(rm)) =
+            (&deployment_registration, &verified_measurement, &rm_digest)
+        {
+            let fields = reg.fields(&pk, rm);
+            // Which attester signed is established here; whether it is a
+            // registered one is L2's AttesterRegistry's question, asked by
+            // the transaction processor, not by this verifier.
+            match verify_registration(&fields, &pk, meas, rm) {
+                Ok(address) => {
+                    eprintln!("  Registration:   certified by attester {address} \u{2713}")
+                }
+                Err(e) => {
+                    eprintln!("  Registration:   REJECTED \u{2717} ({e})");
+                    source_policy_failed = true;
+                }
+            }
+        } else if deployment_registration.is_some() {
+            eprintln!("  Registration:   present but the attestation did not verify, so it cannot be checked");
+            source_policy_failed = true;
+        } else {
+            eprintln!("  Registration:   none (unregistered deployment)");
+            if require_production {
+                source_policy_failed = true;
+            }
+        }
+
+        // RFC-0015: every seal's settle_sig, under the stream's enclave key
+        // and the committee key the seal itself discloses. Nothing is
+        // configured for this: the enclave verified the committee's handle
+        // under that key and bound it into the signature, so the seal is
+        // checkable on its own. Whether the key is the committee's key for
+        // the epoch is L2's question, against the committee's directory.
+        if !disclosed_seals.is_empty() {
+            let mut verified = 0usize;
+            let mut unverifiable = 0usize;
+            for (i, seal) in disclosed_seals.iter().enumerate() {
+                // A seal is signed over the manifest digest, so a stream
+                // that disclosed no manifest has nothing to check it with.
+                let Some(rm) = rm_digest.as_ref() else {
+                    unverifiable += 1;
+                    eprintln!("  Seal #{}:        no manifest, seal not checked", i + 1);
+                    continue;
+                };
+                eprintln!(
+                    "  Seal #{}:        committee key {} dst {} (epoch {})",
+                    i + 1,
+                    hex::encode(&seal.fs_group_key[..seal.fs_group_key.len().min(8)]),
+                    if seal.handle_dst.is_empty() {
+                        "-"
+                    } else {
+                        &seal.handle_dst
+                    },
+                    seal.fs_epoch,
+                );
+                // A key that is not a point verified no handle, so the
+                // seal certifies nothing: a failure, not a seal this
+                // verifier merely cannot judge.
+                if let Err(why) = decode_committee_key(&seal.fs_group_key) {
+                    eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
+                    continue;
+                }
+                // The batch's contents are part of what the enclave signed
+                // (RFC-0015 v3). A seal that discloses no fold is one this
+                // verifier refuses rather than checks under a guessed
+                // message.
+                let f_fold = match decode_seal_fold(&seal.f_fold) {
+                    Ok(fold) => fold,
+                    Err(why) => {
+                        eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
+                        continue;
+                    }
+                };
+                eprintln!(
+                    "  Seal #{}:        {} claimed record(s), fold {}, ctx {}",
+                    i + 1,
+                    seal.count,
+                    hex::encode(&f_fold[..8]),
+                    hex::encode(&seal.context[..]),
+                );
+                let fields = SettlementFields {
+                    context: &seal.context,
+                    seal_id: &seal.seal_id,
+                    count: seal.count,
+                    f_fold: &f_fold,
+                    fs_epoch: seal.fs_epoch,
+                    fs_group_key: &seal.fs_group_key,
+                    rm_digest: rm,
+                    commitment_root: &commitment_root,
+                    sequence: commitment_sequence,
+                    currency: seal.currency,
+                    units: seal.units,
+                    atto: seal.atto,
+                    worldwide_day: seal.worldwide_day,
+                };
+                let ok = <&[u8; 64]>::try_from(seal.settle_sig.as_slice())
+                    .ok()
+                    .is_some_and(|sig| verify_settlement_signature(&fields, sig, &pk).is_ok());
+                if ok {
+                    verified += 1;
+                } else {
+                    eprintln!(
+                        "  Seal #{}:        settle_sig FAILED \u{2717} (ctx {}, epoch {}, {} units of {} on day {})",
+                        i + 1,
+                        hex::encode(&seal.context[..8]),
+                        seal.fs_epoch,
+                        seal.units,
+                        seal.currency,
+                        seal.worldwide_day
+                    );
+                }
+            }
+            let total = disclosed_seals.len();
+            let (mark, reject_under_production) = seal_summary(verified, unverifiable, total);
+            eprintln!(
+                "  Seals:          {verified}/{total} verified under the enclave key {mark}{}",
+                if unverifiable > 0 {
+                    format!(" ({unverifiable} not verifiable)")
+                } else {
+                    String::new()
+                }
+            );
+            if mark == SEAL_MARK_FAILED || (require_production && reject_under_production) {
+                source_policy_failed = true;
             }
         }
 
         // Enclave public key display.
-        if let Some(ref pk) = enclave_public_key {
-            eprintln!("  Enclave key:    {}", hex::encode(pk));
+        eprintln!("  Enclave key:    {}", hex::encode(pk));
+    } else {
+        eprintln!("  Enclave key:    not disclosed (unattested stream) \u{2717}");
+        if require_production {
+            source_policy_failed = true;
         }
     }
     let attestation_elapsed = attestation_start.elapsed();
@@ -957,7 +2735,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     eprintln!("  Stream (all changes): {:>8.2?}", stream_elapsed);
     eprintln!("  Hashing ({count} tx):     {:>8.2?}", hash_duration);
     eprintln!("  Sig verify ({count} tx):  {:>8.2?}", sig_verify_elapsed);
-    if report_data_ok || attestation_ok {
+    eprintln!("  SRS load:             {:>8.2?}", srs_load_elapsed);
+    if proofs_checked {
+        eprintln!("  Proof verify ({count} tx):{:>8.2?}", proof_verify_elapsed);
+    }
+    if attestation_ok {
         eprintln!("  Attestation verify:   {:>8.2?}", attestation_elapsed);
     }
     eprintln!("  ─────────────────────────────");
@@ -967,6 +2749,39 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         eprintln!();
         eprintln!("Next cursor:");
         println!("{next_cursor}");
+    }
+
+    if source_policy_failed {
+        eprintln!();
+        eprintln!("Rejected: the stream does not satisfy the requested policy (see the verification summary).");
+        std::process::exit(1);
+    }
+}
+
+/// Every seal verified.
+const SEAL_MARK_OK: &str = "\u{2713}";
+/// A seal this verifier could not check: the stream disclosed no runtime
+/// manifest, whose digest the signature covers.
+const SEAL_MARK_UNVERIFIABLE: &str = "?";
+/// A seal whose `settle_sig` did not verify.
+const SEAL_MARK_FAILED: &str = "\u{2717}";
+
+/// The mark for the seal summary line and whether the stream is rejected
+/// under `--require-production` (RFC-0015).
+///
+/// A seal nobody could check has not verified: the tick is only for a
+/// stream whose every seal verified, `?` is for one this verifier lacks
+/// the manifest to judge, and `✗` for one that failed — a signature that
+/// did not verify, or a committee key that is not a point — which is a
+/// rejection for any verifier, production or not.
+fn seal_summary(verified: usize, unverifiable: usize, total: usize) -> (&'static str, bool) {
+    let failed = total.saturating_sub(verified + unverifiable);
+    if failed > 0 {
+        (SEAL_MARK_FAILED, true)
+    } else if unverifiable > 0 {
+        (SEAL_MARK_UNVERIFIABLE, true)
+    } else {
+        (SEAL_MARK_OK, false)
     }
 }
 
@@ -1200,5 +3015,204 @@ fn format_grpc_code(code: volo_grpc::Code) -> &'static str {
         volo_grpc::Code::Unavailable => "UNAVAILABLE",
         volo_grpc::Code::DataLoss => "DATA_LOSS",
         volo_grpc::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+#[cfg(test)]
+mod attestation_policy_tests {
+    use super::attestation_policy;
+    use bdp_sync_validator::VerifierRegistry;
+
+    /// A withdrawn 48-byte launch measurement, and one still in service.
+    fn withdrawn() -> String {
+        "8c".repeat(48)
+    }
+    fn current() -> String {
+        "7b".repeat(48)
+    }
+
+    fn registry() -> VerifierRegistry {
+        VerifierRegistry::from_json(&format!(
+            r#"{{ "measurements": [ {{ "measurement": "{}" }} ],
+                  "revoked_measurements": [ "{}" ] }}"#,
+            current(),
+            withdrawn()
+        ))
+        .expect("fixture registry")
+    }
+
+    /// The registry's own measurements still reach the policy.
+    #[test]
+    fn test_a_measurement_flag_extends_the_registry() {
+        let extra = "1a".repeat(48);
+        let policy = attestation_policy(false, std::slice::from_ref(&extra), &[], &registry())
+            .expect("an unrelated measurement is accepted");
+        assert!(policy
+            .accepted_measurements
+            .contains(&hex::decode(current()).unwrap()));
+        assert!(policy
+            .accepted_measurements
+            .contains(&hex::decode(&extra).unwrap()));
+    }
+
+    /// RFC-0016: `--accept-measurement` must not be the way around a
+    /// withdrawal — with or without `0x`, in either case.
+    #[test]
+    fn test_a_revoked_measurement_cannot_be_re_admitted_by_flag() {
+        for written in [
+            withdrawn(),
+            format!("0x{}", withdrawn()),
+            withdrawn().to_uppercase(),
+        ] {
+            let err = attestation_policy(true, std::slice::from_ref(&written), &[], &registry())
+                .expect_err("a revoked measurement must be refused");
+            assert!(err.contains("revokes this measurement"), "{written}: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seal_summary_marks_and_the_production_gate() {
+        assert_eq!(
+            seal_summary(2, 0, 2),
+            (SEAL_MARK_OK, false),
+            "every seal verified"
+        );
+        assert_eq!(
+            seal_summary(1, 1, 2),
+            (SEAL_MARK_UNVERIFIABLE, true),
+            "one seal could not be checked: no tick, and production rejects"
+        );
+        assert_eq!(
+            seal_summary(1, 0, 2),
+            (SEAL_MARK_FAILED, true),
+            "one settle_sig did not verify"
+        );
+        assert_eq!(
+            seal_summary(0, 1, 2),
+            (SEAL_MARK_FAILED, true),
+            "a failure outranks an unverifiable seal"
+        );
+    }
+}
+
+#[cfg(test)]
+mod write_secret_file_tests {
+    use super::write_secret_file;
+
+    /// A fresh path is created with owner-only permissions (0600 on unix).
+    #[test]
+    fn test_write_secret_file_creates_with_owner_only_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("seed.hex");
+        write_secret_file(path.to_str().expect("utf8 path"), "deadbeef").expect("write");
+
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        assert_eq!(contents, "deadbeef");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "secret file must be owner-read/write only, got {mode:o}"
+            );
+        }
+    }
+
+    /// A second write to the same path must not silently overwrite the
+    /// first secret.
+    #[test]
+    fn test_write_secret_file_refuses_to_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("seed.hex");
+        write_secret_file(path.to_str().expect("utf8 path"), "first").expect("first write");
+
+        let err = write_secret_file(path.to_str().expect("utf8 path"), "second")
+            .expect_err("a second write to the same path must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // The original contents are untouched.
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        assert_eq!(contents, "first");
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::{continuity_verdict, parse_after};
+
+    fn root(byte: u8) -> [u8; 48] {
+        [byte; 48]
+    }
+
+    #[test]
+    fn test_a_stream_without_a_commitment_is_refused_under_after() {
+        let after = (7, root(1));
+        let err = continuity_verdict(Some(&after), None, false).unwrap_err();
+        assert!(err.contains("without a SyncCommitment"), "{err}");
+    }
+
+    #[test]
+    fn test_a_stream_without_a_commitment_is_refused_under_require_production() {
+        let err = continuity_verdict(None, None, true).unwrap_err();
+        assert!(err.contains("without a SyncCommitment"), "{err}");
+    }
+
+    #[test]
+    fn test_a_stream_without_a_commitment_passes_when_nothing_was_asked() {
+        assert!(continuity_verdict(None, None, false).is_ok());
+    }
+
+    #[test]
+    fn test_a_commitment_that_follows_is_accepted() {
+        let after = (7, root(1));
+        assert!(continuity_verdict(Some(&after), Some((8, &root(1))), true).is_ok());
+        // Without --after any commitment passes the continuity check.
+        assert!(continuity_verdict(None, Some((8, &root(2))), true).is_ok());
+    }
+
+    #[test]
+    fn test_a_sequence_gap_or_a_wrong_prev_root_is_refused() {
+        let after = (7, root(1));
+        let gap = continuity_verdict(Some(&after), Some((9, &root(1))), false).unwrap_err();
+        assert!(gap.contains("does not follow #7"), "{gap}");
+        let forked = continuity_verdict(Some(&after), Some((8, &root(2))), false).unwrap_err();
+        assert!(forked.contains("does not follow #7"), "{forked}");
+    }
+
+    #[test]
+    fn test_parse_after_accepts_a_sequence_and_a_48_byte_root() {
+        let (seq, r) = parse_after(&format!("7:{}", hex::encode(root(0xab)))).unwrap();
+        assert_eq!(seq, 7);
+        assert_eq!(r, root(0xab));
+        // The 0x prefix is optional.
+        assert_eq!(
+            parse_after(&format!("0:0x{}", hex::encode(root(0)))).unwrap(),
+            (0, root(0))
+        );
+    }
+
+    #[test]
+    fn test_parse_after_rejects_a_wrong_length_root() {
+        let err = parse_after("7:0102030405").unwrap_err();
+        assert!(err.contains("48-byte"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_after_rejects_a_non_numeric_sequence() {
+        let err = parse_after(&format!("seven:{}", hex::encode(root(1)))).unwrap_err();
+        assert!(err.contains("not a sequence number"), "{err}");
+        let err = parse_after("7").unwrap_err();
+        assert!(err.contains("<sequence>:<commitment_root hex>"), "{err}");
     }
 }

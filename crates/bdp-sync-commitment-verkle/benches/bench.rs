@@ -4,13 +4,10 @@
 //! across VC backends — mirroring the approach used in integration tests.
 //!
 //! Enable features to benchmark specific curves:
-//! - `bn254` (default): benchmarks KZG over BN254
-//! - `bls12_381`: benchmarks KZG over BLS12-381
+//! - `bls12_381` (default): benchmarks KZG over BLS12-381
 
 #[cfg(feature = "bls12_381")]
 use ark_bls12_381::Bls12_381;
-#[cfg(feature = "bn254")]
-use ark_bn254::Bn254;
 use ark_ff::PrimeField;
 use bdp_sync_commitment_verkle::kzg::KzgVectorCommitment;
 use bdp_sync_commitment_verkle::tree::VerkleTree;
@@ -20,8 +17,6 @@ use sha2::{Digest, Sha256};
 
 #[cfg(feature = "bls12_381")]
 type BlsFr = ark_bls12_381::Fr;
-#[cfg(feature = "bn254")]
-type Bn254Fr = ark_bn254::Fr;
 
 // ── Generic benchmark element ────────────────────────────────────────
 
@@ -137,13 +132,9 @@ macro_rules! bench_proof {
 
 #[cfg(feature = "bls12_381")]
 bench_insert!(bench_kzg_bls_insert, "kzg_bls12_381_insert", BlsFr, VerkleTree<BlsFr, KzgVectorCommitment<Bls12_381>>);
-#[cfg(feature = "bn254")]
-bench_insert!(bench_kzg_bn254_insert, "kzg_bn254_insert", Bn254Fr, VerkleTree<Bn254Fr, KzgVectorCommitment<Bn254>>);
 
 #[cfg(feature = "bls12_381")]
 bench_proof!(bench_kzg_bls_proof, "kzg_bls12_381_proof", BlsFr, VerkleTree<BlsFr, KzgVectorCommitment<Bls12_381>>);
-#[cfg(feature = "bn254")]
-bench_proof!(bench_kzg_bn254_proof, "kzg_bn254_proof", Bn254Fr, VerkleTree<Bn254Fr, KzgVectorCommitment<Bn254>>);
 
 /// Collects benchmark functions based on enabled curve features.
 fn all_benches(c: &mut Criterion) {
@@ -151,11 +142,6 @@ fn all_benches(c: &mut Criterion) {
     {
         bench_kzg_bls_insert(c);
         bench_kzg_bls_proof(c);
-    }
-    #[cfg(feature = "bn254")]
-    {
-        bench_kzg_bn254_insert(c);
-        bench_kzg_bn254_proof(c);
     }
 }
 

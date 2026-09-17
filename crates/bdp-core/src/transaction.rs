@@ -12,6 +12,7 @@ use tracing::{info, warn};
 
 use bdp_integration::processing_version::ProcessingVersion;
 use bdp_integration::transaction::{After, TransactionChange};
+use bdp_integration::types::Currency;
 use bdp_integration::DomainError;
 use bdp_integration::{
     BatchInfo, BatchLoadingState, ConsentOperations, LoadingOptions, TransactionSyncIntegration,
@@ -98,8 +99,14 @@ where
         account_id: &str,
         after: After,
         end_timestamp: DateTime<Utc>,
+        settlement_currency: Option<Currency>,
     ) -> Result<SyncHandle<P::Change, P::Summary>, DomainError> {
-        info!(consent_id, account_id, "Loading transactions");
+        info!(
+            consent_id,
+            account_id,
+            settlement_currency = ?settlement_currency,
+            "Loading transactions"
+        );
 
         self.metrics.orchestrator_syncs_total.inc();
 
@@ -147,16 +154,16 @@ where
             .await
             .unwrap_or_default();
 
-        // Bank identifiers are mandatory for non-legacy consents (they feed
-        // downstream transaction dedup), so resolution failures and missing
-        // values must fail the sync instead of silently degrading to None.
-        // Providers guarantee identifiers by excluding underivable accounts at
-        // listing time; this is the backstop for anything that slips through.
+        // Bank identifiers are mandatory (they feed downstream transaction
+        // dedup), so resolution failures and missing values must fail the sync
+        // instead of silently degrading to None. Providers guarantee
+        // identifiers by excluding underivable accounts at listing time; this
+        // is the backstop for anything that slips through.
         let bank_identifier = self
             .consent_operations
             .get_bank_identifier(consent_id, account_id)
             .await?;
-        if bank_identifier.is_none() && processing_version != ProcessingVersion::Legacy {
+        if bank_identifier.is_none() {
             return Err(DomainError::ProviderError {
                 message: format!(
                     "No bank identifier resolved for account {account_id} on consent {consent_id}",
@@ -196,6 +203,7 @@ where
                         LoadingOptions {
                             batch_info,
                             end_timestamp,
+                            settlement_currency,
                             processing_version,
                             bank_identifier: bank_identifier.clone(),
                         },
@@ -253,7 +261,7 @@ mod tests {
 
     use bdp_integration::bank_identifier::BankIdentifier;
     use bdp_integration::consent::{
-        ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult, ConsentStatus,
+        ConsentExtendResult, ConsentInfo, ConsentInitResult, ConsentRecoverResult,
     };
     use bdp_integration::error::DomainError;
     use bdp_integration::processing_version::ProcessingVersion;
@@ -436,6 +444,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await
             .expect("load_transactions must succeed");
@@ -474,6 +483,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await
             .expect("load_transactions must succeed");
@@ -513,6 +523,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await;
 
@@ -552,6 +563,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await
             .expect("load_transactions must succeed");
@@ -576,10 +588,10 @@ mod tests {
         );
     }
 
-    /// Backstop: a non-legacy consent whose provider resolves no bank
-    /// identifier must fail the sync instead of degrading to None.
+    /// Backstop: a consent whose provider resolves no bank identifier must
+    /// fail the sync instead of degrading to None.
     #[tokio::test]
-    async fn test_sync_fails_without_bank_identifier_for_non_legacy() {
+    async fn test_sync_fails_without_bank_identifier() {
         let consent_ops = Arc::new(MockConsentOps::without_bank_identifier(
             ProcessingVersion::WithBankIdentifierScheme,
         ));
@@ -595,39 +607,10 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                None,
             )
             .await;
 
         assert!(matches!(result, Err(DomainError::ProviderError { .. })));
-    }
-
-    /// Legacy consents carry no identifiers by design and must keep syncing.
-    #[tokio::test]
-    async fn test_sync_proceeds_without_bank_identifier_for_legacy() {
-        let consent_ops = Arc::new(MockConsentOps::without_bank_identifier(
-            ProcessingVersion::Legacy,
-        ));
-        let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
-            consent_ops,
-            Arc::new(MockPipeline::new(1)),
-            Arc::new(Metrics::new()),
-        ));
-
-        let mut handle = orchestrator
-            .load_transactions(
-                "consent-1",
-                "account-1",
-                After::StartDate(Utc::now()),
-                Utc::now(),
-            )
-            .await
-            .expect("legacy sync must proceed without a bank identifier");
-
-        while handle.changes.recv().await.is_some() {}
-        handle
-            .completion
-            .await
-            .expect("completion task must not panic")
-            .expect("completion must succeed");
     }
 }

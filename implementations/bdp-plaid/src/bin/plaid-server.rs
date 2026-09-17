@@ -9,31 +9,26 @@ use std::time::Duration;
 
 use bdp_core::account::AccountServiceOrchestrator;
 use bdp_core::consent::ConsentServiceOrchestrator;
-use bdp_core::ConsentStore;
+use bdp_core::integration::instance::Quarantine;
 use bdp_grpc::grpc::health::v1::HealthServer;
 use bdp_grpc::net::pso::sra::provider::account::v1::AccountServiceServer;
 use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
 use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer;
 use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, HealthRegistry, TransactionGrpcApi};
-use bdp_kv_store::NamespaceConfig;
-use bdp_kv_store_inmemory::InMemoryBackend;
-use bdp_kv_store_sql::SqlKvStore;
-use bdp_metrics::{start_management_server, Metrics};
+use bdp_kv_store::{KvStore, NamespaceConfig};
+use bdp_metrics::{start_management_server, verbosity_to_filter, Metrics};
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
     callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
     PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
 };
-use bdp_store::{CommitmentStoreKv, ConsentStoreKv};
-use bdp_sync_commitment::SyncCommitmentStore;
+use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
-use bdp_sync_prover::TransactionSyncProver;
-use bdp_sync_prover_local::LocalEnclave;
+use bdp_tee_boot::{boot_prover, upstream_pins, ProviderManifest};
 use clap::Parser;
 use hocon::HoconLoader;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
 use volo_http::server::Server as HttpServer;
 
 /// Default configuration embedded into the binary at compile time.
@@ -48,39 +43,31 @@ struct Cli {
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
 
-    /// Path to a HOCON configuration file.
-    /// When omitted the built-in default config is used;
-    /// when provided its values are merged on top of the defaults.
-    #[arg(short, long, value_name = "FILE")]
-    config: Option<String>,
+    /// HOCON configuration files, merged on top of the built-in defaults in
+    /// the order given: the last file to set a key wins. May be repeated, so
+    /// an image can carry a base config and a deployment add only its
+    /// difference rather than restating the whole thing.
+    #[arg(short, long, value_name = "FILE", action = clap::ArgAction::Append)]
+    config: Vec<String>,
 }
 
-/// Map `-v` repeat count to a `tracing` filter directive.
-fn verbosity_to_filter(level: u8) -> EnvFilter {
-    // RUST_LOG always wins when set.
-    if let Ok(filter) = EnvFilter::try_from_default_env() {
-        return filter;
-    }
-    let directive = match level {
-        0 => "error",
-        1 => "warn",
-        2 => "info",
-        3 => "debug",
-        _ => "trace",
-    };
-    EnvFilter::new(directive)
-}
-
-/// Namespace configuration for Path B providers.
+/// Namespace configuration.
 ///
-/// Path B providers do NOT use the `snapshots` namespace (no snapshot
-/// diffing). Only consent records, pending index, and sync state.
+/// Every namespace in `bdp_store::NAMESPACES`: the shared store wiring opens
+/// all of them for every provider, and on the SQL backend only a declared
+/// namespace has a table. Plaid's sync path writes no snapshots (it takes
+/// pre-computed changes, not pages to diff), but the consent eraser scans the
+/// namespace on every `DeleteConsent`, so it exists here and stays empty.
 fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
     vec![
         NamespaceConfig::new("consent_records"),
         NamespaceConfig::new("pending_index"),
         NamespaceConfig::new("provider_ref_index"),
+        NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
+        NamespaceConfig::new("sync_heads"),
+        NamespaceConfig::new("instances"),
+        NamespaceConfig::new("store_meta"),
     ]
 }
 
@@ -90,45 +77,94 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
 /// allowing both in-memory and RocksDB backends.
 ///
 /// Note: Path B providers do NOT need a snapshot store parameter.
-async fn run_server<CS, SSS>(
+async fn run_server<S>(
     config: PlaidConfig,
-    consent_store: Arc<CS>,
-    sync_state_store: Arc<SSS>,
+    mut stores: SealedStores<S, VerkleTreeState>,
     integration: Arc<PlaidIntegration>,
     client: Arc<PlaidClient>,
     metrics: Arc<Metrics>,
+    upstream_ca_pem: Option<Vec<u8>>,
+    quarantine: Quarantine,
 ) where
-    CS: ConsentStore<PlaidProviderData> + 'static,
-    SSS: SyncCommitmentStore<VerkleTreeState> + 'static,
+    S: KvStore + Clone + 'static,
 {
-    // ── Management HTTP server (metrics + health) ────────────────────────
-    let management_handle = start_management_server(&config.management, Arc::clone(&metrics));
+    // RFC-0012: the instance heartbeat quarantines a clone or a restored
+    // instance; the transaction service refuses syncs while it is set.
+    if let Some((heartbeat, every)) = stores.heartbeat.take() {
+        tokio::spawn(heartbeat.run(every));
+    }
 
-    let consent_service = Arc::new(ConsentServiceOrchestrator::new(
-        Arc::clone(&integration),
-        Arc::clone(&consent_store),
-        config.consent.max_confirmation_age_secs,
-        Arc::clone(&metrics),
-    ));
+    // ── Management HTTP server (metrics + health) ────────────────────────
+    let management_handle = start_management_server(&config.management, Arc::clone(&metrics), {
+        let quarantine = quarantine.clone();
+        move || quarantine.is_quarantined()
+    });
+
+    let consent_service = Arc::new(
+        ConsentServiceOrchestrator::new(
+            Arc::clone(&integration),
+            Arc::clone(&stores.consent_store),
+            config.consent.common.max_confirmation_age_secs,
+            Arc::clone(&metrics),
+        )
+        // RFC-0014: deleting a consent erases its snapshots, tree states and
+        // sync heads too.
+        .with_eraser(Arc::clone(&stores.eraser)),
+    );
+    // RFC-0014: consents that can no longer produce data are deleted after
+    // their retention, through the same path.
+    if config.consent.common.retention.enabled {
+        let retention = config.consent.common.retention.policy();
+        // AR-2: a horizon that would delete on the first sweep stops the
+        // process here rather than disabling retention at runtime.
+        retention
+            .validate()
+            .expect("Invalid `consent.retention` config (RFC-0014)");
+        tokio::spawn(Arc::clone(&consent_service).run_retention_janitor(retention));
+    }
 
     // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator
     // PlaidDateRangeFilter wraps PlaidIntegration with date-range enforcement
     // and re-call cursor positioning. No TransactionSyncAdapter, no SnapshotStore.
     let date_filter = Arc::new(PlaidDateRangeFilter::new(Arc::clone(&client)));
     let commitment = Arc::new(
-        TransactionSyncCommitment::<_, _, VerkleSyncCommitment>::new(
+        TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
             date_filter,
-            sync_state_store,
+            Arc::clone(&stores.commitment_store),
+            Arc::clone(&stores.head_store),
+            bdp_sync_commitment::lease_from_secs(config.commitment.sync_lease_secs),
             Arc::clone(&metrics),
         ),
     );
-    let sealing_key = config.tee.parse_sealing_key();
-    let enclave = Arc::new(LocalEnclave::new(sealing_key).expect("Failed to create local enclave"));
-    let prover = Arc::new(TransactionSyncProver::new(
-        Arc::clone(&commitment),
-        enclave,
+
+    // Fingerprinting between the commitment stage and the prover, the KZG
+    // SRS, the runtime manifest and the enclave over them: the boot every
+    // provider binary shares (RFC-0008/0009/0010/0014/0015).
+    let prover = boot_prover(
+        ProviderManifest {
+            provider: "plaid".to_string(),
+            devmode: cfg!(feature = "devmode"),
+            effective_base_url: config.effective_base_url().to_string(),
+            // Plaid selects the environment by base URL; the jurisdiction is
+            // the in-binary semantics selector (it fixes the bank identifier
+            // scheme).
+            provider_environment: config.jurisdiction.clone(),
+            jurisdiction: config.jurisdiction.clone(),
+            bank_identifier_scheme: config.bank_identifier_scheme().to_string(),
+            // Public half of the credential; `secret` stays out.
+            credential_id: config.client_id.clone(),
+            upstream_pins: upstream_pins("plaid", &config.jurisdiction, upstream_ca_pem.as_deref())
+                .unwrap_or_else(|e| panic!("plaid.upstream_ca_file: {e}")),
+        },
+        &config.tee,
+        &config.fingerprint,
+        &config.exchange_rate,
+        &config.commitment.srs,
+        &stores.envelope,
+        commitment,
         Arc::clone(&metrics),
-    ));
+    )
+    .await;
     let orchestrator = Arc::new(bdp_core::TransactionSyncOrchestrator::new(
         Arc::clone(&consent_service),
         prover,
@@ -141,7 +177,8 @@ async fn run_server<CS, SSS>(
     ));
 
     // gRPC API
-    let transaction_grpc = TransactionGrpcApi::new(orchestrator);
+    let transaction_grpc =
+        TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine.clone());
     let account_grpc = AccountServiceGrpcApi::new(account_service);
     let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
 
@@ -157,7 +194,7 @@ async fn run_server<CS, SSS>(
     let consent_grpc =
         volo_grpc::server::ServiceBuilder::new(ConsentServiceServer::new(consent_grpc)).build();
     let health_grpc = volo_grpc::server::ServiceBuilder::new(HealthServer::new(
-        HealthRegistry::with_provider_services(),
+        HealthRegistry::with_provider_services().with_quarantine(quarantine.clone()),
     ))
     .build();
 
@@ -184,7 +221,7 @@ async fn run_server<CS, SSS>(
 
     let callback_handler = Arc::new(PlaidCallbackHandler::new(
         Arc::clone(&client),
-        Arc::clone(&consent_store),
+        Arc::clone(&stores.consent_store),
         config.consent.default_consent_expiration_days,
     ));
     let callback_app = callback_router(callback_handler);
@@ -196,7 +233,10 @@ async fn run_server<CS, SSS>(
     let http_app = if config.webhook_url.is_some() {
         info!("Webhook endpoint enabled at POST /webhook");
         let key_cache = Arc::new(JwkKeyCache::new(client));
-        let webhook_handler = Arc::new(PlaidWebhookHandler::new(key_cache, consent_store));
+        let webhook_handler = Arc::new(PlaidWebhookHandler::new(
+            key_cache,
+            Arc::clone(&stores.consent_store),
+        ));
         callback_app.merge(webhook_router_raw(webhook_handler))
     } else {
         info!("Webhook endpoint disabled (no webhook_url configured)");
@@ -218,6 +258,34 @@ async fn run_server<CS, SSS>(
     }
 }
 
+/// What `main` does once the stores are open. The two backends hand back
+/// different namespace handles, so this step is generic over them.
+struct RunPlaid {
+    config: PlaidConfig,
+    integration: Arc<PlaidIntegration>,
+    client: Arc<PlaidClient>,
+    metrics: Arc<Metrics>,
+    upstream_ca_pem: Option<Vec<u8>>,
+    quarantine: Quarantine,
+}
+
+impl RunWithStores for RunPlaid {
+    type State = VerkleTreeState;
+
+    async fn run<S: KvStore + Clone + 'static>(self, stores: SealedStores<S, Self::State>) {
+        run_server(
+            self.config,
+            stores,
+            self.integration,
+            self.client,
+            self.metrics,
+            self.upstream_ca_pem,
+            self.quarantine,
+        )
+        .await;
+    }
+}
+
 // Startup-boundary: panics are acceptable in main() for invalid
 // configuration — the server must fail fast with a clear error message.
 #[allow(clippy::panic)]
@@ -233,7 +301,7 @@ async fn main() {
         .load_str(DEFAULT_CONFIG)
         .expect("failed to parse embedded default config");
 
-    if let Some(ref path) = cli.config {
+    for path in &cli.config {
         loader = loader
             .load_file(path)
             .unwrap_or_else(|e| panic!("failed to load config file {path}: {e}"));
@@ -244,11 +312,19 @@ async fn main() {
     config.validate();
 
     let base_url = config.effective_base_url();
-    let client = Arc::new(PlaidClient::new(
-        base_url,
-        &config.client_id,
-        &config.secret,
-    ));
+    let upstream_ca_pem = config.upstream_ca_file.as_ref().map(|path| {
+        std::fs::read(path)
+            .unwrap_or_else(|e| panic!("failed to read plaid.upstream_ca_file '{path}': {e}"))
+    });
+    let client = Arc::new(
+        PlaidClient::new_pinned(
+            base_url,
+            &config.client_id,
+            &config.secret,
+            upstream_ca_pem.as_deref(),
+        )
+        .expect("failed to build Plaid client"),
+    );
     info!(
         base_url = %base_url,
         "Plaid client configured",
@@ -265,71 +341,51 @@ async fn main() {
 
     info!(
         commitment_retention_days = config.commitment.retention_days,
-        tee_sealing_key_prefix = %&config.tee.sealing_key[..8],
+        tee_allow_insecure_sealing_key = config.tee.allow_insecure_sealing_key,
         "Commitment and TEE configured",
     );
 
     let retention = Duration::from_secs(u64::from(config.commitment.retention_days) * 86400);
 
-    match config.store {
-        StoreConfig::InMemory => {
-            info!("Using in-memory stores (data will not persist across restarts)");
-            let backend = InMemoryBackend::open(&store_namespaces(retention));
-            let consent_store = Arc::new(ConsentStoreKv::new(
-                backend.namespace("consent_records"),
-                backend.namespace("pending_index"),
-                backend.namespace("provider_ref_index"),
-            ));
-            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
-                backend.namespace("sync_state"),
-            ));
-            run_server(
-                config,
-                consent_store,
-                commitment_store,
-                integration,
-                client,
-                metrics,
-            )
-            .await;
-        }
-        StoreConfig::Sql {
-            ref connection_string,
-            ref sql,
-        } => {
-            info!(pool_size = sql.pool_size, "Using PostgreSQL stores");
-            let pool = bdp_kv_store_sql::sqlx::postgres::PgPoolOptions::new()
-                .max_connections(sql.pool_size)
-                .idle_timeout(Duration::from_secs(sql.pool_idle_timeout))
-                .connect(connection_string)
-                .await
-                .expect("failed to connect to PostgreSQL");
-            let backend = SqlKvStore::open(Arc::new(pool), &store_namespaces(retention))
-                .await
-                .expect("failed to initialize SQL store");
-            let consent_store = Arc::new(ConsentStoreKv::new(
-                backend
-                    .namespace("consent_records")
-                    .expect("invalid namespace"),
-                backend
-                    .namespace("pending_index")
-                    .expect("invalid namespace"),
-                backend
-                    .namespace("provider_ref_index")
-                    .expect("invalid namespace"),
-            ));
-            let commitment_store = Arc::new(CommitmentStoreKv::<_, VerkleTreeState>::new(
-                backend.namespace("sync_state").expect("invalid namespace"),
-            ));
-            run_server(
-                config,
-                consent_store,
-                commitment_store,
-                integration,
-                client,
-                metrics,
-            )
-            .await;
+    // RFC-0012: the instance heartbeat quarantines a clone or a restored
+    // instance; the transaction service refuses syncs while it is set.
+    let quarantine = Quarantine::new();
+
+    open_stores_and_run(
+        config.store.clone(),
+        &store_namespaces(retention),
+        config.tee.store_envelope.clone(),
+        &quarantine,
+        config.tee.heartbeat_secs,
+        RunPlaid {
+            quarantine: quarantine.clone(),
+            config,
+            integration,
+            client,
+            metrics,
+            upstream_ca_pem,
+        },
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::store_namespaces;
+    use std::time::Duration;
+
+    /// The shared store wiring opens every namespace in `bdp_store::NAMESPACES`
+    /// for every provider, and on the SQL backend only a declared namespace
+    /// has a table — an omission here surfaces as a failed request, not a
+    /// failed start.
+    #[test]
+    fn declares_every_namespace_the_store_wiring_opens() {
+        let declared = store_namespaces(Duration::from_secs(60));
+        for required in bdp_store::NAMESPACES {
+            assert!(
+                declared.iter().any(|c| c.name == required),
+                "namespace {required:?} is opened by the store wiring but not declared here"
+            );
         }
     }
 }

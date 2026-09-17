@@ -56,11 +56,18 @@ fn g1_affine_to_bytes(p: &blst_p1_affine) -> [u8; 48] {
     out
 }
 
+/// Decode a compressed G1 point and check it lies in the prime-order
+/// subgroup. `blst_p1_uncompress` only checks the point is on the curve;
+/// arkworks' `deserialize_compressed` rejects non-subgroup points, and
+/// both backends must accept exactly the same encodings.
 fn g1_affine_from_bytes(bytes: &[u8; 48]) -> Result<blst_p1_affine, BLST_ERROR> {
     let mut out = blst_p1_affine::default();
     let err = unsafe { blst::blst_p1_uncompress(&mut out, bytes.as_ptr()) };
     if err != BLST_ERROR::BLST_SUCCESS {
         return Err(err);
+    }
+    if !unsafe { blst::blst_p1_affine_in_g1(&out) } {
+        return Err(BLST_ERROR::BLST_POINT_NOT_IN_GROUP);
     }
     Ok(out)
 }
@@ -115,8 +122,8 @@ fn g1_is_zero(p: &blst_p1) -> bool {
     unsafe { blst::blst_p1_is_inf(p) }
 }
 
-/// Thread-local scratch buffer for Pippenger MSM.
-/// Sized for up to 256 points (the maximum per node commitment).
+// Thread-local scratch buffer for Pippenger MSM.
+// Sized for up to 256 points (the maximum per node commitment).
 std::thread_local! {
     static MSM_SCRATCH: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
 }
@@ -155,11 +162,16 @@ fn g1_msm(bases: &[blst_p1_affine], scalars: &[blst_scalar]) -> blst_p1 {
 
 // ── G2 point helpers ──────────────────────────────────────────────────
 
+/// Decode a compressed G2 point with the subgroup check (see
+/// [`g1_affine_from_bytes`]).
 fn g2_affine_from_bytes(bytes: &[u8; 96]) -> Result<blst_p2_affine, BLST_ERROR> {
     let mut out = blst_p2_affine::default();
     let err = unsafe { blst::blst_p2_uncompress(&mut out, bytes.as_ptr()) };
     if err != BLST_ERROR::BLST_SUCCESS {
         return Err(err);
+    }
+    if !unsafe { blst::blst_p2_affine_in_g2(&out) } {
+        return Err(BLST_ERROR::BLST_POINT_NOT_IN_GROUP);
     }
     Ok(out)
 }
@@ -201,20 +213,19 @@ pub struct BlstSrs {
 pub static BLST_WEIGHTS: LazyLock<Vec<Fr>> =
     LazyLock::new(|| crate::kzg::deserialize_weights::<Fr>(crate::kzg::BLS12_381_WEIGHTS_BYTES));
 
-/// Pre-deserialized SRS in blst format, converted from the same binary data.
-pub static BLST_SRS: LazyLock<BlstSrs> = LazyLock::new(|| {
-    let bytes = crate::kzg::BLS12_381_SRS_BYTES;
-    deserialize_srs_blst(bytes)
-});
+/// The SRS in blst format, converted from the process-wide installed
+/// arkworks SRS (RFC-0010): whatever `install_bls12_381_srs` installed, or
+/// the embedded development SRS if nothing was.
+pub static BLST_SRS: LazyLock<BlstSrs> = LazyLock::new(|| srs_to_blst(crate::kzg::bls12_381_srs()));
 
-/// Deserialize SRS from the arkworks binary data into blst types.
-///
-/// Uses arkworks to deserialize, then converts each point to blst format
-/// via the Zcash-standard compressed representation (shared by both libraries).
-fn deserialize_srs_blst(data: &[u8]) -> BlstSrs {
+/// Per-query opening cache (see [`crate::kzg::OpeningCache`]).
+static BLST_OPENINGS: LazyLock<crate::kzg::OpeningCache<blst_p1>> =
+    LazyLock::new(crate::kzg::OpeningCache::new);
+
+/// Convert an arkworks SRS into blst types via the Zcash-standard
+/// compressed representation (shared by both libraries).
+fn srs_to_blst(ark_srs: &crate::kzg::KzgSrs<ark_bls12_381::Bls12_381>) -> BlstSrs {
     use ark_serialize::CanonicalSerialize;
-
-    let ark_srs = crate::kzg::deserialize_srs::<ark_bls12_381::Bls12_381>(data);
 
     let convert_g1 = |p: &ark_bls12_381::G1Affine| -> blst_p1_affine {
         let mut bytes = [0u8; 48];
@@ -414,8 +425,12 @@ fn create_multi_proof(queries: &[ProofQuery<'_, Fr, BlstVectorCommitment>]) -> B
     let weights = &*BLST_WEIGHTS;
     let mut transcript = BlstTranscript::new(b"vt-kzg-multi");
 
-    for q in queries {
-        transcript.append_g1(&g1_to_affine(q.commitment.inner()));
+    let affines: Vec<blst_p1_affine> = queries
+        .iter()
+        .map(|q| g1_to_affine(q.commitment.inner()))
+        .collect();
+    for (q, affine) in queries.iter().zip(&affines) {
+        transcript.append_g1(affine);
         transcript.append_scalar(&Fr::from(q.index as u64));
         transcript.append_scalar(&crate::tree::sparse::csvec_get(q.values, q.index));
     }
@@ -426,11 +441,13 @@ fn create_multi_proof(queries: &[ProofQuery<'_, Fr, BlstVectorCommitment>]) -> B
     let mut w_prime_agg = g1_zero();
     let mut gamma_power = Fr::one();
 
-    for q in queries {
-        let y = crate::tree::sparse::csvec_get(q.values, q.index);
-        let q_evals = quotient_evals_sparse(q.values, NODE_WIDTH, q.index, y, weights);
-        let q_csv = dense_to_csvec(&q_evals);
-        let pi = blst_sparse_msm(&srs.g1_powers, &q_csv);
+    for (q, affine) in queries.iter().zip(&affines) {
+        let pi = BLST_OPENINGS.get_or_compute(g1_affine_to_bytes(affine).to_vec(), q.index, || {
+            let y = crate::tree::sparse::csvec_get(q.values, q.index);
+            let q_evals = quotient_evals_sparse(q.values, NODE_WIDTH, q.index, y, weights);
+            let q_csv = dense_to_csvec(&q_evals);
+            blst_sparse_msm(&srs.g1_powers, &q_csv)
+        });
 
         let gp_scalar = fr_to_blst_scalar(&gamma_power);
         let z = Fr::from(q.index as u64);
@@ -508,6 +525,29 @@ pub struct BlstVectorCommitment;
 
 impl VectorCommitment<Fr> for BlstVectorCommitment {
     type Commitment = BlstCommitment;
+
+    /// The same point as the arkworks backend's, taken from its bytes so the
+    /// two backends can never disagree on a root.
+    fn extension_offset() -> Self::Commitment {
+        static OFFSET: LazyLock<blst_p1> = LazyLock::new(|| {
+            use ark_serialize::CanonicalSerialize;
+            let mut bytes = [0u8; 48];
+            crate::kzg::BLS12_381_EXTENSION_OFFSET
+                .serialize_compressed(&mut bytes[..])
+                .expect("48-byte compressed G1");
+            let affine = g1_affine_from_bytes(&bytes).expect("offset is a valid G1 point");
+            g1_from_affine(&affine)
+        });
+        BlstCommitment(*OFFSET)
+    }
+
+    fn add(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment {
+        BlstCommitment(g1_add(&a.0, &b.0))
+    }
+
+    fn sub(a: &Self::Commitment, b: &Self::Commitment) -> Self::Commitment {
+        BlstCommitment(g1_add(&a.0, &g1_neg(&b.0)))
+    }
     type MultiProof = BlstMultiProof;
 
     fn commitment(values: &CsVec<Fr>) -> BlstCommitment {
@@ -539,12 +579,6 @@ impl VectorCommitment<Fr> for BlstVectorCommitment {
     fn verify(queries: &[VerifyQuery<'_, Fr, Self>], proof: &BlstMultiProof) -> bool {
         verify_multi_proof(queries, proof)
     }
-}
-
-/// Eagerly initialize the BLST SRS and weights.
-pub fn warmup() {
-    let _ = &*BLST_SRS;
-    let _ = &*BLST_WEIGHTS;
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────

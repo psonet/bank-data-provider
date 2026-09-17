@@ -2,14 +2,66 @@ syntax = "proto3";
 package net.pso.sra.provider.transaction.v1;
 
 import "google/protobuf/timestamp.proto";
-import "net/pso/sra/provider/common/v1/money.proto";
+import "net/pso/common/v1/currency.proto";
+import "net/pso/common/v1/money.proto";
 
+option csharp_namespace = "Net.Pso.Sra.Provider.Transaction.V1";
+option go_package = "net.pso.sra/provider/transaction/v1;transactionv1";
 option java_multiple_files = true;
 option java_outer_classname = "TransactionProto";
 option java_package = "net.pso.sra.provider.api.transaction.v1";
-option go_package = "net.pso.sra/provider/transaction/v1;transactionv1";
-option csharp_namespace = "Net.Pso.Sra.Provider.Transaction.V1";
 option optimize_for = SPEED;
+
+// Why a TransactionChange carries no fingerprint.
+//
+// Every value is permanent for the delivery it appears on: a transient failure
+// of the deduplication network never produces one, because the provider fails
+// the whole request instead. So a consumer may act on any of these at once —
+// skip the record, report it, advance its cursor — without wondering whether
+// waiting would have helped.
+//
+// NOT_SETTLED and FUTURE_DATED do resolve on their own, but through a later
+// delivery of the same record rather than a retry of this one.
+enum FingerprintSkipReason {
+  // The change carries a fingerprint, or this provider does not report reasons.
+  FINGERPRINT_SKIP_REASON_UNSPECIFIED = 0;
+
+  // The change is REMOVED and names only a transaction id.
+  FINGERPRINT_SKIP_REASON_NO_RECORD = 1;
+
+  // Not a consumption record, so it is outside the claim batch by scope.
+  FINGERPRINT_SKIP_REASON_NOT_CONSUMPTION = 2;
+
+  // Cancelled, so it is not consumption that will ever settle.
+  FINGERPRINT_SKIP_REASON_CANCELLED = 3;
+
+  // The amount is zero, so there is nothing to settle.
+  FINGERPRINT_SKIP_REASON_ZERO_AMOUNT = 4;
+
+  // No settlement date yet, and the settlement date selects the epoch key.
+  // Resolves once the provider posts the record.
+  FINGERPRINT_SKIP_REASON_NOT_SETTLED = 5;
+
+  // Dated further ahead than the permitted clock skew. Resolves once local
+  // time reaches it.
+  FINGERPRINT_SKIP_REASON_FUTURE_DATED = 6;
+
+  // Settled longer ago than the deduplication window allows. The epoch key is
+  // destroyed, so no party can compute this record's fingerprint, ever.
+  FINGERPRINT_SKIP_REASON_SETTLED_TOO_LONG_AGO = 7;
+
+  // A currency the deduplication network does not know, so no party can
+  // fingerprint the record consistently.
+  FINGERPRINT_SKIP_REASON_UNSUPPORTED_CURRENCY = 8;
+
+  // Another party claimed this record first: it belongs to that party's batch
+  // and not to this one.
+  FINGERPRINT_SKIP_REASON_CLAIMED_ELSEWHERE = 9;
+
+  // The deduplication network failed in a way retrying cannot fix. A retryable
+  // failure never appears here — it fails the request.
+  FINGERPRINT_SKIP_REASON_SERVICE_ERROR = 10;
+}
 
 enum TransactionStatus {
   TRANSACTION_STATUS_UNSPECIFIED = 0;
@@ -35,15 +87,17 @@ message Transaction {
   TransactionStatus status = 5;
 
   // Bank identifier string (scheme-prefixed, e.g. "bic:NWBKGB2L").
-  // The transaction processor uses this field (along with amount,
-  // currency, and datetime) to compute the fingerprint for cross-SRA
-  // deduplication.
+  // One of the fields the cross-SRA deduplication fingerprint is derived
+  // from, along with amount, currency, direction and settlement date.
+  // The provider computes that fingerprint itself and delivers it on
+  // TransactionChange.fingerprint; a consumer that receives none derives
+  // its own from these fields.
   string bank_identifier = 6;
 
   // The transaction amount and currency.
   // Positive values when money moves out of the account; negative values when money moves in.
   // For example, debit card purchases are positive; credit card payments, direct deposits, and refunds are negative.
-  net.pso.sra.provider.common.v1.Money amount = 10;
+  net.pso.common.v1.Money amount = 10;
 
   // Specifies if transaction is consumption. Null means "Not determined".
   bool is_consumption = 100;
@@ -67,7 +121,8 @@ message CommitmentProof {
 // The bank data provider does not store any PII or PFI data —
 // it only processes transaction data in-flight.  The snapshot
 // stores only opaque content hashes, so Modified carries only
-// the current state (the previous state is not available).
+// the current state; what the previous state committed to is
+// `prev_value`, the field element the tree held before the change.
 //
 // Each change carries pre- and post-mutation commitment proofs
 // (RFC-0003) that allow the client to verify the change was
@@ -90,8 +145,153 @@ message TransactionChange {
   // Proof of the key's state *after* this change (RFC-0003).
   CommitmentProof curr_proof = 4;
 
-  // Ed25519 signature over the canonical signing payload (RFC-0004).
-  // Binds this change to the enclave's attestation identity.
-  // Verifiable with the enclave_public_key from the SyncCommitment.
+  // Ed25519 signature binding this change to the enclave identity AND to
+  // the sync session it was served in (RFC-0004, RFC-0008 tag
+  // SYNC_CHANGE = 0x11). The signed bytes are:
+  //
+  //   "bdp-enclave-v1" || 0x11
+  //     || SHA-256(consent_id) || SHA-256(account_id)      (of the request)
+  //     || change_type (1 byte: 1=ADDED, 2=MODIFIED, 3=REMOVED)
+  //     || id_hash (32) || content_hash (32; zeros for REMOVED)
+  //     || u32le(len) || prev_proof.proof_data
+  //     || u32le(len) || curr_proof.proof_data
+  //
+  // Verifiable with the enclave_public_key from the SyncCommitment. A
+  // signature lifted from another consent, account or session does not
+  // verify. RFC-0008 changed these bytes: before, only the change and its
+  // proofs were signed, without prefix or session binding.
   bytes signature = 5;
+
+  // The transaction's cross-SRA deduplication fingerprint: the 32-byte
+  // field element the provider obtained for this record, in the canonical
+  // big-endian encoding a consumer uses directly as a record identifier.
+  //
+  // OPTIONAL — empty means absent, and absent is routine rather than
+  // exceptional. When it is empty, `fingerprint_skip_reason` says why.
+  //
+  // Presence carries one meaning: this record is in this sync's
+  // deduplication claim pool, so a total computed over the records that
+  // carry a fingerprint is a total over exactly the records the
+  // deduplication network agrees this provider won.
+  //
+  // Absence is always final for this delivery. The provider does not serve a
+  // page whose fingerprints were lost to a *retryable* failure: it fails the
+  // request, so that retrying the request is what recovers them and a consumer
+  // never has to tell a lost fingerprint from an absent one. A consumer that
+  // would rather derive its own fingerprint than skip the record may still do
+  // so, but it no longer has to in order to be correct.
+  //
+  // Not part of the transaction's content hash or the commitment root: it
+  // is a derived value carried alongside the change, not part of the state
+  // being committed to.
+  //
+  // Not covered by `signature` yet either — binding it to the enclave
+  // identity arrives with the wider attestation work, and until then a
+  // consumer that needs that binding cannot rely on this field.
+  //
+  // Plain `bytes` rather than proto3 `optional`, which the codegen drops;
+  // empty-means-absent matches the convention used elsewhere on this wire.
+  bytes fingerprint = 6;
+
+  // Why `fingerprint` is empty, or UNSPECIFIED when it is not.
+  //
+  // Informational: every value is permanent for this delivery, so a consumer
+  // that only skips unfingerprinted records needs nothing here. It exists so
+  // that a consumer reporting to an end user can say which kind of record was
+  // left out, and so an operator reading a consumer's report and this
+  // provider's metrics sees the same vocabulary in both.
+  //
+  // A consumer MUST tolerate a value it does not know: the list grows as the
+  // deduplication network gains reasons, and an unrecognised one means only
+  // "absent for a reason this build cannot name".
+  FingerprintSkipReason fingerprint_skip_reason = 7;
+
+  // The value the commitment tree held at this key under
+  // `prev_commitment_root`, before the change: the BLS12-381 scalar the
+  // previous content hash was reduced to (32 bytes, little-endian). Set for
+  // MODIFIED and REMOVED; empty for ADDED, whose `prev_proof` opens the
+  // previous root to absence instead (RFC-0011).
+  //
+  // With it a verifier checks every `prev_proof`, not only ADDED ones: the
+  // key really was committed under the previous root with this value. A
+  // consumer that kept the previous content hash itself can reduce it the
+  // same way and compare.
+  //
+  // Not covered by `signature`, and it need not be: `prev_proof` is signed
+  // and opens the previous root to exactly one value, so a substituted
+  // `prev_value` can only fail verification, never pass with a different
+  // state. Empty on a MODIFIED or REMOVED change is a verification error
+  // (the prover always holds the value; omitting it hides the previous
+  // state), the same rule as an ADDED change without an absence proof.
+  bytes prev_value = 8;
+
+  // The record's amount in the settlement currency the request named
+  // (`ListTransactionsRequest.settlement_currency`), rounded half-up to 18
+  // decimals: `transaction.amount × exchange_rate.rate`, or `transaction.amount`
+  // itself when the two currencies are the same.
+  //
+  // OPTIONAL — absent when `settlement_amount_skip_reason` is set. Like the
+  // fingerprint it is a derived value carried beside the change: not part of
+  // the content hash or the commitment root, and not covered by `signature`
+  // yet. Absence is final for this delivery: a rate the provider could not
+  // obtain for a *retryable* reason fails the request instead of serving a
+  // page without amounts, so a consumer never has to tell a lost amount from
+  // an absent one.
+  net.pso.common.v1.Money settlement_amount = 9;
+
+  // The rate `settlement_amount` was converted at. Delivered with the amount
+  // so a consumer holding a previous amount for a MODIFIED record can convert
+  // it with the same rate the provider used. Exactly one for a same-currency
+  // record.
+  ExchangeRate exchange_rate = 10;
+
+  // Why `settlement_amount` is absent, or UNSPECIFIED when it is present.
+  // Every value is permanent for this delivery; a consumer MUST tolerate a
+  // value it does not know.
+  SettlementAmountSkipReason settlement_amount_skip_reason = 11;
+}
+
+// The rate one unit of `source` was converted at: `1 source = rate`, where
+// `rate.currency` is the settlement currency and `(units, atto)` the value as
+// an 18-decimal fixed point.
+message ExchangeRate {
+  // The currency converted from — the record's own.
+  net.pso.common.v1.Currency source = 1;
+
+  // The rate, in the settlement currency.
+  net.pso.common.v1.Money rate = 2;
+
+  // The instant the rate stands for. The provider quotes at the record's
+  // initialization time (its settlement time when it has none), and the
+  // exchange-rate service answers a historical instant identically on every
+  // call, so a retried sync converts to the same amount.
+  google.protobuf.Timestamp quoted_at = 3;
+}
+
+// Why a change carries no `settlement_amount`.
+enum SettlementAmountSkipReason {
+  // Not skipped: the amount is present.
+  SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED = 0;
+  // A REMOVED change: nothing to convert.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD = 1;
+  // The request named no settlement currency.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY = 2;
+  // The exchange-rate service does not quote this pair: the record's currency
+  // is unknown to it, or the settlement currency is not one it quotes into.
+  SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR = 3;
+  // The pair is known but the service holds no rate for the record's instant.
+  SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE = 4;
+  // Reserved: the rate strayed too far from the central-bank reference and
+  // the deployment refuses such rates. Not emitted yet.
+  SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE = 5;
+  // The service failed in a way retrying does not fix (a malformed answer,
+  // an internal error). The page is served; the record carries no amount.
+  SETTLEMENT_AMOUNT_SKIP_REASON_SERVICE_ERROR = 6;
+  // `amount × rate` does not fit the wire's 64-bit units.
+  SETTLEMENT_AMOUNT_SKIP_REASON_AMOUNT_OVERFLOW = 7;
+  // Not a consumption record: the provider converts spending only.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION = 8;
+  // The record carries neither an initialization nor a settlement instant,
+  // so there is no instant to quote a rate at.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT = 9;
 }

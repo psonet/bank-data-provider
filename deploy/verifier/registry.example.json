@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "require_production": true,
+  "measurements": [
+    {
+      "measurement": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "label": "replace with a launch measurement from the release's attestation-registry-<version>.json",
+      "platform": "snp"
+    }
+  ],
+  "revoked_measurements": [],
+  "tcb_floors": { "bootloader": 3, "tee": 0, "snp": 21, "microcode": 209 },
+  "srs_digests": [],
+  "binaries": [],
+  "upstream_pins": {
+    "teller": [ "0000000000000000000000000000000000000000000000000000000000000000" ],
+    "plaid": [ "0000000000000000000000000000000000000000000000000000000000000000" ],
+    "yapily": [ "0000000000000000000000000000000000000000000000000000000000000000" ]
+  },
+  "revoked_chip_ids": [],
+  "amd_crls": [],
+  "local_attestation_keys": [],
+  "release_signers": [
+    { "public_key": "6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad", "label": "psonet release signing key (2026-09-04); measurements count only from fragments it signed" }
+  ]
+}

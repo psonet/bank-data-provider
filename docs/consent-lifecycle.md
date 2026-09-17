@@ -97,6 +97,15 @@ Reading the diagram:
   **rejected** for `Authorized` and `ReauthorizationRequired`
   (`consent.rs:467-479`) — hence no delete edge from those two. To remove a
   `ReauthorizationRequired` consent you must revoke it first, then delete.
+  Deletion cascades (RFC-0014): the provider is told, then the consent's
+  snapshots, tree states and sync heads are erased for every account, then
+  the record and its provider reference go.
+- **Retention** (RFC-0014): a janitor takes the same `delete_consent` path
+  for consents that can no longer produce data: `Revoked`, `Expired` and
+  `Error` after `consent.retention.terminal_days` (default 30) since their
+  last update, `AwaitingAuthorization` after `pending_hours` (default 24)
+  since creation. `Authorized` and `ReauthorizationRequired` are never
+  touched by it.
 
 Notes:
 

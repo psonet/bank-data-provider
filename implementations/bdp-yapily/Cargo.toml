@@ -11,7 +11,10 @@ devmode = []
 iban = "0.2"
 
 # Workspace crates — domain
-bdp-core.workspace = true
+bdp-core = { workspace = true, features = ["serde"] }
+bdp-fingerprint.workspace = true
+bdp-exchange-rate.workspace = true
+bdp-sync-fingerprint.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
 bdp-metrics.workspace = true
 bdp-misc.workspace = true
@@ -25,11 +28,11 @@ bdp-sync-adapter.workspace = true
 
 # Sync pipeline — commitment (verkle tree proofs)
 bdp-sync-commitment.workspace = true
-bdp-sync-commitment-verkle.workspace = true
+bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 
 # Sync pipeline — prover (TEE attestation)
 bdp-sync-prover.workspace = true
-bdp-sync-prover-local.workspace = true
+bdp-tee-boot.workspace = true
 
 # Store abstraction
 bdp-kv-store.workspace = true
@@ -53,9 +56,8 @@ reqwest = { version = "0.13", features = ["json", "query", "stream"] }
 regress = "0.10"
 futures = "0.3"
 
-# Cryptography — cursor signing and hashing
+# Cryptography — hashing
 sha2.workspace = true
-hmac.workspace = true
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

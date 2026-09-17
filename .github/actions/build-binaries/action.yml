@@ -50,6 +50,12 @@ runs:
     - name: Install sccache
       uses: Mozilla-Actions/sccache-action@v0.0.10
 
+    # The Rust build generates gRPC bindings from contracts on the Buf Schema
+    # Registry: build scripts run `buf export`, so buf must be on PATH.
+    - uses: bufbuild/buf-action@v1
+      with:
+        setup_only: true
+
     - name: Install cargo-zigbuild
       shell: bash
       run: |

@@ -17,8 +17,10 @@ or signing payload **must be deterministic given the same inputs**:
 - Content hash computation: field-order-deterministic.
 - Tree insert/remove ordering: sequential per-change.
 - Serialization for store persistence: deterministic (bincode).
-- Wall-clock time: only in cursor construction (RFC-0005), never in
-  commitment paths.
+- Wall-clock time: only in cursor construction (RFC-0005) and in the
+  `SyncCommitment.sync_timestamp` the SYNC_COMMITMENT signature covers
+  (RFC-0008: the enclave states when it committed, and signs the statement);
+  never in a commitment root, proof or content hash.
 
 ### REQ-DS2: Canonical serialization for crypto paths `[CONVENTION]`
 

@@ -35,13 +35,21 @@ use crate::metrics::Metrics;
 /// Shared state for the management HTTP handlers.
 struct ManagementState {
     metrics: Arc<Metrics>,
+    /// RFC-0012: whether the instance heartbeat quarantined this instance.
+    quarantined: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 // ── Router ─────────────────────────────────────────────────────────────
 
 /// Creates a volo-http `Router` for the management endpoints.
-fn management_router(metrics: Arc<Metrics>) -> Router {
-    let state = Arc::new(ManagementState { metrics });
+fn management_router(
+    metrics: Arc<Metrics>,
+    quarantined: impl Fn() -> bool + Send + Sync + 'static,
+) -> Router {
+    let state = Arc::new(ManagementState {
+        metrics,
+        quarantined: Box::new(quarantined),
+    });
     Router::new()
         .route("/metrics", get(handle_metrics))
         .route("/health", get(handle_health))
@@ -86,20 +94,29 @@ async fn handle_metrics(Extension(state): Extension<Arc<ManagementState>>) -> im
 /// Returns `200 OK` with structured health information when the server
 /// is running. This endpoint is intended for Kubernetes liveness/readiness
 /// probes and load balancer health checks.
+///
+/// A quarantined instance (RFC-0012: a clone or a restored snapshot) answers
+/// `503` with `"status": "quarantined"`, so a readiness probe on this
+/// endpoint takes it out of rotation; an operator must restart it.
 async fn handle_health(Extension(state): Extension<Arc<ManagementState>>) -> impl IntoResponse {
     let uptime = state.metrics.uptime_seconds();
+    let quarantined = (state.quarantined)();
     let body = serde_json::json!({
-        "status": "healthy",
+        "status": if quarantined { "quarantined" } else { "healthy" },
         "uptime_seconds": uptime,
         "version": env!("CARGO_PKG_VERSION"),
         "components": {
-            "grpc": "ready",
+            "grpc": if quarantined { "quarantined" } else { "ready" },
             "management": "ready"
         }
     });
 
     Response::builder()
-        .status(StatusCode::OK)
+        .status(if quarantined {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        })
         .header("content-type", "application/json")
         .body(body.to_string())
         .unwrap_or_else(|_| {
@@ -116,12 +133,14 @@ async fn handle_health(Extension(state): Extension<Arc<ManagementState>>) -> imp
 ///
 /// Returns a `JoinHandle` for the server task. The server listens on
 /// `0.0.0.0:{config.port}` and serves `/metrics` and `/health` endpoints.
+/// `quarantined` is consulted on every `/health` call (RFC-0012).
 ///
 /// If `config.enabled` is false, this function returns `None` without
 /// spawning any task.
 pub fn start_management_server(
     config: &ManagementConfig,
     metrics: Arc<Metrics>,
+    quarantined: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if !config.enabled {
         info!("Management interface disabled");
@@ -132,7 +151,7 @@ pub fn start_management_server(
         .socket_addr()
         .parse()
         .expect("valid management socket address");
-    let router = management_router(metrics);
+    let router = management_router(metrics, quarantined);
 
     info!(%addr, "Management HTTP server starting");
 
@@ -162,7 +181,7 @@ mod tests {
             port: 19090,
         };
         let metrics = Arc::new(Metrics::new());
-        let handle = start_management_server(&config, metrics);
+        let handle = start_management_server(&config, metrics, || false);
         assert!(
             handle.is_none(),
             "start_management_server must return None when disabled"
@@ -180,7 +199,7 @@ mod tests {
             port: 19091,
         };
         let metrics = Arc::new(Metrics::new());
-        let handle = start_management_server(&config, metrics);
+        let handle = start_management_server(&config, metrics, || false);
         assert!(
             handle.is_some(),
             "start_management_server must return Some(JoinHandle) when enabled"
@@ -214,6 +233,28 @@ mod tests {
         );
     }
 
+    /// RFC-0012: `/health` answers 503 `quarantined` once the instance is
+    /// quarantined, so a readiness probe takes it out of rotation.
+    #[tokio::test]
+    async fn test_health_reports_quarantine() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = Arc::new(ManagementState {
+            metrics: Arc::new(Metrics::new()),
+            quarantined: Box::new({
+                let flag = Arc::clone(&flag);
+                move || flag.load(std::sync::atomic::Ordering::Relaxed)
+            }),
+        });
+        let response = handle_health(Extension(Arc::clone(&state)))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let response = handle_health(Extension(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     /// `management_router` can be constructed without panicking.
     /// This verifies the router setup does not perform any blocking I/O
     /// or fail during route registration.
@@ -221,6 +262,6 @@ mod tests {
     fn test_management_router_constructs_without_panic() {
         let metrics = Arc::new(Metrics::new());
         // If this panics the test fails; no assertion needed beyond no-panic.
-        let _router = management_router(metrics);
+        let _router = management_router(metrics, || false);
     }
 }

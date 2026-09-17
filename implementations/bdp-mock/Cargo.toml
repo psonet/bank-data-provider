@@ -7,10 +7,18 @@ license.workspace = true
 [features]
 # Enable blst-accelerated BLS12-381 backend for Verkle tree commitments.
 blst = ["bdp-sync-commitment-verkle/blst"]
+# PostgreSQL integration tests (testcontainers; needs Docker):
+# `cargo test -p bdp-mock --features test-integration`.
+test-integration = []
 
 [dependencies]
 # Workspace crates — domain
-bdp-core.workspace = true
+bdp-core = { workspace = true, features = ["serde"] }
+bdp-fingerprint.workspace = true
+# Also the contract bindings the stub exchange-rate service the mock hosts for
+# itself implements (RFC-0017).
+bdp-exchange-rate.workspace = true
+bdp-sync-fingerprint.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
 bdp-metrics.workspace = true
 
@@ -19,11 +27,11 @@ bdp-sync-adapter.workspace = true
 
 # Sync pipeline — commitment (verkle tree proofs)
 bdp-sync-commitment.workspace = true
-bdp-sync-commitment-verkle.workspace = true
+bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 
 # Sync pipeline — prover (TEE attestation)
 bdp-sync-prover.workspace = true
-bdp-sync-prover-local.workspace = true
+bdp-tee-boot.workspace = true
 
 # Store abstraction (for consent/snapshot stores)
 bdp-kv-store.workspace = true
@@ -56,7 +64,6 @@ chrono = { workspace = true, features = ["serde"] }
 
 # Error handling
 anyhow.workspace = true
-thiserror.workspace = true
 
 # Persistence — PostgreSQL for bank data
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "runtime-tokio-rustls", "chrono", "uuid"] }
@@ -82,6 +89,10 @@ tracing-subscriber.workspace = true
 # Testing — async runtime and temp dirs
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
+
+# Test database containers (`test-integration`)
+testcontainers = "0.15"
+testcontainers-modules = { version = "0.3", features = ["postgres"] }
 
 [lints]
 workspace = true

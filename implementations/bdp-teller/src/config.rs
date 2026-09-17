@@ -5,7 +5,8 @@
 //! the hosted Teller Connect page, the webhook signing secret, gRPC/HTTP server
 //! settings, the consent/commitment stores, and the bank-id → institution map.
 
-use std::collections::HashMap;
+use bdp_exchange_rate::ExchangeRateConfig;
+use bdp_fingerprint::FingerprintConfig;
 
 use base64::Engine;
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
@@ -13,51 +14,13 @@ use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
-/// Store backend selection: in-memory (default) or SQL (Postgres-backed).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum StoreConfig {
-    #[serde(rename = "inmemory")]
-    InMemory,
-    #[serde(rename = "sql")]
-    Sql {
-        connection_string: String,
-        #[serde(default)]
-        sql: SqlStoreConfig,
-    },
-}
+// The `consent.retention` section is shared by every provider (RFC-0014).
+pub use bdp_core::consent::RetentionConfig;
 
-impl Default for StoreConfig {
-    fn default() -> Self {
-        StoreConfig::InMemory
-    }
-}
-
-/// SQL-specific tuning options.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SqlStoreConfig {
-    #[serde(default = "default_pool_size")]
-    pub pool_size: u32,
-    #[serde(default = "default_pool_idle_timeout")]
-    pub pool_idle_timeout: u64,
-}
-
-impl Default for SqlStoreConfig {
-    fn default() -> Self {
-        Self {
-            pool_size: default_pool_size(),
-            pool_idle_timeout: default_pool_idle_timeout(),
-        }
-    }
-}
-
-fn default_pool_size() -> u32 {
-    16
-}
-
-fn default_pool_idle_timeout() -> u64 {
-    300
-}
+// The `store { … }` and `commitment { … }` sections are the same for every
+// provider, and are defined with the store wiring they configure. See
+// `bdp_store::config`.
+pub use bdp_store::{CommitmentConfig, CommonConsentConfig, SqlStoreConfig, StoreConfig};
 
 /// Root wrapper: the HOCON file has a single top-level key `teller`.
 #[derive(Clone, Deserialize)]
@@ -90,6 +53,21 @@ pub struct TellerConfig {
     /// mTLS is mandatory outside `sandbox`.
     #[serde(default = "default_environment")]
     pub environment: String,
+
+    /// Deployment jurisdiction disclosed in the runtime manifest
+    /// (RFC-0016). Teller serves US institutions, so the default is `US`;
+    /// a verifier's production policy pairs it with
+    /// `bank_identifier_scheme` (`US` fits `aba`).
+    #[serde(default = "default_jurisdiction")]
+    pub jurisdiction: String,
+
+    /// PEM bundle of the CA certificate(s) the Teller API is reached
+    /// through (RFC-0016). When set, the HTTP client trusts **only** these
+    /// certificates for the upstream and the manifest discloses their
+    /// digests as `upstream_pins`; a verifier's production policy requires
+    /// it. Unset means the platform root store.
+    #[serde(default)]
+    pub upstream_ca_file: Option<String>,
 
     /// Teller products requested at Connect enrollment. `verify` grants
     /// account/routing numbers via `/accounts/{id}/details`, which the
@@ -136,6 +114,19 @@ pub struct TellerConfig {
     #[serde(default)]
     pub tee: TeeConfig,
 
+    /// Fingerprint-service client configuration.
+    ///
+    /// Required — there is no default endpoint, and no on/off switch. See
+    /// `bdp_fingerprint::FingerprintConfig`.
+    pub fingerprint: FingerprintConfig,
+
+    /// Exchange-rate service client configuration (RFC-0017).
+    ///
+    /// Required — there is no default endpoint, and no on/off switch: every
+    /// request that names a settlement currency converts through it. See
+    /// `bdp_exchange_rate::ExchangeRateConfig`.
+    pub exchange_rate: ExchangeRateConfig,
+
     /// Bind address for the HTTP server hosting the Teller Connect page,
     /// callback, and webhook endpoints. Defaults to `[::1]:8081`.
     #[serde(default = "default_callback_address")]
@@ -174,6 +165,12 @@ impl TellerConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.connect_base_url.is_empty() {
             anyhow::bail!("teller.connect_base_url must be set");
+        }
+        if !is_jurisdiction(&self.jurisdiction) {
+            anyhow::bail!(
+                "teller.jurisdiction '{}' must be an ISO 3166-1 alpha-2 code or \"EU\"",
+                self.jurisdiction
+            );
         }
         let is_sandbox = self.environment == "sandbox";
         // mTLS is mandatory in development and production.
@@ -234,6 +231,18 @@ impl TellerConfig {
     /// Read and concatenate the client certificate and key into a single PEM
     /// blob suitable for `reqwest::Identity::from_pem`. Returns `None` when no
     /// certificate is configured (sandbox).
+    /// Read `upstream_ca_file`, if configured.
+    pub fn load_upstream_ca_pem(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        self.upstream_ca_file
+            .as_ref()
+            .map(|path| {
+                std::fs::read(path).map_err(|e| {
+                    anyhow::anyhow!("failed to read teller.upstream_ca_file '{path}': {e}")
+                })
+            })
+            .transpose()
+    }
+
     pub fn load_client_cert_pem(&self) -> anyhow::Result<Option<Vec<u8>>> {
         match (&self.cert_pem_path, &self.key_pem_path) {
             (Some(cert_path), Some(key_path)) => {
@@ -298,8 +307,9 @@ fn is_loopback_http(url: &str) -> bool {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConsentConfig {
-    #[serde(default = "default_max_confirmation_age_secs")]
-    pub max_confirmation_age_secs: u64,
+    /// The consent keys every provider shares.
+    #[serde(flatten)]
+    pub common: CommonConsentConfig,
 
     /// Validity assigned to an authorized consent. Teller enrollments have no
     /// expiry, so we set one ourselves to satisfy consumers that require it.
@@ -310,75 +320,22 @@ pub struct ConsentConfig {
 impl Default for ConsentConfig {
     fn default() -> Self {
         Self {
-            max_confirmation_age_secs: default_max_confirmation_age_secs(),
+            common: CommonConsentConfig::default(),
             default_expiry_secs: default_consent_expiry_secs(),
         }
     }
-}
-
-fn default_max_confirmation_age_secs() -> u64 {
-    300
 }
 
 fn default_consent_expiry_secs() -> u64 {
     90 * 24 * 60 * 60 // 90 days
 }
 
-// ── Commitment config ─────────────────────────────────────────────────────────
+// ── TEE config ────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct CommitmentConfig {
-    #[serde(default = "default_commitment_retention_days")]
-    pub retention_days: u32,
-}
-
-impl Default for CommitmentConfig {
-    fn default() -> Self {
-        Self {
-            retention_days: default_commitment_retention_days(),
-        }
-    }
-}
-
-fn default_commitment_retention_days() -> u32 {
-    21
-}
-
-// ── TEE config ────────────────────────────────────────────────────────────────
-
-/// Sealing-key configuration for the local enclave (deterministic key
-/// derivation; see RFC-0004).
-#[derive(Clone, Deserialize)]
-pub struct TeeConfig {
-    /// 32-byte sealing key in hex (64 chars). Default all-zeros for dev only.
-    #[serde(default = "default_sealing_key")]
-    pub sealing_key: String,
-}
-
-impl Default for TeeConfig {
-    fn default() -> Self {
-        Self {
-            sealing_key: default_sealing_key(),
-        }
-    }
-}
-
-impl TeeConfig {
-    /// Parse the hex sealing key into 32 bytes.
-    ///
-    /// # Panics
-    /// Panics if the key is not valid hex or not exactly 32 bytes.
-    pub fn parse_sealing_key(&self) -> [u8; 32] {
-        let bytes = hex::decode(&self.sealing_key)
-            .unwrap_or_else(|e| panic!("invalid tee.sealing_key hex: {e}"));
-        bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!(
-                "tee.sealing_key must be exactly 32 bytes (64 hex chars), got {} bytes",
-                v.len()
-            )
-        })
-    }
-}
+// The `tee { ... }` section is shared by every provider, and the sealing-key
+// policy (the all-zero key is refused unless explicitly allowed) lives with
+// the boot. See `bdp_tee_boot::TeeConfig`.
+pub use bdp_tee_boot::TeeConfig;
 
 // ── Defaults ──────────────────────────────────────────────────────────────────
 
@@ -394,6 +351,10 @@ fn default_environment() -> String {
     "production".to_string()
 }
 
+fn default_jurisdiction() -> String {
+    "US".to_string()
+}
+
 fn default_products() -> Vec<String> {
     vec!["transactions".to_string(), "verify".to_string()]
 }
@@ -404,10 +365,6 @@ fn default_callback_address() -> String {
 
 fn default_authorization_url_ttl_secs() -> u64 {
     1800 // 30 minutes
-}
-
-fn default_sealing_key() -> String {
-    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
 }
 
 fn default_bank_identifier_scheme() -> BankIdentifierScheme {
@@ -442,14 +399,6 @@ impl std::fmt::Debug for TellerConfig {
     }
 }
 
-impl std::fmt::Debug for TeeConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TeeConfig")
-            .field("sealing_key", &"[REDACTED]")
-            .finish()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +410,8 @@ mod tests {
                 application_id = "app_test"
                 environment = "sandbox"
                 connect_base_url = "https://example.com"
+                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
+                exchange_rate { endpoint = "127.0.0.1:9091" }
             }
         "#
     }
@@ -481,6 +432,67 @@ mod tests {
         assert_eq!(c.authorization_url_ttl_secs, 1800);
     }
 
+    /// The `consent.retention` section is the shared `bdp_core` one: every
+    /// key is read, the missing ones default, and a misspelt key is refused
+    /// rather than silently defaulted (RFC-0014).
+    #[test]
+    fn retention_section_reads_every_key_and_refuses_typos() {
+        let with = format!(
+            "{}\nteller.consent.retention {{ enabled = true, terminal_days = 7, pending_hours = 2, sweep_interval_secs = 120 }}",
+            base_hocon()
+        );
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(&with)
+            .expect("hocon")
+            .resolve()
+            .expect("every key read");
+        let r = root.teller.consent.common.retention;
+        assert!(r.enabled);
+        assert_eq!(
+            (r.terminal_days, r.pending_hours, r.sweep_interval_secs),
+            (7, 2, 120)
+        );
+        assert_eq!(r.policy().terminal_days, 7);
+
+        let partial = format!(
+            "{}\nteller.consent.retention {{ enabled = true }}",
+            base_hocon()
+        );
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(&partial)
+            .expect("hocon")
+            .resolve()
+            .expect("missing keys default");
+        assert_eq!(
+            root.teller.consent.common.retention.policy(),
+            bdp_core::consent::RetentionPolicy::default()
+        );
+
+        // The shared keys are flattened into the provider's own section, so
+        // one `consent { … }` map fills both halves.
+        let both = format!(
+            "{}\nteller.consent {{ max_confirmation_age_secs = 42, default_expiry_secs = 7 }}",
+            base_hocon()
+        );
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(&both)
+            .expect("hocon")
+            .resolve()
+            .expect("shared and provider keys read together");
+        assert_eq!(root.teller.consent.common.max_confirmation_age_secs, 42);
+        assert_eq!(root.teller.consent.default_expiry_secs, 7);
+
+        let typo = format!(
+            "{}\nteller.consent.retention {{ terminal_day = 7 }}",
+            base_hocon()
+        );
+        assert!(HoconLoader::new()
+            .load_str(&typo)
+            .expect("hocon")
+            .resolve::<ConfigRoot>()
+            .is_err());
+    }
+
     #[test]
     fn sandbox_validates_without_cert() {
         let root: ConfigRoot = HoconLoader::new()
@@ -498,6 +510,8 @@ mod tests {
                 application_id = "app_test"
                 environment = "production"
                 connect_base_url = "https://example.com"
+                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
+                exchange_rate { endpoint = "127.0.0.1:9091" }
             }
         "#;
         let root: ConfigRoot = HoconLoader::new()
@@ -520,6 +534,8 @@ mod tests {
                 key_pem_path = "/etc/teller/key.pem"
                 webhook_signing_secret = "{webhook_secret}"
                 connect_base_url = "{connect_base_url}"
+                fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }}
+                exchange_rate {{ endpoint = "127.0.0.1:9091" }}
             }}
         "#
         )
@@ -555,6 +571,8 @@ mod tests {
                 application_id = "app_test"
                 connect_base_url = "https://x.example"
                 webhook_signing_secret = "whsec"
+                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
+                exchange_rate { endpoint = "127.0.0.1:9091" }
             }
         "#;
         let cfg = resolve(hocon);
@@ -649,4 +667,49 @@ mod tests {
         cfg.products = vec!["transactions".to_string(), "verify.instant".to_string()];
         assert!(cfg.validate().is_ok());
     }
+
+    /// The embedded `default.conf` deliberately supplies no fingerprint
+    /// endpoint, so it does not deserialize on its own: a deployment must name
+    /// the service it claims against, and the process refuses to start until it
+    /// does. Everything else in the file is still valid, which the next test
+    /// shows by supplying only the missing section.
+    #[test]
+    fn the_embedded_default_config_has_no_fingerprint_endpoint() {
+        let err = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .resolve::<ConfigRoot>()
+            .expect_err("no endpoint is supplied, and none is invented");
+        assert!(
+            err.to_string().contains("fingerprint"),
+            "the error must name the missing section: {err}"
+        );
+    }
+
+    #[test]
+    fn the_embedded_default_config_deserializes_once_an_endpoint_is_supplied() {
+        // What a deployment does: its own file layered over the embedded one.
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .load_str(
+                r#"teller {
+                    fingerprint {
+                        endpoint = "fingerprint.example:8443"
+                        tls_enabled = true
+                        attester = "0x00112233445566778899aabbccddeeff00112233"
+                    }
+                    exchange_rate { endpoint = "rates.example:8443" }
+                }"#,
+            )
+            .expect("the overlay is valid HOCON")
+            .resolve()
+            .expect("default.conf matches this schema");
+        assert_eq!(root.teller.fingerprint.endpoint, "fingerprint.example:8443");
+    }
+}
+
+/// `US`, `GB`, … or `EU`: what the verifier's jurisdiction table is keyed by.
+fn is_jurisdiction(j: &str) -> bool {
+    j == "EU" || (j.len() == 2 && j.bytes().all(|b| b.is_ascii_uppercase()))
 }

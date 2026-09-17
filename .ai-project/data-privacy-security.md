@@ -66,10 +66,13 @@ Determinism and field sensitivity verified by existing tests.
 
 > Extends AR-2
 
-The TEE sealing key (32-byte hex) must be validated at startup.
-Invalid hex encoding or incorrect length causes an immediate panic
-(startup boundary). The default all-zeros key is for development
-only — production deployments must override it.
+The TEE sealing key (32-byte hex) must be validated at startup through
+the shared `bdp_tee_boot::TeeConfig`. Invalid hex encoding or
+incorrect length causes an immediate panic (startup boundary). The
+all-zeros key is **refused** at startup unless
+`tee.allow_insecure_sealing_key = true` is set explicitly; only the mock
+provider ships with that flag on. Key material (including prefixes)
+must never be logged — log the derived `enclave_public_key` instead.
 
 ### REQ-SEC2: Domain-separated key derivation `[CONVENTION]`
 
@@ -83,14 +86,20 @@ cross-protocol key reuse.
 
 ### REQ-SEC5: Attestation report binding `[CONVENTION]`
 
-TEE attestation report data (64 bytes) must bind the commitment root
-to the enclave identity:
-- Bytes `[0..32]`: `SHA-256(commitment_root)`
-- Bytes `[32..64]`: Ed25519 public key
+TEE attestation report data (64 bytes) is the IDENTITY binding of
+RFC-0008, taken **once per enclave boot**:
 
-This binding prevents attestation replay and ensures the report covers
-exactly the data that was signed. Changes to the binding format require
-an RFC.
+```text
+report_data = SHA-512("bdp-enclave-v1" ‖ 0x01 ‖ enclave_pk ‖ rm_digest)
+```
+
+It binds the enclave's Ed25519 public key and the runtime-manifest digest
+to the measured binary; every later artefact (per-change signatures, the
+commitment signature) is a signature under that key. Everything the
+enclave signs is framed `"bdp-enclave-v1" ‖ tag ‖ body` with a unique tag
+per purpose (`0x11` change, `0x12` settlement, `0x13` commitment), and
+change/commitment signatures also cover `SHA-256(consent_id) ‖
+SHA-256(account_id)`. Changes to the binding or framing require an RFC.
 
 ---
 

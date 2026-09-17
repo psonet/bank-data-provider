@@ -75,6 +75,46 @@ pub enum DomainError {
     #[error("Consent {consent_id} does not support feature: {feature}")]
     ConsentFeatureNotSupported { consent_id: String, feature: String },
 
+    /// A dependency this operation needs could not be reached, and the same
+    /// request may succeed later.
+    ///
+    /// Distinct from [`Internal`](Self::Internal) because the difference is the
+    /// caller's to act on: this one says "ask again", and reaches the wire as
+    /// `UNAVAILABLE`, the status a client's retry policy acts on. Returning it
+    /// for a fault that will repeat would turn a permanent failure into a retry
+    /// loop, so it is only for the transient case.
+    #[error("Temporarily unavailable: {message}")]
+    TemporarilyUnavailable { message: String },
+
+    /// Another sync of this account holds its lease (RFC-0012); retry
+    /// after `retry_after_secs`.
+    #[error(
+        "a sync of consent {consent_id} account {account_id} is in progress; retry in {retry_after_secs}s"
+    )]
+    SyncInProgress {
+        consent_id: String,
+        account_id: String,
+        retry_after_secs: i64,
+    },
+
+    /// This instance is quarantined (RFC-0012): its heartbeat found another
+    /// holder of its instance id, or its record gone. It serves nothing
+    /// until an operator restarts it.
+    #[error("instance quarantined: {reason}")]
+    Quarantined { reason: String },
+
+    /// The store's sync head for this account is behind what this enclave
+    /// already advanced it to (RFC-0012): a rollback or a replaced database.
+    #[error(
+        "sync head of consent {consent_id} account {account_id} regressed: this enclave advanced it to {expected}, the store holds {actual}"
+    )]
+    StateRegressed {
+        consent_id: String,
+        account_id: String,
+        expected: u64,
+        actual: u64,
+    },
+
     /// An internal/unexpected error occurred.
     #[error("Internal error: {message}")]
     Internal { message: String },

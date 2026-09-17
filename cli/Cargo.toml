@@ -5,9 +5,19 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-# Workspace crates — gRPC client and verification
+bdp-misc.workspace = true
+# Workspace crates — gRPC client, verification, attester key handling
 bdp-grpc.workspace = true
 bdp-sync-validator.workspace = true
+bdp-sync-prover.workspace = true
+
+# `cli tee measure`: the SEV-SNP launch-digest calculator
+sev.workspace = true
+
+# `--srs`: load the KZG SRS from a pinned source and verify proofs
+bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
+ark-ff.workspace = true
+ark-bls12-381.workspace = true
 
 # gRPC transport (Volo framework)
 pilota.workspace = true
@@ -20,7 +30,12 @@ tokio-stream.workspace = true
 
 # Serialization and cryptography
 hex.workspace = true
+serde_json.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
 sha2.workspace = true
+# `cli release sign`: wipe the signing seed after building the key
+zeroize.workspace = true
 
 # Date/time
 chrono.workspace = true
@@ -28,6 +43,10 @@ chrono.workspace = true
 # CLI
 clap.workspace = true
 tabular = "0.2"
+
+[dev-dependencies]
+# Testing — isolated filesystem for write_secret_file
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -1,0 +1,430 @@
+//! Which records may be claimed, and why one could not be.
+//!
+//! Every reason a record reaches a consumer without a fingerprint is decided
+//! here, and named by one enum. That matters beyond tidiness: the same value
+//! labels the stage's metrics *and* travels on the wire, so an operator's
+//! dashboards and a consumer's report can never disagree about why a record was
+//! left out — and a rule added here appears in both without being wired twice.
+//!
+//! The checks fall into two groups, and the split is not arbitrary:
+//!
+//!   - **Before the call** — the record is not something to claim
+//!     ([`NotConsumption`](NotFingerprinted::NotConsumption),
+//!     [`Cancelled`](NotFingerprinted::Cancelled),
+//!     [`ZeroAmount`](NotFingerprinted::ZeroAmount)), or it cannot be sent
+//!     without costing the whole page its fingerprints (the window and
+//!     currency checks). The service rejects a claim batch *whole*, so one
+//!     unsendable record must never reach it.
+//!   - **After the call** — the network answered, and its answer was not a
+//!     claim for this batch.
+//!
+//! A record filtered before the call is one no party should claim, so filtering
+//! it is not a loss: it leaves the record free of a claim that would never
+//! settle, rather than winning it and stranding it.
+
+use chrono::{DateTime, Utc};
+
+use bdp_fingerprint::eligibility::Ineligible;
+use bdp_fingerprint::eligibility::Window;
+use bdp_fingerprint::{DedupVerdict, FingerprintRequestItem, Unsendable};
+use bdp_integration::transaction::{Transaction, TransactionStatus};
+
+/// Why a record carries no fingerprint.
+///
+/// Every variant is **permanent for this delivery**: a transient failure of the
+/// fingerprint service never produces one of these, because it fails the whole
+/// request instead (see the crate docs). So a consumer can act on any of these
+/// immediately — skip the record, report it, move its cursor on — without
+/// wondering whether waiting would have helped.
+///
+/// [`NotSettled`](Self::NotSettled) and [`FutureDated`](Self::FutureDated) are
+/// the two that resolve on their own, and they do so through a *later* delivery
+/// of the same record, not through a retry of this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFingerprinted {
+    /// The change carries no record — a removal names only an id.
+    NoRecord,
+    /// Not a consumption record. Which records belong in a claim batch is
+    /// itself how the settled design expresses spending classification, so
+    /// this is batch scoping rather than an inability to fingerprint.
+    NotConsumption,
+    /// The record was cancelled, so it is not consumption that will ever
+    /// settle. Claiming it would win a record nobody can settle, including us.
+    Cancelled,
+    /// The record's amount is zero, so there is nothing to settle. Amounts are
+    /// unsigned on this wire, which is why zero is the whole of the check.
+    ZeroAmount,
+    /// The record has not settled: it carries no settlement date, which is what
+    /// selects the epoch key, or it has not posted yet — a record that has not
+    /// posted is not settled even where its provider already stamps a date on
+    /// it. Resolves once the provider posts the record.
+    NotSettled,
+    /// Dated further ahead than the permitted clock skew. Resolves once local
+    /// time reaches it.
+    FutureDated,
+    /// Settled longer ago than the deduplication window allows. The epoch key
+    /// is destroyed, so this record's fingerprint is not computable by anyone,
+    /// ever — no later delivery recovers it.
+    SettledTooLongAgo,
+    /// The currency is not one the deduplication network knows, so no party
+    /// can fingerprint the record consistently.
+    UnsupportedCurrency,
+    /// Another party claimed this record first. It belongs to that party's
+    /// batch, not this one.
+    ClaimedElsewhere,
+    /// The fingerprint service failed in a way retrying cannot fix — a
+    /// malformed or incomplete response, or a verdict this build cannot read.
+    /// A *retryable* failure never reaches here: it fails the request.
+    ServiceError,
+}
+
+impl NotFingerprinted {
+    /// A short stable label, for metric dimensions and log fields.
+    ///
+    /// These are the dimension values operators chart, so they are part of the
+    /// component's observable surface: rename one and someone's dashboard goes
+    /// blank.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoRecord => "no_record",
+            Self::NotConsumption => "not_consumption",
+            Self::Cancelled => "cancelled",
+            Self::ZeroAmount => "zero_amount",
+            Self::NotSettled => "not_settled",
+            Self::FutureDated => "future_dated",
+            Self::SettledTooLongAgo => "too_old",
+            Self::UnsupportedCurrency => "unsupported_currency",
+            Self::ClaimedElsewhere => "duplicate",
+            Self::ServiceError => "service_error",
+        }
+    }
+
+    /// Whether a later delivery of the same record could carry a fingerprint.
+    ///
+    /// Not on the wire: a consumer that acts on it would be guessing at how
+    /// this provider schedules its syncs. It exists so an operator can tell a
+    /// coverage gap that will close from one that will not.
+    pub fn resolves_itself(self) -> bool {
+        matches!(self, Self::NotSettled | Self::FutureDated)
+    }
+
+    /// Why a verdict denies this batch the record, or `None` when the verdict
+    /// *is* a claim.
+    fn from_verdict(verdict: DedupVerdict) -> Option<Self> {
+        match verdict {
+            claimed if claimed.is_claimed() => None,
+            DedupVerdict::Duplicate => Some(Self::ClaimedElsewhere),
+            // `NotRun`, or a verdict this build does not know. The service gave
+            // no usable answer, which is not the same as another party holding
+            // the record — reporting it as though it were would tell a consumer
+            // something about other participants that never happened.
+            _ => Some(Self::ServiceError),
+        }
+    }
+}
+
+impl From<Ineligible> for NotFingerprinted {
+    fn from(reason: Ineligible) -> Self {
+        match reason {
+            Ineligible::NotSettled => Self::NotSettled,
+            Ineligible::TooOld { .. } => Self::SettledTooLongAgo,
+            Ineligible::FutureDated { .. } => Self::FutureDated,
+        }
+    }
+}
+
+impl From<Unsendable> for NotFingerprinted {
+    fn from(reason: Unsendable) -> Self {
+        match reason {
+            Unsendable::Ineligible(reason) => reason.into(),
+            Unsendable::UnsupportedCurrency { .. } => Self::UnsupportedCurrency,
+        }
+    }
+}
+
+/// Build the claim request for one record, or say why the record has none.
+///
+/// `now` is supplied by the caller so a whole page is judged against a single
+/// instant: the settlement window is time-dependent, and a page evaluated
+/// across a day boundary would otherwise apply two different cut-offs.
+pub fn request_for(
+    record: Option<&Transaction>,
+    now: DateTime<Utc>,
+    window: Window,
+) -> Result<FingerprintRequestItem, NotFingerprinted> {
+    let tx = record.ok_or(NotFingerprinted::NoRecord)?;
+
+    // Only consumption records enter a claim batch, which is also why the
+    // request can state a single direction — see `bdp_fingerprint::client`.
+    if !tx.is_spending {
+        return Err(NotFingerprinted::NotConsumption);
+    }
+
+    // A cancelled record can carry a settlement date, so the window check below
+    // would let it through. It is tested by status rather than by the absence
+    // of a settlement date for that reason.
+    if matches!(tx.status, TransactionStatus::TransactionStatusCancelled) {
+        return Err(NotFingerprinted::Cancelled);
+    }
+
+    // A record that has not posted yet can still carry a settlement date — some
+    // providers stamp one on every record whatever its status — so the window
+    // check below would let it through and claim it. Tested by status for the
+    // same reason `Cancelled` is, one check above.
+    if !matches!(tx.status, TransactionStatus::TransactionStatusPosted) {
+        return Err(NotFingerprinted::NotSettled);
+    }
+
+    if tx.amount.base == 0 && tx.amount.atto == 0 {
+        return Err(NotFingerprinted::ZeroAmount);
+    }
+
+    // The constructor applies the window and currency checks, so an item that
+    // would cost the page its fingerprints cannot be built at all.
+    FingerprintRequestItem::new(
+        tx.id.clone(),
+        tx.bank_identifier.clone(),
+        i32::from(tx.amount.currency as u16),
+        tx.amount.base,
+        tx.amount.atto,
+        tx.settlement_date,
+        now,
+        window,
+    )
+    .map_err(NotFingerprinted::from)
+}
+
+/// Read one record's outcome out of the service's answer.
+///
+/// `outcomes` is `None` when the page failed in a way retrying cannot fix, so
+/// every record it carried is [`ServiceError`](NotFingerprinted::ServiceError).
+pub(crate) fn outcome_for(
+    item_id: &str,
+    outcomes: Option<&std::collections::HashMap<String, bdp_fingerprint::FingerprintOutcome>>,
+) -> Result<bdp_fingerprint::RecordFingerprint, NotFingerprinted> {
+    let Some(outcomes) = outcomes else {
+        return Err(NotFingerprinted::ServiceError);
+    };
+
+    // Absent from a page that otherwise succeeded: the client treats a missing
+    // result as an error for the whole page, so reaching here would mean that
+    // guarantee broke. Report it as the service fault it is rather than as a
+    // record nobody claimed.
+    let outcome = outcomes
+        .get(item_id)
+        .ok_or(NotFingerprinted::ServiceError)?;
+
+    match NotFingerprinted::from_verdict(outcome.dedup) {
+        None => Ok(outcome.fingerprint),
+        Some(reason) => Err(reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bdp_integration::types::{Currency, Money};
+    use chrono::Duration;
+
+    use super::*;
+
+    fn tx(status: TransactionStatus, amount: Money, settled: Option<DateTime<Utc>>) -> Transaction {
+        Transaction::new(
+            "tx-1".to_string(),
+            "dbc:GB:NWBK".to_string(),
+            amount,
+            None,
+            settled,
+            "a purchase".to_string(),
+            status,
+            true,
+            false,
+        )
+    }
+
+    fn money(base: u64, atto: u64) -> Money {
+        Money::new(Currency::Euro, base, atto).expect("valid money")
+    }
+
+    #[test]
+    fn a_removal_has_no_record_to_claim() {
+        let now = Utc::now();
+        assert_eq!(
+            request_for(None, now, Window::default()).expect_err("a removal has no record"),
+            NotFingerprinted::NoRecord
+        );
+    }
+
+    #[test]
+    fn a_cancelled_record_is_not_claimed_even_though_it_settled() {
+        let now = Utc::now();
+        let record = tx(
+            TransactionStatus::TransactionStatusCancelled,
+            money(12, 0),
+            Some(now - Duration::days(1)),
+        );
+
+        assert_eq!(
+            request_for(Some(&record), now, Window::default()).expect_err("cancelled"),
+            NotFingerprinted::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_zero_amount_record_has_nothing_to_settle() {
+        let now = Utc::now();
+        let record = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(0, 0),
+            Some(now - Duration::days(1)),
+        );
+
+        assert_eq!(
+            request_for(Some(&record), now, Window::default()).expect_err("nothing to settle"),
+            NotFingerprinted::ZeroAmount
+        );
+    }
+
+    #[test]
+    fn a_sub_unit_amount_is_not_mistaken_for_zero() {
+        let now = Utc::now();
+        let record = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(0, 1),
+            Some(now - Duration::days(1)),
+        );
+
+        assert!(request_for(Some(&record), now, Window::default()).is_ok());
+    }
+
+    #[test]
+    fn a_pending_record_is_not_claimed_even_when_it_carries_a_settlement_date() {
+        let now = Utc::now();
+        // Well inside the window, so nothing but the status stands between this
+        // record and a claim. Providers that date every record, posted or not,
+        // deliver exactly this shape.
+        let pending = tx(
+            TransactionStatus::TransactionStatusPending,
+            money(12, 0),
+            Some(now - Duration::days(1)),
+        );
+
+        assert_eq!(
+            request_for(Some(&pending), now, Window::default()).expect_err("not posted yet"),
+            NotFingerprinted::NotSettled,
+            "claiming a record before it posts strands it: posting does not change \
+             the fingerprint, so the delivery that posts it loses first-claim to \
+             this one and no party can ever claim the record again",
+        );
+
+        // The same record, once posted, is claimable — the wait is all that was
+        // being asked for.
+        let posted = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(12, 0),
+            Some(now - Duration::days(1)),
+        );
+        assert!(request_for(Some(&posted), now, Window::default()).is_ok());
+    }
+
+    #[test]
+    fn a_record_of_unknown_status_is_not_claimed() {
+        let now = Utc::now();
+        // An integration maps a status it does not recognise to `Unspecified`.
+        // Unconfirmed is not settled, and claiming it carries the same risk of
+        // stranding the record that claiming a pending one does.
+        let unknown = tx(
+            TransactionStatus::TransactionStatusUnspecified,
+            money(12, 0),
+            Some(now - Duration::days(1)),
+        );
+
+        assert_eq!(
+            request_for(Some(&unknown), now, Window::default())
+                .expect_err("not known to be posted"),
+            NotFingerprinted::NotSettled
+        );
+    }
+
+    #[test]
+    fn a_posted_record_inside_the_window_is_claimable() {
+        let now = Utc::now();
+        let record = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(12, 0),
+            Some(now - Duration::days(1)),
+        );
+
+        let item = request_for(Some(&record), now, Window::default()).expect("claimable");
+        assert_eq!(item.item_id(), "tx-1");
+    }
+
+    #[test]
+    fn the_window_reasons_keep_their_own_identity() {
+        let now = Utc::now();
+        // Posted, so the status guard lets it reach the window check this test is
+        // about; a pending record would be turned away before ever getting there.
+        let undated = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(12, 0),
+            None,
+        );
+        assert_eq!(
+            request_for(Some(&undated), now, Window::default()).expect_err("no settlement date"),
+            NotFingerprinted::NotSettled
+        );
+
+        let ancient = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(12, 0),
+            Some(now - Duration::days(400)),
+        );
+        assert_eq!(
+            request_for(Some(&ancient), now, Window::default()).expect_err("outside the window"),
+            NotFingerprinted::SettledTooLongAgo
+        );
+    }
+
+    #[test]
+    fn only_the_two_that_resolve_say_they_do() {
+        assert!(NotFingerprinted::NotSettled.resolves_itself());
+        assert!(NotFingerprinted::FutureDated.resolves_itself());
+
+        for permanent in [
+            NotFingerprinted::NoRecord,
+            NotFingerprinted::NotConsumption,
+            NotFingerprinted::Cancelled,
+            NotFingerprinted::ZeroAmount,
+            NotFingerprinted::SettledTooLongAgo,
+            NotFingerprinted::UnsupportedCurrency,
+            NotFingerprinted::ClaimedElsewhere,
+            NotFingerprinted::ServiceError,
+        ] {
+            assert!(!permanent.resolves_itself(), "{permanent:?}");
+        }
+    }
+
+    #[test]
+    fn a_claim_yields_no_reason_and_a_duplicate_names_the_other_party() {
+        assert_eq!(NotFingerprinted::from_verdict(DedupVerdict::First), None);
+        assert_eq!(
+            NotFingerprinted::from_verdict(DedupVerdict::Idempotent),
+            None
+        );
+        assert_eq!(
+            NotFingerprinted::from_verdict(DedupVerdict::Duplicate),
+            Some(NotFingerprinted::ClaimedElsewhere)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_verdict_is_a_service_fault_not_another_party() {
+        assert_eq!(
+            NotFingerprinted::from_verdict(DedupVerdict::NotRun),
+            Some(NotFingerprinted::ServiceError)
+        );
+        assert_eq!(
+            NotFingerprinted::from_verdict(DedupVerdict::Unknown(42)),
+            Some(NotFingerprinted::ServiceError)
+        );
+    }
+}

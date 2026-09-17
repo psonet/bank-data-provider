@@ -1,8 +1,9 @@
 //! Verkle tree implementation of [`SyncCommitment`] and [`SyncCommitmentState`].
 //!
 //! Uses KZG polynomial commitments over BLS12-381 with pairing-based
-//! proof verification. The tree has a fixed 4-level structure with
-//! 256-ary branching, supporting ~4.3 billion key-value pairs.
+//! proof verification. The tree is a variable-depth, 256-ary stem tree
+//! (RFC-0011): every key has its own leaf slot and every key has a proof,
+//! of membership or of absence.
 //!
 //! The tree state is persisted by serializing the full internal structure
 //! (nodes, commitments, sparse vectors) — deserialization restores the
@@ -17,21 +18,13 @@ pub mod blst_backend;
 
 pub use bdp_sync_commitment::*;
 
-/// Eagerly initialize the KZG SRS and Lagrange weights.
-///
-/// Deserializes BLS12-381 curve points from the embedded binary data.
-/// Call at server startup to avoid the latency on the first request.
-pub fn warmup_srs() {
-    #[cfg(not(feature = "blst"))]
-    {
-        let _ = &*kzg::BLS12_381_SRS;
-        let _ = &*kzg::BLS12_381_WEIGHTS;
-    }
-    #[cfg(feature = "blst")]
-    {
-        blst_backend::warmup();
-    }
-}
+pub mod srs_source;
+
+pub use kzg::{
+    dev_srs_digest, embedded_dev_srs, explicit_srs_digest, install_bls12_381_srs,
+    install_embedded_dev_srs, installed_srs_digest, KzgSrs, SrsError,
+};
+pub use srs_source::{install_srs_from_spec, load_srs, SrsFormat, SrsSpec};
 
 use ark_bls12_381::Bls12_381;
 use ark_ec::CurveGroup;
@@ -41,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use sprs::CsVec;
 
 use kzg::{KZGCommitment, KzgVectorCommitment};
-use tree::{BytesElement, Node, Proof, Serializable, VectorCommitment, VerkleTree};
+use tree::{Child, Leaf, Node, Proof, Serializable, VectorCommitment, VerkleTree};
 
 type BlsFr = ark_bls12_381::Fr;
 
@@ -58,33 +51,35 @@ pub type VerkleSyncCommitment = BlsTree;
 
 // ── VerkleTreeState ─────────────────────────────────────────────────────
 
-/// Serializable snapshot of the Verkle tree's internal structure.
+/// Magic prefix of the version-3 state (stem tree, RFC-0011 revision 2).
+/// It is the format tag: a future format bumps it and branches on it
+/// while reading. No earlier format is read.
+const STATE_V3_MAGIC: u64 = 0x5645_524B_4C45_5633; // "VERKLEV3"
+
+/// Serializable snapshot of the Verkle tree (version 3, RFC-0011).
 ///
-/// Captures every node (root, level-1, level-2, leaves) with its sparse
-/// vector of field elements and KZG commitment. Deserialization restores
-/// the tree directly — no commitment recomputation needed.
+/// Captures the root, every internal node by path, and every leaf by path
+/// with its stem, value vector and extension commitment. Deserialization
+/// restores the tree directly — no commitment recomputation needed.
 ///
 /// ## Serialized size (bincode)
 ///
-/// Each [`NodeState`] serializes as `72 + 40 * nnz` bytes where `nnz` is
-/// the number of non-zero sparse vector entries. With SHA-256-hashed keys
-/// each leaf has `nnz = 1` (~112 bytes per leaf node).
-///
-/// | Transactions | Approx. state size |
-/// |--------------|--------------------|
-/// | 365 (~1 tx/day, 1 year) | ~110 KB |
-/// | 730 (~2 tx/day, 1 year) | ~220 KB |
-/// | 7,300 (~20 tx/day, 1 year) | ~2 MB |
+/// A leaf costs `31 + 8 + (72 + 40 · nnz) + 56` bytes plus its path; with
+/// SHA-256 keys each leaf has one value, so about 220 bytes per
+/// transaction, plus shared internal nodes.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct VerkleTreeState {
+    /// Format tag, always [`STATE_V3_MAGIC`]; checked on read.
+    magic: u64,
     root: NodeState,
-    level1: Vec<(u8, NodeState)>,
-    level2: Vec<([u8; 2], NodeState)>,
-    leaves: Vec<([u8; 31], NodeState)>,
-    live_count: usize,
+    /// Internal nodes below the root: `(path, node)`.
+    internals: Vec<(Vec<u8>, NodeState)>,
+    /// Leaves: `(path, stem, values, ext commitment bytes)`.
+    leaves: Vec<(Vec<u8>, [u8; 31], NodeState, Vec<u8>)>,
+    live_count: u64,
 }
 
-/// Serializable representation of a single tree node.
+/// Serializable representation of a single committed vector.
 ///
 /// Stores the sparse vector as parallel `(indices, values)` arrays and
 /// the KZG commitment as compressed G1 bytes.
@@ -102,28 +97,40 @@ struct NodeState {
     commitment: Vec<u8>,
 }
 
+fn field_to_bytes(val: &BlsFr) -> [u8; 32] {
+    let le_bytes = val.into_bigint().to_bytes_le();
+    let mut v = [0u8; 32];
+    let n = le_bytes.len().min(32);
+    v[..n].copy_from_slice(&le_bytes[..n]);
+    v
+}
+
+fn commitment_bytes(c: &<BlsVC as VectorCommitment<BlsFr>>::Commitment) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    c.serialize_to(&mut out)
+        .expect("commitment serialization cannot fail");
+    out
+}
+
+fn commitment_from_bytes(
+    bytes: &[u8],
+) -> Result<<BlsVC as VectorCommitment<BlsFr>>::Commitment, SyncCommitmentError> {
+    <BlsVC as VectorCommitment<BlsFr>>::Commitment::deserialize_from(std::io::Cursor::new(bytes))
+        .map_err(|e| SyncCommitmentError::DeserializationFailed(format!("Invalid commitment: {e}")))
+}
+
 impl NodeState {
     fn from_node(node: &Node<BlsFr, BlsVC>) -> Self {
         let mut indices = Vec::with_capacity(node.values.nnz());
         let mut values = Vec::with_capacity(node.values.nnz());
-        for (idx, &val) in node.values.iter() {
+        for (idx, val) in node.values.iter() {
             indices.push(idx);
-            let bigint = val.into_bigint();
-            let le_bytes = bigint.to_bytes_le();
-            let mut v = [0u8; 32];
-            v[..le_bytes.len().min(32)].copy_from_slice(&le_bytes[..le_bytes.len().min(32)]);
-            values.push(v);
+            values.push(field_to_bytes(val));
         }
-
-        let mut commitment = Vec::new();
-        node.commitment
-            .serialize_to(&mut commitment)
-            .expect("commitment serialization cannot fail");
-
         NodeState {
             indices,
             values,
-            commitment,
+            commitment: commitment_bytes(&node.commitment),
         }
     }
 
@@ -133,19 +140,15 @@ impl NodeState {
             .iter()
             .map(|v| BlsFr::from_le_bytes_mod_order(v))
             .collect();
-
+        if self.indices.len() != field_values.len() || self.indices.iter().any(|&i| i >= 256) {
+            return Err(SyncCommitmentError::DeserializationFailed(
+                "malformed node vector".into(),
+            ));
+        }
         let csvec = CsVec::new(256, self.indices.clone(), field_values);
-
-        let commitment = <BlsVC as VectorCommitment<BlsFr>>::Commitment::deserialize_from(
-            std::io::Cursor::new(&self.commitment),
-        )
-        .map_err(|e| {
-            SyncCommitmentError::DeserializationFailed(format!("Invalid commitment: {}", e))
-        })?;
-
         Ok(Node {
             values: csvec,
-            commitment,
+            commitment: commitment_from_bytes(&self.commitment)?,
         })
     }
 }
@@ -177,20 +180,20 @@ impl SyncCommitment for BlsTree {
         bytes
     }
 
+    fn get(&self, key: &[u8; 32]) -> Option<BlsFr> {
+        let v = VerkleTree::get(self, key);
+        (!v.is_zero()).then_some(v)
+    }
+
+    /// Never fails (RFC-0011): every key has a membership or absence proof.
     fn prove(&self, key: [u8; 32]) -> Result<CommitmentProof, SyncCommitmentError> {
-        let key_hex = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let proof = self
-            .prove_membership(key)
-            .ok_or_else(|| SyncCommitmentError::ProofFailed {
-                key: key_hex.clone(),
-                reason: "key path does not exist in the tree".to_string(),
-            })?;
+        let proof = self.prove_key(&key);
         let mut proof_bytes = Vec::new();
         proof
             .write(&mut proof_bytes)
             .map_err(|e| SyncCommitmentError::ProofFailed {
-                key: key_hex,
-                reason: format!("proof serialization failed: {}", e),
+                key: key.iter().map(|b| format!("{b:02x}")).collect(),
+                reason: format!("proof serialization failed: {e}"),
             })?;
         Ok(CommitmentProof {
             proof_data: proof_bytes,
@@ -213,24 +216,13 @@ impl SyncCommitment for BlsTree {
             Ok(c) => c,
             Err(_) => return false,
         };
-
-        // For absence (value = None), verify against the zero field element.
-        let elem_value = value.copied().unwrap_or(BlsFr::zero());
-        let elem = BytesElement {
-            key: *key,
-            value: elem_value,
-        };
-        BlsTree::verify_proof(&elem, &vp, &root_commitment)
+        // `Some(0)` and `None` both mean "absent".
+        let value = value.copied().filter(|v| !v.is_zero());
+        BlsTree::verify_key(key, value, &vp, &root_commitment)
     }
 
     fn len(&self) -> usize {
         self.entry_count()
-    }
-}
-
-impl Default for BlsTree {
-    fn default() -> Self {
-        SyncCommitment::new()
     }
 }
 
@@ -240,52 +232,56 @@ impl SyncCommitmentState for BlsTree {
     type State = VerkleTreeState;
 
     fn to_state(&self) -> VerkleTreeState {
+        let mut internals = Vec::new();
+        let mut leaves = Vec::new();
+        for (path, child) in &self.children {
+            match child {
+                Child::Internal(node) => internals.push((path.clone(), NodeState::from_node(node))),
+                Child::Leaf(leaf) => leaves.push((
+                    path.clone(),
+                    leaf.stem,
+                    NodeState::from_node(&leaf.values),
+                    commitment_bytes(&leaf.ext),
+                )),
+            }
+        }
+        // Deterministic order so equal trees serialize identically.
+        internals.sort_by(|a, b| a.0.cmp(&b.0));
+        leaves.sort_by(|a, b| a.0.cmp(&b.0));
         VerkleTreeState {
+            magic: STATE_V3_MAGIC,
             root: NodeState::from_node(&self.root),
-            level1: self
-                .level1
-                .iter()
-                .map(|(&k, node)| (k, NodeState::from_node(node)))
-                .collect(),
-            level2: self
-                .level2
-                .iter()
-                .map(|(&k, node)| (k, NodeState::from_node(node)))
-                .collect(),
-            leaves: self
-                .leaves
-                .iter()
-                .map(|(&k, node)| (k, NodeState::from_node(node)))
-                .collect(),
-            live_count: self.entry_count(),
+            internals,
+            leaves,
+            live_count: self.entry_count() as u64,
         }
     }
 
     fn from_state(state: VerkleTreeState) -> Result<Self, SyncCommitmentError> {
+        if state.magic != STATE_V3_MAGIC {
+            return Err(SyncCommitmentError::DeserializationFailed(format!(
+                "unknown commitment state format: {:#018x}",
+                state.magic
+            )));
+        }
         let root = state.root.to_node()?;
-
-        let mut level1 = hashbrown::HashMap::new();
-        for (k, ns) in state.level1 {
-            level1.insert(k, ns.to_node()?);
+        let mut children = hashbrown::HashMap::new();
+        for (path, ns) in state.internals {
+            children.insert(path, Child::Internal(ns.to_node()?));
         }
-
-        let mut level2 = hashbrown::HashMap::new();
-        for (k, ns) in state.level2 {
-            level2.insert(k, ns.to_node()?);
+        for (path, stem, ns, ext) in state.leaves {
+            children.insert(
+                path,
+                Child::Leaf(Leaf {
+                    stem,
+                    values: ns.to_node()?,
+                    ext: commitment_from_bytes(&ext)?,
+                }),
+            );
         }
-
-        let mut leaves = hashbrown::HashMap::new();
-        for (k, ns) in state.leaves {
-            leaves.insert(k, ns.to_node()?);
-        }
-
-        Ok(VerkleTree::from_parts(
-            root,
-            level1,
-            level2,
-            leaves,
-            state.live_count,
-        ))
+        let live_count = usize::try_from(state.live_count)
+            .map_err(|e| SyncCommitmentError::DeserializationFailed(format!("live_count: {e}")))?;
+        Ok(VerkleTree::from_parts(root, children, live_count))
     }
 }
 
@@ -413,11 +409,21 @@ mod tests {
         tree.insert(hash_key("tx-2"), make_value(2));
         let original_root = tree.root();
         let state = tree.to_state();
-        let bytes = bincode::serialize(&state).unwrap();
+        let mut bytes = bincode::serialize(&state).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            STATE_V3_MAGIC,
+            "the state carries its format tag"
+        );
         let restored_state: VerkleTreeState = bincode::deserialize(&bytes).unwrap();
         let restored = VerkleSyncCommitment::from_state(restored_state).unwrap();
         assert_eq!(restored.root(), original_root);
         assert_eq!(restored.len(), 2);
+
+        // A different tag is refused, not guessed at.
+        bytes[..8].copy_from_slice(&STATE_V3_MAGIC.wrapping_add(1).to_le_bytes());
+        let other: VerkleTreeState = bincode::deserialize(&bytes).unwrap();
+        assert!(VerkleSyncCommitment::from_state(other).is_err());
     }
 
     #[test]
@@ -432,11 +438,51 @@ mod tests {
     }
 
     #[test]
-    fn prove_missing_key_returns_error() {
-        let tree = VerkleSyncCommitment::new();
-        let result = tree.prove(hash_key("nonexistent"));
-        assert!(result.is_err(), "prove on empty tree must return Err");
+    fn prove_missing_key_is_an_absence_proof() {
+        let mut tree = VerkleSyncCommitment::new();
+        tree.insert(hash_key("tx-1"), make_value(1));
+        let root = tree.root();
+        let absent = hash_key("nonexistent");
+        let proof = tree.prove(absent).expect("every key has a proof");
+        assert!(VerkleSyncCommitment::verify(&root, &absent, None, &proof));
+        assert!(!VerkleSyncCommitment::verify(
+            &root,
+            &absent,
+            Some(&make_value(1)),
+            &proof
+        ));
+        // Zero and None both mean absent.
+        assert!(VerkleSyncCommitment::verify(
+            &root,
+            &absent,
+            Some(&BlsFr::zero()),
+            &proof
+        ));
     }
+
+    #[cfg(feature = "blst")]
+    #[test]
+    fn both_backends_use_the_same_extension_offset() {
+        use ark_serialize::CanonicalSerialize;
+        let mut ark = Vec::new();
+        kzg::BLS12_381_EXTENSION_OFFSET
+            .serialize_compressed(&mut ark)
+            .unwrap();
+        let mut blst = Vec::new();
+        <blst_backend::BlstVectorCommitment as VectorCommitment<BlsFr>>::extension_offset()
+            .serialize_to(&mut blst)
+            .unwrap();
+        assert_eq!(ark, blst);
+        // Pinned: a change here changes every root in every deployment.
+        assert_eq!(
+            hex::encode(&ark),
+            EXPECTED_EXTENSION_OFFSET_HEX,
+            "extension offset moved"
+        );
+    }
+
+    const EXPECTED_EXTENSION_OFFSET_HEX: &str =
+        "b77f8f40ba968e21a54fac37b132bf0c7a18d7f6225003f5346d8243da425ff1c5f320c29d844a754e9db7c3523e482d";
 
     #[test]
     fn raw_entries_matches_inserts() {
@@ -461,5 +507,63 @@ mod tests {
         let entries = tree.raw_entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, k2);
+    }
+}
+
+#[cfg(test)]
+mod opening_cache_tests {
+    use super::*;
+    use bdp_sync_commitment::SyncCommitment;
+    use sha2::{Digest, Sha256};
+
+    /// Two keys with the same first byte open the root at the same index:
+    /// the second proof reuses the first's root opening, and both proofs
+    /// still verify. A repeated proof is byte-identical (the cache changes
+    /// nothing about the proof).
+    #[test]
+    fn root_opening_is_shared_and_proofs_stay_valid() {
+        let mut tree = VerkleSyncCommitment::new();
+        let mut a: [u8; 32] = Sha256::digest(b"a").into();
+        let mut b: [u8; 32] = Sha256::digest(b"b").into();
+        a[0] = 7;
+        b[0] = 7;
+        tree.insert(a, BlsFr::from(1u64));
+        tree.insert(b, BlsFr::from(2u64));
+        let root = tree.root();
+
+        let pa = tree.prove(a).unwrap();
+        let pb = tree.prove(b).unwrap();
+        assert!(VerkleSyncCommitment::verify(
+            &root,
+            &a,
+            Some(&BlsFr::from(1u64)),
+            &pa
+        ));
+        assert!(VerkleSyncCommitment::verify(
+            &root,
+            &b,
+            Some(&BlsFr::from(2u64)),
+            &pb
+        ));
+        assert_eq!(tree.prove(a).unwrap().proof_data, pa.proof_data);
+    }
+
+    #[test]
+    fn cache_computes_once_per_key_and_clears_when_full() {
+        let cache = crate::kzg::OpeningCache::<u32>::new();
+        let mut calls = 0;
+        for _ in 0..3 {
+            let v = cache.get_or_compute(vec![1, 2, 3], 5, || {
+                calls += 1;
+                42
+            });
+            assert_eq!(v, 42);
+        }
+        assert_eq!(calls, 1);
+        assert_eq!(cache.len(), 1);
+        for i in 0..10_000u32 {
+            cache.get_or_compute(i.to_le_bytes().to_vec(), 0, || i);
+        }
+        assert!(cache.len() <= 8192, "the cache is bounded");
     }
 }

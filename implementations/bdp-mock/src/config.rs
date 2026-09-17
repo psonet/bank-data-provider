@@ -5,70 +5,20 @@
 //! store backend, consent page server address, bank data store
 //! connection settings, and data generation parameters.
 
+use bdp_exchange_rate::ExchangeRateConfig;
+
+use bdp_fingerprint::FingerprintConfig;
 use bdp_grpc::config::GrpcServerConfig;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
-/// Configuration for the store backend.
-///
-/// Selects between in-memory (default, no persistence) and SQL
-/// (PostgreSQL or MySQL).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum StoreConfig {
-    #[serde(rename = "inmemory")]
-    InMemory,
-    #[serde(rename = "sql")]
-    Sql {
-        connection_string: String,
-        #[serde(default)]
-        sql: SqlStoreConfig,
-    },
-}
+// The `consent.retention` section is shared by every provider (RFC-0014).
+pub use bdp_core::consent::RetentionConfig;
 
-/// SQL-specific configuration options.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SqlStoreConfig {
-    /// Connection pool size (default: 16).
-    #[serde(default = "default_pool_size")]
-    pub pool_size: u32,
-
-    /// Connection idle timeout in seconds (default: 300).
-    #[serde(default = "default_pool_idle_timeout")]
-    pub pool_idle_timeout: u64,
-
-    /// Background cleanup task interval in seconds (default: 300).
-    #[serde(default = "default_cleanup_interval")]
-    pub cleanup_interval_secs: u64,
-}
-
-impl Default for SqlStoreConfig {
-    fn default() -> Self {
-        Self {
-            pool_size: default_pool_size(),
-            pool_idle_timeout: default_pool_idle_timeout(),
-            cleanup_interval_secs: default_cleanup_interval(),
-        }
-    }
-}
-
-fn default_pool_size() -> u32 {
-    16
-}
-
-fn default_pool_idle_timeout() -> u64 {
-    300
-}
-
-fn default_cleanup_interval() -> u64 {
-    300
-}
-
-impl Default for StoreConfig {
-    fn default() -> Self {
-        StoreConfig::InMemory
-    }
-}
+// The `store { … }` and `commitment { … }` sections are the same for every
+// provider, and are defined with the store wiring they configure. See
+// `bdp_store::config`.
+pub use bdp_store::{CommitmentConfig, CommonConsentConfig, SqlStoreConfig, StoreConfig};
 
 /// Root configuration wrapper.
 ///
@@ -126,6 +76,19 @@ pub struct MockConfig {
     /// ```
     #[serde(default)]
     pub tee: TeeConfig,
+
+    /// Fingerprint-service client configuration.
+    ///
+    /// Required — there is no default endpoint, and no on/off switch. See
+    /// `bdp_fingerprint::FingerprintConfig`.
+    pub fingerprint: FingerprintConfig,
+
+    /// Exchange-rate service client configuration (RFC-0017).
+    ///
+    /// Required — there is no default endpoint, and no on/off switch: every
+    /// request that names a settlement currency converts through it. See
+    /// `bdp_exchange_rate::ExchangeRateConfig`.
+    pub exchange_rate: ExchangeRateConfig,
 
     /// Address for the HTTP consent page server to bind to.
     ///
@@ -321,12 +284,9 @@ impl Default for DataGenerationConfig {
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConsentConfig {
-    /// Maximum age in seconds for `user_confirmed_at` in `ExtendConsent`
-    /// requests. Requests with older timestamps are rejected.
-    ///
-    /// Default: 300 (5 minutes).
-    #[serde(default = "default_max_confirmation_age_secs")]
-    pub max_confirmation_age_secs: u64,
+    /// The consent keys every provider shares.
+    #[serde(flatten)]
+    pub common: CommonConsentConfig,
 
     /// How many days a consent is valid for after authorization.
     ///
@@ -350,15 +310,11 @@ pub struct ConsentConfig {
 impl Default for ConsentConfig {
     fn default() -> Self {
         Self {
-            max_confirmation_age_secs: default_max_confirmation_age_secs(),
+            common: CommonConsentConfig::default(),
             consent_duration_days: default_consent_duration_days(),
             authorization_url_expiration_mins: default_authorization_url_expiration_mins(),
         }
     }
-}
-
-fn default_max_confirmation_age_secs() -> u64 {
-    300
 }
 
 fn default_consent_duration_days() -> u32 {
@@ -369,92 +325,12 @@ fn default_authorization_url_expiration_mins() -> u64 {
     30
 }
 
-// ── Commitment config ─────────────────────────────────────────────────
-
-/// Configuration for the commitment tree.
-///
-/// Controls how long commitment tree states are retained per cursor.
-///
-/// # HOCON
-///
-/// ```hocon
-/// commitment {
-///     retention_days = 21
-/// }
-/// ```
-#[derive(Debug, Clone, Deserialize)]
-pub struct CommitmentConfig {
-    /// Number of days to retain commitment tree states per cursor.
-    ///
-    /// Each sync produces a tree state keyed to its outgoing cursor.
-    /// States older than this are evicted. Defaults to 21 days.
-    #[serde(default = "default_commitment_retention_days")]
-    pub retention_days: u32,
-}
-
-impl Default for CommitmentConfig {
-    fn default() -> Self {
-        Self {
-            retention_days: default_commitment_retention_days(),
-        }
-    }
-}
-
 // ── TEE config ────────────────────────────────────────────────────────
 
-/// Configuration for the TEE (Trusted Execution Environment).
-///
-/// The local enclave derives all cryptographic keys deterministically
-/// from the sealing key via HKDF-SHA256 (see RFC-0004):
-///
-/// - **Ed25519 signing key** — per-change signatures.
-/// - **P-384 attestation key** — COSE_Sign1 attestation document signing.
-///
-/// The same sealing key always produces the same enclave identity.
-///
-/// # HOCON
-///
-/// ```hocon
-/// tee {
-///     sealing_key = "000102...1f"   # 64 hex chars = 32 bytes
-/// }
-/// ```
-#[derive(Debug, Clone, Deserialize)]
-pub struct TeeConfig {
-    /// 32-byte sealing key in hexadecimal (64 hex characters).
-    ///
-    /// All enclave keys are derived deterministically from this key.
-    /// Default: all zeros (development only — **must** be overridden
-    /// in production with cryptographically random key material).
-    #[serde(default = "default_sealing_key")]
-    pub sealing_key: String,
-}
-
-impl Default for TeeConfig {
-    fn default() -> Self {
-        Self {
-            sealing_key: default_sealing_key(),
-        }
-    }
-}
-
-impl TeeConfig {
-    /// Parse the hex-encoded sealing key into a 32-byte array.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key is not valid hex or not exactly 32 bytes.
-    pub fn parse_sealing_key(&self) -> [u8; 32] {
-        let bytes = hex::decode(&self.sealing_key)
-            .unwrap_or_else(|e| panic!("invalid tee.sealing_key hex: {e}"));
-        bytes.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!(
-                "tee.sealing_key must be exactly 32 bytes (64 hex chars), got {} bytes",
-                v.len()
-            )
-        })
-    }
-}
+// The `tee { ... }` section is shared by every provider, and the sealing-key
+// policy (the all-zero key is refused unless explicitly allowed) lives with
+// the boot. See `bdp_tee_boot::TeeConfig`.
+pub use bdp_tee_boot::TeeConfig;
 
 fn default_consent_address() -> String {
     "[::1]:8081".to_string()
@@ -544,10 +420,87 @@ fn default_initial_future_days() -> u32 {
     2
 }
 
-fn default_commitment_retention_days() -> u32 {
-    21
-}
+#[cfg(test)]
+mod tests {
+    use hocon::HoconLoader;
 
-fn default_sealing_key() -> String {
-    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+    use super::*;
+
+    /// The embedded `default.conf` deliberately supplies no fingerprint
+    /// endpoint, so it does not deserialize on its own: a deployment must name
+    /// the service it claims against, and the process refuses to start until it
+    /// does. Everything else in the file is still valid, which the next test
+    /// shows by supplying only the missing section.
+    #[test]
+    fn the_embedded_default_config_has_no_fingerprint_endpoint() {
+        let err = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .resolve::<ConfigRoot>()
+            .expect_err("no endpoint is supplied, and none is invented");
+        assert!(
+            err.to_string().contains("fingerprint"),
+            "the error must name the missing section: {err}"
+        );
+    }
+
+    #[test]
+    fn the_embedded_default_config_deserializes_once_an_endpoint_is_supplied() {
+        // What a deployment does: its own file layered over the embedded one.
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .load_str(
+                r#"mock {
+                    fingerprint {
+                        endpoint = "fingerprint.example:8443"
+                        tls_enabled = true
+                        attester = "0x00112233445566778899aabbccddeeff00112233"
+                    }
+                    exchange_rate { endpoint = "rates.example:8443" }
+                }"#,
+            )
+            .expect("the overlay is valid HOCON")
+            .resolve()
+            .expect("default.conf matches this schema");
+        assert_eq!(root.mock.fingerprint.endpoint, "fingerprint.example:8443");
+        assert_eq!(root.mock.exchange_rate.endpoint, "rates.example:8443");
+    }
+
+    /// The mock supplies no rate service of its own: like `fingerprint`, the
+    /// section is required and the embedded default names nothing.
+    #[test]
+    fn the_embedded_default_config_has_no_exchange_rate_endpoint() {
+        let err = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .load_str(
+                r#"mock { fingerprint {
+                    endpoint = "fingerprint.example:8443"
+                    attester = "0x00112233445566778899aabbccddeeff00112233"
+                } }"#,
+            )
+            .expect("the overlay is valid HOCON")
+            .resolve::<ConfigRoot>()
+            .expect_err("no rate endpoint is supplied, and none is invented");
+        assert!(
+            err.to_string().contains("exchange_rate"),
+            "the error must name the missing section: {err}"
+        );
+    }
+
+    /// What `mise run mock:up` loads: the development file layered over the
+    /// embedded default must resolve, naming both stand-ins.
+    #[test]
+    fn the_development_config_layers_over_the_default() {
+        let root: ConfigRoot = HoconLoader::new()
+            .load_str(include_str!("../resources/default.conf"))
+            .expect("default.conf is valid HOCON")
+            .load_str(include_str!("../../../dev/mock-local.conf"))
+            .expect("dev/mock-local.conf is valid HOCON")
+            .resolve()
+            .expect("dev/mock-local.conf resolves over default.conf");
+        assert_eq!(root.mock.fingerprint.endpoint, "127.0.0.1:9443");
+        assert_eq!(root.mock.exchange_rate.endpoint, "127.0.0.1:9091");
+    }
 }

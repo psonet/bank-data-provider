@@ -20,7 +20,6 @@ use bdp_metrics::{
 
 use crate::client::{self, YapilyClient};
 use crate::config::{MutabilityConfig, MutabilityStrategy};
-use crate::cursor::CursorState;
 use crate::{api_to_domain, YapilyBatchInfo, PAGE_LIMIT};
 use bdp_core::account::Account;
 use bdp_core::consent::{
@@ -33,6 +32,7 @@ use bdp_core::integration::{
     error::DomainError, transaction::After, AccountIntegration, BatchLoadingState,
     ConsentIntegration, DataBatch, LoadingOptions, TransactionIntegration,
 };
+use bdp_sync_adapter::cursor::YapilyCursor as CursorState;
 
 // ── Yapily Provider Data ─────────────────────────────────────────────────────
 
@@ -784,14 +784,11 @@ impl TransactionIntegration for YapilyIntegration {
         consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<DataBatch<YapilyBatchInfo, Self::Summary>, DomainError> {
-        let bank_identifier = match options.processing_version {
-            ProcessingVersion::Legacy => String::new(),
-            ProcessingVersion::WithBankIdentifierScheme => options
-                .bank_identifier
-                .as_ref()
-                .map(|bi| bi.to_wire_string())
-                .unwrap_or_default(),
-        };
+        let bank_identifier = options
+            .bank_identifier
+            .as_ref()
+            .map(|bi| bi.to_wire_string())
+            .unwrap_or_default();
 
         let (batch_info, end_timestamp) = (options.batch_info, options.end_timestamp);
 

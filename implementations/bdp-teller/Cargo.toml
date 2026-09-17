@@ -11,16 +11,19 @@ devmode = []
 
 [dependencies]
 # Workspace crates — domain
-bdp-core.workspace = true
+bdp-core = { workspace = true, features = ["serde"] }
+bdp-fingerprint.workspace = true
+bdp-exchange-rate.workspace = true
+bdp-sync-fingerprint.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
 bdp-metrics.workspace = true
 
 # Sync pipeline — adapter (snapshot diffing, Path A), commitment, prover
 bdp-sync-adapter.workspace = true
 bdp-sync-commitment.workspace = true
-bdp-sync-commitment-verkle.workspace = true
+bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 bdp-sync-prover.workspace = true
-bdp-sync-prover-local.workspace = true
+bdp-tee-boot.workspace = true
 
 # Store abstraction
 bdp-kv-store.workspace = true
@@ -40,8 +43,8 @@ tokio.workspace = true
 # rustls-tls so we can attach a client certificate for Teller's mTLS.
 reqwest = { version = "0.13", features = ["json", "query", "rustls"] }
 
-# Cryptography — cursor signing, scope hashing, webhook + enrollment signature
-# verification (Ed25519 over the Teller Connect enrollment).
+# Cryptography — webhook + enrollment signature verification (Ed25519 over
+# the Teller Connect enrollment).
 sha2.workspace = true
 hmac.workspace = true
 ed25519-dalek.workspace = true
@@ -51,7 +54,6 @@ base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
-b58 = "0.1.2"
 hex.workspace = true
 
 # Date/time
@@ -75,6 +77,11 @@ tracing-subscriber.workspace = true
 # Testing — async runtime and HTTP mocking
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"
+# Upstream CA pinning (RFC-0016): a local TLS server under a test CA
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
 
 [lints]
 workspace = true

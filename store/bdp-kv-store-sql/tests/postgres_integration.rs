@@ -40,11 +40,21 @@ async fn test_pg_contract_tests() {
         NamespaceConfig::new("t_delete_noop"),
         NamespaceConfig::new("t_list"),
         NamespaceConfig::new("t_list_empty"),
+        NamespaceConfig::new("t_cas_insert"),
+        NamespaceConfig::new("t_cas_update"),
+        NamespaceConfig::new("t_cas_put"),
     ];
 
     let store = SqlKvStore::open(pool, &configs)
         .await
         .expect("Failed to open SQL store");
+
+    // A namespace nothing declared has no table: refused at the handle, not
+    // at the first query.
+    match store.namespace("t_undeclared") {
+        Ok(_) => panic!("undeclared namespaces are refused"),
+        Err(err) => assert!(err.to_string().contains("t_undeclared"), "{err}"),
+    }
 
     bdp_kv_store::test_utils::test_basic_roundtrip(&store.namespace("t_roundtrip").unwrap()).await;
 
@@ -63,6 +73,45 @@ async fn test_pg_contract_tests() {
     bdp_kv_store::test_utils::test_list_all(&store.namespace("t_list").unwrap()).await;
 
     bdp_kv_store::test_utils::test_list_all_empty(&store.namespace("t_list_empty").unwrap()).await;
+    bdp_kv_store::test_utils::test_cas_insert_only_when_absent(
+        &store.namespace("t_cas_insert").unwrap(),
+    )
+    .await;
+    bdp_kv_store::test_utils::test_cas_update_requires_current_version(
+        &store.namespace("t_cas_update").unwrap(),
+    )
+    .await;
+    bdp_kv_store::test_utils::test_plain_put_bumps_version(&store.namespace("t_cas_put").unwrap())
+        .await;
+}
+
+/// The `list_keys_with_prefix` / `prefix_upper_bound` contract: exact vs.
+/// sibling prefixes, the all-`0xFF` prefix (open-ended range scan), and
+/// TTL-expired rows excluded. This is the erasure primitive (RFC-0014), so
+/// it must hold against the real range-scan SQL, not just the in-memory
+/// backend's `HashMap` filter.
+#[tokio::test]
+async fn test_pg_list_keys_with_prefix() {
+    let docker = Cli::default();
+    let container = docker.run(Postgres::default());
+    let port = container.get_host_port_ipv4(5432);
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
+
+    let pool = Arc::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&url)
+            .await
+            .expect("Failed to connect to PostgreSQL"),
+    );
+
+    let configs = vec![NamespaceConfig::new("t_prefix").with_ttl(Duration::from_secs(1))];
+    let store = SqlKvStore::open(pool, &configs)
+        .await
+        .expect("Failed to open SQL store");
+
+    bdp_kv_store::test_utils::test_list_keys_with_prefix(&store.namespace("t_prefix").unwrap())
+        .await;
 }
 
 /// Verify that separate namespaces are isolated from each other.
@@ -257,4 +306,42 @@ async fn test_pg_idempotent_open() {
         .expect("Second open failed (not idempotent)");
     let ns2 = store2.namespace("idem_test").unwrap();
     assert_eq!(ns2.get(b"key").await.unwrap(), Some(b"value".to_vec()));
+}
+
+#[tokio::test]
+async fn test_pg_cas_expired_rows() {
+    let docker = Cli::default();
+    let container = docker.run(Postgres::default());
+    let port = container.get_host_port_ipv4(5432);
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", port);
+    let pool = Arc::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&url)
+            .await
+            .expect("Failed to connect to PostgreSQL"),
+    );
+    let store = SqlKvStore::open(
+        pool,
+        &[NamespaceConfig::new("ttl_cas").with_ttl(Duration::from_secs(1))],
+    )
+    .await
+    .unwrap();
+    let ns = store.namespace("ttl_cas").unwrap();
+    assert_eq!(
+        ns.put_if_version(b"k", None, b"v1").await.unwrap(),
+        bdp_kv_store::CasOutcome::Stored { version: 1 }
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(ns.get_versioned(b"k").await.unwrap(), None);
+    assert_eq!(
+        ns.put_if_version(b"k", Some(1), b"v2").await.unwrap(),
+        bdp_kv_store::CasOutcome::Conflict { current: None }
+    );
+    assert_eq!(
+        ns.put_if_version(b"k", None, b"v2").await.unwrap(),
+        bdp_kv_store::CasOutcome::Stored { version: 1 }
+    );
+    ns.put(b"k", b"v3").await.unwrap();
+    assert_eq!(ns.get_versioned(b"k").await.unwrap().unwrap().version, 2);
 }

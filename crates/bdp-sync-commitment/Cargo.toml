@@ -12,6 +12,9 @@ bdp-core.workspace = true
 # Cryptography — finite fields
 ark-ff = { workspace = true }
 
+# The proofs of one batch are independent (RFC-0011); rayon fans them out.
+rayon.workspace = true
+
 # Serialization
 hex = "0.4"
 
@@ -21,10 +24,12 @@ bdp-metrics.workspace = true
 
 # Error handling
 thiserror = { workspace = true }
+serde = { workspace = true }
+rand_core = { workspace = true }
 
 [dev-dependencies]
 # Async runtime — needed for #[tokio::test]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
 # Cryptography — concrete field type for CommitmentSupport<F> tests
 ark-bls12-381 = { workspace = true }

@@ -15,7 +15,8 @@ use bdp_core::integration::transaction::{Transaction, TransactionChange};
 pub mod commitment;
 pub mod store;
 
-pub use store::SyncCommitmentStore;
+pub use commitment::lease_from_secs;
+pub use store::{HeadHandle, Lease, SyncCommitmentStore, SyncHead, SyncHeadStore};
 
 // ── CommitmentProof ──────────────────────────────────────────────────────
 
@@ -85,13 +86,15 @@ pub trait SyncCommitment: Send + Sync {
     /// Return the current root commitment.
     fn root(&self) -> Self::Commitment;
 
+    /// The value at `key`, or `None` when the key is absent (never
+    /// inserted, or removed).
+    fn get(&self, key: &[u8; 32]) -> Option<Self::F>;
+
     /// Generate a proof for the given key. The proof covers membership
     /// (key exists with some value) or non-membership (key absent / zero).
     ///
-    /// Returns `Err(SyncCommitmentError::ProofFailed)` if the proof
-    /// cannot be generated (e.g. the key's path does not exist in the
-    /// tree). This is expected for pre-mutation proofs of newly added
-    /// keys on initial sync.
+    /// Every key has a proof (RFC-0011); `Err(SyncCommitmentError::ProofFailed)`
+    /// only signals a serialization failure.
     fn prove(&self, key: [u8; 32]) -> Result<CommitmentProof, SyncCommitmentError>;
 
     /// Stateless verification: check that `proof` proves key→value under
@@ -189,6 +192,12 @@ pub struct CommitmentChange<C> {
     /// Proof of the key's state before this change was applied.
     /// `None` if the key's path did not yet exist in the tree.
     pub prev_proof: Option<CommitmentProof>,
+    /// The value the tree held at the key before this change, as the
+    /// field element's canonical little-endian bytes: what `prev_proof`
+    /// opens the previous root to for a `Modified` or `Removed` change.
+    /// `None` for `Added` (the previous proof is an absence proof) and
+    /// for changes built without a tree.
+    pub prev_value: Option<Vec<u8>>,
     /// Proof of the key's state after this change was applied.
     pub curr_proof: CommitmentProof,
 }
@@ -217,6 +226,9 @@ pub struct BatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync> {
     pub prev_commitment_root: R,
     /// Total number of live transactions in the commitment.
     pub transaction_count: u64,
+    /// Position of this commitment in the account's chain (RFC-0012):
+    /// 1 for the first commitment ever emitted for the account, then +1.
+    pub sequence: u64,
 }
 
 // ── CommitmentSupport impls ──────────────────────────────────────────────

@@ -10,32 +10,45 @@
 
 use std::sync::Arc;
 
+use pilota::Bytes;
+
 use crate::error;
 use crate::google::protobuf::Timestamp;
+use crate::net::pso::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::attestation::v1::{
-    AttestationReport as ProtoAttestationReport, TeePlatform as ProtoTeePlatform,
+    AttestationReport as ProtoAttestationReport,
+    DeploymentRegistration as ProtoDeploymentRegistration, RuntimeManifest as ProtoRuntimeManifest,
+    TcbComponent as ProtoTcbComponent, TeePlatform as ProtoTeePlatform,
 };
-use crate::net::pso::sra::provider::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
 use crate::net::pso::sra::provider::transaction::v1::{
-    list_transactions_response_item, ChangeType as ProtoChangeType,
-    CommitmentProof as ProtoCommitmentProof, ListTransactionsRequest, ListTransactionsResponseItem,
-    RefreshTransactionsRequest, RefreshTransactionsResponse, SyncCommitment as ProtoSyncCommitment,
-    Transaction as ProtoTransaction, TransactionChange as ProtoTransactionChange,
-    TransactionStatus as ProtoTransactionStatus,
+    list_transactions_response_item, BatchSeal as ProtoBatchSeal, ChangeType as ProtoChangeType,
+    CommitmentProof as ProtoCommitmentProof, ExchangeRate as ProtoExchangeRate,
+    FingerprintSkipReason as ProtoFingerprintSkipReason, ListTransactionsRequest,
+    ListTransactionsResponseItem, SettlementAmountSkipReason as ProtoSettlementAmountSkipReason,
+    SyncCommitment as ProtoSyncCommitment, Transaction as ProtoTransaction,
+    TransactionChange as ProtoTransactionChange, TransactionStatus as ProtoTransactionStatus,
 };
+use bdp_core::integration::error::DomainError;
+use bdp_core::integration::instance::Quarantine;
 use bdp_core::integration::transaction::{
     Transaction as DomainTransaction, TransactionChange as DomainTransactionChange,
     TransactionStatus as DomainTransactionStatus,
 };
+use bdp_core::integration::types::{Currency as DomainCurrency, Money as DomainMoney};
 use bdp_core::integration::TransactionSyncIntegration;
 use bdp_core::{consent::ConsentOperations, integration::transaction::After as DAfter};
+use bdp_exchange_rate::ExchangeRateSource;
 use bdp_sync_adapter::TransactionSyncOrchestrator;
 use bdp_sync_commitment::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment::{
     BatchCommitment, CommitmentChange, CommitmentSupport, SyncCommitment, SyncCommitmentState,
 };
-use bdp_sync_prover::{EnclaveOperations, TeePlatform, TransactionSyncProver};
+use bdp_sync_exchange_rate::{NotConverted, TransactionSyncExchangeRate};
+use bdp_sync_fingerprint::{NotFingerprinted, TransactionSyncFingerprinter};
+use bdp_sync_prover::{
+    EnclaveOperations, TeePlatform, TransactionSyncProver, MANIFEST_SCHEMA_VERSION,
+};
 use chrono::{MappedLocalTime, TimeZone, Utc};
 use tracing::{info, warn};
 use volo_grpc::codegen::{mpsc, ReceiverStream};
@@ -44,37 +57,119 @@ use volo_grpc::{BoxStream, Request, Response, Status};
 /// gRPC implementation of the Transaction Service.
 ///
 /// Delegates to a [`TransactionSyncOrchestrator`] which runs the full
-/// pipeline (adapter → commitment → prover) and streams changes through
+/// pipeline (adapter → commitment → fingerprint → prover) and streams changes through
 /// a channel. The orchestrator's completion handle yields the pipeline's
 /// `Summary` type directly — no separate commitment reference or
 /// oneshot channel needed.
-pub struct TransactionGrpcApi<C, B, SS, T, E>
+/// The composed sync pipeline this service serves from, outermost stage first:
+/// prover over exchange-rate over fingerprinter over commitment (RFC-0017).
+type SyncPipeline<B, SS, T, HS, X, E> = TransactionSyncProver<
+    TransactionSyncExchangeRate<
+        TransactionSyncFingerprinter<TransactionSyncCommitment<B, SS, T, HS>>,
+        X,
+    >,
+    E,
+>;
+
+pub struct TransactionGrpcApi<C, B, SS, T, HS, X, E>
 where
     T: SyncCommitment + SyncCommitmentState,
     E: EnclaveOperations,
 {
-    orchestrator: Arc<
-        TransactionSyncOrchestrator<
-            C,
-            TransactionSyncProver<TransactionSyncCommitment<B, SS, T>, E>,
-        >,
-    >,
+    orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, X, E>>>,
+    /// RFC-0012: set by the instance heartbeat; syncs are refused while set.
+    quarantine: Quarantine,
 }
 
-impl<C, B, SS, T, E> TransactionGrpcApi<C, B, SS, T, E>
+impl<C, B, SS, T, HS, X, E> TransactionGrpcApi<C, B, SS, T, HS, X, E>
 where
     T: SyncCommitment + SyncCommitmentState,
     E: EnclaveOperations,
 {
     pub fn new(
-        orchestrator: Arc<
-            TransactionSyncOrchestrator<
-                C,
-                TransactionSyncProver<TransactionSyncCommitment<B, SS, T>, E>,
-            >,
-        >,
+        orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, X, E>>>,
     ) -> Self {
-        Self { orchestrator }
+        Self {
+            orchestrator,
+            quarantine: Quarantine::new(),
+        }
+    }
+
+    /// Refuse syncs while `quarantine` is set (RFC-0012 stage 3).
+    pub fn with_quarantine(mut self, quarantine: Quarantine) -> Self {
+        self.quarantine = quarantine;
+        self
+    }
+}
+
+/// Convert the reason a record carries no fingerprint onto the wire.
+///
+/// `None` means the record has one, which is what UNSPECIFIED says here.
+fn skip_reason_to_proto(reason: Option<NotFingerprinted>) -> ProtoFingerprintSkipReason {
+    match reason {
+        None => ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_UNSPECIFIED,
+        Some(NotFingerprinted::NoRecord) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_NO_RECORD
+        }
+        Some(NotFingerprinted::NotConsumption) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_NOT_CONSUMPTION
+        }
+        Some(NotFingerprinted::Cancelled) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_CANCELLED
+        }
+        Some(NotFingerprinted::ZeroAmount) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_ZERO_AMOUNT
+        }
+        Some(NotFingerprinted::NotSettled) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_NOT_SETTLED
+        }
+        Some(NotFingerprinted::FutureDated) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_FUTURE_DATED
+        }
+        Some(NotFingerprinted::SettledTooLongAgo) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_SETTLED_TOO_LONG_AGO
+        }
+        Some(NotFingerprinted::UnsupportedCurrency) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_UNSUPPORTED_CURRENCY
+        }
+        Some(NotFingerprinted::ClaimedElsewhere) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_CLAIMED_ELSEWHERE
+        }
+        Some(NotFingerprinted::ServiceError) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_SERVICE_ERROR
+        }
+    }
+}
+
+/// Convert the reason a record carries no settlement amount onto the wire.
+///
+/// `None` means the record has one, which is what UNSPECIFIED says here.
+fn settlement_skip_reason_to_proto(
+    reason: Option<NotConverted>,
+) -> ProtoSettlementAmountSkipReason {
+    use ProtoSettlementAmountSkipReason as P;
+    match reason {
+        None => P::SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED,
+        Some(NotConverted::NoRecord) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD,
+        Some(NotConverted::NoSettlementCurrency) => {
+            P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY
+        }
+        Some(NotConverted::NotConsumption) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION,
+        Some(NotConverted::NoQuoteInstant) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT,
+        Some(NotConverted::UnsupportedPair) => P::SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR,
+        Some(NotConverted::RateUnavailable) => P::SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE,
+        Some(NotConverted::ServiceError) => P::SETTLEMENT_AMOUNT_SKIP_REASON_SERVICE_ERROR,
+        Some(NotConverted::AmountOverflow) => P::SETTLEMENT_AMOUNT_SKIP_REASON_AMOUNT_OVERFLOW,
+    }
+}
+
+/// Convert a domain Money to a proto Money.
+fn money_to_proto(money: &DomainMoney) -> ProtoMoney {
+    ProtoMoney {
+        currency: ProtoCurrency::from(money.currency as u16 as i32),
+        units: money.base,
+        atto: money.atto,
+        _unknown_fields: Default::default(),
     }
 }
 
@@ -95,12 +190,7 @@ fn domain_tx_to_proto(tx: &DomainTransaction) -> ProtoTransaction {
         }
     };
 
-    let amount = Some(ProtoMoney {
-        currency: ProtoCurrency::from(tx.amount.currency as u16 as i32),
-        units: tx.amount.base,
-        atto: tx.amount.atto,
-        _unknown_fields: Default::default(),
-    });
+    let amount = Some(money_to_proto(&tx.amount));
 
     let initialization_timestamp = tx.initiation_date.map(|dt| Timestamp {
         seconds: dt.timestamp(),
@@ -138,16 +228,18 @@ fn domain_platform_to_proto(platform: TeePlatform) -> ProtoTeePlatform {
     }
 }
 
-impl<C, B, SS, T, E> crate::net::pso::sra::provider::transaction::v1::TransactionService
-    for TransactionGrpcApi<C, B, SS, T, E>
+impl<C, B, SS, T, HS, X, E> crate::net::pso::sra::provider::transaction::v1::TransactionService
+    for TransactionGrpcApi<C, B, SS, T, HS, X, E>
 where
     C: ConsentOperations + 'static,
     B: TransactionSyncIntegration<Change = DomainTransactionChange> + 'static,
     SS: bdp_sync_commitment::SyncCommitmentStore<T::State> + 'static,
+    HS: bdp_sync_commitment::SyncHeadStore + 'static,
     T: SyncCommitment + SyncCommitmentState + 'static,
+    X: ExchangeRateSource + 'static,
     E: EnclaveOperations + 'static,
     DomainTransactionChange: CommitmentSupport<T::F>,
-    TransactionSyncCommitment<B, SS, T>: TransactionSyncIntegration<
+    TransactionSyncCommitment<B, SS, T, HS>: TransactionSyncIntegration<
         Change = CommitmentChange<DomainTransactionChange>,
         Summary = BatchCommitment<T::Commitment>,
     >,
@@ -162,6 +254,14 @@ where
         let consent_id: &str = req.consent_id.as_ref();
         let account_id: &str = req.account_id.as_ref();
         info!(consent_id, account_id, "gRPC ListTransactions");
+
+        if self.quarantine.is_quarantined() {
+            return Err(error::domain_error_to_status(DomainError::Quarantined {
+                reason: "this instance's heartbeat found its instance id written by another \
+                         instance or its record gone; an operator must restart it"
+                    .into(),
+            }));
+        }
 
         if consent_id.is_empty() || account_id.is_empty() {
             return Err(error::invalid_request(
@@ -194,9 +294,30 @@ where
             },
         };
 
+        // RFC-0017: the currency the caller settles this consent in. Unset
+        // (UNSPECIFIED) is allowed and means "no settlement amounts"; a value
+        // that is not an ISO 4217 code is a request error.
+        let settlement_currency = match req.settlement_currency.inner() {
+            0 => None,
+            code => Some(
+                u16::try_from(code)
+                    .ok()
+                    .and_then(|code| DomainCurrency::from_u16(code).ok())
+                    .ok_or_else(|| {
+                        error::invalid_request("settlement_currency is not an ISO 4217 currency")
+                    })?,
+            ),
+        };
+
         let load = self
             .orchestrator
-            .load_transactions(consent_id, account_id, after, end_timestamp)
+            .load_transactions(
+                consent_id,
+                account_id,
+                after,
+                end_timestamp,
+                settlement_currency,
+            )
             .await
             .map_err(|e| {
                 warn!(consent_id, account_id, error = %e, "ListTransactions failed");
@@ -212,7 +333,9 @@ where
         tokio::spawn(async move {
             // Stream signed proved changes to the client.
             while let Some(signed_change) = change_rx.recv().await {
-                let proved = &signed_change.change;
+                let converted = &signed_change.change;
+                let fingerprinted = &converted.change;
+                let proved = &fingerprinted.change;
 
                 let (change_type, proto_tx) = match &proved.change {
                     DomainTransactionChange::Added(tx) => {
@@ -249,6 +372,46 @@ where
                             prev_proof,
                             curr_proof,
                             signature: signed_change.signature.into(),
+                            // Present only for records this sync claimed — see
+                            // `bdp_sync_fingerprint`. Absence is routine, and it
+                            // travels with the reason for it.
+                            fingerprint: fingerprinted
+                                .fingerprint
+                                .map(|f| Bytes::from(f.into_bytes().to_vec()))
+                                .unwrap_or_default(),
+                            fingerprint_skip_reason: skip_reason_to_proto(
+                                fingerprinted.fingerprint.err(),
+                            ),
+                            prev_value: proved.prev_value.clone().unwrap_or_default().into(),
+                            // RFC-0017: the amount in the request's settlement
+                            // currency and the rate it got there by, or why
+                            // the record has neither. Derived values beside
+                            // the change, like the fingerprint.
+                            settlement_amount: converted
+                                .settlement
+                                .as_ref()
+                                .ok()
+                                .map(|s| money_to_proto(&s.amount)),
+                            exchange_rate: converted.settlement.as_ref().ok().map(|s| {
+                                ProtoExchangeRate {
+                                    source: ProtoCurrency::from(s.source as u16 as i32),
+                                    rate: Some(ProtoMoney {
+                                        currency: ProtoCurrency::from(s.rate.quote as u16 as i32),
+                                        units: s.rate.units,
+                                        atto: s.rate.atto,
+                                        _unknown_fields: Default::default(),
+                                    }),
+                                    quoted_at: Some(Timestamp {
+                                        seconds: s.rate.quoted_at.timestamp(),
+                                        nanos: 0,
+                                        _unknown_fields: Default::default(),
+                                    }),
+                                    _unknown_fields: Default::default(),
+                                }
+                            }),
+                            settlement_amount_skip_reason: settlement_skip_reason_to_proto(
+                                converted.settlement.as_ref().err().copied(),
+                            ),
                             _unknown_fields: Default::default(),
                         },
                     )),
@@ -263,13 +426,19 @@ where
             match completion.await {
                 Ok(Ok(summary)) => {
                     let attestation = &summary.attestation;
+                    // The wire carries the native document and its certificate
+                    // chain only; verifiers re-derive measurement, policy bits,
+                    // TCB and REPORT_DATA from the document (RFC-0008).
                     let proto_attestation = Some(ProtoAttestationReport {
                         platform: domain_platform_to_proto(attestation.platform),
                         report: attestation.report.clone().into(),
-                        measurement: attestation.measurement.to_vec().into(),
-                        report_data: attestation.report_data.to_vec().into(),
                         enclave_type_id: attestation.enclave_type.id.clone().into(),
                         enclave_type_version: attestation.enclave_type.version.clone().into(),
+                        cert_chain: attestation
+                            .cert_chain
+                            .iter()
+                            .map(|c| Bytes::from(c.clone()))
+                            .collect(),
                         _unknown_fields: Default::default(),
                     });
 
@@ -289,9 +458,104 @@ where
                             .to_vec()
                             .into(),
                         transaction_count: summary.batch.transaction_count,
+                        sequence: summary.batch.sequence,
                         attestation: proto_attestation,
                         enclave_public_key: summary.enclave_public_key.to_vec().into(),
                         sync_timestamp,
+                        // RFC-0015: one certificate per sealed batch; empty
+                        // where the deployment proposes no seals, or the
+                        // batch's records do not share one currency.
+                        seals: summary
+                            .seals
+                            .iter()
+                            .map(|seal| ProtoBatchSeal {
+                                seal_id: seal.seal_id.clone().into(),
+                                certified_total: Some(ProtoMoney {
+                                    currency: ProtoCurrency::from(i32::from(seal.currency)),
+                                    units: seal.units,
+                                    atto: seal.atto,
+                                    _unknown_fields: Default::default(),
+                                }),
+                                worldwide_day: seal.worldwide_day,
+                                settle_sig: seal.settle_sig.clone().into(),
+                                fs_epoch: seal.fs_epoch,
+                                context: seal.context.to_vec().into(),
+                                // RFC-0015: the committee key and tag the
+                                // enclave verified the handle under, as the
+                                // fingerprint service delivered them.
+                                fs_group_key: seal.fs_group_key.clone().into(),
+                                handle_dst: seal.handle_dst.clone().into(),
+                                // What the batch claimed, as the committee
+                                // certified it and the enclave signed it.
+                                count: seal.count,
+                                f_fold: seal.f_fold.to_vec().into(),
+                                _unknown_fields: Default::default(),
+                            })
+                            .collect(),
+                        commitment_signature: summary.commitment_signature.into(),
+                        runtime_manifest: Some(ProtoRuntimeManifest {
+                            schema_version: u32::from(MANIFEST_SCHEMA_VERSION),
+                            provider: summary.runtime_manifest.provider.into(),
+                            build_profile: summary.runtime_manifest.build_profile.as_str().into(),
+                            effective_base_url: summary.runtime_manifest.effective_base_url.into(),
+                            provider_environment: summary
+                                .runtime_manifest
+                                .provider_environment
+                                .into(),
+                            bank_identifier_scheme: summary
+                                .runtime_manifest
+                                .bank_identifier_scheme
+                                .into(),
+                            credential_id: summary.runtime_manifest.credential_id.into(),
+                            sealing_key_is_zero: summary.runtime_manifest.sealing_key_is_zero,
+                            peer_measurements: summary
+                                .runtime_manifest
+                                .peer_measurements
+                                .into_iter()
+                                .map(Bytes::from)
+                                .collect(),
+                            srs_digest: summary.runtime_manifest.srs_digest.to_vec().into(),
+                            jurisdiction: summary.runtime_manifest.jurisdiction.into(),
+                            upstream_pins: summary
+                                .runtime_manifest
+                                .upstream_pins
+                                .into_iter()
+                                .map(|p| Bytes::from(p.to_vec()))
+                                .collect(),
+                            _unknown_fields: Default::default(),
+                        }),
+                        deployment_registration: summary.deployment_registration.map(|reg| {
+                            // `enclave_public_key` and `rm_digest` of the payload are
+                            // the commitment's own; the verifier rebuilds the payload
+                            // from them. `attester_public_key` goes out as the 33-byte
+                            // compressed secp256k1 point and `signature` as the 65-byte
+                            // recoverable `r ‖ s ‖ v` (RFC-0008).
+                            ProtoDeploymentRegistration {
+                                measurements: reg
+                                    .payload
+                                    .measurements
+                                    .into_iter()
+                                    .map(Bytes::from)
+                                    .collect(),
+                                platform_tcb: reg
+                                    .payload
+                                    .platform_tcb
+                                    .into_iter()
+                                    .map(|c| ProtoTcbComponent {
+                                        name: c.name.into(),
+                                        version: c.version,
+                                        _unknown_fields: Default::default(),
+                                    })
+                                    .collect(),
+                                attester_public_key: reg
+                                    .payload
+                                    .attester_public_key
+                                    .to_vec()
+                                    .into(),
+                                signature: reg.signature.into(),
+                                _unknown_fields: Default::default(),
+                            }
+                        }),
                         _unknown_fields: Default::default(),
                     };
 
@@ -315,12 +579,5 @@ where
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(stream_rx))))
-    }
-
-    async fn refresh_transactions(
-        &self,
-        _req: Request<RefreshTransactionsRequest>,
-    ) -> Result<Response<RefreshTransactionsResponse>, Status> {
-        todo!()
     }
 }

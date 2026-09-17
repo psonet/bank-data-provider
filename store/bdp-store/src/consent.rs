@@ -14,30 +14,30 @@ use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
 use bdp_integration::error::DomainError;
 use bdp_kv_store::KvStore;
 
-use crate::consent_proto;
+use crate::consent_codec;
 use crate::kv_to_domain;
 
 // ── On-disk (de)serialization ────────────────────────────────────────────────
 //
-// Consent records are persisted as protobuf (see [`consent_proto`]). Field-number
-// evolution gives non-breaking schema changes, so there is no version envelope:
-// adding a field is backward-compatible by construction. `provider_data` is
-// carried as opaque bytes (bincode) inside the proto message.
+// A consent record is one tagged, self-describing CBOR document (see
+// [`consent_codec`]): the Rust types are the schema, an added field with a
+// default decodes from an older record, and the provider's data is encoded
+// inline by the same rules.
 
-/// Serialize a consent record to its protobuf on-disk form.
+/// Serialize a consent record to its on-disk form.
 fn serialize_consent<D>(record: &ConsentRecord<D>) -> Result<Vec<u8>, DomainError>
 where
     D: Clone + Serialize,
 {
-    consent_proto::encode(record)
+    consent_codec::encode(record)
 }
 
-/// Deserialize a consent record from its protobuf on-disk form.
+/// Deserialize a consent record from its on-disk form.
 fn deserialize_consent<D>(bytes: &[u8]) -> Result<ConsentRecord<D>, DomainError>
 where
     D: Clone + DeserializeOwned,
 {
-    consent_proto::decode(bytes)
+    consent_codec::decode(bytes)
 }
 
 /// Decode a stored consent record. Read-only counterpart used by CLI tools and
@@ -56,6 +56,7 @@ where
 ///   → `consent_id` (for fast pending consent lookup)
 /// - `provider_ref_index`: secondary index keyed by a provider-specific
 ///   reference string → `consent_id` (for O(1) callback/webhook lookup)
+#[derive(Debug)]
 pub struct ConsentStoreKv<S> {
     records: S,
     pending_index: S,
@@ -193,10 +194,40 @@ where
     }
 
     async fn delete(&self, consent_id: &str) -> Result<(), DomainError> {
+        // Drop the pending-index entry that points at this consent, so a
+        // deleted (or janitor-swept) pending consent leaves no orphan row.
+        if let Some(bytes) = self
+            .records
+            .get(consent_id.as_bytes())
+            .await
+            .map_err(kv_to_domain)?
+        {
+            let record = deserialize_consent::<D>(&bytes)?;
+            let idx_key = Self::pending_key(&record.installation_id, &record.institution_id);
+            let points_here = self
+                .pending_index
+                .get(&idx_key)
+                .await
+                .map_err(kv_to_domain)?
+                .is_some_and(|v| v == consent_id.as_bytes());
+            if points_here {
+                self.pending_index
+                    .delete(&idx_key)
+                    .await
+                    .map_err(kv_to_domain)?;
+            }
+        }
         self.records
             .delete(consent_id.as_bytes())
             .await
             .map_err(kv_to_domain)
+    }
+
+    async fn list_all(&self) -> Result<Vec<ConsentRecord<D>>, DomainError> {
+        let all = self.records.list_all().await.map_err(kv_to_domain)?;
+        all.iter()
+            .map(|(_, value)| deserialize_consent::<D>(value))
+            .collect()
     }
 
     async fn find_by<F>(&self, predicate: F) -> Result<Option<ConsentRecord<D>>, DomainError>
@@ -312,6 +343,62 @@ mod tests {
         )
     }
 
+    /// RFC-0010: through the envelope, the backend never sees the token.
+    #[tokio::test]
+    async fn test_records_are_sealed_at_rest() {
+        use crate::envelope::{
+            is_sealed, EnvelopeKeyring, EnvelopeKvStore, SealStrategy, StoreKek,
+        };
+
+        let backend = InMemoryBackend::open(&[
+            NamespaceConfig::new("consent_records"),
+            NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
+        ]);
+        let ring = EnvelopeKeyring::with_keys(StoreKek::new([7u8; 32]), StoreKek::new([8u8; 32]));
+        let seal = |ns: &str| {
+            EnvelopeKvStore::new(backend.namespace(ns), ns, ring.clone(), SealStrategy::Seed)
+        };
+        let store = ConsentStoreKv::new(
+            seal("consent_records"),
+            seal("pending_index"),
+            seal("provider_ref_index"),
+        );
+
+        let mut record = make_record("c-sealed", "inst-1", "bank-1");
+        record.provider_data.token = Some("live-bank-token-SECRET".to_string());
+        store.save(record).await.unwrap();
+        ConsentStore::<TestProviderData>::set_provider_ref(
+            &store,
+            "provider-ref-SECRET",
+            "c-sealed",
+        )
+        .await
+        .unwrap();
+
+        for ns in ["consent_records", "pending_index", "provider_ref_index"] {
+            for (_, raw) in backend.namespace(ns).list_all().await.unwrap() {
+                assert!(is_sealed(&raw), "{ns} holds an unsealed record");
+                assert!(
+                    !raw.windows(6).any(|w| w == b"SECRET"),
+                    "{ns} leaks plaintext"
+                );
+            }
+        }
+        let back: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-sealed").await.unwrap().unwrap();
+        assert_eq!(
+            back.provider_data.token.as_deref(),
+            Some("live-bank-token-SECRET")
+        );
+        let by_ref: ConsentRecord<TestProviderData> = store
+            .get_by_provider_ref("provider-ref-SECRET")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_ref.consent_id, "c-sealed");
+    }
+
     #[tokio::test]
     async fn test_save_and_get_by_id() {
         let store = make_store();
@@ -418,6 +505,97 @@ mod tests {
             .await
             .unwrap();
         assert!(not_found.is_none());
+    }
+
+    /// Mirrors `test_pending_index_cleanup_on_update`, but for `delete`:
+    /// deleting a still-pending consent must drop its pending-index entry
+    /// too, not just the primary record.
+    ///
+    /// Inspects the `pending_index` namespace directly instead of going
+    /// through `find_pending_by_installation_and_institution`: that lookup
+    /// opportunistically deletes an orphaned index entry itself (its
+    /// primary-record lookup would already miss after `delete` removes the
+    /// record), which would mask a `delete` that skipped the index cleanup
+    /// it is supposed to do up front.
+    #[tokio::test]
+    async fn test_delete_removes_pending_index_entry() {
+        let backend = InMemoryBackend::open(&[
+            NamespaceConfig::new("consent_records"),
+            NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
+        ]);
+        let store = ConsentStoreKv::new(
+            backend.namespace("consent_records"),
+            backend.namespace("pending_index"),
+            backend.namespace("provider_ref_index"),
+        );
+        let record = make_record("c-1", "installation-1", "bank-1");
+        store.save(record).await.unwrap();
+
+        let idx_key = ConsentStoreKv::<bdp_kv_store_inmemory::InMemoryNamespace>::pending_key(
+            "installation-1",
+            "bank-1",
+        );
+        assert!(
+            backend
+                .namespace("pending_index")
+                .get(&idx_key)
+                .await
+                .unwrap()
+                .is_some(),
+            "pending index entry must exist before delete"
+        );
+
+        ConsentStore::<TestProviderData>::delete(&store, "c-1")
+            .await
+            .unwrap();
+
+        assert!(
+            backend
+                .namespace("pending_index")
+                .get(&idx_key)
+                .await
+                .unwrap()
+                .is_none(),
+            "delete must remove the pending-index entry itself, not rely on \
+             find_pending's own orphan self-heal on the next lookup"
+        );
+    }
+
+    /// Deleting a consent must not disturb a different consent's pending
+    /// index entry, even one for the same (installation_id, institution_id)
+    /// pair that has since been re-used.
+    #[tokio::test]
+    async fn test_delete_does_not_remove_a_different_consents_pending_entry() {
+        let store = make_store();
+        let old = make_record("c-old", "installation-1", "bank-1");
+        store.save(old).await.unwrap();
+
+        // c-old moves to a terminal state, freeing the (installation,
+        // institution) pair, then a new consent claims the same pair.
+        let mut old_updated: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-old").await.unwrap().unwrap();
+        old_updated.set_authorized(Utc::now(), Utc::now() + Duration::days(90));
+        store.update(old_updated).await.unwrap();
+
+        let new = make_record("c-new", "installation-1", "bank-1");
+        store.save(new).await.unwrap();
+
+        // Deleting the now-authorized old consent must not remove the
+        // pending index entry that now points at c-new.
+        ConsentStore::<TestProviderData>::delete(&store, "c-old")
+            .await
+            .unwrap();
+
+        let found: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_institution("installation-1", "bank-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            found.map(|r| r.consent_id),
+            Some("c-new".to_string()),
+            "deleting an old consent must not remove a newer consent's pending-index entry"
+        );
     }
 
     /// Verifies that creating a new consent for the same (installation_id, institution_id)

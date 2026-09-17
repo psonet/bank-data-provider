@@ -3,6 +3,11 @@ branch_whitelist = ["main"]
 ignore_merge_commits = true
 generate_mono_repository_global_tag = false
 
+# Keep the release label in the README's consumer example at the version being cut.
+pre_bump_hooks = [
+    "sed -i 's|pso-bank-data-provider:v[0-9][0-9A-Za-z.-]*|pso-bank-data-provider:v{{version}}|g' README.md",
+]
+
 # Push the bump commit and its tag as soon as cog creates them. Without this,
 # CI has to push manually
 post_bump_hooks = [

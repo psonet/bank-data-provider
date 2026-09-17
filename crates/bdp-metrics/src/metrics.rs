@@ -109,6 +109,48 @@ pub struct Metrics {
     pub prover_attestations_total: Family<OutcomeLabel, Counter>,
     /// Attestation report generation time (seconds)
     pub prover_attestation_duration_seconds: Histogram,
+    /// Batch seal outcomes per claimed batch (RFC-0015): `sealed`,
+    /// `not_served`, `mixed_currencies`, `overflow`, `handle_invalid`,
+    /// `committee_error`, `tally_error`.
+    pub prover_seals_total: Family<OutcomeLabel, Counter>,
+    /// Seals whose committee-stated `worldwide_day` cannot date the batch
+    /// (RFC-0015): `not_a_date`, `out_of_span`. The seal is still made; this
+    /// is the alerting signal.
+    pub prover_seal_day_mismatches_total: Family<ReasonLabel, Counter>,
+
+    // ── Fingerprint Stage ───────────────────────────────────────────────
+    /// Page-level fingerprinting outcomes: `ok`, or the failure's label.
+    ///
+    /// A failure costs the page its fingerprints but never the sync, so a
+    /// non-zero rate here is a coverage signal rather than an availability one.
+    pub fingerprint_pages_total: Family<OutcomeLabel, Counter>,
+    /// Per-record fingerprinting outcomes: `delivered`, or why not.
+    ///
+    /// The `delivered` share against the total is the fingerprint-coverage
+    /// ratio. It is expected to be *low* during a first historical sync, where
+    /// most records are older than the fingerprint window.
+    ///
+    /// This is also where the reasons a record carried no fingerprint stay
+    /// distinguishable — the wire does not distinguish them. `duplicate` in
+    /// particular means another party claimed the record first, which is a
+    /// business signal rather than a fault.
+    pub fingerprint_records_total: Family<OutcomeLabel, Counter>,
+    /// Per-page fingerprint-service call time (seconds)
+    pub fingerprint_call_duration_seconds: Histogram,
+    /// Deduplication verdicts the service reported (first/duplicate/idempotent).
+    ///
+    /// Observed only — the deduplication plane is not authoritative yet, so
+    /// nothing branches on these.
+    pub fingerprint_dedup_verdicts_total: Family<OutcomeLabel, Counter>,
+
+    // ── Exchange-Rate Stage ─────────────────────────────────────────────
+    /// Exchange-rate service call outcomes: `ok`, or the failure's label.
+    pub exchange_rate_calls_total: Family<OutcomeLabel, Counter>,
+    /// Per-call exchange-rate service time (seconds).
+    pub exchange_rate_call_duration_seconds: Histogram,
+    /// Per-record conversion outcomes: `converted`, `same_currency`, or why
+    /// the record carries no settlement amount (the wire's skip reasons).
+    pub exchange_rate_records_total: Family<OutcomeLabel, Counter>,
 
     // ── Orchestrator Stage ──────────────────────────────────────────────
     /// Total sync sessions initiated
@@ -245,12 +287,78 @@ impl Metrics {
             prover_attestations_total.clone(),
         );
 
+        let prover_seals_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "prover_seals",
+            "Batch seal outcomes per claimed batch (RFC-0015)",
+            prover_seals_total.clone(),
+        );
+
+        let prover_seal_day_mismatches_total = Family::<ReasonLabel, Counter>::default();
+        registry.register(
+            "prover_seal_day_mismatches",
+            "Seals whose committee-stated worldwide_day cannot date the batch (RFC-0015)",
+            prover_seal_day_mismatches_total.clone(),
+        );
+
         let prover_attestation_duration_seconds =
             Histogram::new(exponential_buckets(0.01, 2.0, 10));
         registry.register(
             "prover_attestation_duration_seconds",
             "Attestation report generation time",
             prover_attestation_duration_seconds.clone(),
+        );
+
+        // Fingerprint stage
+        let fingerprint_pages_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "fingerprint_pages",
+            "Page-level fingerprinting outcomes",
+            fingerprint_pages_total.clone(),
+        );
+
+        let fingerprint_records_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "fingerprint_records",
+            "Per-record fingerprinting outcomes",
+            fingerprint_records_total.clone(),
+        );
+
+        let fingerprint_call_duration_seconds = Histogram::new(exponential_buckets(0.01, 2.0, 12));
+        registry.register(
+            "fingerprint_call_duration_seconds",
+            "Per-page fingerprint service call time",
+            fingerprint_call_duration_seconds.clone(),
+        );
+
+        let fingerprint_dedup_verdicts_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "fingerprint_dedup_verdicts",
+            "Deduplication verdicts reported by the fingerprint service",
+            fingerprint_dedup_verdicts_total.clone(),
+        );
+
+        // Exchange-rate stage
+        let exchange_rate_calls_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "exchange_rate_calls",
+            "Exchange-rate service call outcomes",
+            exchange_rate_calls_total.clone(),
+        );
+
+        let exchange_rate_call_duration_seconds =
+            Histogram::new(exponential_buckets(0.005, 2.0, 12));
+        registry.register(
+            "exchange_rate_call_duration_seconds",
+            "Per-call exchange-rate service time",
+            exchange_rate_call_duration_seconds.clone(),
+        );
+
+        let exchange_rate_records_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "exchange_rate_records",
+            "Per-record settlement-amount conversion outcomes",
+            exchange_rate_records_total.clone(),
         );
 
         // Orchestrator stage
@@ -414,7 +522,16 @@ impl Metrics {
             prover_signatures_total,
             prover_signature_duration_seconds,
             prover_attestations_total,
+            prover_seals_total,
+            prover_seal_day_mismatches_total,
             prover_attestation_duration_seconds,
+            fingerprint_pages_total,
+            fingerprint_records_total,
+            fingerprint_call_duration_seconds,
+            fingerprint_dedup_verdicts_total,
+            exchange_rate_calls_total,
+            exchange_rate_call_duration_seconds,
+            exchange_rate_records_total,
             orchestrator_syncs_total,
             orchestrator_transactions_total,
             orchestrator_auth_total,

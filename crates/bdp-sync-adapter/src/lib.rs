@@ -12,8 +12,14 @@
 //! - [`TransactionSyncOrchestrator`] — consent resolution + pagination loop
 //!   + streaming channel orchestration (generic over any pipeline stage).
 //! - Snapshot diff logic: [`diff`], [`diff_page`], [`diff_removed`].
+//! - [`cursor`] — the compact, tamper-evident cursor shared by the
+//!   time-windowed (Path A) providers.
+//! - [`http`] — retry-with-backoff and upstream CA pinning shared by the
+//!   provider HTTP clients.
 
 pub mod adapter;
+pub mod cursor;
+pub mod http;
 pub mod snapshot;
 pub mod store;
 

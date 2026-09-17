@@ -7,36 +7,83 @@ license = "GPL-3.0-only OR MIT"
 [lib]
 crate-type = ["lib", "cdylib"]
 
+[features]
+default = []
+# The C ABI (`bdp_verify_*`, `#[no_mangle]`) for the cdylib. Off by default so
+# the crate can appear more than once in a Rust dependency graph (as it does
+# in its own tests) without duplicate symbols.
+ffi = []
+# A generated AMD-shaped PKI (RSA-PSS ARK/ASK, ECDSA-P384 VCEK) and report
+# signing helpers, for tests of this crate and of crates that verify SNP
+# evidence (RFC-0009 RA-TLS). Never enable in production builds.
+test-util = ["dep:rand_core"]
+
 [dependencies]
+bdp-misc.workspace = true
 # Workspace crates — commitment tree traits and verkle implementation
 bdp-sync-commitment.workspace = true
 bdp-sync-commitment-verkle.workspace = true
+# The byte layouts shared with the enclave — a leaf crate, so this
+# verifier still links none of `bdp-sync-prover`
+bdp-seal-codec.workspace = true
 
-# Cryptography — BLS12-381 curve and finite fields
+# Cryptography — BLS12-381 curve and finite fields; `ark-serialize` and
+# `ark-ec` decode the committee key a seal discloses (RFC-0015)
 ark-ff.workspace = true
 ark-bls12-381.workspace = true
+ark-ec.workspace = true
+ark-serialize.workspace = true
 
 # Cryptography — Ed25519 signature verification
 ed25519-dalek.workspace = true
 
-# Cryptography — P-384 ECDSA (Local TEE attestation verification)
-p384.workspace = true
+# Cryptography — P-384 ECDSA (Local TEE attestation verification; pkcs8 for
+# the test PKI's VCEK subject key)
+p384 = { workspace = true, features = ["pkcs8"] }
 
-# Cryptography — hashing
+# RFC-0016: AMD CRL parsing and signature verification (the same crates the
+# `sev` crate's `crypto_nossl` chain verification already pulls in); the
+# `builder` feature serves the test PKI only
+x509-cert = { version = "0.2", features = ["builder"] }
+rsa = { version = "0.9", features = ["sha2"] }
+base64 = "0.22"
+# Test PKI (feature `test-util` only)
+rand_core = { workspace = true, optional = true }
+
+# Cryptography — secp256k1 recoverable ECDSA, for recovering the attester
+# address from a deployment registration signature (RFC-0008)
+k256.workspace = true
+
+# Cryptography — hashing (SHA-2 for the payload digests, Keccak-256 for the
+# attester address derivation)
 sha2.workspace = true
+sha3.workspace = true
 
 # CBOR decoding (COSE_Sign1 attestation documents)
 ciborium.workspace = true
 
+# AMD SEV-SNP report parsing and certificate chain verification
+sev.workspace = true
+
 # Serialization
 hex.workspace = true
+# RFC-0013: the verifier registry document
+serde.workspace = true
+serde_json.workspace = true
 
 # Error handling
 thiserror.workspace = true
 
 [dev-dependencies]
-bdp-sync-prover-local.workspace = true
-bdp-sync-prover.workspace = true
+# Test fixtures: genuine G2 points for committee keys
+ark-ec.workspace = true
+ark-serialize.workspace = true
+# The test PKI's dependencies, so `cargo test` gets them without the feature
+rand_core.workspace = true
+bdp-tee-local.workspace = true
+# RFC-0015: `test-util` brings the stand-in committee for the seal round trip
+bdp-sync-prover = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 bdp-integration.workspace = true
 chrono.workspace = true
 hex.workspace = true

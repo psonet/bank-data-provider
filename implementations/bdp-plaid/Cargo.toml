@@ -10,15 +10,20 @@ devmode = []
 [dependencies]
 # Workspace crates — domain types and integration traits
 bdp-integration.workspace = true
-bdp-core.workspace = true
+bdp-core = { workspace = true, features = ["serde"] }
+bdp-fingerprint.workspace = true
+bdp-exchange-rate.workspace = true
+bdp-sync-fingerprint.workspace = true
 bdp-grpc = { version = "0.1", path = "../../crates/bdp-grpc" }
 bdp-metrics.workspace = true
 
-# Workspace crates — sync pipeline (Path B: no bdp-sync-adapter)
+# Workspace crates — sync pipeline. Path B (no snapshot diffing), so only the
+# shared HTTP helpers of bdp-sync-adapter are used.
+bdp-sync-adapter.workspace = true
 bdp-sync-commitment.workspace = true
-bdp-sync-commitment-verkle.workspace = true
+bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 bdp-sync-prover.workspace = true
-bdp-sync-prover-local.workspace = true
+bdp-tee-boot.workspace = true
 
 # Workspace crates — store layer
 bdp-kv-store.workspace = true
@@ -68,7 +73,6 @@ base64 = "0.22"
 chrono = { workspace = true, features = ["serde"] }
 
 # Error handling
-anyhow.workspace = true
 thiserror.workspace = true
 
 # Configuration
@@ -105,7 +109,6 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # In-process tracing capture for log-content assertions (DH-1, DH-3 tests)
 tracing-test = "0.2"
 # Bincode round-trip assertions for `PlaidProviderData` layout stability
-bincode = { workspace = true }
 
 [lints]
 workspace = true

@@ -17,7 +17,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use volo_grpc::{BoxStream, Request, Response, Status};
 
 use crate::grpc::health::v1::health_check_response::ServingStatus;
-use crate::grpc::health::v1::{Health, HealthCheckRequest, HealthCheckResponse};
+use crate::grpc::health::v1::{
+    Health, HealthCheckRequest, HealthCheckResponse, HealthListRequest, HealthListResponse,
+};
 
 /// Overall-server health name, per the gRPC health-checking protocol.
 pub const OVERALL_SERVICE_NAME: &str = "";
@@ -112,9 +114,40 @@ impl HealthRegistry {
         registry
     }
 
+    /// Report the transaction service as not serving while the instance is
+    /// quarantined (RFC-0012): a load balancer stops routing syncs to an
+    /// instance every one of whose syncs would fail with UNAVAILABLE. The
+    /// other services keep serving, as the RFC intends.
+    pub fn with_quarantine(
+        mut self,
+        quarantine: bdp_core::integration::instance::Quarantine,
+    ) -> Self {
+        self.register(Arc::new(QuarantineStatus {
+            name: PROVIDER_SERVICE_NAMES[0].to_string(),
+            quarantine,
+        }));
+        self
+    }
+
     /// Resolves `name` to its most recently registered status source.
     fn lookup(&self, name: &str) -> Option<&Arc<dyn HealthStatus + Send + Sync>> {
         self.services.iter().rev().find(|s| s.name() == name)
+    }
+}
+
+/// [`HealthStatus`] of the transaction service under the instance quarantine.
+struct QuarantineStatus {
+    name: String,
+    quarantine: bdp_core::integration::instance::Quarantine,
+}
+
+impl HealthStatus for QuarantineStatus {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn is_serving(&self) -> bool {
+        !self.quarantine.is_quarantined()
     }
 }
 
@@ -196,6 +229,26 @@ impl Health for HealthRegistry {
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
+
+    /// Reports every registered service with its current status — a snapshot, as the protocol
+    /// says, not atomic across sources. A name registered twice appears once, with the status of
+    /// its most recent registration, matching [`HealthRegistry::lookup`].
+    async fn list(
+        &self,
+        _req: Request<HealthListRequest>,
+    ) -> Result<Response<HealthListResponse>, Status> {
+        let mut statuses: ::pilota::AHashMap<::pilota::FastStr, HealthCheckResponse> =
+            Default::default();
+        for service in self.services.iter().rev() {
+            statuses
+                .entry(::pilota::FastStr::from(service.name().to_string()))
+                .or_insert_with(|| response_for(status_of(Some(&**service))));
+        }
+        Ok(Response::new(HealthListResponse {
+            statuses,
+            _unknown_fields: Default::default(),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -239,6 +292,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_reports_every_registered_service_once() {
+        let registry = HealthRegistry::with_provider_services();
+        let statuses = registry
+            .list(Request::new(HealthListRequest::default()))
+            .await
+            .expect("list succeeds")
+            .into_inner()
+            .statuses;
+
+        assert_eq!(statuses.len(), 1 + PROVIDER_SERVICE_NAMES.len());
+        for name in std::iter::once(OVERALL_SERVICE_NAME).chain(PROVIDER_SERVICE_NAMES) {
+            let response = statuses
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} listed"));
+            assert_eq!(response.status, ServingStatus::SERVING);
+        }
+    }
+
+    #[tokio::test]
     async fn check_reports_serving_for_the_overall_name() {
         let registry = HealthRegistry::with_provider_services();
 
@@ -276,6 +348,58 @@ mod tests {
             .expect_err("nothing is registered");
 
         assert_eq!(status.code(), volo_grpc::Code::NotFound);
+    }
+
+    /// RFC-0012: quarantining the instance reports the transaction service
+    /// (and only the transaction service) as `NOT_SERVING`; the overall
+    /// server and the other provider services keep `SERVING` — a load
+    /// balancer stops routing syncs without being pulled out of rotation
+    /// entirely.
+    #[tokio::test]
+    async fn with_quarantine_only_downs_the_transaction_service() {
+        let quarantine = bdp_core::integration::instance::Quarantine::new();
+        let registry = HealthRegistry::with_provider_services().with_quarantine(quarantine.clone());
+
+        // Before quarantine: every registered service reports SERVING,
+        // including the transaction service.
+        for name in [
+            OVERALL_SERVICE_NAME,
+            PROVIDER_SERVICE_NAMES[0],
+            PROVIDER_SERVICE_NAMES[1],
+            PROVIDER_SERVICE_NAMES[2],
+        ] {
+            let resp = registry.check(check_request(name)).await.unwrap();
+            assert_eq!(
+                resp.into_inner().status,
+                ServingStatus::SERVING,
+                "{name} must be SERVING before quarantine"
+            );
+        }
+
+        quarantine.quarantine();
+
+        let txn = registry
+            .check(check_request(PROVIDER_SERVICE_NAMES[0]))
+            .await
+            .expect("transaction service is registered");
+        assert_eq!(
+            txn.into_inner().status,
+            ServingStatus::NOT_SERVING,
+            "the transaction service must go NOT_SERVING under quarantine"
+        );
+
+        for name in [
+            OVERALL_SERVICE_NAME,
+            PROVIDER_SERVICE_NAMES[1],
+            PROVIDER_SERVICE_NAMES[2],
+        ] {
+            let resp = registry.check(check_request(name)).await.unwrap();
+            assert_eq!(
+                resp.into_inner().status,
+                ServingStatus::SERVING,
+                "{name} must stay SERVING while only the transaction service is quarantined"
+            );
+        }
     }
 
     #[tokio::test]

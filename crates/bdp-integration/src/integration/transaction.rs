@@ -19,6 +19,7 @@ use crate::bank_identifier::BankIdentifier;
 use crate::error::DomainError;
 use crate::processing_version::ProcessingVersion;
 use crate::transaction::{After, Transaction};
+use crate::types::Currency;
 
 /// Marker trait for provider-specific batch/pagination info.
 ///
@@ -61,6 +62,12 @@ pub struct DataBatch<BI: BatchInfo, S> {
 pub struct LoadingOptions<BI: BatchInfo> {
     pub batch_info: BI,
     pub end_timestamp: DateTime<Utc>,
+    /// The currency the caller settles the consent in, when the request
+    /// named one (RFC-0017). A request constant like `end_timestamp`:
+    /// the same on every page of a sync, forwarded unchanged by every
+    /// stage, read by the one that converts amounts. Not batch state — it
+    /// never changes between pages, so it does not travel in `BatchInfo`.
+    pub settlement_currency: Option<Currency>,
     /// Processing version from the consent. Controls behavioral changes
     /// across the pipeline (e.g. bank identifier hash format).
     pub processing_version: ProcessingVersion,

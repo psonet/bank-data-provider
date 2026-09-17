@@ -27,8 +27,16 @@ Pull and run:
 ```sh
 docker pull ghcr.io/psonet/bank-data-provider:vX.Y.Z-mock-server
 docker run --rm -p 8080:8080 -p 8081:8081 \
-  ghcr.io/psonet/bank-data-provider:vX.Y.Z-mock-server
+  -v ./my.conf:/config/override.conf \
+  ghcr.io/psonet/bank-data-provider:vX.Y.Z-mock-server \
+  -vv -c /config/override.conf
 ```
+
+A mounted config is **required**: the `fingerprint` section has no defaults
+anywhere, so a container started without one exits at boot naming the missing
+key. That is deliberate — a placeholder endpoint would start cleanly and
+fingerprint nothing. See the comment at the top of `docker/docker.conf` for the
+shape of the section.
 
 ## Docker Compose
 
@@ -52,8 +60,12 @@ Each image ships with a built-in docker config at `/etc/server/docker.conf`
 (source: `docker/docker.conf`). The ENTRYPOINT loads it automatically:
 
 ```
-ENTRYPOINT ["/usr/local/bin/server", "-vv", "-c", "/etc/server/docker.conf"]
+ENTRYPOINT ["/entrypoint.sh", "-vv", "-c", "/etc/server/docker.conf"]
 ```
+
+`--config` may be repeated and the files are layered in the order given, so a
+caller's `-c` **adds** to this one rather than replacing it: the image's config
+loads first and the override on top, key by key.
 
 This overlay changes three things from the embedded developer defaults:
 
@@ -69,8 +81,9 @@ config (see below).
 
 ## Custom configuration
 
-Override the docker defaults by mounting your own HOCON file and passing
-it as the argument list (replaces the default ENTRYPOINT args):
+Override the docker defaults by mounting your own HOCON file and naming it
+with another `-c`. It is layered on top of `/etc/server/docker.conf`, so it
+needs to carry only the keys that differ:
 
 ```sh
 docker run --rm \
@@ -80,12 +93,30 @@ docker run --rm \
   -vv -c /config/override.conf
 ```
 
+## TEE and commitment settings
+
+The embedded defaults are development settings: the all-zero sealing key
+(allowed only for the mock), no registration, and the embedded
+development KZG SRS. A production override sets `tee.sealing_key` (or
+`tee.platform = "snp"`), `tee.deployment_registration_file`, and
+`commitment.srs` pinned to the Ethereum KZG ceremony file; every
+store value is sealed by default (`tee.store_envelope`: the deployment key
+for consents, a daily key kept 60 days for snapshots and tree states),
+consents that can no longer produce data are deleted by the
+retention janitor (`consent.retention`), and the instance heartbeat and
+per-account sync lease run with their defaults. Every key
+is documented in the [TEE Operations Guide](tee-operations.md) and its
+appendix.
+
 ## Store persistence
 
 The embedded config uses the SQL (Postgres) backend. All durable state
-(consents, snapshots, commitment tree) lives in Postgres — the image
-itself is stateless and carries no writable volume. Ephemeral testing can
-override to `type = "inmemory"` in a custom config.
+(consents, snapshots, commitment tree, sync heads, instance heartbeats)
+lives in Postgres — the image itself is stateless and carries no writable
+volume. Consent records are ciphertext (RFC-0010); every table carries a
+`version` column used for compare-and-swap (RFC-0012). Ephemeral testing
+can override to
+`type = "inmemory"` in a custom config.
 
 See [RFC-0007](rfc/0007-remove-rocksdb-backend.md) for the removal
 history of the RocksDB backend (replaced by SQL).
@@ -100,10 +131,18 @@ history of the RocksDB backend (replaced by SQL).
 | Docker config | `/etc/server/docker.conf` (baked in from `docker/docker.conf`) |
 | CA certificates | `/etc/ssl/certs/ca-certificates.crt` (copied from an Alpine staging stage) |
 | Process user | UID 65534 (`nobody`) |
-| Entrypoint | `/usr/local/bin/server -vv -c /etc/server/docker.conf` |
+| Entrypoint | `/entrypoint.sh -vv -c /etc/server/docker.conf` |
 
-The images contain only the server binary, the embedded docker config, and
-a CA bundle for TLS. No shell, no package manager, no OS userland.
+The images contain the server binary, the embedded docker config, a CA bundle
+for TLS, and a static busybox with `docker/entrypoint.sh`. No package manager
+and no OS userland; busybox is there for one job.
+
+`/entrypoint.sh` creates `/dev/sev-guest` when the SEV-SNP guest driver is
+present and hands over to the server with `exec`, so the server is still PID 1
+and still receives the arguments verbatim. Creating the node needs **uid 0 and
+`CAP_MKNOD` together** — the capability alone is not enough for a non-root
+process. Everywhere else the entrypoint does nothing, and a deployment that
+does not use `tee.platform = "snp"` keeps the non-root default.
 
 ## Build architecture
 

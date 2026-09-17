@@ -11,17 +11,27 @@ bdp-core.workspace = true
 # Cryptography — finite fields
 ark-ff.workspace = true
 
-# Cryptography — hashing
+# Cryptography — hashing and cursor tags
 sha2.workspace = true
+hmac.workspace = true
 
 # Async runtime
 tokio.workspace = true
+
+# HTTP — upstream CA pinning for the provider clients. `rustls` matches the
+# TLS backend the providers already enable; no other feature is used here.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 # Date/time
 chrono.workspace = true
 
 # Serialization
 hex.workspace = true
+# Compact binary encoding for the shared sync cursor
+b58 = "0.1.2"
+
+# Error handling
+thiserror.workspace = true
 
 # Observability
 tracing.workspace = true

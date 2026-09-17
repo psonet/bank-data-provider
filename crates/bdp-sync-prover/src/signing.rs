@@ -21,6 +21,13 @@
 //! ```
 //!
 //! Length-prefixing the proofs prevents ambiguity when proof sizes vary.
+//!
+//! This is the *change payload*. What the enclave actually signs is the
+//! session-bound frame of RFC-0008, built by
+//! [`crate::identity::change_signing_message`]:
+//! `DST ‖ 0x11 ‖ SHA-256(consent_id) ‖ SHA-256(account_id) ‖ payload`.
+
+use chrono::{DateTime, Utc};
 
 use bdp_integration::transaction::TransactionChange;
 use bdp_sync_commitment::CommitmentChange;
@@ -35,6 +42,71 @@ pub struct SignedChange<C> {
     /// Ed25519 signature (64 bytes) over the canonical signing payload.
     pub signature: Vec<u8>,
 }
+
+// ── ProvedChange ─────────────────────────────────────────────────────────
+
+/// A pipeline item the prover can sign.
+///
+/// The prover signs the commitment-proved change and nothing else, however many
+/// stages have wrapped it since the commitment stage ran.  A stage that sits
+/// between the two implements this by delegating to its inner change, which is
+/// what keeps the signing payload byte-identical no matter how many such stages
+/// exist: [`signing_payload`] is built from the commitment change alone.
+///
+/// That property is load-bearing.  The payload is a cross-repo contract
+/// (RFC-0004) — every consumer verifying a `SignedChange` rebuilds these exact
+/// bytes from the wire — so inserting a stage must not perturb it.
+pub trait ProvedChange {
+    /// The commitment-proved change this item carries.
+    fn commitment_change(&self) -> &CommitmentChange<TransactionChange>;
+}
+
+impl ProvedChange for CommitmentChange<TransactionChange> {
+    fn commitment_change(&self) -> &Self {
+        self
+    }
+}
+
+/// One record this sync claimed, as a batch seal accounts for it (RFC-0015).
+///
+/// The fingerprint travels with the amount because the seal states both: the
+/// count and the fold range over the *distinct* fingerprints the batch won,
+/// and only the fingerprint can tell two claims of one record apart from two
+/// records. Deduplicating on it is [`tally_claimed`](crate::seal::tally_claimed)'s
+/// job, which is why the record carries it rather than a batch flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    /// The deduplication context the record was claimed under.
+    pub ctx: [u8; 32],
+    /// The claim pool the service recorded it in (the key epoch its
+    /// settlement date selected). A batch is sealed once per pool.
+    pub fs_epoch: u32,
+    /// The record's fingerprint, as the deduplication network knows it.
+    pub fingerprint: [u8; 32],
+    /// ISO 4217 numeric code of the amount.
+    pub currency: u16,
+    /// Whole units of the amount.
+    pub units: u64,
+    /// The amount's fraction, in units of 10^-18.
+    pub atto: u64,
+    /// When the record settled. A record that has not settled is never
+    /// claimed, so this is present on every claim; the batch's earliest is
+    /// what bounds the day a committee may date the batch to (RFC-0015).
+    pub settlement: DateTime<Utc>,
+}
+
+/// What a change contributes to a settled batch (RFC-0015): the record's
+/// fingerprint and amount under the deduplication context it was claimed in,
+/// or `None` when it was not claimed (no fingerprint, a removal, or no
+/// fingerprinting stage at all).
+pub trait ClaimedRecord {
+    /// This change's [`Claim`], if it was claimed.
+    fn claimed(&self) -> Option<Claim> {
+        None
+    }
+}
+
+impl ClaimedRecord for CommitmentChange<TransactionChange> {}
 
 // ── signing_payload ─────────────────────────────────────────────────────
 
@@ -61,11 +133,12 @@ pub fn signing_payload(change: &CommitmentChange<TransactionChange>) -> Vec<u8> 
         .prev_proof
         .as_ref()
         .map_or(&[] as &[u8], |p| &p.proof_data);
-    let prev_len = prev_data.len() as u32;
+    let prev_len = u32::try_from(prev_data.len()).expect("proof data longer than u32::MAX");
     payload.extend_from_slice(&prev_len.to_le_bytes());
     payload.extend_from_slice(prev_data);
 
-    let curr_len = change.curr_proof.proof_data.len() as u32;
+    let curr_len =
+        u32::try_from(change.curr_proof.proof_data.len()).expect("proof data longer than u32::MAX");
     payload.extend_from_slice(&curr_len.to_le_bytes());
     payload.extend_from_slice(&change.curr_proof.proof_data);
 
@@ -113,9 +186,65 @@ mod tests {
             prev_proof: Some(CommitmentProof {
                 proof_data: vec![0xAA; 16],
             }),
+            prev_value: None,
             curr_proof: CommitmentProof {
                 proof_data: vec![0xBB; 16],
             },
+        }
+    }
+
+    /// A stand-in for any stage that wraps a proved change on its way to the
+    /// prover — the fingerprint stage is the first one.
+    struct Wrapper(CommitmentChange<TransactionChange>);
+
+    impl ProvedChange for Wrapper {
+        fn commitment_change(&self) -> &CommitmentChange<TransactionChange> {
+            &self.0
+        }
+    }
+    impl ClaimedRecord for Wrapper {}
+
+    /// The payload is a cross-repo contract (RFC-0004): consumers rebuild these
+    /// exact bytes from the wire to verify a signature.  Pinned here so that
+    /// changing the layout has to be a deliberate act with a matching change on
+    /// the verifying side, not a side effect of touching this crate.
+    #[test]
+    fn the_payload_layout_is_pinned() {
+        let change = CommitmentChange {
+            change: TransactionChange::Removed {
+                id: "tx-001".to_string(),
+                id_hash: [0x11; 32],
+            },
+            prev_proof: Some(CommitmentProof {
+                proof_data: vec![0xAA; 16],
+            }),
+            prev_value: None,
+            curr_proof: CommitmentProof {
+                proof_data: vec![0xBB; 16],
+            },
+        };
+
+        let mut expected = Vec::new();
+        expected.push(3u8); // REMOVED
+        expected.extend_from_slice(&[0x11; 32]); // id_hash
+        expected.extend_from_slice(&[0x00; 32]); // content_hash — zeros for REMOVED
+        expected.extend_from_slice(&16u32.to_le_bytes());
+        expected.extend_from_slice(&[0xAA; 16]);
+        expected.extend_from_slice(&16u32.to_le_bytes());
+        expected.extend_from_slice(&[0xBB; 16]);
+
+        assert_eq!(signing_payload(&change), expected);
+    }
+
+    /// The reason [`ProvedChange`] exists: a stage between the commitment stage
+    /// and the prover must not be able to move a signature.
+    #[test]
+    fn wrapping_a_change_leaves_the_payload_untouched() {
+        for change_type in [1u8, 2, 3] {
+            let change = make_proved_change(change_type);
+            let bare = signing_payload(&change);
+            let wrapped = signing_payload(Wrapper(change).commitment_change());
+            assert_eq!(bare, wrapped, "change type {change_type}");
         }
     }
 
@@ -171,7 +300,6 @@ mod tests {
     #[test]
     fn test_signing_payload_removed_uses_precomputed_id_hash() {
         use bdp_integration::transaction::{Transaction, TransactionStatus};
-        use bdp_integration::types::{Currency, Money};
         use bdp_sync_commitment::CommitmentProof;
 
         let tx_id = "removed-tx-456";
@@ -188,6 +316,7 @@ mod tests {
             prev_proof: Some(CommitmentProof {
                 proof_data: vec![0x01; 8],
             }),
+            prev_value: None,
             curr_proof: CommitmentProof {
                 proof_data: vec![0x02; 8],
             },
@@ -257,6 +386,7 @@ mod tests {
         let added_proved = CommitmentChange {
             change: TransactionChange::Added(tx),
             prev_proof: None,
+            prev_value: None,
             curr_proof: CommitmentProof {
                 proof_data: vec![0x03; 8],
             },

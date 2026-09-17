@@ -26,8 +26,8 @@ use bdp_core::integration::{
 use bdp_metrics::{Metrics, ProviderOpLabel};
 
 use crate::client::{TellerClient, TellerError, TransactionQuery};
-use crate::cursor::CursorState;
 use crate::{map_account, map_transaction, TellerBatchInfo, PAGE_LIMIT};
+use bdp_sync_adapter::cursor::TellerCursor as CursorState;
 
 // ── Provider data & institution mapping ──────────────────────────────────────
 
@@ -412,16 +412,12 @@ impl TransactionIntegration for TellerIntegration {
         consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<DataBatch<TellerBatchInfo, Self::Summary>, DomainError> {
-        // WithBankIdentifierScheme consents carry a scheme-prefixed bank
-        // identifier; Legacy uses none.
-        let bank_identifier = match options.processing_version {
-            ProcessingVersion::Legacy => String::new(),
-            ProcessingVersion::WithBankIdentifierScheme => options
-                .bank_identifier
-                .as_ref()
-                .map(|bi| bi.to_wire_string())
-                .unwrap_or_default(),
-        };
+        // Consents carry a scheme-prefixed bank identifier.
+        let bank_identifier = options
+            .bank_identifier
+            .as_ref()
+            .map(|bi| bi.to_wire_string())
+            .unwrap_or_default();
 
         let TellerBatchInfo {
             current_cursor,
@@ -705,7 +701,8 @@ mod tests {
         LoadingOptions {
             batch_info: TellerBatchInfo::try_from_after(After::StartDate(start)).unwrap(),
             end_timestamp: end,
-            processing_version: ProcessingVersion::Legacy,
+            settlement_currency: None,
+            processing_version: ProcessingVersion::current(),
             bank_identifier: None,
         }
     }
@@ -1088,7 +1085,8 @@ mod tests {
         let opts = LoadingOptions {
             batch_info: TellerBatchInfo::try_from_after(After::Cursor(foreign)).unwrap(),
             end_timestamp: Utc::now(),
-            processing_version: ProcessingVersion::Legacy,
+            settlement_currency: None,
+            processing_version: ProcessingVersion::current(),
             bank_identifier: None,
         };
         let err = integ

@@ -20,6 +20,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ark_ff::{BigInteger, PrimeField};
+use rayon::prelude::*;
 use tracing::{info, warn};
 
 use bdp_metrics::Metrics;
@@ -33,6 +35,24 @@ use bdp_core::integration::transaction::{After, Cursor, TransactionChange, NO_CU
 use bdp_core::integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
 };
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use rand_core::{OsRng, RngCore};
+
+use crate::store::{HeadHandle, SyncHead, SyncHeadStore};
+
+/// `commitment.sync_lease_secs` as a duration, refusing zero: a zero lease
+/// is already expired when taken and disables the per-account
+/// serialization of syncs (RFC-0012) without anyone noticing (AR-2).
+pub fn lease_from_secs(secs: u32) -> Duration {
+    assert!(
+        secs > 0,
+        "commitment.sync_lease_secs must be at least 1 (RFC-0012: a zero lease serializes nothing)"
+    );
+    Duration::from_secs(u64::from(secs))
+}
 
 // ── CommitmentBatchInfo ─────────────────────────────────────────────────
 
@@ -44,6 +64,8 @@ use bdp_core::integration::{
 ///   correct previous tree state from the store.
 /// - `tree`: the commitment tree, loaded lazily on the first page
 /// - `prev_commitment_root`: the root before any changes were applied
+/// - `pending`: the inner pages' changes, held back until the last page so
+///   every proof can be made against the two roots the wire carries
 ///
 /// Pages are processed sequentially — each `load_changes` call receives
 /// this struct via `options.batch_info` and returns it via
@@ -59,6 +81,12 @@ pub struct CommitmentBatchInfo<BI: BatchInfo, T: SyncCommitment> {
     pub tree: Option<T>,
     /// Commitment root before any changes were applied.
     pub prev_commitment_root: Option<T::Commitment>,
+    /// Changes received from the inner pages so far, not yet applied. The
+    /// tree stays at its previous state until the last page (see
+    /// [`TransactionSyncCommitment`]).
+    pub pending: Vec<TransactionChange>,
+    /// The account's lease, taken on the first page (RFC-0012).
+    pub head: Option<HeadHandle>,
 }
 
 impl<BI: BatchInfo, T: SyncCommitment> fmt::Debug for CommitmentBatchInfo<BI, T> {
@@ -66,6 +94,7 @@ impl<BI: BatchInfo, T: SyncCommitment> fmt::Debug for CommitmentBatchInfo<BI, T>
         f.debug_struct("CommitmentBatchInfo")
             .field("inner", &self.inner)
             .field("has_tree", &self.tree.is_some())
+            .field("pending", &self.pending.len())
             .finish_non_exhaustive()
     }
 }
@@ -85,6 +114,8 @@ impl<BI: BatchInfo, T: SyncCommitment + SyncCommitmentState> BatchInfo
             incoming_cursor,
             tree: None,
             prev_commitment_root: None,
+            pending: Vec::new(),
+            head: None,
         })
     }
 }
@@ -104,30 +135,274 @@ impl<BI: BatchInfo, T: SyncCommitment + SyncCommitmentState> BatchInfo
 /// On the final batch, the updated state is persisted under the outgoing
 /// cursor and a [`BatchCommitment`] summary is returned as the `Summary`
 /// type.
-pub struct TransactionSyncCommitment<B, SS, T: SyncCommitment + SyncCommitmentState> {
+///
+/// # Proofs are against the batch roots
+///
+/// The wire carries two roots per sync, `prev_commitment_root` and
+/// `commitment_root`, and a verifier checks every `prev_proof` against the
+/// first and every `curr_proof` against the second (RFC-0003 "streaming
+/// verification"). A proof made against an intermediate state, after some
+/// but not all of the sync's mutations, opens neither. So the inner pages
+/// are held back (`pending`) and, on the last page, proved in three passes:
+/// pre-mutation proofs against the previous tree, all mutations, then
+/// post-mutation proofs against the final tree. Pages before the last one
+/// therefore return no changes.
+pub struct TransactionSyncCommitment<B, SS, T: SyncCommitment + SyncCommitmentState, HS> {
     inner: Arc<B>,
     sync_state_store: Arc<SS>,
+    head_store: Arc<HS>,
+    lease: Duration,
+    /// Highest `sequence` this process advanced each account to: a head
+    /// read back below it means the store went backwards (RFC-0012).
+    seen: Mutex<HashMap<(String, String), u64>>,
     metrics: Arc<Metrics>,
     _tree: std::marker::PhantomData<T>,
 }
 
-impl<B, SS, T: SyncCommitment + SyncCommitmentState> TransactionSyncCommitment<B, SS, T> {
-    /// Create a new commitment enrichment stage wrapping the given pipeline
-    /// and sync state store.
-    pub fn new(inner: Arc<B>, sync_state_store: Arc<SS>, metrics: Arc<Metrics>) -> Self {
+impl<B, SS, T: SyncCommitment + SyncCommitmentState, HS> TransactionSyncCommitment<B, SS, T, HS> {
+    /// Create a new commitment enrichment stage wrapping the given pipeline,
+    /// sync state store and sync head store. `lease` is how long a crashed
+    /// sync keeps other syncs of its account waiting.
+    pub fn new(
+        inner: Arc<B>,
+        sync_state_store: Arc<SS>,
+        head_store: Arc<HS>,
+        lease: Duration,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             inner,
             sync_state_store,
+            head_store,
+            lease,
+            seen: Mutex::new(HashMap::new()),
             metrics,
             _tree: std::marker::PhantomData,
         }
     }
 }
 
-impl<B, SS, T> TransactionSyncIntegration for TransactionSyncCommitment<B, SS, T>
+impl<B, SS, T: SyncCommitment + SyncCommitmentState, HS> TransactionSyncCommitment<B, SS, T, HS> {
+    /// The wrapped stage.
+    pub fn inner_ref(&self) -> &B {
+        &self.inner
+    }
+}
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+impl<B, SS, T, HS> TransactionSyncCommitment<B, SS, T, HS>
+where
+    T: SyncCommitment + SyncCommitmentState,
+    HS: SyncHeadStore,
+{
+    /// Take the account's lease and check the store has not gone backwards.
+    async fn acquire_head(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+    ) -> Result<HeadHandle, DomainError> {
+        let mut holder = [0u8; 16];
+        OsRng.fill_bytes(&mut holder);
+        let lease_secs = i64::try_from(self.lease.as_secs()).unwrap_or(i64::MAX);
+        let handle = self
+            .head_store
+            .acquire(consent_id, account_id, holder, unix_now(), lease_secs)
+            .await?;
+
+        let key = (consent_id.to_string(), account_id.to_string());
+        let seen = self.seen.lock().expect("lock poisoned").get(&key).copied();
+        if let Some(seen) = seen {
+            if handle.head.sequence < seen {
+                warn!(
+                    consent_id,
+                    account_id,
+                    seen,
+                    stored = handle.head.sequence,
+                    "sync head regressed beneath this enclave's mark: refusing to extend it",
+                );
+                let _ = self
+                    .head_store
+                    .release(consent_id, account_id, &handle)
+                    .await;
+                return Err(DomainError::StateRegressed {
+                    consent_id: consent_id.to_string(),
+                    account_id: account_id.to_string(),
+                    expected: seen,
+                    actual: handle.head.sequence,
+                });
+            }
+        }
+        Ok(handle)
+    }
+
+    fn mark_seen(&self, consent_id: &str, account_id: &str, sequence: u64) {
+        let mut seen = self.seen.lock().expect("lock poisoned");
+        let entry = seen
+            .entry((consent_id.to_string(), account_id.to_string()))
+            .or_insert(0);
+        *entry = (*entry).max(sequence);
+    }
+}
+
+/// Collapse a sync's changes to one per key, last write wins.
+///
+/// A provider that paginates with overlap (or edits a record mid-sync)
+/// reports the same transaction on two pages; the adapter diffs each page
+/// against the *previous* snapshot only, so both pages yield a change for
+/// that key. Proving both would give the first change a `content_hash` its
+/// `curr_proof` cannot open (the proof is taken after the last write). So:
+/// keep the last change per key; an `Added` followed by a `Modified` stays
+/// an `Added` carrying the later record (the committed tree still lacks
+/// the key); an `Added` followed by a `Removed` cancels out; a `Removed` or
+/// `Modified` followed by an `Added` becomes a `Modified` (the key *is* in
+/// the committed tree, and an `Added` would take a membership `prev_proof`
+/// that the validator checks as an absence proof).
+///
+/// The adapter cannot produce those last two sequences today — `diff_page`
+/// reports `Added` only for keys absent from the previous snapshot, and
+/// `Removed` changes are appended after every page — so the mapping is
+/// defensive: it keeps the table total over what the enum allows rather
+/// than over what one producer emits.
+pub fn coalesce_changes<F: PrimeField>(changes: Vec<TransactionChange>) -> Vec<TransactionChange>
+where
+    TransactionChange: CommitmentSupport<F>,
+{
+    let mut slots: HashMap<[u8; 32], usize> = HashMap::with_capacity(changes.len());
+    let mut kept: Vec<Option<TransactionChange>> = Vec::with_capacity(changes.len());
+    let mut merged = 0usize;
+    for change in changes {
+        let key = <TransactionChange as CommitmentSupport<F>>::key(&change);
+        match slots.get(&key) {
+            None => {
+                slots.insert(key, kept.len());
+                kept.push(Some(change));
+            }
+            Some(&slot) => {
+                merged += 1;
+                let earlier = kept[slot].take();
+                kept[slot] = match (earlier, change) {
+                    (Some(TransactionChange::Added(_)), TransactionChange::Modified(tx)) => {
+                        Some(TransactionChange::Added(tx))
+                    }
+                    (Some(TransactionChange::Added(_)), TransactionChange::Removed { .. }) => None,
+                    (
+                        Some(TransactionChange::Removed { .. } | TransactionChange::Modified(_)),
+                        TransactionChange::Added(tx),
+                    ) => Some(TransactionChange::Modified(tx)),
+                    (_, later) => Some(later),
+                };
+            }
+        }
+    }
+    if merged > 0 {
+        warn!(
+            merged,
+            "Transactions reported more than once in one sync; keeping the last report of each"
+        );
+    }
+    kept.into_iter().flatten().collect()
+}
+
+/// Prove a whole sync's changes against the tree before and after them.
+///
+/// Pass 1 drops `Modified` / `Removed` changes for keys the committed tree
+/// does not hold (the guard) and takes each remaining key's pre-mutation
+/// proof against the previous root (membership, or absence for `Added`);
+/// pass 2 applies every mutation; pass 3 takes each key's post-mutation
+/// proof against the final root.
+fn prove_batch<T>(
+    tree: &mut T,
+    changes: Vec<TransactionChange>,
+) -> Result<Vec<CommitmentChange<TransactionChange>>, DomainError>
+where
+    T: SyncCommitment,
+    TransactionChange: CommitmentSupport<T::F>,
+{
+    // Each change with the value the tree holds for its key before the
+    // batch: a Modified / Removed change for a key the tree does not hold
+    // is dropped (the guard); for the rest that value is what the
+    // previous proof opens to, and it goes on the wire as `prev_value`.
+    let changes: Vec<(TransactionChange, Option<T::F>)> = coalesce_changes::<T::F>(changes)
+        .into_iter()
+        .filter_map(|change| {
+            let previous = tree.get(&change.key());
+            if previous.is_none()
+                && matches!(
+                    change,
+                    TransactionChange::Modified(_) | TransactionChange::Removed { .. }
+                )
+            {
+                warn!(
+                    key = %hex::encode(change.key()),
+                    change_type = match change {
+                        TransactionChange::Modified(_) => "Modified",
+                        TransactionChange::Removed { .. } => "Removed",
+                        _ => unreachable!(),
+                    },
+                    "Change for uncommitted transaction, skipping",
+                );
+                return None;
+            }
+            Some((change, previous))
+        })
+        .collect();
+
+    // Every proof of a batch is against one fixed tree, so they run in
+    // parallel: the whole batch is proved under the previous root first
+    // (membership of the old value or, for an ADDED change, absence —
+    // RFC-0011), then inserted, then proved under the new root.
+    let prove_all = |tree: &T| -> Result<Vec<_>, DomainError> {
+        changes
+            .par_iter()
+            .map(|(change, _)| {
+                tree.prove(change.key())
+                    .map_err(|e| DomainError::CommitmentError {
+                        message: e.to_string(),
+                    })
+            })
+            .collect()
+    };
+    let prev_proofs = prove_all(tree)?;
+    for (change, _) in &changes {
+        tree.insert_element(change);
+    }
+    let curr_proofs = prove_all(tree)?;
+
+    Ok(changes
+        .into_iter()
+        .zip(prev_proofs)
+        .zip(curr_proofs)
+        .map(|(((change, previous), prev_proof), curr_proof)| {
+            // An Added change's previous proof is an absence proof; the
+            // value is only meaningful where the key was held.
+            let prev_value = match change {
+                TransactionChange::Added(_) => None,
+                _ => previous.map(|f| f.into_bigint().to_bytes_le()),
+            };
+            CommitmentChange {
+                change,
+                prev_proof: Some(prev_proof),
+                prev_value,
+                curr_proof,
+            }
+        })
+        .collect())
+}
+
+impl<B, SS, T, HS> TransactionSyncIntegration for TransactionSyncCommitment<B, SS, T, HS>
 where
     B: TransactionSyncIntegration<Change = TransactionChange, Summary = Cursor> + 'static,
     SS: SyncCommitmentStore<T::State> + 'static,
+    HS: SyncHeadStore + 'static,
     T: SyncCommitment + SyncCommitmentState + 'static,
     TransactionChange: CommitmentSupport<T::F>,
 {
@@ -140,10 +415,59 @@ where
         consent_id: &str,
         account_id: &str,
         consent_token: &str,
-        options: LoadingOptions<Self::BatchInfo>,
+        mut options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        // RFC-0012: the account's lease comes before any state is read, so
+        // no two syncs of one account overlap across the deployment.
+        if options.batch_info.head.is_none() {
+            options.batch_info.head = Some(self.acquire_head(consent_id, account_id).await?);
+        }
+        let handle = options.batch_info.head.clone().expect("lease taken above");
+        match self
+            .load_changes_leased(consent_id, account_id, consent_token, options)
+            .await
+        {
+            Ok(batch) => Ok(batch),
+            Err(e) => {
+                // The sync failed: give the account back.
+                if let Err(release_err) = self
+                    .head_store
+                    .release(consent_id, account_id, &handle)
+                    .await
+                {
+                    warn!(consent_id, account_id, error = %release_err, "could not release the sync lease");
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<B, SS, T, HS> TransactionSyncCommitment<B, SS, T, HS>
+where
+    B: TransactionSyncIntegration<Change = TransactionChange, Summary = Cursor> + 'static,
+    SS: SyncCommitmentStore<T::State> + 'static,
+    HS: SyncHeadStore + 'static,
+    T: SyncCommitment + SyncCommitmentState + 'static,
+    TransactionChange: CommitmentSupport<T::F>,
+{
+    async fn load_changes_leased(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: LoadingOptions<CommitmentBatchInfo<B::BatchInfo, T>>,
+    ) -> Result<
+        ChangeBatch<
+            CommitmentChange<TransactionChange>,
+            CommitmentBatchInfo<B::BatchInfo, T>,
+            BatchCommitment<T::Commitment>,
+        >,
+        DomainError,
+    > {
         let start = Instant::now();
         let end_timestamp = options.end_timestamp;
+        let settlement_currency = options.settlement_currency;
         let processing_version = options.processing_version;
         let bank_identifier = options.bank_identifier;
         let mut commitment_info = options.batch_info;
@@ -190,92 +514,61 @@ where
                 LoadingOptions {
                     batch_info: commitment_info.inner,
                     end_timestamp,
+                    settlement_currency,
                     processing_version,
                     bank_identifier,
                 },
             )
             .await?;
 
-        // Enrich each change with commitment proofs.
         let tree = commitment_info
             .tree
             .as_mut()
             .expect("tree must exist after lazy init");
 
-        let proof_start = Instant::now();
-        let change_count = inner_batch.changes.len();
-
-        let proved_changes: Result<Vec<CommitmentChange<TransactionChange>>, DomainError> =
-            inner_batch
-                .changes
-                .into_iter()
-                .map(|change| {
-                    let tree_key = change.key();
-
-                    // Guard: skip Modified/Removed for transactions never committed
-                    if matches!(
-                        &change,
-                        TransactionChange::Modified(_) | TransactionChange::Removed { .. }
-                    ) {
-                        if tree.prove(tree_key).is_err() {
-                            warn!(
-                                key = %hex::encode(tree_key),
-                                change_type = match &change {
-                                    TransactionChange::Modified(_) => "Modified",
-                                    TransactionChange::Removed { .. } => "Removed",
-                                    _ => unreachable!(),
-                                },
-                                "Change for uncommitted transaction, skipping",
-                            );
-                            return Ok(None);
-                        }
-                    }
-
-                    // Pre-mutation proof — may be None when the key does
-                    // not yet exist in the tree (e.g. Added on initial sync).
-                    let prev_proof = tree.prove(tree_key).ok();
-
-                    // Apply mutation
-                    tree.insert_element(&change);
-
-                    // Post-mutation proof — must succeed because the key
-                    // was just inserted.
-                    let curr_proof =
-                        tree.prove(tree_key)
-                            .map_err(|e| DomainError::CommitmentError {
-                                message: e.to_string(),
-                            })?;
-
-                    Ok(Some(CommitmentChange {
-                        change,
-                        prev_proof,
-                        curr_proof,
-                    }))
-                })
-                .filter_map(|r| r.transpose())
-                .collect();
-
-        let proof_elapsed = proof_start.elapsed();
-        info!(
-            consent_id,
-            account_id,
-            change_count,
-            proof_ms = proof_elapsed.as_millis(),
-            per_change_ms = if change_count > 0 {
-                proof_elapsed.as_millis() / change_count as u128
-            } else {
-                0
-            },
-            "Commitment proofs generated",
-        );
-
-        let proved_changes = proved_changes?;
+        // Hold the page back: proofs are made once the whole sync is known
+        // (see the type-level docs).
+        commitment_info.pending.extend(inner_batch.changes);
+        let proved_changes = match &inner_batch.state {
+            BatchLoadingState::HasMore(_) => Vec::new(),
+            BatchLoadingState::Finished(_) => {
+                let proof_start = Instant::now();
+                let pending = std::mem::take(&mut commitment_info.pending);
+                let change_count = pending.len();
+                let proved = prove_batch(tree, pending)?;
+                let proof_elapsed = proof_start.elapsed();
+                info!(
+                    consent_id,
+                    account_id,
+                    change_count,
+                    proved_count = proved.len(),
+                    proof_ms = proof_elapsed.as_millis(),
+                    per_change_ms = if change_count > 0 {
+                        proof_elapsed.as_millis() / change_count as u128
+                    } else {
+                        0
+                    },
+                    "Commitment proofs generated",
+                );
+                proved
+            }
+        };
 
         // Record batch metric
         self.metrics.commitment_batches_total.inc();
 
         match inner_batch.state {
             BatchLoadingState::HasMore(next_inner_bi) => {
+                // RFC-0012: keep the lease alive for the next page. A sync
+                // longer than the lease must not become eligible for
+                // takeover while it is still streaming; and if it already
+                // was taken over, stop here rather than after the last page.
+                if let Some(handle) = commitment_info.head.as_mut() {
+                    let lease_secs = i64::try_from(self.lease.as_secs()).unwrap_or(i64::MAX);
+                    self.head_store
+                        .renew(consent_id, account_id, handle, unix_now(), lease_secs)
+                        .await?;
+                }
                 // Update tree size gauge
                 #[allow(clippy::cast_possible_wrap)]
                 self.metrics.commitment_tree_size.set(tree.len() as i64);
@@ -292,6 +585,8 @@ where
                         incoming_cursor: commitment_info.incoming_cursor,
                         tree: commitment_info.tree,
                         prev_commitment_root: commitment_info.prev_commitment_root,
+                        pending: commitment_info.pending,
+                        head: commitment_info.head,
                     }),
                 })
             }
@@ -308,11 +603,36 @@ where
                     .store(consent_id, account_id, &cursor, &state)
                     .await?;
 
+                // RFC-0012: advance the account's head under our lease. A
+                // conflict means the lease expired and was taken over, so
+                // this commitment must not be emitted.
+                let handle = commitment_info
+                    .head
+                    .take()
+                    .expect("lease taken on the first page");
+                let sequence = handle.head.sequence + 1;
+                self.head_store
+                    .advance(
+                        consent_id,
+                        account_id,
+                        &handle,
+                        SyncHead {
+                            sequence,
+                            cursor: cursor.clone(),
+                            commitment_root: commitment_root.as_ref().to_vec(),
+                            updated_at: unix_now(),
+                            lease: None,
+                        },
+                    )
+                    .await?;
+                self.mark_seen(consent_id, account_id, sequence);
+
                 info!(
                     consent_id,
                     account_id,
                     transaction_count,
                     next_cursor = %cursor,
+                    sequence,
                     commitment_root = hex::encode(commitment_root.as_ref()),
                     prev_commitment_root = hex::encode(prev_commitment_root.as_ref()),
                     "Commitment state persisted",
@@ -333,6 +653,7 @@ where
                     commitment_root,
                     prev_commitment_root,
                     transaction_count,
+                    sequence,
                 };
 
                 Ok(ChangeBatch {
@@ -341,5 +662,118 @@ where
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_bls12_381::Fr;
+    use bdp_core::integration::transaction::{Transaction, TransactionStatus};
+    use bdp_core::integration::types::{Currency, Money};
+
+    /// AR-2: an invalid `commitment.sync_lease_secs` stops the boot rather
+    /// than silently disabling the per-account serialization of syncs.
+    #[test]
+    #[should_panic(expected = "sync_lease_secs must be at least 1")]
+    fn test_a_zero_sync_lease_is_refused_at_startup() {
+        let _ = lease_from_secs(0);
+    }
+
+    #[test]
+    fn test_a_nonzero_sync_lease_is_the_configured_duration() {
+        assert_eq!(lease_from_secs(1), Duration::from_secs(1));
+        assert_eq!(lease_from_secs(300), Duration::from_secs(300));
+    }
+
+    fn tx(id: &str, content: u8) -> Transaction {
+        let mut t = Transaction::new(
+            id.to_string(),
+            "TESTBIC1".into(),
+            Money {
+                currency: Currency::Euro,
+                base: 0,
+                atto: 0,
+            },
+            None,
+            None,
+            "test".into(),
+            TransactionStatus::TransactionStatusPosted,
+            false,
+            false,
+        );
+        t.content_hash = [content; 32];
+        t
+    }
+
+    fn key_of(change: &TransactionChange) -> [u8; 32] {
+        <TransactionChange as CommitmentSupport<Fr>>::key(change)
+    }
+
+    fn removed(id: &str) -> TransactionChange {
+        TransactionChange::Removed {
+            id: id.to_string(),
+            id_hash: key_of(&TransactionChange::Added(tx(id, 0))),
+        }
+    }
+
+    #[test]
+    fn coalesce_keeps_the_last_report_of_a_key() {
+        let out = coalesce_changes::<Fr>(vec![
+            TransactionChange::Added(tx("a", 1)),
+            TransactionChange::Added(tx("b", 3)),
+            TransactionChange::Added(tx("a", 2)),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert!(
+            matches!(&out[0], TransactionChange::Added(t) if t.id == "a" && t.content_hash == [2; 32])
+        );
+        assert!(matches!(&out[1], TransactionChange::Added(t) if t.id == "b"));
+    }
+
+    #[test]
+    fn coalesce_added_then_modified_stays_added_and_added_then_removed_cancels() {
+        let out = coalesce_changes::<Fr>(vec![
+            TransactionChange::Added(tx("a", 1)),
+            TransactionChange::Modified(tx("a", 2)),
+            TransactionChange::Added(tx("b", 1)),
+            removed("b"),
+            TransactionChange::Modified(tx("c", 1)),
+            removed("c"),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[0], TransactionChange::Added(t) if t.content_hash == [2; 32]));
+        assert!(matches!(&out[1], TransactionChange::Removed { id, .. } if id == "c"));
+    }
+
+    /// A re-creation within one sync must not claim the key was absent from
+    /// the committed tree: the validator would check the membership
+    /// `prev_proof` of an `Added` as an absence proof and reject it. The
+    /// adapter cannot emit these sequences today (see `coalesce_changes`).
+    #[test]
+    fn coalesce_removed_or_modified_then_added_becomes_modified() {
+        let out = coalesce_changes::<Fr>(vec![
+            removed("a"),
+            TransactionChange::Added(tx("a", 2)),
+            TransactionChange::Modified(tx("b", 1)),
+            TransactionChange::Added(tx("b", 2)),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert!(
+            matches!(&out[0], TransactionChange::Modified(t) if t.id == "a" && t.content_hash == [2; 32])
+        );
+        assert!(
+            matches!(&out[1], TransactionChange::Modified(t) if t.id == "b" && t.content_hash == [2; 32])
+        );
+    }
+
+    #[test]
+    fn coalesce_is_the_identity_without_repeats() {
+        let out = coalesce_changes::<Fr>(vec![
+            TransactionChange::Added(tx("a", 1)),
+            TransactionChange::Modified(tx("b", 1)),
+            removed("c"),
+        ]);
+        assert_eq!(out.len(), 3);
     }
 }
