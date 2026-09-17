@@ -371,3 +371,24 @@ async fn main() {
     )
     .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::store_namespaces;
+    use std::time::Duration;
+
+    /// The shared store wiring opens every namespace in `bdp_store::NAMESPACES`
+    /// for every provider, and on the SQL backend only a declared namespace
+    /// has a table — an omission here surfaces as a failed request, not a
+    /// failed start.
+    #[test]
+    fn declares_every_namespace_the_store_wiring_opens() {
+        let declared = store_namespaces(Duration::from_secs(60));
+        for required in bdp_store::NAMESPACES {
+            assert!(
+                declared.iter().any(|c| c.name == required),
+                "namespace {required:?} is opened by the store wiring but not declared here"
+            );
+        }
+    }
+}

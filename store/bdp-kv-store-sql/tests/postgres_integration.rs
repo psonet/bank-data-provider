@@ -49,6 +49,13 @@ async fn test_pg_contract_tests() {
         .await
         .expect("Failed to open SQL store");
 
+    // A namespace nothing declared has no table: refused at the handle, not
+    // at the first query.
+    match store.namespace("t_undeclared") {
+        Ok(_) => panic!("undeclared namespaces are refused"),
+        Err(err) => assert!(err.to_string().contains("t_undeclared"), "{err}"),
+    }
+
     bdp_kv_store::test_utils::test_basic_roundtrip(&store.namespace("t_roundtrip").unwrap()).await;
 
     bdp_kv_store::test_utils::test_get_missing_returns_none(&store.namespace("t_missing").unwrap())

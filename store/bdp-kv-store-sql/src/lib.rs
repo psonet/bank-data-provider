@@ -106,11 +106,24 @@ impl SqlKvStore {
     /// Get a namespace handle by name.
     ///
     /// The namespace must have been declared in the `configs` passed to
-    /// [`open()`]. Returns an error if the name is invalid.
+    /// [`open()`]: that is when its table was created, and a handle to an
+    /// undeclared namespace would fail on its first query, at whatever
+    /// request happened to reach it. Refused here instead, so a provider
+    /// whose declared list disagrees with the store wiring fails at startup
+    /// naming the namespace.
+    ///
+    /// # Errors
+    ///
+    /// An invalid name, or one not declared in `open()`.
     pub fn namespace(&self, name: &str) -> Result<SqlNamespace, KvError> {
         validate_namespace(name)?;
 
-        let ttl_seconds = self.namespace_ttls.get(name).copied().flatten();
+        let Some(ttl_seconds) = self.namespace_ttls.get(name).copied() else {
+            return Err(KvError::Backend(format!(
+                "namespace '{name}' was not declared when the SQL store was opened, so it has \
+                 no table; add it to the provider's namespace list"
+            )));
+        };
 
         Ok(SqlNamespace {
             pool: Arc::clone(&self.pool),
