@@ -8,6 +8,8 @@ license.workspace = true
 # Workspace crates — domain types, commitment tree, and metrics
 bdp-integration.workspace = true
 bdp-metrics.workspace = true
+# `decode_hex0x`, so an identity request's hex fields are read as the CLI reads them
+bdp-misc.workspace = true
 bdp-sync-commitment.workspace = true
 # The byte layouts shared with every verifier (RFC-0008 tags, the wire
 # cursor, the settlement statement, the committee handle and key)

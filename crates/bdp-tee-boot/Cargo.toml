@@ -38,6 +38,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 hocon = { version = "0.9", features = ["serde-support"] }
+# A private directory per test run for the boot documents a test writes
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]

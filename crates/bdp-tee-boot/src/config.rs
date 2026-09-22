@@ -110,10 +110,12 @@ pub struct TeeConfig {
     pub deployment_registration_file: Option<String>,
 
     /// Where the enclave writes its identity request at boot (JSON: platform,
-    /// enclave key, manifest digest, measurement, the attestation document
-    /// and its certificate chain). The operator signs a registration from
-    /// it with `cli attester sign --identity-request`, which verifies the
-    /// document before signing. Absent: the request is only logged.
+    /// enclave key, manifest digest and the canonical manifest bytes,
+    /// measurement, the attestation document and its certificate chain).
+    /// The operator signs a registration from it with `cli attester sign
+    /// --identity-request`, which verifies the document before signing, and
+    /// submits it with `cli attester register`. Absent: the request is only
+    /// logged.
     #[serde(default)]
     pub identity_request_file: Option<String>,
 
