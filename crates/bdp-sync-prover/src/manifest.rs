@@ -37,6 +37,13 @@
 //! which re-implements it from wire fields without depending on this
 //! crate. Evolving the manifest means a new `schema_version`, never an
 //! in-place change (design §9.3).
+//!
+//! The first five fields — `schema_version`, `provider`, `build_profile`,
+//! `effective_base_url`, `provider_environment` — keep this position and
+//! encoding under every schema version (RFC-0008, addendum of
+//! 2026-09-22): the L2 `EnclaveRegistry` reads exactly that prefix out of
+//! the manifest a registration submits and applies its provider policy to
+//! it, whatever the schema says about the rest.
 
 use std::fmt;
 
@@ -379,6 +386,46 @@ mod tests {
         for (i, v) in variants.iter().enumerate() {
             assert_ne!(v.digest(), base.digest(), "variant {i}");
         }
+    }
+
+    /// The frozen prefix (RFC-0008, addendum of 2026-09-22): under
+    /// `MANIFEST_SCHEMA_VERSION` the first five fields sit exactly where
+    /// a reader of the prefix expects them, with the exact encoding —
+    /// `u16le` schema, then four `u32le(len) ‖ bytes` fields. Anyone
+    /// changing this test changes what the on-chain registry parses.
+    #[test]
+    fn test_first_five_fields_keep_their_offsets() {
+        let bytes = sample().canonical_bytes();
+        assert_eq!(&bytes[0..2], &MANIFEST_SCHEMA_VERSION.to_le_bytes());
+        assert_eq!(&bytes[0..2], &[6, 0]);
+        // (offset of the length prefix, field value) for fields 2–5 of the
+        // sample: "teller" ends at 12, "release" at 23,
+        // "https://api.teller.io" at 48, "production" at 62.
+        let expected: [(usize, &str); 4] = [
+            (2, "teller"),
+            (12, "release"),
+            (23, "https://api.teller.io"),
+            (48, "production"),
+        ];
+        for (offset, value) in expected {
+            let len = u32::try_from(value.len()).expect("fits");
+            assert_eq!(
+                &bytes[offset..offset + 4],
+                &len.to_le_bytes(),
+                "{value} length"
+            );
+            assert_eq!(
+                &bytes[offset + 4..offset + 4 + value.len()],
+                value.as_bytes(),
+                "{value} bytes"
+            );
+        }
+        // The frozen prefix ends at 62; schema-specific fields follow.
+        assert_eq!(
+            &bytes[62..66],
+            &3u32.to_le_bytes(),
+            "bank_identifier_scheme length"
+        );
     }
 
     /// Length prefixes stop two manifests from colliding by moving a
