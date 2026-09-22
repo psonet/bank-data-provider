@@ -4,6 +4,8 @@
 use std::net::SocketAddr;
 use std::time::Instant;
 
+use alloy_primitives::{Bytes, FixedBytes};
+use alloy_sol_types::SolCall;
 use clap::{Parser, Subcommand, ValueEnum};
 use pilota::pb::Message as _;
 use pilota::pb::PbMessage as _;
@@ -52,9 +54,13 @@ use bdp_sync_validator::{
     verify_change_signature, verify_commitment_signature, verify_local_attestation,
     verify_registration, verify_settlement_signature, verify_snp_attestation_with_crls,
     AttestationPolicy, ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
-    ProofVerificationError, RegistrationFields, RevocationFacts, SettlementFields, SnpRoots,
-    SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
+    ProofVerificationError, RegistrationFields, RevocationFacts, SettlementFields, SnpProduct,
+    SnpRoots, SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
 };
+
+/// The L2 transaction path shared by every command that sends to the
+/// enclave registry.
+mod l2;
 
 // ── CLI argument definitions ────────────────────────────────────────────────
 
@@ -245,6 +251,160 @@ enum AttesterAction {
         #[arg(long)]
         registration: String,
     },
+    /// Register a deployment on the L2 enclave registry: verifies the
+    /// identity request exactly as `sign` does, checks the registration
+    /// certifies it and was signed by `--key`, and sends
+    /// `register(registration, report, vcek, product, manifest)` from the
+    /// attester's address. SEV-SNP only: the contract verifies the report.
+    Register {
+        #[command(flatten)]
+        l2: L2Args,
+        /// The registration `sign` wrote (hex file).
+        #[arg(long, value_name = "FILE")]
+        registration: String,
+        /// The identity request the enclave wrote at boot (JSON), with its
+        /// runtime manifest bytes.
+        #[arg(long = "identity-request", value_name = "FILE")]
+        identity_request: String,
+        /// The AMD product line the enclave attested on. Read from the
+        /// VCEK's issuer; when given it must agree, and it stands in only
+        /// for an issuer the CLI does not know.
+        #[arg(long, value_name = "LINE", value_parser = parse_product)]
+        product: Option<SnpProduct>,
+        /// AMD CRL(s), PEM or DER, consulted for the SEV-SNP chain (repeatable).
+        #[arg(long = "amd-crl", value_name = "FILE")]
+        amd_crl: Vec<String>,
+    },
+    /// Re-attest a live deployment under a measurement its record already
+    /// certifies: `reattest(enclavePk, report, vcek, product)` raises the
+    /// recorded TCB and records the chip. Verifies the identity request first.
+    Reattest(ReportArgs),
+    /// Certify another launch measurement for a live deployment (a rolling
+    /// upgrade): `addMeasurement(enclavePk, report, vcek, product)` with the
+    /// report of an instance running the new measurement. Verifies the
+    /// identity request first.
+    AddMeasurement(ReportArgs),
+    /// Start retiring a deployment: `retire(enclavePk)`. The record stays
+    /// active for the registry's grace period so consumers can drain it.
+    Retire {
+        #[command(flatten)]
+        l2: L2Args,
+        /// The registered enclave key, hex.
+        #[arg(
+            long = "enclave-pk",
+            value_name = "HEX",
+            required_unless_present = "identity_request"
+        )]
+        enclave_pk: Option<String>,
+        /// Or the identity request naming it (JSON): the key is read
+        /// straight from its `enclave_public_key` field, with no
+        /// attestation check, and echoed before the send.
+        #[arg(
+            long = "identity-request",
+            value_name = "FILE",
+            conflicts_with = "enclave_pk"
+        )]
+        identity_request: Option<String>,
+    },
+}
+
+/// The evidence `reattest` and `add-measurement` prove a record with: an
+/// instance's identity request, the record it belongs to, and the AMD
+/// product line. The two verbs take the same four arguments because the
+/// contract's two calls do.
+#[derive(clap::Args)]
+struct ReportArgs {
+    #[command(flatten)]
+    l2: L2Args,
+    /// The identity request of the instance whose report is submitted (JSON).
+    #[arg(long = "identity-request", value_name = "FILE")]
+    identity_request: String,
+    /// The registered enclave key, hex. Default: the identity request's;
+    /// when given it must be the key the request's report binds.
+    #[arg(long = "enclave-pk", value_name = "HEX")]
+    enclave_pk: Option<String>,
+    /// The AMD product line. Read from the VCEK's issuer; when given it
+    /// must agree, and it stands in only for an unknown issuer.
+    #[arg(long, value_name = "LINE", value_parser = parse_product)]
+    product: Option<SnpProduct>,
+    /// AMD CRL(s), PEM or DER (repeatable).
+    #[arg(long = "amd-crl", value_name = "FILE")]
+    amd_crl: Vec<String>,
+}
+
+/// Where an L2 transaction goes and who sends it.
+#[derive(clap::Args)]
+struct L2Args {
+    /// L2 JSON-RPC endpoint (`http://` or `https://`).
+    #[arg(long, value_name = "URL")]
+    rpc: String,
+    /// Attester seed file from `keygen`: the key that signs the transaction;
+    /// its address is the sender the contract holds to be the attester.
+    #[arg(long)]
+    key: String,
+    /// The EnclaveRegistry proxy address (`0x`-prefixed hex; mixed case is
+    /// checked as an EIP-55 checksum). Defaults to the predeploy address
+    /// the chain publishes; pass it for a chain that holds the contract
+    /// somewhere else. The address must hold code on the node's chain.
+    #[arg(
+        long,
+        value_name = "ADDRESS",
+        default_value_t = pso_chain_abi::addresses::ENCLAVE_REGISTRY.to_checksum(None)
+    )]
+    registry: String,
+    /// The chain id the node must report; the transaction is not signed
+    /// when it reports another. Required: the registry is a predeploy and
+    /// holds code on every sibling chain, so nothing else distinguishes
+    /// the chain an operator means from the one `--rpc` happens to reach.
+    #[arg(long = "chain-id", value_name = "ID")]
+    chain_id: u64,
+    /// Print the calldata and the transaction fields; send nothing.
+    #[arg(long = "dry-run")]
+    dry_run: bool,
+    /// How long to wait for a sent transaction to be MINED before failing
+    /// loudly. Not a resend: on expiry the transaction may still land, so
+    /// the command reports its hash and refuses to guess. It exits 3 for
+    /// that outcome, and for any other that leaves the node possibly
+    /// holding the transaction; 1 is a refusal that put nothing on chain.
+    #[arg(long = "tx-timeout", value_name = "SECS", default_value_t = 120)]
+    tx_timeout: u64,
+}
+
+impl L2Args {
+    const fn tx_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.tx_timeout)
+    }
+
+    /// `--registry` as an address. Read first in every command that sends,
+    /// so a misspelt address exits before any evidence is verified (AR-2).
+    fn registry_address(&self) -> l2::Address {
+        parse_address(&self.registry).unwrap_or_else(|e| {
+            eprintln!("--registry: {e}");
+            std::process::exit(2);
+        })
+    }
+}
+
+/// `--product`, spelt as AMD names the line and matched without regard to
+/// case. A parser rather than a `ValueEnum` because the type is the one
+/// `SnpProduct::from_vek` reads out of the VCEK issuer, so the flag and
+/// the certificate are compared without a conversion between them.
+fn parse_product(line: &str) -> Result<SnpProduct, String> {
+    match line.to_ascii_lowercase().as_str() {
+        "milan" => Ok(SnpProduct::Milan),
+        "genoa" => Ok(SnpProduct::Genoa),
+        "turin" => Ok(SnpProduct::Turin),
+        _ => Err("expected milan, genoa or turin".to_string()),
+    }
+}
+
+/// The enclave registry's product code: 1 Milan, 2 Genoa, 3 Turin.
+const fn product_code(line: SnpProduct) -> u8 {
+    match line {
+        SnpProduct::Milan => 1,
+        SnpProduct::Genoa => 2,
+        SnpProduct::Turin => 3,
+    }
 }
 
 #[derive(Subcommand)]
@@ -815,7 +975,7 @@ async fn main() {
         Command::Consent { action } => handle_consent(cli.addr, action).await,
         Command::Account { action } => handle_account(cli.addr, action).await,
         Command::Transaction { action } => handle_transaction(cli.addr, action).await,
-        Command::Attester { action } => handle_attester(action),
+        Command::Attester { action } => handle_attester(action).await,
         Command::Tee { action } => handle_tee(action),
         Command::Release { action } => handle_release(action),
     }
@@ -978,8 +1138,391 @@ fn decode_hex32(what: &str, text: &str) -> [u8; 32] {
     })
 }
 
-fn handle_attester(action: AttesterAction) {
+/// What the attester's verification read out of an identity request's
+/// attestation document — the values a registration or an L2 transaction
+/// is built from, never the file's own copies.
+struct VerifiedIdentity {
+    enclave_pk: [u8; 32],
+    rm_digest: [u8; 32],
+    /// The raw attestation document.
+    report: Vec<u8>,
+    /// DER, leaf first (SNP only).
+    cert_chain: Vec<Vec<u8>>,
+    measurement: Vec<u8>,
+    platform_tcb: Vec<bdp_sync_prover::attestation::TcbComponent>,
+}
+
+fn load_attester_key(path: &str) -> bdp_sync_prover::AttesterKey {
+    bdp_sync_prover::AttesterKey::from_seed_file(path).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    })
+}
+
+fn load_identity_request(path: &str) -> bdp_sync_prover::IdentityRequest {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("cannot read {path}: {e}");
+        std::process::exit(1);
+    });
+    bdp_sync_prover::IdentityRequest::from_json(&text).unwrap_or_else(|e| {
+        eprintln!("{path}: {e}");
+        std::process::exit(2);
+    })
+}
+
+/// Verify the attestation document of an identity request and read the
+/// facts out of it.
+///
+/// What is certified or submitted is what the verified document says, not
+/// what the file claims: a host cannot obtain a certification for an
+/// enclave key no measured enclave produced. On SEV-SNP: the chain to
+/// AMD's roots, the report signature, the identity binding of
+/// `enclave_pk ‖ rm_digest`, debug and migration off, and the CRL when
+/// passed. A local-profile document is self-signed and only accepted with
+/// `allow_local`.
+fn verify_identity_request(
+    path: &str,
+    request: &bdp_sync_prover::IdentityRequest,
+    amd_crl: &[String],
+    allow_local: bool,
+) -> VerifiedIdentity {
     use bdp_sync_prover::attestation::TcbComponent;
+
+    let enclave_pk = decode_hex32(
+        "identity request enclave_public_key",
+        &request.enclave_public_key,
+    );
+    let rm_digest = decode_hex32("identity request rm_digest", &request.rm_digest);
+    let report = hex::decode(&request.report).unwrap_or_else(|e| {
+        eprintln!("identity request report: invalid hex: {e}");
+        std::process::exit(2);
+    });
+    let cert_chain: Vec<Vec<u8>> = request
+        .cert_chain
+        .iter()
+        .map(|c| {
+            hex::decode(c).unwrap_or_else(|e| {
+                eprintln!("identity request cert_chain: invalid hex: {e}");
+                std::process::exit(2);
+            })
+        })
+        .collect();
+
+    let (measurement, platform_tcb): (Vec<u8>, Vec<TcbComponent>) = match request.platform.as_str()
+    {
+        "local" => {
+            if !allow_local {
+                eprintln!(
+                    "{path}: a local-profile (software) enclave; its document is self-signed and \
+                     certifies configuration, not hardware. Pass --allow-local to sign it for \
+                     development."
+                );
+                std::process::exit(1);
+            }
+            let summary = verify_local_attestation(
+                &report,
+                &request.enclave_type_version,
+                &enclave_pk,
+                &rm_digest,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("{path}: the local document does not verify: {e}");
+                std::process::exit(1);
+            });
+            eprintln!(
+                "Local document verified (self-signed by {})",
+                hex::encode(&summary.signing_key)
+            );
+            (summary.measurement, Vec::new())
+        }
+        "snp" => {
+            let mut crls = Vec::new();
+            for crl_path in amd_crl {
+                let bytes = std::fs::read(crl_path).unwrap_or_else(|e| {
+                    eprintln!("--amd-crl {crl_path}: {e}");
+                    std::process::exit(2);
+                });
+                crls.extend(crl_ders(&bytes).unwrap_or_else(|e| {
+                    eprintln!("--amd-crl {crl_path}: {e}");
+                    std::process::exit(2);
+                }));
+            }
+            // The signer asks "is this a genuine report of this key and
+            // manifest on a non-debug guest"; which measurements and floors
+            // verifiers accept is their policy, applied by them against what
+            // is signed here.
+            let mut policy = AttestationPolicy::permissive();
+            policy.require_debug_disabled = true;
+            policy.require_migration_disabled = true;
+            policy.require_revocation_check = !crls.is_empty();
+            let roots = SnpRoots::amd().expect("AMD root certificates ship with the CLI");
+            let summary = verify_snp_attestation_with_crls(
+                &report,
+                &cert_chain,
+                &roots,
+                &enclave_pk,
+                &rm_digest,
+                &policy,
+                &crls,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("{path}: the SEV-SNP report does not verify: {e}");
+                std::process::exit(1);
+            });
+            eprintln!(
+                "SEV-SNP report verified: chain to AMD's roots, identity binding, debug and \
+                 migration off{}",
+                if crls.is_empty() {
+                    " (no CRL passed: revocation not checked)"
+                } else {
+                    ", chain not revoked"
+                }
+            );
+            let tcb = summary
+                .platform_tcb
+                .iter()
+                .map(|(name, version)| TcbComponent {
+                    name: name.clone(),
+                    version: *version,
+                })
+                .collect();
+            (summary.measurement, tcb)
+        }
+        other => {
+            eprintln!("{path}: platform '{other}' cannot be verified by this CLI");
+            std::process::exit(1);
+        }
+    };
+    if hex::encode(&measurement) != request.measurement.to_lowercase() {
+        eprintln!(
+            "{path}: the file's measurement differs from the verified document's ({} vs {}); \
+             using the verified one",
+            request.measurement,
+            hex::encode(&measurement)
+        );
+    }
+    VerifiedIdentity {
+        enclave_pk,
+        rm_digest,
+        report,
+        cert_chain,
+        measurement,
+        platform_tcb,
+    }
+}
+
+/// What an L2 verb submits from an identity request: the verified SEV-SNP
+/// facts, the VCEK that signed the report, and the product line — read
+/// from the VCEK's issuer unless the operator named it.
+fn l2_evidence(
+    path: &str,
+    request: &bdp_sync_prover::IdentityRequest,
+    amd_crl: &[String],
+    product: Option<SnpProduct>,
+) -> (VerifiedIdentity, Vec<u8>, SnpProduct) {
+    if request.platform != "snp" {
+        eprintln!(
+            "{path}: a '{}' deployment cannot be registered on the L2: the enclave registry \
+             verifies an SEV-SNP report natively and has no root of trust for anything else",
+            request.platform
+        );
+        std::process::exit(1);
+    }
+    let identity = verify_identity_request(path, request, amd_crl, false);
+    let vcek = identity.cert_chain.first().cloned().unwrap_or_else(|| {
+        eprintln!("{path}: cert_chain is empty; the VCEK that signed the report is required");
+        std::process::exit(2);
+    });
+    let product = match (SnpProduct::from_vek(&vcek), product) {
+        (Ok(line), Some(flag)) if line != flag => {
+            eprintln!(
+                "--product {flag} but the VCEK issuer names {line}; the contract checks the \
+                 report against the product line it is told"
+            );
+            std::process::exit(1);
+        }
+        (Ok(line), _) => {
+            eprintln!("Product line: {line} (from the VCEK issuer)");
+            line
+        }
+        (Err(bdp_sync_validator::SnpVerificationError::UnknownProduct(issuer)), Some(flag)) => {
+            eprintln!("Product line: {flag} (--product; the VCEK issuer is {issuer})");
+            flag
+        }
+        (Err(e), _) => {
+            eprintln!("{path}: cannot derive the product line from the VCEK: {e}");
+            std::process::exit(2);
+        }
+    };
+    (identity, vcek, product)
+}
+
+/// The enclave key an L2 verb names: `--enclave-pk` when given, which must
+/// be the key the verified report binds, else that key.
+fn registered_enclave_pk(flag: Option<&str>, identity: &VerifiedIdentity) -> [u8; 32] {
+    let Some(text) = flag else {
+        return identity.enclave_pk;
+    };
+    let pk = decode_hex32("--enclave-pk", text);
+    if pk != identity.enclave_pk {
+        eprintln!(
+            "--enclave-pk {} names another deployment than the one the identity request's report \
+             binds ({}); the contract holds the report to the record's key",
+            hex::encode(pk),
+            hex::encode(identity.enclave_pk)
+        );
+        std::process::exit(1);
+    }
+    pk
+}
+
+/// A 20-byte address from hex. Mixed case is an EIP-55 checksum and must
+/// hold: a flipped digit in a checksummed address is caught here, not by
+/// a transaction to the wrong address.
+fn parse_address(text: &str) -> Result<l2::Address, String> {
+    let trimmed = text.trim();
+    let address: l2::Address = trimmed
+        .parse()
+        .map_err(|e| format!("expected a 20-byte 0x-prefixed address: {e}"))?;
+    let digits = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let mixed = digits.bytes().any(|b| b.is_ascii_uppercase())
+        && digits.bytes().any(|b| b.is_ascii_lowercase());
+    // The checksum is alloy's, over the digits: the prefix carries none,
+    // and `parse_checksummed` only accepts a lower-case `0x` one.
+    if mixed && l2::Address::parse_checksummed(format!("0x{digits}"), None).is_err() {
+        return Err(format!(
+            "{trimmed} fails its EIP-55 checksum (the checksummed spelling of these bytes is \
+             {}); a typo?",
+            address.to_checksum(None)
+        ));
+    }
+    Ok(address)
+}
+
+/// Build the feeless transaction for `calldata`, then print it (`--dry-run`)
+/// or sign, send and wait for the receipt.
+async fn send_registry_call(
+    l2: &L2Args,
+    to: l2::Address,
+    key: &bdp_sync_prover::AttesterKey,
+    enclave_pk: [u8; 32],
+    calldata: Vec<u8>,
+    label: &str,
+) {
+    // The URL is not echoed: an authenticated endpoint carries its
+    // credential in it, and the operator knows which --rpc they passed.
+    //
+    // Exit 3 separates the outcomes that leave a transaction the node may
+    // still mine from the refusals that leave nothing on the chain, so a
+    // wrapper reads "do not send this again" off the status rather than
+    // off the message.
+    let exit = |e: l2::L2Error| -> ! {
+        let code = match &e {
+            l2::L2Error::Live(_) => 3,
+            l2::L2Error::Failed(_) => 1,
+        };
+        eprintln!("{label}: {e}");
+        std::process::exit(code);
+    };
+    let client = l2::Client::new(&l2.rpc, key).unwrap_or_else(|e| {
+        eprintln!("--rpc: {e}");
+        std::process::exit(2);
+    });
+    let data = hex::encode(&calldata);
+    let tx = match client.prepare(to, calldata, l2.chain_id).await {
+        Ok(tx) => tx,
+        Err(e) => exit(e),
+    };
+    eprintln!("{label} transaction");
+    eprintln!("  From:                 {} (attester)", client.address());
+    eprintln!("  Enclave key:          0x{}", hex::encode(enclave_pk));
+    eprintln!("  To:                   {to}");
+    // Every field is read off the request that was just built, so the
+    // report describes the transaction that gets signed rather than the
+    // one this code means to build.
+    eprintln!(
+        "  Chain id:             {}",
+        tx.chain_id.unwrap_or_default()
+    );
+    eprintln!("  Nonce:                {}", tx.nonce.unwrap_or_default());
+    eprintln!("  Gas limit:            {}", tx.gas.unwrap_or_default());
+    eprintln!(
+        "  maxFeePerGas:         {}",
+        tx.max_fee_per_gas.unwrap_or_default()
+    );
+    eprintln!(
+        "  maxPriorityFeePerGas: {}",
+        tx.max_priority_fee_per_gas.unwrap_or_default()
+    );
+    eprintln!("  Value:                {}", tx.value.unwrap_or_default());
+    eprintln!("  Calldata:             {} bytes", data.len() / 2);
+    if l2.dry_run {
+        eprintln!("Dry run: nothing sent. Calldata follows on stdout.");
+        println!("0x{data}");
+        return;
+    }
+    match client.submit(tx, l2.tx_timeout()).await {
+        Ok(receipt) => {
+            eprintln!(
+                "{label}: mined in block {}, status ok, gas used {}",
+                receipt.block_number.unwrap_or_default(),
+                receipt.gas_used
+            );
+            println!("{}", receipt.transaction_hash);
+        }
+        Err(e) => exit(e),
+    }
+}
+
+/// `reattest` and `add-measurement`: the same evidence and the same checks,
+/// then one of the contract's two calls on the identical four arguments.
+async fn send_report(args: ReportArgs, add_measurement: bool) {
+    let ReportArgs {
+        l2,
+        identity_request,
+        enclave_pk,
+        product,
+        amd_crl,
+    } = args;
+    let attester = load_attester_key(&l2.key);
+    let registry = l2.registry_address();
+    let request = load_identity_request(&identity_request);
+    let (identity, vcek, product) = l2_evidence(&identity_request, &request, &amd_crl, product);
+    let pk = registered_enclave_pk(enclave_pk.as_deref(), &identity);
+    let enclave_pk = FixedBytes(pk);
+    let report = Bytes::copy_from_slice(&identity.report);
+    let vcek = Bytes::copy_from_slice(&vcek);
+    let product = product_code(product);
+    let (calldata, label) = if add_measurement {
+        (
+            l2::registry::Contract::addMeasurementCall {
+                enclavePk: enclave_pk,
+                report,
+                vcek,
+                product,
+            }
+            .abi_encode(),
+            "addMeasurement",
+        )
+    } else {
+        (
+            l2::registry::Contract::reattestCall {
+                enclavePk: enclave_pk,
+                report,
+                vcek,
+                product,
+            }
+            .abi_encode(),
+            "reattest",
+        )
+    };
+    send_registry_call(&l2, registry, &attester, pk, calldata, label).await;
+}
+
+async fn handle_attester(action: AttesterAction) {
     use bdp_sync_prover::registration::ATTESTER_PUBLIC_KEY_LEN;
     use bdp_sync_prover::{AttesterKey, DeploymentRegistration, RegistrationPayload};
 
@@ -1006,134 +1549,14 @@ fn handle_attester(action: AttesterAction) {
                 eprintln!("{e}");
                 std::process::exit(1);
             });
-            let text = std::fs::read_to_string(&identity_request).unwrap_or_else(|e| {
-                eprintln!("cannot read {identity_request}: {e}");
-                std::process::exit(1);
-            });
-            let request = bdp_sync_prover::IdentityRequest::from_json(&text).unwrap_or_else(|e| {
-                eprintln!("{identity_request}: not an identity request: {e}");
-                std::process::exit(2);
-            });
-            let enclave_pk = decode_hex32(
-                "identity request enclave_public_key",
-                &request.enclave_public_key,
-            );
-            let rm_digest = decode_hex32("identity request rm_digest", &request.rm_digest);
-            let report = hex::decode(&request.report).unwrap_or_else(|e| {
-                eprintln!("identity request report: invalid hex: {e}");
-                std::process::exit(2);
-            });
-
-            // The registration certifies what the verified document says, not
-            // what the file claims: a host cannot obtain a certification for
-            // an enclave key no measured enclave produced.
-            let (measurement, platform_tcb): (Vec<u8>, Vec<TcbComponent>) = match request
-                .platform
-                .as_str()
-            {
-                "local" => {
-                    if !allow_local {
-                        eprintln!(
-                            "{identity_request}: a local-profile (software) enclave; its document \
-                                 is self-signed and certifies configuration, not hardware. Pass \
-                                 --allow-local to sign it for development."
-                        );
-                        std::process::exit(1);
-                    }
-                    let summary = verify_local_attestation(
-                        &report,
-                        &request.enclave_type_version,
-                        &enclave_pk,
-                        &rm_digest,
-                    )
-                    .unwrap_or_else(|e| {
-                        eprintln!("{identity_request}: the local document does not verify: {e}");
-                        std::process::exit(1);
-                    });
-                    eprintln!(
-                        "Local document verified (self-signed by {})",
-                        hex::encode(&summary.signing_key)
-                    );
-                    (summary.measurement, Vec::new())
-                }
-                "snp" => {
-                    let chain: Vec<Vec<u8>> = request
-                        .cert_chain
-                        .iter()
-                        .map(|c| {
-                            hex::decode(c).unwrap_or_else(|e| {
-                                eprintln!("identity request cert_chain: invalid hex: {e}");
-                                std::process::exit(2);
-                            })
-                        })
-                        .collect();
-                    let mut crls = Vec::new();
-                    for path in &amd_crl {
-                        let bytes = std::fs::read(path).unwrap_or_else(|e| {
-                            eprintln!("--amd-crl {path}: {e}");
-                            std::process::exit(2);
-                        });
-                        crls.extend(crl_ders(&bytes).unwrap_or_else(|e| {
-                            eprintln!("--amd-crl {path}: {e}");
-                            std::process::exit(2);
-                        }));
-                    }
-                    // The signer asks "is this a genuine report of this key
-                    // and manifest on a non-debug guest"; which measurements
-                    // and floors verifiers accept is their policy, applied
-                    // later against what is signed here.
-                    let mut policy = AttestationPolicy::permissive();
-                    policy.require_debug_disabled = true;
-                    policy.require_migration_disabled = true;
-                    policy.require_revocation_check = !crls.is_empty();
-                    let roots = SnpRoots::amd().expect("AMD root certificates ship with the CLI");
-                    let summary = verify_snp_attestation_with_crls(
-                        &report,
-                        &chain,
-                        &roots,
-                        &enclave_pk,
-                        &rm_digest,
-                        &policy,
-                        &crls,
-                    )
-                    .unwrap_or_else(|e| {
-                        eprintln!("{identity_request}: the SEV-SNP report does not verify: {e}");
-                        std::process::exit(1);
-                    });
-                    eprintln!(
-                            "SEV-SNP report verified: chain to AMD's roots, identity binding, debug and \
-                             migration off{}",
-                            if crls.is_empty() {
-                                " (no CRL passed: revocation not checked)"
-                            } else {
-                                ", chain not revoked"
-                            }
-                        );
-                    let tcb = summary
-                        .platform_tcb
-                        .iter()
-                        .map(|(name, version)| TcbComponent {
-                            name: name.clone(),
-                            version: *version,
-                        })
-                        .collect();
-                    (summary.measurement, tcb)
-                }
-                other => {
-                    eprintln!(
-                        "{identity_request}: platform '{other}' cannot be verified by this CLI"
-                    );
-                    std::process::exit(1);
-                }
-            };
-            if hex::encode(&measurement) != request.measurement.to_lowercase() {
-                eprintln!(
-                    "{identity_request}: the file's measurement differs from the verified document's \
-                     ({} vs {}); signing the verified one",
-                    request.measurement,
-                    hex::encode(&measurement)
-                );
-            }
+            let request = load_identity_request(&identity_request);
+            let VerifiedIdentity {
+                enclave_pk,
+                rm_digest,
+                measurement,
+                platform_tcb,
+                ..
+            } = verify_identity_request(&identity_request, &request, &amd_crl, allow_local);
             let mut measurements = vec![measurement.clone()];
             for m in &also_measurement {
                 let bytes = hex::decode(m).unwrap_or_else(|e| {
@@ -1169,6 +1592,107 @@ fn handle_attester(action: AttesterAction) {
             eprintln!("  Enclave key:      {}", request.enclave_public_key);
             eprintln!("  Measurement:      {}", hex::encode(&measurement));
             eprintln!("  Manifest digest:  {}", request.rm_digest);
+        }
+        AttesterAction::Register {
+            l2,
+            registration,
+            identity_request,
+            product,
+            amd_crl,
+        } => {
+            let attester = load_attester_key(&l2.key);
+            let registry = l2.registry_address();
+            let request = load_identity_request(&identity_request);
+            let (identity, vcek, product) =
+                l2_evidence(&identity_request, &request, &amd_crl, product);
+            let manifest = request
+                .runtime_manifest_bytes()
+                .unwrap_or_else(|e| {
+                    eprintln!("{identity_request}: {e}");
+                    std::process::exit(2);
+                })
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "{identity_request}: carries no runtime_manifest; the enclave that wrote it \
+                         predates the field. Boot it from a release that writes the manifest bytes \
+                         and sign again: the contract recomputes rm_digest from them."
+                    );
+                    std::process::exit(2);
+                });
+            let text = std::fs::read_to_string(&registration).unwrap_or_else(|e| {
+                eprintln!("cannot read {registration}: {e}");
+                std::process::exit(1);
+            });
+            let reg = DeploymentRegistration::from_hex(&text).unwrap_or_else(|e| {
+                eprintln!("{registration}: {e}");
+                std::process::exit(1);
+            });
+            let signer = reg.verify_signature().unwrap_or_else(|e| {
+                eprintln!("{registration}: {e}");
+                std::process::exit(1);
+            });
+            if signer != attester.address() {
+                eprintln!(
+                    "{registration}: signed by attester {}, but --key is {}; the contract requires \
+                     the sender to be the attester the registration recovers to",
+                    signer.to_checksum(),
+                    attester.address().to_checksum()
+                );
+                std::process::exit(1);
+            }
+            if let Err(e) = reg.certifies(
+                &identity.enclave_pk,
+                &identity.measurement,
+                &identity.rm_digest,
+            ) {
+                eprintln!("{registration}: does not certify {identity_request}: {e}");
+                std::process::exit(1);
+            }
+            eprintln!(
+                "Registration certifies the verified document (attester {})",
+                signer.to_checksum()
+            );
+            let calldata = l2::registry::Contract::registerCall {
+                registration: Bytes::from(reg.to_bytes()),
+                report: Bytes::copy_from_slice(&identity.report),
+                vcek: Bytes::copy_from_slice(&vcek),
+                product: product_code(product),
+                manifest: Bytes::copy_from_slice(&manifest),
+            }
+            .abi_encode();
+            send_registry_call(
+                &l2,
+                registry,
+                &attester,
+                identity.enclave_pk,
+                calldata,
+                "register",
+            )
+            .await;
+        }
+        AttesterAction::Reattest(args) => send_report(args, false).await,
+        AttesterAction::AddMeasurement(args) => send_report(args, true).await,
+        AttesterAction::Retire {
+            l2,
+            enclave_pk,
+            identity_request,
+        } => {
+            let attester = load_attester_key(&l2.key);
+            let registry = l2.registry_address();
+            let pk = match (enclave_pk, identity_request) {
+                (Some(hex), _) => decode_hex32("--enclave-pk", &hex),
+                (None, Some(path)) => decode_hex32(
+                    "identity request enclave_public_key",
+                    &load_identity_request(&path).enclave_public_key,
+                ),
+                // clap requires one of the two.
+                (None, None) => unreachable!("--enclave-pk or --identity-request is required"),
+            };
+            let calldata = l2::registry::Contract::retireCall {
+                enclavePk: FixedBytes(pk),
+            }
+            .abi_encode();
+            send_registry_call(&l2, registry, &attester, pk, calldata, "retire").await;
         }
         AttesterAction::Show { registration } => {
             let text = std::fs::read_to_string(&registration).unwrap_or_else(|e| {
@@ -2593,7 +3117,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         {
             let fields = reg.fields(&pk, rm);
             // Which attester signed is established here; whether it is a
-            // registered one is L2's AttesterRegistry's question, asked by
+            // registered one is L2's AttestersRegistry's question, asked by
             // the transaction processor, not by this verifier.
             match verify_registration(&fields, &pk, meas, rm) {
                 Ok(address) => {
@@ -3074,6 +3598,109 @@ mod attestation_policy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lower case and upper case carry no checksum; mixed case must be
+    /// the EIP-55 spelling of the bytes.
+    #[test]
+    fn test_parse_address_checks_an_eip55_checksum_when_the_case_is_mixed() {
+        let checksummed = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+        let bytes = parse_address(checksummed).expect("checksummed");
+        assert_eq!(parse_address(&checksummed.to_lowercase()), Ok(bytes));
+        assert_eq!(
+            parse_address(&format!("0X{}", checksummed[2..].to_uppercase())),
+            Ok(bytes)
+        );
+        // The prefix carries no checksum: the same mixed-case digits pass
+        // bare and behind `0X`, both of which the parser accepts.
+        assert_eq!(parse_address(&checksummed[2..]), Ok(bytes));
+        assert_eq!(
+            parse_address(&format!("0X{}", &checksummed[2..])),
+            Ok(bytes)
+        );
+        // One flipped digit under mixed case.
+        let flipped = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92267";
+        let err = parse_address(flipped).expect_err("bad checksum");
+        assert!(err.contains("EIP-55"), "{err}");
+        assert!(parse_address(&flipped[2..]).is_err(), "bare hex too");
+        assert!(parse_address("0x1234").is_err());
+    }
+
+    /// `--registry` defaults to the published registry address, spelled
+    /// by `to_checksum`, and `parse_address` checks that spelling: the
+    /// two have to agree, or every invocation without `--registry` is
+    /// refused over the CLI's own default.
+    #[test]
+    fn test_the_registry_default_passes_its_own_checksum_check() {
+        let published = pso_chain_abi::addresses::ENCLAVE_REGISTRY;
+        assert_eq!(
+            parse_address(&published.to_checksum(None)),
+            Ok(published),
+            "the default --registry spelling must parse back to its bytes"
+        );
+    }
+
+    /// The L2 argument definitions, as clap resolves them: `--registry`
+    /// defaults to the published predeploy, `--chain-id` is required, and
+    /// `retire` takes exactly one of its two key sources — the pairing
+    /// the command's `(None, None)` arm relies on. `debug_assert` catches
+    /// a definition clap would reject at runtime.
+    #[test]
+    fn test_the_attester_retire_arguments_resolve_as_defined() {
+        use clap::CommandFactory;
+
+        Cli::command().debug_assert();
+        let pk = "00".repeat(32);
+        let base = [
+            "cli",
+            "attester",
+            "retire",
+            "--rpc",
+            "http://l2.invalid",
+            "--key",
+            "attester.seed",
+        ];
+        let parse = |extra: &[&str]| {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+
+        let cli = parse(&["--chain-id", "31337", "--enclave-pk", &pk]).expect("one key source");
+        let l2 = match cli.command {
+            Command::Attester {
+                action: AttesterAction::Retire { l2, .. },
+            } => Some(l2),
+            _ => None,
+        }
+        .expect("`attester retire` parses into its own arm");
+        assert_eq!(
+            l2.registry_address(),
+            **pso_chain_abi::addresses::ENCLAVE_REGISTRY,
+            "--registry defaults to the published predeploy"
+        );
+        assert_eq!(l2.chain_id, 31337);
+
+        assert!(
+            parse(&["--enclave-pk", &pk]).is_err(),
+            "--chain-id is required: the registry predeploy holds code on every sibling chain"
+        );
+        assert!(
+            parse(&["--chain-id", "31337"]).is_err(),
+            "retire names no enclave key"
+        );
+        assert!(
+            parse(&[
+                "--chain-id",
+                "31337",
+                "--enclave-pk",
+                &pk,
+                "--identity-request",
+                "identity-request.json"
+            ])
+            .is_err(),
+            "retire names the key twice"
+        );
+    }
 
     #[test]
     fn test_seal_summary_marks_and_the_production_gate() {

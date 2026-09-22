@@ -142,7 +142,7 @@ contributes measurements and binaries only, and only when signed).
 
 The design keeps one deployment/attester registry, and it is L2's: an
 enclave key is accepted because it is registered under an attester
-address that the `AttesterRegistry` contract lists (design §10.1,
+address that the `AttestersRegistry` contract lists (design §10.1,
 "membership is not a roster lookup"). An infrastructure runs one
 attester, every attester runs an L2 node, and the contract's ABI is
 public, so any online verifier can ask the chain; a list in this file
