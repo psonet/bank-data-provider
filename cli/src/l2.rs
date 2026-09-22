@@ -54,6 +54,12 @@ const REGISTRY_GAS_LIMIT: u64 = 8_000_000;
 pub mod registry {
     use alloy_sol_types::{Panic, Revert, SolError, SolInterface};
     pub use pso_chain_abi::interfaces::IEnclaveRegistry as Contract;
+    /// The epoch registry `cli fs-epoch advance` sends to. Its errors
+    /// decode here beside the enclave registry's, so one decoder serves
+    /// every call this CLI makes; the two catalogues share no selector
+    /// except the two errors they spell the same, which decode to the
+    /// same text either way.
+    pub use pso_chain_abi::interfaces::IFsEpochRegistry as FsEpoch;
 
     /// One decoded error as its signature followed by `name=value` per
     /// field: which enclave key, measurement or TCB the contract refused is
@@ -61,12 +67,12 @@ pub mod registry {
     /// the names are spelt out; listing them keeps the match exhaustive, so
     /// an error the contract gains cannot fall silently into the hex tail.
     macro_rules! describe {
-        ($error:expr, $($variant:ident $(($($field:ident),+))?),+ $(,)?) => {
+        ($contract:ident::$errors:ident, $error:expr, $($variant:ident $(($($field:ident),+))?),+ $(,)?) => {
             match $error {
-                $(Contract::IEnclaveRegistryErrors::$variant(_fields) => {
+                $($contract::$errors::$variant(_fields) => {
                     // An error without fields appends nothing.
                     #[allow(unused_mut)]
-                    let mut text = <Contract::$variant as SolError>::SIGNATURE.to_string();
+                    let mut text = <$contract::$variant as SolError>::SIGNATURE.to_string();
                     $($(
                         text.push_str(&format!(" {}={}", stringify!($field), _fields.$field));
                     )+)?
@@ -101,6 +107,7 @@ pub mod registry {
         }
         if let Ok(error) = Contract::IEnclaveRegistryErrors::abi_decode(data) {
             return describe!(
+                Contract::IEnclaveRegistryErrors,
                 error,
                 AlreadyInitialized,
                 AlreadyKnownMeasurement(measurementHash),
@@ -136,6 +143,25 @@ pub mod registry {
                 UnknownMeasurement(measurementHash),
                 UnsupportedManifestSchema(schema),
                 UnsupportedRegistrationVersion(version),
+                ZeroAddress,
+            );
+        }
+        if let Ok(error) = FsEpoch::IFsEpochRegistryErrors::abi_decode(data) {
+            return describe!(
+                FsEpoch::IFsEpochRegistryErrors,
+                error,
+                AlreadyAnchored,
+                BadEpochSignature(epoch),
+                BadPrevHash(epoch),
+                EpochGap(epoch, head),
+                EpochMismatch(epoch),
+                EpochUnknown(epoch),
+                InvalidDst,
+                InvalidKey,
+                InvalidKeyLength,
+                NotAdmin,
+                NotAnchored,
+                StartWwdNotIncreasing(epoch),
                 ZeroAddress,
             );
         }
@@ -232,6 +258,12 @@ impl Client {
         self.from
     }
 
+    /// The provider underneath, for a read this client has no verb of its
+    /// own for. Every send still goes through [`Client::submit`].
+    pub const fn provider(&self) -> &DynProvider {
+        &self.provider
+    }
+
     /// The transaction this attester sends to `to`, fully specified — chain
     /// id, nonce, gas and both fees — so `--dry-run` prints what a send
     /// puts on the wire.
@@ -255,7 +287,7 @@ impl Client {
         }
         if read(self.provider.get_code_at(to).await, "the registry code")?.is_empty() {
             return Err(L2Error::Failed(format!(
-                "--registry {to}: no contract code at this address on chain {chain_id}"
+                "registry {to}: no contract code at this address on chain {chain_id}"
             )));
         }
         let nonce = read(
@@ -377,7 +409,7 @@ fn read<T>(result: Result<T, TransportError>, what: &str) -> Result<T, L2Error> 
 /// escaped, plus the contract error its revert data decodes to. Anything
 /// that is not an error response is reported by kind alone, because alloy
 /// spells the endpoint into its transport errors.
-fn node_says(e: &TransportError) -> String {
+pub(crate) fn node_says(e: &TransportError) -> String {
     let Some(payload) = e.as_error_resp() else {
         return "the node gave no readable answer".to_string();
     };
@@ -460,6 +492,32 @@ mod tests {
             format!("unknown error 0x08c379a0{} (36 bytes)", "ff".repeat(32))
         );
         assert_eq!(registry::describe_revert(&[]), "no revert data");
+    }
+
+    /// The epoch registry's errors decode beside the enclave registry's,
+    /// so a `cli fs-epoch advance` revert reaches the operator by name.
+    /// The two errors the catalogues spell the same share one selector and
+    /// decode to the same text whichever contract reverted.
+    #[test]
+    fn test_describe_revert_names_fs_epoch_registry_errors() {
+        use super::registry::FsEpoch;
+
+        assert_eq!(
+            registry::describe_revert(&FsEpoch::EpochGap { epoch: 5, head: 3 }.abi_encode()),
+            "EpochGap(uint32,uint32) epoch=5 head=3"
+        );
+        assert_eq!(
+            registry::describe_revert(&FsEpoch::BadEpochSignature { epoch: 4 }.abi_encode()),
+            "BadEpochSignature(uint32) epoch=4"
+        );
+        assert_eq!(
+            registry::describe_revert(&FsEpoch::NotAnchored {}.abi_encode()),
+            "NotAnchored()"
+        );
+        assert_eq!(
+            registry::describe_revert(&FsEpoch::NotAdmin {}.abi_encode()),
+            "NotAdmin()"
+        );
     }
 
     /// The hash the stub node answers a send with.

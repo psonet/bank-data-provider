@@ -684,7 +684,7 @@ details.
 | [Docker Build Guide](docs/docker-build.md) | Building and running BDP servers as Docker images |
 | [New Provider Guide](docs/new-provider-guide.md) | Step-by-step guide for adding a new bank aggregator integration |
 | [Data Flow & Classification](docs/data-flow-and-classification.md) | Data at rest, data in transit, and compliance classification |
-| [TEE Operations Guide](docs/tee-operations.md) | Starting local and SEV-SNP enclaves, scaling a deployment in and out, attester registration on the L2 enclave registry, verifying enclave signatures and proofs, how the store is encrypted, choosing and pinning the KZG SRS, and what happens on concurrent syncs, database restores and cloned instances |
+| [TEE Operations Guide](docs/tee-operations.md) | Starting local and SEV-SNP enclaves, scaling a deployment in and out, attester registration on the L2 enclave registry, advancing the deduplication committee's epoch chain, verifying enclave signatures and proofs, how the store is encrypted, choosing and pinning the KZG SRS, and what happens on concurrent syncs, database restores and cloned instances |
 
 ## RFCs
 

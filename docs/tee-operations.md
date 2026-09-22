@@ -814,10 +814,10 @@ separates an endpoint pointed at the wrong one from the right one.
 else; a mixed-case address must be the EIP-55 checksummed spelling of its
 bytes. The node itself must be built against `pso-chain-abi` 0.30 or
 newer: its pool's table of permitted selectors is compiled in, and an
-older binary answers the send with `MethodNotPermitted` for all four
-verbs however the attester's permission bits are set. A revert reported
-by the pool is decoded from the error's data; a transaction mined with
-status 0 is replayed with `eth_call` at its block
+older binary answers the send with `MethodNotPermitted` for every
+registry verb however the attester's permission bits are set. A revert
+reported by the pool is decoded from the error's data; a transaction mined
+with status 0 is replayed with `eth_call` at its block
 to read the reason. The message names that reason as the replay's,
 because it is: `eth_call` at block N sees the state the whole of block N
 produced, so another transaction in that same block can change what the
@@ -1678,7 +1678,7 @@ verified the handle under, and refuses the seal otherwise
 the registry verifies the next epoch's signature under the tag the entry
 stores, so an entry naming another one describes a key nobody can re-check
 this seal under. The previous committee's signature is L2's to verify,
-against the `FsEpochRegistry`'s chain. Neither field is inside
+against the `FsEpochRegistry`'s chain (§9.6). Neither field is inside
 `settle_sig`: the entry's authenticity is the chain's, not the enclave's.
 
 ### 9.0 What `count` and `f_fold` say about a batch
@@ -1903,6 +1903,93 @@ claimed batch counts as `not_served`. Nothing else changes: records are still cl
 still delivered with their fingerprints, and a later boot that gains the
 key seals the batches it claims from then on. Seals are not retroactive —
 a batch is sealed by the sync that claimed it, or not at all.
+
+### 9.6 Advancing the committee's epoch chain on L2
+
+L2 verifies a seal's committee key against the `FsEpochRegistry`: the
+fingerprint service's per-epoch attestation keys, each epoch signed by the
+key of the epoch before it, appended in order by `advance(SignedEpoch[])`
+from the registry's head. Epoch 0 is the admin's to install (`anchor`);
+every epoch after it can be appended by anyone who holds the chain — bar
+the first append after an admin `truncate`, which the contract reserves for
+its admin — and a seal certified under an epoch above the registry's head
+cannot settle until someone does. The CLI assembles the chain from the two
+places it lives — the head from the node (`fsEpoch_head`), the entries from
+the fingerprint service (`GetEpoch`) — and sends it:
+
+```sh
+cli fs-epoch advance \
+  --rpc https://l2.example.net:8546 \
+  --chain-id 31337 \
+  --key /secure/attester.seed \
+  --fs fingerprint.example:8443 --fs-tls \
+  --to 5 --out chain.json
+# FsEpochRegistry head: epoch 3 (opens 20260401, digest 7c1f4a9b02e5d311)
+#   Epoch 4:        opens 20260501, key 9a3e77c410b2ed58…, digest 44b0e1c8a97f2d63…
+#   Epoch 5:        opens 20260601, key c0571fb9e2a4830d…, digest e912cb670a5d4f18…
+# Chain written to chain.json
+# advance (epochs 4..=5) transaction
+#   From:                 0x5e4A… (attester)
+#   To:                   0x5200…0003
+#   Chain id:             31337
+#   Nonce:                8
+#   Gas limit:            8000000
+#   maxFeePerGas:         0
+#   maxPriorityFeePerGas: 0
+#   Value:                0
+#   Calldata:             1732 bytes
+# advance (epochs 4..=5): mined in block 1240, status ok, gas used 1304512
+# 0x…                                          (transaction hash, stdout)
+```
+
+The command prints one line per epoch (its opening day, key and digest);
+`--out` writes the head, every entry with its decoded fields and the
+calldata as JSON. `--dry-run` stops after the transaction fields and puts
+the calldata on stdout, so the chain can be inspected without sending it.
+
+Before anything is encoded every entry is checked the way the enclave
+checks the one on a seal — the bytes parse to an entry for that epoch, the
+digest is theirs, the key is a subgroup point — and linked: `prev_hash`
+must be the digest before it (the head's for the first), `start_wwd` must
+open after the epoch before, and the previous committee's signature must be
+present. What the contract would revert (`BadPrevHash`,
+`StartWwdNotIncreasing`, `InvalidKey`, `InvalidDst`) is therefore refused
+here by name, and only `BadEpochSignature` is the chain's to find. When the
+head is already at or past `--to` the command says so and sends nothing; a
+registry nobody anchored is reported as such.
+
+The `Epoch` struct sent is built from the fields the entry's canonical
+bytes decode to, not from the fields the service echoes beside them: those
+bytes are the statement the previous committee signed and the contract
+rehashes (`digestOf`), so the argument and the signature cannot disagree.
+
+Each epoch costs the registry a BLS pairing and the hash-to-G1 in front of
+it, a G2 subgroup check on the new key and fifteen fresh storage words for
+the entry (300,000 of it storage) — roughly 650,000 gas — so one call
+carries at most **eight** epochs against the 8,000,000 gas limit the CLI
+stamps on every registry transaction. A longer catch-up is a sequence of
+calls, each naming its own `--to`; the command says which one to start
+with.
+
+The transaction is the enclave registry's in every other respect (§4.3):
+the same feeless shape, the same `--chain-id` check and code check before
+anything is signed, the same `--tx-timeout` wait, the same exit codes (3
+when the node may still mine it, 1 for a refusal that changed nothing), the
+same rule that no error names the endpoint, and the same node requirement (a
+binary built against `pso-chain-abi` 0.30 or newer; an older pool table
+answers `advance` with `MethodNotPermitted`). `--registry` is the one
+difference: the head comes from the node's `fsEpoch_head`, which answers for
+the registry the node itself is configured with (`[l2] fs_epoch_registry`)
+and takes no address, so a `--registry` other than the address the chain
+publishes for this contract (`0x5200…0003`) is refused — the chain would be
+built against one contract and appended to another. A chain that holds the
+registry elsewhere is advanced through a node configured for it. The
+contract takes `advance` from any sender, except the first append after an
+admin `truncate`, which it reserves for its admin and refuses with
+`NotAdmin`; so `--key` only has to be an attester key the members lane
+admits — `advance` rides the same `SubmitSpendingUnit` bit as the
+enclave-registry verbs (§4.3). A revert is decoded to its
+`IFsEpochRegistry` error name.
 
 ## 10. What a verifier trusts (RFC-0016)
 
