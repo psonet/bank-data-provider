@@ -24,13 +24,15 @@
 //! # What comes back, and what is done with it
 //!
 //! The committee's certificate: the signing epoch it certified under, the day
-//! it established, and the group key, tag and signature the handle is verified
-//! under. Nothing here verifies it —
+//! it established, the group key, tag and signature the handle is verified
+//! under, and the signing epoch's directory entry, which says that key is the
+//! committee's for that epoch. Nothing here verifies any of it —
 //! [`CommitteeSealSource`](bdp_sync_prover::CommitteeSealSource) does, in the
-//! enclave, under exactly the key and tag delivered, and the seal it signs
-//! discloses both, together with the count and fold the certificate commits
-//! to. An empty `handle_sig` is an answer and not an error: the batch is
-//! sealed, no certificate exists for it, and the sync completes without one —
+//! enclave, under exactly the key and tag delivered, checks the entry names
+//! that key, and the seal it signs discloses all of it, together with the
+//! count and fold the certificate commits to. An empty `handle_sig` is an
+//! answer and not an error: the batch is sealed, no certificate exists for it,
+//! and the sync completes without one —
 //! and the recovery read may return one for the same batch later.
 //!
 //! # The call is bounded
@@ -166,6 +168,7 @@ impl FingerprintSealer {
             dst: answer.dst.into_bytes(),
             signature: answer.handle_sig,
             worldwide_day: answer.worldwide_day,
+            epoch_entry: answer.epoch_entry,
         })
     }
 
@@ -397,6 +400,7 @@ mod tests {
             group_key: vec![0xAA; 96],
             dst: "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_".to_string(),
             handle_sig: Vec::new(),
+            epoch_entry: None,
         };
         assert!(
             FingerprintSealer::handle_of(&request, answer.clone()).is_none(),
@@ -409,7 +413,7 @@ mod tests {
             &request,
             SealAnswer {
                 handle_sig: vec![0xBB; 48],
-                ..answer
+                ..answer.clone()
             },
         )
         .expect("a certificate");
@@ -430,6 +434,20 @@ mod tests {
             b"PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_"
         );
         assert_eq!(handle.signature, vec![0xBB; 48]);
+        assert_eq!(handle.epoch_entry, None, "the answer carried no entry");
+
+        // An entry travels into the handle untouched: the enclave checks it.
+        let entry = bdp_sync_prover::seal::stand_in::StandInCommittee::new(1, 9).epoch_entry();
+        let handle = FingerprintSealer::handle_of(
+            &request,
+            SealAnswer {
+                handle_sig: vec![0xBB; 48],
+                epoch_entry: Some(entry.clone()),
+                ..answer
+            },
+        )
+        .expect("a certificate");
+        assert_eq!(handle.epoch_entry, Some(entry));
     }
 
     #[tokio::test]

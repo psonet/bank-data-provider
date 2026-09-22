@@ -1767,6 +1767,7 @@ Every claimed batch of every sync ends in exactly one
 | `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify — not sealed until conversion exists |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
 | `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
+| `epoch_entry_invalid` | the directory entry delivered with the certificate is not a consistent entry for the epoch and key the handle verified under — a broken or dishonest service |
 
 Two `committee_error` reasons are worth telling apart in the log, because
 the fixes are different:
@@ -2281,7 +2282,7 @@ commitment {
 | Batch sealing | `batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=…`, or `batch sealing: no fingerprint.attester_key_file, so no seal is proposed … attester=…` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; with no key: `no attester key configured: this deployment proposes no batch seals …`; refused: `batch not sealed … error=committee: …` |
-| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `committee_error` (RFC-0015) |
+| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
 | Seal day mismatch (metric, alert on it) | `prover_seal_day_mismatches_total{reason}` — `not_a_date`, `out_of_span`: the committee's `worldwide_day` cannot date the batch; the seal is still made (section 9.2). Log: `batch sealed under a day that cannot date it: …` |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |

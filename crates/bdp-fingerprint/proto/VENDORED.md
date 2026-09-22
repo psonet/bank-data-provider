@@ -8,7 +8,7 @@ complete drift check.
 | --- | --- |
 | Upstream repo | `fingerprint-service-next` |
 | Upstream path | `crates/fp-grpc/proto/net/pso/transaction_fingerprinting/` |
-| Vendored revision | `52c98f944f43cbec8382ba9f46f104322065548e` (tag `v0.13.0`, main after [PR #52](https://github.com/psonet/fingerprint-service-next/pull/52) landed the #49–#52 seal stack) |
+| Vendored revision | `59d8d4978f59a3915d6c2c3a878894c1cfaa34d0` (`v0.16.0-4-g59d8d49`: `GetEpoch`, `EpochEntry` and the entry on both seal answers; `group_key` is the epoch's attestation key `PK_att`) |
 
 ## Files
 
@@ -20,7 +20,8 @@ complete drift check.
 | `common/v1/errors.proto` | imported by the above; typed error details packed into the `grpc-status-details-bin` trailer |
 
 Only `fingerprint.v2` is generated. `fingerprint.v1` is the compute-only surface
-served for the legacy drop-in path and is not a client of this crate's concern.
+served for the legacy drop-in path and is not a client of this crate's concern;
+`common/v1/timestamp.proto` is imported by nothing this crate generates.
 
 ## Why vendored
 

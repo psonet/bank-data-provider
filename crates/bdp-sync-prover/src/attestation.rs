@@ -8,6 +8,7 @@
 
 use std::fmt::Debug;
 
+use bdp_seal_codec::epoch_entry::SignedEpochEntry;
 use bdp_sync_commitment::BatchCommitment;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -173,6 +174,14 @@ pub struct BatchSeal {
     /// delivered. Not signed: it says how the handle signature was checked,
     /// which the enclave states and a reader takes as such.
     pub handle_dst: String,
+    /// The signing epoch's directory entry — the canonical statement that
+    /// `fs_group_key` is the committee's key for `fs_epoch`, and the
+    /// previous committee's signature over it — checked in the enclave to
+    /// name exactly `fs_group_key`, and carried for L2 to verify against
+    /// its epoch chain. `None` when the committee delivered none. Not
+    /// signed: what makes it true is the previous epoch's signature, which
+    /// the chain verifies and the enclave cannot.
+    pub epoch_entry: Option<SignedEpochEntry>,
     /// ISO 4217 numeric currency code of the certified total.
     pub currency: u16,
     /// Whole units of the certified total.

@@ -11,13 +11,27 @@
 //!
 //! **The BDP holds no committee configuration**: no group key, no committee
 //! id, no hash-to-curve tag, no pin. The fingerprint service returns, with
-//! every seal it signs, the group key it signed under and the tag the
-//! signature verifies under; the enclave verifies the handle under exactly
-//! those two values and discloses both on the wire — the key bound into
-//! `settle_sig`, the tag beside it — so a verifier re-checks the enclave
-//! signature under the same key. Whether that key is the committee's real key is L2's question,
-//! answered against the committee's on-chain epoch directory — not the
-//! BDP's, and not a consumer's registry file.
+//! every seal it signs, the group key it signed under — the epoch's
+//! **attestation key** `PK_att`, dealt beside the OPRF key and used for
+//! nothing but signing — and the tag the signature verifies under; the
+//! enclave verifies the handle under exactly those two values and discloses
+//! both on the wire — the key bound into `settle_sig`, the tag beside it —
+//! so a verifier re-checks the enclave signature under the same key.
+//! Whether that key is the committee's real key is L2's question, answered
+//! against the committee's on-chain epoch directory — not the BDP's, and
+//! not a consumer's registry file.
+//!
+//! The service also delivers, with the certificate, the signing epoch's
+//! **directory entry**: the canonical statement that `group_key` is the
+//! committee's key for `fs_epoch`, signed by the epoch before it
+//! (`bdp_seal_codec::epoch_entry`). The enclave checks the entry is
+//! consistent and names the very key *and* tag the handle verified under —
+//! an entry for some other pair would certify nothing about this seal, and
+//! the tag is half of it, since the registry checks the next epoch's
+//! signature under the tag the entry stores — and carries it with the seal
+//! for L2 to verify against its chain. The previous committee's signature
+//! over it is not checked here: that needs the previous epoch's key, which
+//! the chain holds and this side does not.
 //!
 //! [`CommitteeSealSource`] consumes the committee's two-step seal through a
 //! [`CommitteeSealer`]; the production one lives in `bdp-sync-fingerprint`,
@@ -59,6 +73,7 @@ use ark_ec::pairing::Pairing;
 use ark_ec::AffineRepr;
 use ark_ff::field_hashers::DefaultFieldHasher;
 use ark_serialize::CanonicalDeserialize;
+use bdp_seal_codec::epoch_entry::{EpochEntry, EpochEntryError, SignedEpochEntry};
 use bdp_seal_codec::group_key::decode_group_key;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
@@ -77,6 +92,10 @@ pub enum SealError {
     /// The handle is not usable: its key or tag is malformed, or its
     /// signature does not verify under the key and tag it came with.
     HandleInvalid(String),
+    /// The epoch entry delivered with the handle is not a consistent
+    /// entry for the key the handle verified under: the committee handed
+    /// over a certificate whose parts disagree, and the seal is refused.
+    EpochEntryInvalid(EpochEntryError),
     /// The committee could not be reached or refused.
     Committee(String),
     /// The batch spans currencies; no total until they are converted.
@@ -91,6 +110,9 @@ impl fmt::Display for SealError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HandleInvalid(why) => write!(f, "committee handle does not verify: {why}"),
+            Self::EpochEntryInvalid(why) => {
+                write!(f, "committee epoch entry is inconsistent: {why}")
+            }
             Self::Committee(why) => write!(f, "committee: {why}"),
             Self::MixedCurrencies => f.write_str("claimed records span currencies; no total"),
             Self::InvalidAmount(why) => write!(f, "amount: {why}"),
@@ -169,6 +191,10 @@ pub struct CommitteeHandle {
     pub signature: Vec<u8>,
     /// The settlement day the committee dated the batch to.
     pub worldwide_day: u64,
+    /// The signing epoch's directory entry, as delivered: the statement
+    /// that `group_key` is the committee's key for `fs_epoch`. `None` when
+    /// the answering node does not hold it.
+    pub epoch_entry: Option<EpochEntry>,
 }
 
 /// Hash `msg` to G1 per RFC 9380 (SSWU, random oracle) under `dst`.
@@ -577,6 +603,21 @@ impl CommitteeSealSource {
             ));
         }
         verify_handle(&handle)?;
+        // The entry must be a consistent statement about *this* key and
+        // tag: an entry whose digest, fields, key or tag disagree is a
+        // certificate the committee assembled wrong, and the seal is refused
+        // by name rather than carried to L2 to fail there. `sig_prev` is
+        // L2's to verify.
+        let epoch_entry = handle
+            .epoch_entry
+            .as_ref()
+            .map(|entry| {
+                entry
+                    .check_certifies(handle.fs_epoch, &handle.group_key, &handle.dst)
+                    .map(|_| entry.signed())
+            })
+            .transpose()
+            .map_err(SealError::EpochEntryInvalid)?;
         // The day is inside the committee's signature: the committee's
         // statement, signed through as received. A day that cannot date the
         // batch the enclave tallied is a soft finding — logged, counted, and
@@ -607,6 +648,7 @@ impl CommitteeSealSource {
             fs_epoch: handle.fs_epoch,
             fs_group_key: handle.group_key,
             handle_dst: handle.dst,
+            epoch_entry,
             currency,
             units: batch.units,
             atto: batch.atto,
@@ -670,6 +712,7 @@ impl SealAttempt {
             Err(SealError::MixedCurrencies) => "mixed_currencies",
             Err(SealError::InvalidAmount(_)) => "invalid_amount",
             Err(SealError::HandleInvalid(_)) => "handle_invalid",
+            Err(SealError::EpochEntryInvalid(_)) => "epoch_entry_invalid",
             Err(SealError::Committee(_)) => "committee_error",
         }
     }
@@ -765,6 +808,7 @@ pub mod stand_in {
     use ark_ec::CurveGroup;
     use ark_ff::{PrimeField, UniformRand};
     use ark_serialize::CanonicalSerialize;
+    use bdp_seal_codec::epoch_entry::{g2_to_eip2537, EntryFields, EpochEntry, SIG_PREV_LEN};
 
     /// The tag the stand-in committee signs and verifies under. A real
     /// committee publishes its own; this one only has to be a well-formed
@@ -821,6 +865,28 @@ pub mod stand_in {
             out
         }
 
+        /// The stand-in's directory entry: consistent, naming its own key,
+        /// with a signature-shaped `sig_prev` for every epoch after 0. The
+        /// signature is not one a previous committee made — nothing in the
+        /// BDP verifies it, and L2 would refuse it.
+        pub fn epoch_entry(&self) -> EpochEntry {
+            let sig_prev = if self.epoch == 0 {
+                Vec::new()
+            } else {
+                vec![0x5E; SIG_PREV_LEN]
+            };
+            EntryFields {
+                epoch: self.epoch,
+                pk_att: g2_to_eip2537(&self.group_key()).expect("the stand-in key is a key"),
+                dst: self.dst.clone(),
+                start_wwd: u32::try_from(self.worldwide_day).unwrap_or(u32::MAX),
+                members_hash: [0x5A; 32],
+                prev_hash: [0; 32],
+            }
+            .delivered(sig_prev)
+            .expect("the stand-in tag fits the layout")
+        }
+
         pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
             let h = hash_to_g1(msg, &self.dst).expect("the stand-in tag is a well-formed DST");
             let sig = (h * self.sk).into_affine();
@@ -852,6 +918,7 @@ pub mod stand_in {
                     self.worldwide_day,
                 )),
                 worldwide_day: self.worldwide_day,
+                epoch_entry: Some(self.epoch_entry()),
             }
         }
     }
@@ -1531,6 +1598,11 @@ mod tests {
             (s.currency, s.units, s.atto, s.worldwide_day),
             (826, 42, 0, committee.worldwide_day)
         );
+        assert_eq!(
+            s.epoch_entry,
+            Some(committee.epoch_entry().signed()),
+            "the seal carries the entry that names the key it was verified under",
+        );
 
         let sealed = |attempts: Vec<SealAttempt>| {
             attempts
@@ -1559,6 +1631,85 @@ mod tests {
             .all(|a| matches!(a.outcome(), "not_served" | "mixed_currencies")));
         assert!(attempts.iter().any(|a| a.outcome() == "not_served"));
         assert_eq!(sealed(attempts), 0);
+    }
+
+    /// A committee that signs and names one key but delivers another
+    /// epoch's entry beside it, or an entry whose digest does not match
+    /// its bytes.
+    struct DeliversAnotherEntry {
+        committee: StandInCommittee,
+        entry: Option<EpochEntry>,
+    }
+
+    impl CommitteeSealer for DeliversAnotherEntry {
+        fn seal<'a>(
+            &'a self,
+            request: &'a SealRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
+        {
+            let handle = CommitteeHandle {
+                epoch_entry: self.entry.clone(),
+                ..self.committee.handle(request)
+            };
+            Box::pin(async move { Ok(Some(handle)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_entry_that_does_not_certify_the_handles_key_refuses_the_seal() {
+        let claimed = tally_claimed([claim([0xC7; 32], 1, 826, 42, 0)]);
+        let seal_with = |entry: Option<EpochEntry>| async {
+            let sealer = Arc::new(DeliversAnotherEntry {
+                committee: StandInCommittee::new(3, 9),
+                entry,
+            });
+            CommitteeSealSource::new(sealer, ATTESTER, SKEW)
+                .seals_for(&claimed, 4)
+                .await
+                .pop()
+                .expect("one attempt")
+        };
+
+        // Another committee's entry: consistent, but for another key.
+        let other = StandInCommittee::new(4, 9).epoch_entry();
+        let attempt = seal_with(Some(other)).await;
+        assert_eq!(attempt.outcome(), "epoch_entry_invalid");
+        assert!(matches!(
+            attempt.result,
+            Err(SealError::EpochEntryInvalid(EpochEntryError::KeyMismatch))
+        ));
+
+        // The right key, wrong digest.
+        let mut tampered = StandInCommittee::new(3, 9).epoch_entry();
+        tampered.digest[0] ^= 1;
+        let attempt = seal_with(Some(tampered)).await;
+        assert!(matches!(
+            attempt.result,
+            Err(SealError::EpochEntryInvalid(EpochEntryError::Digest))
+        ));
+
+        // An entry for another epoch than the certificate's.
+        let attempt = seal_with(Some(StandInCommittee::new(3, 10).epoch_entry())).await;
+        assert!(matches!(
+            attempt.result,
+            Err(SealError::EpochEntryInvalid(EpochEntryError::Epoch { .. }))
+        ));
+
+        // The right key and epoch, another tag: the handle verified under
+        // one tag and the entry names another, so a verifier reading the
+        // entry back off the registry could not re-check this seal.
+        let mut committee = StandInCommittee::new(3, 9);
+        committee.dst = b"BDP-FS-HANDLE-V2-BLS12381G1_XMD:SHA-256_SSWU_RO_".to_vec();
+        let attempt = seal_with(Some(committee.epoch_entry())).await;
+        assert!(matches!(
+            attempt.result,
+            Err(SealError::EpochEntryInvalid(EpochEntryError::TagMismatch))
+        ));
+
+        // No entry at all is an answer: sealed, and the seal carries none.
+        let attempt = seal_with(None).await;
+        let input = attempt.result.expect("sealed").expect("a seal");
+        assert_eq!(input.epoch_entry, None);
     }
 
     #[tokio::test]

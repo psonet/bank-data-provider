@@ -136,14 +136,16 @@ accepts, so all four values that decide what the seal is are inside the
 signature.
 
 What comes back is the committee's certificate — the signing epoch and the
-day it established, and the group key, tag and signature the handle
-verifies under. It covers the count and the fold as well (handle message
-v3), so it is a statement about *this* batch's contents and not a blanket
-authorization for the cursor. Nothing here checks it:
+day it established, the group key, tag and signature the handle verifies
+under, and the signing epoch's directory entry, which says that key is the
+committee's for that epoch. It covers the count and the fold as well
+(handle message v3), so it is a statement about *this* batch's contents and
+not a blanket authorization for the cursor. Nothing here checks any of it:
 `CommitteeSealSource` does, in the enclave, under exactly the key and tag
-delivered, and the `BatchSeal` it signs discloses the key, the tag, the
-count and the fold. An empty signature means the batch is sealed with no
-certificate yet, which is an answer and not an error.
+delivered, checks the entry names that key, and the `BatchSeal` it signs
+discloses the key, the tag, the entry, the count and the fold. An empty
+signature means the batch is sealed with no certificate yet, which is an
+answer and not an error.
 
 **The call is bounded**, because it happens inside the sync's RFC-0012
 lease: the client's deadline plus one `GetSealedBatch`. A timed-out

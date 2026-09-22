@@ -1375,6 +1375,7 @@ name = "bdp-fingerprint"
 version = "0.1.0"
 dependencies = [
  "bdp-misc",
+ "bdp-seal-codec",
  "chrono",
  "pilota",
  "serde",
@@ -1626,10 +1627,13 @@ version = "0.1.0"
 dependencies = [
  "ark-bls12-381",
  "ark-ec 0.5.0",
+ "ark-ff 0.5.0",
  "ark-serialize 0.5.0",
  "hex",
  "k256",
+ "serde_json",
  "sha3 0.10.9",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
