@@ -489,6 +489,21 @@ where
                                 // certified it and the enclave signed it.
                                 count: seal.count,
                                 f_fold: seal.f_fold.to_vec().into(),
+                                // The signing epoch's directory entry, as
+                                // the enclave checked it; empty when the
+                                // service delivered none.
+                                epoch_entry_canonical: seal
+                                    .epoch_entry
+                                    .as_ref()
+                                    .map(|e| e.canonical.clone())
+                                    .unwrap_or_default()
+                                    .into(),
+                                epoch_entry_sig_prev: seal
+                                    .epoch_entry
+                                    .as_ref()
+                                    .map(|e| e.sig_prev.clone())
+                                    .unwrap_or_default()
+                                    .into(),
                                 _unknown_fields: Default::default(),
                             })
                             .collect(),

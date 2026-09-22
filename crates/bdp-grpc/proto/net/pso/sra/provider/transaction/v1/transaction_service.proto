@@ -281,6 +281,41 @@ message BatchSeal {
   // rebuild the settlement payload under a guessed message.
   uint64 count = 12;
   bytes f_fold = 13;
+
+  // The signing epoch's directory entry, as the fingerprint service delivered
+  // it with the certificate: the canonical statement that `fs_group_key` IS
+  // the committee's attestation key for `fs_epoch`, and the previous epoch's
+  // committee signature over it. Both empty when the service delivered none.
+  //
+  //   epoch_entry_canonical = u8(1) || u32be(fs_epoch) || pk_att(256)
+  //                           || u8(len(dst)) || dst || u32be(start_wwd)
+  //                           || members_hash(32) || prev_hash(32)
+  //   digest                = keccak256(epoch_entry_canonical)
+  //
+  // `pk_att` is `fs_group_key` in the EIP-2537 G2 layout (`x.c0 || x.c1 ||
+  // y.c0 || y.c1`, each limb 16 zero bytes then the 48-byte big-endian field
+  // element); `epoch_entry_sig_prev` is BLS12-381 G1 in the EIP-2537 layout
+  // (128 bytes), the epoch `fs_epoch - 1` committee's threshold signature
+  // over `digest`, hashed to G1 under that epoch's `dst`; empty for epoch 0.
+  //
+  // The enclave checked, before signing the seal, that the bytes parse to an
+  // entry for `fs_epoch`, that `pk_att` is exactly `fs_group_key`, and that
+  // the fields the service echoed beside them agree. It did NOT verify
+  // `epoch_entry_sig_prev`, and neither field is inside `settle_sig`: the
+  // statement's authenticity is the previous committee's signature, which
+  // the L2 `FsEpochRegistry` verifies (`advance(SignedEpoch[])`, one
+  // `SignedEpoch{epoch, Epoch{pkAtt, dst, startWwd, membersHash, prevHash},
+  // sigPrev}` per epoch, `digestOf` recomputing `digest`, `prevHash` linking
+  // to the epoch before, `sigPrev` checked under that epoch's key and tag).
+  // Because `settle_sig` covers neither field, a consumer must re-check
+  // `pk_att == fs_group_key` on the entry it received; the enclave's check is
+  // fail-fast for a broken service, not a binding a verifier can lean on.
+  //
+  // A submitter that finds the seal's `fs_epoch` above the registry's head
+  // has here what `advance` needs for this epoch, and asks the service
+  // (`GetEpoch`) for the ones between.
+  bytes epoch_entry_canonical = 14;
+  bytes epoch_entry_sig_prev = 15;
 }
 
 message ListTransactionsResponseItem {

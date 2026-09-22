@@ -1668,6 +1668,19 @@ selects the key the certificate is verified under. It is not the epoch of
 the claim pool the batch accumulated in, and nothing you operate reads it
 as one.
 
+Beside the key, every seal carries the signing epoch's **directory entry**
+(`epoch_entry_canonical`, `epoch_entry_sig_prev`): the fingerprint
+service's canonical statement that `fs_group_key` is the committee's
+attestation key for `fs_epoch`, signed by the epoch before it. The enclave
+checks the entry is consistent and names exactly the key *and* the tag it
+verified the handle under, and refuses the seal otherwise
+(`epoch_entry_invalid` on `prover_seals`). The tag is half that statement:
+the registry verifies the next epoch's signature under the tag the entry
+stores, so an entry naming another one describes a key nobody can re-check
+this seal under. The previous committee's signature is L2's to verify,
+against the `FsEpochRegistry`'s chain. Neither field is inside
+`settle_sig`: the entry's authenticity is the chain's, not the enclave's.
+
 ### 9.0 What `count` and `f_fold` say about a batch
 
 Every seal states two things about the batch's contents, beside the money:
