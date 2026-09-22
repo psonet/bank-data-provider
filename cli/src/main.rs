@@ -58,6 +58,9 @@ use bdp_sync_validator::{
     SnpRoots, SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
 };
 
+/// `cli fs-epoch`: the fingerprint service's epoch chain for the L2
+/// `FsEpochRegistry`.
+mod fs_epoch;
 /// The L2 transaction path shared by every command that sends to the
 /// enclave registry.
 mod l2;
@@ -101,6 +104,11 @@ enum Command {
     Tee {
         #[command(subcommand)]
         action: TeeAction,
+    },
+    /// The fingerprint service's epoch chain on the L2 `FsEpochRegistry`
+    FsEpoch {
+        #[command(subcommand)]
+        action: FsEpochAction,
     },
     /// Release signing of verifier-registry fragments (RFC-0016)
     Release {
@@ -332,6 +340,61 @@ struct ReportArgs {
     amd_crl: Vec<String>,
 }
 
+#[derive(Subcommand)]
+enum FsEpochAction {
+    /// Read the registry's head, fetch the epochs after it from the
+    /// fingerprint service (`GetEpoch`), check each one is consistent and
+    /// links to the one before it, and send `advance(chain)`. The contract
+    /// takes the call from any sender — every element certifies itself —
+    /// except the first append after an admin `truncate`, which it reserves
+    /// for its admin (`NotAdmin`); otherwise `--key` only has to be a key
+    /// the chain lets send. The head is read from the node, so `--registry`
+    /// is refused unless it is the address the chain publishes for this
+    /// contract. `--dry-run` stops after printing the chain and its
+    /// calldata.
+    Advance(FsEpochArgs),
+}
+
+/// Where an epoch chain is read from, on top of where the transaction goes.
+#[derive(clap::Args)]
+struct FsEpochArgs {
+    #[command(flatten)]
+    l2: L2Args,
+    /// The fingerprint service, `host:port`, plaintext unless `--fs-tls`.
+    #[arg(long, value_name = "HOST:PORT")]
+    fs: String,
+    /// Dial the fingerprint service over TLS, verified against the
+    /// platform's root certificates.
+    #[arg(long = "fs-tls")]
+    fs_tls: bool,
+    /// The last epoch to include.
+    #[arg(long, value_name = "EPOCH")]
+    to: u32,
+    /// Write the chain (head, every entry, calldata) as JSON here.
+    #[arg(long, value_name = "FILE")]
+    out: Option<String>,
+}
+
+impl FsEpochArgs {
+    /// The fingerprint service client for `--fs`; a malformed endpoint
+    /// exits before anything is read.
+    fn fingerprint_client(&self) -> bdp_fingerprint::FingerprintClient {
+        let config = bdp_fingerprint::FingerprintConfig::new(&self.fs)
+            .map(|config| bdp_fingerprint::FingerprintConfig {
+                tls_enabled: self.fs_tls,
+                ..config
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("--fs: {e}");
+                std::process::exit(2);
+            });
+        bdp_fingerprint::FingerprintClient::new(&config).unwrap_or_else(|e| {
+            eprintln!("--fs: {e}");
+            std::process::exit(2);
+        })
+    }
+}
+
 /// Where an L2 transaction goes and who sends it.
 #[derive(clap::Args)]
 struct L2Args {
@@ -342,16 +405,14 @@ struct L2Args {
     /// its address is the sender the contract holds to be the attester.
     #[arg(long)]
     key: String,
-    /// The EnclaveRegistry proxy address (`0x`-prefixed hex; mixed case is
+    /// The registry proxy address (`0x`-prefixed hex; mixed case is
     /// checked as an EIP-55 checksum). Defaults to the predeploy address
-    /// the chain publishes; pass it for a chain that holds the contract
-    /// somewhere else. The address must hold code on the node's chain.
-    #[arg(
-        long,
-        value_name = "ADDRESS",
-        default_value_t = pso_chain_abi::addresses::ENCLAVE_REGISTRY.to_checksum(None)
-    )]
-    registry: String,
+    /// the chain publishes for the registry the verb sends to — `0x52…02`
+    /// for the enclave registry, `0x52…03` for the epoch registry; pass it
+    /// for a chain that holds the contract somewhere else. The address must
+    /// hold code on the node's chain.
+    #[arg(long, value_name = "ADDRESS")]
+    registry: Option<String>,
     /// The chain id the node must report; the transaction is not signed
     /// when it reports another. Required: the registry is a predeploy and
     /// holds code on every sibling chain, so nothing else distinguishes
@@ -375,10 +436,14 @@ impl L2Args {
         std::time::Duration::from_secs(self.tx_timeout)
     }
 
-    /// `--registry` as an address. Read first in every command that sends,
-    /// so a misspelt address exits before any evidence is verified (AR-2).
-    fn registry_address(&self) -> l2::Address {
-        parse_address(&self.registry).unwrap_or_else(|e| {
+    /// `--registry` as an address, or `predeploy` when it was not given.
+    /// Read first in every command that sends, so a misspelt address exits
+    /// before any evidence is verified (AR-2).
+    fn registry_address(&self, predeploy: l2::Address) -> l2::Address {
+        let Some(text) = &self.registry else {
+            return predeploy;
+        };
+        parse_address(text).unwrap_or_else(|e| {
             eprintln!("--registry: {e}");
             std::process::exit(2);
         })
@@ -977,8 +1042,75 @@ async fn main() {
         Command::Transaction { action } => handle_transaction(cli.addr, action).await,
         Command::Attester { action } => handle_attester(action).await,
         Command::Tee { action } => handle_tee(action),
+        Command::FsEpoch { action } => handle_fs_epoch(action).await,
         Command::Release { action } => handle_release(action),
     }
+}
+
+/// Assemble the chain `--to` names, report it, write `--out` and send it.
+async fn handle_fs_epoch(action: FsEpochAction) {
+    let FsEpochAction::Advance(args) = action;
+    // Read first, so a misspelt address exits before anything is fetched.
+    let registry = args
+        .l2
+        .registry_address(pso_chain_abi::addresses::FS_EPOCH_REGISTRY);
+    // `fsEpoch_head` carries no address: the node answers for the registry
+    // its own `[l2] fs_epoch_registry` names. A send pointed anywhere else
+    // would chain onto a head read from a different contract, so the flag
+    // that only the send can follow is refused rather than half-honoured.
+    if registry != pso_chain_abi::addresses::FS_EPOCH_REGISTRY {
+        eprintln!(
+            "--registry {registry}: the head this chain links onto comes from the node's \
+             `fsEpoch_head`, which answers for the registry the node is configured with rather \
+             than for an address on the command line. Advancing {registry} means an --rpc node \
+             configured for it and no --registry."
+        );
+        std::process::exit(2);
+    }
+    let attester = load_attester_key(&args.l2.key);
+    // One client: the head read and the send go to the same node over the
+    // same connection, and an unparseable `--rpc` is caught before either.
+    let client = l2_client(&args.l2.rpc, &attester);
+    let fs = args.fingerprint_client();
+    let chain = match fs_epoch::assemble(&client, &fs, args.to).await {
+        Ok(chain) => chain,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!(
+        "FsEpochRegistry head: epoch {} (opens {}, digest {})",
+        chain.head.head,
+        chain.head.start_wwd,
+        hex::encode(&chain.head.digest[..8])
+    );
+    for entry in &chain.entries {
+        eprintln!(
+            "  Epoch {}:        opens {}, key {}…, digest {}…",
+            entry.epoch,
+            entry.start_wwd,
+            hex::encode(&entry.pk_att[16..24]),
+            hex::encode(&entry.digest[..8]),
+        );
+    }
+    if let Some(path) = &args.out {
+        let doc = serde_json::to_string_pretty(&chain.to_json()).expect("a JSON document");
+        if let Err(e) = std::fs::write(path, doc) {
+            eprintln!("cannot write {path}: {e}");
+            std::process::exit(1);
+        }
+        eprintln!("Chain written to {path}");
+    }
+    if chain.entries.is_empty() {
+        eprintln!(
+            "Nothing to advance: the registry's head is epoch {}, --to is {}.",
+            chain.head.head, chain.to
+        );
+        return;
+    }
+    let label = format!("advance (epochs {}..={})", chain.head.head + 1, chain.to);
+    send_registry_call(&args.l2, &client, registry, None, chain.calldata, &label).await;
 }
 
 fn handle_tee(action: TeeAction) {
@@ -1402,13 +1534,22 @@ fn parse_address(text: &str) -> Result<l2::Address, String> {
     Ok(address)
 }
 
+/// The L2 client for `--rpc`, signing with `key`. An endpoint that does not
+/// parse is an argument error, not an outcome on the chain.
+fn l2_client(rpc: &str, key: &bdp_sync_prover::AttesterKey) -> l2::Client {
+    l2::Client::new(rpc, key).unwrap_or_else(|e| {
+        eprintln!("--rpc: {e}");
+        std::process::exit(2);
+    })
+}
+
 /// Build the feeless transaction for `calldata`, then print it (`--dry-run`)
 /// or sign, send and wait for the receipt.
 async fn send_registry_call(
     l2: &L2Args,
+    client: &l2::Client,
     to: l2::Address,
-    key: &bdp_sync_prover::AttesterKey,
-    enclave_pk: [u8; 32],
+    enclave_pk: Option<[u8; 32]>,
     calldata: Vec<u8>,
     label: &str,
 ) {
@@ -1427,10 +1568,6 @@ async fn send_registry_call(
         eprintln!("{label}: {e}");
         std::process::exit(code);
     };
-    let client = l2::Client::new(&l2.rpc, key).unwrap_or_else(|e| {
-        eprintln!("--rpc: {e}");
-        std::process::exit(2);
-    });
     let data = hex::encode(&calldata);
     let tx = match client.prepare(to, calldata, l2.chain_id).await {
         Ok(tx) => tx,
@@ -1438,7 +1575,9 @@ async fn send_registry_call(
     };
     eprintln!("{label} transaction");
     eprintln!("  From:                 {} (attester)", client.address());
-    eprintln!("  Enclave key:          0x{}", hex::encode(enclave_pk));
+    if let Some(pk) = enclave_pk {
+        eprintln!("  Enclave key:          0x{}", hex::encode(pk));
+    }
     eprintln!("  To:                   {to}");
     // Every field is read off the request that was just built, so the
     // report describes the transaction that gets signed rather than the
@@ -1488,7 +1627,7 @@ async fn send_report(args: ReportArgs, add_measurement: bool) {
         amd_crl,
     } = args;
     let attester = load_attester_key(&l2.key);
-    let registry = l2.registry_address();
+    let registry = l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY);
     let request = load_identity_request(&identity_request);
     let (identity, vcek, product) = l2_evidence(&identity_request, &request, &amd_crl, product);
     let pk = registered_enclave_pk(enclave_pk.as_deref(), &identity);
@@ -1519,7 +1658,15 @@ async fn send_report(args: ReportArgs, add_measurement: bool) {
             "reattest",
         )
     };
-    send_registry_call(&l2, registry, &attester, pk, calldata, label).await;
+    send_registry_call(
+        &l2,
+        &l2_client(&l2.rpc, &attester),
+        registry,
+        Some(pk),
+        calldata,
+        label,
+    )
+    .await;
 }
 
 async fn handle_attester(action: AttesterAction) {
@@ -1601,7 +1748,7 @@ async fn handle_attester(action: AttesterAction) {
             amd_crl,
         } => {
             let attester = load_attester_key(&l2.key);
-            let registry = l2.registry_address();
+            let registry = l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY);
             let request = load_identity_request(&identity_request);
             let (identity, vcek, product) =
                 l2_evidence(&identity_request, &request, &amd_crl, product);
@@ -1662,9 +1809,9 @@ async fn handle_attester(action: AttesterAction) {
             .abi_encode();
             send_registry_call(
                 &l2,
+                &l2_client(&l2.rpc, &attester),
                 registry,
-                &attester,
-                identity.enclave_pk,
+                Some(identity.enclave_pk),
                 calldata,
                 "register",
             )
@@ -1678,7 +1825,7 @@ async fn handle_attester(action: AttesterAction) {
             identity_request,
         } => {
             let attester = load_attester_key(&l2.key);
-            let registry = l2.registry_address();
+            let registry = l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY);
             let pk = match (enclave_pk, identity_request) {
                 (Some(hex), _) => decode_hex32("--enclave-pk", &hex),
                 (None, Some(path)) => decode_hex32(
@@ -1692,7 +1839,15 @@ async fn handle_attester(action: AttesterAction) {
                 enclavePk: FixedBytes(pk),
             }
             .abi_encode();
-            send_registry_call(&l2, registry, &attester, pk, calldata, "retire").await;
+            send_registry_call(
+                &l2,
+                &l2_client(&l2.rpc, &attester),
+                registry,
+                Some(pk),
+                calldata,
+                "retire",
+            )
+            .await;
         }
         AttesterAction::Show { registration } => {
             let text = std::fs::read_to_string(&registration).unwrap_or_else(|e| {
@@ -3625,18 +3780,22 @@ mod tests {
         assert!(parse_address("0x1234").is_err());
     }
 
-    /// `--registry` defaults to the published registry address, spelled
-    /// by `to_checksum`, and `parse_address` checks that spelling: the
-    /// two have to agree, or every invocation without `--registry` is
-    /// refused over the CLI's own default.
+    /// `--registry` defaults to a published registry address, which the
+    /// docs and the chain's own tools spell with `to_checksum`, and
+    /// `parse_address` checks that spelling: the two have to agree, or an
+    /// operator passing the default back is refused over it.
     #[test]
-    fn test_the_registry_default_passes_its_own_checksum_check() {
-        let published = pso_chain_abi::addresses::ENCLAVE_REGISTRY;
-        assert_eq!(
-            parse_address(&published.to_checksum(None)),
-            Ok(published),
-            "the default --registry spelling must parse back to its bytes"
-        );
+    fn test_the_registry_defaults_pass_their_own_checksum_check() {
+        for published in [
+            pso_chain_abi::addresses::ENCLAVE_REGISTRY,
+            pso_chain_abi::addresses::FS_EPOCH_REGISTRY,
+        ] {
+            assert_eq!(
+                parse_address(&published.to_checksum(None)),
+                Ok(published),
+                "a default --registry spelling must parse back to its bytes"
+            );
+        }
     }
 
     /// The L2 argument definitions, as clap resolves them: `--registry`
@@ -3674,7 +3833,7 @@ mod tests {
         }
         .expect("`attester retire` parses into its own arm");
         assert_eq!(
-            l2.registry_address(),
+            l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY),
             **pso_chain_abi::addresses::ENCLAVE_REGISTRY,
             "--registry defaults to the published predeploy"
         );
