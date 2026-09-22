@@ -286,6 +286,39 @@ mod tests {
         assert!(build_enclave(&snp, manifest()).await.is_err());
     }
 
+    /// The boot document carries the manifest bytes an on-chain
+    /// registration submits, and they hash to its `rm_digest`.
+    #[test]
+    fn test_write_identity_request_carries_the_manifest_bytes() {
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let path = dir
+            .path()
+            .join("identity-request.json")
+            .to_string_lossy()
+            .into_owned();
+        let cfg = TeeConfig {
+            sealing_key: "ab".repeat(32),
+            identity_request_file: Some(path.clone()),
+            ..TeeConfig::default()
+        };
+        let enclave = local_enclave(&cfg, manifest()).expect("enclave");
+        assert_eq!(
+            write_identity_request(&cfg, &enclave).expect("written"),
+            Some(path.clone())
+        );
+        let json = std::fs::read_to_string(&path).expect("read back");
+        let parsed =
+            bdp_sync_prover::IdentityRequest::from_json(&json).expect("boot document parses");
+        assert_eq!(parsed.platform, "local");
+        assert_eq!(parsed.rm_digest, hex::encode(enclave.rm_digest()));
+        assert_eq!(
+            parsed
+                .runtime_manifest_bytes()
+                .expect("hashes to rm_digest"),
+            Some(enclave.runtime_manifest().canonical_bytes())
+        );
+    }
+
     #[test]
     fn test_install_configured_registration() {
         use bdp_sync_prover::registration::{
