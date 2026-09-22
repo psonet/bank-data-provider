@@ -26,9 +26,9 @@ use bdp_fingerprint::net::pso::transaction_fingerprinting::common::v1::{
 };
 use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_response::ItemFingerprint, ComputeBatchFingerprintRequest,
-    ComputeBatchFingerprintResponse, DedupStatus, Fingerprint, FingerprintService,
-    FingerprintServiceServer, GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest,
-    SealBatchResponse,
+    ComputeBatchFingerprintResponse, DedupStatus, EpochEntry as WireEpochEntry, Fingerprint,
+    FingerprintService, FingerprintServiceServer, GetEpochRequest, GetEpochResponse,
+    GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest, SealBatchResponse,
 };
 use bdp_sync_fingerprint::seal_request_message;
 use bdp_sync_prover::fold::FoldAccumulator;
@@ -77,8 +77,16 @@ impl StandIn {
                 String::from_utf8(self.committee.dst.clone()).expect("an ASCII tag"),
             ),
             handle_sig: Bytes::from(handle_sig),
+            epoch_entry: Some(self.epoch_entry()),
             _unknown_fields: Default::default(),
         }
+    }
+
+    /// The stand-in's directory entry in its wire form: consistent and
+    /// naming the stand-in key and tag, so the enclave accepts it; its
+    /// `sig_prev` is not a previous committee's signature, so L2 would not.
+    fn epoch_entry(&self) -> WireEpochEntry {
+        (&self.committee.epoch_entry()).into()
     }
 
     fn fold_of(&self, ctx: &[u8; 32]) -> (u64, [u8; 32]) {
@@ -322,6 +330,24 @@ impl FingerprintService for StandIn {
             handle_sig: record.handle_sig,
             attester: Bytes::copy_from_slice(&attester),
             seal_id: Bytes::copy_from_slice(&seal_id),
+            epoch_entry: record.epoch_entry,
+            _unknown_fields: Default::default(),
+        }))
+    }
+
+    async fn get_epoch(
+        &self,
+        req: Request<GetEpochRequest>,
+    ) -> Result<Response<GetEpochResponse>, Status> {
+        let epoch = req.into_inner().epoch;
+        if epoch != self.committee.epoch {
+            return Err(Status::new(
+                Code::NotFound,
+                format!("epoch {epoch} has no directory entry here"),
+            ));
+        }
+        Ok(Response::new(GetEpochResponse {
+            entry: Some(self.epoch_entry()),
             _unknown_fields: Default::default(),
         }))
     }

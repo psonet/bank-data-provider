@@ -12,7 +12,10 @@
 //! - [`settlement`]: the settlement statement a `BatchSeal` carries
 //!   (RFC-0015);
 //! - [`handle`]: the message the deduplication committee signs for a seal;
-//! - [`group_key`]: decoding of the committee key a seal discloses.
+//! - [`group_key`]: decoding of the committee key a seal discloses;
+//! - [`epoch_entry`]: the fingerprint service's epoch directory entry, the
+//!   statement that a committee key is the key of an epoch, and the checks
+//!   the enclave runs on one before a seal carries it.
 //!
 //! This crate is a leaf: it depends on the BLS12-381 arithmetic the
 //! committee key needs and on nothing else in the workspace, so a verifier
@@ -20,6 +23,7 @@
 
 pub mod address;
 pub mod domain;
+pub mod epoch_entry;
 pub mod group_key;
 pub mod handle;
 pub mod settlement;

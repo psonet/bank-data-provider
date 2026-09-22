@@ -27,6 +27,7 @@ use tracing::info;
 use bdp_integration::error::DomainError;
 use bdp_integration::{BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration};
 use bdp_metrics::{Metrics, OutcomeLabel, ReasonLabel};
+use bdp_seal_codec::epoch_entry::SignedEpochEntry;
 use bdp_sync_commitment::BatchCommitment;
 
 use crate::attestation::{AttestedBatchCommitment, BatchSeal};
@@ -49,9 +50,10 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 /// Who supplies what: `context`, `seal_id`, `count`, `f_fold`, `currency`,
 /// `units` and `atto` are the enclave's own, computed from the records the
 /// commitment covers.
-/// `fs_epoch`, `worldwide_day`, `fs_group_key` and `handle_dst` come from
-/// the committee's response, and the last two are the very values the
-/// handle verified under — the deployment configures no committee, so a
+/// `fs_epoch`, `worldwide_day`, `fs_group_key`, `handle_dst` and
+/// `epoch_entry` come from the committee's response; the key and the tag
+/// are the very values the handle verified under, and the entry has been
+/// checked to name that key — the deployment configures no committee, so a
 /// seal states which key it was made against instead of appealing to one
 /// (RFC-0015). Nothing here is supplied by the host or the submitter, which
 /// is what makes the enclave signature over these fields worth verifying.
@@ -76,6 +78,12 @@ pub struct SealInput {
     /// tell which tag the key was used with; not part of the settlement
     /// signing message, whose layout RFC-0015 fixes.
     pub handle_dst: Vec<u8>,
+    /// The signing epoch's directory entry, checked to name `fs_group_key`,
+    /// as delivered by the committee; `None` when it delivered none.
+    /// Disclosed with the seal for L2 to verify against its epoch chain;
+    /// not signed, since its authenticity is the previous committee's
+    /// signature, not the enclave's.
+    pub epoch_entry: Option<SignedEpochEntry>,
     /// ISO 4217 numeric currency code of the total.
     pub currency: u16,
     /// Whole units of the certified total.
@@ -333,6 +341,7 @@ where
                             // bytes as text.
                             handle_dst: String::from_utf8_lossy(&input.handle_dst).into_owned(),
                             fs_group_key: input.fs_group_key,
+                            epoch_entry: input.epoch_entry,
                             currency: input.currency,
                             units: input.units,
                             atto: input.atto,

@@ -10,15 +10,22 @@ license.workspace = true
 # other, so a verifier can still be built without the prover.
 
 [dependencies]
-# RFC-0015: the committee key is a compressed BLS12-381 G2 point
+# RFC-0015: the committee key is a compressed BLS12-381 G2 point; the epoch
+# directory entry carries it as EIP-2537 field elements
 ark-bls12-381.workspace = true
 ark-ec.workspace = true
+ark-ff.workspace = true
 ark-serialize.workspace = true
 
 # The attester address: secp256k1 keys, keccak-256 and hex
 hex.workspace = true
 k256.workspace = true
 sha3.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The cross-repo epoch entry fixture is JSON
+serde_json.workspace = true
 
 [lints]
 workspace = true

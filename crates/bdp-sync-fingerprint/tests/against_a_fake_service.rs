@@ -24,8 +24,8 @@ use bdp_fingerprint::net::pso::transaction_fingerprinting::common::v1::{
 use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_response::ItemFingerprint, ComputeBatchFingerprintRequest,
     ComputeBatchFingerprintResponse, DedupStatus, Direction, Fingerprint, FingerprintService,
-    FingerprintServiceServer, GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest,
-    SealBatchResponse,
+    FingerprintServiceServer, GetEpochRequest, GetEpochResponse, GetSealedBatchRequest,
+    GetSealedBatchResponse, SealBatchRequest, SealBatchResponse,
 };
 use bdp_fingerprint::{FingerprintClient, FingerprintConfig, RecordFingerprint, Window};
 use bdp_integration::error::DomainError;
@@ -226,6 +226,9 @@ impl FakeFs {
                 String::from_utf8(self.committee.dst.clone()).expect("an ASCII tag"),
             ),
             handle_sig,
+            // The signing epoch's directory entry travels with every
+            // certificate, as the service delivers it.
+            epoch_entry: Some((&self.committee.epoch_entry()).into()),
             _unknown_fields: Default::default(),
         }
     }
@@ -471,6 +474,25 @@ impl FingerprintService for FakeFs {
             handle_sig: record.handle_sig,
             attester: Bytes::copy_from_slice(&attester),
             seal_id: Bytes::copy_from_slice(&seal_id),
+            epoch_entry: record.epoch_entry,
+            _unknown_fields: Default::default(),
+        }))
+    }
+
+    async fn get_epoch(
+        &self,
+        req: Request<GetEpochRequest>,
+    ) -> Result<Response<GetEpochResponse>, Status> {
+        // The directory holds one epoch: the committee's own.
+        let epoch = req.into_inner().epoch;
+        if epoch != self.committee.epoch {
+            return Err(Status::new(
+                Code::NotFound,
+                format!("epoch {epoch} has no directory entry here"),
+            ));
+        }
+        Ok(Response::new(GetEpochResponse {
+            entry: Some((&self.committee.epoch_entry()).into()),
             _unknown_fields: Default::default(),
         }))
     }
@@ -1008,6 +1030,11 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
         "and the tag it was used with",
     );
     assert_eq!(
+        seal.epoch_entry,
+        Some(fake.committee.epoch_entry().signed()),
+        "and the signing epoch's entry, checked to name that key",
+    );
+    assert_eq!(
         (seal.count, seal.f_fold),
         (2, expected.root_bytes()),
         "the seal discloses the batch's contents: the tally the certificate covers",
@@ -1064,6 +1091,7 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
                 seal.worldwide_day,
             )),
             worldwide_day: seal.worldwide_day,
+            epoch_entry: None,
         })
         .is_ok()
     );
