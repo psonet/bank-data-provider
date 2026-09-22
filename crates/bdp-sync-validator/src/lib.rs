@@ -76,7 +76,7 @@ pub use signature::{
     verify_settlement_signature, ChangeFields, CommitmentFields, SettlementFields, HANDLE_DOMAIN,
 };
 pub use snp::{
-    verify_snp_attestation_with_crls, verify_snp_report, SnpReportSummary, SnpRoots,
+    verify_snp_attestation_with_crls, verify_snp_report, SnpProduct, SnpReportSummary, SnpRoots,
     SnpVerificationError,
 };
 // The SRS loader, so a verifier can install the prover's SRS by digest

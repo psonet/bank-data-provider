@@ -429,7 +429,7 @@ impl FingerprintClient {
             // Identity fields: the wire carries them and the service does not
             // verify them yet. `attester_sig`/`attester` are the organisation's
             // attester-key signature over the page and its address (checked by
-            // the service against the L2 AttesterRegistry, never an enclave key);
+            // the service against the L2 AttestersRegistry, never an enclave key);
             // this client holds no attester key, so they stay empty until the
             // page canonicalisation is pinned with the service.
             attester_sig: Default::default(),

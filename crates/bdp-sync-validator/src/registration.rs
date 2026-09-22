@@ -3,7 +3,7 @@
 //!
 //! A registration is the SRA's attester key certifying the enclave key. The
 //! attester key is the organisation's secp256k1 wallet key and its Ethereum
-//! address is the SRA's identity in L2's `AttesterRegistry`. The verifier
+//! address is the SRA's identity in L2's `AttestersRegistry`. The verifier
 //! checks:
 //!
 //! 1. the recoverable secp256k1 signature: it must verify under the
@@ -147,7 +147,7 @@ pub enum RegistrationVerificationError {
 ///
 /// Returns the attester address. Whether that attester is *registered* is
 /// not decided here: an infrastructure runs one attester, its registry is
-/// L2's `AttesterRegistry`, and a verifier that wants membership asks the
+/// L2's `AttestersRegistry`, and a verifier that wants membership asks the
 /// chain (the transaction processor does); this crate only establishes
 /// which attester signed.
 ///

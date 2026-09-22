@@ -17,10 +17,10 @@ that applies now.
 | Topic | Built today | Design target still open |
 |---|---|---|
 | Enclave profiles | `local` (software, sealing-key derived) and `snp` (AMD SEV-SNP, in-guest key, one hardware report per boot) | TDX / Nitro profiles |
-| Identity | Ed25519 enclave key, bound with the runtime-manifest digest into the boot report; the SRA's secp256k1 attester key certifies it (`DeploymentRegistration`). On SNP the key survives restarts (sealed cache) and is shared across instances (RA-TLS key distribution) | L2 registry with lifecycle (`active` / `revoked`) |
+| Identity | Ed25519 enclave key, bound with the runtime-manifest digest into the boot report; the SRA's secp256k1 attester key certifies it (`DeploymentRegistration`). On SNP the key survives restarts (sealed cache) and is shared across instances (RA-TLS key distribution); the deployment is recorded on the L2 `EnclaveRegistry` with a lifecycle status (4.3, 4.4) | — |
 | Instance-to-instance channel | RA-TLS: mutually attested TLS, each certificate bound by the peer's own hardware report; peers must run the same runtime manifest | Used for anything beyond key distribution (roster ops, OPRF) |
 | Instances of one deployment | `local`: instances sharing a sealing key share one identity. `snp`: one enclave key per deployment, kept across restarts in a sealed cache and handed to attested joiners over RA-TLS (RFC-0009) | Roster and eviction by resharing (design §5.3) |
-| Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment` | Submission to L2 |
+| Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment`; submitted to the L2 `EnclaveRegistry` by `cli attester register` (4.3) | — |
 | Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain, registration and, under the disclosed SRS, the RFC-0003 proofs; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
 | Storage | Every store value sealed per record with XChaCha20-Poly1305 (RFC-0010, RFC-0014): consents and sync heads under the deployment key derived from the enclave secret, snapshots and tree states under a random key per UTC day kept in the store and dropped after 60 days (which erases them), heartbeats in plaintext; deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
@@ -603,18 +603,36 @@ What is missing and how to compensate meanwhile:
 
 ## 4. Registering an enclave (the L2 step)
 
-The design registers a deployment on L2: the SRA's attester key (its
-secp256k1 wallet key, §4.1) signs `(enclave_pk, measurement set,
-platform_tcb, rm_digest)` and L2 records it under that key's Ethereum
-address with a lifecycle status (§10.3). **There is no L2 today.** What
-is built is the artefact L2 would store, produced and verified end to end
-(`platform_tcb` is recorded for L2's benefit; no verifier in this
-repository compares it with the report's TCB):
-the `DeploymentRegistration`. Which attester is *registered* is L2's
-question: an infrastructure runs one attester, the `AttesterRegistry`
-contract is the only registry of them, and a verifier that needs
-membership (the transaction processor) asks the chain. The verifiers in
-this repository establish which attester signed and stop there.
+A deployment is registered on L2: the SRA's attester key (its secp256k1
+wallet key, §4.1) signs `(enclave_pk, measurement set, platform_tcb,
+rm_digest)`, and one transaction from that key hands the signed
+registration, the enclave's SEV-SNP report with its VCEK and the runtime
+manifest to the `EnclaveRegistry` contract, which verifies all of it and
+records the deployment under the attester's Ethereum address with a
+lifecycle status (design §10.3; RFC-0008, addendum of 2026-09-22). The
+same registration bytes are also installed in the enclave, which discloses
+them in every `SyncCommitment` so a verifier without chain access can still
+tell which attester stands behind an enclave key.
+
+The steps, in order: **keygen → boot → sign → register**, then
+**reattest / add-measurement / retire** over the deployment's life.
+
+```mermaid
+flowchart LR
+    K[cli attester keygen] --> S
+    B[enclave boot writes identity-request.json] --> S[cli attester sign]
+    S --> R[cli attester register]
+    S --> F[tee.deployment_registration_file]
+    R --> L[(EnclaveRegistry)]
+    L --> A[reattest / add-measurement / retire]
+```
+
+Which attester is *registered* is the chain's question: an infrastructure
+runs one attester, the `AttestersRegistry` contract is the only registry of
+them, and `register` requires the sender to be an active member. The
+verifiers in this repository establish which attester signed and stop
+there; a consumer that needs membership asks the `EnclaveRegistry`
+(`isActive`, `isActiveFor`).
 
 ### 4.1 Create the attester key (once per SRA)
 
@@ -631,12 +649,13 @@ operator identity. Move the old file away first if that is really what
 you want.
 
 The attester key is the organisation's **secp256k1 wallet key**, and the
-printed address is its ordinary **Ethereum address** — the same address
-L2's `AttesterRegistry` records, derived the standard way
-(`keccak256` of the uncompressed public key without its `0x04` prefix,
-last 20 bytes). It is printed EIP-55 checksummed for copying; the checksum
-is a typo check on the same 20 bytes, so tools that lower-case it are
-talking about the same attester.
+printed address is its ordinary **Ethereum address** — the address the
+`AttestersRegistry` lists and the `EnclaveRegistry` records as the
+deployment's attester, derived the standard way (`keccak256` of the
+uncompressed public key without its `0x04` prefix, last 20 bytes). It is
+printed EIP-55 checksummed for copying; the checksum is a typo check on
+the same 20 bytes, so tools that lower-case it are talking about the same
+attester.
 
 The seed file holds the 32-byte scalar as hex. Losing it means a new SRA
 identity; leaking it lets someone speak for you wherever the SRA is
@@ -648,11 +667,12 @@ registration is only ever signed from a verified attestation document
 L2 lists an Ed25519 *consensus* key next to each attester. That key is the
 attester node's own L2 identity; the BDP never holds or uses it.
 
-### 4.2 Sign a registration
+### 4.2 Boot, then sign a registration
 
 Set `tee.identity_request_file` and the instance writes its identity
-request at boot: platform, enclave key, manifest digest, measurement, and
-the attestation document with its certificate chain. Sign from that file:
+request at boot: platform, enclave key, manifest digest **and the
+canonical manifest bytes** (`runtime_manifest`), measurement, and the
+attestation document with its certificate chain. Sign from that file:
 
 ```sh
 cli attester sign \
@@ -666,9 +686,11 @@ The CLI **verifies the document before signing**: on SEV-SNP the chain to
 AMD's roots, the report signature, the identity binding of the enclave key
 and manifest digest, debug and migration off, and the CRL when passed; the
 measurement and TCB that go into the registration are read out of the
-verified report, never typed. A local-profile request is self-signed and
-certifies configuration, not hardware: signing it needs `--allow-local`
-and is for development.
+verified report, never typed. It also refuses a request whose
+`runtime_manifest` does not hash to its `rm_digest`. A local-profile
+request is self-signed and certifies configuration, not hardware: signing
+it needs `--allow-local` and is for development; it cannot be registered
+on L2 (4.3).
 
 What signing deliberately does **not** check, so that a registration is
 not read as a policy decision: it does not require SMT to be off, does
@@ -678,23 +700,26 @@ is past its `nextUpdate` — only debugging and migration must be off (plus
 the CRL, when passed, must not revoke the chain). Certifying "this key
 came out of this measured enclave" is the attester's job; deciding which
 measurements and TCB levels are acceptable is the verifier's, through its
-registry (section 5.1). Pass `--also-measurement <hex>` to accept a second
-measurement during a rolling upgrade (design §9.2). Inspect the result with
-`cli attester show --registration registration.hex`; it decodes the
-payload, checks the signature and prints the address the signature
-recovers to.
+registry (section 5.1) and the contract's allow-lists (4.3). Pass
+`--also-measurement <hex>` to accept a second measurement during a rolling
+upgrade (design §9.2). Inspect the result with `cli attester show
+--registration registration.hex`; it decodes the payload, checks the
+signature and prints the address the signature recovers to.
 
-Install it: copy `registration.hex` to the hosts, set
-`tee.deployment_registration_file`, restart. The log now reads
+**Install the enclave-side copy**: copy `registration.hex` to the hosts,
+set `tee.deployment_registration_file`, restart. The log now reads
 `Deployment registered under attester 0x5e4a…`. If the file does not
 certify the running enclave, startup fails with the exact mismatch
 (`enclave key`, `measurement`, or `rm_digest`), which is the intended
-protection against serving under a stale certificate (threat A7).
+protection against serving under a stale certificate (threat A7). These
+are the same bytes the transaction below submits.
 
 **When to re-sign.** Anything the runtime manifest carries changes
-`rm_digest` and needs a new registration:
+`rm_digest` and needs a new registration (and a new on-chain record, since
+`rm_digest` is fixed in the record):
 
-- a new binary (a new measurement);
+- a new binary (a new measurement) — unless it is the same deployment
+  under a second certified measurement, which is `add-measurement` (4.4);
 - provider, upstream URL, provider environment, bank identifier scheme or
   credential id;
 - the SRS the proofs are made under (section 7.3);
@@ -706,29 +731,173 @@ so a committee key rotation never requires a re-signed registration.
 Inert settings — bind addresses, store connection, timings, log level —
 are not in the manifest and change nothing here.
 
-### 4.3 SNP deployments
+### 4.3 Register on L2
 
-With RFC-0009 the SNP enclave key is stable (sealed cache, peers), so the
-same file-based flow applies: boot the first member, sign its identity
-request, install the registration on every member. Add the other members'
-measurements with `--also-measurement` (repeatable) so one registration
-covers the whole deployment. Only a genesis (no cache, no reachable peer) produces a
-key the registration does not certify; the log then says so and the
-process starts unregistered until re-signed. The runtime registration
-endpoint (`GET /tee/identity`, `PUT /tee/registration`) remains a
-convenience follow-up, no longer a prerequisite.
+```sh
+cli attester register \
+  --rpc https://l2.example.net:8546 \
+  --chain-id 31337 \
+  --key /secure/attester.seed \
+  --registration registration.hex \
+  --identity-request /var/lib/bdp/identity-request.json \
+  --amd-crl milan.crl
+# SEV-SNP report verified: chain to AMD's roots, identity binding, debug and migration off, chain not revoked
+# Product line: Milan (from the VCEK issuer)
+# Registration certifies the verified document (attester 0x5e4A…)
+# register transaction
+#   From:                 0x5e4A… (attester)
+#   Enclave key:          0x9f2c…
+#   To:                   0x5200…0002
+#   Chain id:             31337
+#   Nonce:                7
+#   Gas limit:            8000000
+#   maxFeePerGas:         0
+#   maxPriorityFeePerGas: 0
+#   Value:                0
+#   Calldata:             3552 bytes
+# register: mined in block 1234, status ok, gas used 912345
+# 0x…                                          (transaction hash, stdout)
+```
 
-### 4.4 What consumers do with it
+`register` runs the **same verification as `sign`** on the identity request,
+then checks the registration certifies exactly that document (enclave key,
+measurement, `rm_digest`) and was signed by `--key` — the contract
+requires the sender to be the attester the registration recovers to — and
+sends `register(registration, report, vcek, product, manifest)`:
+
+| Argument | Where it comes from |
+|---|---|
+| `registration` | `registration.hex`, the `DeploymentRegistration` bytes (payload ‖ 65-byte signature) |
+| `report` | the identity request's 1184-byte SEV-SNP report |
+| `vcek` | the leaf of the identity request's `cert_chain` (DER) |
+| `product` | the AMD product line read from the VCEK's issuer (`CN=SEV-Milan` → 1, Genoa 2, Turin 3); `--product` must agree with it, and stands in only when the issuer is unknown |
+| `manifest` | the identity request's `runtime_manifest` bytes; the contract recomputes `rm_digest` from them |
+
+Only an **SEV-SNP** deployment can be registered: the contract verifies the
+report natively and has no root of trust for a self-signed local-profile
+document. An identity request without `runtime_manifest` was written by an
+enclave that predates the field; boot it from a release that writes the
+bytes and sign again.
+
+What the CLI does **not** check is the contract's, and a revert names it:
+the attester must be active in the `AttestersRegistry`
+(`AttesterNotActive`, `AttesterNotPermitted`), the measurement must be on
+the contract's allow-list (`MeasurementNotAllowed`; governance sets it from
+the published release fragment, section 2.4), the reported TCB must be at
+or above the product line's floor (`TcbBelowFloor(reported, floor)`), the
+chip must not be revoked, and the manifest's provider, base URL,
+environment and build profile must satisfy the provider's policy
+(`ProviderNotAllowed`, `BaseUrlMismatch`, `EnvironmentNotAllowed`,
+`NotReleaseBuild`). `AlreadyRegistered(enclavePk)` means the key already
+has a live record — `reattest` or `add-measurement` is what you want.
+
+**The transaction.** The L2 is feeless and senders hold no balance, so the
+CLI signs an EIP-1559 transaction with **both fee fields zero**, value
+zero and an explicit gas limit (8,000,000): a transaction carrying any
+non-zero fee is accepted by the pool and never built into a block. That is
+also what a stock Ethereum client produces here — its fee estimator reads
+a chain of zero rewards, falls back to a one-wei minimum and signs a fee
+the sender cannot pay — so the CLI sets both fields itself rather than
+leaving them to be filled in. It reads the chain id (`eth_chainId`), the
+registry's code (`eth_getCode`) and the attester's pending nonce
+(`eth_getTransactionCount`), signs with the attester key, sends
+(`eth_sendRawTransaction`) and waits for the receipt for up to
+`--tx-timeout` seconds (120 by default).
+Two refusals happen before anything is signed: a node reporting another
+chain than the `--chain-id` you named, and a `--registry` address that
+holds no code on the node's chain (a call to it would be mined as a
+successful no-op). `--chain-id` is required: the registry is a predeploy,
+so it holds code on every sibling PSO chain, and only the chain id
+separates an endpoint pointed at the wrong one from the right one.
+`--registry` defaults to the address the chain publishes for the contract
+(`0x5200…0002`) and is passed only for a chain that holds it somewhere
+else; a mixed-case address must be the EIP-55 checksummed spelling of its
+bytes. The node itself must be built against `pso-chain-abi` 0.30 or
+newer: its pool's table of permitted selectors is compiled in, and an
+older binary answers the send with `MethodNotPermitted` for all four
+verbs however the attester's permission bits are set. A revert reported
+by the pool is decoded from the error's data; a transaction mined with
+status 0 is replayed with `eth_call` at its block
+to read the reason. The message names that reason as the replay's,
+because it is: `eth_call` at block N sees the state the whole of block N
+produced, so another transaction in that same block can change what the
+replay answers. A timeout prints the hash and stops: the transaction
+is still live in the pool, so check it before sending again rather than
+assuming it failed.
+
+The exit status separates the two: **3** is an outcome that leaves a
+transaction the node may still mine — the wait for a receipt ending
+without one, a send that failed with no answer the node stands behind
+such as a proxy error or a dropped connection, and a send the node
+refused with `already known` because it holds these exact bytes — and
+**1** is a refusal that put nothing on the chain (a send the node itself
+rejected, a revert, a chain-id mismatch, a registry address without
+code). A wrapper script
+branches on 3 to mean "do not send this again" without reading stderr.
+
+A send is never repeated: a transaction the node answered for is live in
+the pool, and sending it again under a fresh nonce would put the same call
+on the chain twice, so the hash is what to check the chain with before
+sending anything again. No error names the `--rpc` endpoint — an error
+says what failed, not where — so an endpoint carrying a credential stays
+out of logs.
+
+`--dry-run` verifies everything, prints the transaction fields — chain id,
+nonce, gas limit and both zero fees, read back off the request a send
+would sign — and writes the calldata to stdout without sending; use it to
+inspect what would go out or to hand the calldata to another signer.
+
+### 4.4 Over the deployment's life
+
+With RFC-0009 the SNP enclave key is stable (sealed cache, peers), so one
+record covers the whole deployment: boot the first member, sign and
+register its identity request, install the registration on every member.
+Only a genesis (no cache, no reachable peer) produces a key the
+registration does not certify; the log then says so and the process starts
+unregistered until re-signed.
+
+The three lifecycle verbs take the same inputs as `register` minus the
+registration, and the same `--dry-run`:
+
+```sh
+# A new release: an instance running the new measurement re-attests the same
+# enclave key. The measurement must be allow-listed on the contract and, for
+# the enclave-side copy, in a re-signed registration (--also-measurement).
+cli attester add-measurement --rpc … --chain-id … --key … \
+  --identity-request /var/lib/bdp/identity-request.json --amd-crl milan.crl
+
+# Firmware or microcode moved: raise the recorded TCB and record the chip,
+# under a measurement the record already carries.
+cli attester reattest --rpc … --chain-id … --key … \
+  --identity-request /var/lib/bdp/identity-request.json --amd-crl milan.crl
+
+# Decommission: the record stays active for the registry's grace period so
+# consumers can drain it.
+cli attester retire --rpc … --chain-id … --key … --enclave-pk <hex>
+cli attester retire --rpc … --chain-id … --key … --identity-request identity-request.json
+```
+
+`add-measurement` and `reattest` verify the identity request exactly as
+`sign` does and name the record by the enclave key the verified report
+binds; `--enclave-pk` may repeat it but cannot name another record.
+`retire` needs no document, only the key; `--identity-request` reads
+`enclave_public_key` out of the file as written, without verifying the
+report behind it, so check the `Enclave key` line every send prints
+against the record you mean to retire. `revoke` — clearing a record
+outright — is governance's, not the attester's.
+
+### 4.5 What consumers do with it
 
 The CLI verifies the registration's signature — under the disclosed
 compressed key and by recovering the signer's address from it, which must
 be the same address — and that it certifies the commitment's enclave key,
 the report's measurement and the manifest digest, then prints the attester
-address (`Registration: certified by attester 0x5e4a… ✓`). It does not decide whether that attester is a
-registered one: there is no attester list on the verifier side, the L2
-`AttesterRegistry` is the registry, and the transaction processor checks
-it there. `--require-production` rejects a stream without a registration
-or with one that does not verify.
+address (`Registration: certified by attester 0x5e4a… ✓`). It does not
+decide whether that attester is a registered one: there is no attester
+list on the verifier side, the `AttestersRegistry` is the registry, and
+the transaction processor checks it there — and checks the deployment
+itself through `EnclaveRegistry.isActiveFor`. `--require-production`
+rejects a stream without a registration or with one that does not verify.
 
 ---
 
@@ -800,7 +969,7 @@ Verification order, as the CLI does it and as a consumer should:
    enclave_public_key: <the commitment's>, measurements, platform_tcb,
    rm_digest: <recomputed>, attester_public_key, signature }, enclave_pk,
    measurement, rm_digest)` returns the attester address; membership in
-   the L2 `AttesterRegistry` is the transaction processor's check, not
+   the L2 `AttestersRegistry` is the transaction processor's check, not
    this one's. The registration's
    certified key and manifest digest are deliberately not on the wire: the
    verifier plugs in the commitment's, so a registration for another key
@@ -863,7 +1032,7 @@ document rather than a set of flags (RFC-0013):
 | Field | What it decides |
 |-------|-----------------|
 | `require_production` | Apply the production attestation and source policies (same as `--require-production`). |
-| `attesters` | Whose registration of an enclave key is accepted (section 4.4). |
+| `attesters` | Whose registration of an enclave key is accepted (section 4.5). |
 | `measurements` | Which launch measurements are accepted; 48 bytes for SNP, 32 for the local profile. |
 | `tcb_floors` | Minimum version per TCB component (`bootloader`, `tee`, `snp`, `microcode`). |
 | `srs_digests` | Which KZG SRS the proofs may be made under (section 7). |
@@ -926,7 +1095,7 @@ Each release publishes its measurements as a registry fragment
 
 The registry carries no attester list. Which attester signed a
 deployment's registration is established by `verify_registration` and
-printed; whether that attester is registered is the L2 `AttesterRegistry`'s
+printed; whether that attester is registered is the L2 `AttestersRegistry`'s
 answer, asked by the transaction processor, not by a file (RFC-0013).
 
 ### 5.2 Between instances: what a peer checks (RA-TLS)

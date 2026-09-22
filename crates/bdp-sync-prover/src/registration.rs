@@ -3,7 +3,7 @@
 //!
 //! Identity is a two-level delegation. The **attester key** is the
 //! organisation's long-lived secp256k1 wallet key, whose Ethereum address
-//! is the SRA's identity in L2's `AttesterRegistry`; it signs deployment
+//! is the SRA's identity in L2's `AttestersRegistry`; it signs deployment
 //! registrations and the requests this provider makes to the fingerprint
 //! service. The **enclave key** is an Ed25519 key derived in-TEE and
 //! report-bound. A [`DeploymentRegistration`] is the attester's signature
@@ -244,7 +244,7 @@ impl DeploymentRegistration {
     /// two can never disagree about who signed.
     ///
     /// This proves the registration is *some* attester's; whether that
-    /// attester is registered is L2's `AttesterRegistry`'s question.
+    /// attester is registered is L2's `AttestersRegistry`'s question.
     pub fn verify_signature(&self) -> Result<AttesterAddress, RegistrationError> {
         let claimed = VerifyingKey::from_sec1_bytes(&self.payload.attester_public_key)
             .map_err(|_| RegistrationError::InvalidAttesterKey)?;
