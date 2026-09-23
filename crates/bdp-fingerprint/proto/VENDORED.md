@@ -23,6 +23,11 @@ Only `fingerprint.v2` is generated. `fingerprint.v1` is the compute-only surface
 served for the legacy drop-in path and is not a client of this crate's concern;
 `common/v1/timestamp.proto` is imported by nothing this crate generates.
 
+Every vendored file is pinned by its sha256 in `tests/vendored_idl.rs`, the way
+the service pins its own `proto/`: a resync updates the pins in the same commit,
+so the API change is reviewable as what it is, and an edit made here by hand
+fails the test.
+
 ## Why vendored
 
 Publishing this IDL to a registry and consuming a generated client is tracked
@@ -40,7 +45,8 @@ diff -r "$FS/fingerprint/v2" "$DST/fingerprint/v2"   # expect no output
 diff -r "$FS/common/v1"      "$DST/common/v1"        # expect only v1-only files
 
 # to update: copy the four files above, bump the revision in this table,
-# then `cargo check -p bdp-fingerprint`
+# re-pin the hashes in tests/vendored_idl.rs (`shasum -a 256`), then
+# `cargo test -p bdp-fingerprint`
 ```
 
 Two upstream properties this client depends on, worth re-checking on every resync:
