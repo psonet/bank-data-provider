@@ -43,19 +43,45 @@
 //! sync converts to the same amount and the seal total it feeds is
 //! reproducible.
 //!
+//! # One lookup per page
+//!
+//! The stage decides every record's fate first — same currency, nothing to
+//! convert, or a rate needed — and collects the distinct `(currency, instant)`
+//! pairs the page needs, in page order: records booked at one instant are one
+//! query. It then asks the [`ExchangeRateSource`](bdp_exchange_rate::ExchangeRateSource)
+//! for all of them at once (`rates`) and applies each answer to the records
+//! that share it. What the source does with the set — one batch call, several
+//! chunks, single calls against a service without the batch method — is the
+//! source's business; the stage never asks which.
+//!
+//! The rates a sync obtains are cached for the sync. The cache is a
+//! [`RateSession`](bdp_exchange_rate::RateSession) the stage creates when the
+//! sync starts and carries from page to page in its batch state
+//! ([`ConversionBatchInfo`]), so the stage owns its lifetime: a rate whose
+//! validity window covers a later page's record answers without a call, and
+//! nothing outlives the sync. The session also tallies what the lookups
+//! cost, which the stage turns into the `exchange_rate_*` metrics once per
+//! page.
+//!
 //! # Failure
 //!
 //! The fingerprint stage's policy, for the fingerprint stage's reasons. A
 //! **retryable** failure — service unreachable, deadline elapsed, a status
 //! that means "not now" — fails the whole request as `UNAVAILABLE`, so the
 //! consumer retries it and never has to tell a lost amount from an absent
-//! one. A **permanent** failure — a pair the service does not quote, an
-//! instant it holds no rate for, an answer that is malformed — serves the
-//! page, and the record carries the reason. The record is still fingerprinted
-//! and claimed: whether it can be converted has no bearing on whether it is
-//! this batch's record. (A claimed record with no amount leaves its batch
-//! without a total, which is the seal's concern, not this stage's.)
+//! one. A **permanent** failure serves the page with the reason on the
+//! record: for one query alone — a pair the service does not quote, an
+//! instant it holds no rate for — on the records that share that query; for
+//! the call as a whole — an answer whose `ref`s cannot be matched to the
+//! queries, a settlement currency the service does not quote into — on every
+//! record that needed a rate, while records needing none are unaffected. The
+//! record is still fingerprinted and claimed: whether it can be converted has
+//! no bearing on whether it is this batch's record. (A claimed record with no
+//! amount leaves its batch without a total, which is the seal's concern, not
+//! this stage's.)
 
 mod stage;
 
-pub use stage::{ConvertedChange, NotConverted, Settlement, TransactionSyncExchangeRate};
+pub use stage::{
+    ConversionBatchInfo, ConvertedChange, NotConverted, Settlement, TransactionSyncExchangeRate,
+};

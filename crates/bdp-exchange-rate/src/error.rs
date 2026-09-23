@@ -5,11 +5,16 @@
 //! should fail so a retry can recover the rate, and which reason the record
 //! carries on the wire when it should not.
 
+use std::sync::Arc;
+
 use thiserror::Error;
 use volo_grpc::Code;
 
 /// A failed rate lookup.
-#[derive(Debug, Error)]
+///
+/// `Clone`, because one answer serves every query that asked for the same
+/// pair and instant, and a failed answer is handed to each of them.
+#[derive(Debug, Clone, Error)]
 pub enum ExchangeRateError {
     /// TLS settings were configured without turning TLS on. A startup fault,
     /// refused rather than ignored: a config that names a CA reads as a
@@ -27,7 +32,7 @@ pub enum ExchangeRateError {
         message: String,
         /// The underlying I/O or certificate failure.
         #[source]
-        source: std::io::Error,
+        source: Arc<std::io::Error>,
     },
 
     /// The record's currency has no value in the contract's `Currency` enum,
@@ -97,11 +102,34 @@ pub enum ExchangeRateError {
 
     /// A successful reply that does not describe a usable rate: no rate, a
     /// rate in a currency other than the one asked for, a zero rate, or an
-    /// `atto` outside its range. A bug on one side or the other.
+    /// `atto` outside its range — or a batch answer whose `ref`s do not match
+    /// the queries asked, so the client cannot tell which queries it covers.
+    /// A bug on one side or the other.
     #[error("exchange-rate service answer is malformed: {what}")]
     MalformedResponse {
         /// What was wrong with it.
         what: String,
+    },
+
+    /// The service refused a batch as too large (`BatchTooLargeError`,
+    /// `INVALID_ARGUMENT`). The bound is the contract's 256, the same for
+    /// every implementation, and the client never sends more, so this is a
+    /// service that violates the contract. Permanent for the call: the client
+    /// neither repeats nor re-chunks the batch. The detail carries nothing:
+    /// the bound is fixed and the client knows how many queries it sent.
+    #[error(
+        "exchange-rate service refused a batch the contract requires it to accept (at most 256 queries)"
+    )]
+    BatchTooLarge,
+
+    /// A batch item came back with an `ItemStatus` this client does not know
+    /// (or `UNSPECIFIED`, which a conforming service never sends). The
+    /// contract asks a consumer to treat it as "no rate for this query" and
+    /// to keep the rest of the batch.
+    #[error("exchange-rate service answered a batch item with unknown status {status}")]
+    UnknownItemStatus {
+        /// The wire value.
+        status: i32,
     },
 }
 
@@ -119,6 +147,8 @@ impl ExchangeRateError {
             Self::Refused { .. } => "refused",
             Self::Status { code, .. } => status_label(*code),
             Self::MalformedResponse { .. } => "malformed_response",
+            Self::BatchTooLarge => "batch_too_large",
+            Self::UnknownItemStatus { .. } => "unknown_item_status",
         }
     }
 
@@ -155,7 +185,9 @@ impl ExchangeRateError {
             | Self::UnsupportedSettlementCurrency { .. }
             | Self::RateNotFound { .. }
             | Self::Refused { .. }
-            | Self::MalformedResponse { .. } => false,
+            | Self::MalformedResponse { .. }
+            | Self::BatchTooLarge
+            | Self::UnknownItemStatus { .. } => false,
         }
     }
 }
@@ -221,5 +253,7 @@ mod tests {
             what: "no rate".into()
         }
         .is_retryable());
+        assert!(!ExchangeRateError::BatchTooLarge.is_retryable());
+        assert!(!ExchangeRateError::UnknownItemStatus { status: 9 }.is_retryable());
     }
 }

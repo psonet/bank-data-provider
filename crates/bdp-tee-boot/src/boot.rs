@@ -189,12 +189,12 @@ pub async fn boot_prover<B>(
         endpoint = %exchange_rate.endpoint,
         tls = exchange_rate.uses_tls(),
         max_concurrent_calls = exchange_rate.max_concurrent_calls,
+        batch = exchange_rate.batch,
         "Exchange-rate service configured (RFC-0017)",
     );
     let converter = Arc::new(TransactionSyncExchangeRate::new(
         fingerprinter,
         rate_source,
-        exchange_rate.max_concurrent_calls,
         Arc::clone(&metrics),
     ));
 

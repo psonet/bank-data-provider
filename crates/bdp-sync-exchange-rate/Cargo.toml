@@ -15,9 +15,6 @@ bdp-sync-commitment.workspace = true
 bdp-sync-fingerprint.workspace = true
 bdp-sync-prover.workspace = true
 
-# Bounded-concurrency rate lookups, in page order
-futures.workspace = true
-
 # Date/time — the instant a record is quoted at
 chrono.workspace = true
 
@@ -25,7 +22,13 @@ chrono.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
+
+# The integration tests run the stage over the real gRPC source against the
+# client crate's fake service, with and without the batch method.
+bdp-exchange-rate = { workspace = true, features = ["test-util"] }
+# The status code a stand-in run fails with.
+volo-grpc.workspace = true
 
 [lints]
 workspace = true

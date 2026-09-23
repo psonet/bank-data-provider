@@ -544,8 +544,8 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-grpc`](crates/bdp-grpc/) | gRPC transport layer (volo-grpc), proto definitions, error mapping |
 | [`bdp-misc`](crates/bdp-misc/) | Utilities: MCC-based transaction categorization |
 | [`bdp-fingerprint`](crates/bdp-fingerprint/) | Client for the cross-provider deduplication fingerprint service: eligibility window, per-page batch calls, vendored IDL |
-| [`bdp-exchange-rate`](crates/bdp-exchange-rate/) | Client for the exchange-rate service (RFC-0017): the `ExchangeRateSource` trait, its gRPC implementation over bindings generated at build time from the contract's Buf Schema Registry module, and the half-up 18-decimal conversion with its conformance vectors |
-| [`bdp-idl-build`](crates/bdp-idl-build/) | Build-script support: `buf export` of a Buf Schema Registry contract, pinned by `buf.lock` or by commit, for volo-build |
+| [`bdp-exchange-rate`](crates/bdp-exchange-rate/) | Client for the exchange-rate service (RFC-0017): the `ExchangeRateSource` trait, its gRPC implementation over bindings generated at build time from the contract's Buf Schema Registry module — one batch call per page, a per-sync rate cache by validity window, single calls where the service lacks the batch method — and the half-up 18-decimal conversion with its conformance vectors |
+| [`bdp-idl-build`](crates/bdp-idl-build/) | Build-script support: `buf export` of a Buf Schema Registry contract, pinned by `buf.lock` or by commit, for volo-build; `BDP_IDL_SOURCE_<MODULE>` exports a local checkout instead while a contract change is unpublished |
 
 ### Sync & Commitment Crates
 
@@ -555,7 +555,7 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-sync-commitment`](crates/bdp-sync-commitment/) | Abstract commitment traits (`SyncCommitment`, `SyncCommitmentState`, `CommitmentSupport`, `SyncHeadStore`) and the commitment pipeline stage: per-account lease, proofs against the sync's roots, commitment sequence (RFC-0012) |
 | [`bdp-sync-commitment-verkle`](crates/bdp-sync-commitment-verkle/) | Verkle stem tree over KZG/BLS12-381 with membership and absence proofs (RFC-0011); SRS loading from a pinned source with `srs_digest` (RFC-0010) |
 | [`bdp-sync-fingerprint`](crates/bdp-sync-fingerprint/) | Fingerprinting pipeline stage: enriches each claimed record with its cross-provider deduplication fingerprint |
-| [`bdp-sync-exchange-rate`](crates/bdp-sync-exchange-rate/) | Settlement-amount pipeline stage (RFC-0017): converts each consumption record into the request's settlement currency and delivers the amount and rate, or the reason it has neither |
+| [`bdp-sync-exchange-rate`](crates/bdp-sync-exchange-rate/) | Settlement-amount pipeline stage (RFC-0017): collects a page's distinct currency-and-instant pairs, fetches their rates once, converts each consumption record into the request's settlement currency and delivers the amount and rate, or the reason it has neither |
 | [`bdp-seal-codec`](crates/bdp-seal-codec/) | Byte layouts the enclave and every verifier must agree on, in one leaf crate: RFC-0008 domain tags, the length-prefixed wire cursor, the settlement statement, the committee handle message and the committee key decoder (RFC-0015); `bdp-sync-prover` and `bdp-sync-validator` both depend on it and on nothing of each other |
 | [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs under the disclosed SRS, Ed25519 change and commitment signatures (with sequence), runtime manifest and source policy, TEE attestation reports, deployment registrations (Rust + C FFI) |
 | [`bdp-sync-prover`](crates/bdp-sync-prover/) | TEE attestation pipeline stage: per-change Ed25519 signing, attestation generation, enclave abstraction trait, verification registry (RFC-0004) |
