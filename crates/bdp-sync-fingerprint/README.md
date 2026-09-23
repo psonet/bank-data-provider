@@ -18,6 +18,7 @@ service about one batch.
 graph TD
     PROVER["TransactionSyncProver<br/><i>bdp-sync-prover</i>"]
     FP["TransactionSyncFingerprinter<br/><i>bdp-sync-fingerprint</i>"]
+    XR["TransactionSyncExchangeRate<br/><i>bdp-sync-exchange-rate</i>"]
     TSC["TransactionSyncCommitment<br/><i>bdp-sync-commitment</i>"]
     CLIENT["FingerprintClient<br/><i>bdp-fingerprint</i>"]
     FS["Fingerprint Service<br/><i>threshold OPRF, first-claim dedup</i>"]
@@ -26,7 +27,8 @@ graph TD
 
     PROVER --> FP
     PROVER -->|"one seal per claimed batch"| SEALER
-    FP --> TSC
+    FP -->|"claims settled records only"| XR
+    XR --> TSC
     FP --> CLIENT
     SEALER --> CLIENT
     CLIENT -->|"one call per page"| FS
@@ -37,11 +39,12 @@ graph TD
 ### Placement
 
 ```
-TransactionSyncAdapter               (raw bank API -> TransactionChange)
-  -> TransactionSyncCommitment       (enriches with proofs -> CommitmentChange)
-    -> TransactionSyncFingerprinter  (this crate)
-      -> TransactionSyncProver       (Ed25519 signature + TEE attestation)
-        -> TransactionSyncOrchestrator  (consent + pagination + streaming -> gRPC)
+TransactionSyncAdapter                 (raw bank API -> TransactionChange)
+  -> TransactionSyncCommitment         (enriches with proofs -> CommitmentChange)
+    -> TransactionSyncExchangeRate     (settlement amount and rate -> ConvertedChange, RFC-0017)
+      -> TransactionSyncFingerprinter  (this crate)
+        -> TransactionSyncProver       (Ed25519 signature + TEE attestation)
+          -> TransactionSyncOrchestrator  (consent + pagination + streaming -> gRPC)
 ```
 
 **Below the commitment stage**, because the fingerprint is a derived value
@@ -51,6 +54,19 @@ something the record does not contain -- and, because this stage fails open,
 the same record would hash differently depending on whether the service was
 reachable, so the next sync would report it as modified when nothing about it
 had changed.
+
+**Below the exchange-rate stage** — this stage wraps its change, so the
+conversion has run first — because a record belongs in a settlement batch
+only when it can be settled. A claim cannot be undone, and the batch's
+certified total is made over the claimed records, so the settlement verdict
+has to exist before the claim goes out. The stage reads it through
+`HasSettlement`: under a settlement currency it claims only a record that
+carries an amount — one whose rate was obtained and, in `refuse` mode,
+checked and passed — and delivers the rest with `NOT_SETTLEABLE` beside the
+reason they have no amount. A request that names no settlement currency
+claims as it always did. The claim carries the settlement amount, so with a
+settlement currency named every batch with claimed records totals in that
+currency and seals.
 
 **Above the prover**, at no cost to the signing payload: the stage implements
 `ProvedChange` by delegating to what it wraps, so the prover signs straight
@@ -77,9 +93,11 @@ no fingerprint. Retrying only repeats it.
 
 Records that simply cannot be fingerprinted are neither: not settled — no
 settlement date, or not posted yet — outside the window, not consumption,
-cancelled, zero-amount, an unknown currency. Those are
-routine — most of a first historical sync is not fingerprintable at all — and the
-page is served with each record's own reason.
+cancelled, zero-amount, an unknown currency, or — under a settlement
+currency — not settleable, because the exchange-rate stage below left the
+record without an amount. Those are routine — most of a first historical
+sync is not fingerprintable at all — and the page is served with each
+record's own reason.
 
 ## What a delivered fingerprint means
 
@@ -171,7 +189,7 @@ organisation's attester key installs this sealer; one without it installs
 | `FingerprintedChange<C>` | A change plus the fingerprint of the record it concerns, if this batch claimed it |
 | `FingerprintBatchInfo<BI>` | Per-batch state: the starting position the context derives from |
 | `NotFingerprinted` | Why a record carries no fingerprint — the reason delivered on the wire and used as the metric label |
-| `HasRecord` | What the stage needs of an inner change: the record, or `None` for a removal |
+| `HasRecord`, `HasSettlement` (from `bdp-sync-exchange-rate`) | What the stage needs of an inner change: the record, or `None` for a removal, and the exchange-rate stage's verdict on settling it |
 | `FingerprintSealer` | The production `CommitteeSealer`: signs a seal proposal with the attester key and sends it |
 | `seal_request_message` | The canonical bytes the attester signs — a cross-repo contract, byte-pinned |
 
@@ -183,6 +201,7 @@ organisation's attester key installs this sealer; one without it installs
 | `bdp-fingerprint` | The fingerprint-service client, eligibility window, dedup verdicts |
 | `bdp-sync-commitment` | `CommitmentChange`, `BatchCommitment` |
 | `bdp-sync-prover` | `ProvedChange` -- the seam that lets this stage sit under the prover; `CommitteeSealer`, `AttesterKey` and the fold, for the seal |
+| `bdp-sync-exchange-rate` | `HasRecord` and `HasSettlement` -- the seams this stage reads the record and its settlement verdict through; `Settlement`, whose amount the claim carries |
 | `bdp-metrics` | Page, record, verdict and latency metrics |
 | `sha2` | Batch-context derivation |
 | `hex` | Contexts and attester addresses in logs |
@@ -205,8 +224,7 @@ cannot certify and a lost answer each end where they should.
 
 ## Not here yet
 
-A batch whose claimed records span several currencies has no total until
-they are converted into the one it settles in, so it is not sealed. Nor is
-one whose claimed records straddle a committee epoch boundary: the tally is
-keyed by context alone, the committee's pool is per `(ctx, fs_epoch)`, and
-returning the epoch per record from the claim response is the follow-up.
+A batch claimed under a request that named no settlement currency totals in
+the records' own currencies; one that spans several has no total and is not
+sealed (`MixedCurrencies`). With a settlement currency named this cannot
+happen: every claimed record carries its amount in that currency.

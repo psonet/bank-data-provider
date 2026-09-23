@@ -6,8 +6,8 @@
 //! - the **per-change signature** on every `TransactionChange`, bound to
 //!   the change, its proofs, and the sync session (`SYNC_CHANGE`, `0x11`);
 //! - the **commitment signature** on the final `SyncCommitment`, bound to
-//!   the root pair, cursor, count, timestamp and manifest digest
-//!   (`SYNC_COMMITMENT`, `0x13`).
+//!   the root pair, cursor, count, timestamp, manifest digest, sequence
+//!   and the digest of the reference evidence (`SYNC_COMMITMENT`, `0x13`).
 //!
 //! Both are re-implemented here from raw wire components so that a
 //! verifier can work without domain-type dependencies. The server side is
@@ -36,6 +36,8 @@
 //!   ‖ u64le(transaction_count)
 //!   ‖ i64le(sync_timestamp_secs)
 //!   ‖ rm_digest (32 bytes)
+//!   ‖ u64le(sequence)                     (RFC-0012)
+//!   ‖ evidence_digest (32 bytes)          (RFC-0018; all zero without evidence)
 //! ```
 
 use bdp_seal_codec::group_key::decode_group_key;
@@ -145,7 +147,15 @@ pub struct CommitmentFields<'a> {
     pub rm_digest: &'a [u8; 32],
     /// Position in the account's chain of commitments (RFC-0012).
     pub sequence: u64,
+    /// Digest of the disclosed `reference_evidence` (RFC-0018), as
+    /// [`crate::reference::evidence_digest`] recomputes it from the wire,
+    /// or [`NO_REFERENCE_EVIDENCE`] when the commitment carries none.
+    pub evidence_digest: &'a [u8; 32],
 }
+
+/// The evidence digest of a commitment that discloses no reference
+/// evidence (RFC-0018): all zero.
+pub use bdp_seal_codec::reference::NO_REFERENCE_EVIDENCE;
 
 /// Domain of the committee's handle message (RFC-0015, v3). Not part of
 /// the RFC-0008 tag space: it is the deduplication committee's own domain,
@@ -268,8 +278,8 @@ pub fn decode_committee_key(key: &[u8]) -> Result<(), String> {
     decode_group_key(key).map(|_| ())
 }
 
-/// Build the exact bytes the enclave signed for a commitment (RFC-0008,
-/// `sequence` appended by RFC-0012).
+/// Build the exact bytes the enclave signed for a commitment (RFC-0008;
+/// `sequence` appended by RFC-0012, `evidence_digest` by RFC-0018).
 pub fn build_commitment_signing_message(
     consent_id: &str,
     account_id: &str,
@@ -285,6 +295,7 @@ pub fn build_commitment_signing_message(
     body.extend_from_slice(&fields.sync_timestamp_secs.to_le_bytes());
     body.extend_from_slice(fields.rm_digest);
     body.extend_from_slice(&fields.sequence.to_le_bytes());
+    body.extend_from_slice(fields.evidence_digest);
     tagged_message(TAG_SYNC_COMMITMENT, &body)
 }
 
@@ -461,9 +472,11 @@ pub unsafe extern "C" fn bdp_verify_change_signature(
 /// # Safety
 ///
 /// All pointer parameters must point to valid, readable memory of the
-/// specified size. `rm_digest` must be 32 bytes, `signature` 64 bytes,
-/// `public_key` 32 bytes. Length-qualified pointers must have at least the
-/// corresponding `_len` bytes.
+/// specified size. `rm_digest` and `evidence_digest` must be 32 bytes
+/// (`evidence_digest` all zero for a commitment without reference
+/// evidence, RFC-0018), `signature` 64 bytes, `public_key` 32 bytes.
+/// Length-qualified pointers must have at least the corresponding `_len`
+/// bytes.
 #[cfg(feature = "ffi")]
 #[no_mangle]
 #[allow(clippy::too_many_arguments)] // flat C ABI mirrors the wire fields
@@ -482,6 +495,7 @@ pub unsafe extern "C" fn bdp_verify_commitment_signature(
     sync_timestamp_secs: i64,
     rm_digest: *const u8,
     sequence: u64,
+    evidence_digest: *const u8,
     signature: *const u8,
     public_key: *const u8,
 ) -> i32 {
@@ -491,6 +505,7 @@ pub unsafe extern "C" fn bdp_verify_commitment_signature(
         || commitment_root.is_null()
         || next_cursor.is_null()
         || rm_digest.is_null()
+        || evidence_digest.is_null()
         || signature.is_null()
         || public_key.is_null()
     {
@@ -512,6 +527,7 @@ pub unsafe extern "C" fn bdp_verify_commitment_signature(
     let commitment_root =
         unsafe { std::slice::from_raw_parts(commitment_root, commitment_root_len) };
     let rm_digest = unsafe { &*(rm_digest as *const [u8; 32]) };
+    let evidence_digest = unsafe { &*(evidence_digest as *const [u8; 32]) };
     let signature = unsafe { &*(signature as *const [u8; 64]) };
     let public_key = unsafe { &*(public_key as *const [u8; 32]) };
 
@@ -523,6 +539,7 @@ pub unsafe extern "C" fn bdp_verify_commitment_signature(
         sync_timestamp_secs,
         rm_digest,
         sequence,
+        evidence_digest,
     };
     match verify_commitment_signature(consent_id, account_id, &fields, signature, public_key) {
         Ok(()) => 1,
@@ -904,6 +921,11 @@ mod tests {
             srs_digest: [0xD1; 32],
             jurisdiction: String::new(),
             upstream_pins: Vec::new(),
+            exchange_rate_endpoint: String::new(),
+            exchange_rate_pins: Vec::new(),
+            reference_sources: Vec::new(),
+            max_deviation_bps: 500,
+            reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
         };
         let enclave = LocalEnclave::new(SealingKey::new([0x42; 32]), manifest).unwrap();
         let rm = *enclave.rm_digest();
@@ -1040,6 +1062,7 @@ mod tests {
     fn test_verify_commitment_signature_roundtrip_and_tamper() {
         let (signing_key, public_key) = keypair();
         let rm = [0x5A; 32];
+        let ev = [0xE1; 32];
         let fields = CommitmentFields {
             prev_commitment_root: &[0x01; 48],
             commitment_root: &[0x02; 48],
@@ -1048,6 +1071,7 @@ mod tests {
             sync_timestamp_secs: 1_700_000_000,
             rm_digest: &rm,
             sequence: 3,
+            evidence_digest: &ev,
         };
         let signature = signing_key
             .sign(&build_commitment_signing_message("c", "a", &fields))
@@ -1085,6 +1109,10 @@ mod tests {
                 sequence: 4,
                 ..fields
             },
+            CommitmentFields {
+                evidence_digest: &NO_REFERENCE_EVIDENCE,
+                ..fields
+            },
         ];
         for (i, v) in variants.iter().enumerate() {
             assert!(
@@ -1119,6 +1147,7 @@ mod tests {
         );
 
         let rm = [0x5A; 32];
+        let ev = [0xE2; 32];
         let fields = CommitmentFields {
             prev_commitment_root: &[0x01; 48],
             commitment_root: &[0x02; 48],
@@ -1127,6 +1156,7 @@ mod tests {
             sync_timestamp_secs: -1,
             rm_digest: &rm,
             sequence: 12,
+            evidence_digest: &ev,
         };
         assert_eq!(
             build_commitment_signing_message("c", "a", &fields),
@@ -1140,6 +1170,7 @@ mod tests {
                     sync_timestamp_secs: -1,
                     rm_digest: &rm,
                     sequence: 12,
+                    evidence_digest: &ev,
                 }
             )
         );
@@ -1164,6 +1195,11 @@ mod tests {
             srs_digest: [0u8; 32],
             jurisdiction: String::new(),
             upstream_pins: Vec::new(),
+            exchange_rate_endpoint: String::new(),
+            exchange_rate_pins: Vec::new(),
+            reference_sources: Vec::new(),
+            max_deviation_bps: 500,
+            reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
         };
         let enclave = LocalEnclave::new([9u8; 32].into(), manifest).expect("enclave");
         let pk = enclave.public_key();

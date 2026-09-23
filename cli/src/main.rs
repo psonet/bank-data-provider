@@ -28,8 +28,8 @@ use bdp_grpc::net::pso::sra::provider::account::v1::{
 // Transaction service types
 use bdp_grpc::net::pso::sra::provider::transaction::v1::{
     list_transactions_request::After, list_transactions_response_item, ChangeType,
-    ListTransactionsRequest, TransactionServiceClient, TransactionServiceClientBuilder,
-    TransactionStatus,
+    ListTransactionsRequest, ReferenceEvidence as ProtoReferenceEvidence, TransactionServiceClient,
+    TransactionServiceClientBuilder, TransactionStatus,
 };
 
 // Attestation types
@@ -37,6 +37,7 @@ use bdp_grpc::net::pso::sra::provider::attestation::v1::TeePlatform as ProtoTeeP
 
 // Common types
 use bdp_grpc::google::protobuf::Timestamp;
+use bdp_grpc::net::pso::common::v1::Currency as ProtoCurrency;
 use bdp_grpc::net::pso::sra::provider::common::v1::Locale;
 
 // Error detail types
@@ -49,14 +50,19 @@ use pilota::pb::well_known_types::any::Any;
 
 // Verification
 use bdp_sync_validator::{
-    check_srs_digest, compute_content_hash, compute_id_hash, crl_ders, decode_committee_key,
-    decode_seal_fold, install_srs_from_spec, is_dev_srs, manifest_digest, verify_change_proof,
+    check_srs_digest, compute_content_hash, compute_id_hash, crl_ders, currency_code,
+    currency_name, decode_committee_key, decode_seal_fold, evidence_digest, install_srs_from_spec,
+    is_dev_srs, manifest_digest, money_to_decimal, pem_certificates, verify_change_proof,
     verify_change_signature, verify_commitment_signature, verify_local_attestation,
+    verify_reference_evidence_digest, verify_reference_route, verify_reference_sources,
     verify_registration, verify_settlement_signature, verify_snp_attestation_with_crls,
-    AttestationPolicy, ChangeFields, CommitmentFields, ManifestFields, PreviousProof, ProofFields,
-    ProofVerificationError, RegistrationFields, RevocationFacts, SettlementFields, SnpProduct,
-    SnpRoots, SourcePolicy, SrsFormat, SrsSpec, VerifierRegistry,
+    AttestationPolicy, ChainError, ChangeFields, CommitmentFields, Deviation, ManifestFields,
+    PreviousProof, ProofFields, ProofVerificationError, ReferenceEvidence, ReferenceRow,
+    ReferenceSource, RegistrationFields, RevocationFacts, RouteFields, SettlementFields,
+    SnpProduct, SnpRoots, SourcePolicy, SourceReport, SrsFormat, SrsSpec, VerifierRegistry,
+    REFERENCE_MODE_REFUSE, REFERENCE_MODE_WARN,
 };
+use sha2::{Digest, Sha256};
 
 /// `cli fs-epoch`: the fingerprint service's epoch chain for the L2
 /// `FsEpochRegistry`.
@@ -610,6 +616,30 @@ enum TransactionAction {
         /// policy rejects a chain it cannot check.
         #[arg(long = "amd-crl", value_name = "FILE")]
         amd_crl: Vec<String>,
+        /// Ask for settlement amounts in this currency (RFC-0017; ISO 4217
+        /// alpha-3 or numeric, e.g. `EUR`). Every converted change then
+        /// carries its rate and the reference route the enclave judged it
+        /// by (RFC-0018), which this command recomputes.
+        #[arg(long = "settlement-currency", value_name = "CODE")]
+        settlement_currency: Option<String>,
+        /// Base URL of the provider's management HTTP surface, e.g.
+        /// `http://provider.example:9090`: the certificate chains the
+        /// reference evidence names by leaf hash are fetched from
+        /// `<BASE>/tee/reference-certs/{hex}` (RFC-0018). Without it, and
+        /// without a `--reference-cert` for the leaf, a source's chain is
+        /// unresolved, which `--require-production` rejects.
+        #[arg(long = "reference-certs-url", value_name = "BASE")]
+        reference_certs_url: Option<String>,
+        /// A certificate chain a bank presented, PEM, leaf first
+        /// (RFC-0018; repeatable): resolves the leaf hash it starts with
+        /// without asking the provider, e.g. from a CT log.
+        #[arg(long = "reference-cert", value_name = "FILE")]
+        reference_cert: Vec<String>,
+        /// Extra root certificates (PEM; repeatable) bank chains may
+        /// validate against, on top of the bundled Mozilla roots and the
+        /// registry's `reference_roots` (RFC-0018).
+        #[arg(long = "reference-root", value_name = "FILE")]
+        reference_root: Vec<String>,
     },
     /// Continue from a previous cursor
     Continue {
@@ -663,7 +693,28 @@ enum TransactionAction {
         /// AMD certificate revocation list, PEM or DER (RFC-0016; repeatable).
         #[arg(long = "amd-crl", value_name = "FILE")]
         amd_crl: Vec<String>,
+        /// Ask for settlement amounts in this currency (RFC-0017).
+        #[arg(long = "settlement-currency", value_name = "CODE")]
+        settlement_currency: Option<String>,
+        /// Base URL of the provider's management HTTP surface (RFC-0018).
+        #[arg(long = "reference-certs-url", value_name = "BASE")]
+        reference_certs_url: Option<String>,
+        /// A bank's certificate chain, PEM, leaf first (RFC-0018; repeatable).
+        #[arg(long = "reference-cert", value_name = "FILE")]
+        reference_cert: Vec<String>,
+        /// Extra root certificates, PEM (RFC-0018; repeatable).
+        #[arg(long = "reference-root", value_name = "FILE")]
+        reference_root: Vec<String>,
     },
+}
+
+/// The RFC-0018 inputs of `transaction load` / `continue` that are not the
+/// registry's: where chains come from and which roots they may chain to.
+struct ReferenceInputs {
+    settlement_currency: Option<String>,
+    certs_url: Option<String>,
+    cert_files: Vec<String>,
+    root_files: Vec<String>,
 }
 
 /// Load and merge the verifier's `--registry` policy files and the
@@ -1243,6 +1294,77 @@ fn write_secret_file(path: &str, contents: &str) -> std::io::Result<()> {
 /// A pin of any other length is not a digest this verifier can compare,
 /// and silently dropping it would surface later as an unexplained
 /// manifest digest mismatch: name the entry and stop.
+/// The disclosed reference evidence (RFC-0018), read back into the canonical
+/// type — `from_parts` re-sorts, so a provider that shuffled the wire order
+/// still yields the digest of the set, and a change's indices are checked
+/// against the canonical order the enclave used.
+fn decode_reference_evidence(
+    evidence: &ProtoReferenceEvidence,
+) -> Result<ReferenceEvidence, String> {
+    let mut sources = Vec::with_capacity(evidence.sources.len());
+    for (i, s) in evidence.sources.iter().enumerate() {
+        let leaf: [u8; 32] = s.leaf_sha256.as_ref().try_into().map_err(|_| {
+            format!(
+                "reference_evidence.sources[{i}]: leaf_sha256 is {} bytes, expected 32",
+                s.leaf_sha256.len()
+            )
+        })?;
+        let observed_at = s
+            .observed_at
+            .as_ref()
+            .ok_or_else(|| format!("reference_evidence.sources[{i}]: observed_at is missing"))?;
+        sources.push(ReferenceSource {
+            source_key: s.source_key.to_string(),
+            host: s.host.to_string(),
+            observed_at_secs: observed_at.seconds,
+            leaf_sha256: leaf,
+        });
+    }
+    let mut rows = Vec::with_capacity(evidence.rows.len());
+    for (i, r) in evidence.rows.iter().enumerate() {
+        let value_date = chrono::NaiveDate::parse_from_str(r.value_date.as_ref(), "%Y-%m-%d")
+            .map_err(|e| {
+                format!(
+                    "reference_evidence.rows[{i}]: value_date {:?}: {e}",
+                    r.value_date.as_ref() as &str
+                )
+            })?;
+        let rate: rust_decimal::Decimal = r.rate.parse().map_err(|e| {
+            format!(
+                "reference_evidence.rows[{i}]: rate {:?}: {e}",
+                r.rate.as_ref() as &str
+            )
+        })?;
+        rows.push(ReferenceRow {
+            source_key: r.source_key.to_string(),
+            base: u16::try_from(r.base.inner())
+                .map_err(|_| format!("reference_evidence.rows[{i}]: base {}", r.base.inner()))?,
+            quote: u16::try_from(r.quote.inner())
+                .map_err(|_| format!("reference_evidence.rows[{i}]: quote {}", r.quote.inner()))?,
+            value_date,
+            rate,
+        });
+    }
+    let decoded = ReferenceEvidence::from_parts(sources.clone(), rows.clone());
+    if decoded.sources().len() != sources.len() || decoded.rows().len() != rows.len() {
+        return Err("reference_evidence carries duplicate sources or rows".to_string());
+    }
+    Ok(decoded)
+}
+
+/// `REFERENCE_SKIP_REASON_*` for the summary.
+fn reference_skip_label(reason: i32) -> &'static str {
+    match reason {
+        0 => "checked",
+        1 => "disabled",
+        2 => "no route",
+        3 => "unavailable",
+        4 => "same currency",
+        5 => "outside window",
+        _ => "unknown",
+    }
+}
+
 fn disclosed_upstream_pins<B: AsRef<[u8]>>(pins: &[B]) -> Vec<[u8; 32]> {
     pins.iter()
         .enumerate()
@@ -2193,6 +2315,50 @@ struct BufferedChange {
     curr_proof: Vec<u8>,
     /// Ed25519 signature (64 bytes).
     signature: Vec<u8>,
+    /// The rate the change was converted at and the reference route it
+    /// discloses (RFC-0018), when it carries an `exchange_rate`.
+    reference: Option<DisclosedRoute>,
+}
+
+/// A change's `exchange_rate`, as far as the reference check reads it.
+struct DisclosedRoute {
+    route: Vec<u32>,
+    from: u16,
+    to: u16,
+    service_units: u64,
+    service_atto: u64,
+    has_settlement_amount: bool,
+    skip_reason: i32,
+}
+
+/// Fetch the chain a leaf hash names from the provider's retrieval
+/// endpoint (RFC-0018): `<base>/tee/reference-certs/{hex}`, PEM, leaf
+/// first. `Ok(None)` when the provider never observed that leaf.
+async fn fetch_reference_chain(
+    client: &reqwest::Client,
+    base: &str,
+    leaf: &[u8; 32],
+) -> Result<Option<Vec<Vec<u8>>>, String> {
+    let url = format!(
+        "{}/tee/reference-certs/{}",
+        base.trim_end_matches('/'),
+        hex::encode(leaf)
+    );
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(format!("{url}: HTTP {}", response.status()));
+    }
+    let pem = response.text().await.map_err(|e| format!("{url}: {e}"))?;
+    pem_certificates(&pem)
+        .map(Some)
+        .map_err(|e| format!("{url}: {e}"))
 }
 
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
@@ -2214,6 +2380,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         after_head,
         registry,
         amd_crl,
+        reference_inputs,
     ) = match action {
         TransactionAction::Load {
             consent,
@@ -2230,6 +2397,10 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             registry,
             release_fragment,
             amd_crl,
+            settlement_currency,
+            reference_certs_url,
+            reference_cert,
+            reference_root,
         } => (
             consent,
             account,
@@ -2246,6 +2417,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             parse_after_or_exit(after),
             load_registries(require_production, &registry, &release_fragment),
             amd_crl,
+            ReferenceInputs {
+                settlement_currency,
+                certs_url: reference_certs_url,
+                cert_files: reference_cert,
+                root_files: reference_root,
+            },
         ),
         TransactionAction::Continue {
             consent,
@@ -2262,6 +2439,10 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             registry,
             release_fragment,
             amd_crl,
+            settlement_currency,
+            reference_certs_url,
+            reference_cert,
+            reference_root,
         } => (
             consent,
             account,
@@ -2274,8 +2455,49 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             parse_after_or_exit(after),
             load_registries(require_production, &registry, &release_fragment),
             amd_crl,
+            ReferenceInputs {
+                settlement_currency,
+                certs_url: reference_certs_url,
+                cert_files: reference_cert,
+                root_files: reference_root,
+            },
         ),
     };
+    // RFC-0018: the roots bank chains may validate against, and the chains
+    // handed in by file (keyed by the leaf hash they start with).
+    let mut reference_roots = registry
+        .reference_root_set()
+        .expect("registry validated on load");
+    for path in &reference_inputs.root_files {
+        let pem = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("--reference-root {path}: {e}");
+            std::process::exit(2);
+        });
+        reference_roots.add_pem(&pem).unwrap_or_else(|e| {
+            eprintln!("--reference-root {path}: {e}");
+            std::process::exit(2);
+        });
+    }
+    let mut reference_chains: std::collections::BTreeMap<[u8; 32], Vec<Vec<u8>>> =
+        std::collections::BTreeMap::new();
+    for path in &reference_inputs.cert_files {
+        let pem = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("--reference-cert {path}: {e}");
+            std::process::exit(2);
+        });
+        let chain = pem_certificates(&pem).unwrap_or_else(|e| {
+            eprintln!("--reference-cert {path}: {e}");
+            std::process::exit(2);
+        });
+        let leaf: [u8; 32] = Sha256::digest(&chain[0]).into();
+        reference_chains.insert(leaf, chain);
+    }
+    let settlement_currency = reference_inputs.settlement_currency.as_deref().map(|code| {
+        currency_code(code).unwrap_or_else(|| {
+            eprintln!("--settlement-currency {code}: not an ISO 4217 code in force");
+            std::process::exit(2);
+        })
+    });
     // RFC-0016: revocation lists from the registry and the flags.
     let mut amd_crls = registry
         .amd_crl_bytes()
@@ -2347,6 +2569,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             nanos: 0,
             ..Default::default()
         }),
+        settlement_currency: settlement_currency
+            .map(|c| ProtoCurrency::from(i32::from(c)))
+            .unwrap_or_default(),
         ..Default::default()
     };
 
@@ -2418,6 +2643,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         srs_digest: [u8; 32],
         jurisdiction: String,
         upstream_pins: Vec<[u8; 32]>,
+        exchange_rate_endpoint: String,
+        exchange_rate_pins: Vec<[u8; 32]>,
+        reference_sources: Vec<(String, String)>,
+        max_deviation_bps: u32,
+        reference_mode: u8,
     }
     impl DisclosedManifest {
         fn fields(&self) -> ManifestFields<'_> {
@@ -2434,10 +2664,19 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 srs_digest: &self.srs_digest,
                 jurisdiction: &self.jurisdiction,
                 upstream_pins: &self.upstream_pins,
+                exchange_rate_endpoint: &self.exchange_rate_endpoint,
+                exchange_rate_pins: &self.exchange_rate_pins,
+                reference_sources: &self.reference_sources,
+                max_deviation_bps: self.max_deviation_bps,
+                reference_mode: self.reference_mode,
             }
         }
     }
     let mut runtime_manifest: Option<DisclosedManifest> = None;
+    // RFC-0018: the reference evidence, decoded back into the canonical
+    // type so its digest recomputes; a malformed one is a rejection.
+    let mut reference_evidence: Option<ReferenceEvidence> = None;
+    let mut reference_evidence_error: Option<String> = None;
 
     /// The disclosed deployment registration, owned. The enclave key and
     /// manifest digest it certifies are the commitment's own (RFC-0008).
@@ -2579,6 +2818,22 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
                         hash_duration += hash_start.elapsed();
 
+                        // RFC-0018: the rate and the route the enclave
+                        // judged it by, recomputed once the evidence arrives.
+                        let reference = change.exchange_rate.as_ref().map(|xr| DisclosedRoute {
+                            route: xr.reference_route.clone(),
+                            from: xr.source.inner() as u16,
+                            to: xr
+                                .rate
+                                .as_ref()
+                                .map(|m| m.currency.inner() as u16)
+                                .unwrap_or(0),
+                            service_units: xr.rate.as_ref().map(|m| m.units).unwrap_or(0),
+                            service_atto: xr.rate.as_ref().map(|m| m.atto).unwrap_or(0),
+                            has_settlement_amount: change.settlement_amount.is_some(),
+                            skip_reason: xr.reference_skip_reason.inner(),
+                        });
+
                         // Buffer for deferred verification.
                         buffered_changes.push(BufferedChange {
                             change_type: change_type_byte,
@@ -2588,6 +2843,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             prev_value: change.prev_value.to_vec(),
                             curr_proof: curr_proof_bytes,
                             signature,
+                            reference,
                         });
 
                         let init_date = tx
@@ -2719,7 +2975,25 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                 srs_digest: m.srs_digest.as_ref().try_into().unwrap_or([0u8; 32]),
                                 jurisdiction: m.jurisdiction.to_string(),
                                 upstream_pins: disclosed_upstream_pins(&m.upstream_pins),
+                                exchange_rate_endpoint: m.exchange_rate_endpoint.to_string(),
+                                exchange_rate_pins: disclosed_upstream_pins(&m.exchange_rate_pins),
+                                reference_sources: m
+                                    .reference_sources
+                                    .iter()
+                                    .map(|s| (s.source_key.to_string(), s.host.to_string()))
+                                    .collect(),
+                                max_deviation_bps: m.max_deviation_bps,
+                                reference_mode: u8::try_from(m.reference_mode).unwrap_or(u8::MAX),
                             });
+                    match commitment
+                        .reference_evidence
+                        .as_ref()
+                        .map(decode_reference_evidence)
+                    {
+                        Some(Ok(evidence)) => reference_evidence = Some(evidence),
+                        Some(Err(e)) => reference_evidence_error = Some(e),
+                        None => {}
+                    }
 
                     // Extract attestation fields.
                     if let Some(att) = commitment.attestation.as_ref() {
@@ -2812,10 +3086,100 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let proofs_checked = !proof_results.is_empty();
     let proof_verify_elapsed = proof_verify_start.elapsed();
 
+    // -- RFC-0018: reference evidence — digest, sources, routes --
+    //
+    // The digest is not on the wire: it is recomputed from the disclosed
+    // evidence (all zero when none) and fed into the commitment signature
+    // below, so a swapped evidence set fails the signature. Chains are
+    // resolved once per leaf hash — from `--reference-cert` files first,
+    // then the provider's retrieval endpoint — and every disclosed route is
+    // rebuilt with the enclave's arithmetic.
+    let reference_start = Instant::now();
+    let changes_carry_routes = buffered_changes
+        .iter()
+        .any(|c| c.reference.as_ref().is_some_and(|r| !r.route.is_empty()));
+    let signed_evidence_digest = evidence_digest(reference_evidence.as_ref());
+    let evidence_digest_check = verify_reference_evidence_digest(
+        reference_evidence.as_ref(),
+        &signed_evidence_digest,
+        changes_carry_routes,
+    );
+    let mut chain_fetch_errors: Vec<String> = Vec::new();
+    if let Some(evidence) = reference_evidence.as_ref() {
+        if let Some(base) = reference_inputs.certs_url.as_deref() {
+            let http = reqwest::Client::new();
+            for source in evidence.sources() {
+                if reference_chains.contains_key(&source.leaf_sha256) {
+                    continue; // memoized: one fetch per leaf
+                }
+                match fetch_reference_chain(&http, base, &source.leaf_sha256).await {
+                    Ok(Some(chain)) => {
+                        reference_chains.insert(source.leaf_sha256, chain);
+                    }
+                    Ok(None) => chain_fetch_errors.push(format!(
+                        "leaf {}: not observed by this provider (404)",
+                        hex::encode(source.leaf_sha256)
+                    )),
+                    Err(e) => chain_fetch_errors.push(e),
+                }
+            }
+        }
+    }
+    let source_policy = registry
+        .source_policy()
+        .expect("registry validated on load");
+    let source_report = match (reference_evidence.as_ref(), runtime_manifest.as_ref()) {
+        (Some(evidence), Some(m)) => Some(verify_reference_sources(
+            evidence,
+            &m.fields(),
+            &reference_chains,
+            &reference_roots,
+            &source_policy,
+        )),
+        _ => None,
+    };
+    let verified_keys = source_report
+        .as_ref()
+        .map(SourceReport::verified_keys)
+        .unwrap_or_default();
+    let route_results: Vec<Option<Result<Deviation, String>>> = buffered_changes
+        .iter()
+        .map(|bc| {
+            let r = bc.reference.as_ref()?;
+            if r.route.is_empty() {
+                return None;
+            }
+            let (Some(evidence), Some(m)) =
+                (reference_evidence.as_ref(), runtime_manifest.as_ref())
+            else {
+                return Some(Err(
+                    "no reference evidence or manifest to resolve the route in".into(),
+                ));
+            };
+            Some(
+                verify_reference_route(
+                    &RouteFields {
+                        route: &r.route,
+                        from: r.from,
+                        to: r.to,
+                        service_rate: money_to_decimal(r.service_units, r.service_atto),
+                        has_settlement_amount: r.has_settlement_amount,
+                    },
+                    evidence,
+                    &verified_keys,
+                    &m.fields(),
+                )
+                .map_err(|e| e.to_string()),
+            )
+        })
+        .collect();
+    let reference_elapsed = reference_start.elapsed();
+
     // -- Print table with SIG column --
 
-    let mut table =
-        Table::new("{:>}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}");
+    let mut table = Table::new(
+        "{:>}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}  {:>}  {:<}  {:<}  {:<}  {:<}",
+    );
     table.add_row(
         Row::new()
             .with_cell("#")
@@ -2830,7 +3194,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             .with_cell("PROOF")
             .with_cell("NAME")
             .with_cell("SIG")
-            .with_cell("PRF"),
+            .with_cell("PRF")
+            .with_cell("REF"),
     );
 
     for (i, row) in display_rows.iter().enumerate() {
@@ -2845,6 +3210,14 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             None => "-",                // not checked
         };
         let tx_type = if row.is_consumption { "\u{2713}" } else { "" };
+        // RFC-0018: the recomputed deviation of the change's rate from its
+        // central-bank reference, a warning sign on a breach.
+        let ref_cell = match route_results.get(i) {
+            Some(Some(Ok(d))) if d.breach => format!("\u{26a0} {}bps", d.deviation_bps),
+            Some(Some(Ok(d))) => format!("{}bps", d.deviation_bps),
+            Some(Some(Err(_))) => "\u{2717}".to_string(),
+            _ => "-".to_string(),
+        };
 
         table.add_row(
             Row::new()
@@ -2860,7 +3233,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 .with_cell(&row.proof_str)
                 .with_cell(&row.name)
                 .with_cell(sig_icon)
-                .with_cell(proof_icon),
+                .with_cell(proof_icon)
+                .with_cell(&ref_cell),
         );
     }
 
@@ -3067,17 +3441,42 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         .join(", ")
                 }
             );
-            let mut source_policy = if require_production {
-                SourcePolicy::production()
-            } else {
-                SourcePolicy::permissive()
-            };
-            source_policy.accepted_srs_digests = registry
-                .srs_digest_bytes()
-                .expect("registry validated on load");
-            source_policy.accepted_upstream_pins = registry
-                .upstream_pin_bytes()
-                .expect("registry validated on load");
+            // RFC-0018: the rate service and the reference policy.
+            eprintln!(
+                "    rate service:   {} (CA pins: {})",
+                if m.exchange_rate_endpoint.is_empty() {
+                    "-"
+                } else {
+                    &m.exchange_rate_endpoint
+                },
+                if m.exchange_rate_pins.is_empty() {
+                    "none, plaintext or platform root store".to_string()
+                } else {
+                    m.exchange_rate_pins
+                        .iter()
+                        .map(hex::encode)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+            eprintln!(
+                "    reference:      {}; tolerance {} bps; mode {}",
+                if m.reference_sources.is_empty() {
+                    "disabled (no source enabled)".to_string()
+                } else {
+                    m.reference_sources
+                        .iter()
+                        .map(|(k, h)| format!("{k}@{h}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                m.max_deviation_bps,
+                match m.reference_mode {
+                    REFERENCE_MODE_WARN => "warn".to_string(),
+                    REFERENCE_MODE_REFUSE => "refuse".to_string(),
+                    other => format!("unknown ({other})"),
+                }
+            );
             match source_policy.evaluate(&fields) {
                 Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),
                 Ok(()) => {
@@ -3119,10 +3518,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 sync_timestamp_secs: ts,
                 rm_digest: rm,
                 sequence: commitment_sequence,
+                evidence_digest: &signed_evidence_digest,
             };
             match verify_commitment_signature(&consent_id, &account_id, &fields, cs, &pk) {
                 Ok(()) => eprintln!(
-                    "  Commitment sig: roots + cursor + count + time + manifest verified \u{2713}"
+                    "  Commitment sig: roots + cursor + count + time + manifest + sequence + evidence verified \u{2713}"
                 ),
                 Err(e) => {
                     eprintln!("  Commitment sig: FAILED \u{2717} ({e})");
@@ -3134,6 +3534,146 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             if require_production {
                 source_policy_failed = true;
             }
+        }
+
+        // RFC-0018: the reference evidence — what the digest under the
+        // signature above stands for, the banks' certificates, the routes.
+        if let Some(e) = &reference_evidence_error {
+            eprintln!("  Evidence:       REJECTED \u{2717} ({e})");
+            source_policy_failed = true;
+        }
+        match (&evidence_digest_check, reference_evidence.as_ref()) {
+            (Ok(()), Some(evidence)) => {
+                eprintln!(
+                    "  Evidence:       {} source(s), {} row(s), digest {} \u{2713}",
+                    evidence.sources().len(),
+                    evidence.rows().len(),
+                    hex::encode(&signed_evidence_digest[..8]),
+                );
+            }
+            (Ok(()), None) => {
+                eprintln!("  Evidence:       none (no reference used; zero digest signed)")
+            }
+            (Err(e), _) => {
+                eprintln!("  Evidence:       REJECTED \u{2717} ({e})");
+                source_policy_failed = true;
+            }
+        }
+        for e in &chain_fetch_errors {
+            eprintln!("    chain fetch:    {e}");
+        }
+        if let Some(report) = &source_report {
+            let mut unresolved = false;
+            for v in &report.verdicts {
+                let when = chrono::DateTime::from_timestamp(v.source.observed_at_secs, 0)
+                    .map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
+                    .unwrap_or_else(|| v.source.observed_at_secs.to_string());
+                match &v.result {
+                    Ok(()) => eprintln!(
+                        "  Source:         {}@{} leaf {} observed {} \u{2713}",
+                        v.source.source_key,
+                        v.source.host,
+                        hex::encode(&v.source.leaf_sha256[..8]),
+                        when,
+                    ),
+                    Err(e) => {
+                        unresolved |= matches!(e, ChainError::ChainUnavailable { .. });
+                        eprintln!(
+                            "  Source:         {}@{} leaf {} observed {} \u{2717} ({e})",
+                            v.source.source_key,
+                            v.source.host,
+                            hex::encode(&v.source.leaf_sha256[..8]),
+                            when,
+                        );
+                    }
+                }
+            }
+            if !report.all_verified() {
+                if unresolved && reference_inputs.certs_url.is_none() {
+                    eprintln!(
+                        "    (pass --reference-certs-url http://<management host:port> or \
+                         --reference-cert <pem> to resolve the leaf hashes)"
+                    );
+                }
+                if require_production {
+                    source_policy_failed = true;
+                } else {
+                    eprintln!("    (a source that did not verify is a rejection under --require-production)");
+                }
+            }
+        }
+        let checked = route_results.iter().flatten().count();
+        if checked > 0 {
+            let ok = route_results.iter().flatten().filter(|r| r.is_ok()).count();
+            let breaches = route_results
+                .iter()
+                .flatten()
+                .filter(|r| matches!(r, Ok(d) if d.breach))
+                .count();
+            let mark = if ok == checked {
+                "\u{2713}"
+            } else {
+                "\u{2717}"
+            };
+            eprintln!(
+                "  Routes:         {ok}/{checked} recomputed from the disclosed rows {mark}{}",
+                if breaches > 0 {
+                    format!(" ({breaches} over tolerance, reported)")
+                } else {
+                    String::new()
+                }
+            );
+            for (i, r) in route_results.iter().enumerate() {
+                match r {
+                    Some(Err(e)) => eprintln!("    - change #{}: {e}", i + 1),
+                    Some(Ok(d)) if d.breach => {
+                        let bc = &buffered_changes[i];
+                        let (from, to) = bc
+                            .reference
+                            .as_ref()
+                            .map(|r| (currency_name(r.from), currency_name(r.to)))
+                            .unwrap_or_default();
+                        eprintln!(
+                            "    - change #{}: {from}/{to} deviates {} bps from reference {} over {} hop(s)",
+                            i + 1,
+                            d.deviation_bps,
+                            d.reference.normalize(),
+                            d.route_len,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            // A route that does not resolve, or a breach under refuse, is
+            // the enclave contradicting itself: a rejection whatever the
+            // policy flags say.
+            if ok != checked {
+                source_policy_failed = true;
+            }
+        }
+        let skipped: Vec<(&'static str, usize)> = {
+            let mut counts: std::collections::BTreeMap<&'static str, usize> =
+                std::collections::BTreeMap::new();
+            for bc in &buffered_changes {
+                if let Some(r) = &bc.reference {
+                    if r.route.is_empty() {
+                        *counts
+                            .entry(reference_skip_label(r.skip_reason))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            counts.into_iter().collect()
+        };
+        if !skipped.is_empty() {
+            eprintln!(
+                "  Unreferenced:   {}",
+                skipped
+                    .iter()
+                    .map(|(label, n)| format!("{n} {label}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
 
         // Platform attestation. The measurement comes out of the verified
@@ -3455,6 +3995,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     }
     if attestation_ok {
         eprintln!("  Attestation verify:   {:>8.2?}", attestation_elapsed);
+    }
+    if reference_evidence.is_some() {
+        eprintln!("  Reference verify:     {:>8.2?}", reference_elapsed);
     }
     eprintln!("  ─────────────────────────────");
     eprintln!("  Total:                {:>8.2?}", total_elapsed);

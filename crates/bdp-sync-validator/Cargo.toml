@@ -27,6 +27,16 @@ bdp-sync-commitment-verkle.workspace = true
 # verifier still links none of `bdp-sync-prover`
 bdp-seal-codec.workspace = true
 
+# RFC-0018: the reference evidence — the route arithmetic the enclave ran
+# (`pso-cbr-core`, no HTTP), value dates and published rates, and the
+# certificate chains the banks presented validated against a root set
+pso-cbr-core.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true
+rustls-webpki.workspace = true
+webpki-roots.workspace = true
+rustls-pki-types.workspace = true
+
 # Cryptography — BLS12-381 curve and finite fields; `ark-serialize` and
 # `ark-ec` decode the committee key a seal discloses (RFC-0015)
 ark-ff.workspace = true
@@ -85,8 +95,10 @@ bdp-tee-local.workspace = true
 bdp-sync-prover = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 bdp-integration.workspace = true
-chrono.workspace = true
 hex.workspace = true
+# RFC-0018: a throwaway CA and bank certificate for the chain checks
+rcgen.workspace = true
+time = "0.3"
 
 [lints]
 workspace = true

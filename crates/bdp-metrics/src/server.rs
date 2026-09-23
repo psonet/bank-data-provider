@@ -6,6 +6,11 @@
 //! - `GET /metrics` — Prometheus metrics in OpenMetrics text format
 //! - `GET /health` — JSON health status for liveness/readiness probes
 //!
+//! It is also the provider's operator-facing HTTP surface for what other
+//! crates disclose about the enclave: [`start_management_server_with_routes`]
+//! merges a caller's `Router` into it (the reference check's
+//! `GET /tee/reference-certs/{leaf_sha256}` from `bdp-reference-rate`, RFC-0018).
+//!
 //! # Usage
 //!
 //! ```ignore
@@ -41,10 +46,12 @@ struct ManagementState {
 
 // ── Router ─────────────────────────────────────────────────────────────
 
-/// Creates a volo-http `Router` for the management endpoints.
+/// Creates a volo-http `Router` for the management endpoints, with
+/// `extra` routes merged in.
 fn management_router(
     metrics: Arc<Metrics>,
     quarantined: impl Fn() -> bool + Send + Sync + 'static,
+    extra: Router,
 ) -> Router {
     let state = Arc::new(ManagementState {
         metrics,
@@ -54,6 +61,7 @@ fn management_router(
         .route("/metrics", get(handle_metrics))
         .route("/health", get(handle_health))
         .layer(Extension(state))
+        .merge(extra)
 }
 
 // ── Metrics handler ────────────────────────────────────────────────────
@@ -142,6 +150,19 @@ pub fn start_management_server(
     metrics: Arc<Metrics>,
     quarantined: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    start_management_server_with_routes(config, metrics, quarantined, Router::new())
+}
+
+/// [`start_management_server`] with `extra` routes served beside `/metrics`
+/// and `/health`: the disclosure endpoints other crates contribute, built
+/// as their own `Router` (each with its own `Extension` state) and merged
+/// here.
+pub fn start_management_server_with_routes(
+    config: &ManagementConfig,
+    metrics: Arc<Metrics>,
+    quarantined: impl Fn() -> bool + Send + Sync + 'static,
+    extra: Router,
+) -> Option<tokio::task::JoinHandle<()>> {
     if !config.enabled {
         info!("Management interface disabled");
         return None;
@@ -151,7 +172,7 @@ pub fn start_management_server(
         .socket_addr()
         .parse()
         .expect("valid management socket address");
-    let router = management_router(metrics, quarantined);
+    let router = management_router(metrics, quarantined, extra);
 
     info!(%addr, "Management HTTP server starting");
 
@@ -262,6 +283,6 @@ mod tests {
     fn test_management_router_constructs_without_panic() {
         let metrics = Arc::new(Metrics::new());
         // If this panics the test fails; no assertion needed beyond no-panic.
-        let _router = management_router(metrics, || false);
+        let _router = management_router(metrics, || false, Router::new());
     }
 }

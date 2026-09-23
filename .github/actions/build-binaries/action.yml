@@ -6,6 +6,12 @@ description: >-
   teller. Outputs are placed under dist/<variant>/<bin>.
 
 inputs:
+  token:
+    description: >-
+      Fine-grained PAT that can read the private psonet/* repositories the
+      workspace depends on (`secrets.PSONET_REPO_TOKEN`); see
+      `.github/actions/configure-private-git`.
+    required: true
   cache-key:
     description: Shared cache key for Swatinem/rust-cache.
     required: false
@@ -29,6 +35,10 @@ runs:
     - name: Install Rust (from rust-toolchain.toml)
       shell: bash
       run: rustup show active-toolchain || rustup toolchain install
+
+    - uses: ./.github/actions/configure-private-git
+      with:
+        token: ${{ inputs.token }}
 
     - name: Install zig
       uses: mlugg/setup-zig@v1

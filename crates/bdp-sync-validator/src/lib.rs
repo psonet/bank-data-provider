@@ -21,6 +21,11 @@
 //!   key certifying the enclave key: the recoverable signature and the
 //!   address it recovers to, coverage of the presented enclave, and
 //!   membership of the attester in the consumer's trusted set.
+//! - **Reference evidence** (RFC-0018) — the central-bank rows and
+//!   certificates a sync's rate checks used: the evidence digest under the
+//!   commitment signature, the banks' chains validated at the observation
+//!   time against a root set, and every disclosed route recomputed to its
+//!   deviation.
 //!
 //! The crate is designed for dual use:
 //!
@@ -37,6 +42,7 @@ pub mod error;
 pub mod manifest;
 pub mod policy;
 pub mod proof;
+pub mod reference;
 pub mod registration;
 pub mod registry;
 pub mod signature;
@@ -53,7 +59,8 @@ pub use crl::{check_revocation, crl_der, crl_ders, CrlError, RevocationCheck};
 pub use error::{AttestationVerificationError, SignatureVerificationError};
 pub use manifest::{
     manifest_digest, verify_manifest_digest, ManifestFields, ManifestVerificationError,
-    SourcePolicy, SourceViolation, MANIFEST_SCHEMA_VERSION,
+    SourcePolicy, SourceViolation, MANIFEST_SCHEMA_VERSION, NO_DEVIATION_CAP,
+    REFERENCE_MODE_REFUSE, REFERENCE_MODE_WARN,
 };
 pub use policy::{
     AttestationPolicy, PolicyBits, PolicyViolation, ReportFacts, ReportSigningKey, RevocationFacts,
@@ -61,6 +68,13 @@ pub use policy::{
 pub use proof::{
     check_srs_digest, is_dev_srs, verify_change_proof, PreviousProof, ProofFields,
     ProofVerificationError,
+};
+pub use reference::{
+    currency_code, currency_name, deviation_bps, evidence_digest, money_to_decimal,
+    pem_certificates, verify_chain, verify_reference_evidence_digest, verify_reference_route,
+    verify_reference_sources, ChainError, Deviation, EvidenceDigestError, ReferenceEvidence,
+    ReferenceRow, ReferenceSource, RootSet, RouteError, RouteFields, SourceReport, SourceVerdict,
+    NO_REFERENCE_EVIDENCE,
 };
 pub use registration::{
     verify_registration, AttesterAddress, RegistrationFields, RegistrationVerificationError,

@@ -56,7 +56,7 @@ async fn client_with(
 ) -> GrpcExchangeRateSource {
     let endpoint = fake.serve().await;
     let mut config = ExchangeRateConfig::new(endpoint).expect("valid endpoint");
-    config.timeout_secs = 10;
+    config.timeout_secs = std::num::NonZeroU64::new(10).expect("non-zero");
     adjust(&mut config);
     GrpcExchangeRateSource::new(&config).expect("plaintext needs no TLS setup")
 }

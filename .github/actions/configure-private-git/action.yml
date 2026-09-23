@@ -1,0 +1,77 @@
+name: Configure git for private psonet/* repositories
+description: >-
+  Let cargo fetch `git = "https://github.com/psonet/…"` dependencies that
+  live in private repositories. Takes a fine-grained PAT, resolves the
+  issuer's GitHub login (git over HTTPS wants Basic Auth with the issuer's
+  username; a bare Bearer header is refused for private repositories),
+  writes a `~/.git-credentials` entry with mode 0600, points
+  `credential.helper` at it, and switches cargo to the git CLI for fetches
+  (`CARGO_NET_GIT_FETCH_WITH_CLI`) so the helper is consulted. The
+  `ssh://git@github.com/` rewrite keeps a dependency someone pins over SSH
+  working on the runner too.
+
+  The credential file and the helper live only inside the current job.
+  Reuse this action before the first cargo command of every job that
+  compiles or resolves the workspace.
+
+inputs:
+  token:
+    description: >-
+      Fine-grained PAT with `Contents: Read` on the private psonet/*
+      repositories in the cargo dependency graph. Pass the caller's
+      `secrets.PSONET_REPO_TOKEN`.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve PAT issuer & set credential helper
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        if [ -z "${TOKEN}" ]; then
+          echo "::error::token input is empty — is the PSONET_REPO_TOKEN secret set for this repository?"
+          exit 1
+        fi
+
+        # The token's kind and length, never any of its characters: enough
+        # to spot a mis-pasted or truncated secret.
+        case "${TOKEN}" in
+          github_pat_*) kind=fine-grained ;;
+          ghp_*)        kind=classic ;;
+          *)            kind=unrecognised ;;
+        esac
+        echo "PAT: ${kind}, length ${#TOKEN}"
+
+        # Raw call (no -f) so the body is visible on 401: "Bad credentials"
+        # reads differently from a scope or rate-limit problem.
+        http_status=$(curl -sS -o /tmp/who.json -w '%{http_code}' \
+          -H "Accept: application/vnd.github+json" \
+          -H "Authorization: Bearer ${TOKEN}" \
+          https://api.github.com/user)
+        echo "api.github.com/user -> http=${http_status}"
+        if [ "${http_status}" != "200" ]; then
+          echo "response body:"; cat /tmp/who.json; echo
+          echo "::error::api.github.com/user returned ${http_status}; PAT invalid or revoked"
+          exit 1
+        fi
+        login=$(jq -r .login /tmp/who.json)
+        if [ -z "${login}" ] || [ "${login}" = "null" ]; then
+          echo "::error::Could not resolve PAT issuer login"
+          exit 1
+        fi
+
+        umask 077
+        printf "https://%s:%s@github.com\n" "${login}" "${TOKEN}" \
+          > "${HOME}/.git-credentials"
+        git config --global credential.helper \
+          "store --file=${HOME}/.git-credentials"
+        git config --global url."https://github.com/".insteadOf \
+          "ssh://git@github.com/"
+
+        # cargo's built-in fetcher (libgit2) does not consult the credential
+        # helper; the git CLI does.
+        echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+        echo "git auth configured for ${login}"

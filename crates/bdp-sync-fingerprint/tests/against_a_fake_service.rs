@@ -36,6 +36,7 @@ use bdp_integration::{
 };
 use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_sync_commitment::{BatchCommitment, CommitmentChange, CommitmentProof};
+use bdp_sync_exchange_rate::{ConvertedChange, NotConverted, Quoted, ReferenceSkip, Settlement};
 use bdp_sync_fingerprint::{
     seal_request_message, FingerprintBatchInfo, FingerprintSealer, NotFingerprinted,
     TransactionSyncFingerprinter,
@@ -538,8 +539,20 @@ impl BatchInfo for TestBatchInfo {
     }
 }
 
+/// What the exchange-rate stage below hands up for a request that named no
+/// settlement currency: the change, unconverted.
+fn unconverted<C>(change: C) -> ConvertedChange<C> {
+    ConvertedChange {
+        change,
+        settlement: Err(NotConverted::NoSettlementCurrency),
+        quoted: None,
+    }
+}
+
 /// Serves one prepared page per call, reporting `HasMore` while pages remain —
-/// the shape a provider stage paginates in.
+/// the shape a provider stage paginates in. Pages are handed up the way the
+/// exchange-rate stage below would hand them: unconverted, since no test
+/// here names a settlement currency.
 struct MockInner {
     pages: Mutex<VecDeque<Vec<TransactionChange>>>,
 }
@@ -554,7 +567,7 @@ impl MockInner {
 
 impl TransactionSyncIntegration for MockInner {
     type BatchInfo = TestBatchInfo;
-    type Change = TransactionChange;
+    type Change = ConvertedChange<TransactionChange>;
     type Summary = ();
 
     async fn load_changes(
@@ -565,9 +578,14 @@ impl TransactionSyncIntegration for MockInner {
         _options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
         let mut pages = self.pages.lock().expect("lock poisoned");
-        let changes = pages.pop_front().ok_or(DomainError::Internal {
-            message: "no page prepared".into(),
-        })?;
+        let changes = pages
+            .pop_front()
+            .ok_or(DomainError::Internal {
+                message: "no page prepared".into(),
+            })?
+            .into_iter()
+            .map(unconverted)
+            .collect();
         let state = if pages.is_empty() {
             BatchLoadingState::Finished(())
         } else {
@@ -821,12 +839,12 @@ async fn a_retried_batch_claims_under_the_same_context() {
 /// and releases them all with `Finished` (RFC-0010's three-pass proving) — the
 /// tally is over the whole sync, which is what a seal is made for.
 struct CommittedInner {
-    changes: Mutex<Option<Vec<CommitmentChange<TransactionChange>>>>,
+    changes: Mutex<Option<Vec<ConvertedChange<CommitmentChange<TransactionChange>>>>>,
 }
 
 impl TransactionSyncIntegration for CommittedInner {
     type BatchInfo = TestBatchInfo;
-    type Change = CommitmentChange<TransactionChange>;
+    type Change = ConvertedChange<CommitmentChange<TransactionChange>>;
     type Summary = BatchCommitment<Vec<u8>>;
 
     async fn load_changes(
@@ -883,6 +901,11 @@ fn manifest() -> RuntimeManifest {
         sealing_key_is_zero: false,
         peer_measurements: Vec::new(),
         srs_digest: [0u8; 32],
+        exchange_rate_endpoint: String::new(),
+        exchange_rate_pins: Vec::new(),
+        reference_sources: Vec::new(),
+        max_deviation_bps: 500,
+        reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
     }
 }
 
@@ -901,13 +924,46 @@ async fn sealed_sync(
     Arc<Metrics>,
     bdp_sync_prover::AttestedBatchCommitment<Vec<u8>>,
 ) {
+    let (fake, enclave, metrics, batch) = sealed_sync_of(
+        fake,
+        timeout_secs,
+        ids.iter().map(|id| unconverted(proved(id))).collect(),
+        None,
+    )
+    .await;
+    let BatchLoadingState::Finished(summary) = batch.state else {
+        unreachable!("one page, released with the commitment")
+    };
+    (fake, enclave, metrics, summary)
+}
+
+/// What the whole pipeline delivers: every change signed, fingerprinted over
+/// its settlement verdict, and the attested summary.
+type SealedBatch = ChangeBatch<
+    bdp_sync_prover::SignedChange<
+        bdp_sync_fingerprint::FingerprintedChange<
+            ConvertedChange<CommitmentChange<TransactionChange>>,
+        >,
+    >,
+    FingerprintBatchInfo<TestBatchInfo>,
+    bdp_sync_prover::AttestedBatchCommitment<Vec<u8>>,
+>;
+
+/// [`sealed_sync`] over the changes as the exchange-rate stage handed them
+/// up, under `settlement_currency`, returning the whole delivered batch.
+async fn sealed_sync_of(
+    fake: FakeFs,
+    timeout_secs: u64,
+    changes: Vec<ConvertedChange<CommitmentChange<TransactionChange>>>,
+    settlement_currency: Option<Currency>,
+) -> (FakeFs, Arc<LocalEnclave>, Arc<Metrics>, SealedBatch) {
     let key = AttesterKey::from_seed(ATTESTER_SEED).expect("a valid secp256k1 scalar");
     let attester = *key.address().as_bytes();
     let client = Arc::new(serve_with_timeout(fake.clone(), timeout_secs).await);
     let metrics = Arc::new(Metrics::new());
 
     let inner = Arc::new(CommittedInner {
-        changes: Mutex::new(Some(ids.iter().map(|id| proved(id)).collect())),
+        changes: Mutex::new(Some(changes)),
     });
     let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
         inner,
@@ -941,17 +997,14 @@ async fn sealed_sync(
                     inner: TestBatchInfo,
                 },
                 end_timestamp: Utc::now(),
-                settlement_currency: None,
+                settlement_currency,
                 processing_version: Default::default(),
                 bank_identifier: None,
             },
         )
         .await
         .expect("the sync completes");
-    let BatchLoadingState::Finished(summary) = batch.state else {
-        unreachable!("one page, released with the commitment")
-    };
-    (fake, enclave, metrics, summary)
+    (fake, enclave, metrics, batch)
 }
 
 /// How many claimed batches ended in `outcome`.
@@ -1147,6 +1200,102 @@ async fn a_sync_straddling_an_epoch_boundary_is_sealed_once_per_pool() {
         .iter()
         .all(|s| s.count == 1 && !s.settle_sig.is_empty()));
     assert_eq!(seals_counted(&metrics, "sealed"), 2);
+}
+
+/// RFC-0017: a record belongs in a settlement batch only when it can be
+/// settled. With a settlement currency named, a record the exchange-rate
+/// stage refused — here a rate the reference check would not accept — is
+/// delivered unclaimed, the service is never asked to claim it, and the
+/// batch seals over the records that were settled, totalled in the
+/// request's currency. Nothing about the refused record leaves the batch
+/// without a total.
+#[tokio::test]
+async fn a_batch_with_a_refused_record_seals_over_the_settled_ones() {
+    let attester = attester_address();
+    let quoted_at = Utc::now() - Duration::days(2);
+    // 12.34 EUR at 1.10 = 13.574 USD.
+    let settled = ConvertedChange {
+        change: proved("t1"),
+        settlement: Ok(Settlement {
+            source: Currency::Euro,
+            amount: Money::new(Currency::UsDollar, 13, 574_000_000_000_000_000)
+                .expect("valid money"),
+            rate: bdp_exchange_rate::Rate {
+                quote: Currency::UsDollar,
+                units: 1,
+                atto: 100_000_000_000_000_000,
+                quoted_at,
+            },
+        }),
+        quoted: None,
+    };
+    // The same record shape, quoted 545 bps over the reference and refused.
+    let refused = ConvertedChange {
+        change: proved("t2"),
+        settlement: Err(NotConverted::RateOutOfTolerance),
+        quoted: Some(Quoted {
+            source: Currency::Euro,
+            rate: bdp_exchange_rate::Rate {
+                quote: Currency::UsDollar,
+                units: 1,
+                atto: 160_000_000_000_000_000,
+                quoted_at,
+            },
+            reference: Err(ReferenceSkip::Disabled),
+        }),
+    };
+    let (fake, _enclave, metrics, batch) = sealed_sync_of(
+        FakeFs::sealing(attester),
+        10,
+        vec![settled, refused],
+        Some(Currency::UsDollar),
+    )
+    .await;
+
+    let fingerprints: Vec<_> = batch
+        .changes
+        .iter()
+        .map(|c| c.change.fingerprint.map(|_| ()))
+        .collect();
+    assert_eq!(
+        fingerprints,
+        vec![Ok(()), Err(NotFingerprinted::NotSettleable)],
+        "the refused record is delivered, unclaimed, with its reason"
+    );
+    assert_eq!(
+        batch.changes[1].change.change.settlement,
+        Err(NotConverted::RateOutOfTolerance),
+        "beside the reason it has no amount"
+    );
+    assert!(
+        batch.changes[1].change.change.quoted.is_some(),
+        "and still the rate it was refused at"
+    );
+
+    let seen = fake.seen.lock().expect("lock poisoned");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].transaction_batch.len(),
+        1,
+        "the refused record was never sent to the service"
+    );
+    drop(seen);
+
+    let BatchLoadingState::Finished(summary) = batch.state else {
+        unreachable!("one page, released with the commitment")
+    };
+    assert_eq!(summary.seals.len(), 1, "the batch seals");
+    let seal = &summary.seals[0];
+    assert_eq!(
+        seal.count, 1,
+        "over the one record the batch settled and won"
+    );
+    assert_eq!(
+        (seal.currency, seal.units, seal.atto),
+        (840, 13, 574_000_000_000_000_000),
+        "the certified total is the settlement amount, in the request's currency",
+    );
+    assert_eq!(seals_counted(&metrics, "sealed"), 1);
 }
 
 #[tokio::test]

@@ -333,6 +333,18 @@ Each `TransactionChange` is independently verifiable. The client can:
    the CA bundle its upstream client trusts exclusively (RFC-0016); the
    production policy requires the bank-identifier scheme to fit the
    jurisdiction and the upstream to be pinned to a CA the verifier lists.
+   Since schema 7 it also discloses the exchange-rate service and its CA
+   pins, and the central-bank reference policy — enabled sources with
+   their hosts, tolerance, mode (RFC-0018).
+8. **Recompute the reference rates** -- a converted change names the
+   central-bank rows its rate was checked against (`reference_route`,
+   indices into the commitment's `reference_evidence`), whose canonical
+   digest is under the commitment signature. Resolve each bank's leaf
+   hash to the chain it presented (`GET /tee/reference-certs/{hex}` on
+   the provider's management surface, or a CT log), validate it at the
+   observation time against your roots, rebuild every route and compare
+   the deviation with the disclosed tolerance (the CLI's
+   `--settlement-currency`, `--reference-certs-url`, `--reference-cert`).
 5. **Replay and audit** -- recompute the tree by replaying all changes
    and confirm the final root matches `commitment_root`.
 
@@ -556,6 +568,7 @@ contains only `transaction_id → content_hash` maps.
 | [`bdp-sync-commitment-verkle`](crates/bdp-sync-commitment-verkle/) | Verkle stem tree over KZG/BLS12-381 with membership and absence proofs (RFC-0011); SRS loading from a pinned source with `srs_digest` (RFC-0010) |
 | [`bdp-sync-fingerprint`](crates/bdp-sync-fingerprint/) | Fingerprinting pipeline stage: enriches each claimed record with its cross-provider deduplication fingerprint |
 | [`bdp-sync-exchange-rate`](crates/bdp-sync-exchange-rate/) | Settlement-amount pipeline stage (RFC-0017): collects a page's distinct currency-and-instant pairs, fetches their rates once, converts each consumption record into the request's settlement currency and delivers the amount and rate, or the reason it has neither |
+| [`bdp-reference-rate`](crates/bdp-reference-rate/) | Central-bank reference check for the exchange-rate stage (RFC-0018): a per-source cache of published rates fetched through a certificate-recording client, warm-started at boot and refreshed hourly; the deterministic route and cross rate a quoted rate is held against; the decorator that warns about or refuses a breach; the per-sync evidence handed to the prover; and the `/tee/reference-certs/{leaf}` endpoint serving the chains the banks presented |
 | [`bdp-seal-codec`](crates/bdp-seal-codec/) | Byte layouts the enclave and every verifier must agree on, in one leaf crate: RFC-0008 domain tags, the length-prefixed wire cursor, the settlement statement, the committee handle message and the committee key decoder (RFC-0015); `bdp-sync-prover` and `bdp-sync-validator` both depend on it and on nothing of each other |
 | [`bdp-sync-validator`](crates/bdp-sync-validator/) | Standalone sync verification library: commitment proofs under the disclosed SRS, Ed25519 change and commitment signatures (with sequence), runtime manifest and source policy, TEE attestation reports, deployment registrations (Rust + C FFI) |
 | [`bdp-sync-prover`](crates/bdp-sync-prover/) | TEE attestation pipeline stage: per-change Ed25519 signing, attestation generation, enclave abstraction trait, verification registry (RFC-0004) |

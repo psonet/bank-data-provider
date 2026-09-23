@@ -49,6 +49,7 @@ jobs:
       - name: Build server binaries
         uses: ./.github/actions/build-binaries
         with:
+          token: ${{ secrets.PSONET_REPO_TOKEN }}
           save-cache: "false"
 
       - name: Upload binaries
@@ -174,6 +175,10 @@ jobs:
       - uses: bufbuild/buf-action@v1
         with:
           setup_only: true
+
+      - uses: ./.github/actions/configure-private-git
+        with:
+          token: ${{ secrets.PSONET_REPO_TOKEN }}
 
       - name: Download release binaries
         uses: actions/download-artifact@v4

@@ -9,6 +9,7 @@
 use std::fmt::Debug;
 
 use bdp_seal_codec::epoch_entry::SignedEpochEntry;
+use bdp_seal_codec::reference::ReferenceEvidence;
 use bdp_sync_commitment::BatchCommitment;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -224,6 +225,42 @@ pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync>
     /// deployment is registered (design §2.2). `None` for an unregistered
     /// deployment; verifiers decide whether that is acceptable.
     pub deployment_registration: Option<DeploymentRegistration>,
+    /// The central-bank rows and certificates this sync's reference checks
+    /// used (RFC-0018), handed up by the exchange-rate stage with its final
+    /// page. `None` when the session checked nothing or the check is
+    /// disabled. Its canonical digest is the trailing field of the signed
+    /// `SYNC_COMMITMENT` payload (`NO_REFERENCE_EVIDENCE` when `None`), so
+    /// a verifier recomputes it from what the wire discloses.
+    pub reference_evidence: Option<ReferenceEvidence>,
+}
+
+// ── CommitmentSummary ────────────────────────────────────────────────────
+
+/// What the prover needs from the summary of the stage below it: the batch
+/// commitment, and whatever sync facts a stage in between added.
+///
+/// The commitment stage's summary is a bare [`BatchCommitment`]; a stage
+/// above it that has facts of its own for the prover to attest (the
+/// exchange-rate stage's reference evidence, RFC-0018) wraps the summary
+/// it receives and implements this for the wrapper, so the prover reads
+/// both without knowing which stages sit between.
+pub trait CommitmentSummary: Send {
+    /// The commitment root type.
+    type Root: AsRef<[u8]> + Clone + Debug + Send + Sync + 'static;
+
+    /// The batch commitment and the reference evidence, if a stage
+    /// supplied one.
+    fn into_parts(self) -> (BatchCommitment<Self::Root>, Option<ReferenceEvidence>);
+}
+
+impl<R: AsRef<[u8]> + Clone + Debug + Send + Sync + 'static> CommitmentSummary
+    for BatchCommitment<R>
+{
+    type Root = R;
+
+    fn into_parts(self) -> (BatchCommitment<R>, Option<ReferenceEvidence>) {
+        (self, None)
+    }
 }
 
 // ── IdentityRequest ──────────────────────────────────────────────────────

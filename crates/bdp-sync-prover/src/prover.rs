@@ -28,13 +28,14 @@ use bdp_integration::error::DomainError;
 use bdp_integration::{BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration};
 use bdp_metrics::{Metrics, OutcomeLabel, ReasonLabel};
 use bdp_seal_codec::epoch_entry::SignedEpochEntry;
+use bdp_seal_codec::reference::ReferenceEvidence;
 use bdp_sync_commitment::BatchCommitment;
 
-use crate::attestation::{AttestedBatchCommitment, BatchSeal};
+use crate::attestation::{AttestedBatchCommitment, BatchSeal, CommitmentSummary};
 use crate::enclave::EnclaveOperations;
 use crate::identity::{
     change_signing_message, commitment_signing_message, settlement_signing_message,
-    CommitmentPayload, SessionContext, SettlementPayload, SigningTag,
+    CommitmentPayload, SessionContext, SettlementPayload, SigningTag, NO_REFERENCE_EVIDENCE,
 };
 use crate::registration::RegistrationSlot;
 use crate::seal::CommitteeSealSource;
@@ -105,8 +106,9 @@ pub struct SealInput {
 ///
 /// - `B`: The inner pipeline stage — must produce changes that expose a
 ///   `CommitmentChange<TransactionChange>` via [`ProvedChange`] (the
-///   commitment stage itself, or any stage wrapping it) and
-///   `BatchCommitment<R>` as the summary.
+///   commitment stage itself, or any stage wrapping it) and a summary the
+///   prover can read a `BatchCommitment<R>` out of ([`CommitmentSummary`]:
+///   the commitment itself, or a stage's wrapper adding sync facts to it).
 /// - `E`: The enclave implementation providing signing and identity.
 pub struct TransactionSyncProver<B, E> {
     inner: Arc<B>,
@@ -161,16 +163,16 @@ impl<B, E> TransactionSyncProver<B, E> {
     }
 }
 
-impl<B, C, E, R> TransactionSyncIntegration for TransactionSyncProver<B, E>
+impl<B, C, E> TransactionSyncIntegration for TransactionSyncProver<B, E>
 where
-    B: TransactionSyncIntegration<Change = C, Summary = BatchCommitment<R>> + 'static,
+    B: TransactionSyncIntegration<Change = C> + 'static,
+    B::Summary: CommitmentSummary,
     C: ProvedChange + ClaimedRecord + Send + Sync + 'static,
-    R: AsRef<[u8]> + Clone + Debug + Send + Sync + 'static,
     E: EnclaveOperations + 'static,
 {
     type BatchInfo = B::BatchInfo;
     type Change = SignedChange<C>;
-    type Summary = AttestedBatchCommitment<R>;
+    type Summary = AttestedBatchCommitment<<B::Summary as CommitmentSummary>::Root>;
 
     async fn load_changes(
         &self,
@@ -220,10 +222,20 @@ where
                 state: BatchLoadingState::HasMore(next_bi),
             }),
             BatchLoadingState::Finished(summary) => {
+                // RFC-0018: the exchange-rate stage hands up what its
+                // reference checks used with its final page; the prover
+                // attests it beside the commitment.
+                let (summary, reference_evidence) = summary.into_parts();
                 let attest_start = Instant::now();
                 let enclave_public_key = self.enclave.public_key();
                 let rm_digest = *self.enclave.rm_digest();
                 let sync_timestamp = Utc::now();
+                // The evidence digest joins the signed payload, so what the
+                // stream discloses is what the enclave vouched for; a session
+                // without a reference signs the all-zero placeholder.
+                let evidence_digest = reference_evidence
+                    .as_ref()
+                    .map_or(NO_REFERENCE_EVIDENCE, ReferenceEvidence::digest);
 
                 // Sign the session-level facts that RFC-0004 left unsigned.
                 let payload = CommitmentPayload {
@@ -234,6 +246,7 @@ where
                     sync_timestamp_secs: sync_timestamp.timestamp(),
                     rm_digest: &rm_digest,
                     sequence: summary.sequence,
+                    evidence_digest: &evidence_digest,
                 };
                 let message = commitment_signing_message(&ctx, &payload);
                 let signed = self.enclave.sign(&message);
@@ -361,6 +374,7 @@ where
                     sync_timestamp,
                     commitment_signature,
                     deployment_registration,
+                    reference_evidence,
                 };
 
                 Ok(ChangeBatch {
@@ -458,6 +472,11 @@ mod tests {
                 srs_digest: [0u8; 32],
                 jurisdiction: String::new(),
                 upstream_pins: Vec::new(),
+                exchange_rate_endpoint: String::new(),
+                exchange_rate_pins: Vec::new(),
+                reference_sources: Vec::new(),
+                max_deviation_bps: 500,
+                reference_mode: crate::manifest::ReferenceMode::Warn,
             }
         }
 
@@ -842,9 +861,11 @@ mod tests {
                 sync_timestamp_secs: summary.sync_timestamp.timestamp(),
                 rm_digest: &rm,
                 sequence: 1,
+                evidence_digest: &NO_REFERENCE_EVIDENCE,
             },
         );
         assert_eq!(commitment_msg, &expected);
+        assert!(summary.reference_evidence.is_none());
         assert_eq!(summary.commitment_signature.len(), 64);
 
         // Verify inner commitment data is preserved

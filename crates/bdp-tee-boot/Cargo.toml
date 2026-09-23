@@ -22,6 +22,9 @@ bdp-sync-fingerprint.workspace = true
 # fingerprint stage
 bdp-exchange-rate.workspace = true
 bdp-sync-exchange-rate.workspace = true
+# RFC-0018: the central-bank reference cache warm-started at boot and the
+# decorator that checks every quoted rate against it
+bdp-reference-rate.workspace = true
 # The KZG SRS the commitment proofs are made under (RFC-0010).
 bdp-sync-commitment-verkle.workspace = true
 bdp-store.workspace = true

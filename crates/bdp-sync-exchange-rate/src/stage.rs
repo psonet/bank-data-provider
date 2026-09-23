@@ -17,10 +17,51 @@ use bdp_integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
 };
 use bdp_metrics::{Metrics, OutcomeLabel};
-use bdp_sync_commitment::CommitmentChange;
-use bdp_sync_fingerprint::HasRecord;
-use bdp_sync_prover::signing::{Claim, ClaimedRecord};
-use bdp_sync_prover::ProvedChange;
+use bdp_reference_rate::{ReferenceEvidence, ReferenceOutcome, ReferenceSession, ReferenceSkip};
+use bdp_sync_commitment::{BatchCommitment, CommitmentChange};
+use bdp_sync_prover::{CommitmentSummary, ProvedChange};
+
+/// A pipeline item a stage can read a record out of.
+///
+/// A stage above the commitment stage needs the record's own fields —
+/// identifier, amount, instants — which are wrapped differently depending
+/// on how many stages have run. Rather than constrain the inner stage to
+/// one concrete change type, this trait names the one thing required of
+/// it. Defined here because this is the first stage above the commitment
+/// stage; the fingerprint stage above it reads through the same seam.
+pub trait HasRecord {
+    /// The record this item concerns, or `None` when it carries no record.
+    ///
+    /// A removal names only a transaction id, so there is nothing to
+    /// convert or fingerprint.
+    fn record(&self) -> Option<&Transaction>;
+}
+
+impl HasRecord for TransactionChange {
+    fn record(&self) -> Option<&Transaction> {
+        match self {
+            Self::Added(tx) | Self::Modified(tx) => Some(tx),
+            Self::Removed { .. } => None,
+        }
+    }
+}
+
+impl<C: HasRecord> HasRecord for CommitmentChange<C> {
+    fn record(&self) -> Option<&Transaction> {
+        self.change.record()
+    }
+}
+
+/// A pipeline item that carries this stage's verdict on a record: whether
+/// it can be settled in the request's currency, and at what.
+///
+/// What the fingerprint stage reads before it claims: a record belongs in
+/// a settlement batch only when it can be settled, so a record this stage
+/// left without an amount — under a settlement currency — is not claimed.
+pub trait HasSettlement {
+    /// The settlement amount and rate, or why the record has none.
+    fn settlement(&self) -> Result<&Settlement, NotConverted>;
+}
 
 /// A record's amount in the settlement currency, and the rate it got there by.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +98,17 @@ pub enum NotConverted {
     ServiceError,
     /// `amount × rate` does not fit 64-bit units.
     AmountOverflow,
+    /// The rate strayed from the central-bank reference by more than the
+    /// deployment tolerates, under `refuse` mode (RFC-0018). The record
+    /// still discloses the rate and its route in [`ConvertedChange::quoted`].
+    RateOutOfTolerance,
+    /// The reference check could not judge the rate — no route, a bank not
+    /// fetched, an instant outside the window, the check disabled — and
+    /// under `refuse` mode only a checked rate settles a record
+    /// (RFC-0018). The record still discloses the rate in
+    /// [`ConvertedChange::quoted`], whose `reference` says why the check
+    /// did not run.
+    RateUnchecked,
 }
 
 impl NotConverted {
@@ -71,6 +123,8 @@ impl NotConverted {
             Self::RateUnavailable => "rate_unavailable",
             Self::ServiceError => "service_error",
             Self::AmountOverflow => "amount_overflow",
+            Self::RateOutOfTolerance => "rate_out_of_tolerance",
+            Self::RateUnchecked => "rate_unchecked",
         }
     }
 
@@ -86,9 +140,34 @@ impl NotConverted {
             // "no rate for this query".
             ExchangeRateError::RateNotFound { .. }
             | ExchangeRateError::UnknownItemStatus { .. } => Self::RateUnavailable,
+            ExchangeRateError::RateOutOfTolerance { .. } => Self::RateOutOfTolerance,
+            ExchangeRateError::RateUnchecked { .. } => Self::RateUnchecked,
             _ => Self::ServiceError,
         }
     }
+}
+
+/// The route a rate's reference was computed over (RFC-0018): indices into
+/// the sync's [`ReferenceEvidence`] rows, in order from the record's
+/// currency to the settlement currency.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReferenceRoute(pub Vec<u32>);
+
+/// The rate the service quoted for a record, and what the reference check
+/// said of it. Present whenever a rate was obtained — also for a record
+/// already in the settlement currency (rate one, `SameCurrency`), and for a
+/// rate refused under `refuse` mode, whose `settlement` is
+/// `Err(RateOutOfTolerance)` or `Err(RateUnchecked)` while the rate and
+/// the route it was judged by, or the reason it had none, are still
+/// disclosed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quoted {
+    /// The record's currency: what `rate` converts one unit of.
+    pub source: Currency,
+    /// The rate the service quoted.
+    pub rate: Rate,
+    /// The reference's route, or why there is none.
+    pub reference: Result<ReferenceRoute, ReferenceSkip>,
 }
 
 /// A change carrying the record's settlement amount, or the reason it has
@@ -100,6 +179,32 @@ pub struct ConvertedChange<C> {
     pub change: C,
     /// The settlement amount and rate, or why the record has none.
     pub settlement: Result<Settlement, NotConverted>,
+    /// The quoted rate and its reference check, when a rate was obtained.
+    /// `None` when nothing was quoted: no record, no settlement currency,
+    /// not a consumption record, no instant, or a lookup that failed.
+    pub quoted: Option<Quoted>,
+}
+
+/// The exchange-rate stage's summary: the wrapped stage's, plus the
+/// reference evidence this sync's checks used (RFC-0018), for the prover.
+#[derive(Debug, Clone)]
+pub struct ConversionSummary<S> {
+    /// The wrapped stage's summary.
+    pub inner: S,
+    /// The rows and sources the sync's references were computed from, in
+    /// canonical order. `None` when nothing was checked.
+    pub reference_evidence: Option<ReferenceEvidence>,
+}
+
+impl<S: CommitmentSummary> CommitmentSummary for ConversionSummary<S> {
+    type Root = S::Root;
+
+    fn into_parts(self) -> (BatchCommitment<S::Root>, Option<ReferenceEvidence>) {
+        let (commitment, below) = self.inner.into_parts();
+        // A stage below this one supplying evidence too would be a second
+        // reference check; this one's is the one the prover gets.
+        (commitment, self.reference_evidence.or(below))
+    }
 }
 
 impl<C: HasRecord> HasRecord for ConvertedChange<C> {
@@ -108,15 +213,15 @@ impl<C: HasRecord> HasRecord for ConvertedChange<C> {
     }
 }
 
-impl<C: ProvedChange> ProvedChange for ConvertedChange<C> {
-    fn commitment_change(&self) -> &CommitmentChange<TransactionChange> {
-        self.change.commitment_change()
+impl<C> HasSettlement for ConvertedChange<C> {
+    fn settlement(&self) -> Result<&Settlement, NotConverted> {
+        self.settlement.as_ref().map_err(|reason| *reason)
     }
 }
 
-impl<C: ClaimedRecord> ClaimedRecord for ConvertedChange<C> {
-    fn claimed(&self) -> Option<Claim> {
-        self.change.claimed()
+impl<C: ProvedChange> ProvedChange for ConvertedChange<C> {
+    fn commitment_change(&self) -> &CommitmentChange<TransactionChange> {
+        self.change.commitment_change()
     }
 }
 
@@ -285,6 +390,39 @@ fn settle(source: Currency, amount: &Money, rate: Rate) -> Result<Settlement, No
     }
 }
 
+/// The record's reference from what the decorator recorded for its query:
+/// the route resolved to indices into `evidence`, or the skip reason. A
+/// query the decorator never saw (a source without the check) is
+/// `Disabled`.
+fn reference_of(
+    evidence: &ReferenceEvidence,
+    outcome: Option<&ReferenceOutcome>,
+) -> Result<ReferenceRoute, ReferenceSkip> {
+    match outcome {
+        None => Err(ReferenceSkip::Disabled),
+        Some(ReferenceOutcome::Skipped(reason)) => Err(*reason),
+        Some(ReferenceOutcome::Checked(check)) => {
+            let indices: Option<Vec<u32>> = check
+                .hops
+                .iter()
+                .map(|hop| {
+                    evidence
+                        .index_of(hop)
+                        .and_then(|index| u32::try_from(index).ok())
+                })
+                .collect();
+            // Every hop the decorator recorded is in the session's evidence
+            // by construction; a miss is a bug, reported as an absent
+            // reference rather than a wrong route.
+            let Some(indices) = indices else {
+                warn!("a reference route's hop is missing from the session evidence");
+                return Err(ReferenceSkip::Unavailable);
+            };
+            Ok(ReferenceRoute(indices))
+        }
+    }
+}
+
 /// The page's rates, once the source has answered: one per distinct query,
 /// or one reason for every record that needed a lookup.
 enum Answers {
@@ -304,7 +442,7 @@ where
 {
     type BatchInfo = ConversionBatchInfo<B::BatchInfo>;
     type Change = ConvertedChange<B::Change>;
-    type Summary = B::Summary;
+    type Summary = ConversionSummary<B::Summary>;
 
     async fn load_changes(
         &self,
@@ -409,6 +547,15 @@ where
             }
         };
 
+        // RFC-0018: what the reference check said about each query, and the
+        // rows and sources every route used, as the decorator recorded them
+        // in the session. Routes are resolved against the evidence as it
+        // stands after this page's lookups; the pipeline delivers every
+        // change of a sync with its final page, so nothing joins the
+        // evidence after a change has been given its route.
+        let reference_session = ReferenceSession::of(&session);
+        let evidence = reference_session.evidence();
+
         let changes: Vec<Self::Change> = batch
             .changes
             .into_iter()
@@ -417,24 +564,58 @@ where
                 // The metric outcome follows the plan, not the numbers: a
                 // foreign pair whose rate happens to be exactly one was still
                 // looked up and converted.
-                let (settlement, outcome) = match plan {
-                    Plan::SameCurrency(settled) => (Ok(settled), "same_currency"),
-                    Plan::Skip(reason) => (Err(reason), reason.label()),
+                let (settlement, quoted, outcome) = match plan {
+                    Plan::SameCurrency(settled) => {
+                        let quoted = Quoted {
+                            source: settled.source,
+                            rate: settled.rate.clone(),
+                            reference: Err(ReferenceSkip::SameCurrency),
+                        };
+                        (Ok(settled), Some(quoted), "same_currency")
+                    }
+                    Plan::Skip(reason) => (Err(reason), None, reason.label()),
                     Plan::Lookup { query, amount } => {
-                        let source = queries[query].source;
+                        let RateQuery { source, at } = queries[query];
+                        let quote = settlement_currency
+                            .expect("a lookup is planned only under a settlement currency");
+                        let judged = reference_session.judged(source, quote, at);
+                        let reference = reference_of(&evidence, judged.as_ref().map(|j| &j.outcome));
                         match &answers {
                             Answers::PerQuery(results) => match &results[query] {
                                 Ok(rate) => match settle(source, &amount, rate.clone()) {
-                                    Ok(settled) => (Ok(settled), "converted"),
-                                    Err(reason) => (Err(reason), reason.label()),
+                                    Ok(settled) => {
+                                        let quoted = Quoted {
+                                            source,
+                                            rate: rate.clone(),
+                                            reference,
+                                        };
+                                        (Ok(settled), Some(quoted), "converted")
+                                    }
+                                    Err(reason) => (Err(reason), None, reason.label()),
                                 },
                                 Err(e) => {
                                     debug!(consent_id, account_id, error = %e, "record not converted");
                                     let reason = NotConverted::from_permanent(e);
-                                    (Err(reason), reason.label())
+                                    // A refused rate is still disclosed, with
+                                    // the route it was judged by — or, for a
+                                    // rate the check could not judge, the
+                                    // reason it has none.
+                                    let quoted = match (reason, judged) {
+                                        (
+                                            NotConverted::RateOutOfTolerance
+                                            | NotConverted::RateUnchecked,
+                                            Some(judged),
+                                        ) => Some(Quoted {
+                                            source,
+                                            rate: judged.rate,
+                                            reference,
+                                        }),
+                                        _ => None,
+                                    };
+                                    (Err(reason), quoted, reason.label())
                                 }
                             },
-                            Answers::WholePage(reason) => (Err(*reason), reason.label()),
+                            Answers::WholePage(reason) => (Err(*reason), None, reason.label()),
                             Answers::NoneNeeded => {
                                 unreachable!("a record planned for lookup put a query on the page")
                             }
@@ -443,7 +624,11 @@ where
                 };
                 self.count_record(outcome);
 
-                ConvertedChange { change, settlement }
+                ConvertedChange {
+                    change,
+                    settlement,
+                    quoted,
+                }
             })
             .collect();
 
@@ -462,7 +647,15 @@ where
                 session,
                 inner: next,
             }),
-            BatchLoadingState::Finished(summary) => BatchLoadingState::Finished(summary),
+            // The sync is done: everything its reference checks used goes up
+            // to the prover with the commitment (RFC-0018).
+            BatchLoadingState::Finished(summary) => {
+                let evidence = reference_session.evidence();
+                BatchLoadingState::Finished(ConversionSummary {
+                    inner: summary,
+                    reference_evidence: (!evidence.is_empty()).then_some(evidence),
+                })
+            }
         };
 
         Ok(ChangeBatch { changes, state })
@@ -474,7 +667,10 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    use bdp_exchange_rate::{ReferenceConfig, ReferenceMode};
     use bdp_integration::transaction::TransactionStatus;
+    use bdp_reference_rate::fake::{FakeBank, SteppedClock};
+    use bdp_reference_rate::{CheckedExchangeRateSource, ReferenceRates};
     use chrono::Duration;
 
     use super::*;
@@ -1113,5 +1309,367 @@ mod tests {
         );
         let s = batch.changes[2].settlement.as_ref().expect("converted");
         assert_eq!((s.amount.base, s.amount.atto), (2, 333_333_333_333_333_331));
+    }
+
+    // ── the reference check (RFC-0018) ──────────────────────────────────
+
+    const EUR: u16 = 978;
+    const GBP: u16 = 826;
+    const USD: u16 = 840;
+
+    fn booked() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_757_548_800, 0).expect("valid")
+    }
+
+    /// The ECB publishing EUR/USD 1.10 and EUR/GBP 0.86 every business day
+    /// around the records' booking day, under a fixed certificate.
+    async fn reference(mode: ReferenceMode) -> Arc<ReferenceRates<FakeBank>> {
+        let ecb = FakeBank::new(
+            "ECB",
+            pso_cbr_currency("EUR"),
+            &[("EUR", "USD", "1.10"), ("EUR", "GBP", "0.86")],
+        )
+        .with_certificate(&[0x30, 0x01, 0xec], 1_700_000_000);
+        let clock = SteppedClock::starting(booked().date_naive());
+        let config = ReferenceConfig {
+            mode,
+            ..ReferenceConfig::default()
+        };
+        let rates = ReferenceRates::builder(&config)
+            .sources(vec![ecb])
+            .clock(clock.reader())
+            .build();
+        rates.warm_start().await;
+        rates
+    }
+
+    fn pso_cbr_currency(code: &str) -> bdp_reference_rate::source::CbrCurrency {
+        bdp_reference_rate::source::CbrCurrency::new(code).expect("currency")
+    }
+
+    type CheckedStage =
+        TransactionSyncExchangeRate<MockInner, CheckedExchangeRateSource<TableSource, FakeBank>>;
+
+    async fn checked_stage(
+        changes: Vec<TransactionChange>,
+        rates: Vec<((Currency, Currency), Quote)>,
+        mode: ReferenceMode,
+    ) -> (CheckedStage, Arc<Metrics>) {
+        let inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(ChangeBatch {
+                changes,
+                state: BatchLoadingState::Finished(()),
+            })),
+        });
+        let table = TableSource {
+            rates: rates.into_iter().collect(),
+            calls: Mutex::new(Vec::new()),
+        };
+        let source = Arc::new(CheckedExchangeRateSource::new(table, reference(mode).await));
+        let metrics = Arc::new(Metrics::new());
+        (
+            TransactionSyncExchangeRate::new(inner, source, Arc::clone(&metrics)),
+            metrics,
+        )
+    }
+
+    /// 1.16 USD per EUR: 545 bps over the ECB's 1.10.
+    const BREACHING_EUR_USD: Quote = Ok((1, 160_000_000_000_000_000));
+
+    /// The summary of the one page the mock inner serves.
+    fn finished(
+        state: BatchLoadingState<ConversionBatchInfo<TestBatchInfo>, ConversionSummary<()>>,
+    ) -> ConversionSummary<()> {
+        match state {
+            BatchLoadingState::Finished(summary) => summary,
+            BatchLoadingState::HasMore(_) => unreachable!("the mock inner finishes in one page"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_breaching_rate_under_refuse_is_delivered_with_the_rate_and_its_route() {
+        let (stage, metrics) = checked_stage(
+            vec![TransactionChange::Added(tx(
+                "t1",
+                Currency::Euro,
+                100,
+                true,
+            ))],
+            vec![((Currency::Euro, Currency::UsDollar), BREACHING_EUR_USD)],
+            ReferenceMode::Refuse,
+        )
+        .await;
+        let batch = stage
+            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .await
+            .expect("the page is served");
+        let change = &batch.changes[0];
+        assert_eq!(change.settlement, Err(NotConverted::RateOutOfTolerance));
+        let quoted = change
+            .quoted
+            .as_ref()
+            .expect("the refused rate is still disclosed");
+        assert_eq!(
+            (quoted.rate.units, quoted.rate.atto),
+            (1, 160_000_000_000_000_000)
+        );
+        assert_eq!(quoted.source, Currency::Euro);
+        assert_eq!(
+            quoted.reference,
+            Ok(ReferenceRoute(vec![0])),
+            "one hop, the session's only row"
+        );
+        assert_eq!(records_counted(&metrics, "rate_out_of_tolerance"), 1);
+
+        let summary = finished(batch.state);
+        let evidence = summary
+            .reference_evidence
+            .expect("evidence goes up with the final page");
+        assert_eq!(evidence.rows().len(), 1);
+        assert_eq!(
+            (evidence.rows()[0].base, evidence.rows()[0].quote),
+            (EUR, USD)
+        );
+        assert_eq!(evidence.rows()[0].source_key, "ECB");
+        assert_eq!(evidence.sources().len(), 1);
+        assert_eq!(evidence.sources()[0].host, "ecb.example");
+    }
+
+    #[tokio::test]
+    async fn under_warn_the_breaching_rate_is_applied_and_the_route_disclosed() {
+        let (stage, metrics) = checked_stage(
+            vec![TransactionChange::Added(tx(
+                "t1",
+                Currency::Euro,
+                100,
+                true,
+            ))],
+            vec![((Currency::Euro, Currency::UsDollar), BREACHING_EUR_USD)],
+            ReferenceMode::Warn,
+        )
+        .await;
+        let batch = stage
+            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .await
+            .expect("served");
+        let change = &batch.changes[0];
+        let settled = change.settlement.as_ref().expect("applied under warn");
+        assert_eq!((settled.amount.base, settled.amount.atto), (116, 0));
+        assert_eq!(
+            change.quoted.as_ref().expect("quoted").reference,
+            Ok(ReferenceRoute(vec![0]))
+        );
+        assert_eq!(records_counted(&metrics, "converted"), 1);
+    }
+
+    /// Under `refuse` only a checked rate settles a record. A rate the check
+    /// could not judge — a pair no bank routes, an instant before the
+    /// window — is delivered without an amount as `RateUnchecked`, and the
+    /// quoted rate still travels with the reason the check did not run, so
+    /// a reader sees what the enclave saw.
+    #[tokio::test]
+    async fn under_refuse_an_unchecked_rate_is_withheld_with_its_skip_disclosed() {
+        let hundred_days_before = booked().timestamp() - 100 * 86_400;
+        let (stage, metrics) = checked_stage(
+            vec![
+                TransactionChange::Added(tx("t1", Currency::Lek, 100, true)),
+                TransactionChange::Added(tx_at(
+                    "t2",
+                    Currency::PoundSterling,
+                    100,
+                    hundred_days_before,
+                )),
+            ],
+            vec![
+                (
+                    (Currency::Lek, Currency::UsDollar),
+                    Ok((0, 11_000_000_000_000_000)),
+                ),
+                (
+                    (Currency::PoundSterling, Currency::UsDollar),
+                    Ok((1, 279_069_767_441_860_465)),
+                ),
+            ],
+            ReferenceMode::Refuse,
+        )
+        .await;
+        let batch = stage
+            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .await
+            .expect("the page is served");
+
+        let no_route = &batch.changes[0];
+        assert_eq!(no_route.settlement, Err(NotConverted::RateUnchecked));
+        let quoted = no_route
+            .quoted
+            .as_ref()
+            .expect("the rate is still disclosed");
+        assert_eq!(
+            (quoted.rate.units, quoted.rate.atto),
+            (0, 11_000_000_000_000_000)
+        );
+        assert_eq!(quoted.reference, Err(ReferenceSkip::NoRoute));
+
+        let outside_window = &batch.changes[1];
+        assert_eq!(outside_window.settlement, Err(NotConverted::RateUnchecked));
+        assert_eq!(
+            outside_window.quoted.as_ref().expect("disclosed").reference,
+            Err(ReferenceSkip::OutsideWindow)
+        );
+
+        assert_eq!(records_counted(&metrics, "rate_unchecked"), 2);
+        assert!(
+            finished(batch.state).reference_evidence.is_none(),
+            "nothing was checked, so there is no evidence to hand up"
+        );
+    }
+
+    /// The same page under `warn`: the rates are applied, and the skip is
+    /// still on the record for a reader to weigh.
+    #[tokio::test]
+    async fn under_warn_an_unchecked_rate_is_applied_with_its_skip_disclosed() {
+        let (stage, metrics) = checked_stage(
+            vec![TransactionChange::Added(tx("t1", Currency::Lek, 100, true))],
+            vec![(
+                (Currency::Lek, Currency::UsDollar),
+                Ok((0, 11_000_000_000_000_000)),
+            )],
+            ReferenceMode::Warn,
+        )
+        .await;
+        let batch = stage
+            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .await
+            .expect("served");
+        let change = &batch.changes[0];
+        let settled = change.settlement.as_ref().expect("applied under warn");
+        assert_eq!(
+            (settled.amount.base, settled.amount.atto),
+            (1, 100_000_000_000_000_000)
+        );
+        assert_eq!(
+            change.quoted.as_ref().expect("quoted").reference,
+            Err(ReferenceSkip::NoRoute)
+        );
+        assert_eq!(records_counted(&metrics, "converted"), 1);
+        assert_eq!(records_counted(&metrics, "rate_unchecked"), 0);
+    }
+
+    /// A record already in the settlement currency has rate one and nothing
+    /// to check: `refuse` settles it as `warn` does.
+    #[tokio::test]
+    async fn under_refuse_a_same_currency_record_needs_no_check_and_is_settled() {
+        let (stage, metrics) = checked_stage(
+            vec![TransactionChange::Added(tx(
+                "t1",
+                Currency::UsDollar,
+                42,
+                true,
+            ))],
+            vec![],
+            ReferenceMode::Refuse,
+        )
+        .await;
+        let batch = stage
+            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .await
+            .expect("served");
+        let change = &batch.changes[0];
+        let settled = change.settlement.as_ref().expect("settled at one");
+        assert_eq!((settled.amount.base, settled.amount.atto), (42, 0));
+        assert_eq!(
+            change.quoted.as_ref().expect("quoted").reference,
+            Err(ReferenceSkip::SameCurrency)
+        );
+        assert_eq!(records_counted(&metrics, "same_currency"), 1);
+    }
+
+    #[tokio::test]
+    async fn routes_index_the_sessions_rows_in_canonical_order() {
+        // GBP -> USD routes through EUR: EUR/GBP then EUR/USD. Sorted by
+        // (source, base, quote) the session's rows are [EUR/GBP, EUR/USD].
+        let (stage, _) = checked_stage(
+            vec![
+                TransactionChange::Added(tx("t1", Currency::Euro, 100, true)),
+                TransactionChange::Added(tx("t2", Currency::PoundSterling, 100, true)),
+                TransactionChange::Added(tx("t3", Currency::UsDollar, 100, true)),
+            ],
+            vec![
+                (
+                    (Currency::Euro, Currency::UsDollar),
+                    Ok((1, 100_000_000_000_000_000)),
+                ),
+                (
+                    (Currency::PoundSterling, Currency::UsDollar),
+                    Ok((1, 279_069_767_441_860_465)),
+                ),
+            ],
+            ReferenceMode::Refuse,
+        )
+        .await;
+        let batch = stage
+            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .await
+            .expect("served");
+        let reference = |i: usize| {
+            batch.changes[i]
+                .quoted
+                .as_ref()
+                .expect("quoted")
+                .reference
+                .clone()
+        };
+        assert_eq!(
+            reference(0),
+            Ok(ReferenceRoute(vec![1])),
+            "EUR/USD is the second row"
+        );
+        assert_eq!(
+            reference(1),
+            Ok(ReferenceRoute(vec![0, 1])),
+            "EUR/GBP then EUR/USD"
+        );
+        assert_eq!(reference(2), Err(ReferenceSkip::SameCurrency));
+        assert!(batch.changes.iter().all(|c| c.settlement.is_ok()));
+        let summary = finished(batch.state);
+        let evidence = summary.reference_evidence.expect("evidence");
+        assert_eq!(evidence.rows().len(), 2);
+        assert_eq!(
+            (evidence.rows()[0].quote, evidence.rows()[1].quote),
+            (GBP, USD)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_without_the_check_leaves_records_disabled_and_hands_up_no_evidence() {
+        let (stage, _) = stage(
+            vec![
+                TransactionChange::Added(tx("t1", Currency::Euro, 100, true)),
+                TransactionChange::Added(tx("t2", Currency::UsDollar, 100, true)),
+                TransactionChange::Added(tx("t3", Currency::Euro, 100, false)),
+            ],
+            vec![(
+                (Currency::Euro, Currency::UsDollar),
+                Ok((1, 100_000_000_000_000_000)),
+            )],
+        );
+        let batch = stage
+            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .await
+            .expect("served");
+        assert_eq!(
+            batch.changes[0].quoted.as_ref().expect("quoted").reference,
+            Err(ReferenceSkip::Disabled)
+        );
+        assert_eq!(
+            batch.changes[1].quoted.as_ref().expect("quoted").reference,
+            Err(ReferenceSkip::SameCurrency)
+        );
+        assert!(
+            batch.changes[2].quoted.is_none(),
+            "nothing quoted for a non-consumption record"
+        );
+        let summary = finished(batch.state);
+        assert!(summary.reference_evidence.is_none());
     }
 }

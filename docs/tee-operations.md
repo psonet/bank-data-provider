@@ -750,7 +750,14 @@ are the same bytes the transaction below submits.
 - provider, upstream URL, provider environment, bank identifier scheme or
   credential id;
 - the SRS the proofs are made under (section 7.3);
-- the peer allow-list of an SNP deployment (section 2.2).
+- the peer allow-list of an SNP deployment (section 2.2);
+- the exchange-rate service: `exchange_rate.endpoint`, or the CA bundle in
+  `exchange_rate.tls.ca_certificate` (its pins are disclosed; RFC-0018);
+- the reference check: `exchange_rate.reference.enabled`, the `sources`
+  list (and so the hosts the adapters fetch from — a new build of the
+  adapters can move one), `max_deviation_bps` and `mode` (RFC-0018).
+  `window_days`, `lookback_days`, `max_route_len` and
+  `refresh_interval_secs` are not disclosed and change nothing here.
 
 Nothing about the deduplication committee is in the manifest (RFC-0015),
 so a committee key rotation never requires a re-signed registration.
@@ -979,9 +986,44 @@ Verification order, as the CLI does it and as a consumer should:
 4. **Commitment signature.** `verify_commitment_signature(consent_id,
    account_id, CommitmentFields { prev_commitment_root, commitment_root,
    next_cursor, transaction_count, sync_timestamp_secs, rm_digest,
-   sequence }, signature, enclave_pk)`. This is what binds the cursor
-   progression, the live count, the manifest and the account's sequence
-   number to the session.
+   sequence, evidence_digest }, signature, enclave_pk)`. This is what
+   binds the cursor progression, the live count, the manifest, the
+   account's sequence number and the reference evidence to the session.
+   `evidence_digest` is not on the wire either: it is
+   `evidence_digest(reference_evidence)` — the canonical digest of the
+   disclosed `reference_evidence`, all zero when the commitment carries
+   none (RFC-0018).
+4a. **Reference evidence** (RFC-0018). Three checks over what the digest
+   of step 4 stands for, all pure functions of the stream, the manifest
+   and the chains you resolve:
+   - `verify_reference_evidence_digest(evidence, &evidence_digest,
+     changes_carry_routes)`: a stream whose changes name
+     `reference_route`s must disclose evidence; disclosed evidence must be
+     what was signed.
+   - `verify_reference_sources(evidence, manifest, chains, roots, policy)`:
+     for every disclosed bank — its key is enabled in the manifest and its
+     host is the manifest's (and the registry's `reference_sources`) host
+     for that key; the chain resolved for its `leaf_sha256` hashes to it,
+     validates for server authentication at `observed_at` against `roots`
+     (`RootSet::bundled()` plus the registry's `reference_roots`) and
+     names the host. `chains` is what you resolved, keyed by leaf hash:
+     the provider serves each chain it observed at
+     `GET /tee/reference-certs/{leaf_sha256_hex}` on its management
+     surface (PEM, leaf first; 404 when it never saw the leaf), or a
+     Certificate Transparency log answers a fingerprint lookup. Cache the
+     verdict per leaf hash: a bank's leaf changes on rotation only.
+   - `verify_reference_route(RouteFields { route, from, to,
+     service_rate, has_settlement_amount }, evidence,
+     report.verified_keys(), manifest)` for every change with a route:
+     the indices resolve to rows of verified sources, the hops chain from
+     the record's currency to the settlement currency, the cross rate and
+     the deviation are recomputed (`deviation_bps`, the enclave's own
+     arithmetic from `bdp-seal-codec`) and compared with the manifest's
+     `max_deviation_bps`. Under `reference_mode = refuse` a change
+     carrying a settlement amount at a breaching rate fails
+     (`BreachUnderRefuse`); under `warn` the breach is in the returned
+     `Deviation`. A route that does not resolve is the enclave
+     contradicting itself and is a rejection under any policy.
 4b. **Proofs.** Load the SRS the prover runs (`install_srs_from_spec`,
    section 7) and confirm `check_srs_digest(manifest.srs_digest)`; then
    for every change `verify_change_proof(commitment_root,
@@ -1005,10 +1047,16 @@ Verification order, as the CLI does it and as a consumer should:
    provider is not `mock`, release build, production host and environment
    for the provider, non-zero sealing key, not the development SRS
    (`forbid_dev_srs`; `accepted_srs_digests` must be non-empty and pins
-   the SRS), a committee pinned, the bank-identifier scheme fits the
-   disclosed `jurisdiction`, and the upstream pinned to a CA the policy
-   lists for the provider (`accepted_upstream_pins`; a provider with no
-   list is refused; RFC-0016).
+   the SRS), the bank-identifier scheme fits the disclosed
+   `jurisdiction`, the upstream pinned to a CA the policy lists for the
+   provider (`accepted_upstream_pins`; a provider with no list is
+   refused; RFC-0016), and the reference check enabled with every source
+   accepted from the accepted host (`reference_sources`; a policy with
+   no list is refused), the tolerance within `max_accepted_deviation_bps`
+   and, when `require_refuse_mode`, the mode `refuse` (RFC-0018). The
+   manifest also discloses the rate service (`exchange_rate_endpoint`,
+   `exchange_rate_pins`), which the CLI prints and no policy field judges
+   yet.
 7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
    for the account and require the next commitment to carry
    `sequence + 1` with that root as its `prev_commitment_root`
@@ -1019,13 +1067,26 @@ Verification order, as the CLI does it and as a consumer should:
 
 Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
 be cached per `(enclave_public_key, rm_digest)`, for as long as the CRL
-consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload.
+consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload, and
+step 4a's chain verdicts cache per leaf hash.
 The measurements step 2 accepts should come from a release fragment the
 release signing key signed (section 10), not from a file someone handed
 you. The library is `bdp-sync-validator`; the C FFI (built with
 `cargo build -p bdp-sync-validator --features ffi`) exposes
-`bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
-`bdp_verify_proof` for non-Rust consumers.
+`bdp_verify_change_signature`, `bdp_verify_commitment_signature` (with
+the `evidence_digest` argument since RFC-0018) and `bdp_verify_proof` for
+non-Rust consumers.
+
+The CLI runs step 4a with `--settlement-currency <CODE>` (so the stream
+carries rates and routes), `--reference-certs-url http://<management
+host:port>` (chains are fetched from the provider's retrieval endpoint,
+once per leaf), `--reference-cert <pem>` (a chain you resolved yourself,
+leaf first; repeatable) and `--reference-root <pem>` (roots beyond the
+bundled set and the registry's; repeatable). It prints the evidence
+summary — every source with its leaf hash and observation time, the row
+count, a `REF` column with each change's recomputed deviation and the
+breaches — beside the manifest, which now also shows the rate service, the
+enabled sources, the tolerance and the mode.
 
 What verification does **not** tell you: that the bank data itself is
 genuine. The commitment and signatures prove the attested code emitted
@@ -1049,6 +1110,11 @@ document rather than a set of flags (RFC-0013):
   "srs_digests":  [ "61c0…" ],
   "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
   "upstream_pins": { "teller": [ "4f8b…" ] },
+  "reference_sources": { "ECB": "data-api.ecb.europa.eu", "FED": "www.federalreserve.gov" },
+  "reference_roots": [],
+  "max_accepted_deviation_bps": 500,
+  "require_reference_check": true,
+  "require_refuse_mode": false,
   "release_signers": [ { "public_key": "5f9c…", "label": "release signing key" } ],
   "amd_crls": [ "-----BEGIN X509 CRL-----…" ],
   "revoked_chip_ids": [],
@@ -1070,6 +1136,11 @@ document rather than a set of flags (RFC-0013):
 | `revoked_chip_ids` | Chip ids this verifier no longer trusts (section 10). |
 | `revoked_measurements` | Launch measurements withdrawn by this verifier; removed from the merge whoever signed them (section 10). |
 | `local_attestation_keys` | Local-profile signing keys accepted (section 10). |
+| `reference_sources` | Per central-bank source key, the one host a deployment may fetch it from; under production every enabled source of a manifest must be listed with this host (RFC-0018). |
+| `reference_roots` | PEM root certificates (one string or a list) bank chains may validate against, on top of the bundled Mozilla roots (RFC-0018). |
+| `max_accepted_deviation_bps` | Cap on the reference tolerance a manifest may disclose (RFC-0018). Absent means no cap (`u32::MAX`); the check runs either way. Merging takes the minimum. |
+| `require_reference_check` | Refuse a manifest whose reference check is disabled; implied by `require_production` (RFC-0018). |
+| `require_refuse_mode` | Refuse a manifest in `warn` mode (RFC-0018). Off by default: `refuse` is not the recommended mode until the deviation distribution is known. |
 
 `amd_crls`, `revoked_chip_ids`, `revoked_measurements` and
 `local_attestation_keys` are the revocation and trust-root inputs of
@@ -1112,8 +1183,11 @@ discloses (section 9.3).
 
 `cli transaction load … --registry policy.json --release-fragment
 attestation-registry-1.4.0.json` merges the policy files (lists union,
-floors take the maximum, `require_production` if any says so), adds the
-fragment's signed measurements, and the flags add to the result. Library consumers load the same file with
+floors take the maximum, `max_accepted_deviation_bps` the minimum, the
+booleans if any says so, a `reference_sources` key the host of the first
+file that named it), adds the fragment's signed measurements, and the
+flags add to the result. The reference fields are policy fields: a
+fragment cannot add a root, a source or a requirement. Library consumers load the same file with
 `VerifierRegistry::load` and derive `attestation_policy()` and
 `source_policy()`. A malformed file is refused
 naming the field. `deploy/verifier/registry.example.json` is a template.
@@ -1734,7 +1808,10 @@ What to do with them in practice:
   counts the whole account.
 - **A count lower than the records delivered is normal.** Records another
   SRA claimed first arrive without a fingerprint and are not part of the
-  batch; so are repeat deliveries of one record.
+  batch; so are repeat deliveries of one record, and — under a
+  `settlement_currency` — records the provider could not settle
+  (`FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE`, the settlement skip reason
+  beside it saying why), which are never claimed (RFC-0017).
 - **`f_fold` is for a verifier, not for an eye.** Comparing the first
   bytes tells you two seals are not the same batch; agreeing on the full
   value is what the standalone verifier and the service do.
@@ -1804,7 +1881,7 @@ Every claimed batch of every sync ends in exactly one
 | `sealed` | the committee certified the batch; the `SyncCommitment` carries its `BatchSeal` |
 | `not_served` | no proposal was made (no attester key), or the batch is sealed and the committee could not sign for its epoch — the batch stays sealed on the service and may be certified later, but this sync completes without one. Not an error |
 | `committee_error` | the service refused the proposal or could not be reached; the log carries its reason |
-| `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify — not sealed until conversion exists |
+| `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify. Only a request that named no `settlement_currency` can end here: under one, a record is claimed only once it is settled in it (RFC-0017), so every claimed batch totals in that currency |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
 | `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
 | `epoch_entry_invalid` | the directory entry delivered with the certificate is not a consistent entry for the epoch and key the handle verified under — a broken or dishonest service |

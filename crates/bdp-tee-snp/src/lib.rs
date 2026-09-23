@@ -738,6 +738,7 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code: a panic is the report
 
     use super::*;
+    use bdp_sync_prover::manifest::ReferenceMode;
 
     #[test]
     fn hex_decode_rejects_non_ascii_and_odd_input_without_panicking() {
@@ -805,6 +806,11 @@ mod tests {
             srs_digest: [0u8; 32],
             jurisdiction: String::new(),
             upstream_pins: Vec::new(),
+            exchange_rate_endpoint: String::new(),
+            exchange_rate_pins: Vec::new(),
+            reference_sources: Vec::new(),
+            max_deviation_bps: 500,
+            reference_mode: ReferenceMode::Warn,
         }
     }
 

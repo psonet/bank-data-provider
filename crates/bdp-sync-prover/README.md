@@ -59,6 +59,34 @@ or not.
 leaves the bytes untouched. Whatever else the intermediate stage carries --
 the fingerprint on each change -- rides alongside, unsigned.
 
+## Runtime manifest
+
+`RuntimeManifest` (schema 7) is what the enclave discloses about the
+configuration the launch measurement does not fix; its digest is bound in
+the boot IDENTITY report and covered by every `SyncCommitment` signature.
+
+| Field | Meaning | Since |
+|-------|---------|-------|
+| `provider` | `mock`, `plaid`, `yapily`, `teller` | 1 |
+| `build_profile` | `release` or `devmode` | 1 |
+| `effective_base_url` | The upstream host in use | 1 |
+| `provider_environment` | The provider's sandbox/production selector | 1 |
+| `bank_identifier_scheme` | Effective bank identifier scheme | 1 |
+| `credential_id` | Public credential identity or a commitment to it | 1 |
+| `sealing_key_is_zero` | Development sealing key in use | 1 |
+| `peer_measurements` | Measurements the enclave key is handed to (RFC-0009) | 2 |
+| `srs_digest` | The KZG SRS the proofs are made under (RFC-0010) | 3 |
+| `jurisdiction` | The deployment's configured jurisdiction (RFC-0016) | 5 |
+| `upstream_pins` | SHA-256 of the CA certificates the upstream client trusts exclusively (RFC-0016) | 5 |
+| `exchange_rate_endpoint` | `host:port` of the exchange-rate service (RFC-0018) | 7 |
+| `exchange_rate_pins` | SHA-256 of the CA certificates the rate client trusts exclusively; empty = platform roots or plaintext (RFC-0018) | 7 |
+| `reference_sources` | Enabled central-bank sources as `(key, host)`, sorted; empty = check disabled (RFC-0018) | 7 |
+| `max_deviation_bps` | Reference tolerance in basis points (RFC-0018) | 7 |
+| `reference_mode` | `warn` (0) or `refuse` (1) (RFC-0018) | 7 |
+
+The canonical encoding is in `manifest.rs`; `bdp-sync-validator`
+re-implements it from wire fields and cross-checks the bytes in its tests.
+
 ## Dependencies
 
 | Dependency | Purpose |

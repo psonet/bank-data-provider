@@ -6,14 +6,18 @@ license.workspace = true
 
 [dependencies]
 # Workspace crates — domain, the rate source, observability, and the stages
-# this one sits between (the fingerprint stage's change type below it, the
-# prover's seams above it)
+# this one sits between (the commitment stage's change type below it, the
+# prover's seams above it; the fingerprint stage above reads this one's
+# verdict, so this crate must not depend on it)
 bdp-integration.workspace = true
 bdp-exchange-rate.workspace = true
 bdp-metrics.workspace = true
 bdp-sync-commitment.workspace = true
-bdp-sync-fingerprint.workspace = true
 bdp-sync-prover.workspace = true
+# RFC-0018: the reference check's verdict per query, read back from the
+# sync session, and the evidence type handed to the prover
+bdp-reference-rate.workspace = true
+bdp-seal-codec.workspace = true
 
 # Date/time — the instant a record is quoted at
 chrono.workspace = true
@@ -29,6 +33,8 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"
 bdp-exchange-rate = { workspace = true, features = ["test-util"] }
 # The status code a stand-in run fails with.
 volo-grpc.workspace = true
+# Fake banks and a fixed observer for the reference check.
+bdp-reference-rate = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -73,6 +73,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/rust-check
+        with:
+          token: ${{ secrets.PSONET_REPO_TOKEN }}
 
   # Two legs. nextest hashes test names into stable buckets, so each leg runs
   # half the workspace suite and the wall clock halves.
@@ -88,6 +90,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/rust-test
         with:
+          token: ${{ secrets.PSONET_REPO_TOKEN }}
           partition: ${{ matrix.partition }}/2
 
   typos:
@@ -116,6 +119,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny,cargo-audit
+      - uses: ./.github/actions/configure-private-git
+        with:
+          token: ${{ secrets.PSONET_REPO_TOKEN }}
       # zepter has no install-action manifest, so it builds from source here.
       - name: Install zepter
         run: cargo install zepter --locked --version ^0.13
@@ -156,6 +162,9 @@ jobs:
       - name: Install Rust (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - run: rustup component add llvm-tools-preview
+      - uses: ./.github/actions/configure-private-git
+        with:
+          token: ${{ secrets.PSONET_REPO_TOKEN }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: host-coverage
@@ -193,6 +202,8 @@ jobs:
 
       - name: Build server binaries
         uses: ./.github/actions/build-binaries
+        with:
+          token: ${{ secrets.PSONET_REPO_TOKEN }}
 
   # One required status for branch protection. Without it, adding a job means
   # editing the protected-branch settings too, and a job that is skipped for a

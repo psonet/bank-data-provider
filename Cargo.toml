@@ -20,6 +20,7 @@ members = [
     "crates/bdp-exchange-rate",
     "crates/bdp-idl-build",
     "crates/bdp-sync-exchange-rate",
+    "crates/bdp-reference-rate",
     "crates/bdp-sync-prover",
     "crates/bdp-tee-local",
     "crates/bdp-tee-snp",
@@ -58,6 +59,9 @@ bdp-exchange-rate = { version = "0.1", path = "crates/bdp-exchange-rate" }
 # Build-script support: `buf export` of a BSR contract for volo-build
 bdp-idl-build = { version = "0.1", path = "crates/bdp-idl-build" }
 bdp-sync-exchange-rate = { version = "0.1", path = "crates/bdp-sync-exchange-rate" }
+# RFC-0018: the central-bank reference check the exchange-rate stage runs
+# each rate through
+bdp-reference-rate = { version = "0.1", path = "crates/bdp-reference-rate" }
 bdp-sync-prover = { version = "0.1", path = "crates/bdp-sync-prover" }
 bdp-tee-local = { version = "0.1", path = "crates/bdp-tee-local" }
 bdp-tee-snp = { version = "0.1", path = "crates/bdp-tee-snp" }
@@ -95,6 +99,19 @@ pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" 
 ark-bn254 = "0.6"
 ark-ff-bn254 = { package = "ark-ff", version = "0.6" }
 
+# Central-bank reference rates (RFC-0018): the adapters, the route finder
+# and the TLS chain recorder (`tls-evidence`) the reference check is built
+# on. Pinned to a commit until the crate's first release; it then becomes
+# a tag like `pso-poseidon`'s below.
+pso-cbr-providers = { git = "https://github.com/psonet/pso-cbr-providers", rev = "238a11cd9689e0357f1d28709cb5de000aecc192", features = ["tls-evidence"] }
+# The route arithmetic alone, for verifiers that recompute a disclosed
+# reference (RFC-0018) without the adapters or any HTTP. Same repository,
+# same pin, released together with the crate above.
+pso-cbr-core = { git = "https://github.com/psonet/pso-cbr-providers", rev = "238a11cd9689e0357f1d28709cb5de000aecc192" }
+# The decimal arithmetic reference rates are published and routed in; the
+# same crate `pso-cbr-providers` re-exports as `Decimal`.
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+
 # Cryptography — per-change signing, key derivation, attestation
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hkdf = "0.12"
@@ -119,6 +136,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pki-types = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# RFC-0018: a verifier validates the certificate chains central banks
+# presented against a root set — the bundled Mozilla roots by default.
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
 x509-cert = "0.2"
 
 # AMD SEV-SNP — guest report retrieval (/dev/sev-guest, Linux only) and

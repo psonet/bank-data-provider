@@ -67,6 +67,38 @@ pub struct ReasonLabel {
     pub reason: String,
 }
 
+/// Label for a checked currency pair and the length of the route its
+/// reference was computed over (RFC-0018).
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct PairRouteLabel {
+    /// `EUR/USD`: the record's currency, then the settlement currency.
+    pub pair: String,
+    /// Published rows the route chained.
+    pub route_len: u32,
+}
+
+/// Label for a checked currency pair under the deployment's breach mode.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct PairModeLabel {
+    pub pair: String,
+    /// `warn` or `refuse`.
+    pub mode: String,
+}
+
+/// Label for a central-bank reference source (`ECB`, `FED`, ...).
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct SourceLabel {
+    pub source: String,
+}
+
+/// Label for a reference source and the outcome of a fetch from it.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+pub struct SourceOutcomeLabel {
+    pub source: String,
+    /// `ok`, `error` or `timeout`.
+    pub outcome: String,
+}
+
 // ── Metrics Struct ────────────────────────────────────────────────────────
 
 /// Aggregated metrics for the BDP pipeline.
@@ -133,7 +165,10 @@ pub struct Metrics {
     /// This is also where the reasons a record carried no fingerprint stay
     /// distinguishable — the wire does not distinguish them. `duplicate` in
     /// particular means another party claimed the record first, which is a
-    /// business signal rather than a fault.
+    /// business signal rather than a fault; `not_settleable` is a record
+    /// the exchange-rate stage left without a settlement amount under a
+    /// settlement currency, so it was not claimed (RFC-0017) — the
+    /// `exchange_rate_records_total` outcome says why.
     pub fingerprint_records_total: Family<OutcomeLabel, Counter>,
     /// Per-page fingerprint-service call time (seconds)
     pub fingerprint_call_duration_seconds: Histogram,
@@ -156,8 +191,30 @@ pub struct Metrics {
     /// (treated as no rate for the query).
     pub exchange_rate_batch_unknown_status_total: Counter,
     /// Per-record conversion outcomes: `converted`, `same_currency`, or why
-    /// the record carries no settlement amount (the wire's skip reasons).
+    /// the record carries no settlement amount (the wire's skip reasons;
+    /// `rate_out_of_tolerance` and `rate_unchecked` are the reference check
+    /// withholding the amount under `refuse` mode, RFC-0018).
     pub exchange_rate_records_total: Family<OutcomeLabel, Counter>,
+
+    // ── Reference Check (RFC-0018) ──────────────────────────────────────
+    /// Deviation of each checked rate from its central-bank reference, in
+    /// basis points, by pair and route length.
+    pub exchange_rate_reference_deviation_bps: Family<PairRouteLabel, Histogram>,
+    /// Checks over the tolerance, by pair and the mode they were judged
+    /// under (`warn` applied the rate anyway; `refuse` withheld the amount
+    /// and the record was not claimed).
+    pub exchange_rate_reference_breaches_total: Family<PairModeLabel, Counter>,
+    /// Records without a reference, by skip reason (the wire's names).
+    /// Under `refuse` every skip but `same_currency` withholds the amount
+    /// (`rate_unchecked` on `exchange_rate_records_total`).
+    pub exchange_rate_reference_skipped_total: Family<ReasonLabel, Counter>,
+    /// Published rows resident per source.
+    pub exchange_rate_reference_cache_rows: Family<SourceLabel, Gauge>,
+    /// Days since the newest value date held per source; `-1` while a
+    /// source holds nothing.
+    pub exchange_rate_reference_cache_age_days: Family<SourceLabel, Gauge>,
+    /// Warm-start and refresh fetches per source, by outcome.
+    pub exchange_rate_reference_fetches_total: Family<SourceOutcomeLabel, Counter>,
 
     // ── Orchestrator Stage ──────────────────────────────────────────────
     /// Total sync sessions initiated
@@ -383,6 +440,55 @@ impl Metrics {
             exchange_rate_records_total.clone(),
         );
 
+        // Reference check (RFC-0018). Deviations of interest run from a
+        // basis point to a few thousand: one bucket per doubling from 1 bps
+        // to 4096 bps, with +Inf catching anything wilder.
+        let exchange_rate_reference_deviation_bps =
+            Family::<PairRouteLabel, Histogram>::new_with_constructor(|| {
+                Histogram::new(exponential_buckets(1.0, 2.0, 13))
+            });
+        registry.register(
+            "exchange_rate_reference_deviation_bps",
+            "Deviation of each checked rate from its central-bank reference, in basis points",
+            exchange_rate_reference_deviation_bps.clone(),
+        );
+
+        let exchange_rate_reference_breaches_total = Family::<PairModeLabel, Counter>::default();
+        registry.register(
+            "exchange_rate_reference_breaches",
+            "Reference checks over the configured tolerance",
+            exchange_rate_reference_breaches_total.clone(),
+        );
+
+        let exchange_rate_reference_skipped_total = Family::<ReasonLabel, Counter>::default();
+        registry.register(
+            "exchange_rate_reference_skipped",
+            "Records without a central-bank reference, by skip reason",
+            exchange_rate_reference_skipped_total.clone(),
+        );
+
+        let exchange_rate_reference_cache_rows = Family::<SourceLabel, Gauge>::default();
+        registry.register(
+            "exchange_rate_reference_cache_rows",
+            "Central-bank rows resident per reference source",
+            exchange_rate_reference_cache_rows.clone(),
+        );
+
+        let exchange_rate_reference_cache_age_days = Family::<SourceLabel, Gauge>::default();
+        registry.register(
+            "exchange_rate_reference_cache_age_days",
+            "Days since the newest value date held per reference source",
+            exchange_rate_reference_cache_age_days.clone(),
+        );
+
+        let exchange_rate_reference_fetches_total =
+            Family::<SourceOutcomeLabel, Counter>::default();
+        registry.register(
+            "exchange_rate_reference_fetches",
+            "Warm-start and refresh fetches per reference source, by outcome",
+            exchange_rate_reference_fetches_total.clone(),
+        );
+
         // Orchestrator stage
         let orchestrator_syncs_total = Counter::default();
         registry.register(
@@ -556,6 +662,12 @@ impl Metrics {
             exchange_rate_batch_size,
             exchange_rate_batch_unknown_status_total,
             exchange_rate_records_total,
+            exchange_rate_reference_deviation_bps,
+            exchange_rate_reference_breaches_total,
+            exchange_rate_reference_skipped_total,
+            exchange_rate_reference_cache_rows,
+            exchange_rate_reference_cache_age_days,
+            exchange_rate_reference_fetches_total,
             orchestrator_syncs_total,
             orchestrator_transactions_total,
             orchestrator_auth_total,

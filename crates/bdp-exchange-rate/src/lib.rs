@@ -82,7 +82,7 @@ pub use client::{
     ExchangeRateSource, GrpcExchangeRateSource, RateQuery, RatesResult, MAX_BATCH,
     QUERIES_PER_DEADLINE_UNIT,
 };
-pub use config::{ExchangeRateConfig, TlsConfig};
+pub use config::{ExchangeRateConfig, ReferenceConfig, ReferenceMode, TlsConfig};
 pub use error::ExchangeRateError;
 pub use r#gen::proto_gen::*;
 pub use rate::{convert, ConversionError, Rate};

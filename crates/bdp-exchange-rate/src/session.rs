@@ -18,9 +18,19 @@
 //! are one — so the second need not be asked. What the cache reuses is exactly
 //! what the service would have returned: the same rate, quoted at the same
 //! window start.
+//!
+//! # Extensions
+//!
+//! A decorator over a source lives for the process while its per-sync state
+//! must live exactly as long as the session, so the session carries it:
+//! [`RateSession::extension`] hands out one value per type, created on first
+//! use and shared by every later call of the sync. The reference check
+//! (RFC-0018) keeps the evidence a sync's routes used there, and the stage
+//! reads it back at the end; this crate knows nothing of what is stored.
 
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -73,10 +83,29 @@ pub struct Tally {
 }
 
 /// The cache and tally of one sync session. See the module docs.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct RateSession {
     cache: Mutex<HashMap<(Currency, Currency), Vec<CachedRate>>>,
     tally: Mutex<Tally>,
+    /// Per-sync state of decorators, one value per type; see the module
+    /// docs.
+    extensions: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for RateSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RateSession")
+            .field("cached_rates", &self.cached_rates())
+            .field(
+                "extensions",
+                &self
+                    .extensions
+                    .lock()
+                    .expect("extensions lock poisoned")
+                    .len(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl RateSession {
@@ -158,6 +187,18 @@ impl RateSession {
     /// empty. The cache is untouched.
     pub fn take_tally(&self) -> Tally {
         std::mem::take(&mut *self.tally.lock().expect("rate tally lock poisoned"))
+    }
+
+    /// The session's one value of type `T`, created with `T::default()` the
+    /// first time it is asked for. Clones of the returned `Arc` share it.
+    pub fn extension<T: Any + Send + Sync + Default>(&self) -> Arc<T> {
+        let mut extensions = self.extensions.lock().expect("extensions lock poisoned");
+        let entry = extensions
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()));
+        Arc::clone(entry)
+            .downcast::<T>()
+            .expect("an extension is stored under its own type id")
     }
 
     /// How many rates the session holds.
@@ -265,6 +306,30 @@ mod tests {
             .cached(Currency::Euro, Currency::PoundSterling, at(150))
             .is_none());
         assert_eq!(session.cached_rates(), 1);
+    }
+
+    #[test]
+    fn an_extension_is_one_value_per_type_for_the_session() {
+        #[derive(Default)]
+        struct Marks(Mutex<Vec<u8>>);
+
+        let session = RateSession::new();
+        session.extension::<Marks>().0.lock().expect("lock").push(1);
+        session.extension::<Marks>().0.lock().expect("lock").push(2);
+        assert_eq!(
+            *session.extension::<Marks>().0.lock().expect("lock"),
+            [1, 2]
+        );
+        assert!(
+            session.extension::<Tally>().calls.is_empty(),
+            "another type is another value"
+        );
+        assert!(RateSession::new()
+            .extension::<Marks>()
+            .0
+            .lock()
+            .expect("lock")
+            .is_empty());
     }
 
     #[test]

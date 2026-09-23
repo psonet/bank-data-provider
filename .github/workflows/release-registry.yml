@@ -55,6 +55,11 @@ jobs:
         with:
           setup_only: true
 
+      - uses: ./.github/actions/configure-private-git
+        if: inputs.cli-artifact == ''
+        with:
+          token: ${{ secrets.PSONET_REPO_TOKEN }}
+
       - name: Build the CLI
         if: inputs.cli-artifact == ''
         run: cargo build --release -p cli

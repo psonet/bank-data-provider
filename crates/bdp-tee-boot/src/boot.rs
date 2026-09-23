@@ -14,12 +14,13 @@ use std::sync::Arc;
 use bdp_exchange_rate::{ExchangeRateConfig, GrpcExchangeRateSource};
 use bdp_fingerprint::{FingerprintClient, FingerprintConfig};
 use bdp_metrics::Metrics;
+use bdp_reference_rate::{ChainStore, CheckedExchangeRateSource, ReferenceRates};
 use bdp_store::wiring::NS_CONSENT_RECORDS;
 use bdp_store::{EnvelopeRuntime, SealStrategy, StoreKek, STORE_EPOCH_WRAP_LABEL, STORE_KEK_LABEL};
 use bdp_sync_commitment_verkle::{install_srs_from_spec, SrsSpec};
 use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
-use bdp_sync_prover::manifest::{upstream_pins_from_pem, PinError};
+use bdp_sync_prover::manifest::{upstream_pins_from_pem, PinError, ReferenceMode};
 use bdp_sync_prover::{
     AttesterKey, AttesterKeyError, BuildProfile, CommitteeSealSource, CommitteeSealer,
     EnclaveOperations, NotServedYet, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
@@ -89,11 +90,63 @@ pub fn upstream_pins(
     Ok(pins)
 }
 
+/// The pins of `exchange_rate.tls.ca_certificate` for the runtime manifest
+/// (RFC-0018 `exchange_rate_pins`): the SHA-256 of every certificate in the
+/// bundle the rate client trusts exclusively, or none when the connection
+/// is plaintext or verified against the platform root store. The file is
+/// read here, once; the client reads the same path when it builds its
+/// connector, so the disclosure and the trust cannot name different files.
+pub fn exchange_rate_pins(exchange_rate: &ExchangeRateConfig) -> Result<Vec<[u8; 32]>, BootError> {
+    let Some(path) = exchange_rate
+        .tls
+        .as_ref()
+        .and_then(|tls| tls.ca_certificate.as_deref())
+        .filter(|_| exchange_rate.uses_tls())
+    else {
+        return Ok(Vec::new());
+    };
+    let pem = std::fs::read(path).map_err(|e| BootError::Config {
+        message: format!("exchange_rate.tls.ca_certificate {path:?}: {e}"),
+    })?;
+    let pins = upstream_pins_from_pem(&pem).map_err(|e| BootError::Config {
+        message: format!("exchange_rate.tls.ca_certificate {path:?}: {e}"),
+    })?;
+    info!(
+        pins = pins.len(),
+        endpoint = %exchange_rate.endpoint,
+        "Exchange-rate service CA pinned; disclosed in the manifest (RFC-0018)"
+    );
+    Ok(pins)
+}
+
+/// The reference-source entries of the runtime manifest (RFC-0018
+/// `reference_sources`): one `(key, host)` per host each configured source
+/// fetches from, sorted and deduplicated; empty when the check is disabled,
+/// which is how a verifier reads `enabled`.
+pub fn reference_source_entries(reference: &ReferenceRates) -> Vec<(String, String)> {
+    if !reference.policy().enabled {
+        return Vec::new();
+    }
+    let mut entries = reference.hosts();
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
+/// The manifest byte of a configured reference mode.
+fn manifest_reference_mode(mode: bdp_exchange_rate::ReferenceMode) -> ReferenceMode {
+    match mode {
+        bdp_exchange_rate::ReferenceMode::Warn => ReferenceMode::Warn,
+        bdp_exchange_rate::ReferenceMode::Refuse => ReferenceMode::Refuse,
+    }
+}
+
 /// The runtime-manifest values only the provider knows (design §4.5).
 ///
 /// Everything else the manifest carries — the sealing-key disclosure, the
-/// peer measurements, the SRS digest and the reserved committee — is the
-/// same for every provider and is filled in by [`boot_prover`].
+/// peer measurements, the SRS digest, the exchange-rate service and the
+/// reference policy (RFC-0018) — is the same for every provider and is
+/// filled in by [`boot_prover`].
 #[derive(Debug, Clone)]
 pub struct ProviderManifest {
     /// The provider name the source policy matches on ("plaid", "mock", …).
@@ -118,25 +171,47 @@ pub struct ProviderManifest {
     pub upstream_pins: Vec<[u8; 32]>,
 }
 
-/// The pipeline [`boot_prover`] assembles: the prover over the exchange-rate
-/// stage over the fingerprint stage over the provider's commitment stage.
+/// The rate source [`boot_prover`] assembles: the gRPC client under the
+/// central-bank reference check (RFC-0018). The decorator is always there;
+/// a deployment with `exchange_rate.reference.enabled = false` runs it with
+/// a disabled reference, which checks nothing and contacts no bank.
+pub type BootedRateSource = CheckedExchangeRateSource<GrpcExchangeRateSource>;
+
+/// What the settlement stages of [`boot_prover`] are built from: the
+/// exchange-rate service configuration (RFC-0017) and the store the
+/// reference check keeps observed bank certificate chains in (RFC-0018).
+pub struct SettlementInputs<'a> {
+    /// The `exchange_rate` configuration section, reference block included.
+    pub exchange_rate: &'a ExchangeRateConfig,
+    /// Where observed bank certificate chains are kept, served by
+    /// `GET /tee/reference-certs/{leaf_sha256}`.
+    pub reference_certs: Arc<dyn ChainStore>,
+}
+
+/// The pipeline [`boot_prover`] assembles: the prover over the fingerprint
+/// stage over the exchange-rate stage over the provider's commitment stage.
 pub type BootedProver<B> = TransactionSyncProver<
-    TransactionSyncExchangeRate<TransactionSyncFingerprinter<B>, GrpcExchangeRateSource>,
+    TransactionSyncFingerprinter<TransactionSyncExchangeRate<B, BootedRateSource>>,
     Box<dyn EnclaveOperations>,
 >;
 
 /// Boot the TEE and assemble the prover, the way every provider binary
 /// does it (RFC-0008/0009/0010/0014/0015/0017).
 ///
-/// In order: the fingerprint-service client and the fingerprinting stage
-/// over `inner` (the provider's commitment stage — `F` is derived, so it
-/// has no place in the commitment root and the prover signs straight
-/// through this stage), the exchange-rate client and the conversion stage
-/// over that (RFC-0017: the settlement amount is derived too, and the
-/// fingerprint does not depend on it), the KZG SRS the proofs are made under, installed
-/// process-wide before any commitment is computed and its digest bound
-/// into the runtime manifest, then [`boot_tee`] over that manifest and the
-/// prover it produces.
+/// In order: the exchange-rate client under the central-bank reference
+/// check (RFC-0018: the reference cache is warm-started here, before
+/// anything is served, and its refresh task spawned; observed certificate
+/// chains go to `reference_certs`; `mode = "refuse"` with the check
+/// disabled is refused here) and the conversion stage over `inner` (the
+/// provider's commitment stage — the settlement amount is derived, so it
+/// has no place in the commitment root), the fingerprint-service client
+/// and the fingerprinting stage over that (RFC-0017: a record is claimed
+/// into the deduplication batch only once it is settled, so the claim
+/// reads the conversion's verdict; `F` is derived too, and the prover
+/// signs straight through both stages), the KZG SRS the proofs are made
+/// under, installed process-wide before any commitment is computed and its
+/// digest bound into the runtime manifest, then [`boot_tee`] over that
+/// manifest and the prover it produces.
 ///
 /// RFC-0015: no committee is configured here. The fingerprint service
 /// discloses the group key and the hash-to-curve tag with every seal it
@@ -152,12 +227,57 @@ pub async fn boot_prover<B>(
     manifest: ProviderManifest,
     tee: &TeeConfig,
     fingerprint: &FingerprintConfig,
-    exchange_rate: &ExchangeRateConfig,
+    settlement: SettlementInputs<'_>,
     srs: &SrsSpec,
     envelope: &EnvelopeRuntime,
     inner: Arc<B>,
     metrics: Arc<Metrics>,
 ) -> Arc<BootedProver<B>> {
+    let SettlementInputs {
+        exchange_rate,
+        reference_certs,
+    } = settlement;
+    // RFC-0017: the settlement-amount stage over the commitment stage. The
+    // exchange-rate service is an upstream the enclave talks to; its
+    // endpoint and transport are logged at boot so an operator reading the
+    // log sees what the manifest does not yet disclose.
+    let grpc_source = GrpcExchangeRateSource::new(exchange_rate)
+        .expect("Failed to build exchange-rate client from `exchange_rate` config");
+    info!(
+        endpoint = %exchange_rate.endpoint,
+        tls = exchange_rate.uses_tls(),
+        max_concurrent_calls = exchange_rate.max_concurrent_calls,
+        batch = exchange_rate.batch,
+        "Exchange-rate service configured (RFC-0017)",
+    );
+    // RFC-0018: every quoted rate is held against the central banks. The
+    // cache fetches its window before serving starts — a bank that does not
+    // answer is left to the refresh task, never a reason not to serve — and
+    // the effective configuration is logged by the boot itself.
+    let reference = ReferenceRates::boot(
+        &exchange_rate.reference,
+        reference_certs,
+        Arc::clone(&metrics),
+    )
+    .await
+    .expect("Failed to set up the reference rate check from `exchange_rate.reference` config");
+    // RFC-0018: what the manifest discloses about the rate service and the
+    // reference check, read from the same configuration the clients above
+    // were built from.
+    let exchange_rate_pins = exchange_rate_pins(exchange_rate)
+        .unwrap_or_else(|e| panic!("exchange-rate CA pins for the manifest: {e}"));
+    let reference_sources = reference_source_entries(&reference);
+    let reference_policy = reference.policy().clone();
+    let rate_source = Arc::new(CheckedExchangeRateSource::new(grpc_source, reference));
+    let converter = Arc::new(TransactionSyncExchangeRate::new(
+        inner,
+        rate_source,
+        Arc::clone(&metrics),
+    ));
+
+    // RFC-0015/0017: the fingerprinting stage over the conversion, so a
+    // record is claimed into the deduplication batch only once it is
+    // settled — and, under `refuse`, only once its rate was checked.
     let fingerprint_client = Arc::new(
         FingerprintClient::new(fingerprint)
             .expect("Failed to build fingerprint client from `fingerprint` config"),
@@ -170,31 +290,10 @@ pub async fn boot_prover<B>(
         );
     }
     let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
-        inner,
+        converter,
         Arc::clone(&fingerprint_client),
         fingerprint.attester,
         fingerprint.window(),
-        Arc::clone(&metrics),
-    ));
-
-    // RFC-0017: the settlement-amount stage over the fingerprint stage. The
-    // exchange-rate service is an upstream the enclave talks to; its
-    // endpoint and transport are logged at boot so an operator reading the
-    // log sees what the manifest does not yet disclose.
-    let rate_source = Arc::new(
-        GrpcExchangeRateSource::new(exchange_rate)
-            .expect("Failed to build exchange-rate client from `exchange_rate` config"),
-    );
-    info!(
-        endpoint = %exchange_rate.endpoint,
-        tls = exchange_rate.uses_tls(),
-        max_concurrent_calls = exchange_rate.max_concurrent_calls,
-        batch = exchange_rate.batch,
-        "Exchange-rate service configured (RFC-0017)",
-    );
-    let converter = Arc::new(TransactionSyncExchangeRate::new(
-        fingerprinter,
-        rate_source,
         Arc::clone(&metrics),
     ));
 
@@ -217,6 +316,11 @@ pub async fn boot_prover<B>(
             .peer_measurement_bytes()
             .expect("tee.snp.peer_measurements must be hex measurements"),
         srs_digest,
+        exchange_rate_endpoint: exchange_rate.endpoint.clone(),
+        exchange_rate_pins,
+        reference_sources,
+        max_deviation_bps: reference_policy.max_deviation_bps,
+        reference_mode: manifest_reference_mode(reference_policy.mode),
     };
 
     let boot = boot_tee(
@@ -228,7 +332,7 @@ pub async fn boot_prover<B>(
     )
     .await
     .unwrap_or_else(|e| panic!("TEE boot failed: {e}"));
-    Arc::new(boot.prover(converter, metrics))
+    Arc::new(boot.prover(fingerprinter, metrics))
 }
 
 /// Boot the TEE for a provider binary.

@@ -221,8 +221,8 @@ impl GrpcExchangeRateSource {
 
         Ok(Self {
             inner: builder.build(),
-            timeout: Duration::from_secs(config.timeout_secs),
-            max_concurrent_calls: config.max_concurrent_calls.max(1),
+            timeout: Duration::from_secs(config.timeout_secs.get()),
+            max_concurrent_calls: config.max_concurrent_calls.get(),
             batch_supported: AtomicBool::new(config.batch),
         })
     }
@@ -783,13 +783,21 @@ fn typed_detail(status: &volo_grpc::Status) -> Option<TypedDetail> {
 }
 
 /// Build the TLS connector, with or without extra settings. ALPN `h2` is
-/// advertised explicitly and a configured CA is added to the platform roots,
-/// for the reasons the fingerprint client gives.
+/// advertised explicitly, for the reasons the fingerprint client gives.
+///
+/// A configured CA is trusted **exclusively**: the platform roots are
+/// dropped, so the connection verifies against that bundle and nothing
+/// else. The runtime manifest discloses the bundle's pins
+/// (`exchange_rate_pins`, RFC-0018) with the meaning "the CAs the client
+/// trusts", the same meaning `upstream_pins` has for the provider
+/// (RFC-0016); adding the CA to the platform roots would make the pins
+/// name one CA among hundreds a verifier cannot see.
 fn tls_connector(tls: Option<&TlsConfig>) -> Result<TlsConnector, ExchangeRateError> {
     let mut builder = TlsConnector::builder().with_alpn_protocols(["h2"]);
 
     if let Some(path) = tls.and_then(|tls| tls.ca_certificate.as_ref()) {
         builder = builder
+            .enable_default_root_certs(false)
             .add_pem_from_file(path)
             .map_err(|source| ExchangeRateError::Tls {
                 message: format!("reading CA certificate {path:?}"),

@@ -1,6 +1,6 @@
 # RFC-0017: Settlement Amount — Currency Conversion in the Provider
 
-- **Status**: Stage 1 implemented (the provider converts); stages 2–5 planned — see "Stages" (Stage 3 is specified by RFC-0018)
+- **Status**: Stages 1, 4 and 5 implemented (the provider converts, the seal totals the settlement amounts, batch lookup); stage 2 external; stage 3 specified by RFC-0018 — see "Stages"
 - **Created**: 2026-09-11
 - **Depends on**: RFC-0002 (delta sync response, `TransactionChange`),
   RFC-0015 (batch seal, `certified_total`), RFC-0016 (upstream pinning in
@@ -258,44 +258,56 @@ wrapping each change in a `ConvertedChange<C>`, exactly as
 `content_hash` are untouched.
 
 ```text
-provider adapter → commitment → fingerprint → exchange-rate → prover → gRPC
+provider adapter → commitment → exchange-rate → fingerprint → prover → gRPC
 ```
 
 - **Below the commitment stage**, for the reason `bdp-sync-fingerprint`
   gives for itself: a derived value has no place in the authenticated state
   whose roots chain across syncs, and a value that depends on an upstream's
   reachability must not move a record's hash.
-- **Below the fingerprint stage.** The fingerprint is a function of the
-  record as the bank reported it; it does not depend on the settlement
-  currency or the rate, so conversion has no business ahead of it. The
-  stage wraps a `FingerprintedChange<C>` and so knows whether the record
-  was claimed, which is what the seal total needs.
-- **Above the prover**, delegating `ProvedChange` to the wrapped change so
-  the RFC-0004 signing payload is byte-identical. The settlement amount is
-  not under the per-change signature yet, for the same reason `F` is not
-  (RFC-0015): binding it moves producer and verifiers together.
+- **Above the fingerprint stage** — it runs first, and the fingerprint
+  stage wraps its change — because a record belongs in a settlement batch
+  only when it can be settled. The fingerprint stage
+  claims a record into the deduplication batch — a claim that cannot be
+  undone, and one the batch's certified total is made over — so the
+  settlement verdict must exist before the claim goes out. The fingerprint
+  itself is a function of the record as the bank reported it and does not
+  depend on the rate, so nothing about the claim changes for a record that
+  is settled. The fingerprint stage wraps a `ConvertedChange<C>` and reads
+  the verdict through `HasSettlement`; its eligibility gains one rule,
+  evaluated last so the more specific reasons keep their identity: under a
+  settlement currency, a record without a settlement amount is **not
+  claimed**, delivered with `FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE` beside
+  its `settlement_amount_skip_reason` (and, for a refused rate, still its
+  `exchange_rate` with route). A request that names no settlement currency
+  claims as it always did. The claim carries the settlement amount, which is
+  what the seal totals (see "The certified total").
+- **Above the prover**, delegating `ProvedChange` through the fingerprint
+  stage to the commitment change so the RFC-0004 signing payload is
+  byte-identical. The settlement amount is not under the per-change
+  signature yet, for the same reason `F` is not (RFC-0015): binding it
+  moves producer and verifiers together.
 
-One consequence of this order is written down rather than designed away:
-a record can be **claimed and not converted** (a permanent conversion
-failure on an eligible record). The seal totals the claimed records, so
-such a batch has no total and is not sealed — the same disposition as a
-batch that spans currencies today — while the records themselves are still
-delivered. In practice the case is narrow: the fingerprint stage already
-skips currencies the deduplication service does not support
-(`FINGERPRINT_SKIP_REASON_UNSUPPORTED_CURRENCY`), and the set of pairs a
-rate service quotes is a superset of that. If the case turns out to bite,
-"convertible" can become a fingerprint eligibility rule later; nothing here
-prevents it.
+The stage first ran between the fingerprint stage and the prover, and the
+consequence — a record **claimed and not converted**, leaving its batch
+without a total — was written down rather than designed away. RFC-0018's
+`refuse` mode made it bite: a rate the reference check refused could only
+withhold the amount of a record already in the batch, so the batch went
+unsealed. The order above is the "convertible" eligibility rule that
+paragraph anticipated, and under `refuse` it extends to "checked":
+a record whose rate the check could not judge is not settled and not
+claimed either (RFC-0018 "Configuration").
 
 Failure policy is the fingerprint stage's:
 
 | Outcome | Effect |
 |---|---|
-| Same currency | `settlement_amount = amount`, rate exactly one |
-| Rate obtained | `settlement_amount`, `exchange_rate` set |
-| Retryable error (transport, deadline, rate-limited) | The request fails with a retryable status; the cursor does not advance; the consumer retries the page |
-| Permanent error (unsupported pair, no rate for the instant) | Delivered with `settlement_amount_skip_reason`; fingerprinted and claimed as usual; a batch containing such a record is not totalled and gets no seal |
-| No `settlement_currency` on the request | Every record carries reason `NO_SETTLEMENT_CURRENCY`; the batch is not totalled |
+| Same currency | `settlement_amount = amount`, rate exactly one; claimed |
+| Rate obtained (and, under `refuse`, checked within tolerance) | `settlement_amount`, `exchange_rate` set; claimed |
+| Retryable error (transport, deadline, rate-limited) | The request fails with a retryable status before any claim of the page goes out; the cursor does not advance; the consumer retries the page |
+| Permanent error (unsupported pair, no rate for the instant, a service failure, overflow) | Delivered with `settlement_amount_skip_reason` and **not claimed**: `fingerprint_skip_reason = NOT_SETTLEABLE`; the batch totals and seals over the records that were |
+| Reference check refused (`refuse` mode: a breach, or a check that could not run) | As a permanent error, with `RATE_OUT_OF_TOLERANCE` or `RATE_UNCHECKED` and the rate still on `exchange_rate` (RFC-0018) |
+| No `settlement_currency` on the request | Every record carries reason `NO_SETTLEMENT_CURRENCY`; claimed on the fingerprint stage's own rules; the batch totals in the records' own currency and is not sealed when they span several |
 
 ### What the wire carries
 
@@ -322,6 +334,15 @@ message TransactionChange {
   SettlementAmountSkipReason settlement_amount_skip_reason = 11;
 }
 
+enum FingerprintSkipReason {
+  // ... RFC-0015's values ...
+  // The request named a settlement currency and the record has no
+  // settlement_amount in it; settlement_amount_skip_reason says why. A
+  // record belongs in a settlement batch only when it can be settled,
+  // so it was not claimed.
+  FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE = 11;
+}
+
 // In net.pso.sra.provider.transaction.v1. 1 `source` = `rate`, where
 // rate.currency is the settlement currency and (units, atto) the
 // 18-decimal fixed point — the same shape the rate service returns.
@@ -340,11 +361,17 @@ enum SettlementAmountSkipReason {
   SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR = 3;
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE = 4;       // no rate for that instant
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE = 5;  // reference check, refuse mode
+  SETTLEMENT_AMOUNT_SKIP_REASON_SERVICE_ERROR = 6;
+  SETTLEMENT_AMOUNT_SKIP_REASON_AMOUNT_OVERFLOW = 7;
+  SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION = 8;
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT = 9;
+  SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNCHECKED = 10;        // reference check could not run, refuse mode (RFC-0018)
 }
 ```
 
 The `REMOVED` change carries no record and so no amount; the consumer
-already holds the previous settlement amount for it.
+already holds the previous settlement amount for it. A consumer MUST
+tolerate a skip reason it does not know, in either enum.
 
 ### Arithmetic and the quote instant
 
@@ -372,16 +399,18 @@ already holds the previous settlement amount for it.
 The exchange-rate service is an upstream the enclave talks to. Its
 connection is configured the way the fingerprint service's is
 (`exchange_rate.tls_enabled`, an optional `tls { ca_certificate,
-server_name }` block whose CA is *added* to the platform roots), and the
-endpoint and transport are logged at boot.
+server_name }` block), and the endpoint and transport are logged at boot.
 
-Disclosing it in the attested runtime manifest is **deferred**. RFC-0016's
-`upstream_pins` are, by definition, the CA digests of the *provider's*
-upstream client and are what the verifier's per-provider policy is checked
-against; appending the rate service's CA to that list would make every
-conforming verifier reject the stream. A separate manifest field for the
-rate service is a manifest schema bump, which is its own change with its
-own verifier update, and is listed as a follow-up below.
+The endpoint and the CA are disclosed in the attested runtime manifest
+since schema 7 (RFC-0018 stage 3: `exchange_rate_endpoint`,
+`exchange_rate_pins`), which resolved what this RFC first deferred.
+RFC-0016's `upstream_pins` stay, by definition, the CA digests of the
+*provider's* upstream client and are what the verifier's per-provider
+policy is checked against; the rate service has its own field. With the
+disclosure the trust semantics became those of `upstream_pins`: a
+configured `ca_certificate` is trusted **exclusively**, no longer added
+to the platform roots, so the pins name exactly the CAs the client
+accepts and an empty list means the platform root store (or plaintext).
 
 The request carries `(source, quote, at)` and nothing else. No amount, no
 identifier and no account leaves the enclave, so the upstream learns which
@@ -543,18 +572,22 @@ not publish).
 
 ### The certified total
 
-With claimed records carrying a `settlement_amount` in the request's
-currency, RFC-0015's step "sums the certified total over exactly the
-records this sync claimed, in one currency" becomes: sum
-`settlement_amount` over the claimed records. `SealError::MixedCurrencies`
-retires in favour of `SealError::Unconverted`, raised when a claimed record
-carries no settlement amount; the batch is then delivered unsealed, as a
-mixed batch is today. The `settle_sig` body's `u16le(currency) ‖ u64le(units) ‖
-u64le(atto)` is then a statement the enclave can make about a mixed batch,
-and the consumer's check — recompute the sum from the delivered
-settlement amounts and compare before submitting — is the one the
-`BatchSeal` comment already promises. The request's `settlement_currency`
-is the currency of the seal.
+With every claimed record carrying a `settlement_amount` in the request's
+currency — the pipeline order above guarantees it — RFC-0015's step "sums
+the certified total over exactly the records this sync claimed, in one
+currency" becomes: sum `settlement_amount` over the claimed records. The
+fingerprint stage's `Claim` carries the settlement amount, so the prover's
+tally needs no change and no `SealError::Unconverted` is needed: a claimed
+record without a settlement amount cannot exist under a settlement
+currency. `SealError::MixedCurrencies` stays for the one case that still
+has no total, a request that named no settlement currency whose claimed
+records span currencies (the claims then carry the records' own amounts,
+as before conversion existed). The `settle_sig` body's `u16le(currency) ‖
+u64le(units) ‖ u64le(atto)` is thereby a statement the enclave can make
+about a mixed batch, and the consumer's check — recompute the sum from the
+delivered settlement amounts over the fingerprinted records and compare
+before submitting — is the one the `BatchSeal` comment already promises.
+The request's `settlement_currency` is the currency of the seal.
 
 ### The consumer's side
 
@@ -625,13 +658,19 @@ each other.
 - `RATE_OUT_OF_TOLERANCE` (5) stays the skip reason a breach delivers in
   `refuse` mode.
 
-### Stage 4 — The certified total — *planned*
+### Stage 4 — The certified total — *implemented in the provider*
 
-- The sum over claimed `settlement_amount`s in the prover; `MixedCurrencies`
-  replaced by `Unconverted`; the CLI verifies a mixed batch's seal.
-- **Milestone**: a mixed-currency batch on the mock server seals with a
-  non-zero `certified_total` in the request's currency, and the CLI shows
-  the sum it recomputed from the stream equals the certified one.
+- The pipeline order under "A stage in the sync pipeline": the fingerprint
+  stage above the exchange-rate stage, claiming only settled records, the
+  claim carrying the settlement amount; `NOT_SETTLEABLE` (11) on
+  `FingerprintSkipReason` and `RATE_UNCHECKED` (10) on
+  `SettlementAmountSkipReason`; `MixedCurrencies` kept for requests
+  without a settlement currency, `Unconverted` not needed.
+- **Milestone**: met in `crates/bdp-sync-fingerprint/tests/against_a_fake_service.rs`
+  — a batch with a record the reference check refused seals over the
+  settled one, `certified_total` in the request's currency. What remains
+  outside this repository's tests: the CLI showing the sum it recomputed
+  from a mixed-currency stream equals the certified one.
 
 ### Stage 5 — Batch rate lookup — *implemented*
 

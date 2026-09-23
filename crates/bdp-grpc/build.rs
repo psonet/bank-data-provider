@@ -5,6 +5,12 @@
 //! `net.pso.common.v1`, is exported from the Buf Schema Registry at the commit
 //! `buf.lock` records, into `OUT_DIR`, and compiled alongside.
 //!
+//! No googleapis module: pilota-build emits no file descriptor for a
+//! `google/type/*` file, and `error.rs` derives the typed-detail type URLs
+//! from descriptors, so a `google.type.Date` in the API would not compile
+//! with descriptors on. Dates the API carries are RFC 3339 `full-date`
+//! strings (RFC-0018 `ReferenceEvidence.Row.value_date`).
+//!
 //! `grpc.health.v1`, which every provider binary serves, is not part of the
 //! API module: nothing in it imports the health service, and buf refuses a
 //! `deps` entry nothing imports, so — as for the exchange-rate contract — it
