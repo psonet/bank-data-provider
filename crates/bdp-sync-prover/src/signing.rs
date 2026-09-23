@@ -74,6 +74,10 @@ impl ProvedChange for CommitmentChange<TransactionChange> {
 /// and only the fingerprint can tell two claims of one record apart from two
 /// records. Deduplicating on it is [`tally_claimed`](crate::seal::tally_claimed)'s
 /// job, which is why the record carries it rather than a batch flag.
+///
+/// The amount is the one the seal totals: the record's settlement amount in
+/// the request's currency when the request named one — a record is claimed
+/// only once it has one (RFC-0017) — else the record's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Claim {
     /// The deduplication context the record was claimed under.
@@ -83,7 +87,8 @@ pub struct Claim {
     pub fs_epoch: u32,
     /// The record's fingerprint, as the deduplication network knows it.
     pub fingerprint: [u8; 32],
-    /// ISO 4217 numeric code of the amount.
+    /// ISO 4217 numeric code of the amount: the settlement currency, or the
+    /// record's own when the request named none.
     pub currency: u16,
     /// Whole units of the amount.
     pub units: u64,

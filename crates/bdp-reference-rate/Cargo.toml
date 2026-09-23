@@ -1,0 +1,55 @@
+[package]
+name = "bdp-reference-rate"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# Central-bank adapters, the day-graph route finder and the certificate
+# chain recorder (`tls-evidence`) — RFC-0018 stage 0
+pso-cbr-providers.workspace = true
+
+# Workspace crates — the rate source this crate decorates and the `Rate`
+# it checks, the domain currency, the evidence types the commitment
+# carries, the store the observed chains are kept in, observability
+bdp-exchange-rate.workspace = true
+bdp-integration.workspace = true
+bdp-seal-codec.workspace = true
+bdp-kv-store.workspace = true
+bdp-metrics.workspace = true
+
+# The retrieval endpoint for observed chains, on the management HTTP server
+volo-http.workspace = true
+base64 = "0.22"
+hex.workspace = true
+
+# Async runtime — the refresh task and the warm-start timeout
+tokio.workspace = true
+futures.workspace = true
+
+# Date/time — value dates and the UTC quote day
+chrono.workspace = true
+rust_decimal.workspace = true
+
+# The leaf hash a fake observer vouches with (feature `test-util`)
+sha2 = { workspace = true, optional = true }
+
+# Observability
+tracing.workspace = true
+
+# Error handling
+thiserror.workspace = true
+
+[features]
+# Stand-ins for tests of this crate and of its dependants: a fake bank, a
+# fixed observer and a stepped clock.
+test-util = ["dep:sha2"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
+bdp-exchange-rate = { workspace = true, features = ["test-util"] }
+bdp-reference-rate = { path = ".", features = ["test-util"] }
+bdp-kv-store-inmemory.workspace = true
+
+[lints]
+workspace = true

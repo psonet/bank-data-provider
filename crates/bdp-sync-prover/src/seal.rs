@@ -4,7 +4,9 @@
 //! signs `settle_sig`: the deduplication committee's **handle** over the
 //! batch, verified here against the committee key the handle carries; the
 //! **certified total**, the sum of the records this sync claimed, in one
-//! currency; and a **seal id** for the batch. The id is not a secret — it is
+//! currency — the request's settlement currency when it named one, since a
+//! record is claimed only once it is settled in it (RFC-0017), else the
+//! records' own; and a **seal id** for the batch. The id is not a secret — it is
 //! derived from the context and the account's commitment sequence, both of
 //! which whoever holds the stream can compute — what binds it is the
 //! committee's signature over it and the enclave's over the seal.
@@ -98,7 +100,12 @@ pub enum SealError {
     EpochEntryInvalid(EpochEntryError),
     /// The committee could not be reached or refused.
     Committee(String),
-    /// The batch spans currencies; no total until they are converted.
+    /// The batch spans currencies, so it has no total. Only a request that
+    /// named no settlement currency can produce this: under one, every
+    /// claimed record carries its amount in that currency (RFC-0017 — a
+    /// record is claimed only once it is settled), so a batch with claimed
+    /// records always totals; without one, the claims carry the records'
+    /// own currencies and a mixed batch is delivered unsealed.
     MixedCurrencies,
     /// A record's amount is malformed (`atto` not below 10^18) or the
     /// batch total does not fit a u64; the enclave signs no total it did

@@ -139,6 +139,9 @@ message SyncCommitment {
   //     || i64le(sync_timestamp.seconds)
   //     || SHA-256(canonical(runtime_manifest))
   //     || u64le(sequence)
+  //     || evidence_digest                     (RFC-0018: SHA-256 of the
+  //                                             canonical reference_evidence,
+  //                                             all zero when absent)
   //
   // Closes the RFC-0004 gap where these fields were signed by nothing.
   bytes commitment_signature = 10;
@@ -163,6 +166,64 @@ message SyncCommitment {
   // it accepted expects the next to be (sequence + 1, prev = root).
   // Covered by commitment_signature.
   uint64 sequence = 13;
+
+  // The central banks this session's reference rates came from and the
+  // published rows they were computed from (RFC-0018). Its canonical digest
+  // is the trailing field of the SYNC_COMMITMENT payload, so a verifier
+  // recomputes it; every `TransactionChange.exchange_rate.reference_route`
+  // on this stream indexes into `rows`. Absent when the session converted
+  // nothing or the deployment runs no reference check — then the signed
+  // digest is all zero. A stream whose changes carry routes MUST carry it.
+  ReferenceEvidence reference_evidence = 14;
+}
+
+// What one sync's reference checks used (RFC-0018 "Reference evidence").
+// Both lists are in canonical order — the order the digest is computed in:
+//
+//   u16le(1)
+//     || u32le(n) || [ lp(source_key) || lp(host) || i64le(observed_at.seconds) || leaf_sha256 ]*
+//     || u32le(m) || [ lp(source_key) || u16le(base) || u16le(quote) || i32le(days since 1970-01-01 of value_date) || lp(rate) ]*
+//
+// sources sorted by (source_key, observed_at, leaf_sha256, host), rows by
+// (source_key, base, quote, value_date, rate); lp(x) = u32le(len) || x.
+message ReferenceEvidence {
+  // One bank the session read rows from, under one certificate. A bank
+  // fetched twice under different leaves (a rotation mid-session) appears
+  // twice.
+  message Source {
+    // The `pso-cbr-providers` key (`ECB`, `FED`, `ECB:CHF`); one of the
+    // runtime manifest's `reference_sources`.
+    string source_key = 1;
+    // The host the rows were fetched from, as sent in SNI; the name the
+    // leaf certificate must carry, and the manifest's host for the key.
+    string host = 2;
+    // When the TLS handshake that presented the leaf was validated.
+    google.protobuf.Timestamp observed_at = 3;
+    // SHA-256 of the DER end-entity certificate the bank presented. A
+    // verifier resolves it at the provider's
+    // `GET /tee/reference-certs/{hex}` (or a Certificate Transparency log),
+    // checks the DER hashes to it, validates the chain at `observed_at`
+    // against its own roots and confirms the leaf names `host`.
+    bytes leaf_sha256 = 4;
+  }
+  // One published row a route used: `1 base = rate quote` on `value_date`,
+  // as the bank stated it, nominal one.
+  message Row {
+    string source_key = 1;
+    net.pso.common.v1.Currency base = 2;
+    net.pso.common.v1.Currency quote = 3;
+    // The value date the bank attached — the publication date, not the day
+    // the row may have been carried forward to — as an RFC 3339 `full-date`
+    // (`YYYY-MM-DD`), UTC calendar date. (Not `google.type.Date`: the
+    // provider's code generator emits no descriptor for googleapis files.)
+    string value_date = 4;
+    // The rate as a decimal string, normalized (no trailing zeros), as the
+    // canonical form writes it.
+    string rate = 5;
+  }
+  repeated Source sources = 1;
+  // A change's `reference_route` indexes into this list.
+  repeated Row rows = 2;
 }
 
 // The settlement certificate for one sealed batch.
@@ -206,8 +267,11 @@ message BatchSeal {
 
   // The batch total: the sum over exactly the records this sync claimed —
   // the ones delivered with a fingerprint — in the currency the batch
-  // settles in. The submitter recomputes the same sum from those records
-  // and compares, so a mismatch is caught before anything is submitted.
+  // settles in: the request's settlement_currency, summing the delivered
+  // settlement_amount of each (a record is claimed only once it has one,
+  // RFC-0017), or the records' own currency when the request named none.
+  // The submitter recomputes the same sum from those records and compares,
+  // so a mismatch is caught before anything is submitted.
   net.pso.common.v1.Money certified_total = 5;
 
   // The settlement day this batch is dated to, as the enclave certified it.

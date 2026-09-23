@@ -23,7 +23,9 @@ use bdp_integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
 };
 use bdp_metrics::{Metrics, OutcomeLabel};
-use bdp_sync_exchange_rate::{ConversionBatchInfo, NotConverted, TransactionSyncExchangeRate};
+use bdp_sync_exchange_rate::{
+    ConversionBatchInfo, ConversionSummary, NotConverted, TransactionSyncExchangeRate,
+};
 
 const EUR: u16 = 978;
 const GBP: u16 = 826;
@@ -115,7 +117,7 @@ async fn stage_over(
 ) -> (Stage, Arc<Metrics>) {
     let endpoint = fake.serve().await;
     let mut config = ExchangeRateConfig::new(endpoint).expect("valid endpoint");
-    config.timeout_secs = 10;
+    config.timeout_secs = std::num::NonZeroU64::new(10).expect("non-zero");
     let source = Arc::new(GrpcExchangeRateSource::new(&config).expect("plaintext"));
     let inner = Arc::new(PagedInner {
         pages: Mutex::new(pages),
@@ -139,7 +141,7 @@ fn first_page(quote: Currency) -> LoadingOptions<ConversionBatchInfo<TestBatchIn
 }
 
 fn next_page(
-    state: BatchLoadingState<ConversionBatchInfo<TestBatchInfo>, ()>,
+    state: BatchLoadingState<ConversionBatchInfo<TestBatchInfo>, ConversionSummary<()>>,
     quote: Currency,
 ) -> LoadingOptions<ConversionBatchInfo<TestBatchInfo>> {
     let BatchLoadingState::HasMore(batch_info) = state else {
@@ -437,5 +439,11 @@ async fn the_second_page_of_a_sync_is_answered_from_the_first_pages_windows() {
     );
     assert_eq!(calls_counted(&metrics, "cache_hit"), 2);
     assert_eq!(calls_counted(&metrics, "ok"), 2);
-    assert!(matches!(second.state, BatchLoadingState::Finished(())));
+    assert!(matches!(
+        second.state,
+        BatchLoadingState::Finished(ConversionSummary {
+            inner: (),
+            reference_evidence: None,
+        })
+    ));
 }

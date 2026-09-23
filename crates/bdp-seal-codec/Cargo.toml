@@ -23,6 +23,12 @@ k256.workspace = true
 sha3.workspace = true
 thiserror.workspace = true
 
+# RFC-0018: the reference evidence's value dates and published rates, and
+# the SHA-256 of its canonical bytes
+chrono.workspace = true
+rust_decimal.workspace = true
+sha2.workspace = true
+
 [dev-dependencies]
 # The cross-repo epoch entry fixture is JSON
 serde_json.workspace = true

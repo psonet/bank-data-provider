@@ -120,7 +120,7 @@ license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
 unknown-registry = "deny"
 # The check that earns this file. A git dependency is code that no registry
 # yanked, no advisory database indexes and no review gate saw. There are
-# three of them; adding a fourth should be a decision, so it fails here until
+# four of them; adding a fifth should be a decision, so it fails here until
 # the host is added to the list below.
 unknown-git = "deny"
 allow-git = [
@@ -130,4 +130,9 @@ allow-git = [
   # allow-list exists to make visible rather than to forbid: it is reviewed
   # here, and moving off it retires the entry.
   "https://github.com/tonyvelichko/volo.git",
+  # pso-cbr-providers — the central-bank rate adapters and route arithmetic
+  # the reference check is built on (RFC-0018); pinned to a commit until its
+  # first release. A private repository: CI reaches it through the
+  # configure-private-git action.
+  "https://github.com/psonet/pso-cbr-providers",
 ]

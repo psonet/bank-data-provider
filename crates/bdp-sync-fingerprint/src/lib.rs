@@ -13,10 +13,10 @@
 //!
 //! # Placement
 //!
-//! This stage sits **between the commitment stage and the prover**:
+//! This stage sits **between the exchange-rate stage and the prover**:
 //!
 //! ```text
-//! provider adapter → commitment → fingerprint → prover → gRPC
+//! provider adapter → commitment → exchange-rate → fingerprint → prover → gRPC
 //! ```
 //!
 //! Below the commitment stage, because `F` is a derived value and has no place
@@ -25,6 +25,22 @@
 //! not contain — and, because this stage fails open, the same record would hash
 //! differently depending on whether the service was reachable, so the next sync
 //! would report it as modified when nothing about it had changed.
+//!
+//! Below the exchange-rate stage (RFC-0017) — this stage wraps its change,
+//! so the conversion has run first — because a record belongs in a
+//! settlement batch only when it can be settled. A claim cannot be undone
+//! and the batch's certified total is made over the claimed records, so
+//! the settlement verdict must exist before the claim goes out: this stage
+//! reads it through [`HasSettlement`](bdp_sync_exchange_rate::HasSettlement)
+//! and, under a settlement currency, claims only a record that carries an
+//! amount — one whose rate was obtained and, in `refuse` mode, checked and
+//! passed. The rest are delivered with
+//! [`NotFingerprinted::NotSettleable`](crate::claim::NotFingerprinted::NotSettleable)
+//! beside the reason they have no amount. A request that names no
+//! settlement currency claims as it always did. The consequence for the
+//! seal: with a settlement currency named, every claimed record carries an
+//! amount in that currency, so every batch with claimed records totals and
+//! seals.
 //!
 //! Above the prover, so that inserting it costs the pipeline nothing: the prover
 //! signs through [`ProvedChange`](bdp_sync_prover::ProvedChange), which this
@@ -115,6 +131,4 @@ mod stage;
 
 pub use claim::NotFingerprinted;
 pub use seal::{seal_request_message, FingerprintSealer, SEAL_REQUEST_DOMAIN};
-pub use stage::{
-    FingerprintBatchInfo, FingerprintedChange, HasRecord, TransactionSyncFingerprinter,
-};
+pub use stage::{FingerprintBatchInfo, FingerprintedChange, TransactionSyncFingerprinter};

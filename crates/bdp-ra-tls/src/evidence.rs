@@ -16,18 +16,26 @@
 //! 32   srs_digest
 //! lp   jurisdiction
 //! u32  n ‖ 32 upstream_pin*
+//! lp   exchange_rate_endpoint                    (manifest schema 7, RFC-0018)
+//! u32  n ‖ 32 exchange_rate_pin*
+//! u32  n ‖ (lp source_key ‖ lp source_host)*
+//! u32  max_deviation_bps
+//! u8   reference_mode
 //! ```
 
 use bdp_sync_prover::attestation::EnclaveType;
-use bdp_sync_prover::manifest::{BuildProfile, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
+use bdp_sync_prover::manifest::{
+    BuildProfile, ReferenceMode, RuntimeManifest, MANIFEST_SCHEMA_VERSION,
+};
 use bdp_sync_prover::wire::{push_len_prefixed as push_lp, push_u32, Reader, WireError};
 use bdp_sync_prover::TeePlatform;
 
 use crate::RaTlsError;
 
 /// Version of the evidence encoding.
-/// Bumped whenever the body changes (3: manifest schema 6, no `fs_committee`).
-pub const EVIDENCE_VERSION: u8 = 3;
+/// Bumped whenever the body changes (3: manifest schema 6, no `fs_committee`;
+/// 4: manifest schema 7, the rate service and the reference policy).
+pub const EVIDENCE_VERSION: u8 = 4;
 
 /// Attestation evidence carried in a certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +89,18 @@ impl Evidence {
         for pin in &m.upstream_pins {
             out.extend_from_slice(pin);
         }
+        push_lp(&mut out, m.exchange_rate_endpoint.as_bytes());
+        push_u32(&mut out, m.exchange_rate_pins.len());
+        for pin in &m.exchange_rate_pins {
+            out.extend_from_slice(pin);
+        }
+        push_u32(&mut out, m.reference_sources.len());
+        for (key, host) in &m.reference_sources {
+            push_lp(&mut out, key.as_bytes());
+            push_lp(&mut out, host.as_bytes());
+        }
+        out.extend_from_slice(&m.max_deviation_bps.to_le_bytes());
+        out.push(m.reference_mode.as_byte());
         out
     }
 
@@ -150,6 +170,29 @@ impl Evidence {
                 }
                 v
             },
+            exchange_rate_endpoint: r.string()?,
+            exchange_rate_pins: {
+                let n = r.u32()?;
+                let mut v = Vec::new();
+                for _ in 0..n {
+                    v.push(r.array::<32>()?);
+                }
+                v
+            },
+            reference_sources: {
+                let n = r.u32()?;
+                let mut v = Vec::new();
+                for _ in 0..n {
+                    v.push((r.string()?, r.string()?));
+                }
+                v
+            },
+            max_deviation_bps: u32::from_le_bytes(r.array::<4>()?),
+            reference_mode: {
+                let b = r.u8()?;
+                ReferenceMode::from_byte(b)
+                    .ok_or_else(|| RaTlsError::Evidence(format!("unknown reference mode {b}")))?
+            },
         };
         if !r.is_at_end() {
             return Err(RaTlsError::Evidence("trailing bytes".into()));
@@ -195,6 +238,11 @@ mod tests {
                 srs_digest: [0u8; 32],
                 jurisdiction: String::new(),
                 upstream_pins: Vec::new(),
+                exchange_rate_endpoint: String::new(),
+                exchange_rate_pins: Vec::new(),
+                reference_sources: Vec::new(),
+                max_deviation_bps: 500,
+                reference_mode: ReferenceMode::Warn,
             },
         }
     }

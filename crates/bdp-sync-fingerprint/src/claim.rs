@@ -11,8 +11,9 @@
 //!   - **Before the call** — the record is not something to claim
 //!     ([`NotConsumption`](NotFingerprinted::NotConsumption),
 //!     [`Cancelled`](NotFingerprinted::Cancelled),
-//!     [`ZeroAmount`](NotFingerprinted::ZeroAmount)), or it cannot be sent
-//!     without costing the whole page its fingerprints (the window and
+//!     [`ZeroAmount`](NotFingerprinted::ZeroAmount),
+//!     [`NotSettleable`](NotFingerprinted::NotSettleable)), or it cannot be
+//!     sent without costing the whole page its fingerprints (the window and
 //!     currency checks). The service rejects a claim batch *whole*, so one
 //!     unsendable record must never reach it.
 //!   - **After the call** — the network answered, and its answer was not a
@@ -28,6 +29,7 @@ use bdp_fingerprint::eligibility::Ineligible;
 use bdp_fingerprint::eligibility::Window;
 use bdp_fingerprint::{DedupVerdict, FingerprintRequestItem, Unsendable};
 use bdp_integration::transaction::{Transaction, TransactionStatus};
+use bdp_sync_exchange_rate::{NotConverted, Settlement};
 
 /// Why a record carries no fingerprint.
 ///
@@ -69,6 +71,15 @@ pub enum NotFingerprinted {
     /// The currency is not one the deduplication network knows, so no party
     /// can fingerprint the record consistently.
     UnsupportedCurrency,
+    /// The request named a settlement currency and the record has no
+    /// amount in it (RFC-0017): no rate for its pair or instant, a rate
+    /// service that failed permanently, an amount that overflows, or — in
+    /// `refuse` mode — a rate the reference check refused or could not
+    /// judge (RFC-0018). A record belongs in a settlement batch only when
+    /// it can be settled, so it is not claimed; the settlement skip reason
+    /// beside it says why it has no amount. A request naming no settlement
+    /// currency never produces this.
+    NotSettleable,
     /// Another party claimed this record first. It belongs to that party's
     /// batch, not this one.
     ClaimedElsewhere,
@@ -94,6 +105,7 @@ impl NotFingerprinted {
             Self::FutureDated => "future_dated",
             Self::SettledTooLongAgo => "too_old",
             Self::UnsupportedCurrency => "unsupported_currency",
+            Self::NotSettleable => "not_settleable",
             Self::ClaimedElsewhere => "duplicate",
             Self::ServiceError => "service_error",
         }
@@ -144,11 +156,15 @@ impl From<Unsendable> for NotFingerprinted {
 
 /// Build the claim request for one record, or say why the record has none.
 ///
-/// `now` is supplied by the caller so a whole page is judged against a single
-/// instant: the settlement window is time-dependent, and a page evaluated
-/// across a day boundary would otherwise apply two different cut-offs.
+/// `settlement` is the exchange-rate stage's verdict on the record
+/// (RFC-0017): under a settlement currency only a record with an amount is
+/// claimed. `now` is supplied by the caller so a whole page is judged
+/// against a single instant: the settlement window is time-dependent, and a
+/// page evaluated across a day boundary would otherwise apply two different
+/// cut-offs.
 pub fn request_for(
     record: Option<&Transaction>,
+    settlement: Result<&Settlement, NotConverted>,
     now: DateTime<Utc>,
     window: Window,
 ) -> Result<FingerprintRequestItem, NotFingerprinted> {
@@ -181,7 +197,7 @@ pub fn request_for(
 
     // The constructor applies the window and currency checks, so an item that
     // would cost the page its fingerprints cannot be built at all.
-    FingerprintRequestItem::new(
+    let item = FingerprintRequestItem::new(
         tx.id.clone(),
         tx.bank_identifier.clone(),
         i32::from(tx.amount.currency as u16),
@@ -191,7 +207,20 @@ pub fn request_for(
         now,
         window,
     )
-    .map_err(NotFingerprinted::from)
+    .map_err(NotFingerprinted::from)?;
+
+    // Last, so the more specific reasons above keep their identity — a
+    // record settled too long ago has no fingerprint whatever its amount,
+    // and that is what a consumer should hear. A record belongs in a
+    // settlement batch only when it can be settled: under a settlement
+    // currency, one the stage below left without an amount is not claimed.
+    // `NoSettlementCurrency` is the request naming none, which claims as
+    // it always did; `NoRecord` and `NotConsumption` were turned away
+    // above under this stage's own names.
+    match settlement {
+        Ok(_) | Err(NotConverted::NoSettlementCurrency) => Ok(item),
+        Err(_) => Err(NotFingerprinted::NotSettleable),
+    }
 }
 
 /// Read one record's outcome out of the service's answer.
@@ -245,11 +274,17 @@ mod tests {
         Money::new(Currency::Euro, base, atto).expect("valid money")
     }
 
+    /// The verdict of a request that named no settlement currency.
+    fn unconverted() -> Result<&'static Settlement, NotConverted> {
+        Err(NotConverted::NoSettlementCurrency)
+    }
+
     #[test]
     fn a_removal_has_no_record_to_claim() {
         let now = Utc::now();
         assert_eq!(
-            request_for(None, now, Window::default()).expect_err("a removal has no record"),
+            request_for(None, unconverted(), now, Window::default())
+                .expect_err("a removal has no record"),
             NotFingerprinted::NoRecord
         );
     }
@@ -264,7 +299,8 @@ mod tests {
         );
 
         assert_eq!(
-            request_for(Some(&record), now, Window::default()).expect_err("cancelled"),
+            request_for(Some(&record), unconverted(), now, Window::default())
+                .expect_err("cancelled"),
             NotFingerprinted::Cancelled
         );
     }
@@ -279,7 +315,8 @@ mod tests {
         );
 
         assert_eq!(
-            request_for(Some(&record), now, Window::default()).expect_err("nothing to settle"),
+            request_for(Some(&record), unconverted(), now, Window::default())
+                .expect_err("nothing to settle"),
             NotFingerprinted::ZeroAmount
         );
     }
@@ -293,7 +330,7 @@ mod tests {
             Some(now - Duration::days(1)),
         );
 
-        assert!(request_for(Some(&record), now, Window::default()).is_ok());
+        assert!(request_for(Some(&record), unconverted(), now, Window::default()).is_ok());
     }
 
     #[test]
@@ -309,7 +346,8 @@ mod tests {
         );
 
         assert_eq!(
-            request_for(Some(&pending), now, Window::default()).expect_err("not posted yet"),
+            request_for(Some(&pending), unconverted(), now, Window::default())
+                .expect_err("not posted yet"),
             NotFingerprinted::NotSettled,
             "claiming a record before it posts strands it: posting does not change \
              the fingerprint, so the delivery that posts it loses first-claim to \
@@ -323,7 +361,7 @@ mod tests {
             money(12, 0),
             Some(now - Duration::days(1)),
         );
-        assert!(request_for(Some(&posted), now, Window::default()).is_ok());
+        assert!(request_for(Some(&posted), unconverted(), now, Window::default()).is_ok());
     }
 
     #[test]
@@ -339,7 +377,7 @@ mod tests {
         );
 
         assert_eq!(
-            request_for(Some(&unknown), now, Window::default())
+            request_for(Some(&unknown), unconverted(), now, Window::default())
                 .expect_err("not known to be posted"),
             NotFingerprinted::NotSettled
         );
@@ -354,7 +392,8 @@ mod tests {
             Some(now - Duration::days(1)),
         );
 
-        let item = request_for(Some(&record), now, Window::default()).expect("claimable");
+        let item =
+            request_for(Some(&record), unconverted(), now, Window::default()).expect("claimable");
         assert_eq!(item.item_id(), "tx-1");
     }
 
@@ -369,7 +408,8 @@ mod tests {
             None,
         );
         assert_eq!(
-            request_for(Some(&undated), now, Window::default()).expect_err("no settlement date"),
+            request_for(Some(&undated), unconverted(), now, Window::default())
+                .expect_err("no settlement date"),
             NotFingerprinted::NotSettled
         );
 
@@ -379,7 +419,8 @@ mod tests {
             Some(now - Duration::days(400)),
         );
         assert_eq!(
-            request_for(Some(&ancient), now, Window::default()).expect_err("outside the window"),
+            request_for(Some(&ancient), unconverted(), now, Window::default())
+                .expect_err("outside the window"),
             NotFingerprinted::SettledTooLongAgo
         );
     }
@@ -396,6 +437,7 @@ mod tests {
             NotFingerprinted::ZeroAmount,
             NotFingerprinted::SettledTooLongAgo,
             NotFingerprinted::UnsupportedCurrency,
+            NotFingerprinted::NotSettleable,
             NotFingerprinted::ClaimedElsewhere,
             NotFingerprinted::ServiceError,
         ] {
@@ -425,6 +467,106 @@ mod tests {
         assert_eq!(
             NotFingerprinted::from_verdict(DedupVerdict::Unknown(42)),
             Some(NotFingerprinted::ServiceError)
+        );
+    }
+
+    // ── the settlement rule (RFC-0017) ───────────────────────────────────
+
+    fn settled_in(currency: Currency) -> Settlement {
+        Settlement {
+            source: Currency::Euro,
+            amount: Money::new(currency, 13, 0).expect("valid money"),
+            rate: bdp_exchange_rate::Rate::one(currency, Utc::now()),
+        }
+    }
+
+    /// A record belongs in a settlement batch only when it can be settled:
+    /// under a settlement currency, one the stage below left without an
+    /// amount is not claimed, whatever the reason it has none.
+    #[test]
+    fn a_record_without_a_settlement_amount_is_not_claimable() {
+        let now = Utc::now();
+        let record = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(12, 0),
+            Some(now - Duration::days(1)),
+        );
+        for reason in [
+            NotConverted::UnsupportedPair,
+            NotConverted::RateUnavailable,
+            NotConverted::ServiceError,
+            NotConverted::AmountOverflow,
+            NotConverted::RateOutOfTolerance,
+            NotConverted::RateUnchecked,
+            // Turned away by this stage's own rules first in practice; the
+            // rule holds for them too.
+            NotConverted::NoQuoteInstant,
+        ] {
+            assert_eq!(
+                request_for(Some(&record), Err(reason), now, Window::default())
+                    .expect_err("no amount, no claim"),
+                NotFingerprinted::NotSettleable,
+                "{reason:?}"
+            );
+        }
+    }
+
+    /// A settled record, or one from a request that named no settlement
+    /// currency, is claimed on this stage's own rules alone.
+    #[test]
+    fn a_settled_record_and_one_without_a_settlement_currency_are_claimable() {
+        let now = Utc::now();
+        let record = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(12, 0),
+            Some(now - Duration::days(1)),
+        );
+        let settled = settled_in(Currency::UsDollar);
+        assert!(request_for(Some(&record), Ok(&settled), now, Window::default()).is_ok());
+        assert!(request_for(Some(&record), unconverted(), now, Window::default()).is_ok());
+    }
+
+    /// The rule runs last: a record that has no fingerprint for a more
+    /// specific reason keeps that reason, since it tells the consumer more
+    /// than "not settleable" would.
+    #[test]
+    fn a_more_specific_reason_wins_over_not_settleable() {
+        let now = Utc::now();
+        let ancient = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(12, 0),
+            Some(now - Duration::days(400)),
+        );
+        assert_eq!(
+            request_for(
+                Some(&ancient),
+                Err(NotConverted::RateUnchecked),
+                now,
+                Window::default()
+            )
+            .expect_err("outside the window"),
+            NotFingerprinted::SettledTooLongAgo
+        );
+        let non_consumption = Transaction::new(
+            "tx-2".to_string(),
+            "dbc:GB:NWBK".to_string(),
+            money(12, 0),
+            None,
+            Some(now - Duration::days(1)),
+            "a refund".to_string(),
+            TransactionStatus::TransactionStatusPosted,
+            false,
+            false,
+        );
+        assert_eq!(
+            request_for(
+                Some(&non_consumption),
+                Err(NotConverted::NotConsumption),
+                now,
+                Window::default()
+            )
+            .expect_err("not consumption"),
+            NotFingerprinted::NotConsumption
         );
     }
 }

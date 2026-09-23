@@ -53,10 +53,11 @@ pub mod server;
 
 pub use config::ManagementConfig;
 pub use metrics::{
-    ChangeTypeLabel, Metrics, OutcomeLabel, ProviderAccountTypeLabel, ProviderErrorLabel,
-    ProviderOpLabel, ProviderReasonLabel, ReasonLabel,
+    ChangeTypeLabel, Metrics, OutcomeLabel, PairModeLabel, PairRouteLabel,
+    ProviderAccountTypeLabel, ProviderErrorLabel, ProviderOpLabel, ProviderReasonLabel,
+    ReasonLabel, SourceLabel, SourceOutcomeLabel,
 };
-pub use server::start_management_server;
+pub use server::{start_management_server, start_management_server_with_routes};
 
 /// Map a `-v` repeat count to a `tracing` filter directive.
 ///

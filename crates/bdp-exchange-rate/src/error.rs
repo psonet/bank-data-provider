@@ -122,6 +122,41 @@ pub enum ExchangeRateError {
     )]
     BatchTooLarge,
 
+    /// The rate strayed from its central-bank reference by more than the
+    /// deployment tolerates, under `exchange_rate.reference.mode = "refuse"`
+    /// (RFC-0018). Permanent for this query: the reference is a function of
+    /// published rows and the same rate would be refused again. The stage
+    /// delivers the record without a settlement amount, with skip reason
+    /// `RATE_OUT_OF_TOLERANCE`.
+    #[error(
+        "rate deviates {deviation_bps} bps from the central-bank reference; the deployment tolerates {max_bps}"
+    )]
+    RateOutOfTolerance {
+        /// The deviation measured, in basis points.
+        deviation_bps: u32,
+        /// The configured tolerance, in basis points.
+        max_bps: u32,
+    },
+
+    /// The rate could not be checked against a central-bank reference —
+    /// no route, a bank not fetched, an instant outside the window, the
+    /// check disabled — and the deployment runs
+    /// `exchange_rate.reference.mode = "refuse"`, which settles only
+    /// checked rates (RFC-0018). Permanent for this query: the reference
+    /// is a function of the rows the deployment holds for the quote day,
+    /// and this delivery has no other. The stage delivers the record
+    /// without a settlement amount, with skip reason `RATE_UNCHECKED`, and
+    /// the reference skip reason on the rate says why the check did not
+    /// run.
+    #[error(
+        "rate was not checked against the central-bank reference ({reason}); the deployment settles checked rates only"
+    )]
+    RateUnchecked {
+        /// The reference skip reason's label (`no_route`, `unavailable`,
+        /// `outside_window`, `disabled`).
+        reason: &'static str,
+    },
+
     /// A batch item came back with an `ItemStatus` this client does not know
     /// (or `UNSPECIFIED`, which a conforming service never sends). The
     /// contract asks a consumer to treat it as "no rate for this query" and
@@ -148,6 +183,8 @@ impl ExchangeRateError {
             Self::Status { code, .. } => status_label(*code),
             Self::MalformedResponse { .. } => "malformed_response",
             Self::BatchTooLarge => "batch_too_large",
+            Self::RateOutOfTolerance { .. } => "rate_out_of_tolerance",
+            Self::RateUnchecked { .. } => "rate_unchecked",
             Self::UnknownItemStatus { .. } => "unknown_item_status",
         }
     }
@@ -187,6 +224,8 @@ impl ExchangeRateError {
             | Self::Refused { .. }
             | Self::MalformedResponse { .. }
             | Self::BatchTooLarge
+            | Self::RateOutOfTolerance { .. }
+            | Self::RateUnchecked { .. }
             | Self::UnknownItemStatus { .. } => false,
         }
     }
@@ -255,5 +294,14 @@ mod tests {
         .is_retryable());
         assert!(!ExchangeRateError::BatchTooLarge.is_retryable());
         assert!(!ExchangeRateError::UnknownItemStatus { status: 9 }.is_retryable());
+        assert!(!ExchangeRateError::RateOutOfTolerance {
+            deviation_bps: 800,
+            max_bps: 500
+        }
+        .is_retryable());
+        assert!(
+            !ExchangeRateError::RateUnchecked { reason: "no_route" }.is_retryable(),
+            "the reference is a function of the rows held for the day; a retry sees the same"
+        );
     }
 }

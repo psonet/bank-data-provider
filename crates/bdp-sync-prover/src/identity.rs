@@ -11,6 +11,9 @@
 //! SYNC_CHANGE     0x11   sig = Ed25519(DST ‖ 0x11 ‖ ctx ‖ change_payload)
 //! SETTLEMENT      0x12   sig = Ed25519(DST ‖ 0x12 ‖ handle_hash ‖ amount ‖ currency ‖ wwd)
 //! SYNC_COMMITMENT 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
+//!                        commitment_payload = lp(prev_root) ‖ lp(root) ‖ lp(next_cursor)
+//!                          ‖ u64le(count) ‖ i64le(timestamp) ‖ rm_digest ‖ u64le(sequence)
+//!                          ‖ evidence_digest                                    (RFC-0018)
 //! RA_TLS          0x14   report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_pk) ‖ rm_digest)
 //! ATTESTER_BINDING 0x15  sig = Ed25519(DST ‖ 0x15 ‖ attester_address)
 //! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
@@ -47,6 +50,11 @@ pub use bdp_seal_codec::domain::DOMAIN_SEPARATOR;
 /// A verifier that sees this digest knows the data source is **undisclosed**
 /// and must treat the payload as it would a sandbox one.
 pub const NO_RUNTIME_MANIFEST: [u8; 32] = [0u8; 32];
+
+/// The evidence digest of a sync that used no central-bank reference
+/// (RFC-0018): what [`CommitmentPayload::evidence_digest`] carries when the
+/// session converted nothing or the check is disabled.
+pub use bdp_seal_codec::reference::NO_REFERENCE_EVIDENCE;
 
 /// Length of [`SessionContext`] in bytes.
 pub const SESSION_CONTEXT_LEN: usize = 64;
@@ -146,7 +154,8 @@ impl SessionContext {
 /// These are exactly the `SyncCommitment` fields that RFC-0004 left
 /// unsigned (design OQ-S2): the root pair, the cursor progression, the live
 /// count, the completion time, and the manifest digest the enclave booted
-/// with.
+/// with; RFC-0012 appended the sequence and RFC-0018 the digest of the
+/// reference evidence the session's rate checks used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitmentPayload<'a> {
     /// Root before this session's changes.
@@ -163,12 +172,17 @@ pub struct CommitmentPayload<'a> {
     pub rm_digest: &'a [u8; 32],
     /// Position in the account's chain of commitments (RFC-0012).
     pub sequence: u64,
+    /// Digest of the reference evidence disclosed with the commitment
+    /// (RFC-0018, `ReferenceEvidence::digest`), or
+    /// [`NO_REFERENCE_EVIDENCE`] when the session converted nothing or the
+    /// check is disabled.
+    pub evidence_digest: &'a [u8; 32],
 }
 
 impl CommitmentPayload<'_> {
     /// Serialize as `u32le(len) ‖ prev_root ‖ u32le(len) ‖ root ‖ u32le(len)
     /// ‖ next_cursor ‖ u64le(count) ‖ i64le(timestamp) ‖ rm_digest ‖
-    /// u64le(sequence)`.
+    /// u64le(sequence) ‖ evidence_digest`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             4 + self.prev_commitment_root.len()
@@ -179,7 +193,8 @@ impl CommitmentPayload<'_> {
                 + 8
                 + 8
                 + 32
-                + 8,
+                + 8
+                + 32,
         );
         push_len_prefixed(&mut out, self.prev_commitment_root);
         push_len_prefixed(&mut out, self.commitment_root);
@@ -188,6 +203,7 @@ impl CommitmentPayload<'_> {
         out.extend_from_slice(&self.sync_timestamp_secs.to_le_bytes());
         out.extend_from_slice(self.rm_digest);
         out.extend_from_slice(&self.sequence.to_le_bytes());
+        out.extend_from_slice(self.evidence_digest);
         out
     }
 }
@@ -216,7 +232,8 @@ pub fn attester_binding_message(attester: &[u8; ATTESTER_ADDRESS_LEN]) -> Vec<u8
 }
 
 /// Message signed under [`SigningTag::SyncCommitment`]:
-/// `DST ‖ 0x13 ‖ ctx ‖ commitment_payload`.
+/// `DST ‖ 0x13 ‖ ctx ‖ commitment_payload`, the payload being
+/// [`CommitmentPayload::to_bytes`] — the reference-evidence digest last.
 pub fn commitment_signing_message(
     ctx: &SessionContext,
     payload: &CommitmentPayload<'_>,
@@ -295,6 +312,7 @@ mod tests {
     #[test]
     fn test_commitment_payload_layout_is_pinned() {
         let rm = [0xAB; 32];
+        let ev = [0xEF; 32];
         let payload = CommitmentPayload {
             prev_commitment_root: &[0x01, 0x02],
             commitment_root: &[0x03],
@@ -303,6 +321,7 @@ mod tests {
             sync_timestamp_secs: -5,
             rm_digest: &rm,
             sequence: 9,
+            evidence_digest: &ev,
         };
         let mut expected = Vec::new();
         expected.extend_from_slice(&2u32.to_le_bytes());
@@ -315,7 +334,17 @@ mod tests {
         expected.extend_from_slice(&(-5i64).to_le_bytes());
         expected.extend_from_slice(&rm);
         expected.extend_from_slice(&9u64.to_le_bytes());
+        expected.extend_from_slice(&ev);
         assert_eq!(payload.to_bytes(), expected);
+        assert_ne!(
+            CommitmentPayload {
+                evidence_digest: &NO_REFERENCE_EVIDENCE,
+                ..payload.clone()
+            }
+            .to_bytes(),
+            payload.to_bytes(),
+            "the evidence digest is signed"
+        );
 
         let ctx = SessionContext::new("c", "a");
         let msg = commitment_signing_message(&ctx, &payload);
@@ -381,6 +410,7 @@ mod tests {
                 sync_timestamp_secs: 0,
                 rm_digest: &[0; 32],
                 sequence: 0,
+                evidence_digest: &NO_REFERENCE_EVIDENCE,
             },
         );
         assert_ne!(change[14], commitment[14]);

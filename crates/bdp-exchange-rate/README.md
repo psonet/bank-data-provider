@@ -17,7 +17,7 @@ without a settlement amount.
 |--------|---------|
 | `client` | `ExchangeRateSource` (`rate` for one pair, `rates` for a page) and its gRPC implementation: deduplication, the session cache, batching with chunking and `ref` matching, the single-call fallback, and the typed-detail decoding of a failed call's trailer |
 | `session` | `RateSession`: the per-sync cache of rates by validity window, and the tally of calls the stage turns into metrics |
-| `config` | The `exchange_rate` configuration section |
+| `config` | The `exchange_rate` configuration section, including the `reference` block `bdp-reference-rate` reads (RFC-0018) |
 | `error` | Failure classification, for the stage and for metric labels |
 | `rate` | `Rate`, and `convert`: amount × rate, half-up to 18 decimals; `vectors/conversion.json` pins the cases a consumer converting on its own must reproduce |
 | `fake` (feature `test-util`) | An in-process implementation of the contract for tests and the `rates_standin` example, with knobs for a service lacking the batch method, bounding a batch, or answering wrongly |

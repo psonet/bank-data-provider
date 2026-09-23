@@ -378,7 +378,9 @@ impl EnvelopeConfig {
     /// heads) is sealed under the deployment key for good.
     pub fn default_strategy(namespace: &str) -> SealStrategy {
         match namespace {
-            "instances" => SealStrategy::None,
+            // Heartbeats carry no secret; the reference sources' certificate
+            // chains are public documents served back out as PEM (RFC-0018).
+            "instances" | "reference_certs" => SealStrategy::None,
             "snapshots" | "sync_state" => SealStrategy::Epoch,
             _ => SealStrategy::Seed,
         }

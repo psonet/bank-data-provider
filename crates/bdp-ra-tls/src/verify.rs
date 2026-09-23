@@ -102,6 +102,11 @@ pub fn verify_peer_certificate(
         srs_digest: &m.srs_digest,
         jurisdiction: &m.jurisdiction,
         upstream_pins: &m.upstream_pins,
+        exchange_rate_endpoint: &m.exchange_rate_endpoint,
+        exchange_rate_pins: &m.exchange_rate_pins,
+        reference_sources: &m.reference_sources,
+        max_deviation_bps: m.max_deviation_bps,
+        reference_mode: m.reference_mode.as_byte(),
     };
     let rm_digest = manifest_digest(&fields)?;
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);
