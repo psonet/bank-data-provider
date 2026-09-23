@@ -1,6 +1,6 @@
 # RFC-0017: Settlement Amount — Currency Conversion in the Provider
 
-- **Status**: Stage 1 implemented (the provider converts); stages 2–4 planned — see "Stages"
+- **Status**: Stage 1 implemented (the provider converts); stages 2–5 planned — see "Stages" (Stage 3 is specified by RFC-0018)
 - **Created**: 2026-09-11
 - **Depends on**: RFC-0002 (delta sync response, `TransactionChange`),
   RFC-0015 (batch seal, `certified_total`), RFC-0016 (upstream pinning in
@@ -389,7 +389,119 @@ currency pairs a deployment converts at which instants and nothing about
 whose records they were. `docs/data-flow-and-classification.md` gains the
 row.
 
+### Batch rate lookup
+
+The stage above asks the service for one rate per foreign-currency record,
+eight calls in flight per page. A page of a hundred such records is a
+hundred round trips for what is usually a handful of distinct answers,
+because records on a page share days and a service quotes at some
+granularity (`time_window`). The contract gains one additive method, and
+the client gains the batching around it.
+
+**Rates, not conversions.** The batch asks for rates only. The enclave
+keeps computing `amount × rate` in measured code, half-up to 18 decimals,
+so a consumer recomputes every settlement amount from the delivered rate
+exactly as today, and nothing the service returns is signed without being
+re-derived. A service that converted amounts would also receive the
+amounts, which today never leave the enclave (see "Egress and
+classification"); the batch discloses exactly what the single call does,
+`(source, settlement, at)`, plus a request-local index.
+
+**Request-local references.** Items are matched by a `ref` the client
+assigns per request — never by fingerprint, which is the deduplication
+committee's identifier and would make records linkable across services,
+and never by anything derived from the record.
+
+```protobuf
+service CurrencyExchangeRateService {
+  rpc GetExchangeRate(GetExchangeRateRequest) returns (GetExchangeRateResponse);
+  // Same determinism promise as GetExchangeRate: a historical instant
+  // answers identically on every call, in a batch or alone.
+  rpc BatchGetExchangeRates(BatchGetExchangeRatesRequest) returns (BatchGetExchangeRatesResponse);
+}
+
+message BatchGetExchangeRatesRequest {
+  net.pso.common.v1.Currency settlement_currency = 1;
+  message Query {
+    uint32 ref = 1;                                  // request-local, echoed back
+    net.pso.common.v1.Currency source_currency = 2;
+    google.protobuf.Timestamp timestamp = 3;
+  }
+  repeated Query queries = 2;                        // at most MAX_BATCH (256), a hard limit of the contract; the client chunks
+}
+
+message BatchGetExchangeRatesResponse {
+  enum ItemStatus {
+    ITEM_STATUS_UNSPECIFIED = 0;
+    ITEM_STATUS_OK = 1;
+    ITEM_STATUS_UNKNOWN_SOURCE_CURRENCY = 2;         // never retry
+    ITEM_STATUS_RATE_NOT_FOUND = 3;                  // no rate for that instant; never retry
+  }
+  message Result {
+    uint32 ref = 1;
+    ItemStatus status = 2;
+    GetExchangeRateResponse rate = 3;                // set only when status == OK
+  }
+  repeated Result results = 1;                       // exactly one per query
+}
+```
+
+**Two levels of failure.** Everything retryable is call-level and stays a
+gRPC status with the `method_errors` annotation, as for the single call:
+`UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED` retry;
+`INVALID_ARGUMENT` with `UnsupportedSettlementCurrencyError` for the
+batch's one settlement currency, `INVALID_ARGUMENT` with
+`BatchTooLargeError` for a batch over the contract's hard limit of 256 (an
+empty detail: the bound is fixed, no service may announce one of its own,
+and the caller knows how many queries it sent), and `INTERNAL` never
+retry. What is left per item is permanent and a closed
+set, so it is an enum rather than a `google.rpc.Status` per item: the
+client knows the currency and instant it asked for, so the error needs no
+payload. A consumer MUST tolerate an `ItemStatus` it does not know.
+
+**Client mapping.** `UNKNOWN_SOURCE_CURRENCY` is skip reason
+`UNSUPPORTED_PAIR`; `RATE_NOT_FOUND` is `RATE_UNAVAILABLE`; an unknown
+status value is treated as `RATE_UNAVAILABLE` and counted
+(`exchange_rate_batch_unknown_status_total`). A response that is missing a
+`ref`, repeats one, or answers a `ref` never asked is malformed and fails
+the call as permanent, since the client cannot tell which records it
+covers.
+
+**Client behaviour.** `ExchangeRateSource` gains
+`rates(&[Query]) -> Vec<Result<Rate, ExchangeRateError>>` with a default
+implementation that loops over `rate`, so a table in a test and a service
+without the batch method keep working. The gRPC implementation:
+
+1. collects a page's foreign-currency records and deduplicates them to
+   distinct `(source, at)` keys — records at the same instant are one
+   query;
+2. answers from a **session cache** first: a rate whose `time_window`
+   covers another record's instant is reused without asking, so the cut
+   applies even before the service adopts the method;
+3. chunks the remaining keys at `MAX_BATCH` and issues the chunks with the
+   existing concurrency bound, the per-call deadline scaled by chunk size
+   from `timeout_secs`. `MAX_BATCH` is the contract's hard limit, so a
+   `BatchTooLargeError` is a service that violates the contract: the call
+   fails as permanent and the client never re-chunks;
+4. maps results back by `ref` and applies the conversion per record.
+
+The stage therefore moves from streaming records through eight concurrent
+single calls to a per-page collect, deduplicate, fetch once, apply
+pattern — the same shape the fingerprint stage already has for claiming a
+page. Whether the service offers the batch method is a capability the
+client learns from an `UNIMPLEMENTED` status on first use and remembers
+for the process lifetime, falling back to single calls; the
+`exchange_rate.batch = false` key forces the fallback.
+
+The RFC-0018 reference check is unaffected: its decorator checks each
+returned rate as it does today, per record, after the batch returns.
+
 ### The reference check
+
+> Superseded in detail by [RFC-0018](0018-reference-rate-check.md). The
+> paragraphs below are the original sketch; RFC-0018 replaces the
+> configuration block, moves the banks from the manifest's pins to
+> per-sync attested evidence, and specifies the cache and the route.
 
 An exchange-rate service is one source. The stage checks each rate it
 applies against the reference rate of the quote currency's central bank,
@@ -503,13 +615,15 @@ each other.
 - **Milestone**: the consumer publishes from delivered amounts only and
   holds no rate client.
 
-### Stage 3 — The reference check — *planned*
+### Stage 3 — The reference check — *superseded by RFC-0018*
 
-- `pso-cbr-providers` in the workspace (pinned; `rust_decimal` arrives with
-  it), the per-day cache, the deviation configuration, the two metrics,
-  `RATE_OUT_OF_TOLERANCE`, the banks in the manifest's pins.
-- **Milestone**: deviation is charted per pair on a live deployment; a stub
-  breach exercises `warn` and `refuse` in e2e.
+- Specified in full by [RFC-0018](0018-reference-rate-check.md): the
+  central-bank reference as attested evidence on the commitment, the
+  route graph for pairs no single bank publishes, the bounded cache, and
+  the verifier's checks. The sketch under "The reference check" above is
+  kept for the record; where the two differ, RFC-0018 governs.
+- `RATE_OUT_OF_TOLERANCE` (5) stays the skip reason a breach delivers in
+  `refuse` mode.
 
 ### Stage 4 — The certified total — *planned*
 
@@ -518,6 +632,50 @@ each other.
 - **Milestone**: a mixed-currency batch on the mock server seals with a
   non-zero `certified_total` in the request's currency, and the CLI shows
   the sum it recomputed from the stream equals the certified one.
+
+### Stage 5 — Batch rate lookup — *implemented*
+
+- The contract change in `pso-currency-exchange-rate`
+  (`BatchGetExchangeRates`, `ItemStatus`, `BatchTooLargeError`), written
+  against the contract as it fixed the sketch above: result order is
+  unspecified and answers are matched by `ref`; an empty batch is valid;
+  two queries may name one `(source, timestamp)` under different refs; a
+  batch over the contract's hard limit of 256 is `INVALID_ARGUMENT` with
+  an empty `BatchTooLargeError` (the bound is fixed and the caller knows
+  what it sent), no service may announce a bound of its own, and a
+  duplicate `ref` or missing
+  `timestamp` is `INVALID_ARGUMENT` without a detail. `rates` on
+  `ExchangeRateSource` (`(session, quote, &[RateQuery]) → Result<Vec<Result<Rate>>>`,
+  outer failure for the call, inner per query) with its default over
+  `rate`; the session cache by `time_window`, owned by the stage as
+  `ConversionBatchInfo` and travelling from page to page of one sync;
+  deduplication, chunking at 256 with the per-chunk deadline
+  `timeout_secs × ⌈n/64⌉`, `ref` mapping and the malformed-response rule;
+  `BatchTooLargeError` a permanent call-level failure, never re-chunked,
+  since the client already chunks at the contract's limit; the
+  `UNIMPLEMENTED` fallback (single calls one
+  currency at a time in instant order, so each window serves the instants
+  after it) and `exchange_rate.batch`; `exchange_rate_batch_size`,
+  `exchange_rate_batch_unknown_status_total` and the `cache_hit` outcome;
+  the stage's per-page collect, deduplicate, fetch once, apply.
+- A permanent call-level failure — a malformed batch answer, a settlement
+  currency the service does not quote into — follows the fingerprint
+  stage: the page is served and every record that needed a rate carries
+  the mapped reason (`SERVICE_ERROR` for a malformed answer,
+  `UNSUPPORTED_PAIR` for the currency); records needing no call are
+  unaffected. Only retryable failures fail the request.
+- **Contract pin**: `CONTRACT_COMMIT` in `crates/bdp-exchange-rate/build.rs`
+  names the v0.3.0 release of `pso-currency-exchange-rate`, the first with
+  `BatchGetExchangeRates`. The service implementer adopts the contract
+  independently; a deployment whose service has not is served through the
+  fallback.
+- **Milestone**: met in `crates/bdp-sync-exchange-rate/tests/against_a_fake_service.rs`
+  over the real gRPC source and the crate's fake service — a page of a
+  hundred EUR records over ten distinct days costs one batch call against
+  a fake that implements the method and ten single calls against one
+  that does not; every per-item status maps to its skip reason; a
+  duplicate `ref` fails the call as permanent and the page is served with
+  `SERVICE_ERROR` on the records that needed a rate.
 
 ## Wire Compatibility
 

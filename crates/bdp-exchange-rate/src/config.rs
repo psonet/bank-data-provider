@@ -13,6 +13,7 @@
 //!     # optional — these have sensible values and are rarely set
 //!     timeout_secs = 5
 //!     max_concurrent_calls = 8
+//!     batch = true
 //!
 //!     # optional — only for a private CA, or a certificate that names
 //!     # something other than the endpoint's host
@@ -35,6 +36,9 @@ const DEFAULT_TIMEOUT_SECS: u64 = 5;
 
 /// How many rate calls one page runs at once when unset.
 const DEFAULT_MAX_CONCURRENT_CALLS: usize = 8;
+
+/// Whether to use `BatchGetExchangeRates` when unset.
+const DEFAULT_BATCH: bool = true;
 
 /// Connection settings for the exchange-rate service.
 ///
@@ -75,18 +79,33 @@ pub struct ExchangeRateConfig {
     #[serde(default)]
     pub tls_enabled: bool,
 
-    /// Per-call deadline in seconds.
+    /// Per-call deadline in seconds, for a single lookup.
+    ///
+    /// A batch call's deadline is scaled from it by the number of queries it
+    /// carries; see [`GrpcExchangeRateSource`](crate::GrpcExchangeRateSource).
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 
-    /// How many rate calls one page of records runs concurrently.
+    /// How many calls to the service one page of records has in flight at
+    /// once.
     ///
-    /// Every record in a currency other than the settlement currency costs
-    /// one call, quoted at that record's own instant, so a page of a hundred
-    /// foreign-currency records is a hundred calls. This bounds how many are
-    /// in flight at once; order on the page is preserved regardless.
+    /// A page's distinct `(currency, instant)` pairs are asked for in batches
+    /// of up to 256; a page needing more than one batch issues them under
+    /// this bound. Against a service without the batch method, or with
+    /// [`batch`](Self::batch) off, the bound applies to the single lookups
+    /// instead — one currency at a time, so each answer's validity window can
+    /// serve the instants after it. Order on the page is preserved regardless.
     #[serde(default = "default_max_concurrent_calls")]
     pub max_concurrent_calls: usize,
+
+    /// Whether to ask for a page's rates in one `BatchGetExchangeRates` call.
+    ///
+    /// Defaults to `true`. A service that answers the batch method with
+    /// `UNIMPLEMENTED` is remembered as lacking it for the rest of the
+    /// process and asked one rate at a time; setting this to `false` forces
+    /// that from the start, for a service known not to offer the method.
+    #[serde(default = "default_batch")]
+    pub batch: bool,
 
     /// Extra TLS settings, for the cases the flag alone cannot express.
     ///
@@ -120,6 +139,10 @@ fn default_max_concurrent_calls() -> usize {
     DEFAULT_MAX_CONCURRENT_CALLS
 }
 
+fn default_batch() -> bool {
+    DEFAULT_BATCH
+}
+
 impl ExchangeRateConfig {
     /// A configuration for one `host:port` endpoint with every optional field
     /// at its default — plaintext. The endpoint is checked the way the
@@ -138,6 +161,7 @@ impl ExchangeRateConfig {
             tls_enabled: false,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_concurrent_calls: DEFAULT_MAX_CONCURRENT_CALLS,
+            batch: DEFAULT_BATCH,
             tls: None,
         })
     }
@@ -178,8 +202,17 @@ mod tests {
         assert_eq!(cfg.endpoint, "rates.internal:9090");
         assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
         assert_eq!(cfg.max_concurrent_calls, DEFAULT_MAX_CONCURRENT_CALLS);
+        assert!(cfg.batch, "batch lookups are on unless turned off");
         assert!(!cfg.uses_tls());
         assert_eq!(cfg.tls_server_name(), None);
+    }
+
+    #[test]
+    fn batch_can_be_turned_off() {
+        let cfg: ExchangeRateConfig =
+            serde_json::from_str(r#"{"endpoint":"rates.internal:9090","batch":false}"#)
+                .expect("with the flag");
+        assert!(!cfg.batch);
     }
 
     #[test]

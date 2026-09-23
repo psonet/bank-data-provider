@@ -15,13 +15,19 @@
 //! ```sh
 //! buf registry module label info buf.build/psonet/pso-currency-exchange-rate:v0.3.0
 //! ```
+//!
+//! While a contract change is still unpublished, the build can take the
+//! module from a local checkout instead of the registry:
+//! `BDP_IDL_SOURCE_PSO_CURRENCY_EXCHANGE_RATE=<dir>` (see `bdp-idl-build`).
+//! The pin is then ignored and the build prints a warning saying so.
 
 use std::env;
 use std::path::PathBuf;
 
 const CONTRACT: &str = "buf.build/psonet/pso-currency-exchange-rate";
-/// Label `v0.2.1`.
-const CONTRACT_COMMIT: &str = "a17a9693cec44db491655eb8f92c9440";
+/// Label `v0.3.0`: the first release with `BatchGetExchangeRates`
+/// (RFC-0017 stage 5).
+const CONTRACT_COMMIT: &str = "7fbed74b9ddf4eb792f18841cb2502d5";
 const SERVICE: &str = "net/pso/sra/exchange_rate/v1/exchange_rate_service.proto";
 
 fn main() {

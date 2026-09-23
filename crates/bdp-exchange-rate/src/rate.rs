@@ -210,6 +210,7 @@ mod tests {
     /// must come out bit-identical, here and in any consumer that converts on
     /// its own.
     #[test]
+    #[allow(clippy::panic)] // names the failing vector
     fn the_conformance_vectors_hold() {
         #[derive(serde::Deserialize)]
         struct Fixed {

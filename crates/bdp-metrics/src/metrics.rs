@@ -144,10 +144,17 @@ pub struct Metrics {
     pub fingerprint_dedup_verdicts_total: Family<OutcomeLabel, Counter>,
 
     // ── Exchange-Rate Stage ─────────────────────────────────────────────
-    /// Exchange-rate service call outcomes: `ok`, or the failure's label.
+    /// Exchange-rate lookups by outcome: `ok` or the failure's label for a
+    /// call made (single or batch), `cache_hit` for a query answered from the
+    /// sync session's cache without a call.
     pub exchange_rate_calls_total: Family<OutcomeLabel, Counter>,
-    /// Per-call exchange-rate service time (seconds).
+    /// Per-call exchange-rate service time (seconds), single or batch.
     pub exchange_rate_call_duration_seconds: Histogram,
+    /// Queries per `BatchGetExchangeRates` call.
+    pub exchange_rate_batch_size: Histogram,
+    /// Batch items answered with an `ItemStatus` this client does not know
+    /// (treated as no rate for the query).
+    pub exchange_rate_batch_unknown_status_total: Counter,
     /// Per-record conversion outcomes: `converted`, `same_currency`, or why
     /// the record carries no settlement amount (the wire's skip reasons).
     pub exchange_rate_records_total: Family<OutcomeLabel, Counter>,
@@ -354,6 +361,21 @@ impl Metrics {
             exchange_rate_call_duration_seconds.clone(),
         );
 
+        // Batch sizes run 1..=256: powers of two from 1 up to 256.
+        let exchange_rate_batch_size = Histogram::new(exponential_buckets(1.0, 2.0, 9));
+        registry.register(
+            "exchange_rate_batch_size",
+            "Queries per BatchGetExchangeRates call",
+            exchange_rate_batch_size.clone(),
+        );
+
+        let exchange_rate_batch_unknown_status_total = Counter::default();
+        registry.register(
+            "exchange_rate_batch_unknown_status",
+            "Batch items answered with an ItemStatus this client does not know",
+            exchange_rate_batch_unknown_status_total.clone(),
+        );
+
         let exchange_rate_records_total = Family::<OutcomeLabel, Counter>::default();
         registry.register(
             "exchange_rate_records",
@@ -531,6 +553,8 @@ impl Metrics {
             fingerprint_dedup_verdicts_total,
             exchange_rate_calls_total,
             exchange_rate_call_duration_seconds,
+            exchange_rate_batch_size,
+            exchange_rate_batch_unknown_status_total,
             exchange_rate_records_total,
             orchestrator_syncs_total,
             orchestrator_transactions_total,

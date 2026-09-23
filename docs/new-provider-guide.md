@@ -691,13 +691,13 @@ async fn run_server<CS, SS, SSS>(
     // fingerprint stage — the fingerprint does not depend on the rate — and
     // below the prover. `exchange_rate` is a required config section with the
     // same shape as `fingerprint`; the conversion happens only for requests
-    // that name a `settlement_currency`.
+    // that name a `settlement_currency`. The source takes a page's rates in
+    // one batch call and caches them for the sync; the stage owns the cache.
     let rate_source = Arc::new(GrpcExchangeRateSource::new(&config.exchange_rate)?);
     let converted_pipeline = Arc::new(
         TransactionSyncExchangeRate::new(
             fingerprint_pipeline,
             rate_source,
-            config.exchange_rate.max_concurrent_calls,
             metrics.clone(),
         )
     );
@@ -800,7 +800,6 @@ async fn run_server<CS, SSS>(
         TransactionSyncExchangeRate::new(
             fingerprint_pipeline,
             rate_source,
-            config.exchange_rate.max_concurrent_calls,
             metrics.clone(),
         )
     );

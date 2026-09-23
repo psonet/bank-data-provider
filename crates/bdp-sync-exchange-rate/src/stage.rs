@@ -1,13 +1,15 @@
 //! The conversion decorator and the types it threads through the pipeline.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use futures::stream::{self, StreamExt};
 use tracing::{debug, warn};
 
-use bdp_exchange_rate::{convert, ConversionError, ExchangeRateError, ExchangeRateSource, Rate};
+use bdp_exchange_rate::{
+    convert, ConversionError, ExchangeRateError, ExchangeRateSource, Rate, RateQuery, RateSession,
+    Tally,
+};
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange};
 use bdp_integration::types::{Currency, Money};
@@ -72,14 +74,18 @@ impl NotConverted {
         }
     }
 
-    /// The reason a permanent lookup failure leaves on the record.
+    /// The reason a permanent lookup failure leaves on the record — one
+    /// query's own failure, or the whole call's.
     fn from_permanent(error: &ExchangeRateError) -> Self {
         match error {
             ExchangeRateError::UnrepresentableCurrency { .. }
             | ExchangeRateError::UnknownCurrency { .. }
             | ExchangeRateError::UnsupportedSettlementCurrency { .. }
             | ExchangeRateError::Refused { .. } => Self::UnsupportedPair,
-            ExchangeRateError::RateNotFound { .. } => Self::RateUnavailable,
+            // An item status this client does not know is, by the contract,
+            // "no rate for this query".
+            ExchangeRateError::RateNotFound { .. }
+            | ExchangeRateError::UnknownItemStatus { .. } => Self::RateUnavailable,
             _ => Self::ServiceError,
         }
     }
@@ -114,6 +120,31 @@ impl<C: ClaimedRecord> ClaimedRecord for ConvertedChange<C> {
     }
 }
 
+/// Per-sync state: the rate session, plus the inner stage's own state.
+///
+/// The session is the cache of rates the sync has obtained so far and the
+/// tally of what its lookups cost. It is created when the sync starts
+/// ([`BatchInfo::try_from_after`]) and travels from page to page in the
+/// batch state, so a rate obtained for one page answers the next page's
+/// records inside the same window, and the cache is gone when the sync is —
+/// the stage owns its lifetime, and no source holds rates across syncs.
+#[derive(Debug)]
+pub struct ConversionBatchInfo<BI> {
+    /// This sync's rate cache and lookup tally.
+    pub session: Arc<RateSession>,
+    /// The wrapped stage's batch state.
+    pub inner: BI,
+}
+
+impl<BI: BatchInfo> BatchInfo for ConversionBatchInfo<BI> {
+    fn try_from_after(after: After) -> Result<Self, DomainError> {
+        Ok(Self {
+            session: Arc::new(RateSession::new()),
+            inner: BI::try_from_after(after)?,
+        })
+    }
+}
+
 /// Settlement-amount pipeline stage.
 ///
 /// Wraps any stage whose changes expose a record and adds that record's
@@ -122,21 +153,14 @@ impl<C: ClaimedRecord> ClaimedRecord for ConvertedChange<C> {
 pub struct TransactionSyncExchangeRate<B, R> {
     inner: Arc<B>,
     source: Arc<R>,
-    max_concurrent_calls: usize,
     metrics: Arc<Metrics>,
 }
 
 impl<B, R> TransactionSyncExchangeRate<B, R> {
-    pub fn new(
-        inner: Arc<B>,
-        source: Arc<R>,
-        max_concurrent_calls: usize,
-        metrics: Arc<Metrics>,
-    ) -> Self {
+    pub fn new(inner: Arc<B>, source: Arc<R>, metrics: Arc<Metrics>) -> Self {
         Self {
             inner,
             source,
-            max_concurrent_calls: max_concurrent_calls.max(1),
             metrics,
         }
     }
@@ -150,13 +174,36 @@ impl<B, R> TransactionSyncExchangeRate<B, R> {
             .inc();
     }
 
-    fn count_call(&self, outcome: &str) {
+    fn count_calls(&self, outcome: &str, by: u64) {
         self.metrics
             .exchange_rate_calls_total
             .get_or_create(&OutcomeLabel {
                 outcome: outcome.to_string(),
             })
-            .inc();
+            .inc_by(by);
+    }
+
+    /// Turn what the session recorded for this page into metrics.
+    fn report(&self, tally: Tally) {
+        for call in tally.calls {
+            self.metrics
+                .exchange_rate_call_duration_seconds
+                .observe(call.duration.as_secs_f64());
+            self.count_calls(call.outcome, 1);
+            if let Some(size) = call.batch_size {
+                self.metrics
+                    .exchange_rate_batch_size
+                    .observe(f64::from(u32::try_from(size).unwrap_or(u32::MAX)));
+            }
+        }
+        if tally.cache_hits > 0 {
+            self.count_calls("cache_hit", tally.cache_hits);
+        }
+        if tally.unknown_statuses > 0 {
+            self.metrics
+                .exchange_rate_batch_unknown_status_total
+                .inc_by(tally.unknown_statuses);
+        }
     }
 }
 
@@ -167,30 +214,22 @@ enum Plan {
     SameCurrency(Settlement),
     /// Nothing to convert, and the reason the record will carry.
     Skip(NotConverted),
-    /// Ask for `source → quote` at `at`, then convert `amount`.
-    Lookup {
-        source: Currency,
-        quote: Currency,
-        at: DateTime<Utc>,
-        amount: Money,
-    },
-}
-
-/// A [`Plan`] after its lookup, if it needed one: what the settlement is
-/// built from. The variants are the plan's, with `Lookup` replaced by what
-/// came back, so a record whose lookup did not run has no representation.
-enum Resolved {
-    SameCurrency(Settlement),
-    Skip(NotConverted),
-    Looked {
-        source: Currency,
-        amount: Money,
-        result: Result<Rate, ExchangeRateError>,
-    },
+    /// Convert `amount` at the rate for `query`, which is the `query`-th
+    /// distinct `(currency, instant)` of the page.
+    Lookup { query: usize, amount: Money },
 }
 
 /// Decide a record's fate from the record and the request alone.
-fn plan(record: Option<&Transaction>, settlement_currency: Option<Currency>) -> Plan {
+///
+/// `queries` collects the distinct `(currency, instant)` pairs the page
+/// needs, in first-seen order; a record that needs one is given its index,
+/// so records at one instant are one query.
+fn plan(
+    record: Option<&Transaction>,
+    settlement_currency: Option<Currency>,
+    queries: &mut Vec<RateQuery>,
+    index_of: &mut HashMap<RateQuery, usize>,
+) -> Plan {
     let Some(tx) = record else {
         return Plan::Skip(NotConverted::NoRecord);
     };
@@ -202,7 +241,7 @@ fn plan(record: Option<&Transaction>, settlement_currency: Option<Currency>) -> 
     }
     // Initialization time first: when the bank booked the record and the
     // party saw the price. Settlement time only when there is nothing else.
-    let Some(at) = tx.initiation_date.or(tx.settlement_date) else {
+    let Some(at) = quote_instant(tx) else {
         return Plan::Skip(NotConverted::NoQuoteInstant);
     };
     let source = tx.amount.currency;
@@ -213,12 +252,20 @@ fn plan(record: Option<&Transaction>, settlement_currency: Option<Currency>) -> 
             rate: Rate::one(quote, at),
         });
     }
+    let key = RateQuery { source, at };
+    let query = *index_of.entry(key).or_insert_with(|| {
+        queries.push(key);
+        queries.len() - 1
+    });
     Plan::Lookup {
-        source,
-        quote,
-        at,
+        query,
         amount: tx.amount.clone(),
     }
+}
+
+/// The instant a record is quoted at. See the crate docs.
+fn quote_instant(tx: &Transaction) -> Option<DateTime<Utc>> {
+    tx.initiation_date.or(tx.settlement_date)
 }
 
 /// Apply a rate to the planned amount.
@@ -238,13 +285,24 @@ fn settle(source: Currency, amount: &Money, rate: Rate) -> Result<Settlement, No
     }
 }
 
+/// The page's rates, once the source has answered: one per distinct query,
+/// or one reason for every record that needed a lookup.
+enum Answers {
+    /// Nothing was asked: no record on the page needed a rate.
+    NoneNeeded,
+    /// One answer per query, aligned with the page's distinct queries.
+    PerQuery(Vec<Result<Rate, ExchangeRateError>>),
+    /// The call failed permanently, so every looked-up record carries this.
+    WholePage(NotConverted),
+}
+
 impl<B, R> TransactionSyncIntegration for TransactionSyncExchangeRate<B, R>
 where
     B: TransactionSyncIntegration + 'static,
     B::Change: HasRecord,
     R: ExchangeRateSource + 'static,
 {
-    type BatchInfo = B::BatchInfo;
+    type BatchInfo = ConversionBatchInfo<B::BatchInfo>;
     type Change = ConvertedChange<B::Change>;
     type Summary = B::Summary;
 
@@ -262,6 +320,11 @@ where
             processing_version,
             bank_identifier,
         } = options;
+        let ConversionBatchInfo {
+            session,
+            inner: inner_batch_info,
+        } = batch_info;
+
         let batch = self
             .inner
             .load_changes(
@@ -269,7 +332,7 @@ where
                 account_id,
                 consent_token,
                 LoadingOptions {
-                    batch_info,
+                    batch_info: inner_batch_info,
                     end_timestamp,
                     settlement_currency,
                     processing_version,
@@ -278,96 +341,104 @@ where
             )
             .await?;
 
-        // Decide every record's fate before any call, in one place.
+        // Decide every record's fate before any call, in one place, and
+        // collect what the page needs from the service: its distinct
+        // (currency, instant) pairs, in page order.
+        let mut queries: Vec<RateQuery> = Vec::new();
+        let mut index_of: HashMap<RateQuery, usize> = HashMap::new();
         let plans: Vec<Plan> = batch
             .changes
             .iter()
-            .map(|change| plan(change.record(), settlement_currency))
+            .map(|change| {
+                plan(
+                    change.record(),
+                    settlement_currency,
+                    &mut queries,
+                    &mut index_of,
+                )
+            })
             .collect();
 
-        // One lookup per record that needs one, at that record's own instant,
-        // bounded in flight and kept in page order. Each plan is resolved in
-        // place — the futures own the plan they were given — so the result
-        // lines up with the changes by construction, not by a second vector.
-        let resolved: Vec<Resolved> = stream::iter(plans)
-            .map(|plan| async move {
-                match plan {
-                    Plan::SameCurrency(settled) => Resolved::SameCurrency(settled),
-                    Plan::Skip(reason) => Resolved::Skip(reason),
-                    Plan::Lookup {
-                        source,
-                        quote,
-                        at,
-                        amount,
-                    } => {
-                        let started = Instant::now();
-                        let result = self.source.rate(source, quote, at).await;
-                        self.metrics
-                            .exchange_rate_call_duration_seconds
-                            .observe(started.elapsed().as_secs_f64());
-                        self.count_call(match &result {
-                            Ok(_) => "ok",
-                            Err(e) => e.label(),
+        // One lookup for the page. The source answers from the session's
+        // cache what it can, asks the service for the rest, and records into
+        // the session what it did; the tally becomes this page's metrics.
+        let answers = match (settlement_currency, queries.is_empty()) {
+            (None, _) | (_, true) => Answers::NoneNeeded,
+            (Some(quote), false) => {
+                let result = self.source.rates(&session, quote, &queries).await;
+                self.report(session.take_tally());
+                match result {
+                    Ok(results) => {
+                        debug_assert_eq!(results.len(), queries.len());
+                        Answers::PerQuery(results)
+                    }
+                    // Retryable: fail the whole request rather than serve a
+                    // page whose amounts are merely missing for now. The
+                    // consumer's response to a permanent absence — skip the
+                    // record, move its cursor — is the wrong response to a
+                    // service that was restarting, and a failed request costs
+                    // it one retry. See the crate docs.
+                    Err(e) if e.is_retryable() => {
+                        warn!(
+                            consent_id,
+                            account_id,
+                            queries = queries.len(),
+                            error = %e,
+                            "exchange-rate lookup failed retryably; failing the request so it can be retried",
+                        );
+                        return Err(DomainError::TemporarilyUnavailable {
+                            message: format!("exchange-rate service unavailable: {e}"),
                         });
-                        Resolved::Looked {
-                            source,
-                            amount,
-                            result,
-                        }
+                    }
+                    // Not retryable — a settlement currency the service does
+                    // not quote into, an answer that cannot be matched to the
+                    // queries — is a bug on one side or the other, which
+                    // retrying only repeats. The page is served, and every
+                    // record that needed a rate says why it has none.
+                    Err(e) => {
+                        warn!(
+                            consent_id,
+                            account_id,
+                            queries = queries.len(),
+                            error = %e,
+                            "exchange-rate lookup failed permanently; page carries no settlement amounts for the records that needed one",
+                        );
+                        Answers::WholePage(NotConverted::from_permanent(&e))
                     }
                 }
-            })
-            .buffered(self.max_concurrent_calls)
-            .collect()
-            .await;
-
-        // Retryable: fail the whole request rather than serve a page whose
-        // amounts are merely missing for now. The consumer's response to a
-        // permanent absence — skip the record, move its cursor — is the
-        // wrong response to a service that was restarting, and a failed
-        // request costs it one retry. See the crate docs.
-        if let Some(e) = resolved
-            .iter()
-            .filter_map(|r| match r {
-                Resolved::Looked { result: Err(e), .. } => Some(e),
-                _ => None,
-            })
-            .find(|e| e.is_retryable())
-        {
-            warn!(
-                consent_id,
-                account_id,
-                error = %e,
-                "exchange-rate lookup failed retryably; failing the request so it can be retried",
-            );
-            return Err(DomainError::TemporarilyUnavailable {
-                message: format!("exchange-rate service unavailable: {e}"),
-            });
-        }
+            }
+        };
 
         let changes: Vec<Self::Change> = batch
             .changes
             .into_iter()
-            .zip(resolved)
-            .map(|(change, resolved)| {
+            .zip(plans)
+            .map(|(change, plan)| {
                 // The metric outcome follows the plan, not the numbers: a
                 // foreign pair whose rate happens to be exactly one was still
                 // looked up and converted.
-                let (settlement, outcome) = match resolved {
-                    Resolved::SameCurrency(settled) => (Ok(settled), "same_currency"),
-                    Resolved::Skip(reason) => (Err(reason), reason.label()),
-                    Resolved::Looked {
-                        source,
-                        amount,
-                        result: Ok(rate),
-                    } => match settle(source, &amount, rate) {
-                        Ok(settled) => (Ok(settled), "converted"),
-                        Err(reason) => (Err(reason), reason.label()),
-                    },
-                    Resolved::Looked { result: Err(e), .. } => {
-                        debug!(consent_id, account_id, error = %e, "record not converted");
-                        let reason = NotConverted::from_permanent(&e);
-                        (Err(reason), reason.label())
+                let (settlement, outcome) = match plan {
+                    Plan::SameCurrency(settled) => (Ok(settled), "same_currency"),
+                    Plan::Skip(reason) => (Err(reason), reason.label()),
+                    Plan::Lookup { query, amount } => {
+                        let source = queries[query].source;
+                        match &answers {
+                            Answers::PerQuery(results) => match &results[query] {
+                                Ok(rate) => match settle(source, &amount, rate.clone()) {
+                                    Ok(settled) => (Ok(settled), "converted"),
+                                    Err(reason) => (Err(reason), reason.label()),
+                                },
+                                Err(e) => {
+                                    debug!(consent_id, account_id, error = %e, "record not converted");
+                                    let reason = NotConverted::from_permanent(e);
+                                    (Err(reason), reason.label())
+                                }
+                            },
+                            Answers::WholePage(reason) => (Err(*reason), reason.label()),
+                            Answers::NoneNeeded => {
+                                unreachable!("a record planned for lookup put a query on the page")
+                            }
+                        }
                     }
                 };
                 self.count_record(outcome);
@@ -380,14 +451,21 @@ where
             consent_id,
             account_id,
             page_size = changes.len(),
+            queries = queries.len(),
+            cached_rates = session.cached_rates(),
             converted = changes.iter().filter(|c| c.settlement.is_ok()).count(),
             "exchange-rate stage completed a page",
         );
 
-        Ok(ChangeBatch {
-            changes,
-            state: batch.state,
-        })
+        let state = match batch.state {
+            BatchLoadingState::HasMore(next) => BatchLoadingState::HasMore(ConversionBatchInfo {
+                session,
+                inner: next,
+            }),
+            BatchLoadingState::Finished(summary) => BatchLoadingState::Finished(summary),
+        };
+
+        Ok(ChangeBatch { changes, state })
     }
 }
 
@@ -525,7 +603,7 @@ mod tests {
         });
         let metrics = Arc::new(Metrics::new());
         (
-            TransactionSyncExchangeRate::new(inner, Arc::clone(&source), 4, Arc::clone(&metrics)),
+            TransactionSyncExchangeRate::new(inner, Arc::clone(&source), Arc::clone(&metrics)),
             source,
             metrics,
         )
@@ -540,14 +618,295 @@ mod tests {
             .get()
     }
 
-    fn options(settlement: Option<Currency>) -> LoadingOptions<TestBatchInfo> {
+    fn calls_counted(metrics: &Metrics, outcome: &str) -> u64 {
+        metrics
+            .exchange_rate_calls_total
+            .get_or_create(&OutcomeLabel {
+                outcome: outcome.to_string(),
+            })
+            .get()
+    }
+
+    fn options(settlement: Option<Currency>) -> LoadingOptions<ConversionBatchInfo<TestBatchInfo>> {
         LoadingOptions {
-            batch_info: TestBatchInfo,
+            batch_info: ConversionBatchInfo::try_from_after(After::StartDate(Utc::now()))
+                .expect("a fresh session"),
             end_timestamp: Utc::now(),
             settlement_currency: settlement,
             processing_version: Default::default(),
             bank_identifier: None,
         }
+    }
+
+    /// A source implementing both methods, recording every `rates` call: the
+    /// shape of the gRPC source and of a decorator over it, with a table
+    /// behind it.
+    struct BatchSource {
+        table: TableSource,
+        pages: Mutex<Vec<(Currency, Vec<RateQuery>)>>,
+        /// A failure for the call as a whole, when set.
+        fail_call: Option<fn() -> ExchangeRateError>,
+    }
+
+    impl ExchangeRateSource for BatchSource {
+        async fn rate(
+            &self,
+            source: Currency,
+            quote: Currency,
+            at: DateTime<Utc>,
+        ) -> Result<Rate, ExchangeRateError> {
+            self.table.rate(source, quote, at).await
+        }
+
+        async fn rates(
+            &self,
+            session: &RateSession,
+            quote: Currency,
+            queries: &[RateQuery],
+        ) -> bdp_exchange_rate::RatesResult {
+            self.pages
+                .lock()
+                .expect("lock")
+                .push((quote, queries.to_vec()));
+            if let Some(make) = self.fail_call {
+                session.record_call("failed", std::time::Duration::ZERO, Some(queries.len()));
+                return Err(make());
+            }
+            let mut out = Vec::with_capacity(queries.len());
+            for q in queries {
+                out.push(self.table.rate(q.source, quote, q.at).await);
+            }
+            session.record_call("ok", std::time::Duration::ZERO, Some(queries.len()));
+            Ok(out)
+        }
+    }
+
+    fn batch_stage(
+        changes: Vec<TransactionChange>,
+        rates: Vec<((Currency, Currency), Quote)>,
+        fail_call: Option<fn() -> ExchangeRateError>,
+    ) -> (
+        TransactionSyncExchangeRate<MockInner, BatchSource>,
+        Arc<BatchSource>,
+        Arc<Metrics>,
+    ) {
+        let inner = Arc::new(MockInner {
+            batch: Mutex::new(Some(ChangeBatch {
+                changes,
+                state: BatchLoadingState::Finished(()),
+            })),
+        });
+        let source = Arc::new(BatchSource {
+            table: TableSource {
+                rates: rates.into_iter().collect(),
+                calls: Mutex::new(Vec::new()),
+            },
+            pages: Mutex::new(Vec::new()),
+            fail_call,
+        });
+        let metrics = Arc::new(Metrics::new());
+        (
+            TransactionSyncExchangeRate::new(inner, Arc::clone(&source), Arc::clone(&metrics)),
+            source,
+            metrics,
+        )
+    }
+
+    fn tx_at(id: &str, currency: Currency, base: u64, booked_secs: i64) -> Transaction {
+        let booked = DateTime::from_timestamp(booked_secs, 0).expect("valid");
+        Transaction::new(
+            id.to_string(),
+            "dbc:GB:NWBK".to_string(),
+            Money::new(currency, base, 0).expect("valid money"),
+            Some(booked),
+            Some(booked + Duration::days(1)),
+            "a purchase".to_string(),
+            TransactionStatus::TransactionStatusPosted,
+            true,
+            false,
+        )
+    }
+
+    fn malformed() -> ExchangeRateError {
+        ExchangeRateError::MalformedResponse {
+            what: "batch answered ref 1 twice".into(),
+        }
+    }
+
+    /// The page's distinct `(currency, instant)` pairs go to the source in
+    /// one call, in page order; same-currency records, removals and
+    /// non-consumption records are not among them; every record comes back
+    /// in its place with the right outcome.
+    #[tokio::test]
+    async fn a_mixed_page_is_one_call_over_its_distinct_queries() {
+        let t0 = 1_757_548_800;
+        let (stage, source, metrics) = batch_stage(
+            vec![
+                TransactionChange::Added(tx_at("t1", Currency::Euro, 100, t0)),
+                TransactionChange::Added(tx_at("t2", Currency::UsDollar, 42, t0)),
+                TransactionChange::Added(tx_at("t3", Currency::Euro, 50, t0)),
+                TransactionChange::Removed {
+                    id: "gone".into(),
+                    id_hash: [1u8; 32],
+                },
+                TransactionChange::Added(tx_at("t5", Currency::Lek, 9, t0)),
+                TransactionChange::Added(tx_at("t6", Currency::Euro, 7, t0 + 60)),
+                TransactionChange::Added(tx_at("t7", Currency::PoundSterling, 3, t0)),
+                TransactionChange::Added(tx("t8", Currency::Euro, 1, false)),
+            ],
+            vec![
+                (
+                    (Currency::Euro, Currency::UsDollar),
+                    Ok((1, 100_000_000_000_000_000)),
+                ),
+                ((Currency::Lek, Currency::UsDollar), Err(unknown_currency)),
+                // GBP→USD has no table entry: RateNotFound.
+            ],
+            None,
+        );
+        let batch = stage
+            .load_changes(
+                "consent",
+                "account",
+                "token",
+                options(Some(Currency::UsDollar)),
+            )
+            .await
+            .expect("page");
+
+        let pages = source.pages.lock().expect("lock");
+        assert_eq!(pages.len(), 1, "one call for the page");
+        let (quote, queries) = &pages[0];
+        assert_eq!(*quote, Currency::UsDollar);
+        let at = |secs: i64| DateTime::from_timestamp(secs, 0).expect("valid");
+        assert_eq!(
+            *queries,
+            vec![
+                RateQuery {
+                    source: Currency::Euro,
+                    at: at(t0)
+                },
+                RateQuery {
+                    source: Currency::Lek,
+                    at: at(t0)
+                },
+                RateQuery {
+                    source: Currency::Euro,
+                    at: at(t0 + 60)
+                },
+                RateQuery {
+                    source: Currency::PoundSterling,
+                    at: at(t0)
+                },
+            ],
+            "distinct pairs in page order; t1 and t3 share one"
+        );
+
+        let s = |i: usize| &batch.changes[i].settlement;
+        assert_eq!(
+            (
+                s(0).as_ref().expect("t1").amount.base,
+                s(0).as_ref().expect("t1").amount.atto
+            ),
+            (110, 0)
+        );
+        assert_eq!(
+            s(1).as_ref().expect("t2").rate,
+            Rate::one(Currency::UsDollar, at(t0))
+        );
+        assert_eq!(s(2).as_ref().expect("t3").amount.base, 55);
+        assert_eq!(*s(3), Err(NotConverted::NoRecord));
+        assert_eq!(*s(4), Err(NotConverted::UnsupportedPair));
+        assert_eq!(s(5).as_ref().expect("t6").rate.quoted_at, at(t0 + 60));
+        assert_eq!(*s(6), Err(NotConverted::RateUnavailable));
+        assert_eq!(*s(7), Err(NotConverted::NotConsumption));
+
+        assert_eq!(records_counted(&metrics, "converted"), 3);
+        assert_eq!(records_counted(&metrics, "same_currency"), 1);
+        assert_eq!(records_counted(&metrics, "unsupported_pair"), 1);
+        assert_eq!(records_counted(&metrics, "rate_unavailable"), 1);
+        assert_eq!(calls_counted(&metrics, "ok"), 1);
+    }
+
+    /// A permanent failure of the call as a whole — the source cannot say
+    /// which queries an answer covers — serves the page, every record that
+    /// needed a rate saying the service failed; the rest are untouched.
+    #[tokio::test]
+    async fn a_permanent_call_failure_serves_the_page_with_service_error_on_the_looked_up_records()
+    {
+        let (stage, _, metrics) = batch_stage(
+            vec![
+                TransactionChange::Added(tx("t1", Currency::Euro, 100, true)),
+                TransactionChange::Added(tx("t2", Currency::UsDollar, 42, true)),
+            ],
+            vec![(
+                (Currency::Euro, Currency::UsDollar),
+                Ok((1, 100_000_000_000_000_000)),
+            )],
+            Some(malformed),
+        );
+        let batch = stage
+            .load_changes(
+                "consent",
+                "account",
+                "token",
+                options(Some(Currency::UsDollar)),
+            )
+            .await
+            .expect("page is served");
+        assert_eq!(batch.changes[0].settlement, Err(NotConverted::ServiceError));
+        assert!(
+            batch.changes[1].settlement.is_ok(),
+            "same currency needs no call"
+        );
+        assert_eq!(records_counted(&metrics, "service_error"), 1);
+        assert_eq!(calls_counted(&metrics, "failed"), 1);
+    }
+
+    /// The session created when the sync starts is the one every page of
+    /// that sync hands the source, and a fresh sync gets a fresh one.
+    #[tokio::test]
+    #[allow(clippy::panic)] // a test states what it expects of the inner stage
+    async fn the_session_travels_with_the_batch_state_across_pages() {
+        let (stage, _, _) = batch_stage(
+            vec![TransactionChange::Added(tx(
+                "t1",
+                Currency::Euro,
+                100,
+                true,
+            ))],
+            vec![(
+                (Currency::Euro, Currency::UsDollar),
+                Ok((1, 100_000_000_000_000_000)),
+            )],
+            None,
+        );
+        // Make the inner stage report more pages so the state carries on.
+        *stage.inner.batch.lock().expect("lock") = Some(ChangeBatch {
+            changes: vec![TransactionChange::Added(tx(
+                "t1",
+                Currency::Euro,
+                100,
+                true,
+            ))],
+            state: BatchLoadingState::HasMore(TestBatchInfo),
+        });
+        let first = options(Some(Currency::UsDollar));
+        let session = Arc::clone(&first.batch_info.session);
+        let batch = stage
+            .load_changes("consent", "account", "token", first)
+            .await
+            .expect("page");
+        let BatchLoadingState::HasMore(next) = batch.state else {
+            panic!("the inner stage reported more pages");
+        };
+        assert!(
+            Arc::ptr_eq(&next.session, &session),
+            "the next page's state carries the same session"
+        );
+        let fresh = ConversionBatchInfo::<TestBatchInfo>::try_from_after(After::Cursor("c".into()))
+            .expect("fresh");
+        assert!(!Arc::ptr_eq(&fresh.session, &session));
     }
 
     #[tokio::test]

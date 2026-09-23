@@ -1355,16 +1355,19 @@ dependencies = [
 name = "bdp-exchange-rate"
 version = "0.1.0"
 dependencies = [
+ "bdp-exchange-rate",
  "bdp-idl-build",
  "bdp-integration",
  "bdp-misc",
  "chrono",
+ "futures",
  "pilota",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "volo",
  "volo-build",
  "volo-grpc",
@@ -1741,9 +1744,9 @@ dependencies = [
  "bdp-sync-fingerprint",
  "bdp-sync-prover",
  "chrono",
- "futures",
  "tokio",
  "tracing",
+ "volo-grpc",
 ]
 
 [[package]]
