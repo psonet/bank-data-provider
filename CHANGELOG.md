@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v5.0.0 - 2026-09-24
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**tee**) the enclave names the attester that may register it - (b72d9d5) - Anton Velichko
+
+- - -
+
 ## v4.0.0 - 2026-09-24
 #### Features
 - (**cli**) assemble and submit fingerprint-service epoch chains to the L2 registry - (2a2a045) - Anton Velichko
