@@ -438,6 +438,33 @@ CLI's `--accept-measurement` and `attester sign`'s
    verified attestation document, never typed. A precomputed digest can
    only be *added* to that set, with `--also-measurement`.
 
+   **The enclave names its attester.** The identity request carries
+   `attester_binding`: `Ed25519("bdp-enclave-v1" ‖ 0x15 ‖ attester_address)`
+   under the enclave key, taken in-TEE at boot for the address in
+   `fingerprint.attester`. `attester sign` copies it into the payload, which
+   makes the registration **version 2**, and refuses to write a registration
+   whose binding names a different address than the signing key's — the
+   enclave was configured for someone else, so L2 would refuse it anyway.
+
+   A request without the field (an instance booted with no
+   `fingerprint.attester`, or an older build) yields a version-1
+   registration and a warning. Version 1 is accepted by `EnclaveRegistry`
+   only while its `minRegistrationVersion` is 1; once governance raises it to
+   2, an unbound registration reverts `UnsupportedRegistrationVersion(1)` and
+   the deployment must reboot with its attester configured and re-issue the
+   file. Version 2 does **not** change `rm_digest` or the report, so nothing
+   needs re-attesting — but a deployment already registered on chain must be
+   `revoke`d by governance before it can register again
+   (`AlreadyRegistered`).
+
+   Why it exists: version 1 proves the attester certifies the enclave and
+   nothing more. The report and the manifest travel in the clear with every
+   `SyncCommitment`, so any other active attester could sign its own payload
+   over the same `(enclave_pk, rm_digest)` and register the deployment under
+   its own address first. The enclave's signature is the only thing that
+   names who may register it, and `report_data` covers it through
+   `enclave_pk`.
+
    The result is only as good as the inputs: a different vCPU count, CPU
    model, VMM, OVMF build, command line or guest feature set
    (`--guest-features`, the VMSA `SEV_FEATURES`; `0x1` = SNPActive only)

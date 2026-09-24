@@ -267,6 +267,14 @@ pub struct IdentityRequest {
     /// `rm_digest`). Absent in documents written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_manifest: Option<String>,
+    /// `Ed25519(DST ‖ 0x15 ‖ attester_address)` under the enclave key, hex —
+    /// the enclave's consent to the attester it is configured under
+    /// (`fingerprint.attester`). It is what makes the signed registration a
+    /// version-2 payload, which L2 requires once the registry's floor is
+    /// raised. Absent when the deployment is not configured for an attester,
+    /// and in documents written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attester_binding: Option<String>,
 }
 
 /// Why an identity request document was refused.
@@ -278,6 +286,12 @@ pub enum IdentityRequestError {
     /// `runtime_manifest` is present but not hex.
     #[error("identity request runtime_manifest is not hex: {0}")]
     ManifestHex(hex::FromHexError),
+    /// `attester_binding` is present but not hex.
+    #[error("identity request attester_binding is not hex: {0}")]
+    AttesterBindingHex(hex::FromHexError),
+    /// `attester_binding` is present but not a 64-byte Ed25519 signature.
+    #[error("identity request attester_binding is {0} bytes, expected 64")]
+    AttesterBindingLength(usize),
     /// `rm_digest` is not hex, so the manifest cannot be checked against it.
     #[error("identity request rm_digest is not hex: {0}")]
     DigestHex(hex::FromHexError),
@@ -288,8 +302,23 @@ pub enum IdentityRequestError {
 }
 
 impl IdentityRequest {
-    pub fn from_enclave(enclave: &dyn crate::enclave::EnclaveOperations) -> Self {
+    /// Build the document for `enclave`, signing the attester binding when the
+    /// deployment is configured for one.
+    ///
+    /// The signature is taken here rather than by the operator's signer
+    /// because only the enclave holds the key: an address the enclave never
+    /// saw cannot acquire one later.
+    pub fn from_enclave(
+        enclave: &dyn crate::enclave::EnclaveOperations,
+        attester: Option<&bdp_seal_codec::address::AttesterAddress>,
+    ) -> Self {
         let report = enclave.identity_report();
+        let attester_binding = attester.and_then(|a: &bdp_seal_codec::address::AttesterAddress| {
+            enclave
+                .sign_tagged(crate::identity::SigningTag::AttesterBinding, a.as_bytes())
+                .ok()
+                .map(hex::encode)
+        });
         Self {
             platform: match report.platform {
                 TeePlatform::Local => "local".to_string(),
@@ -305,7 +334,22 @@ impl IdentityRequest {
             cert_chain: report.cert_chain.iter().map(hex::encode).collect(),
             platform_tcb: report.platform_tcb.clone(),
             runtime_manifest: Some(hex::encode(enclave.runtime_manifest().canonical_bytes())),
+            attester_binding,
         }
+    }
+
+    /// The 64-byte enclave binding, decoded; `None` when the document carries
+    /// none. A present-but-malformed field is an error, never a silent `None`:
+    /// it would otherwise downgrade the registration to version 1.
+    pub fn attester_binding_bytes(&self) -> Result<Option<[u8; 64]>, IdentityRequestError> {
+        let Some(hexstr) = &self.attester_binding else {
+            return Ok(None);
+        };
+        let bytes = hex::decode(hexstr.trim_start_matches("0x"))
+            .map_err(IdentityRequestError::AttesterBindingHex)?;
+        <[u8; 64]>::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|_| IdentityRequestError::AttesterBindingLength(bytes.len()))
     }
 
     pub fn to_json(&self) -> String {
@@ -376,11 +420,47 @@ mod tests {
                 },
             ],
             runtime_manifest: Some(hex::encode(manifest_bytes())),
+            attester_binding: None,
         }
     }
 
     /// `to_json`/`from_json` round trip every field, including the
     /// repeated `cert_chain` and `platform_tcb` lists.
+    /// The binding field decodes to exactly 64 bytes or errors: a
+    /// present-but-malformed value must never read as "no binding", which
+    /// would silently downgrade the registration to version 1. (That the
+    /// enclave signs it is covered where a real enclave exists, in
+    /// `bdp-tee-boot`.)
+    #[test]
+    fn test_attester_binding_field_decodes_or_errors() {
+        let mut request = sample();
+        assert!(request.attester_binding_bytes().expect("absent").is_none());
+
+        request.attester_binding = Some(hex::encode([0xB1; 64]));
+        assert_eq!(
+            request.attester_binding_bytes().expect("hex"),
+            Some([0xB1; 64])
+        );
+
+        request.attester_binding = Some(format!("0x{}", hex::encode([0xB2; 64])));
+        assert_eq!(
+            request.attester_binding_bytes().expect("0x-prefixed hex"),
+            Some([0xB2; 64])
+        );
+
+        request.attester_binding = Some(hex::encode([1u8; 32]));
+        assert!(matches!(
+            request.attester_binding_bytes(),
+            Err(IdentityRequestError::AttesterBindingLength(32))
+        ));
+
+        request.attester_binding = Some("nothex".to_string());
+        assert!(matches!(
+            request.attester_binding_bytes(),
+            Err(IdentityRequestError::AttesterBindingHex(_))
+        ));
+    }
+
     #[test]
     fn test_identity_request_json_round_trip() {
         let original = sample();

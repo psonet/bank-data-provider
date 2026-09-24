@@ -40,6 +40,8 @@ tracing.workspace = true
 hocon = { version = "0.9", features = ["serde-support"] }
 # A private directory per test run for the boot documents a test writes
 tempfile = "3"
+# Verifying the enclave's attester binding in the boot document.
+ed25519-dalek.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]

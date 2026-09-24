@@ -870,6 +870,7 @@ mod tests {
             platform_tcb: vec![],
             rm_digest: *enclave.rm_digest(),
             attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
+            enclave_attester_sig: None,
         };
         let foreign = attester.sign(RegistrationPayload {
             enclave_public_key: [0x99; 32],

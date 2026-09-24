@@ -21,8 +21,8 @@
 use sha2::{Digest, Sha256};
 
 pub use bdp_seal_codec::domain::{
-    tagged_message, DOMAIN_SEPARATOR, TAG_DEPLOYMENT_REGISTRATION, TAG_IDENTITY, TAG_RA_TLS,
-    TAG_SETTLEMENT, TAG_SYNC_CHANGE, TAG_SYNC_COMMITMENT,
+    tagged_message, DOMAIN_SEPARATOR, TAG_ATTESTER_BINDING, TAG_DEPLOYMENT_REGISTRATION,
+    TAG_IDENTITY, TAG_RA_TLS, TAG_SETTLEMENT, TAG_SYNC_CHANGE, TAG_SYNC_COMMITMENT,
 };
 pub(crate) use bdp_seal_codec::wire::push_len_prefixed;
 

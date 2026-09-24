@@ -1722,6 +1722,27 @@ async fn handle_attester(action: AttesterAction) {
                     measurements.push(bytes);
                 }
             }
+            // The enclave's consent to THIS attester, taken in-TEE at boot.
+            // Without it the registration is version 1, which the L2 registry
+            // refuses once its floor is raised — so say so loudly rather than
+            // writing a file that will be rejected later.
+            let enclave_attester_sig = match request.attester_binding_bytes() {
+                Ok(sig) => sig,
+                Err(e) => {
+                    eprintln!("{identity_request}: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match enclave_attester_sig {
+                Some(_) => eprintln!("  Enclave binding:  present (payload version 2)"),
+                None => eprintln!(
+                    "warning: {identity_request} carries no attester_binding, so this \
+                     registration is version 1. The enclave must run with \
+                     fingerprint.attester set to {} for the L2 registry to accept it once \
+                     minRegistrationVersion is 2.",
+                    attester.address().to_checksum()
+                ),
+            }
             let registration = attester.sign(RegistrationPayload {
                 enclave_public_key: enclave_pk,
                 measurements,
@@ -1729,7 +1750,17 @@ async fn handle_attester(action: AttesterAction) {
                 rm_digest,
                 // Overwritten by `sign` with this key's compressed point.
                 attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
+                enclave_attester_sig,
             });
+            // The binding names an address; if it is not this key's, the
+            // registration cannot be registered, so refuse to write it.
+            if let Err(e) = registration.verify_enclave_binding(&attester.address()) {
+                eprintln!(
+                    "{identity_request}: {e} — the enclave was configured for another \
+                     attester, so this key cannot register it"
+                );
+                std::process::exit(2);
+            }
             if let Err(e) = std::fs::write(&out, registration.to_hex()) {
                 eprintln!("cannot write {out}: {e}");
                 std::process::exit(1);
@@ -2417,6 +2448,9 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         /// length is a rejection with a reason, not a dropped field.
         attester_public_key: Vec<u8>,
         signature: Vec<u8>,
+        /// The enclave's consent to the attester (payload version 2), empty
+        /// when the stream carries the version-1 shape.
+        enclave_attester_sig: Vec<u8>,
     }
     impl DisclosedRegistration {
         fn fields<'a>(
@@ -2431,6 +2465,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 rm_digest,
                 attester_public_key: &self.attester_public_key,
                 signature: &self.signature,
+                enclave_attester_sig: &self.enclave_attester_sig,
             }
         }
     }
@@ -2660,6 +2695,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                     .collect(),
                                 attester_public_key: r.attester_public_key.to_vec(),
                                 signature: r.signature.to_vec(),
+                                enclave_attester_sig: r.enclave_attester_sig.to_vec(),
                             }
                         });
                     runtime_manifest =
