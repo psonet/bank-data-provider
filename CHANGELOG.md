@@ -2,6 +2,20 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v4.0.0 - 2026-09-24
+#### Features
+- (**cli**) assemble and submit fingerprint-service epoch chains to the L2 registry - (2a2a045) - Anton Velichko
+- (**cli**) register, reattest and retire enclave deployments on the L2 enclave registry - (62949bd) - Anton Velichko
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**fingerprint**) consume the signing epoch's self-certifying entry with every seal - (22e6111) - Anton Velichko
+- (**grpc**) expose the epoch entry with each batch seal - (4209d08) - Anton Velichko
+- (**tee**) carry the runtime manifest bytes in the identity request - (787f9d8) - Anton Velichko
+#### Documentation
+- (**rfc-0008**) freeze the first five manifest fields and describe on-chain registration - (2ccf6f2) - Anton Velichko
+#### Tests
+- (**fingerprint**) pin the vendored idl by sha256 - (4e9ed14) - Anton Velichko
+
+- - -
+
 ## v3.0.0 - 2026-09-17
 #### Bug Fixes
 - (**store**) plaid declares the snapshots namespace the eraser scans; the SQL store refuses undeclared namespaces - (7a5061b) - Qooqoot
