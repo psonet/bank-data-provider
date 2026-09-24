@@ -12,6 +12,7 @@
 //! SETTLEMENT      0x12   sig = Ed25519(DST ‖ 0x12 ‖ handle_hash ‖ amount ‖ currency ‖ wwd)
 //! SYNC_COMMITMENT 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
 //! RA_TLS          0x14   report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_pk) ‖ rm_digest)
+//! ATTESTER_BINDING 0x15  sig = Ed25519(DST ‖ 0x15 ‖ attester_address)
 //! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
 //!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
 //!
@@ -29,6 +30,7 @@
 //! rebuilds them from raw wire fields without depending on this crate, and
 //! its tests cross-check against these functions.
 
+use bdp_seal_codec::address::ATTESTER_ADDRESS_LEN;
 use bdp_seal_codec::domain as codec_domain;
 use bdp_seal_codec::wire::push_len_prefixed;
 use sha2::{Digest, Sha256, Sha512};
@@ -69,6 +71,11 @@ pub enum SigningTag {
     /// Binding of an RA-TLS certificate key to an enclave (RFC-0009):
     /// `report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_public_key) ‖ rm_digest)`.
     RaTls = codec_domain::TAG_RA_TLS,
+    /// The enclave's consent to the attester that may register it:
+    /// `Ed25519(DST ‖ 0x15 ‖ attester_address)`. Signed by the **enclave**
+    /// key, so `report_data` covers it transitively and no other attester can
+    /// claim the deployment.
+    AttesterBinding = codec_domain::TAG_ATTESTER_BINDING,
     /// The attester key's certification of an enclave key (design §2.2).
     /// Signed by the SRA's **attester** (secp256k1 wallet) key, not the
     /// enclave key, and over `keccak256` of the tagged message rather than
@@ -194,6 +201,18 @@ pub use bdp_seal_codec::settlement::SettlementFields as SettlementPayload;
 /// and the payload's `context` already binds the attester and the cursor.
 pub fn settlement_signing_message(payload: &SettlementPayload<'_>) -> Vec<u8> {
     payload.signing_message()
+}
+
+/// Message signed under [`SigningTag::AttesterBinding`]:
+/// `DST ‖ 0x15 ‖ attester_address` (20 bytes).
+///
+/// The enclave signs this at boot for the attester it is configured under
+/// (`fingerprint.attester`). L2's `EnclaveRegistry` verifies it against the
+/// enclave key the report binds, which is what stops another attester
+/// registering this deployment under its own address: the signature names one
+/// address and nothing re-signs it.
+pub fn attester_binding_message(attester: &[u8; ATTESTER_ADDRESS_LEN]) -> Vec<u8> {
+    tagged_message(SigningTag::AttesterBinding, attester)
 }
 
 /// Message signed under [`SigningTag::SyncCommitment`]:

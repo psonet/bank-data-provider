@@ -568,6 +568,12 @@ where
                                     .to_vec()
                                     .into(),
                                 signature: reg.signature.into(),
+                                enclave_attester_sig: reg
+                                    .payload
+                                    .enclave_attester_sig
+                                    .map(|s| s.to_vec())
+                                    .unwrap_or_default()
+                                    .into(),
                                 _unknown_fields: Default::default(),
                             }
                         }),

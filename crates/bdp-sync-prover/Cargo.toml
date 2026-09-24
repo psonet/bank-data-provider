@@ -5,6 +5,10 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+# Ed25519 verification of the enclave's consent to its attester (registration
+# payload version 2). The enclave's own signing lives behind the
+# `EnclaveOperations` trait; this is the verifier half.
+ed25519-dalek.workspace = true
 # Workspace crates — domain types, commitment tree, and metrics
 bdp-integration.workspace = true
 bdp-metrics.workspace = true
