@@ -222,6 +222,14 @@ enum TypedDetail {
     RateNotFound,
 }
 
+/// An ISO 4217 numeric code as it arrives from protobuf (`i32`) narrowed to the
+/// `u16` the domain uses. Codes run 0..=999, so anything outside u16 is a
+/// malformed message rather than a currency — drop the detail instead of
+/// truncating it into a different currency's code.
+fn iso_numeric(code: i32) -> Option<u16> {
+    u16::try_from(code).ok()
+}
+
 /// Decode the `google.protobuf.Any` in the status trailer, if it holds one
 /// of the contract's three details. Anything else — no trailer, an unknown
 /// detail, bytes that do not parse — is `None`, and the caller falls back to
@@ -237,14 +245,12 @@ fn typed_detail(status: &volo_grpc::Status) -> Option<TypedDetail> {
     match any.type_url.rsplit('.').next()? {
         "UnknownCurrencyError" => UnknownCurrencyError::decode(value)
             .ok()
-            .map(|e| TypedDetail::UnknownCurrency(e.currency_code.inner() as u16)),
+            .and_then(|e| iso_numeric(e.currency_code.inner()))
+            .map(TypedDetail::UnknownCurrency),
         "UnsupportedSettlementCurrencyError" => UnsupportedSettlementCurrencyError::decode(value)
             .ok()
-            .map(|e| {
-                TypedDetail::UnsupportedSettlementCurrency(
-                    e.provided_settlement_currency.inner() as u16
-                )
-            }),
+            .and_then(|e| iso_numeric(e.provided_settlement_currency.inner()))
+            .map(TypedDetail::UnsupportedSettlementCurrency),
         "ExchangeRateNotFoundError" => ExchangeRateNotFoundError::decode(value)
             .ok()
             .map(|_| TypedDetail::RateNotFound),

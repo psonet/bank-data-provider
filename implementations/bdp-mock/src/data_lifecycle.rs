@@ -27,8 +27,8 @@ pub async fn generate_initial_data(
     config: &DataGenerationConfig,
 ) -> anyhow::Result<()> {
     let now = Utc::now();
-    let start = now - Duration::days(config.initial_history_days as i64);
-    let end = now + Duration::days(config.initial_future_days as i64);
+    let start = now - Duration::days(i64::from(config.initial_history_days));
+    let end = now + Duration::days(i64::from(config.initial_future_days));
 
     let accounts = generator::generate_accounts(consent_id, config);
     data_store.store_accounts(consent_id, &accounts).await?;
@@ -161,9 +161,9 @@ pub async fn settle_pending_for_all(
 
                 // Per-transaction deterministic settlement decision
                 let mut rng = generator::seeded_rng(&format!("settle:{}", tx.id));
-                let settlement_days = rng
-                    .random_range(config.min_settlement_days..=config.max_settlement_days)
-                    as i64;
+                let settlement_days = i64::from(
+                    rng.random_range(config.min_settlement_days..=config.max_settlement_days),
+                );
                 let expected_settlement = init_date + Duration::days(settlement_days);
 
                 if expected_settlement <= now {

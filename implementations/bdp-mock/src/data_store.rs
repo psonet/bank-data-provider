@@ -149,7 +149,7 @@ impl MockBankDataStore {
         .bind(consent_id)
         .fetch_optional(self.pool.as_ref())
         .await?;
-        Ok(row.map_or(false, |r| r.0))
+        Ok(row.is_some_and(|r| r.0))
     }
 
     /// Revoke a consent and delete all linked data (cascades via FK).

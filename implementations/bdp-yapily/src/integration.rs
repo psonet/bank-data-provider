@@ -137,7 +137,6 @@ impl YapilyIntegration {
     /// URL, mutability config, unsupported-account-type denylist, metrics
     /// collector, bank identifier scheme, and the sandbox-only IBAN checksum
     /// fixup gate.
-    #[expect(clippy::too_many_arguments)]
     pub fn new(
         client: Arc<YapilyClient>,
         callback_url: String,
@@ -187,7 +186,8 @@ impl YapilyIntegration {
                     if tx.status == client::TransactionStatus::Booked && tx.is_mutable {
                         if let Some(booking_dt) = tx.booking_date_time {
                             let age = reference_date.signed_duration_since(booking_dt);
-                            let cutoff = chrono::Duration::days(config.immutable_after_days as i64);
+                            let cutoff =
+                                chrono::Duration::days(i64::from(config.immutable_after_days));
                             if age > cutoff {
                                 debug!(
                                     tx_id = %tx.id,
@@ -451,9 +451,8 @@ impl ConsentIntegration for YapilyIntegration {
             "Yapily hosted consent initialized",
         );
 
-        let authorization_url_expires_at = hosted_result
-            .authorisation_expires_at
-            .map(|dt| chrono::DateTime::<chrono::Utc>::from(dt));
+        // Already a DateTime<Utc>; converting it to itself is a no-op.
+        let authorization_url_expires_at = hosted_result.authorisation_expires_at;
 
         // Determine consent features based on country_code.
         // Only UK OBIE consents (country_code == "GB") support lightweight extension.
@@ -534,16 +533,15 @@ impl ConsentIntegration for YapilyIntegration {
             None => {
                 // Try to resolve consent ID from the hosted endpoint
                 if let Some(ref request_id) = provider_data.yapily_consent_request_id {
-                    match self.resolve_consent_id(request_id).await {
-                        Some(id) => id,
-                        None => {
-                            info!(
-                                consent_request_id = %request_id,
-                                "No Yapily consent ID resolved from hosted endpoint; \
-                                 skipping provider-side revoke"
-                            );
-                            return Ok(());
-                        }
+                    if let Some(id) = self.resolve_consent_id(request_id).await {
+                        id
+                    } else {
+                        info!(
+                            consent_request_id = %request_id,
+                            "No Yapily consent ID resolved from hosted endpoint; \
+                             skipping provider-side revoke"
+                        );
+                        return Ok(());
                     }
                 } else {
                     info!(
@@ -713,18 +711,15 @@ impl ConsentIntegration for YapilyIntegration {
         _institution_id: &str,
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
-        let consent_token = match &provider_data.consent_token {
-            Some(t) => t,
-            // Unreachable during sync (the orchestrator resolves the token
-            // first), but Ok(None) here would surface as a confusing
-            // missing-identifier error downstream.
-            None => {
-                return Err(DomainError::ProviderError {
-                    message: format!(
-                        "Cannot resolve bank identifier for account {account_id} without a consent token",
-                    ),
-                });
-            }
+        // Unreachable during sync (the orchestrator resolves the token first),
+        // but Ok(None) here would surface as a confusing missing-identifier
+        // error downstream.
+        let Some(consent_token) = &provider_data.consent_token else {
+            return Err(DomainError::ProviderError {
+                message: format!(
+                    "Cannot resolve bank identifier for account {account_id} without a consent token",
+                ),
+            });
         };
 
         let account = self
@@ -787,7 +782,7 @@ impl TransactionIntegration for YapilyIntegration {
         let bank_identifier = options
             .bank_identifier
             .as_ref()
-            .map(|bi| bi.to_wire_string())
+            .map(bdp_core::integration::bank_identifier::BankIdentifier::to_wire_string)
             .unwrap_or_default();
 
         let (batch_info, end_timestamp) = (options.batch_info, options.end_timestamp);
@@ -841,7 +836,7 @@ impl TransactionIntegration for YapilyIntegration {
                     from: Some(start_date),
                     before: Some(end_timestamp),
                     limit: Some(PAGE_LIMIT),
-                    offset: Some(offset as i32),
+                    offset: Some(i32::try_from(offset).unwrap_or(i32::MAX)),
                 },
             )
             .await;
@@ -936,7 +931,7 @@ impl TransactionIntegration for YapilyIntegration {
             }
         })?;
 
-        let returned_count = result.transactions.len() as u32;
+        let returned_count = u32::try_from(result.transactions.len()).unwrap_or(u32::MAX);
         let next_offset = offset + returned_count;
         let has_more = result.has_more;
 

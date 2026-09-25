@@ -1,3 +1,8 @@
+// Server entry point. `panic` at a startup boundary is the policy's own
+// exception: a process that cannot read its own config or CA bundle should
+// refuse to start rather than serve with a half-built configuration.
+#![allow(clippy::panic)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,7 +108,7 @@ async fn run_server<S>(
 
     let consent_service = Arc::new(
         ConsentServiceOrchestrator::new(
-            integration.clone(),
+            Arc::clone(&integration),
             Arc::clone(&stores.consent_store),
             config.consent.max_confirmation_age_secs,
             Arc::clone(&metrics),
@@ -126,7 +131,7 @@ async fn run_server<S>(
 
     // Composable pipeline: raw → changes → proved changes → prover
     let tracked_integration = Arc::new(TransactionSyncAdapter::new(
-        integration.clone(),
+        Arc::clone(&integration),
         Arc::clone(&stores.snapshot_store),
         Arc::clone(&metrics),
     ));
@@ -176,14 +181,14 @@ async fn run_server<S>(
     )
     .await;
     let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
-        consent_service.clone(),
+        Arc::clone(&consent_service),
         prover,
         metrics,
     ));
 
     let account_service = Arc::new(AccountServiceOrchestrator::new(
-        consent_service.clone(),
-        integration.clone(),
+        Arc::clone(&consent_service),
+        Arc::clone(&integration),
     ));
 
     // GRPC API

@@ -1,5 +1,19 @@
 //! Mock bank data provider for development and integration testing.
 //!
+//! Lint note: the workspace rule ("library code must return Result") is
+//! about code a real deployment depends on. This crate fabricates data for
+//! development and for the integration suites, and a generator that hid a
+//! broken invariant behind a Result would produce plausible-looking wrong
+//! fixtures instead of stopping.
+#![allow(
+    clippy::unwrap_used,
+    clippy::cast_possible_wrap,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::type_complexity
+)]
+//!
 //! Data generation and integration (serving) are segregated:
 //! - Generation is triggered on consent authorization and by background jobs
 //! - Integration only reads from the PostgreSQL data store
@@ -498,9 +512,9 @@ impl AccountIntegration for MockIntegration {
                 message: format!("Failed to resolve consent_id: {}", e),
             })?
             .ok_or_else(|| DomainError::Internal {
-                message: format!(
+                message:
                     "No consent found for token: consent not yet authorized or data not generated"
-                ),
+                        .to_string(),
             })?;
 
         let accounts = self

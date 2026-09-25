@@ -114,7 +114,7 @@ fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> Call
                         &consent_id,
                         &installation_id,
                         success,
-                        bank_error.map(ConsentErrorCode::as_redirect_str).as_deref(),
+                        bank_error.map(ConsentErrorCode::as_redirect_str),
                     ) {
                         Ok(url) => CallbackOutcome::Redirect { url },
                         Err(e) => CallbackOutcome::Error {

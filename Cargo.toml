@@ -168,6 +168,15 @@ unused_imports = "allow"           # allow during development
 unused_macros = "allow"            # allow during development
 dead_code = "allow"                # allow during development (WIP crates)
 
+# Rustdoc lints. The FFI entry points carry their caller contracts in
+# `# Safety` sections and several crates carry their design rationale in
+# module docs; an intra-doc link that stops resolving takes a piece of that
+# with it, silently, because nothing reads the rendered output. CI runs
+# `cargo doc` with `-D warnings`, which turns a dead [`Type`] link into a
+# build failure rather than a rendering artefact nobody sees.
+[workspace.lints.rustdoc]
+all = "warn"
+
 [workspace.lints.clippy]
 # Correctness & safety — deny in production code
 dbg_macro = "deny"

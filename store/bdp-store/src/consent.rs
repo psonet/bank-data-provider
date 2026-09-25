@@ -85,14 +85,17 @@ where
     async fn save(&self, record: ConsentRecord<D>) -> Result<(), DomainError> {
         let key = record.consent_id.as_bytes();
         let value = serialize_consent(&record)?;
-        self.records.put(key, &value).await.map_err(kv_to_domain)?;
+        self.records
+            .put(key, &value)
+            .await
+            .map_err(|e| kv_to_domain(&e))?;
 
         if record.status() == ConsentRecordStatus::AwaitingAuthorization {
             let idx_key = Self::pending_key(&record.installation_id, &record.institution_id);
             self.pending_index
                 .put(&idx_key, record.consent_id.as_bytes())
                 .await
-                .map_err(kv_to_domain)?;
+                .map_err(|e| kv_to_domain(&e))?;
         }
 
         Ok(())
@@ -103,7 +106,7 @@ where
             .records
             .get(consent_id.as_bytes())
             .await
-            .map_err(kv_to_domain)?
+            .map_err(|e| kv_to_domain(&e))?
         {
             Some(bytes) => Ok(Some(deserialize_consent(&bytes)?)),
             None => Ok(None),
@@ -120,36 +123,33 @@ where
             .pending_index
             .get(&idx_key)
             .await
-            .map_err(kv_to_domain)?
+            .map_err(|e| kv_to_domain(&e))?
         {
             Some(consent_id_bytes) => {
-                match self
+                if let Some(bytes) = self
                     .records
                     .get(&consent_id_bytes)
                     .await
-                    .map_err(kv_to_domain)?
+                    .map_err(|e| kv_to_domain(&e))?
                 {
-                    Some(bytes) => {
-                        let record = deserialize_consent(&bytes)?;
-                        if record.status() == ConsentRecordStatus::AwaitingAuthorization {
-                            Ok(Some(record))
-                        } else {
-                            // Stale index entry — clean up.
-                            self.pending_index
-                                .delete(&idx_key)
-                                .await
-                                .map_err(kv_to_domain)?;
-                            Ok(None)
-                        }
-                    }
-                    None => {
-                        // Orphaned index entry — clean up.
+                    let record = deserialize_consent(&bytes)?;
+                    if record.status() == ConsentRecordStatus::AwaitingAuthorization {
+                        Ok(Some(record))
+                    } else {
+                        // Stale index entry — clean up.
                         self.pending_index
                             .delete(&idx_key)
                             .await
-                            .map_err(kv_to_domain)?;
+                            .map_err(|e| kv_to_domain(&e))?;
                         Ok(None)
                     }
+                } else {
+                    // Orphaned index entry — clean up.
+                    self.pending_index
+                        .delete(&idx_key)
+                        .await
+                        .map_err(|e| kv_to_domain(&e))?;
+                    Ok(None)
                 }
             }
             None => Ok(None),
@@ -161,7 +161,7 @@ where
             .records
             .get(record.consent_id.as_bytes())
             .await
-            .map_err(kv_to_domain)?
+            .map_err(|e| kv_to_domain(&e))?
             .ok_or_else(|| DomainError::ConsentNotFound {
                 consent_id: record.consent_id.clone(),
             })?;
@@ -171,7 +171,7 @@ where
         self.records
             .put(record.consent_id.as_bytes(), &value)
             .await
-            .map_err(kv_to_domain)?;
+            .map_err(|e| kv_to_domain(&e))?;
 
         let idx_key = Self::pending_key(&record.installation_id, &record.institution_id);
         if old_record.status() == ConsentRecordStatus::AwaitingAuthorization
@@ -180,14 +180,14 @@ where
             self.pending_index
                 .delete(&idx_key)
                 .await
-                .map_err(kv_to_domain)?;
+                .map_err(|e| kv_to_domain(&e))?;
         } else if old_record.status() != ConsentRecordStatus::AwaitingAuthorization
             && record.status() == ConsentRecordStatus::AwaitingAuthorization
         {
             self.pending_index
                 .put(&idx_key, record.consent_id.as_bytes())
                 .await
-                .map_err(kv_to_domain)?;
+                .map_err(|e| kv_to_domain(&e))?;
         }
 
         Ok(())
@@ -200,7 +200,7 @@ where
             .records
             .get(consent_id.as_bytes())
             .await
-            .map_err(kv_to_domain)?
+            .map_err(|e| kv_to_domain(&e))?
         {
             let record = deserialize_consent::<D>(&bytes)?;
             let idx_key = Self::pending_key(&record.installation_id, &record.institution_id);
@@ -208,23 +208,27 @@ where
                 .pending_index
                 .get(&idx_key)
                 .await
-                .map_err(kv_to_domain)?
+                .map_err(|e| kv_to_domain(&e))?
                 .is_some_and(|v| v == consent_id.as_bytes());
             if points_here {
                 self.pending_index
                     .delete(&idx_key)
                     .await
-                    .map_err(kv_to_domain)?;
+                    .map_err(|e| kv_to_domain(&e))?;
             }
         }
         self.records
             .delete(consent_id.as_bytes())
             .await
-            .map_err(kv_to_domain)
+            .map_err(|e| kv_to_domain(&e))
     }
 
     async fn list_all(&self) -> Result<Vec<ConsentRecord<D>>, DomainError> {
-        let all = self.records.list_all().await.map_err(kv_to_domain)?;
+        let all = self
+            .records
+            .list_all()
+            .await
+            .map_err(|e| kv_to_domain(&e))?;
         all.iter()
             .map(|(_, value)| deserialize_consent::<D>(value))
             .collect()
@@ -234,7 +238,11 @@ where
     where
         F: Fn(&ConsentRecord<D>) -> bool + Send + Sync,
     {
-        let all = self.records.list_all().await.map_err(kv_to_domain)?;
+        let all = self
+            .records
+            .list_all()
+            .await
+            .map_err(|e| kv_to_domain(&e))?;
         for (_key, value) in all {
             let record = deserialize_consent::<D>(&value)?;
             if predicate(&record) {
@@ -252,7 +260,7 @@ where
         self.provider_ref_index
             .put(provider_ref.as_bytes(), consent_id.as_bytes())
             .await
-            .map_err(kv_to_domain)
+            .map_err(|e| kv_to_domain(&e))
     }
 
     async fn get_by_provider_ref(
@@ -263,7 +271,7 @@ where
             .provider_ref_index
             .get(provider_ref.as_bytes())
             .await
-            .map_err(kv_to_domain)?
+            .map_err(|e| kv_to_domain(&e))?
         {
             Some(consent_id_bytes) => {
                 let consent_id =
@@ -280,7 +288,7 @@ where
         self.provider_ref_index
             .delete(provider_ref.as_bytes())
             .await
-            .map_err(kv_to_domain)
+            .map_err(|e| kv_to_domain(&e))
     }
 }
 

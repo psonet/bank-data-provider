@@ -58,10 +58,10 @@ where
             .into_iter()
             .map(|a| ProtoAccount {
                 id: a.id.into(),
-                name: a.name.map(|s| s.into()),
-                official_name: a.official_name.map(|s| s.into()),
-                mask: a.mask.map(|s| s.into()),
-                urn: a.urn.map(|s| s.into()),
+                name: a.name.map(std::convert::Into::into),
+                official_name: a.official_name.map(std::convert::Into::into),
+                mask: a.mask.map(std::convert::Into::into),
+                urn: a.urn.map(std::convert::Into::into),
                 _unknown_fields: Default::default(),
             })
             .collect();

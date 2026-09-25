@@ -602,13 +602,11 @@ fn update_runtime_metrics_impl(metrics: &Metrics) {
             metrics
                 .process_resident_memory_bytes
                 .set(stat.rss as i64 * page_size);
-            #[allow(clippy::cast_possible_wrap)]
-            metrics.process_num_threads.set(stat.num_threads as i64);
+            metrics.process_num_threads.set(stat.num_threads);
 
             // CPU time (user + system) in clock ticks → seconds
             let ticks_per_sec = procfs::ticks_per_second().unwrap_or(100) as u64;
-            #[allow(clippy::cast_sign_loss)]
-            let cpu_secs = (stat.utime + stat.stime) as u64 / ticks_per_sec;
+            let cpu_secs = (stat.utime + stat.stime) / ticks_per_sec;
             let current_cpu = metrics.process_cpu_seconds_total.get();
             if cpu_secs > current_cpu {
                 metrics

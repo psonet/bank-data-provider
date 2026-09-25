@@ -479,25 +479,22 @@ where
                 .load(consent_id, account_id, &commitment_info.incoming_cursor)
                 .await?;
 
-            let tree: T = match prev_state {
-                Some(state) => {
-                    info!(
-                        consent_id,
-                        account_id,
-                        cursor = %commitment_info.incoming_cursor,
-                        "Loaded previous commitment state",
-                    );
-                    T::from_state(state).map_err(|e| DomainError::Internal {
-                        message: e.to_string(),
-                    })?
-                }
-                None => {
-                    info!(
-                        consent_id,
-                        account_id, "No previous commitment state — starting fresh",
-                    );
-                    T::new()
-                }
+            let tree: T = if let Some(state) = prev_state {
+                info!(
+                    consent_id,
+                    account_id,
+                    cursor = %commitment_info.incoming_cursor,
+                    "Loaded previous commitment state",
+                );
+                T::from_state(state).map_err(|e| DomainError::Internal {
+                    message: e.to_string(),
+                })?
+            } else {
+                info!(
+                    consent_id,
+                    account_id, "No previous commitment state — starting fresh",
+                );
+                T::new()
             };
 
             commitment_info.prev_commitment_root = Some(tree.root());

@@ -6,7 +6,10 @@ license.workspace = true
 
 [features]
 default = ["serde"]
-serde = ["dep:serde", "chrono/serde"]
+# `url/serde` is what makes `Consent::redirect_url: Url` serializable. The
+# workspace pins url with `features = ["serde"]`, so this is already on in
+# practice; declaring it means the crate feature stops depending on that.
+serde = ["dep:serde", "chrono/serde", "url/serde"]
 
 [dependencies]
 # Cryptography — finite fields and hashing

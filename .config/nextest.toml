@@ -1,0 +1,41 @@
+# nextest profiles. `cargo nextest run` picks `default`; CI passes
+# `--profile ci`.
+#
+# The reason this file exists: the testcontainers-backed suites start real
+# Postgres containers, and nextest's default scheduler counts every test as
+# one slot regardless of what it spawns. On a 14 GB hosted runner that
+# oversubscribes the box and turns a slow test into a flaky one.
+# `threads-required` below is the capacity model that fixes it.
+
+[profile.default]
+# A container that never becomes ready otherwise burns the whole job's wall
+# clock. Kill the test instead and let the run report it.
+slow-timeout = { period = "5m", terminate-after = 1 }
+
+[profile.ci]
+# Report every failure in one run rather than stopping at the first — this
+# replaces the --no-fail-fast that the cargo test steps passed explicitly.
+fail-fast = false
+# Two retries turns a slow container start into a pass. The flaky reporter
+# (.github/scripts/warn_flaky.py) makes sure a test that only passes on retry
+# still shows up in the run summary instead of hiding behind the retry.
+retries = 2
+test-threads = "num-cpus"
+
+[profile.ci.junit]
+path = "junit.xml"
+
+# The testcontainers suites each bring up a Postgres. Count one as four
+# tests' worth of load so a hosted runner does not start eight at once.
+[[profile.ci.overrides]]
+filter = "package(bdp-kv-store-sql) | package(bdp-mock)"
+threads-required = 4
+# Schedule them last so the fast unit suites report early instead of queueing
+# behind a container pull.
+priority = -100
+slow-timeout = { period = "10m", terminate-after = 1 }
+
+[[profile.default.overrides]]
+filter = "package(bdp-kv-store-sql) | package(bdp-mock)"
+threads-required = 4
+slow-timeout = { period = "10m", terminate-after = 1 }

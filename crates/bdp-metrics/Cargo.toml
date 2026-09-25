@@ -24,3 +24,8 @@ tokio = { workspace = true, features = ["full"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 procfs = { version = "0.13" }
 
+
+# The one member that was outside the workspace lint policy; without this the
+# `-D warnings` gate and the rustdoc lints do not reach its 1.4k lines.
+[lints]
+workspace = true

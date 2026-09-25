@@ -111,7 +111,7 @@ fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> Call
                         &consent_id,
                         &installation_id,
                         success,
-                        link_error.map(ConsentErrorCode::as_redirect_str).as_deref(),
+                        link_error.map(ConsentErrorCode::as_redirect_str),
                     ) {
                         Ok(url) => CallbackOutcome::Redirect { url },
                         Err(e) => CallbackOutcome::Error {
@@ -307,7 +307,10 @@ where
             .item
             .consent_expiration_time
             .unwrap_or_else(|| {
-                Utc::now() + chrono::Duration::days(self.default_consent_expiration_days as i64)
+                // Config-derived; saturate rather than wrap so an absurd value
+                // means "far future" instead of "already expired".
+                let days = i64::try_from(self.default_consent_expiration_days).unwrap_or(i64::MAX);
+                Utc::now() + chrono::Duration::days(days)
             });
 
         // 4. Mark as Authorized and record reconfirmation timestamp.

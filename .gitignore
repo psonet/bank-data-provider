@@ -2,6 +2,13 @@
 .idea
 .DS_Store
 .config
+# ...except the two tool configs that must live there: nextest only reads
+# .config/nextest.toml relative to the workspace root, and zepter's config is
+# kept beside it so both are found without a CLI flag.
+!.config/
+.config/*
+!.config/nextest.toml
+!.config/zepter.yaml
 .store
 .work
 .serena

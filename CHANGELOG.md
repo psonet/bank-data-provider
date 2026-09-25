@@ -2,6 +2,22 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v5.0.1 - 2026-09-25
+#### Bug Fixes
+- (**ci**) print repo-relative paths in the coverage table - (0e34ef9) - Anton Velichko
+- (**ci**) keep running doctests under nextest - (6415437) - Anton Velichko
+- (**integration**) close the f64 saturation gap the cast lints found - (43c1d87) - Anton Velichko
+- (**metrics**) drop two casts that are no-ops on the only platform they build for - (4fee76d) - Anton Velichko
+- clear the enforced clippy tier - (d7ebc94) - Anton Velichko
+#### Continuous Integration
+- (**coverage**) render the report instead of dumping it - (bcd96c2) - Anton Velichko
+- (**typos**) ground the allow-list in a clean local run - (c507570) - Anton Velichko
+- (**zepter**) scope the check and close what it found - (c7b8aa1) - Anton Velichko
+- fix the new gates against their first run - (43956b2) - Anton Velichko
+- enforce clippy, move to nextest, add supply-chain and spelling gates - (876861a) - Anton Velichko
+
+- - -
+
 ## v5.0.0 - 2026-09-24
 #### Features
 - <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**tee**) the enclave names the attester that may register it - (b72d9d5) - Anton Velichko

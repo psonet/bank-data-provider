@@ -206,15 +206,13 @@ impl SyncCommitment for BlsTree {
         value: Option<&BlsFr>,
         proof: &CommitmentProof,
     ) -> bool {
-        let vp = match BlsProof::read(std::io::Cursor::new(&proof.proof_data)) {
-            Ok(p) => p,
-            Err(_) => return false,
+        let Ok(vp) = BlsProof::read(std::io::Cursor::new(&proof.proof_data)) else {
+            return false;
         };
-        let root_commitment = match <BlsVC as VectorCommitment<BlsFr>>::Commitment::deserialize_from(
+        let Ok(root_commitment) = <BlsVC as VectorCommitment<BlsFr>>::Commitment::deserialize_from(
             std::io::Cursor::new(&root[..]),
-        ) {
-            Ok(c) => c,
-            Err(_) => return false,
+        ) else {
+            return false;
         };
         // `Some(0)` and `None` both mean "absent".
         let value = value.copied().filter(|v| !v.is_zero());
