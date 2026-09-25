@@ -301,28 +301,28 @@ impl KvStore for SqlNamespace {
     async fn list_keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, KvError> {
         // A range scan on the primary key: `key >= prefix AND key < upper`.
         let live = live_row(&self.table_name);
-        let rows = match bdp_kv_store::prefix_upper_bound(prefix) {
-            Some(upper) => {
-                let sql = format!(
-                    "SELECT key FROM {t} WHERE key >= $1 AND key < $2 AND {live} ORDER BY key",
-                    t = self.table_name
-                );
-                sqlx::query_scalar::<_, Vec<u8>>(&sql)
-                    .bind(prefix)
-                    .bind(upper)
-                    .fetch_all(self.pool.as_ref())
-                    .await
-            }
-            None => {
-                let sql = format!(
-                    "SELECT key FROM {t} WHERE key >= $1 AND {live} ORDER BY key",
-                    t = self.table_name
-                );
-                sqlx::query_scalar::<_, Vec<u8>>(&sql)
-                    .bind(prefix)
-                    .fetch_all(self.pool.as_ref())
-                    .await
-            }
+        // Two shapes of the same scan: with an upper bound when the prefix has
+        // one, open-ended when it is all 0xFF. `if let` reads as the special
+        // case it is; a `match` here suggests more arms than exist.
+        let rows = if let Some(upper) = bdp_kv_store::prefix_upper_bound(prefix) {
+            let sql = format!(
+                "SELECT key FROM {t} WHERE key >= $1 AND key < $2 AND {live} ORDER BY key",
+                t = self.table_name
+            );
+            sqlx::query_scalar::<_, Vec<u8>>(&sql)
+                .bind(prefix)
+                .bind(upper)
+                .fetch_all(self.pool.as_ref())
+                .await
+        } else {
+            let sql = format!(
+                "SELECT key FROM {t} WHERE key >= $1 AND {live} ORDER BY key",
+                t = self.table_name
+            );
+            sqlx::query_scalar::<_, Vec<u8>>(&sql)
+                .bind(prefix)
+                .fetch_all(self.pool.as_ref())
+                .await
         }
         .map_err(|e| {
             error!("list_keys_with_prefix failed on {}: {}", self.table_name, e);

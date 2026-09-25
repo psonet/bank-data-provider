@@ -1,3 +1,8 @@
+// Server entry point. `panic` at a startup boundary is the policy's own
+// exception: a process that cannot read its own config or CA bundle should
+// refuse to start rather than serve with a half-built configuration.
+#![allow(clippy::panic)]
+
 //! Plaid bank-data-provider gRPC + HTTP server binary.
 //!
 //! Wires the Plaid Path B pipeline: PlaidDateRangeFilter wraps PlaidClient

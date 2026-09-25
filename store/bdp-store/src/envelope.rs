@@ -197,10 +197,17 @@ impl From<EnvelopeError> for KvError {
 // ── seal / open ──────────────────────────────────────────────────────────
 
 fn aad(namespace: &[u8], key: &[u8], purpose: &[u8]) -> Vec<u8> {
+    // The wire format carries each length as a u32. A namespace or key beyond
+    // 4 GiB cannot be encoded, and silently truncating the prefix would change
+    // what the AAD binds — so saturate to a length that can never match a real
+    // input, which fails the AEAD check rather than authenticating the wrong
+    // bytes.
+    let len_prefix = |n: usize| u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes();
+
     let mut out = Vec::with_capacity(4 + namespace.len() + 4 + key.len() + purpose.len() + 1);
-    out.extend_from_slice(&(namespace.len() as u32).to_le_bytes());
+    out.extend_from_slice(&len_prefix(namespace.len()));
     out.extend_from_slice(namespace);
-    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(&len_prefix(key.len()));
     out.extend_from_slice(key);
     out.extend_from_slice(purpose);
     out.push(VERSION);
@@ -578,11 +585,17 @@ impl EnvelopeKeyring {
     }
 
     fn epochs(&self) -> std::sync::RwLockReadGuard<'_, Epochs> {
-        self.0.epochs.read().unwrap_or_else(|e| e.into_inner())
+        self.0
+            .epochs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn epochs_mut(&self) -> std::sync::RwLockWriteGuard<'_, Epochs> {
-        self.0.epochs.write().unwrap_or_else(|e| e.into_inner())
+        self.0
+            .epochs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn epoch_for_day(&self, day: u32) -> Option<StoreKek> {

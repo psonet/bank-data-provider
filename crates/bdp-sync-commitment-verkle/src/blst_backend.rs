@@ -110,12 +110,14 @@ fn g1_zero() -> blst_p1 {
     // The default blst_p1 is NOT the identity. Use the generator and subtract.
     // Actually, blst_p1_affine::default is all zeros, which when converted
     // represents the point at infinity. Let's just set it explicitly.
-    let mut p = blst_p1::default();
-    // Zero out the point. blst_p1 with z=0 is the point at infinity.
-    p.x = blst::blst_fp::default();
-    p.y = blst::blst_fp::default();
-    p.z = blst::blst_fp::default();
-    p
+    // blst_p1 with z = 0 is the point at infinity; spell out all three
+    // coordinates in one initializer so the value is never briefly something
+    // else.
+    blst_p1 {
+        x: blst::blst_fp::default(),
+        y: blst::blst_fp::default(),
+        z: blst::blst_fp::default(),
+    }
 }
 
 fn g1_is_zero(p: &blst_p1) -> bool {
@@ -125,7 +127,7 @@ fn g1_is_zero(p: &blst_p1) -> bool {
 // Thread-local scratch buffer for Pippenger MSM.
 // Sized for up to 256 points (the maximum per node commitment).
 std::thread_local! {
-    static MSM_SCRATCH: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+    static MSM_SCRATCH: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Multi-scalar multiplication using blst's Pippenger implementation.
@@ -293,7 +295,7 @@ impl BlstTranscript {
     }
 
     fn append_g1(&mut self, p: &blst_p1_affine) {
-        self.hasher.update(&g1_affine_to_bytes(p));
+        self.hasher.update(g1_affine_to_bytes(p));
     }
 
     fn append_scalar(&mut self, s: &Fr) {
@@ -306,7 +308,7 @@ impl BlstTranscript {
     fn challenge_scalar(&mut self) -> Fr {
         let hash = self.hasher.clone().finalize();
         self.hasher.update(b"challenge");
-        self.hasher.update(&hash);
+        self.hasher.update(hash);
         Fr::from_le_bytes_mod_order(&hash)
     }
 }
@@ -389,7 +391,7 @@ impl Serializable for BlstCommitment {
 impl IntoScalarField<Fr> for BlstCommitment {
     fn as_scalar_field(&self) -> Fr {
         let bytes = g1_affine_to_bytes(&g1_to_affine(&self.0));
-        Fr::from_le_bytes_mod_order(&Sha256::digest(&bytes))
+        Fr::from_le_bytes_mod_order(&Sha256::digest(bytes))
     }
 }
 

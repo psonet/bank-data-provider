@@ -125,7 +125,7 @@ impl<S: KvStore> Heartbeat<S> {
             .store
             .put_if_version(&self.key(), self.expected, &value)
             .await
-            .map_err(kv_to_domain)?;
+            .map_err(|e| kv_to_domain(&e))?;
         match outcome {
             CasOutcome::Stored { version } => {
                 self.expected = Some(version);

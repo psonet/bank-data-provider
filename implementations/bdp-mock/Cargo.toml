@@ -6,6 +6,10 @@ license.workspace = true
 
 [features]
 # Enable blst-accelerated BLS12-381 backend for Verkle tree commitments.
+# Matches the other three providers. `mock-server` already reads
+# `cfg!(feature = "devmode")`; without this declaration that read was
+# always false and the flag could not be turned on.
+devmode = []
 blst = ["bdp-sync-commitment-verkle/blst"]
 # PostgreSQL integration tests (testcontainers; needs Docker):
 # `cargo test -p bdp-mock --features test-integration`.

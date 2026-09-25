@@ -49,7 +49,7 @@ impl BatchInfo for YapilyBatchInfo {
                 };
                 (start, cursor.sequence)
             }
-            After::StartDate(ref start_date) => (start_date.clone(), 0),
+            After::StartDate(start_date) => (start_date, 0),
         };
 
         Ok(Self {

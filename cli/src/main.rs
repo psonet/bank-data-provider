@@ -3108,32 +3108,31 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         };
 
         // Commitment signature over the session-level facts.
-        match (&rm_digest, &commitment_signature, sync_timestamp_secs) {
-            (Some(rm), Some(cs), Some(ts)) => {
-                let fields = CommitmentFields {
-                    prev_commitment_root: &prev_commitment_root,
-                    commitment_root: &commitment_root,
-                    next_cursor: &next_cursor,
-                    transaction_count: commitment_tx_count,
-                    sync_timestamp_secs: ts,
-                    rm_digest: rm,
-                    sequence: commitment_sequence,
-                };
-                match verify_commitment_signature(&consent_id, &account_id, &fields, cs, &pk) {
-                    Ok(()) => eprintln!(
-                        "  Commitment sig: roots + cursor + count + time + manifest verified \u{2713}"
-                    ),
-                    Err(e) => {
-                        eprintln!("  Commitment sig: FAILED \u{2717} ({e})");
-                        source_policy_failed = true;
-                    }
-                }
-            }
-            _ => {
-                eprintln!("  Commitment sig: not available");
-                if require_production {
+        if let (Some(rm), Some(cs), Some(ts)) =
+            (&rm_digest, &commitment_signature, sync_timestamp_secs)
+        {
+            let fields = CommitmentFields {
+                prev_commitment_root: &prev_commitment_root,
+                commitment_root: &commitment_root,
+                next_cursor: &next_cursor,
+                transaction_count: commitment_tx_count,
+                sync_timestamp_secs: ts,
+                rm_digest: rm,
+                sequence: commitment_sequence,
+            };
+            match verify_commitment_signature(&consent_id, &account_id, &fields, cs, &pk) {
+                Ok(()) => eprintln!(
+                    "  Commitment sig: roots + cursor + count + time + manifest verified \u{2713}"
+                ),
+                Err(e) => {
+                    eprintln!("  Commitment sig: FAILED \u{2717} ({e})");
                     source_policy_failed = true;
                 }
+            }
+        } else {
+            eprintln!("  Commitment sig: not available");
+            if require_production {
+                source_policy_failed = true;
             }
         }
 
@@ -3503,9 +3502,16 @@ fn seal_summary(verified: usize, unverifiable: usize, total: usize) -> (&'static
 /// Format a byte size for display (e.g. "128B", "1.2K")
 fn format_byte_size(bytes: usize) -> String {
     if bytes < 1024 {
-        format!("{}B", bytes)
+        format!("{bytes}B")
     } else {
-        format!("{:.1}K", bytes as f64 / 1024.0)
+        // A display helper rounded to one decimal; losing precision here is
+        // the whole point of the format.
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "human-readable size, rendered to one decimal place"
+        )]
+        let kib = bytes as f64 / 1024.0;
+        format!("{kib:.1}K")
     }
 }
 
@@ -3556,11 +3562,20 @@ fn parse_timestamp(s: &str) -> Result<i64, String> {
             format!("invalid timestamp: expected epoch seconds, 'now', -Nd/-Nw/-Nh/-Nm, DD.MM.YYYY, or YYYY-MM-DD, got '{s}'")
         })?;
 
-    Ok(naive.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp())
+    Ok(naive
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time on every date")
+        .and_utc()
+        .timestamp())
 }
 
 fn format_timestamp(ts: &Timestamp) -> String {
-    chrono::DateTime::from_timestamp(ts.seconds, ts.nanos as u32)
+    // protobuf Timestamp.nanos is i32 and must be 0..=999_999_999; anything
+    // else is malformed, and falls through to the seconds-only rendering the
+    // unwrap_or_else already provides.
+    u32::try_from(ts.nanos)
+        .ok()
+        .and_then(|nanos| chrono::DateTime::from_timestamp(ts.seconds, nanos))
         .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| format!("{}s", ts.seconds))
 }

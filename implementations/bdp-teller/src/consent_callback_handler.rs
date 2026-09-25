@@ -61,7 +61,6 @@ impl<S> TellerConnectHandler<S>
 where
     S: ConsentStore<TellerProviderData>,
 {
-    #[expect(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<S>,
         client: Arc<TellerClient>,
@@ -280,7 +279,10 @@ where
         record.provider_data.available_account_ids = account_ids;
         // Teller enrollments don't expire; assign our own expiry at authorization.
         let now = Utc::now();
-        let expires_at = now + Duration::seconds(self.consent_expiry_secs as i64);
+        // Config-derived; saturate rather than wrap so an absurd value means
+        // "far future" instead of "already expired".
+        let expiry = i64::try_from(self.consent_expiry_secs).unwrap_or(i64::MAX);
+        let expires_at = now + Duration::seconds(expiry);
         record.set_authorized(now, expires_at);
 
         let installation_id = record.installation_id.clone();

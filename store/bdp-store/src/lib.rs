@@ -41,7 +41,7 @@ use bdp_integration::error::DomainError;
 use bdp_kv_store::KvError;
 
 /// Convert a [`KvError`] into a [`DomainError::Internal`].
-fn kv_to_domain(e: KvError) -> DomainError {
+fn kv_to_domain(e: &KvError) -> DomainError {
     DomainError::Internal {
         message: e.to_string(),
     }

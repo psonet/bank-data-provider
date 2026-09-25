@@ -273,7 +273,7 @@ impl LocalEnclave {
     fn build_attestation_payload(&self, report_data: &[u8; 64]) -> Result<Vec<u8>, EnclaveError> {
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
 
         // PCR map (indices 0..2 populated, rest zero-filled).

@@ -10,12 +10,12 @@
 //!    embedded compressed public key **and** recover to that key's address;
 //! 2. that the registration certifies **this** enclave: the presented
 //!    `enclave_public_key`, the report's measurement, and `rm_digest`;
-//! 2b. for a version-2 payload, the enclave's own signature over the attester
+//! 3. for a version-2 payload, the enclave's own signature over the attester
 //!    address: `Ed25519(DST ‖ 0x15 ‖ attester_address)` under the certified
 //!    enclave key. Check 1 proves the attester certifies the enclave; this is
 //!    the only thing that proves the reverse, so a stream whose registration
 //!    carries it cannot be re-claimed by another attester;
-//! 3. that the attester address is one the consumer trusts (its registry
+//! 4. that the attester address is one the consumer trusts (its registry
 //!    of operators — the design's L2 registry, or a local list).
 //!
 //! Re-implemented from wire fields without depending on
