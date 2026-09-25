@@ -13,8 +13,19 @@ workflows:
     - [
         "lint",
         "propagate-feature",
-        # Every feature that exists on more than one workspace crate.
-        "--features=default,serde,blst,bls12_381,fetch,ffi,devmode,test-util,test-utils,test-integration",
+        # Only feature names whose propagation is semantically meaningful AND
+        # whose name does not collide with an unrelated third-party feature.
+        #
+        # `test-util` / `test-utils` / `test-integration` are excluded: tokio
+        # also has a `test-util`, and its meaning there is `["rt","sync","time"]`
+        # (the time-pausing test harness), nothing to do with our generated PKI
+        # and stand-in committee. Propagating on a name match alone would
+        # silently change the runtime under every test.
+        "--features=serde,blst,bls12_381,fetch,ffi,devmode",
+        # `default` is deliberately NOT in this list. Propagating it would
+        # demand that our `default` turn on each dependency's `default`, which
+        # is the opposite of the intent wherever a dep is taken with
+        # `default-features = false` on purpose (reqwest, sev, alloy).
         # Do not demand that a crate grow a `[features]` entry only because a
         # dependency has one; that is a design decision, not a defect.
         "--left-side-feature-missing=ignore",
