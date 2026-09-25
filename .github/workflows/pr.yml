@@ -34,6 +34,8 @@ concurrency:
 permissions:
   contents: read
   packages: write
+  # The coverage job rewrites one sticky comment on the PR.
+  pull-requests: write
 
 env:
   REGISTRY: ghcr.io
@@ -192,13 +194,31 @@ jobs:
       - name: cargo llvm-cov
         run: cargo llvm-cov nextest --workspace --profile ci --lcov --output-path lcov.info
 
-      - name: Render summary
-        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+      # `--summary-only` prints a fixed-width table meant for a terminal. Piped
+      # into a job summary that is a wall of unaligned text, so read the JSON
+      # and render Markdown: totals, then the files that actually have gaps.
+      - name: Render coverage report
+        run: |
+          cargo llvm-cov report --json --summary-only --output-path coverage.json
+          python3 .github/scripts/coverage_report.py coverage.json > coverage.md
+          cat coverage.md >> "$GITHUB_STEP_SUMMARY"
+
+      # One comment that gets rewritten on each push rather than a new one per
+      # run; `header` is what makes it sticky.
+      - name: Coverage PR comment
+        if: github.event_name == 'pull_request'
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: coverage
+          path: coverage.md
 
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-lcov
-          path: lcov.info
+          path: |
+            lcov.info
+            coverage.json
+            coverage.md
           retention-days: 14
 
   build:

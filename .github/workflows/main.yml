@@ -167,12 +167,21 @@ jobs:
           tool: cargo-llvm-cov,cargo-nextest
       - name: cargo llvm-cov
         run: cargo llvm-cov nextest --workspace --profile ci --lcov --output-path lcov.info
-      - name: Render summary
-        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+      # `--summary-only` prints a fixed-width table meant for a terminal. Piped
+      # into a job summary that is a wall of unaligned text, so read the JSON
+      # and render Markdown: totals, then the files that actually have gaps.
+      - name: Render coverage report
+        run: |
+          cargo llvm-cov report --json --summary-only --output-path coverage.json
+          python3 .github/scripts/coverage_report.py coverage.json > coverage.md
+          cat coverage.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-lcov
-          path: lcov.info
+          path: |
+            lcov.info
+            coverage.json
+            coverage.md
           retention-days: 14
 
   build:
