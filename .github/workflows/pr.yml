@@ -43,6 +43,9 @@ jobs:
           buf breaking --against ".git#branch=origin/${{ github.base_ref }}" \
             || echo "::warning::buf breaking found wire or generated-code incompatibilities against ${{ github.base_ref }}; they must ship in a semver major."
 
+  # The Rust lint gate: fmt, clippy (three target groups), rustdoc and the
+  # feature powerset. See .github/actions/rust-check for what is enforced and
+  # what still reports.
   check:
     name: Format & lint
     runs-on: ubuntu-latest
@@ -50,12 +53,111 @@ jobs:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/rust-check
 
+  # Two legs. nextest hashes test names into stable buckets, so each leg runs
+  # half the workspace suite and the wall clock halves. The three
+  # feature-specific suites run on both legs — they are a handful of tests
+  # each and splitting them would cost more in container startup than it saves.
   test:
-    name: Unit & integration tests
+    name: Unit & integration tests (${{ matrix.partition }}/2)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2]
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/rust-test
+        with:
+          partition: ${{ matrix.partition }}/2
+
+  # Spelling. Cheap, no toolchain: the prose here is load-bearing — a
+  # 1,100-line provider guide, per-lint rationale in Cargo.toml, runbooks —
+  # and a typo in a config key or an RFC reference reads as fact.
+  typos:
+    name: typos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: crate-ci/typos@v1
+        with:
+          config: ./typos.toml
+
+  # Supply chain. Three checks that read the dependency graph rather than
+  # compile it, so they finish in a couple of minutes:
+  #
+  #   cargo deny   — advisories, licences, duplicate versions, and the git
+  #                  source allow-list (deny.toml's `[sources]`)
+  #   cargo audit  — RUSTSEC against the lockfile; overlaps deny's advisories
+  #                  check but carries its own database revision, so a fresh
+  #                  advisory surfaces from whichever updates first
+  #   zepter       — Cargo features declared on a crate but not propagated to
+  #                  a dependency exposing the same feature, which builds
+  #                  cleanly today and silently changes what compiles
+  supply-chain:
+    name: deny + audit + zepter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      # cargo metadata resolves build-dependencies, and the build scripts
+      # here shell out to buf.
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit,zepter
+
+      - name: cargo deny
+        run: cargo deny --all-features check
+
+      - name: cargo audit
+        run: cargo audit --deny warnings
+
+      # Eagerly resolve before zepter so a fetch failure reads as a fetch
+      # failure rather than a zepter parse error.
+      - name: cargo metadata
+        run: cargo metadata --format-version=1 --all-features --locked > /dev/null
+
+      - name: zepter
+        run: zepter run check
+
+  # Coverage. Reported, never enforced: a threshold set before anyone has
+  # seen the number is a guess. The point of this job is to produce the first
+  # figure for a tree whose test-to-production line ratio is 0.75 and whose
+  # CLI has no tests at all.
+  coverage:
+    name: coverage (report only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tail -1
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup component add llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: host-coverage
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
+
+      - name: cargo llvm-cov
+        run: cargo llvm-cov nextest --workspace --profile ci --lcov --output-path lcov.info
+
+      - name: Render summary
+        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          retention-days: 14
 
   build:
     name: Build server binaries (non-dev + devmode)
@@ -120,3 +222,25 @@ jobs:
           registry-password: ${{ secrets.GITHUB_TOKEN }}
           tags: |
             ${{ env.IMAGE_REPO }}:${{ steps.tags.outputs.prefix }}-${{ matrix.tag_suffix }}
+
+  # One required status for branch protection. Without it, adding a job means
+  # editing the protected-branch settings too, and a job that is skipped for a
+  # legitimate reason (images, on a fork PR) reads as "pending" forever. This
+  # fails when any dependency failed or was cancelled, and tolerates a skip.
+  ci-success:
+    name: ci success
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [buf, check, test, build, images, typos, supply-chain, coverage]
+    steps:
+      - name: Check dependency results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$RESULTS" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' > /dev/null; then
+            echo "::error::one or more required jobs did not succeed"
+            exit 1
+          fi
+          echo "all required jobs succeeded or were skipped"

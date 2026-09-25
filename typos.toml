@@ -1,0 +1,35 @@
+# typos (https://github.com/crate-ci/typos) configuration.
+#
+# The default dictionary is tuned for English prose and does not know this
+# domain. Everything below is a real word here, not a misspelling.
+
+[files]
+extend-exclude = [
+  "Cargo.lock",
+  "*.lock",
+  "buf.lock",
+  "**/*.json",
+  "crates/bdp-misc/src/category/mcc.rs",
+]
+
+[default.extend-words]
+# Attestation and TEE vocabulary.
+mrenclave = "mrenclave"
+mrsigner = "mrsigner"
+snp = "snp"
+vcek = "vcek"
+attester = "attester"
+attesters = "attesters"
+# Cryptography.
+poseidon = "poseidon"
+verkle = "verkle"
+merkle = "merkle"
+blst = "blst"
+bls = "bls"
+kzg = "kzg"
+# Providers and banking vocabulary.
+yapily = "yapily"
+plaid = "plaid"
+teller = "teller"
+iso = "iso"
+mcc = "mcc"
