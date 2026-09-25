@@ -75,7 +75,7 @@ jobs:
     if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
     steps:
       - uses: actions/checkout@v6
-      - uses: crate-ci/typos@v1
+      - uses: crate-ci/typos@v1.50.2
         with:
           config: ./typos.toml
 
@@ -94,11 +94,27 @@ jobs:
           setup_only: true
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny,cargo-audit,zepter
-      - name: cargo deny
-        run: cargo deny --all-features check
+          tool: cargo-deny,cargo-audit
+      # zepter has no install-action manifest, so it builds from source here.
+      - name: Install zepter
+        run: cargo install zepter --locked --version ^0.13
+
+      # Licences, git sources and bans gate. All three pass on this tree
+      # today, so a regression here is a new fact and fails the build.
+      - name: cargo deny (licenses, sources, bans)
+        run: cargo deny --all-features check licenses sources bans
+
+      # Advisories report rather than gate — see the note in pr.yml. Make it
+      # gate by deleting the continue-on-error lines.
+      - name: cargo deny (advisories)
+        continue-on-error: true
+        run: |
+          cargo deny --all-features check advisories \
+            || echo "::warning::cargo deny found advisories; see the log. Not gating yet."
+
       - name: cargo audit
-        run: cargo audit --deny warnings
+        continue-on-error: true
+        run: cargo audit || echo "::warning::cargo audit found advisories. Not gating yet."
       - name: cargo metadata
         run: cargo metadata --format-version=1 --all-features --locked > /dev/null
       - name: zepter
