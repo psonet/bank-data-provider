@@ -22,7 +22,14 @@ ignore = []
 # Flipping this to "deny" is a decision to take after reading the first
 # report, not before.
 multiple-versions = "warn"
-wildcards = "deny"
+# The lint's real target is a PUBLISHED `version = "*"`. Every hit here is an
+# intra-workspace `{ path = "..." }` dep, which carries no version requirement
+# by design. `allow-wildcard-paths` would cover that, except it exempts only
+# crates marked `publish = false` — and these are simply never published
+# rather than marked so. Warn until the manifests say `publish = false`, at
+# which point this becomes a deny with the allow below.
+wildcards = "warn"
+allow-wildcard-paths = true
 highlight = "all"
 deny = [
   # The tree is rustls-based (reqwest, tonic, the RA-TLS stack). An openssl
@@ -38,15 +45,51 @@ skip-tree = []
 [licenses]
 version = 2
 confidence-threshold = 0.8
-# Workspace members are GPL-3.0-only and none are published; the allow-list
-# below governs third-party code only.
-private = { ignore = true }
-unused-allowed-license = "warn"
+
+# This project is GPL-3.0-only. That makes the list below a GPL-3
+# COMPATIBILITY list, not a "permissive licences we like" list: a dependency
+# whose terms cannot be combined into a GPLv3 work cannot ship here at all,
+# however convenient it is.
+#
+# Compatible and present in the tree today:
+#   MIT, Apache-2.0, BSD-1/2/3-Clause, ISC, Zlib, 0BSD, MIT-0, BSL-1.0,
+#   Unlicense, CC0-1.0, Unicode-3.0, CDLA-Permissive-2.0
+#     — permissive; a GPLv3 work may absorb them.
+#   Apache-2.0
+#     — compatible with GPLv3 specifically. It is NOT GPLv2-compatible, which
+#       is why the version in our own licence matters and why a dependency
+#       offering "GPL-2.0-only" as its ONLY term is a blocker.
+#   MPL-2.0 / MPL-2.0+
+#     — file-level copyleft, made GPL-compatible by MPL 2.0 section 3.3. The
+#       exception is a file stamped "Incompatible With Secondary Licenses";
+#       cargo-deny cannot see that stamp, so a NEW MPL crate is worth a
+#       glance at its headers rather than a reflexive approval.
+#   LGPL-2.1-or-later
+#     — compatible; reached only as one arm of an OR with MIT/Apache here.
+#
+# Deliberately absent, and the reason this list is explicit:
+#   GPL-2.0-only            — incompatible with GPLv3
+#   AGPL-3.0-*              — combining would relicense the whole work
+#   CDDL-*, EPL-*           — incompatible with the GPL
+#   BSD-4-Clause            — advertising clause, incompatible
+#   SSPL-*, BUSL-*, Elastic-2.0 — not open source
+#
+# Adding an entry is a licensing decision. Adding one with a reason on the
+# line is how the next person knows it was made rather than defaulted into.
 allow = [
+  # Our own crates. `private.ignore` only skips members marked
+  # `publish = false`, so a publishable member is checked against this list
+  # like any dependency.
+  "GPL-3.0-only",
+  # pso-chain-abi, consumed from crates.io, is GPL-3.0-or-later. "or later"
+  # lets the recipient choose v3, so it combines into this GPL-3.0-only work.
+  "GPL-3.0-or-later",
+  # Permissive.
   "MIT",
   "MIT-0",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
+  "BSD-1-Clause",
   "BSD-2-Clause",
   "BSD-3-Clause",
   "BSL-1.0",
@@ -57,9 +100,15 @@ allow = [
   "Unicode-3.0",
   "Zlib",
   "CDLA-Permissive-2.0",
+  # Weak copyleft, GPL-compatible — see the MPL note above.
+  "MPL-2.0",
+  "LGPL-2.1-or-later",
   # rustls's vendored webpki fork ships an ISC-style licence with no SPDX id.
   "LicenseRef-rustls-webpki",
 ]
+# An allow-list entry that matches nothing is either a dependency that left
+# the tree or a licence we never needed. Warn so the list stays honest.
+unused-allowed-license = "warn"
 exceptions = []
 
 [[licenses.clarify]]
