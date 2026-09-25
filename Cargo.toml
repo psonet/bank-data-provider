@@ -225,6 +225,12 @@ codegen-units = 1
 opt-level = 3
 
 # ── Dependency patches ──────────────────────────────────────────────────
+# `pso-chain-abi` reaches `pso-poseidon` through `pso-protocol` and asks for
+# it from crates.io, which would put a second instance of the crate in the
+# graph beside the git tag pinned in `[workspace.dependencies]`. The patch
+# points that request at the same tag, so one build of the fold code serves
+# the whole workspace.
+#
 # volo-grpc 0.12.2 derives the HTTP/2 `:authority` pseudo-header from the
 # resolved peer address, so calls cannot be routed by a proxy that matches on
 # virtual host. The fix (`:authority` from the callee endpoint: TLS server
@@ -233,5 +239,6 @@ opt-level = 3
 # branch's volo-grpc builds on the transport pool it adds to `volo`.
 # Drop both once a volo-grpc release carries the change.
 [patch.crates-io]
+pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" }
 volo = { git = "https://github.com/tonyvelichko/volo.git", rev = "8d7d6528353306c700b18c3e2ee333433b05ac44" }
 volo-grpc = { git = "https://github.com/tonyvelichko/volo.git", rev = "8d7d6528353306c700b18c3e2ee333433b05ac44" }

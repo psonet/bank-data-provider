@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 bdp-misc.workspace = true
+# The epoch directory entry a seal answer carries, as the enclave and every
+# verifier read it
+bdp-seal-codec.workspace = true
 # gRPC transport (Volo framework)
 pilota.workspace = true
 volo.workspace = true
@@ -32,6 +35,9 @@ thiserror.workspace = true
 [dev-dependencies]
 # Exercises the required/optional split in config deserialization.
 serde_json.workspace = true
+# The vendored IDL is pinned by sha256 (tests/vendored_idl.rs).
+sha2.workspace = true
+hex.workspace = true
 
 [build-dependencies]
 # gRPC code generation

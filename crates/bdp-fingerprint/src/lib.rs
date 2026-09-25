@@ -16,7 +16,8 @@
 //! - [`config`] — connection, TLS and window settings, deserialized from the app config.
 //! - [`eligibility`] — the settlement window, and why filtering on it is load-bearing.
 //! - [`client`] — the client itself and its wire mapping, including the
-//!   two-step batch seal (RFC-0015: propose, and recover a lost answer).
+//!   two-step batch seal (RFC-0015: propose, and recover a lost answer) and
+//!   the read of the committee's epoch directory (`GetEpoch`).
 //! - [`error`] — failure classification for metrics and logs.
 //!
 //! The generated bindings are re-exported at the crate root; the IDL they come from
@@ -57,8 +58,9 @@ pub mod eligibility;
 pub mod error;
 
 pub use client::{
-    DedupVerdict, FingerprintClient, FingerprintOutcome, FingerprintRequestItem, RecordFingerprint,
-    SealAnswer, SealProposal, Unsendable, ATTESTER_ADDRESS_LEN, ATTESTER_SIG_LEN,
+    DedupVerdict, EpochEntry, FingerprintClient, FingerprintOutcome, FingerprintRequestItem,
+    RecordFingerprint, SealAnswer, SealProposal, Unsendable, ATTESTER_ADDRESS_LEN,
+    ATTESTER_SIG_LEN,
 };
 pub use config::FingerprintConfig;
 pub use eligibility::{Ineligible, Window, MAX_SETTLEMENT_AGE_DAYS};

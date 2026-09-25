@@ -372,7 +372,7 @@ version: v2
 modules:
   - path: proto
 deps:
-  - buf.build/psonet/pso-bank-data-provider:v3.0.0
+  - buf.build/psonet/pso-bank-data-provider:v5.0.0
 ```
 
 **Java and Kotlin.** The BSR serves Maven artifacts from
@@ -437,7 +437,7 @@ plugins:
 **Rust.** No registry of generated crates exists for the volo stack this
 repository uses, so a Rust consumer does what this repository does: export
 the module with its imports and generate locally (`buf export
-buf.build/psonet/pso-bank-data-provider:v3.0.0 -o proto`, then volo-build;
+buf.build/psonet/pso-bank-data-provider:v5.0.0 -o proto`, then volo-build;
 see `crates/bdp-idl-build`). A prost/tonic consumer generates with the
 community `neoeinstein-prost` and `neoeinstein-tonic` plugins and
 `include_imports: true`, since prost has no shared-SDK story.
@@ -684,7 +684,7 @@ details.
 | [Docker Build Guide](docs/docker-build.md) | Building and running BDP servers as Docker images |
 | [New Provider Guide](docs/new-provider-guide.md) | Step-by-step guide for adding a new bank aggregator integration |
 | [Data Flow & Classification](docs/data-flow-and-classification.md) | Data at rest, data in transit, and compliance classification |
-| [TEE Operations Guide](docs/tee-operations.md) | Starting local and SEV-SNP enclaves, scaling a deployment in and out, attester registration, verifying enclave signatures and proofs, how the store is encrypted, choosing and pinning the KZG SRS, and what happens on concurrent syncs, database restores and cloned instances |
+| [TEE Operations Guide](docs/tee-operations.md) | Starting local and SEV-SNP enclaves, scaling a deployment in and out, attester registration on the L2 enclave registry, advancing the deduplication committee's epoch chain, verifying enclave signatures and proofs, how the store is encrypted, choosing and pinning the KZG SRS, and what happens on concurrent syncs, database restores and cloned instances |
 
 ## RFCs
 
@@ -696,7 +696,7 @@ Design documents for the protocol and trust model:
 | [RFC-0002: Delta Sync](docs/rfc/0002-delta-sync-response.md) | Implemented | Cursor-based delta sync with content-hash snapshots. Streams Added/Modified/Removed changes instead of full transaction lists. No PII/PFI persisted -- only opaque SHA-256 hashes stored between syncs. Note: some code examples in the RFC predate RFC-0003 (commitment proofs) and RFC-0005 (orderable cursor). |
 | [RFC-0003: Tree Commitment](docs/rfc/0003-tree-commitment.md) | Implemented | Verkle tree commitment for sync integrity. Each change carries pre/post KZG proofs; the stream ends with a `SyncCommitment` containing the tree root. Uses KZG polynomial commitments over BLS12-381. |
 | [RFC-0004: TEE RA-TLS](docs/rfc/0004-tee-ra-tls-attestation.md) | Partially Implemented | Trusted Execution Environment attestation via RA-TLS. Proves code integrity (attested binary measurement) and data provenance (TLS terminated inside enclave with certificate pinning), closing the trust chain from bank API to verifier. Implemented: attestation types, `EnclaveOperations` trait, `LocalEnclave`, per-change Ed25519 signing, `TransactionSyncProver` pipeline stage, `EnclaveVerifierRegistry` for multi-enclave verification, proto wire format, client-side verification library (`bdp-sync-validator`). Since then: sealed consent storage (RFC-0010, RFC-0014), upstream CA pinning disclosed in the manifest (RFC-0016), the AMD SEV-SNP backend (RFC-0008, RFC-0009, RFC-0013). Not yet implemented: TDX and Nitro backends. |
-| [RFC-0008: TEE Attestation Plane](docs/rfc/0008-tee-attestation-plane.md) | Implemented | Enclave identity hygiene, one IDENTITY report per boot, domain-separated and session-bound signatures, attested runtime manifest, AMD SEV-SNP profile with verifier policy engine, attester certification of the enclave key. Five stacked stages. |
+| [RFC-0008: TEE Attestation Plane](docs/rfc/0008-tee-attestation-plane.md) | Implemented | Enclave identity hygiene, one IDENTITY report per boot, domain-separated and session-bound signatures, attested runtime manifest, AMD SEV-SNP profile with verifier policy engine, attester certification of the enclave key, on-chain registration of deployments in the L2 `EnclaveRegistry`. Five stacked stages and an addendum. |
 | [RFC-0009: Stable Enclave Identity](docs/rfc/0009-stable-enclave-identity.md) | Implemented | Keeps the SEV-SNP enclave key across restarts and shares it across instances: sealed identity cache under `SNP_GET_DERIVED_KEY`, RA-TLS between instances, key distribution to attested joiners with the peer allow-list disclosed in the runtime manifest. |
 | [RFC-0010: Verkle SRS Provenance and the Token Store Envelope](docs/rfc/0010-srs-provenance-and-store-envelope.md) | Implemented | Replaces the compiled-in development SRS with one fetched from a pinned trusted source (the Ethereum KZG ceremony) and disclosed by digest in the runtime manifest, so verifiers check RFC-0003 proofs under the same SRS; then seals provider tokens at rest under an enclave-derived key. Two stacked stages. |
 | [RFC-0011: Verkle Stem Tree](docs/rfc/0011-verkle-stem-tree.md) | Implemented | Replaces the fixed four-level tree with a variable-depth stem tree so no two keys share a slot, adds true non-membership proofs (empty slot, foreign stem, zero slot), migrates version-1 state, and has every ADDED change prove the key was absent before. Two stacked stages. |
@@ -704,7 +704,7 @@ Design documents for the protocol and trust model:
 | [RFC-0013: Hardware and Verifier Readiness](docs/rfc/0013-hardware-and-verifier-readiness.md) | Implemented | Fetches the SEV-SNP certificate chain from AMD's KDS when the host provisions none; a verifier registry file for trusted attesters, measurements, TCB floors and SRS digests; release-published launch measurements of the reference and Kata (`kata-qemu-snp`) guest profiles. Three stacked stages. |
 | [RFC-0014: Erasure and Key Rotation](docs/rfc/0014-erasure-and-key-rotation.md) | Implemented | Epoch keys for the consent store envelope with in-place re-wrap and epoch retirement, cascading erasure of a deleted consent's snapshots, tree states and sync heads, and a retention janitor for consents that can no longer produce data. Two stacked stages. |
 | [RFC-0016: Verifier Trust Conditions](docs/rfc/0016-verifier-trust-conditions.md) | Implemented | The conditions under which a verifier trusts an enclave signature: the deployment's jurisdiction and exclusively-trusted upstream CA disclosed in the manifest and checked by the production policy; release-signed release measurements; the AMD CRL verified and consulted, chip ids revocable by the verifier, and pinned local-profile signing keys. Three stacked stages. |
-| [RFC-0015: The Batch Seal](docs/rfc/0015-batch-seal.md) | Implemented (BDP side) | One enclave signature per settled batch: the `BatchSeal` aligned with the commitment (no duplicate identity, no private key on the wire), the committee's handle verified in the enclave under the key and hash-to-curve tag the fingerprint service delivers with each seal — nothing about the committee is configured — with that key disclosed on the wire and bound into the signature, and the batch's contents (`count`, `f_fold`) certified by the committee and disclosed with the seal; the attester key as the organisation's credential. |
+| [RFC-0015: The Batch Seal](docs/rfc/0015-batch-seal.md) | Implemented (BDP side) | One enclave signature per settled batch: the `BatchSeal` aligned with the commitment (no duplicate identity, no private key on the wire), the committee's handle verified in the enclave under the key and hash-to-curve tag the fingerprint service delivers with each seal — nothing about the committee is configured — with that key disclosed on the wire and bound into the signature, the signing epoch's directory entry carried beside it so L2 can check the key against its own epoch chain, and the batch's contents (`count`, `f_fold`) certified by the committee and disclosed with the seal; the attester key as the organisation's credential. |
 | [RFC-0005: Orderable Cursor](docs/rfc/0005-orderable-cursor.md) | Draft (Partially Implemented) | Replaces opaque `type Cursor = String` with a structured cursor whose serialized form is lexicographically ordered by sync time (big-endian timestamp + sequence). Enables range-scanned GC for snapshot and commitment stores, `load_latest` for tree state, and domain-level HMAC integrity. Already implemented: cursor-keyed storage in `SyncCommitmentStore` and `SnapshotStore`, `NO_CURSOR` sentinel, TTL-based retention. Pending: structured `Cursor` type with big-endian encoding, `load_latest` / `gc` store methods, domain-level HMAC. |
 
 ### Consent Extension

@@ -42,9 +42,17 @@ graph TD
 `seal_batch` sends a proposal the caller already signed with the
 organisation's attester key — the cursor, the seal id, the count and
 the fold of the fingerprints the batch won — and returns the committee's
-certificate: the epoch and day it established, and the group key, tag and
-signature a handle is verified under. Nothing is verified here; the caller
-is the enclave, and it verifies under exactly what it was handed.
+certificate: the epoch and day it established, the group key, tag and
+signature a handle is verified under, and the signing epoch's directory
+entry (`EpochEntry`, from `bdp-seal-codec`): the canonical statement that
+the group key is the committee's attestation key for that epoch, signed by
+the epoch before it. Nothing is verified here; the caller is the enclave,
+and it verifies the handle under exactly what it was handed and checks the
+entry names that key.
+
+`get_epoch` reads one epoch of the same directory (`GetEpoch`), for a
+caller assembling the chain the L2 registry verifies; `Ok(None)` is the
+service's `NOT_FOUND`.
 
 `get_sealed_batch` reads the same certificate back out of finalized state.
 That is what a lost answer costs: the committee re-signs a message rebuilt

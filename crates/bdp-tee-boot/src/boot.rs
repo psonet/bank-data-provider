@@ -27,7 +27,8 @@ use bdp_sync_prover::{
 use tracing::{info, warn};
 
 use crate::{
-    build_enclave, install_configured_registration, write_identity_request, BootError, TeeConfig,
+    build_enclave, install_configured_registration, write_identity_request, AttesterAddress,
+    BootError, TeeConfig,
 };
 
 /// What [`boot_tee`] produced.
@@ -276,7 +277,12 @@ pub async fn boot_tee(
         runtime_manifest = ?enclave.runtime_manifest(),
         "Enclave ready — identity request",
     );
-    if let Some(path) = write_identity_request(tee, ops)? {
+    // The attester the deployment is configured under: the enclave signs its
+    // address so the registration the operator issues is version 2 (the L2
+    // registry's enclave-attester binding), and no other attester can claim
+    // this deployment.
+    let configured_attester = AttesterAddress::from_bytes(fingerprint.attester);
+    if let Some(path) = write_identity_request(tee, ops, Some(&configured_attester))? {
         info!(
             path,
             "identity request written; sign it with `cli attester sign --identity-request`"

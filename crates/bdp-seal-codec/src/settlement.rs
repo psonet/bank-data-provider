@@ -21,6 +21,18 @@
 //! on the wire but is **not** in the signed bytes: it says how the enclave
 //! checked the handle signature, and the key it checked against is what
 //! the statement binds.
+//!
+//! Neither is the signing epoch's directory entry (`epoch_entry_canonical`
+//! and `epoch_entry_sig_prev` on the wire, [`crate::epoch_entry`]). The
+//! enclave checked the entry names `fs_group_key` and carries it, but
+//! what makes the entry true is the previous epoch's committee signature
+//! over it, which L2 verifies under the previous epoch's key and this side
+//! cannot. An enclave signature over the entry would add nothing to that:
+//! the statement bound here is *which key the handle was verified under*,
+//! and the entry is the chain's evidence that the key is the committee's.
+//! Because `settle_sig` covers neither field, a consumer must re-check
+//! `pk_att == fs_group_key` on the entry it received; the enclave's check is
+//! fail-fast for a broken service, not a binding a verifier can lean on.
 
 use crate::domain::{tagged_message, TAG_SETTLEMENT};
 use crate::wire::push_len_prefixed;

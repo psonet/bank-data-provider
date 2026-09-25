@@ -8,8 +8,10 @@
 
 use std::fmt::Debug;
 
+use bdp_seal_codec::epoch_entry::SignedEpochEntry;
 use bdp_sync_commitment::BatchCommitment;
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 
 use crate::manifest::RuntimeManifest;
 use crate::registration::DeploymentRegistration;
@@ -172,6 +174,14 @@ pub struct BatchSeal {
     /// delivered. Not signed: it says how the handle signature was checked,
     /// which the enclave states and a reader takes as such.
     pub handle_dst: String,
+    /// The signing epoch's directory entry — the canonical statement that
+    /// `fs_group_key` is the committee's key for `fs_epoch`, and the
+    /// previous committee's signature over it — checked in the enclave to
+    /// name exactly `fs_group_key`, and carried for L2 to verify against
+    /// its epoch chain. `None` when the committee delivered none. Not
+    /// signed: what makes it true is the previous epoch's signature, which
+    /// the chain verifies and the enclave cannot.
+    pub epoch_entry: Option<SignedEpochEntry>,
     /// ISO 4217 numeric currency code of the certified total.
     pub currency: u16,
     /// Whole units of the certified total.
@@ -227,6 +237,14 @@ pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync>
 /// the verified document before it signs anything (stack review, decision
 /// 3: a registration is backed by a verified attestation, not by the
 /// attester's word alone).
+///
+/// `runtime_manifest` is the canonical [`RuntimeManifest`] encoding the
+/// enclave booted with: the bytes `rm_digest` is the SHA-256 of, and what
+/// the on-chain `EnclaveRegistry.register` transaction submits so the
+/// contract can recompute the digest itself. [`Self::from_json`] refuses a
+/// document whose manifest does not hash to its `rm_digest`; a document
+/// without the field comes from an enclave that predates it and still
+/// serves `cli attester sign`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IdentityRequest {
     /// `local` or `snp`.
@@ -245,11 +263,62 @@ pub struct IdentityRequest {
     pub cert_chain: Vec<String>,
     /// TCB components as the report states them (SNP only).
     pub platform_tcb: Vec<TcbComponent>,
+    /// The canonical runtime manifest bytes, hex (`SHA-256` of them is
+    /// `rm_digest`). Absent in documents written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_manifest: Option<String>,
+    /// `Ed25519(DST ‖ 0x15 ‖ attester_address)` under the enclave key, hex —
+    /// the enclave's consent to the attester it is configured under
+    /// (`fingerprint.attester`). It is what makes the signed registration a
+    /// version-2 payload, which L2 requires once the registry's floor is
+    /// raised. Absent when the deployment is not configured for an attester,
+    /// and in documents written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attester_binding: Option<String>,
+}
+
+/// Why an identity request document was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityRequestError {
+    /// Not the JSON shape of [`IdentityRequest`].
+    #[error("not an identity request: {0}")]
+    Json(#[from] serde_json::Error),
+    /// `runtime_manifest` is present but not hex.
+    #[error("identity request runtime_manifest is not hex: {0}")]
+    ManifestHex(hex::FromHexError),
+    /// `attester_binding` is present but not hex.
+    #[error("identity request attester_binding is not hex: {0}")]
+    AttesterBindingHex(hex::FromHexError),
+    /// `attester_binding` is present but not a 64-byte Ed25519 signature.
+    #[error("identity request attester_binding is {0} bytes, expected 64")]
+    AttesterBindingLength(usize),
+    /// `rm_digest` is not hex, so the manifest cannot be checked against it.
+    #[error("identity request rm_digest is not hex: {0}")]
+    DigestHex(hex::FromHexError),
+    /// `runtime_manifest` does not hash to `rm_digest`: the two fields
+    /// describe different manifests, so neither can be trusted.
+    #[error("identity request runtime_manifest hashes to {actual}, but rm_digest is {claimed}")]
+    ManifestDigestMismatch { claimed: String, actual: String },
 }
 
 impl IdentityRequest {
-    pub fn from_enclave(enclave: &dyn crate::enclave::EnclaveOperations) -> Self {
+    /// Build the document for `enclave`, signing the attester binding when the
+    /// deployment is configured for one.
+    ///
+    /// The signature is taken here rather than by the operator's signer
+    /// because only the enclave holds the key: an address the enclave never
+    /// saw cannot acquire one later.
+    pub fn from_enclave(
+        enclave: &dyn crate::enclave::EnclaveOperations,
+        attester: Option<&bdp_seal_codec::address::AttesterAddress>,
+    ) -> Self {
         let report = enclave.identity_report();
+        let attester_binding = attester.and_then(|a: &bdp_seal_codec::address::AttesterAddress| {
+            enclave
+                .sign_tagged(crate::identity::SigningTag::AttesterBinding, a.as_bytes())
+                .ok()
+                .map(hex::encode)
+        });
         Self {
             platform: match report.platform {
                 TeePlatform::Local => "local".to_string(),
@@ -264,15 +333,61 @@ impl IdentityRequest {
             report: hex::encode(&report.report),
             cert_chain: report.cert_chain.iter().map(hex::encode).collect(),
             platform_tcb: report.platform_tcb.clone(),
+            runtime_manifest: Some(hex::encode(enclave.runtime_manifest().canonical_bytes())),
+            attester_binding,
         }
+    }
+
+    /// The 64-byte enclave binding, decoded; `None` when the document carries
+    /// none. A present-but-malformed field is an error, never a silent `None`:
+    /// it would otherwise downgrade the registration to version 1.
+    pub fn attester_binding_bytes(&self) -> Result<Option<[u8; 64]>, IdentityRequestError> {
+        let Some(hexstr) = &self.attester_binding else {
+            return Ok(None);
+        };
+        let bytes = hex::decode(hexstr.trim_start_matches("0x"))
+            .map_err(IdentityRequestError::AttesterBindingHex)?;
+        <[u8; 64]>::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|_| IdentityRequestError::AttesterBindingLength(bytes.len()))
     }
 
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("identity request serializes")
     }
 
-    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(text)
+    /// Parse a document and cross-check its `runtime_manifest` against
+    /// `rm_digest` when it carries one.
+    ///
+    /// The check catches a document assembled from two boots; it does not
+    /// make either value trustworthy. A verifier still re-derives the
+    /// digest from the manifest fields on the wire, and the signer still
+    /// verifies the attestation document binds `rm_digest`.
+    pub fn from_json(text: &str) -> Result<Self, IdentityRequestError> {
+        let request: Self = serde_json::from_str(text)?;
+        request.runtime_manifest_bytes()?;
+        Ok(request)
+    }
+
+    /// The canonical manifest bytes, decoded and checked against
+    /// `rm_digest`; `None` when the document carries no manifest. Both
+    /// fields are decoded as the CLI decodes them (`0x` prefix and
+    /// surrounding whitespace tolerated) and compared as bytes.
+    pub fn runtime_manifest_bytes(&self) -> Result<Option<Vec<u8>>, IdentityRequestError> {
+        let Some(text) = &self.runtime_manifest else {
+            return Ok(None);
+        };
+        let bytes = bdp_misc::decode_hex0x(text).map_err(IdentityRequestError::ManifestHex)?;
+        let claimed =
+            bdp_misc::decode_hex0x(&self.rm_digest).map_err(IdentityRequestError::DigestHex)?;
+        let actual = Sha256::digest(&bytes);
+        if actual[..] != claimed[..] {
+            return Err(IdentityRequestError::ManifestDigestMismatch {
+                claimed: hex::encode(&claimed),
+                actual: hex::encode(actual),
+            });
+        }
+        Ok(Some(bytes))
     }
 }
 
@@ -280,13 +395,17 @@ impl IdentityRequest {
 mod tests {
     use super::*;
 
+    fn manifest_bytes() -> Vec<u8> {
+        b"canonical manifest bytes".to_vec()
+    }
+
     fn sample() -> IdentityRequest {
         IdentityRequest {
             platform: "snp".to_string(),
             enclave_type_id: "bdp-tee-snp".to_string(),
             enclave_type_version: "0.1.0".to_string(),
             enclave_public_key: hex::encode([1u8; 32]),
-            rm_digest: hex::encode([2u8; 32]),
+            rm_digest: hex::encode(Sha256::digest(manifest_bytes())),
             measurement: hex::encode([3u8; 48]),
             report: hex::encode([4u8; 16]),
             cert_chain: vec![hex::encode([5u8; 8]), hex::encode([6u8; 8])],
@@ -300,11 +419,48 @@ mod tests {
                     version: 8,
                 },
             ],
+            runtime_manifest: Some(hex::encode(manifest_bytes())),
+            attester_binding: None,
         }
     }
 
     /// `to_json`/`from_json` round trip every field, including the
     /// repeated `cert_chain` and `platform_tcb` lists.
+    /// The binding field decodes to exactly 64 bytes or errors: a
+    /// present-but-malformed value must never read as "no binding", which
+    /// would silently downgrade the registration to version 1. (That the
+    /// enclave signs it is covered where a real enclave exists, in
+    /// `bdp-tee-boot`.)
+    #[test]
+    fn test_attester_binding_field_decodes_or_errors() {
+        let mut request = sample();
+        assert!(request.attester_binding_bytes().expect("absent").is_none());
+
+        request.attester_binding = Some(hex::encode([0xB1; 64]));
+        assert_eq!(
+            request.attester_binding_bytes().expect("hex"),
+            Some([0xB1; 64])
+        );
+
+        request.attester_binding = Some(format!("0x{}", hex::encode([0xB2; 64])));
+        assert_eq!(
+            request.attester_binding_bytes().expect("0x-prefixed hex"),
+            Some([0xB2; 64])
+        );
+
+        request.attester_binding = Some(hex::encode([1u8; 32]));
+        assert!(matches!(
+            request.attester_binding_bytes(),
+            Err(IdentityRequestError::AttesterBindingLength(32))
+        ));
+
+        request.attester_binding = Some("nothex".to_string());
+        assert!(matches!(
+            request.attester_binding_bytes(),
+            Err(IdentityRequestError::AttesterBindingHex(_))
+        ));
+    }
+
     #[test]
     fn test_identity_request_json_round_trip() {
         let original = sample();
@@ -313,9 +469,8 @@ mod tests {
         assert_eq!(parsed, original);
     }
 
-    /// `from_enclave` fills the same shape `from_json` expects: a Local
-    /// enclave's request has an empty `cert_chain`/`platform_tcb` and a
-    /// `"local"` platform tag, and still round-trips.
+    /// A Local enclave's request has an empty `cert_chain`/`platform_tcb`
+    /// and a `"local"` platform tag, and still round-trips.
     #[test]
     fn test_identity_request_local_platform_round_trips_with_empty_lists() {
         let mut local = sample();
@@ -335,6 +490,61 @@ mod tests {
     fn test_identity_request_from_json_rejects_malformed_input() {
         let err = IdentityRequest::from_json("{\"platform\": \"snp\"}")
             .expect_err("missing fields must fail to parse");
-        assert!(err.is_data());
+        assert!(matches!(err, IdentityRequestError::Json(e) if e.is_data()));
+    }
+
+    /// The manifest bytes round-trip and decode to what was encoded; a
+    /// `0x`-prefixed, upper-case `rm_digest` names the same digest.
+    #[test]
+    fn test_identity_request_round_trips_runtime_manifest() {
+        let parsed = IdentityRequest::from_json(&sample().to_json()).expect("parses");
+        assert_eq!(
+            parsed.runtime_manifest_bytes().expect("checked"),
+            Some(manifest_bytes())
+        );
+        let mut prefixed = sample();
+        prefixed.rm_digest = format!("0x{}", prefixed.rm_digest.to_uppercase());
+        let parsed = IdentityRequest::from_json(&prefixed.to_json()).expect("parses");
+        assert_eq!(
+            parsed.runtime_manifest_bytes().expect("checked"),
+            Some(manifest_bytes())
+        );
+        let mut bad_digest = sample();
+        bad_digest.rm_digest = "0xzz".to_string();
+        assert!(matches!(
+            IdentityRequest::from_json(&bad_digest.to_json()),
+            Err(IdentityRequestError::DigestHex(_))
+        ));
+    }
+
+    /// A document written by an enclave without the field parses, is
+    /// serialized without the key, and reports no manifest bytes.
+    #[test]
+    fn test_identity_request_without_runtime_manifest_parses() {
+        let mut older = sample();
+        older.runtime_manifest = None;
+        let json = older.to_json();
+        assert!(!json.contains("runtime_manifest"));
+        let parsed = IdentityRequest::from_json(&json).expect("parses");
+        assert_eq!(parsed, older);
+        assert_eq!(parsed.runtime_manifest_bytes().expect("checked"), None);
+    }
+
+    /// A manifest that does not hash to `rm_digest` is refused by name.
+    #[test]
+    fn test_identity_request_rejects_manifest_that_does_not_hash_to_rm_digest() {
+        let mut tampered = sample();
+        tampered.runtime_manifest = Some(hex::encode(b"another manifest"));
+        let err = IdentityRequest::from_json(&tampered.to_json()).expect_err("refused");
+        assert!(matches!(
+            err,
+            IdentityRequestError::ManifestDigestMismatch { .. }
+        ));
+        let mut not_hex = sample();
+        not_hex.runtime_manifest = Some("zz".to_string());
+        assert!(matches!(
+            IdentityRequest::from_json(&not_hex.to_json()),
+            Err(IdentityRequestError::ManifestHex(_))
+        ));
     }
 }

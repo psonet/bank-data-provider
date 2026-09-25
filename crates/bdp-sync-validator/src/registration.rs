@@ -3,13 +3,18 @@
 //!
 //! A registration is the SRA's attester key certifying the enclave key. The
 //! attester key is the organisation's secp256k1 wallet key and its Ethereum
-//! address is the SRA's identity in L2's `AttesterRegistry`. The verifier
+//! address is the SRA's identity in L2's `AttestersRegistry`. The verifier
 //! checks:
 //!
 //! 1. the recoverable secp256k1 signature: it must verify under the
 //!    embedded compressed public key **and** recover to that key's address;
 //! 2. that the registration certifies **this** enclave: the presented
 //!    `enclave_public_key`, the report's measurement, and `rm_digest`;
+//! 2b. for a version-2 payload, the enclave's own signature over the attester
+//!    address: `Ed25519(DST ‖ 0x15 ‖ attester_address)` under the certified
+//!    enclave key. Check 1 proves the attester certifies the enclave; this is
+//!    the only thing that proves the reverse, so a stream whose registration
+//!    carries it cannot be re-claimed by another attester;
 //! 3. that the attester address is one the consumer trusts (its registry
 //!    of operators — the design's L2 registry, or a local list).
 //!
@@ -19,10 +24,11 @@
 //! ```text
 //! attester_address = keccak256( uncompressed attester_pk without the
 //!                               0x04 prefix, 64 bytes )[12..32]
-//! payload = 0x01 ‖ enclave_pk ‖ rm_digest
+//! payload = version ‖ enclave_pk ‖ rm_digest
 //!         ‖ u32le(n) ‖ [u32le(len) ‖ measurement]*
 //!         ‖ u32le(n) ‖ [u32le(len) ‖ name ‖ u32le(version)]*
 //!         ‖ attester_pk (33, compressed secp256k1)
+//!         ‖ enclave_attester_sig (64, version 2 only)
 //! signature = secp256k1 recoverable ECDSA over
 //!             keccak256(DST ‖ 0x21 ‖ payload), r(32) ‖ s(32) ‖ v(1)
 //! ```
@@ -32,6 +38,9 @@
 
 use std::fmt;
 
+use ed25519_dalek::{
+    Signature as Ed25519Signature, Verifier as _, VerifyingKey as Ed25519VerifyingKey,
+};
 use k256::ecdsa::signature::hazmat::PrehashVerifier;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use sha3::{Digest, Keccak256};
@@ -40,12 +49,21 @@ use bdp_seal_codec::wire::push_u32;
 
 pub use bdp_seal_codec::address::{AttesterAddress, ATTESTER_ADDRESS_LEN};
 
-use crate::domain::{push_len_prefixed, tagged_message, TAG_DEPLOYMENT_REGISTRATION};
+use crate::domain::{
+    push_len_prefixed, tagged_message, TAG_ATTESTER_BINDING, TAG_DEPLOYMENT_REGISTRATION,
+};
 
 // ── Constants ────────────────────────────────────────────────────────────
 
-/// Serialization version of the registration payload this verifier knows.
+/// Serialization version of a payload with no enclave binding.
 pub const REGISTRATION_VERSION: u8 = 1;
+
+/// Serialization version of a payload whose tail is the enclave's signature
+/// over the attester address.
+pub const REGISTRATION_VERSION_BOUND: u8 = 2;
+
+/// Length of that signature.
+pub const ENCLAVE_SIG_LEN: usize = 64;
 
 /// Length of a compressed secp256k1 public key.
 pub const ATTESTER_PUBLIC_KEY_LEN: usize = 33;
@@ -75,13 +93,17 @@ pub struct RegistrationFields<'a> {
     pub attester_public_key: &'a [u8],
     /// Recoverable secp256k1 signature over the payload, `r ‖ s ‖ v`.
     pub signature: &'a [u8],
+    /// The enclave's `Ed25519(DST ‖ 0x15 ‖ attester_address)` over the
+    /// attester address, when the stream carries one (payload version 2). An
+    /// empty slice is the version-1 shape.
+    pub enclave_attester_sig: &'a [u8],
 }
 
 impl RegistrationFields<'_> {
     /// Canonical payload bytes.
     pub fn payload_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
-        out.push(REGISTRATION_VERSION);
+        out.push(self.version());
         out.extend_from_slice(self.enclave_public_key);
         out.extend_from_slice(self.rm_digest);
         push_u32(&mut out, self.measurements.len());
@@ -94,7 +116,18 @@ impl RegistrationFields<'_> {
             out.extend_from_slice(&version.to_le_bytes());
         }
         out.extend_from_slice(self.attester_public_key);
+        out.extend_from_slice(self.enclave_attester_sig);
         out
+    }
+
+    /// The version these fields serialize as: 2 when the enclave binding is
+    /// present, 1 when it is not.
+    pub fn version(&self) -> u8 {
+        if self.enclave_attester_sig.is_empty() {
+            REGISTRATION_VERSION
+        } else {
+            REGISTRATION_VERSION_BOUND
+        }
     }
 
     /// The bytes the attester signed.
@@ -132,6 +165,11 @@ pub enum RegistrationVerificationError {
     /// The registration certifies a different enclave key.
     #[error("registration certifies a different enclave key")]
     EnclaveKeyMismatch,
+    /// The enclave's signature over the attester address is not valid under
+    /// the certified enclave key, or names another address: this enclave did
+    /// not consent to this attester.
+    #[error("the enclave did not sign this attester's address")]
+    EnclaveBindingInvalid,
     /// The report's measurement is not in the registered set.
     #[error("registration does not list the report's measurement")]
     MeasurementNotRegistered,
@@ -147,7 +185,7 @@ pub enum RegistrationVerificationError {
 ///
 /// Returns the attester address. Whether that attester is *registered* is
 /// not decided here: an infrastructure runs one attester, its registry is
-/// L2's `AttesterRegistry`, and a verifier that wants membership asks the
+/// L2's `AttestersRegistry`, and a verifier that wants membership asks the
 /// chain (the transaction processor does); this crate only establishes
 /// which attester signed.
 ///
@@ -184,7 +222,32 @@ pub fn verify_registration(
     if reg.rm_digest != rm_digest {
         return Err(RegistrationVerificationError::ManifestMismatch);
     }
+    verify_enclave_binding(reg, enclave_public_key, &address)?;
     Ok(address)
+}
+
+/// The enclave's consent to the attester that certified it, when the stream
+/// carries one. A version-1 registration carries none, which is not an error
+/// here: L2's registration floor is what makes it one.
+fn verify_enclave_binding(
+    reg: &RegistrationFields<'_>,
+    enclave_public_key: &[u8; 32],
+    attester: &AttesterAddress,
+) -> Result<(), RegistrationVerificationError> {
+    if reg.enclave_attester_sig.is_empty() {
+        return Ok(());
+    }
+    let sig: [u8; ENCLAVE_SIG_LEN] = reg
+        .enclave_attester_sig
+        .try_into()
+        .map_err(|_| RegistrationVerificationError::EnclaveBindingInvalid)?;
+    let key = Ed25519VerifyingKey::from_bytes(enclave_public_key)
+        .map_err(|_| RegistrationVerificationError::EnclaveBindingInvalid)?;
+    key.verify_strict(
+        &tagged_message(TAG_ATTESTER_BINDING, attester.as_bytes()),
+        &Ed25519Signature::from_bytes(&sig),
+    )
+    .map_err(|_| RegistrationVerificationError::EnclaveBindingInvalid)
 }
 
 /// Parse the disclosed compressed public key.
@@ -245,6 +308,7 @@ mod tests {
             }],
             rm_digest: RM,
             attester_public_key: [0; PROVER_PK_LEN],
+            enclave_attester_sig: None,
         });
         (key, reg)
     }
@@ -260,11 +324,64 @@ mod tests {
             rm_digest: &reg.payload.rm_digest,
             attester_public_key: &reg.payload.attester_public_key,
             signature: &reg.signature,
+            enclave_attester_sig: reg
+                .payload
+                .enclave_attester_sig
+                .as_ref()
+                .map_or(&[][..], |s| &s[..]),
         }
     }
 
     fn tcb() -> Vec<(String, u32)> {
         vec![("snp".to_string(), 21)]
+    }
+
+    /// The consumer-side half of the binding: the byte layout matches the
+    /// prover's version-2 payload, a genuine binding verifies, and a stream
+    /// whose registration was re-signed by another attester is refused —
+    /// without waiting for L2 to say so.
+    #[test]
+    fn test_enclave_binding_is_checked_on_the_wire() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let enclave = SigningKey::from_bytes(&[7u8; 32]);
+        let enclave_pk = enclave.verifying_key().to_bytes();
+        let key = AttesterKey::from_seed([9; 32]).expect("valid secp256k1 scalar");
+        let other = AttesterKey::from_seed([11; 32]).expect("valid secp256k1 scalar");
+
+        let signed_for = |addr: &AttesterAddress, signer: &AttesterKey| {
+            let sig = enclave
+                .sign(&tagged_message(TAG_ATTESTER_BINDING, addr.as_bytes()))
+                .to_bytes();
+            signer.sign(RegistrationPayload {
+                enclave_public_key: enclave_pk,
+                measurements: vec![vec![0x4D; 48]],
+                platform_tcb: vec![TcbComponent {
+                    name: "snp".into(),
+                    version: 21,
+                }],
+                rm_digest: RM,
+                attester_public_key: [0; PROVER_PK_LEN],
+                enclave_attester_sig: Some(sig),
+            })
+        };
+
+        let tcb = tcb();
+        let reg = signed_for(&key.address(), &key);
+        let f = fields(&reg, &tcb);
+        assert_eq!(f.version(), REGISTRATION_VERSION_BOUND);
+        assert_eq!(f.payload_bytes(), reg.payload.to_bytes());
+        assert_eq!(
+            verify_registration(&f, &enclave_pk, &[0x4D; 48], &RM).expect("bound"),
+            key.address()
+        );
+
+        // The enclave consented to `key`; `other` re-signs the same payload.
+        let squat = signed_for(&key.address(), &other);
+        assert!(matches!(
+            verify_registration(&fields(&squat, &tcb), &enclave_pk, &[0x4D; 48], &RM),
+            Err(RegistrationVerificationError::EnclaveBindingInvalid)
+        ));
     }
 
     #[test]

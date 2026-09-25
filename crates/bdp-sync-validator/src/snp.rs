@@ -111,6 +111,9 @@ pub enum SnpVerificationError {
     /// The chain or the report signature did not verify.
     #[error("chain / report signature verification failed: {0}")]
     ChainVerification(String),
+    /// The VEK's issuer names no AMD product line this verifier knows.
+    #[error("VEK issuer `{0}` names no known AMD product line (Milan, Genoa, Turin)")]
+    UnknownProduct(String),
     /// `REPORT_DATA` is not the identity binding of the presented key.
     #[error(transparent)]
     IdentityBinding(#[from] AttestationVerificationError),
@@ -165,6 +168,58 @@ impl SnpReportSummary {
             revocation: self.revocation.clone(),
             local_signing_key: None,
         }
+    }
+}
+
+// ── SnpProduct ───────────────────────────────────────────────────────────
+
+/// The AMD EPYC product line a VEK was issued for.
+///
+/// AMD runs one ASK/ARK pair per product line and names the line in the
+/// issuer of every VCEK and VLEK it signs (`CN=SEV-Milan`,
+/// `CN=SEV-VLEK-Genoa`, …). The L2 enclave registry keys its TCB floors by
+/// product line and needs the caller to name it; reading it out of the
+/// certificate keeps the operator from naming the wrong one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SnpProduct {
+    Milan,
+    Genoa,
+    Turin,
+}
+
+impl SnpProduct {
+    /// The product line the VEK's issuer names.
+    pub fn from_vek(vek_der: &[u8]) -> Result<Self, SnpVerificationError> {
+        let cert = x509_cert::Certificate::from_der(vek_der)
+            .map_err(|e| SnpVerificationError::InvalidCertificate(e.to_string()))?;
+        // RFC 4514 rendering: `CN=SEV-Milan,O=Advanced Micro Devices,…`.
+        let issuer = cert.tbs_certificate.issuer.to_string();
+        issuer
+            .split(',')
+            .find_map(|part| part.trim().strip_prefix("CN="))
+            .and_then(|cn| cn.rsplit('-').next())
+            .and_then(|line| match line {
+                "Milan" => Some(Self::Milan),
+                "Genoa" => Some(Self::Genoa),
+                "Turin" => Some(Self::Turin),
+                _ => None,
+            })
+            .ok_or(SnpVerificationError::UnknownProduct(issuer))
+    }
+
+    /// The line's name as AMD spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Milan => "Milan",
+            Self::Genoa => "Genoa",
+            Self::Turin => "Turin",
+        }
+    }
+}
+
+impl fmt::Display for SnpProduct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -892,6 +947,26 @@ mod amd_fixture_tests {
             milan::ask().expect("ask").to_der().expect("der"),
             milan::ark().expect("ark").to_der().expect("der"),
         ]
+    }
+
+    /// The Milan VCEK's issuer is `CN=SEV-Milan`; the generated test PKI's
+    /// issuer names no product line and is refused.
+    #[test]
+    fn test_product_line_is_read_from_the_vcek_issuer() {
+        assert_eq!(
+            SnpProduct::from_vek(VCEK_DER).expect("product"),
+            SnpProduct::Milan
+        );
+        assert_eq!(SnpProduct::Milan.to_string(), "Milan");
+        let ask = milan::ask().expect("ask").to_der().expect("der");
+        assert_eq!(
+            SnpProduct::from_vek(&ask).expect("the ASK is issued by ARK-Milan"),
+            SnpProduct::Milan
+        );
+        assert!(matches!(
+            SnpProduct::from_vek(b"not a certificate"),
+            Err(SnpVerificationError::InvalidCertificate(_))
+        ));
     }
 
     #[test]

@@ -10,6 +10,10 @@ bdp-misc.workspace = true
 bdp-grpc.workspace = true
 bdp-sync-validator.workspace = true
 bdp-sync-prover.workspace = true
+# `cli fs-epoch advance`: the fingerprint service's epoch directory
+# (`GetEpoch`) and the entry layout the L2 registry verifies
+bdp-fingerprint.workspace = true
+bdp-seal-codec.workspace = true
 
 # `cli tee measure`: the SEV-SNP launch-digest calculator
 sev.workspace = true
@@ -30,6 +34,7 @@ tokio-stream.workspace = true
 
 # Serialization and cryptography
 hex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 ed25519-dalek.workspace = true
 rand_core.workspace = true
@@ -40,6 +45,25 @@ zeroize.workspace = true
 # Date/time
 chrono.workspace = true
 
+thiserror.workspace = true
+# The chain's own contract bindings: `sol!` generates the EnclaveRegistry
+# call structs, selectors and error catalogue from the compiled ABIs, so
+# this CLI encodes what the deployed contract accepts. The default
+# `interfaces` feature is what carries them; `alloy-sol-types` and
+# `alloy-primitives` are the traits and argument types they are built on.
+pso-chain-abi = "0.30"
+alloy-sol-types = "1"
+# `serde`: the node's `fsEpoch_head` answers with a hex `bytes32`.
+alloy-primitives = { version = "1", default-features = false, features = ["std", "serde"] }
+# `cli attester register`: the L2 client. The wallet provider signs each
+# transaction with the attester key, sends it and polls for the receipt;
+# `rustls` keeps OpenSSL out of the tree (`cargo tree -i openssl-sys` is
+# empty). The same crates the chain's own CLI talks to its nodes with.
+alloy-provider = { version = "2", default-features = false, features = ["reqwest", "reqwest-rustls-tls"] }
+alloy-network = "2"
+alloy-signer-local = "2"
+alloy-rpc-types-eth = "2"
+
 # CLI
 clap.workspace = true
 tabular = "0.2"
@@ -47,6 +71,10 @@ tabular = "0.2"
 [dev-dependencies]
 # Testing — isolated filesystem for write_secret_file
 tempfile = "3"
+# Testing — the stand-in committee's keys for epoch chains
+bdp-sync-prover = { workspace = true, features = ["test-util"] }
+# Testing — a stub L2 node for the JSON-RPC path
+wiremock = "0.6"
 
 [lints]
 workspace = true

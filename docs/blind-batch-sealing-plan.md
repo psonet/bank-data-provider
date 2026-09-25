@@ -120,7 +120,7 @@ occupy exactly one live pool (including the rollover overlap I0 conservatively r
 
 FS apply-time checks:
 
-1. `attester_sig` by an attester registered on L2 (the `AttesterRegistry`; never an enclave key); ctx→attester binding;
+1. `attester_sig` by an attester registered on L2 (the `AttestersRegistry`; never an enclave key); ctx→attester binding;
 2. ctx not SEALED, `seal_id` fresh;
 3. `count == n_claims(ctx, fs_epoch)` — **nonzero**, bound to a *single* epoch's pool, and
    **never the cross-epoch sum** (summing would let boundary duplicates inflate the count);

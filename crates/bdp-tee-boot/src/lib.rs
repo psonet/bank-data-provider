@@ -98,11 +98,12 @@ pub fn local_enclave(
 pub fn write_identity_request(
     config: &TeeConfig,
     enclave: &dyn EnclaveOperations,
+    attester: Option<&AttesterAddress>,
 ) -> Result<Option<String>, BootError> {
     let Some(path) = &config.identity_request_file else {
         return Ok(None);
     };
-    let request = bdp_sync_prover::IdentityRequest::from_enclave(enclave);
+    let request = bdp_sync_prover::IdentityRequest::from_enclave(enclave, attester);
     std::fs::write(path, request.to_json()).map_err(|e| BootError::IdentityRequestFile {
         path: path.clone(),
         reason: e.to_string(),
@@ -286,6 +287,96 @@ mod tests {
         assert!(build_enclave(&snp, manifest()).await.is_err());
     }
 
+    /// The enclave signs the configured attester's address into the boot
+    /// document, so the registration the operator issues from it is version 2
+    /// and no other attester can claim this deployment. With no attester
+    /// configured the field is absent rather than empty.
+    #[test]
+    fn test_write_identity_request_binds_the_configured_attester() {
+        use bdp_sync_prover::identity::attester_binding_message;
+        use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let path = dir
+            .path()
+            .join("identity-request.json")
+            .to_string_lossy()
+            .into_owned();
+        let cfg = TeeConfig {
+            sealing_key: "cd".repeat(32),
+            identity_request_file: Some(path.clone()),
+            ..TeeConfig::default()
+        };
+        let enclave = local_enclave(&cfg, manifest()).expect("enclave");
+        let attester = AttesterAddress::from_bytes([0xAB; 20]);
+
+        write_identity_request(&cfg, &enclave, Some(&attester)).expect("written");
+        let parsed = bdp_sync_prover::IdentityRequest::from_json(
+            &std::fs::read_to_string(&path).expect("read back"),
+        )
+        .expect("parses");
+        let sig = parsed
+            .attester_binding_bytes()
+            .expect("hex")
+            .expect("the enclave signed the attester");
+        VerifyingKey::from_bytes(&enclave.public_key())
+            .expect("enclave key")
+            .verify_strict(
+                &attester_binding_message(attester.as_bytes()),
+                &Signature::from_bytes(&sig),
+            )
+            .expect("valid under the enclave key");
+
+        // Another address is not what was signed.
+        assert!(VerifyingKey::from_bytes(&enclave.public_key())
+            .expect("enclave key")
+            .verify_strict(
+                &attester_binding_message(&[0xCD; 20]),
+                &Signature::from_bytes(&sig),
+            )
+            .is_err());
+
+        write_identity_request(&cfg, &enclave, None).expect("written");
+        let unbound = bdp_sync_prover::IdentityRequest::from_json(
+            &std::fs::read_to_string(&path).expect("read back"),
+        )
+        .expect("parses");
+        assert!(unbound.attester_binding.is_none());
+    }
+
+    /// The boot document carries the manifest bytes an on-chain
+    /// registration submits, and they hash to its `rm_digest`.
+    #[test]
+    fn test_write_identity_request_carries_the_manifest_bytes() {
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let path = dir
+            .path()
+            .join("identity-request.json")
+            .to_string_lossy()
+            .into_owned();
+        let cfg = TeeConfig {
+            sealing_key: "ab".repeat(32),
+            identity_request_file: Some(path.clone()),
+            ..TeeConfig::default()
+        };
+        let enclave = local_enclave(&cfg, manifest()).expect("enclave");
+        assert_eq!(
+            write_identity_request(&cfg, &enclave, None).expect("written"),
+            Some(path.clone())
+        );
+        let json = std::fs::read_to_string(&path).expect("read back");
+        let parsed =
+            bdp_sync_prover::IdentityRequest::from_json(&json).expect("boot document parses");
+        assert_eq!(parsed.platform, "local");
+        assert_eq!(parsed.rm_digest, hex::encode(enclave.rm_digest()));
+        assert_eq!(
+            parsed
+                .runtime_manifest_bytes()
+                .expect("hashes to rm_digest"),
+            Some(enclave.runtime_manifest().canonical_bytes())
+        );
+    }
+
     #[test]
     fn test_install_configured_registration() {
         use bdp_sync_prover::registration::{
@@ -314,6 +405,7 @@ mod tests {
             platform_tcb: vec![],
             rm_digest: *enclave.rm_digest(),
             attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
+            enclave_attester_sig: None,
         });
         let dir = std::env::temp_dir().join(format!("bdp-reg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("tmp dir");

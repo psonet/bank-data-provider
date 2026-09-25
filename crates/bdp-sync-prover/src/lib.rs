@@ -52,8 +52,9 @@ pub use bdp_seal_codec::wire;
 // Re-export the main types at crate root.
 pub use attestation::{
     AttestationReport, AttestedBatchCommitment, BatchSeal, EnclaveType, IdentityRequest,
-    PolicyFlags, TcbComponent, TeePlatform,
+    IdentityRequestError, PolicyFlags, TcbComponent, TeePlatform,
 };
+pub use bdp_seal_codec::epoch_entry::{EpochEntry, SignedEpochEntry};
 pub use enclave::{EnclaveError, EnclaveOperations};
 pub use identity::{
     identity_report_data, settlement_signing_message, CommitmentPayload, SessionContext,

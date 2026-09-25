@@ -20,7 +20,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
-use pilota::Bytes;
+use pilota::{Bytes, FastStr};
 use tracing::debug;
 use volo::net::tls::{ClientTlsConfig, TlsConnector};
 
@@ -33,9 +33,11 @@ use crate::net::pso::transaction_fingerprinting::common::v1::{
 use crate::net::pso::transaction_fingerprinting::common::v1::{Currency, Money};
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_request::Item, ComputeBatchFingerprintRequest, DedupStatus,
-    Direction, FingerprintServiceClient, FingerprintServiceClientBuilder, GetSealedBatchRequest,
-    SealBatchRequest, TransactionFingerprintData,
+    Direction, EpochEntry as ProtoEpochEntry, FingerprintServiceClient,
+    FingerprintServiceClientBuilder, GetEpochRequest, GetSealedBatchRequest,
+    GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, TransactionFingerprintData,
 };
+pub use bdp_seal_codec::epoch_entry::EpochEntry;
 
 /// A record's fingerprint: the 32-byte field element the service returned.
 ///
@@ -291,9 +293,11 @@ pub struct SealProposal {
 /// plus the height the seal applied at.
 ///
 /// The certificate travels with the key and the tag it verifies under, because
-/// the caller pins no committee. Nothing here is checked by this client: the
-/// bytes are handed on to the enclave, which verifies the handle under exactly
-/// these two values and discloses both with the seal it signs.
+/// the caller pins no committee, and with the signing epoch's directory entry,
+/// which says that key *is* the committee's key for the epoch. Nothing here is
+/// checked by this client: the bytes are handed on to the enclave, which
+/// verifies the handle under exactly the key and tag delivered, checks the
+/// entry names that key, and discloses all of it with the seal it signs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealAnswer {
     /// The finalized height the seal was applied at.
@@ -305,7 +309,10 @@ pub struct SealAnswer {
     pub fs_epoch: u32,
     /// The settlement day the committee dates the batch to.
     pub worldwide_day: u64,
-    /// The committee's threshold public key: BLS12-381 G2, compressed.
+    /// The committee's attestation public key `PK_att` for `fs_epoch` — the
+    /// key `handle_sig` verifies under, never the OPRF key: BLS12-381 G2,
+    /// compressed. The same key the epoch entry's `pk_att` carries in the
+    /// EIP-2537 layout.
     pub group_key: Vec<u8>,
     /// The RFC 9380 hash-to-curve tag `handle_sig` verifies under.
     pub dst: String,
@@ -317,6 +324,77 @@ pub struct SealAnswer {
     /// ([`get_sealed_batch`](FingerprintClient::get_sealed_batch)) may return
     /// a certificate for it. The sync that proposed it completes without one.
     pub handle_sig: Vec<u8>,
+    /// The signing epoch's self-certifying directory entry: the statement
+    /// that `group_key` is the committee's attestation key for `fs_epoch`,
+    /// signed by the epoch before it. `None` without a certificate, or when
+    /// the node answering does not hold the entry.
+    pub epoch_entry: Option<EpochEntry>,
+}
+
+impl From<SealBatchResponse> for SealAnswer {
+    fn from(r: SealBatchResponse) -> Self {
+        Self {
+            applied_height: r.applied_height,
+            fs_epoch: r.fs_epoch,
+            worldwide_day: r.worldwide_day,
+            group_key: r.group_key.to_vec(),
+            dst: r.dst.to_string(),
+            handle_sig: r.handle_sig.to_vec(),
+            epoch_entry: r.epoch_entry.as_ref().map(epoch_entry_of),
+        }
+    }
+}
+
+impl From<GetSealedBatchResponse> for SealAnswer {
+    fn from(r: GetSealedBatchResponse) -> Self {
+        Self {
+            applied_height: r.applied_height,
+            fs_epoch: r.fs_epoch,
+            worldwide_day: r.worldwide_day,
+            group_key: r.group_key.to_vec(),
+            dst: r.dst.to_string(),
+            handle_sig: r.handle_sig.to_vec(),
+            epoch_entry: r.epoch_entry.as_ref().map(epoch_entry_of),
+        }
+    }
+}
+
+/// The wire entry as delivered, field for field. Nothing is checked: the
+/// enclave runs the consistency check before a seal carries the entry, and
+/// the chain CLI before it sends one.
+fn epoch_entry_of(e: &ProtoEpochEntry) -> EpochEntry {
+    EpochEntry {
+        epoch: e.epoch,
+        canonical: e.canonical.to_vec(),
+        digest: e.digest.to_vec(),
+        sig_prev: e.sig_prev.to_vec(),
+        pk_att: e.pk_att.to_vec(),
+        dst: e.dst.to_string(),
+        start_wwd: e.start_wwd,
+        members_hash: e.members_hash.to_vec(),
+        prev_hash: e.prev_hash.to_vec(),
+    }
+}
+
+/// The same mapping the other way, for anything that serves an entry: the
+/// CLI's directory tests, the stand-in service and the fake one all put a
+/// delivered entry back on the wire, and a resynced IDL field is then one
+/// edit rather than four.
+impl From<&EpochEntry> for ProtoEpochEntry {
+    fn from(e: &EpochEntry) -> Self {
+        Self {
+            epoch: e.epoch,
+            canonical: Bytes::from(e.canonical.clone()),
+            digest: Bytes::from(e.digest.clone()),
+            sig_prev: Bytes::from(e.sig_prev.clone()),
+            pk_att: Bytes::from(e.pk_att.clone()),
+            dst: FastStr::from(e.dst.clone()),
+            start_wwd: e.start_wwd,
+            members_hash: Bytes::from(e.members_hash.clone()),
+            prev_hash: Bytes::from(e.prev_hash.clone()),
+            _unknown_fields: Default::default(),
+        }
+    }
 }
 
 /// A client of the fingerprint service's v2 surface.
@@ -429,7 +507,7 @@ impl FingerprintClient {
             // Identity fields: the wire carries them and the service does not
             // verify them yet. `attester_sig`/`attester` are the organisation's
             // attester-key signature over the page and its address (checked by
-            // the service against the L2 AttesterRegistry, never an enclave key);
+            // the service against the L2 AttestersRegistry, never an enclave key);
             // this client holds no attester key, so they stay empty until the
             // page canonicalisation is pinned with the service.
             attester_sig: Default::default(),
@@ -541,14 +619,7 @@ impl FingerprintClient {
                 reason: "the service answered that the batch was not sealed".to_string(),
             });
         }
-        Ok(SealAnswer {
-            applied_height: response.applied_height,
-            fs_epoch: response.fs_epoch,
-            worldwide_day: response.worldwide_day,
-            group_key: response.group_key.to_vec(),
-            dst: response.dst.to_string(),
-            handle_sig: response.handle_sig.to_vec(),
-        })
+        Ok(response.into())
     }
 
     /// Read a batch's finalized seal record by cursor (RFC-0015
@@ -576,14 +647,27 @@ impl FingerprintClient {
         if !response.sealed {
             return Ok(None);
         }
-        Ok(Some(SealAnswer {
-            applied_height: response.applied_height,
-            fs_epoch: response.fs_epoch,
-            worldwide_day: response.worldwide_day,
-            group_key: response.group_key.to_vec(),
-            dst: response.dst.to_string(),
-            handle_sig: response.handle_sig.to_vec(),
-        }))
+        Ok(Some(response.into()))
+    }
+
+    /// Read one epoch of the committee's self-certifying directory
+    /// (`GetEpoch`): a pure read of finalized state.
+    ///
+    /// `Ok(None)` when the service answers `NOT_FOUND` — the epoch is not
+    /// finalized there, or its chain back to epoch 0 is incomplete. The
+    /// entry is delivered as is; [`EpochEntry::check`] is the caller's.
+    pub async fn get_epoch(&self, epoch: u32) -> Result<Option<EpochEntry>, FingerprintError> {
+        let request = GetEpochRequest {
+            epoch,
+            _unknown_fields: Default::default(),
+        };
+        match self.call(self.inner.get_epoch(request)).await {
+            Ok(response) => Ok(response.entry.as_ref().map(epoch_entry_of)),
+            Err(FingerprintError::Status {
+                code: "not_found", ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Run one call under the configured deadline, mapping a status — typed
@@ -1043,6 +1127,82 @@ mod tests {
             Bytes::from_static(&[0xFF, 0xFF, 0xFF]),
         );
         assert_eq!(status_error(&garbage).label(), "aborted");
+    }
+
+    /// A wire entry, every field distinct, so a dropped or swapped field
+    /// shows in the mapping.
+    fn wire_entry() -> ProtoEpochEntry {
+        ProtoEpochEntry {
+            epoch: 7,
+            canonical: Bytes::from_static(&[0x01, 0x02]),
+            digest: Bytes::from_static(&[0x03; 32]),
+            sig_prev: Bytes::from_static(&[0x04; 128]),
+            pk_att: Bytes::from_static(&[0x05; 256]),
+            dst: "PSO-FP-v1-SEAL".into(),
+            start_wwd: 20_260_910,
+            members_hash: Bytes::from_static(&[0x06; 32]),
+            prev_hash: Bytes::from_static(&[0x07; 32]),
+            _unknown_fields: Default::default(),
+        }
+    }
+
+    fn certificate(epoch_entry: Option<ProtoEpochEntry>) -> SealBatchResponse {
+        SealBatchResponse {
+            sealed: true,
+            applied_height: 12,
+            fs_epoch: 7,
+            worldwide_day: 20_260_910,
+            group_key: Bytes::from_static(&[0xAA; 96]),
+            dst: "PSO-FP-v1-SEAL".into(),
+            handle_sig: Bytes::from_static(&[0xBB; 48]),
+            epoch_entry,
+            _unknown_fields: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_seal_answer_carries_the_entry_when_the_service_delivers_one() {
+        let answer = SealAnswer::from(certificate(Some(wire_entry())));
+        assert_eq!(
+            (answer.applied_height, answer.fs_epoch, answer.worldwide_day),
+            (12, 7, 20_260_910)
+        );
+        assert_eq!(answer.group_key, vec![0xAA; 96]);
+        assert_eq!(answer.dst, "PSO-FP-v1-SEAL");
+        assert_eq!(answer.handle_sig, vec![0xBB; 48]);
+        let entry = answer
+            .epoch_entry
+            .expect("the entry travels with the certificate");
+        assert_eq!(entry.epoch, 7);
+        assert_eq!(entry.canonical, vec![0x01, 0x02]);
+        assert_eq!(entry.digest, vec![0x03; 32]);
+        assert_eq!(entry.sig_prev, vec![0x04; 128]);
+        assert_eq!(entry.pk_att, vec![0x05; 256]);
+        assert_eq!(entry.dst, "PSO-FP-v1-SEAL");
+        assert_eq!(entry.start_wwd, 20_260_910);
+        assert_eq!(entry.members_hash, vec![0x06; 32]);
+        assert_eq!(entry.prev_hash, vec![0x07; 32]);
+    }
+
+    #[test]
+    fn a_seal_answer_without_an_entry_is_still_a_certificate() {
+        let answer = SealAnswer::from(certificate(None));
+        assert_eq!(answer.epoch_entry, None);
+        assert_eq!(answer.handle_sig, vec![0xBB; 48]);
+
+        // The recovery read maps the same way, entry included.
+        let read = SealAnswer::from(GetSealedBatchResponse {
+            sealed: true,
+            applied_height: 12,
+            fs_epoch: 7,
+            worldwide_day: 20_260_910,
+            group_key: Bytes::from_static(&[0xAA; 96]),
+            dst: "PSO-FP-v1-SEAL".into(),
+            handle_sig: Bytes::from_static(&[0xBB; 48]),
+            epoch_entry: Some(wire_entry()),
+            ..Default::default()
+        });
+        assert_eq!(read, SealAnswer::from(certificate(Some(wire_entry()))));
     }
 
     #[tokio::test]

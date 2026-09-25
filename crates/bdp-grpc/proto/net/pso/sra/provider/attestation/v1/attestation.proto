@@ -117,12 +117,19 @@ message RuntimeManifest {
 //   attester_address = keccak256(uncompressed attester_public_key without
 //                                its 0x04 prefix, 64 bytes)[12..32]
 //                      -- the standard Ethereum derivation
-//   payload = 0x01 || enclave_public_key || rm_digest        (from the SyncCommitment)
+//   payload = version || enclave_public_key || rm_digest     (from the SyncCommitment)
 //           || u32le(n) || [u32le(len) || measurement]*
 //           || u32le(n) || [u32le(len) || name || u32le(version)]*
 //           || attester_public_key                            (33, compressed)
+//           || enclave_attester_sig                  (64, version 0x02 only)
 //   signature = secp256k1_recoverable(keccak256(
 //                   "bdp-enclave-v1" || 0x21 || payload))
+//
+// Version 0x02 additionally carries the ENCLAVE's signature over the
+// attester address, Ed25519("bdp-enclave-v1" || 0x15 || attester_address)
+// under `enclave_public_key`. Version 0x01 proves the attester certifies the
+// enclave; only this proves the reverse, so without it any attester holding
+// a copy of this stream could claim the deployment on L2.
 //
 // The message is NOT wrapped in an EIP-191 envelope: the domain tag
 // separates it, and L2 verifies it the same keccak-then-ecrecover way.
@@ -148,6 +155,12 @@ message DeploymentRegistration {
   // the group order. `ecrecover(keccak256(message), signature)` yields the
   // attester address.
   bytes signature = 6;
+  // The enclave's consent to the attester certifying it: 64 bytes,
+  // Ed25519("bdp-enclave-v1" || 0x15 || attester_address) under
+  // `enclave_public_key`, taken in-TEE at boot. Present makes the signed
+  // payload version 0x02; empty is the version-0x01 shape, which L2's
+  // EnclaveRegistry refuses once its registration floor is raised.
+  bytes enclave_attester_sig = 7;
 }
 
 // Hardware-backed attestation report binding the enclave signing key and

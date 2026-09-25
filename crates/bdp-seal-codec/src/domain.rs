@@ -8,6 +8,7 @@
 //! SETTLEMENT      0x12   sig = Ed25519(DST ‖ 0x12 ‖ settlement_payload)
 //! SYNC_COMMITMENT 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
 //! RA_TLS          0x14   report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_public_key) ‖ rm_digest)
+//! ATTESTER_BINDING 0x15  sig = Ed25519(DST ‖ 0x15 ‖ attester_address)
 //! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
 //!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
 //! ```
@@ -28,6 +29,13 @@ pub const TAG_SETTLEMENT: u8 = 0x12;
 pub const TAG_SYNC_COMMITMENT: u8 = 0x13;
 /// Tag of the RA-TLS certificate-key binding (RFC-0009).
 pub const TAG_RA_TLS: u8 = 0x14;
+/// Tag of the enclave's consent to the attester that may register it: the
+/// enclave signs the 20-byte attester address with its own key, so the
+/// address is transitively inside the report through `enclave_pk`. Without
+/// it, any attester holding a copy of the report and manifest could register
+/// the deployment under its own address (L2 `EnclaveRegistry`, payload
+/// version 2).
+pub const TAG_ATTESTER_BINDING: u8 = 0x15;
 /// Tag of the deployment registration: signed by the SRA's **attester**
 /// secp256k1 key over `keccak256` of the tagged message, not by the enclave
 /// key. It shares the tag space so no artefact of one key can be mistaken

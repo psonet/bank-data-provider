@@ -309,7 +309,7 @@ reserved.
   unsealable (`invalid_amount`) rather than wrapping. Each claimed batch's
   outcome is counted in `prover_seals_total{outcome}` (`sealed`,
   `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`,
-  `committee_error`).
+  `epoch_entry_invalid`, `committee_error`).
 - The tally is per `(ctx, fs_epoch)`: the records claimed under one
   context in one sync, split by the claim pool the service recorded each
   in (`ItemFingerprint.fs_epoch`). A sync whose claimed records straddle
