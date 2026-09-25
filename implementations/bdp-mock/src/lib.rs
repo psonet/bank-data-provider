@@ -498,9 +498,7 @@ impl AccountIntegration for MockIntegration {
                 message: format!("Failed to resolve consent_id: {}", e),
             })?
             .ok_or_else(|| DomainError::Internal {
-                message: format!(
-                    "No consent found for token: consent not yet authorized or data not generated"
-                ),
+                message: "No consent found for token: consent not yet authorized or data not generated".to_string(),
             })?;
 
         let accounts = self

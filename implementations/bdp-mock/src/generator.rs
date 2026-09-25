@@ -234,7 +234,7 @@ pub fn generate_transactions(
             let name = generate_tx_name(&mut rng, is_funding);
 
             let settlement_days =
-                rng.random_range(config.min_settlement_days..=config.max_settlement_days) as i64;
+                i64::from(rng.random_range(config.min_settlement_days..=config.max_settlement_days));
             let expected_settlement = tx_date + Duration::days(settlement_days);
 
             let (is_pending, settlement_date) = if tx_date > now {
@@ -280,13 +280,13 @@ pub fn generate_hourly_transactions(
 
     let daily_count =
         rng.random_range(config.min_transactions_per_day..=config.max_transactions_per_day);
-    let hourly_count = ((daily_count as f64) / 24.0).ceil() as u32;
+    let hourly_count = (f64::from(daily_count) / 24.0).ceil() as u32;
     if hourly_count == 0 {
         return vec![];
     }
 
     let bank_identifier = mock_bank_identifier(consent_id);
-    let hour_start = DateTime::from_timestamp(epoch_hour * 3600, 0).unwrap_or_else(|| Utc::now());
+    let hour_start = DateTime::from_timestamp(epoch_hour * 3600, 0).unwrap_or_else(Utc::now);
 
     (0..hourly_count)
         .map(|_| {

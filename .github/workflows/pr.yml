@@ -1,3 +1,24 @@
+#
+# JOB NAMING. Shared with the other psonet repositories so a check means the
+# same thing wherever you see it. The display `name:` is what appears in the
+# Checks UI and what branch protection keys on, so that is the part that is
+# kept identical:
+#
+#   lint          rustfmt + clippy + rustdoc + feature powerset
+#   test (n/m)    the test suite, partitioned
+#   typos         spelling
+#   supply chain  cargo deny + cargo audit + zepter
+#   semver        cargo-semver-checks on the published crate
+#   coverage      cargo llvm-cov, reported not enforced
+#   contracts     Solidity: forge fmt + forge test + storage layout
+#   proto         protobuf: buf format + lint + breaking
+#   build         compiled artifacts
+#   e2e           end-to-end suite against a live devnet
+#   ci            the aggregator; the one required status
+#   tag           version bump
+#
+# Job IDs match their display name. Where a repository has no such job, it is
+# simply absent rather than renamed onto something else.
 name: PR
 
 on:
@@ -23,8 +44,8 @@ jobs:
   # the base branch is reported but does not fail the PR, because this API
   # takes breaking changes on a semver major (cog decides the version from
   # `feat!:` commits) rather than by starting a new package version.
-  buf:
-    name: Buf format, lint, breaking
+  proto:
+    name: proto
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -46,8 +67,8 @@ jobs:
   # The Rust lint gate: fmt, clippy (three target groups), rustdoc and the
   # feature powerset. See .github/actions/rust-check for what is enforced and
   # what still reports.
-  check:
-    name: Format & lint
+  lint:
+    name: lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -58,7 +79,7 @@ jobs:
   # feature-specific suites run on both legs — they are a handful of tests
   # each and splitting them would cost more in container startup than it saves.
   test:
-    name: Unit & integration tests (${{ matrix.partition }}/2)
+    name: test (${{ matrix.partition }}/2)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -94,7 +115,7 @@ jobs:
   #                  a dependency exposing the same feature, which builds
   #                  cleanly today and silently changes what compiles
   supply-chain:
-    name: deny + audit + zepter
+    name: supply chain
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -147,7 +168,7 @@ jobs:
   # figure for a tree whose test-to-production line ratio is 0.75 and whose
   # CLI has no tests at all.
   coverage:
-    name: coverage (report only)
+    name: coverage
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -181,7 +202,7 @@ jobs:
           retention-days: 14
 
   build:
-    name: Build server binaries (non-dev + devmode)
+    name: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -197,7 +218,7 @@ jobs:
           retention-days: 7
 
   images:
-    name: Build & push PR images
+    name: images
     runs-on: ubuntu-latest
     needs: build
     # Skip pushing for PRs from forks: GITHUB_TOKEN is read-only in that case
@@ -248,11 +269,11 @@ jobs:
   # editing the protected-branch settings too, and a job that is skipped for a
   # legitimate reason (images, on a fork PR) reads as "pending" forever. This
   # fails when any dependency failed or was cancelled, and tolerates a skip.
-  ci-success:
-    name: ci success
+  ci:
+    name: ci
     runs-on: ubuntu-latest
     if: always()
-    needs: [buf, check, test, build, images, typos, supply-chain, coverage]
+    needs: [proto, lint, test, build, images, typos, supply-chain, coverage]
     steps:
       - name: Check dependency results
         env:

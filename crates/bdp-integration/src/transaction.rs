@@ -83,6 +83,12 @@ pub struct Transaction {
 impl Transaction {
     /// Construct a new `Transaction` with `id_hash` and `content_hash`
     /// computed automatically from the content fields.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "every parameter is a distinct content field that feeds the \
+                  content hash; grouping them into a struct would just move \
+                  the same nine values behind one more name"
+    )]
     pub fn new(
         id: String,
         bank_identifier: String,
@@ -97,24 +103,27 @@ impl Transaction {
         let id_hash: Hash = Sha256::digest(id.as_bytes()).into();
 
         let mut hasher = Sha256::new();
+        // Every update() below feeds the same bytes it always has: dropping a
+        // borrow does not change what AsRef<[u8]> yields, and u8::from(bool)
+        // is the same 0/1 the cast produced. The content hash is stable.
         hasher.update(&id);
         hasher.update(&bank_identifier);
         hasher.update(&name);
-        hasher.update(&[status.clone() as u8]);
-        hasher.update(&(amount.currency as u16).to_le_bytes());
-        hasher.update(&amount.base.to_le_bytes());
-        hasher.update(&amount.atto.to_le_bytes());
+        hasher.update([status.clone() as u8]);
+        hasher.update((amount.currency as u16).to_le_bytes());
+        hasher.update(amount.base.to_le_bytes());
+        hasher.update(amount.atto.to_le_bytes());
         hasher.update(
-            &initiation_date
+            initiation_date
                 .map_or(0i64, |d| d.timestamp())
                 .to_le_bytes(),
         );
         hasher.update(
-            &settlement_date
+            settlement_date
                 .map_or(0i64, |d| d.timestamp())
                 .to_le_bytes(),
         );
-        hasher.update(&[is_spending as u8]);
+        hasher.update([u8::from(is_spending)]);
 
         let content_hash: Hash = hasher.finalize().into();
 

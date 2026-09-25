@@ -1,3 +1,24 @@
+#
+# JOB NAMING. Shared with the other psonet repositories so a check means the
+# same thing wherever you see it. The display `name:` is what appears in the
+# Checks UI and what branch protection keys on, so that is the part that is
+# kept identical:
+#
+#   lint          rustfmt + clippy + rustdoc + feature powerset
+#   test (n/m)    the test suite, partitioned
+#   typos         spelling
+#   supply chain  cargo deny + cargo audit + zepter
+#   semver        cargo-semver-checks on the published crate
+#   coverage      cargo llvm-cov, reported not enforced
+#   contracts     Solidity: forge fmt + forge test + storage layout
+#   proto         protobuf: buf format + lint + breaking
+#   build         compiled artifacts
+#   e2e           end-to-end suite against a live devnet
+#   ci            the aggregator; the one required status
+#   tag           version bump
+#
+# Job IDs match their display name. Where a repository has no such job, it is
+# simply absent rather than renamed onto something else.
 name: Main
 
 # Runs on every push to main. Does the full verification pipeline (check,
@@ -27,8 +48,8 @@ jobs:
   # commit's git metadata); release.yml labels it with the version tag. The
   # BSR generates the Java, Kotlin and Go SDKs from it — no client code is
   # built here. `push_create_visibility` creates the module on first push.
-  buf:
-    name: Buf lint & push
+  proto:
+    name: proto (push)
     runs-on: ubuntu-latest
     if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
     permissions:
@@ -43,8 +64,8 @@ jobs:
           breaking: false
           push_create_visibility: public
 
-  check:
-    name: Format & lint
+  lint:
+    name: lint
     runs-on: ubuntu-latest
     # Skip the bot's own version-bump commits, otherwise every bump would
     # queue another full pipeline run (which might bump again, and so on).
@@ -56,7 +77,7 @@ jobs:
   # Two legs. nextest hashes test names into stable buckets, so each leg runs
   # half the workspace suite and the wall clock halves.
   test:
-    name: Unit & integration tests (${{ matrix.partition }}/2)
+    name: test (${{ matrix.partition }}/2)
     runs-on: ubuntu-latest
     if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
     strategy:
@@ -84,7 +105,7 @@ jobs:
   # (features declared but not propagated). All three read the dependency
   # graph rather than compiling it.
   supply-chain:
-    name: deny + audit + zepter
+    name: supply chain
     runs-on: ubuntu-latest
     if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
     steps:
@@ -123,7 +144,7 @@ jobs:
   # Coverage. Reported, never enforced: a threshold set before anyone has
   # seen the number is a guess.
   coverage:
-    name: coverage (report only)
+    name: coverage
     runs-on: ubuntu-latest
     if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
     steps:
@@ -155,7 +176,7 @@ jobs:
           retention-days: 14
 
   build:
-    name: Build server binaries (non-dev + devmode)
+    name: build
     runs-on: ubuntu-latest
     if: "!startsWith(github.event.head_commit.message, 'chore(version):') && !contains(github.event.head_commit.message, '[skip ci]')"
     steps:
@@ -168,11 +189,11 @@ jobs:
   # editing the protected-branch settings too, and a job that is skipped for a
   # legitimate reason reads as "pending" forever. This fails when any
   # dependency failed or was cancelled, and tolerates a skip.
-  ci-success:
-    name: ci success
+  ci:
+    name: ci
     runs-on: ubuntu-latest
     if: always()
-    needs: [buf, check, test, build, typos, supply-chain, coverage]
+    needs: [proto, lint, test, build, typos, supply-chain, coverage]
     steps:
       - name: Check dependency results
         env:
@@ -187,9 +208,9 @@ jobs:
           echo "all required jobs succeeded or were skipped"
 
   tag:
-    name: Bump version & tag
+    name: tag
     runs-on: ubuntu-latest
-    needs: [ci-success]
+    needs: [ci]
     steps:
       - uses: actions/checkout@v6
         with:

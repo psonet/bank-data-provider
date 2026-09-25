@@ -246,7 +246,7 @@ where
     };
 
     let now = Utc::now();
-    let expires_at = now + Duration::days(state.consent_config.consent_duration_days as i64);
+    let expires_at = now + Duration::days(i64::from(state.consent_config.consent_duration_days));
 
     // Determine if this is initial auth or re-auth (recovery)
     let is_reauth = record.provider_data.consent_token.is_some();
@@ -261,7 +261,7 @@ where
     // Update the consent record
     let mut updated = record.clone();
     updated.provider_data.consent_token = Some(consent_token.clone());
-    updated.provider_data.consent_id = Some(consent_id.to_string());
+    updated.provider_data.consent_id = Some(consent_id.clone());
     updated.set_authorized(now, expires_at);
 
     if let Err(e) = state.store.update(updated).await {
