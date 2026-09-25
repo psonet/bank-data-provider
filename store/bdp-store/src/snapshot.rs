@@ -34,7 +34,7 @@ impl<S: KvStore> SnapshotStore for SnapshotStoreKv<S> {
         cursor: &str,
     ) -> Result<Option<Snapshot>, DomainError> {
         let key = Self::key(consent_id, account_id, cursor);
-        match self.store.get(&key).await.map_err(kv_to_domain)? {
+        match self.store.get(&key).await.map_err(|e| kv_to_domain(&e))? {
             Some(bytes) => Ok(Some(deserialize(&bytes)?)),
             None => Ok(None),
         }
@@ -49,7 +49,10 @@ impl<S: KvStore> SnapshotStore for SnapshotStoreKv<S> {
     ) -> Result<(), DomainError> {
         let key = Self::key(consent_id, account_id, cursor);
         let value = serialize(snapshot)?;
-        self.store.put(&key, &value).await.map_err(kv_to_domain)
+        self.store
+            .put(&key, &value)
+            .await
+            .map_err(|e| kv_to_domain(&e))
     }
 }
 

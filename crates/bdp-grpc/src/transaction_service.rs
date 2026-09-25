@@ -71,12 +71,17 @@ type SyncPipeline<B, SS, T, HS, X, E> = TransactionSyncProver<
     E,
 >;
 
+/// The orchestrator this API wraps. Written out twice below otherwise, and
+/// long enough that the seven type parameters hide the shape.
+type WrappedOrchestrator<C, B, SS, T, HS, X, E> =
+    Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, X, E>>>;
+
 pub struct TransactionGrpcApi<C, B, SS, T, HS, X, E>
 where
     T: SyncCommitment + SyncCommitmentState,
     E: EnclaveOperations,
 {
-    orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, X, E>>>,
+    orchestrator: WrappedOrchestrator<C, B, SS, T, HS, X, E>,
     /// RFC-0012: set by the instance heartbeat; syncs are refused while set.
     quarantine: Quarantine,
 }
@@ -86,9 +91,7 @@ where
     T: SyncCommitment + SyncCommitmentState,
     E: EnclaveOperations,
 {
-    pub fn new(
-        orchestrator: Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, X, E>>>,
-    ) -> Self {
+    pub fn new(orchestrator: WrappedOrchestrator<C, B, SS, T, HS, X, E>) -> Self {
         Self {
             orchestrator,
             quarantine: Quarantine::new(),
@@ -166,7 +169,7 @@ fn settlement_skip_reason_to_proto(
 /// Convert a domain Money to a proto Money.
 fn money_to_proto(money: &DomainMoney) -> ProtoMoney {
     ProtoMoney {
-        currency: ProtoCurrency::from(money.currency as u16 as i32),
+        currency: ProtoCurrency::from(i32::from(money.currency as u16)),
         units: money.base,
         atto: money.atto,
         _unknown_fields: Default::default(),
@@ -343,7 +346,7 @@ where
                     }
                     DomainTransactionChange::Modified(tx) => (
                         ProtoChangeType::CHANGE_TYPE_MODIFIED,
-                        domain_tx_to_proto(&tx),
+                        domain_tx_to_proto(tx),
                     ),
                     DomainTransactionChange::Removed { id, .. } => {
                         let removed_tx = ProtoTransaction {
@@ -394,9 +397,11 @@ where
                                 .map(|s| money_to_proto(&s.amount)),
                             exchange_rate: converted.settlement.as_ref().ok().map(|s| {
                                 ProtoExchangeRate {
-                                    source: ProtoCurrency::from(s.source as u16 as i32),
+                                    source: ProtoCurrency::from(i32::from(s.source as u16)),
                                     rate: Some(ProtoMoney {
-                                        currency: ProtoCurrency::from(s.rate.quote as u16 as i32),
+                                        currency: ProtoCurrency::from(i32::from(
+                                            s.rate.quote as u16,
+                                        )),
                                         units: s.rate.units,
                                         atto: s.rate.atto,
                                         _unknown_fields: Default::default(),

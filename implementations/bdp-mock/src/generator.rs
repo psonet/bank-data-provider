@@ -233,8 +233,9 @@ pub fn generate_transactions(
                 generate_amount(&mut rng, config.min_amount, config.max_amount);
             let name = generate_tx_name(&mut rng, is_funding);
 
-            let settlement_days =
-                i64::from(rng.random_range(config.min_settlement_days..=config.max_settlement_days));
+            let settlement_days = i64::from(
+                rng.random_range(config.min_settlement_days..=config.max_settlement_days),
+            );
             let expected_settlement = tx_date + Duration::days(settlement_days);
 
             let (is_pending, settlement_date) = if tx_date > now {

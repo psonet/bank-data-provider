@@ -27,6 +27,11 @@ const RETRY_POLICY: RetryPolicy = RetryPolicy {
 };
 
 mod api_client {
+    // progenitor-generated OpenAPI client. Not ours to edit — the generator
+    // emits it into OUT_DIR on every build — so the lint policy is waived at
+    // the include site rather than fought in a file that is rewritten each
+    // time.
+    #![allow(clippy::unwrap_used, clippy::pedantic, clippy::all, unused_comparisons)]
     include!(concat!(env!("OUT_DIR"), "/codegen.rs"));
 }
 
@@ -430,7 +435,6 @@ pub struct CreateLinkTokenRequest<'a> {
 
 /// A high-level client for the Plaid banking API.
 ///
-
 /// Delegates all HTTP calls to the auto-generated progenitor client
 /// (built from `spec/openapi.json`) and maps generated types to simpler
 /// public response types.
@@ -823,9 +827,12 @@ impl PlaidClient {
             .and_then(|n| NonZeroU64::new(u64::try_from(n.max(1)).unwrap_or(1)))
             .unwrap_or(NonZeroU64::new(100).expect("100 > 0"));
 
-        let mut options = api_client::types::TransactionsSyncRequestOptions::default();
-        options.personal_finance_category_version =
-            Some(api_client::types::PersonalFinanceCategoryVersion::V2);
+        let options = api_client::types::TransactionsSyncRequestOptions {
+            personal_finance_category_version: Some(
+                api_client::types::PersonalFinanceCategoryVersion::V2,
+            ),
+            ..Default::default()
+        };
 
         let body = api_client::types::TransactionsSyncRequest {
             access_token: access_token.to_string().into(),

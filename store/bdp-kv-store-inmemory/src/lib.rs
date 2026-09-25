@@ -45,6 +45,13 @@ impl InMemoryBackend {
     ///
     /// Panics if the namespace was not declared in `open()`.
     pub fn namespace(&self, name: &str) -> InMemoryNamespace {
+        // Namespaces are declared up front and this accessor is infallible by
+        // contract: asking for one that was never registered is a wiring bug in
+        // the caller, not a runtime condition to thread a Result through.
+        #[expect(
+            clippy::panic,
+            reason = "unregistered namespace is a caller wiring bug, not a runtime error"
+        )]
         self.namespaces
             .get(name)
             .cloned()

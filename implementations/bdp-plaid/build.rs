@@ -1,3 +1,13 @@
+// Build script. The workspace lint policy ("library code must return Result
+// or DomainError") is about shipped code; a build script has no caller to
+// return an error to, and a generator that cannot parse its own input should
+// stop the build loudly rather than emit something half-written.
+#![allow(
+    clippy::unwrap_used,
+    clippy::manual_let_else,
+    clippy::collapsible_match
+)]
+
 use std::{
     env,
     fs::{self, File},
@@ -330,7 +340,7 @@ fn inline_ref_params(spec: &mut serde_json::Value) {
                 };
                 let is_optional = !param
                     .get("required")
-                    .and_then(|v| v.as_bool())
+                    .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
 
                 if !is_optional {
@@ -437,7 +447,7 @@ fn strip_nullable_from_enum_schemas(spec: &mut serde_json::Value) {
                 .filter(|(_name, schema)| {
                     schema
                         .get("nullable")
-                        .and_then(|v| v.as_bool())
+                        .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false)
                 })
                 .map(|(name, _)| name.clone())

@@ -104,7 +104,7 @@ impl<S: std::fmt::Debug, State> std::fmt::Debug for SealedStores<S, State> {
 pub fn wire_sealed_stores<S, State>(
     open: impl Fn(&str) -> Result<S, KvError>,
     keyring: &EnvelopeKeyring,
-    envelope_config: EnvelopeConfig,
+    envelope_config: &EnvelopeConfig,
     quarantine: &Quarantine,
     heartbeat_secs: u32,
 ) -> Result<SealedStores<S, State>, KvError>
@@ -204,7 +204,7 @@ pub async fn open_stores_and_run<R: RunWithStores>(
             let stores = wire_sealed_stores(
                 |name| Ok(backend.namespace(name)),
                 &keyring,
-                envelope_config,
+                &envelope_config,
                 quarantine,
                 heartbeat_secs,
             )
@@ -232,7 +232,7 @@ pub async fn open_stores_and_run<R: RunWithStores>(
             let stores = wire_sealed_stores(
                 |name| backend.namespace(name),
                 &keyring,
-                envelope_config,
+                &envelope_config,
                 quarantine,
                 heartbeat_secs,
             )
@@ -260,7 +260,7 @@ mod tests {
         let with: SealedStores<_, ()> = wire_sealed_stores(
             |n| Ok(backend.namespace(n)),
             &keyring,
-            config.clone(),
+            &config,
             &quarantine,
             5,
         )
@@ -272,7 +272,7 @@ mod tests {
         let without: SealedStores<_, ()> = wire_sealed_stores(
             |n| Ok(backend.namespace(n)),
             &keyring,
-            config,
+            &config,
             &quarantine,
             0,
         )
@@ -284,7 +284,7 @@ mod tests {
         let err = wire_sealed_stores::<_, ()>(
             |n| Ok(backend.namespace(n)),
             &keyring,
-            bad,
+            &bad,
             &quarantine,
             0,
         )

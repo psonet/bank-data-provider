@@ -654,16 +654,15 @@ where
                             // fabricate one. `reconcile_authorized` preserves
                             // `authorized_at` so a routine refresh does not look
                             // like a brand-new authorization.
-                            match expires_at.or(record.expires_at()) {
-                                Some(exp) => record.reconcile_authorized(now, exp),
-                                None => {
-                                    warn!(
-                                        consent_id,
-                                        "Provider reports Authorized but no expiry is known; \
-                                         leaving expiry unchanged",
-                                    );
-                                    record.updated_at = now;
-                                }
+                            if let Some(exp) = expires_at.or(record.expires_at()) {
+                                record.reconcile_authorized(now, exp);
+                            } else {
+                                warn!(
+                                    consent_id,
+                                    "Provider reports Authorized but no expiry is known; \
+                                     leaving expiry unchanged",
+                                );
+                                record.updated_at = now;
                             }
                         }
                         ConsentRecordStatus::Error => record.set_error(
@@ -718,7 +717,9 @@ where
             }
         })?;
 
-        if record.status() != ConsentRecordStatus::Revoked {
+        if record.status() == ConsentRecordStatus::Revoked {
+            info!(consent_id, "Consent already revoked, ignore request");
+        } else {
             // 2. Revoke at provider only in Authorized state
             if record.status() == ConsentRecordStatus::Authorized {
                 self.provider.revoke(&record.provider_data).await?;
@@ -728,8 +729,6 @@ where
             record.set_revoked(Utc::now());
             self.store.update(record).await?;
             info!(consent_id, "Consent revoked");
-        } else {
-            info!(consent_id, "Consent already revoked, ignore request");
         }
 
         Ok(consent_id.to_string())
@@ -908,13 +907,12 @@ where
 
         let scheme = record.bank_identifier_scheme;
 
-        let value = match self
+        let Some(value) = self
             .provider
             .resolve_bank_identifier(&record.provider_data, &record.institution_id, account_id)
             .await?
-        {
-            Some(v) => v,
-            None => return Ok(None),
+        else {
+            return Ok(None);
         };
 
         Ok(Some(BankIdentifier::new(scheme, value)))
@@ -978,7 +976,10 @@ where
             // 4. Validate user_confirmed_at recency
             let now = Utc::now();
             let age = now.signed_duration_since(user_confirmed_at);
-            if age.num_seconds() > self.max_confirmation_age_secs as i64 {
+            // The bound comes from config; saturate rather than wrap, so an
+            // absurd value means "never too old" instead of "always too old".
+            let max_age = i64::try_from(self.max_confirmation_age_secs).unwrap_or(i64::MAX);
+            if age.num_seconds() > max_age {
                 return Err(DomainError::InvalidRequest {
                     message: format!(
                         "user_confirmed_at is too old: {}s (max {}s)",

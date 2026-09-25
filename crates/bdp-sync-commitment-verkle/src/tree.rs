@@ -412,7 +412,9 @@ impl<F: PrimeField + Copy, VC: VectorCommitment<F>> VerkleTree<F, VC> {
                 }
                 let mut key = [0u8; 32];
                 key[..STEM_LEN].copy_from_slice(&leaf.stem);
-                key[31] = suffix as u8;
+                // `suffix` indexes a NODE_WIDTH (256) leaf vector, so it is
+                // always a byte; try_from says so instead of truncating.
+                key[31] = u8::try_from(suffix).unwrap_or(u8::MAX);
                 let le_bytes = value.into_bigint().to_bytes_le();
                 let mut val_bytes = [0u8; 32];
                 let n = le_bytes.len().min(32);

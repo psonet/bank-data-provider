@@ -57,7 +57,7 @@ where
     ) -> Result<Option<State>, DomainError> {
         // TODO check against MO_CURSOR
         let key = Self::key(consent_id, account_id, cursor);
-        match self.store.get(&key).await.map_err(kv_to_domain)? {
+        match self.store.get(&key).await.map_err(|e| kv_to_domain(&e))? {
             Some(bytes) => Ok(Some(deserialize(&bytes)?)),
             None => Ok(None),
         }
@@ -72,7 +72,10 @@ where
     ) -> Result<(), DomainError> {
         let key = Self::key(consent_id, account_id, cursor);
         let value = serialize(state)?;
-        self.store.put(&key, &value).await.map_err(kv_to_domain)
+        self.store
+            .put(&key, &value)
+            .await
+            .map_err(|e| kv_to_domain(&e))
     }
 }
 

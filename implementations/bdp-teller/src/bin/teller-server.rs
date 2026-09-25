@@ -1,3 +1,8 @@
+// Server entry point. `panic` at a startup boundary is the policy's own
+// exception: a process that cannot read its own config or CA bundle should
+// refuse to start rather than serve with a half-built configuration.
+#![allow(clippy::panic)]
+
 //! Teller bank-data-provider gRPC + HTTP server.
 //!
 //! Path A wiring: the raw `TellerIntegration` is wrapped with

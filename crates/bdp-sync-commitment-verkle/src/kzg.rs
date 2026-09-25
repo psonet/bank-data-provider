@@ -838,13 +838,13 @@ pub fn generate_dev_srs<P: Pairing>() -> KzgSrs<P> {
 
     // Lagrange-basis SRS: L_i(τ) · G1
     let mut g1_powers_proj = Vec::with_capacity(NODE_WIDTH);
-    for i in 0..NODE_WIDTH {
+    for (i, weight) in weights.iter().enumerate().take(NODE_WIDTH) {
         let tau_minus_i = tau - P::ScalarField::from(i as u64);
         let prod_without_i = vanishing_at_tau
             * tau_minus_i
                 .inverse()
                 .expect("τ should not equal any domain point");
-        let li_tau = prod_without_i * weights[i];
+        let li_tau = prod_without_i * *weight;
         g1_powers_proj.push(g1_gen * li_tau);
     }
 
@@ -1078,7 +1078,7 @@ impl KzgTranscript {
     fn challenge_scalar<F: PrimeField>(&mut self) -> F {
         let hash = self.hasher.clone().finalize();
         self.hasher.update(b"challenge");
-        self.hasher.update(&hash);
+        self.hasher.update(hash);
         F::from_le_bytes_mod_order(&hash)
     }
 }
@@ -1118,10 +1118,10 @@ impl<P: Pairing> KzgMultiProof<P> {
     pub fn serialize_to<W: std::io::Write>(&self, mut w: W) -> std::io::Result<()> {
         self.w
             .serialize_compressed(&mut w)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         self.w_prime
             .serialize_compressed(&mut w)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+            .map_err(std::io::Error::other)
     }
 
     /// Deserialize a multi-proof from a reader.
@@ -1315,7 +1315,7 @@ impl<P: Pairing> KZGCommitment<P> {
         let affine = self.0.into_affine();
         affine
             .serialize_compressed(&mut w)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+            .map_err(std::io::Error::other)
     }
 
     /// Deserialize a commitment from a reader.

@@ -161,8 +161,9 @@ pub async fn settle_pending_for_all(
 
                 // Per-transaction deterministic settlement decision
                 let mut rng = generator::seeded_rng(&format!("settle:{}", tx.id));
-                let settlement_days = i64::from(rng
-                    .random_range(config.min_settlement_days..=config.max_settlement_days));
+                let settlement_days = i64::from(
+                    rng.random_range(config.min_settlement_days..=config.max_settlement_days),
+                );
                 let expected_settlement = init_date + Duration::days(settlement_days);
 
                 if expected_settlement <= now {

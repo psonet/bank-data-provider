@@ -12,6 +12,11 @@ use chrono::{DateTime, Utc};
 use sha2::Digest;
 
 pub(crate) mod api_client {
+    // progenitor-generated OpenAPI client. Not ours to edit — the generator
+    // emits it into OUT_DIR on every build — so the lint policy is waived at
+    // the include site rather than fought in a file that is rewritten each
+    // time.
+    #![allow(clippy::unwrap_used, clippy::pedantic, clippy::all, unused_comparisons)]
     include!(concat!(env!("OUT_DIR"), "/codegen.rs"));
 }
 
@@ -272,7 +277,6 @@ pub struct InstitutionCountry {
 
 /// A high-level client for the Yapily banking API.
 ///
-
 /// Wraps the auto-generated `api_client::Client` and handles:
 /// - HTTP Basic Auth credential encoding
 /// - Mapping generated types to simplified local types
@@ -392,8 +396,11 @@ impl YapilyClient {
             })?;
 
         let api_response = response.as_ref();
-        let returned_count = api_response.data.len() as u32;
-        let effective_limit = limit.unwrap_or(DEFAULT_PAGE_LIMIT) as u32;
+        // Page sizes are small by construction; saturate rather than wrap so a
+        // nonsense value cannot read as a tiny page.
+        let returned_count = u32::try_from(api_response.data.len()).unwrap_or(u32::MAX);
+        let effective_limit =
+            u32::try_from(limit.unwrap_or(DEFAULT_PAGE_LIMIT)).unwrap_or(u32::MAX);
 
         let has_more = has_more_pages(api_response, returned_count, effective_limit);
 
@@ -1063,7 +1070,7 @@ fn map_transaction(api_tx: &types::Transaction) -> Transaction {
     let is_consumption_by_mcc = api_tx.merchant.as_ref().and_then(|m| {
         m.merchant_category_code
             .as_ref()
-            .map(|code| category::is_consumption(code))
+            .map(|code| category::is_consumption(code.as_str()))
     });
 
     let is_consumption_by_iso = api_tx

@@ -66,9 +66,14 @@ impl<S: KvStore> KvConsentEraser<S> {
             .sync_heads
             .list_keys_with_prefix(prefix)
             .await
-            .map_err(kv_to_domain)?
+            .map_err(|e| kv_to_domain(&e))?
         {
-            let Some(value) = self.sync_heads.get(&key).await.map_err(kv_to_domain)? else {
+            let Some(value) = self
+                .sync_heads
+                .get(&key)
+                .await
+                .map_err(|e| kv_to_domain(&e))?
+            else {
                 // Deleted between the scan and the read: nothing to hold.
                 continue;
             };
@@ -94,9 +99,9 @@ impl<S: KvStore> KvConsentEraser<S> {
         for key in store
             .list_keys_with_prefix(prefix)
             .await
-            .map_err(kv_to_domain)?
+            .map_err(|e| kv_to_domain(&e))?
         {
-            store.delete(&key).await.map_err(kv_to_domain)?;
+            store.delete(&key).await.map_err(|e| kv_to_domain(&e))?;
             removed += 1;
         }
         Ok(removed)

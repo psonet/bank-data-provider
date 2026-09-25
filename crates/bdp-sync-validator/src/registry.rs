@@ -300,7 +300,7 @@ fn decode_hex(
                 reason: format!(
                     "expected {} bytes, got {}",
                     lens.iter()
-                        .map(|l| l.to_string())
+                        .map(std::string::ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(" or "),
                     bytes.len()

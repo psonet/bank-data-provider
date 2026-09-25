@@ -217,11 +217,25 @@ where
             return Err(invalid_request("consent_id is required"));
         }
 
+        // `Status` is a large error type and this closure returns it twice; the
+        // lint is about moving it around by value, which is what the `?` below
+        // does exactly once.
+        #[expect(
+            clippy::result_large_err,
+            reason = "volo_grpc::Status is the transport's own error type; \
+                      boxing it here would only unbox at the `?`"
+        )]
         let user_confirmed_at = req
             .user_confirmed_at
             .ok_or_else(|| invalid_request("user_confirmed_at is required"))
             .and_then(|ts| {
-                DateTime::from_timestamp(ts.seconds, ts.nanos as u32).ok_or_else(|| {
+                // protobuf Timestamp.nanos is i32 and must be 0..=999_999_999;
+                // a negative or oversized value is a malformed timestamp, which
+                // is the error this already returns.
+                let nanos = u32::try_from(ts.nanos).map_err(|_| {
+                    invalid_request("user_confirmed_at contains an invalid timestamp")
+                })?;
+                DateTime::from_timestamp(ts.seconds, nanos).ok_or_else(|| {
                     invalid_request("user_confirmed_at contains an invalid timestamp")
                 })
             })?;
@@ -238,7 +252,7 @@ where
         Ok(Response::new(ExtendConsentResponse {
             consent_id: result.consent_id.into(),
             reconfirm_by: result.reconfirm_by.map(datetime_to_timestamp),
-            authorization_url: result.authorization_url.map(|s| s.into()),
+            authorization_url: result.authorization_url.map(std::convert::Into::into),
             authorization_url_expires_at: result
                 .authorization_url_expires_at
                 .map(datetime_to_timestamp),
@@ -305,7 +319,7 @@ fn domain_feature_to_proto(feature: DomainConsentFeature) -> ProtoConsentFeature
 fn domain_consent_to_proto(info: &ConsentInfo) -> Consent {
     let integration_details = ConsentIntegrationDetails {
         error_code: info.error_code.map(domain_error_code_to_proto),
-        error_detail: info.error_detail.clone().map(|s| s.into()),
+        error_detail: info.error_detail.clone().map(std::convert::Into::into),
         last_successful_transactions_update: info
             .last_successful_transactions_update
             .map(datetime_to_timestamp),

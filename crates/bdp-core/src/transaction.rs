@@ -181,7 +181,7 @@ where
 
         let (tx, rx) = mpsc::channel(CHANNEL_BUFFER);
 
-        let pipeline = self.pipeline.clone();
+        let pipeline = Arc::clone(&self.pipeline);
         let metrics = Arc::clone(&self.metrics);
         let consent_id = consent_id.to_string();
         let account_id = account_id.to_string();

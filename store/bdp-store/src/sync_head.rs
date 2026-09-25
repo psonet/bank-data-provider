@@ -49,7 +49,12 @@ impl<S: KvStore> SyncHeadStoreKv<S> {
 
     /// The record and its version, or the genesis head when absent.
     async fn current(&self, key: &[u8]) -> Result<(SyncHead, Option<u64>), DomainError> {
-        match self.store.get_versioned(key).await.map_err(kv_to_domain)? {
+        match self
+            .store
+            .get_versioned(key)
+            .await
+            .map_err(|e| kv_to_domain(&e))?
+        {
             Some(Versioned { value, version }) => Ok((deserialize(&value)?, Some(version))),
             None => Ok((SyncHead::genesis(), None)),
         }
@@ -121,7 +126,7 @@ impl<S: KvStore> SyncHeadStore for SyncHeadStoreKv<S> {
                 .store
                 .put_if_version(&key, version, &bytes)
                 .await
-                .map_err(kv_to_domain)?
+                .map_err(|e| kv_to_domain(&e))?
             {
                 CasOutcome::Stored { version } => {
                     let mut head = head;
@@ -155,7 +160,7 @@ impl<S: KvStore> SyncHeadStore for SyncHeadStoreKv<S> {
             .store
             .put_if_version(&key, Some(handle.version), &bytes)
             .await
-            .map_err(kv_to_domain)?
+            .map_err(|e| kv_to_domain(&e))?
         {
             CasOutcome::Stored { .. } => Ok(()),
             CasOutcome::Conflict { .. } => Err(DomainError::TemporarilyUnavailable {
@@ -186,7 +191,7 @@ impl<S: KvStore> SyncHeadStore for SyncHeadStoreKv<S> {
             .store
             .put_if_version(&key, Some(handle.version), &bytes)
             .await
-            .map_err(kv_to_domain)?
+            .map_err(|e| kv_to_domain(&e))?
         {
             CasOutcome::Stored { version } => {
                 handle.version = version;
@@ -219,7 +224,7 @@ impl<S: KvStore> SyncHeadStore for SyncHeadStoreKv<S> {
             .store
             .put_if_version(&key, version, &bytes)
             .await
-            .map_err(kv_to_domain)?;
+            .map_err(|e| kv_to_domain(&e))?;
         Ok(())
     }
 }

@@ -416,7 +416,7 @@ impl TransactionIntegration for TellerIntegration {
         let bank_identifier = options
             .bank_identifier
             .as_ref()
-            .map(|bi| bi.to_wire_string())
+            .map(bdp_core::integration::bank_identifier::BankIdentifier::to_wire_string)
             .unwrap_or_default();
 
         let TellerBatchInfo {

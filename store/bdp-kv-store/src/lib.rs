@@ -179,6 +179,10 @@ impl NamespaceConfig {
 /// Generic test functions that verify `KvStore` contract compliance.
 ///
 /// Any backend can reuse these to confirm correct behaviour.
+// Test-support surface. `unwrap` is the point here: a conformance harness
+// that swallowed an error would report a passing test instead of a broken
+// store. The "return Result" rule governs the shipped API above.
+#[allow(clippy::unwrap_used, clippy::wildcard_imports)]
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils {
     use super::*;
