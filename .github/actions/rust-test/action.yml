@@ -80,6 +80,15 @@ runs:
       shell: bash
       run: cargo nextest run -p bdp-sync-commitment-verkle --features blst --profile ci
 
+    # nextest builds and runs each test in its own process, which is what
+    # makes the retries and the partitioning above possible — but it cannot
+    # run doctests. Without this they would silently stop being tested.
+    # nextest cannot partition them either, so leg 1 owns them outright.
+    - name: cargo test --doc
+      if: startsWith(inputs.partition, '1/')
+      shell: bash
+      run: cargo test --doc --workspace
+
     # Retries turn a slow container start into a pass and hide that the test
     # is unstable. This reads the JUnit report back and warns per test that
     # only survived on a retry. Never fails the job.
