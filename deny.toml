@@ -1,0 +1,84 @@
+# cargo-deny configuration. Run locally with `cargo deny check`.
+#
+# Four checks, in the order they matter here:
+#   advisories — RUSTSEC entries against the lockfile
+#   bans       — duplicate versions and explicitly forbidden crates
+#   licenses   — SPDX allow-list
+#   sources    — WHERE a crate may come from; see the note on that section
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+# Each entry needs a one-line reason and, where one exists, the upgrade that
+# retires it. An ignore without a reason is indistinguishable from an
+# oversight six months later.
+ignore = []
+
+[bans]
+# Warn rather than deny: 89 crates currently resolve at more than one
+# version, most of them below alloy/tonic where we do not pick the versions.
+# Flipping this to "deny" is a decision to take after reading the first
+# report, not before.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+  # The tree is rustls-based (reqwest, tonic, the RA-TLS stack). An openssl
+  # arriving transitively means something pulled in native-tls, which drags a
+  # C dependency and a second TLS stack into a binary that terminates
+  # attested connections.
+  { name = "openssl" },
+  { name = "openssl-sys" },
+]
+skip = []
+skip-tree = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Workspace members are GPL-3.0-only and none are published; the allow-list
+# below governs third-party code only.
+private = { ignore = true }
+unused-allowed-license = "warn"
+allow = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "0BSD",
+  "CC0-1.0",
+  "ISC",
+  "Unlicense",
+  "Unicode-3.0",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+  # rustls's vendored webpki fork ships an ISC-style licence with no SPDX id.
+  "LicenseRef-rustls-webpki",
+]
+exceptions = []
+
+[[licenses.clarify]]
+name = "rustls-webpki"
+expression = "LicenseRef-rustls-webpki"
+license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
+
+[sources]
+unknown-registry = "deny"
+# The check that earns this file. A git dependency is code that no registry
+# yanked, no advisory database indexes and no review gate saw. There are
+# three of them; adding a fourth should be a decision, so it fails here until
+# the host is added to the list below.
+unknown-git = "deny"
+allow-git = [
+  # pso-poseidon — the Poseidon2 implementation shared with the chain, tagged.
+  "https://github.com/psonet/pso-poseidon",
+  # volo / volo-grpc — pinned to a rev on a fork. A fork pin is the case this
+  # allow-list exists to make visible rather than to forbid: it is reviewed
+  # here, and moving off it retires the entry.
+  "https://github.com/tonyvelichko/volo.git",
+]

@@ -1,7 +1,8 @@
 name: Rust unit & integration tests
 description: >-
-  Run the workspace's unit tests plus the SQL integration tests
-  (testcontainers), with a shared rust-cache entry so PRs warm up from main.
+  Run the workspace's tests under nextest, plus the testcontainers-backed SQL
+  and mock suites and the blst backend, with a shared rust-cache entry so PRs
+  warm up from main.
 
 inputs:
   save-cache:
@@ -10,14 +11,20 @@ inputs:
       tag/release builds; leave as "true" for main and PR runs.
     required: false
     default: "true"
+  partition:
+    description: >-
+      Which leg of the test partition to run, as "N/M". nextest hashes test
+      names into stable buckets, so the split is reproducible across runs.
+    required: false
+    default: "1/1"
 
 runs:
   using: composite
   steps:
-    # The job builds four feature variants of the workspace (default,
-    # the two testcontainers-backed integration features, blst); on a
-    # 14 GB runner the last link ran out of disk. The preinstalled
-    # toolchains below are unused here and free about 25 GB.
+    # The job builds four feature variants of the workspace (default, the two
+    # testcontainers-backed integration features, blst); on a 14 GB runner the
+    # last link ran out of disk. The preinstalled toolchains below are unused
+    # here and free about 25 GB.
     - name: Free runner disk space
       shell: bash
       run: |
@@ -39,21 +46,44 @@ runs:
       with:
         setup_only: true
 
-    - name: cargo test --workspace
-      shell: bash
-      run: cargo test --workspace --no-fail-fast
+    # nextest over `cargo test`: it gives the per-test process isolation the
+    # container-backed suites want, the thread accounting in
+    # .config/nextest.toml, retries, and a JUnit report the flaky reporter
+    # reads back. `--no-fail-fast` is no longer passed per-step — the ci
+    # profile sets `fail-fast = false` once.
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-nextest
 
-    - name: cargo test (SQL integration, testcontainers)
+    - name: nextest (workspace)
       shell: bash
-      run: cargo test -p bdp-kv-store-sql --features test-integration --no-fail-fast
+      run: |
+        cargo nextest run --workspace --profile ci \
+          --partition count:${{ inputs.partition }}
 
-    - name: cargo test (mock data store, testcontainers)
+    # Each of the three below enables a feature no workspace member turns on
+    # by default, so the run above never compiles them. They stay separate
+    # invocations because the features are mutually exclusive in practice
+    # (two want a live container, one wants the BLS12-381 backend).
+    - name: nextest (SQL integration, testcontainers)
       shell: bash
-      run: cargo test -p bdp-mock --features test-integration --no-fail-fast
+      run: cargo nextest run -p bdp-kv-store-sql --features test-integration --profile ci
+
+    - name: nextest (mock data store, testcontainers)
+      shell: bash
+      run: cargo nextest run -p bdp-mock --features test-integration --profile ci
 
     # No workspace member enables `blst` by default, so `--workspace` above
     # never compiles the production-intended BLS12-381 backend nor runs the
     # ceremony-SRS test under it (RFC-0010).
-    - name: cargo test (blst backend)
+    - name: nextest (blst backend)
       shell: bash
-      run: cargo test -p bdp-sync-commitment-verkle --features blst --no-fail-fast
+      run: cargo nextest run -p bdp-sync-commitment-verkle --features blst --profile ci
+
+    # Retries turn a slow container start into a pass and hide that the test
+    # is unstable. This reads the JUnit report back and warns per test that
+    # only survived on a retry. Never fails the job.
+    - name: Report flaky tests
+      if: always()
+      shell: bash
+      run: python3 .github/scripts/warn_flaky.py target/nextest/ci/junit.xml

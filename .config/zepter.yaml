@@ -1,0 +1,40 @@
+version:
+  format: 1
+  binary: 0.13.2
+
+# Zepter checks that a feature enabled on a workspace crate is propagated to
+# the dependencies that also expose it. The failure it catches is silent: if
+# `bdp-core/serde` does not turn on `bdp-integration/serde`, the build still
+# succeeds and the integration types quietly lose their Serialize impls.
+#
+# Thirty crates and twenty feature flags is the shape where this hides.
+workflows:
+  check:
+    - [
+        "lint",
+        "propagate-feature",
+        # Every feature that exists on more than one workspace crate.
+        "--features=default,serde,blst,bls12_381,fetch,ffi,devmode,test-util,test-utils,test-integration",
+        # Do not demand that a crate grow a `[features]` entry only because a
+        # dependency has one; that is a design decision, not a defect.
+        "--left-side-feature-missing=ignore",
+        # Third-party crates are not ours to fix.
+        "--left-side-outside-workspace=ignore",
+        "--offline",
+        "--locked",
+        "--show-path",
+        "--quiet",
+      ]
+  default:
+    # Bare `zepter` checks and fixes.
+    - [$check.0, "--fix"]
+
+help:
+  text: |
+    Zepter found a Cargo feature that is declared on a workspace crate but not
+    propagated to a dependency exposing the same feature.
+
+    Install it (`cargo install zepter --locked`) and run `zepter` in the
+    workspace root to apply the fix automatically.
+  links:
+    - "https://github.com/ggwpez/zepter"
