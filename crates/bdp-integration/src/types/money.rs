@@ -27,6 +27,11 @@ pub struct Money {
 }
 
 const ATTO_SCALE: u64 = 1_000_000_000_000_000_000; // 10^18
+/// `u64::MAX` as an f64 bound. An amount at or above this cannot be stored in
+/// `base`, and `f64 as u64` would saturate to `u64::MAX` rather than say so.
+const MAX_REPRESENTABLE_UNITS: f64 = 18_446_744_073_709_551_615.0;
+/// `ATTO_SCALE` widened once, so the arithmetic below casts nothing.
+const ATTO_SCALE_U128: u128 = ATTO_SCALE as u128;
 
 impl Money {
     /// Create a new `Money` value, validating that `atto < 10^18`.
@@ -57,6 +62,13 @@ impl TryFrom<(f64, String)> for Money {
         if amount < 0.0 || !amount.is_finite() {
             anyhow::bail!("amount must be a non-negative finite number, got {amount}");
         }
+        // `f64 as u64` SATURATES rather than wrapping, so without this an
+        // amount above u64::MAX would silently become u64::MAX instead of
+        // failing. Rejecting it is the only honest answer: the value cannot
+        // round-trip through `base`.
+        if amount >= MAX_REPRESENTABLE_UNITS {
+            anyhow::bail!("amount {amount} exceeds the representable range");
+        }
         let currency = Currency::from_str_slice(&currency)
             .map_err(|_| anyhow!("invalid ISO 4217 currency code '{}'", currency))?;
 
@@ -68,16 +80,35 @@ impl TryFrom<(f64, String)> for Money {
         //   1. Round to 10 decimal places via f64 multiply (max ~10^10, safe)
         //   2. Scale the remaining 10^8 in integer arithmetic (exact)
         const FRAC_SCALE: f64 = 10_000_000_000.0; // 1e10
+        const FRAC_SCALE_U64: u64 = 10_000_000_000; // the same 1e10, uncast
         const ATTO_REMAINDER: u64 = 100_000_000; // 1e8  (1e18 / 1e10)
 
+        // Both casts below are bounded by the guards above:
+        //   * `frac` is in [0, 1), so `frac * 1e10` rounds into [0, 1e10] —
+        //     non-negative, and well inside f64's exact-integer range (2^53).
+        //   * `units` is `amount.trunc()` with `amount` non-negative and
+        //     below MAX_REPRESENTABLE_UNITS, so it fits u64 exactly.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "range is established by the guards at the top of this \
+                      function; see the comment above"
+        )]
         let frac_10 = (frac * FRAC_SCALE).round() as u64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "same guards; `units` is a non-negative integral f64 \
+                      below MAX_REPRESENTABLE_UNITS"
+        )]
+        let units = units as u64;
 
         // Handle rounding overflow: frac ~ 0.9999999999999999 could
         // round frac_10 to exactly 1e10, which must carry into units
-        let (units, atto) = if frac_10 >= FRAC_SCALE as u64 {
-            (units as u64 + 1, 0u64)
+        let (units, atto) = if frac_10 >= FRAC_SCALE_U64 {
+            (units + 1, 0u64)
         } else {
-            (units as u64, frac_10 * ATTO_REMAINDER)
+            (units, frac_10 * ATTO_REMAINDER)
         };
 
         Ok(Self {
@@ -162,11 +193,13 @@ impl Mul<u64> for Money {
     type Output = Result<Money, anyhow::Error>;
 
     fn mul(self, scalar: u64) -> Self::Output {
-        let atto_full = self.atto as u128 * scalar as u128;
-        let units_full = self.base as u128 * scalar as u128;
+        let atto_full = u128::from(self.atto) * u128::from(scalar);
+        let units_full = u128::from(self.base) * u128::from(scalar);
 
-        let atto_carry = atto_full / ATTO_SCALE as u128;
-        let atto = (atto_full % ATTO_SCALE as u128) as u64;
+        let atto_carry = atto_full / ATTO_SCALE_U128;
+        // `% ATTO_SCALE_U128` is below 10^18, which fits u64 (max ~1.8 × 10^19).
+        let atto = u64::try_from(atto_full % ATTO_SCALE_U128)
+            .map_err(|_| anyhow::anyhow!("atto remainder exceeded u64"))?;
 
         let total_units = units_full
             .checked_add(atto_carry)
@@ -192,11 +225,15 @@ impl Div<u64> for Money {
         }
 
         // Combine units and atto into a single u128 atto value for precision
-        let total_atto = self.base as u128 * ATTO_SCALE as u128 + self.atto as u128;
-        let result = total_atto / divisor as u128;
+        let total_atto = u128::from(self.base) * ATTO_SCALE_U128 + u128::from(self.atto);
+        let result = total_atto / u128::from(divisor);
 
-        let units = (result / ATTO_SCALE as u128) as u64;
-        let atto = (result % ATTO_SCALE as u128) as u64;
+        // Dividing can only shrink the value, so both halves fit u64 — but say
+        // so with try_from rather than a cast that would truncate in silence.
+        let units = u64::try_from(result / ATTO_SCALE_U128)
+            .map_err(|_| anyhow::anyhow!("overflow in division"))?;
+        let atto = u64::try_from(result % ATTO_SCALE_U128)
+            .map_err(|_| anyhow::anyhow!("atto remainder exceeded u64"))?;
 
         Ok(Money {
             currency: self.currency,
