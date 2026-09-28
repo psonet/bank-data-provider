@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1.7
+# The verifier CLI as an image, so a deployment can verify itself, mint an
+# attester key and sign a registration without anyone building it locally.
+# Expects dist/cli, the MUSL-static binary the build-binaries action produces.
+FROM alpine:3.21 AS certs
+RUN apk add --no-cache ca-certificates
+
+FROM scratch AS runtime
+ARG BIN_NAME=cli
+
+# The CLI fetches the KDS chain and release fragments over TLS.
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+# --chmod=0755: upload-artifact strips the exec bit.
+COPY --chmod=0755 dist/${BIN_NAME} /usr/local/bin/cli
+
+USER 65534
+ENTRYPOINT ["/usr/local/bin/cli"]

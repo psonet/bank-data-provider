@@ -261,6 +261,11 @@ jobs:
           - bin: teller-server
             variant: dev
             tag_suffix: dev-teller-server
+          # The verifier CLI, so a branch can be tried before it is released.
+          - bin: cli
+            variant: nondev
+            tag_suffix: cli
+            dockerfile: Dockerfile.cli
     steps:
       - uses: actions/checkout@v6
 
@@ -279,6 +284,7 @@ jobs:
         with:
           bin: ${{ matrix.bin }}
           variant: ${{ matrix.variant }}
+          dockerfile: ${{ matrix.dockerfile || 'Dockerfile' }}
           registry: ${{ env.REGISTRY }}
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
