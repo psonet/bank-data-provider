@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v5.1.0 - 2026-09-28
+#### Features
+- (**release**) publish the verifier CLI as an image - (c4b9231) - Ivan Drygin
+#### Continuous Integration
+- (**pr**) build the CLI image on pull requests too - (3ff95bb) - Ivan Drygin
+
+- - -
+
 ## v5.0.1 - 2026-09-25
 #### Bug Fixes
 - (**ci**) print repo-relative paths in the coverage table - (0e34ef9) - Anton Velichko
