@@ -314,11 +314,10 @@ impl ConsentIntegration for TellerIntegration {
             Ok(Some(routing))
         } else {
             warn!(account_id, "Teller account has no ACH routing number");
-            Err(DomainError::ProviderError {
-                message: format!(
-                    "Teller account {account_id} has no ACH routing number \
-                     (enrollment missing the 'verify' product?)",
-                ),
+            Err(DomainError::BankIdentifierUnavailable {
+                account_id: account_id.to_string(),
+                reason: "no ACH routing number (enrollment missing the 'verify' product?)"
+                    .to_string(),
             })
         }
     }
@@ -890,7 +889,7 @@ mod tests {
             integ
                 .resolve_bank_identifier(&token_data("tok"), "my-bank", "acc_1")
                 .await,
-            Err(DomainError::ProviderError { .. }),
+            Err(DomainError::BankIdentifierUnavailable { .. }),
         ));
     }
 

@@ -79,6 +79,7 @@ trailer.
 | `PendingConsentExists` | `ALREADY_EXISTS` | `PendingConsentExists` |
 | `ConsentNotFound` | `NOT_FOUND` | `ConsentNotFoundError` |
 | `InvalidConsentStatus` | `FAILED_PRECONDITION` | `InvalidConsentStatus` |
+| `BankIdentifierUnavailable` | `FAILED_PRECONDITION` | `BankIdentifierUnavailableError` |
 | `ConsentTokenUnavailable` | `UNAUTHENTICATED` | `ReauthorizationRequired` |
 | `InvalidCursor` / `InvalidRequest` | `INVALID_ARGUMENT` | `InvalidRequestError` |
 | `CommitmentError` | `INTERNAL` | *(none)* |

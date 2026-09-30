@@ -744,10 +744,9 @@ impl ConsentIntegration for YapilyIntegration {
                         account_id,
                         "No bank identifier derivable from the account's IBAN"
                     );
-                    DomainError::ProviderError {
-                        message: format!(
-                            "Account {account_id} has no usable IBAN to derive a bank identifier",
-                        ),
+                    DomainError::BankIdentifierUnavailable {
+                        account_id: account_id.to_string(),
+                        reason: "no usable IBAN".to_string(),
                     }
                 },
             )?;

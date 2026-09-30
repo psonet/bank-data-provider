@@ -164,10 +164,9 @@ where
             .get_bank_identifier(consent_id, account_id)
             .await?;
         if bank_identifier.is_none() {
-            return Err(DomainError::ProviderError {
-                message: format!(
-                    "No bank identifier resolved for account {account_id} on consent {consent_id}",
-                ),
+            return Err(DomainError::BankIdentifierUnavailable {
+                account_id: account_id.to_string(),
+                reason: format!("none resolved on consent {consent_id}"),
             });
         }
 
@@ -611,6 +610,9 @@ mod tests {
             )
             .await;
 
-        assert!(matches!(result, Err(DomainError::ProviderError { .. })));
+        assert!(matches!(
+            result,
+            Err(DomainError::BankIdentifierUnavailable { account_id, .. }) if account_id == "account-1"
+        ));
     }
 }

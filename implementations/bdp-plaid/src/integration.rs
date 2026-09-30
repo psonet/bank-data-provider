@@ -697,8 +697,9 @@ impl ConsentIntegration for PlaidIntegration {
                 scheme = %scheme,
                 "Plaid /auth/get has no bank identifier for the account",
             );
-            return Err(DomainError::ProviderError {
-                message: format!("No bank identifier in Plaid auth data for account {account_id}"),
+            return Err(DomainError::BankIdentifierUnavailable {
+                account_id: account_id.to_string(),
+                reason: "not in Plaid auth data".to_string(),
             });
         };
 
@@ -3181,7 +3182,7 @@ mod tests {
             .resolve_bank_identifier(&p3_provider_data(), "ignored", "acct-missing")
             .await;
         assert!(
-            matches!(result, Err(DomainError::ProviderError { .. })),
+            matches!(result, Err(DomainError::BankIdentifierUnavailable { .. })),
             "a linkable account missing from auth data must error, not degrade to None",
         );
     }
@@ -3211,7 +3212,7 @@ mod tests {
             .resolve_bank_identifier(&p3_provider_data(), "ignored", "acct-1")
             .await;
         assert!(
-            matches!(result, Err(DomainError::ProviderError { .. })),
+            matches!(result, Err(DomainError::BankIdentifierUnavailable { .. })),
             "unusable auth data must error, not degrade to None",
         );
     }

@@ -22,9 +22,9 @@
 //! ```
 
 use crate::net::pso::sra::provider::common::v1::{
-    file_descriptor_proto_errors, ConsentFeatureNotSupportedError, ConsentNotFoundError,
-    InvalidConsentStatus, InvalidRequestError, OperationNotSupportedError, PendingConsentExists,
-    ReauthorizationRequired,
+    file_descriptor_proto_errors, BankIdentifierUnavailableError, ConsentFeatureNotSupportedError,
+    ConsentNotFoundError, InvalidConsentStatus, InvalidRequestError, OperationNotSupportedError,
+    PendingConsentExists, ReauthorizationRequired,
 };
 use bdp_core::integration::error::DomainError;
 use pilota::pb::well_known_types::any::Any;
@@ -107,6 +107,14 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
             &ConsentFeatureNotSupportedError {
                 consent_id: FastStr::from(consent_id),
                 feature: FastStr::from(feature),
+                ..Default::default()
+            },
+        ),
+        DomainError::BankIdentifierUnavailable { account_id, reason } => build_status_typed(
+            Code::FailedPrecondition,
+            &format!("No bank identifier for account {account_id}: {reason}"),
+            &BankIdentifierUnavailableError {
+                account_id: FastStr::from(account_id),
                 ..Default::default()
             },
         ),
@@ -212,6 +220,7 @@ impl_proto_type_url!(
     ConsentFeatureNotSupportedError,
     file_descriptor_proto_errors
 );
+impl_proto_type_url!(BankIdentifierUnavailableError, file_descriptor_proto_errors);
 
 /// Builds a `volo_grpc::Status` with a typed error detail packed as
 /// `google.protobuf.Any` in the `grpc-status-details-bin` trailer.
@@ -340,6 +349,27 @@ mod tests {
         };
         let status = domain_error_to_status(err);
         assert_eq!(status.code(), Code::InvalidArgument);
+    }
+
+    /// Retrying the same account cannot produce an identifier, so this must
+    /// not arrive as `INTERNAL`, which clients retry.
+    #[test]
+    fn test_bank_identifier_unavailable_maps_to_failed_precondition() {
+        let status = domain_error_to_status(DomainError::BankIdentifierUnavailable {
+            account_id: "acct-1".into(),
+            reason: "no usable IBAN".into(),
+        });
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "No bank identifier for account acct-1: no usable IBAN"
+        );
+
+        let any = Any::parse_from_bytes(status.details()).expect("status carries an Any detail");
+        assert_eq!(any.type_url, BankIdentifierUnavailableError::type_url());
+        let detail =
+            BankIdentifierUnavailableError::decode(Bytes::from(any.value)).expect("detail decodes");
+        assert_eq!(detail.account_id, "acct-1");
     }
 
     #[test]
