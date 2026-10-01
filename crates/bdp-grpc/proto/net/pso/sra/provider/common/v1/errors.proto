@@ -129,3 +129,16 @@ message ConsentFeatureNotSupportedError {
   string consent_id = 1;
   string feature = 2;
 }
+
+// Error returned when the provider has no bank identifier for the account, so
+// its transactions cannot be synced. Maps to gRPC FAILED_PRECONDITION.
+// Retrying the same account cannot succeed.
+message BankIdentifierUnavailableError {
+  option (net.pso.common.v1.server_error) = {
+    error_code: OPERATION_ERROR_CODE_CUSTOM
+    is_retryable: false
+    grpc_status_code: GRPC_STATUS_CODE_FAILED_PRECONDITION
+  };
+
+  string account_id = 1;
+}

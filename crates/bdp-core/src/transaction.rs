@@ -157,19 +157,12 @@ where
         // Bank identifiers are mandatory (they feed downstream transaction
         // dedup), so resolution failures and missing values must fail the sync
         // instead of silently degrading to None. Providers guarantee
-        // identifiers by excluding underivable accounts at listing time; this
-        // is the backstop for anything that slips through.
+        // identifiers by excluding underivable accounts at listing time;
+        // get_bank_identifier is the backstop for anything that slips through.
         let bank_identifier = self
             .consent_operations
             .get_bank_identifier(consent_id, account_id)
             .await?;
-        if bank_identifier.is_none() {
-            return Err(DomainError::ProviderError {
-                message: format!(
-                    "No bank identifier resolved for account {account_id} on consent {consent_id}",
-                ),
-            });
-        }
 
         info!(
             consent_id,
@@ -205,7 +198,7 @@ where
                             end_timestamp,
                             settlement_currency,
                             processing_version,
-                            bank_identifier: bank_identifier.clone(),
+                            bank_identifier: Some(bank_identifier.clone()),
                         },
                     )
                     .await?;
@@ -358,10 +351,17 @@ mod tests {
 
         async fn get_bank_identifier(
             &self,
-            _consent_id: &str,
-            _account_id: &str,
-        ) -> Result<Option<BankIdentifier>, DomainError> {
-            Ok(self.bank_identifier.clone())
+            consent_id: &str,
+            account_id: &str,
+        ) -> Result<BankIdentifier, DomainError> {
+            self.bank_identifier
+                .clone()
+                .ok_or_else(|| DomainError::BankIdentifierUnavailable {
+                    consent_id: consent_id.to_string(),
+                    institution_id: "institution-1".to_string(),
+                    account_id: account_id.to_string(),
+                    reason: "none".to_string(),
+                })
         }
 
         async fn get_processing_version(
@@ -611,6 +611,9 @@ mod tests {
             )
             .await;
 
-        assert!(matches!(result, Err(DomainError::ProviderError { .. })));
+        assert!(matches!(
+            result,
+            Err(DomainError::BankIdentifierUnavailable { account_id, .. }) if account_id == "account-1"
+        ));
     }
 }

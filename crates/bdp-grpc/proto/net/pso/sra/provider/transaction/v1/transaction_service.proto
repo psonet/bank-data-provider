@@ -33,6 +33,10 @@ service TransactionService {
           error_type: "net.pso.sra.provider.common.v1.InvalidConsentStatus"
         },
         {
+          grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION
+          error_type: "net.pso.sra.provider.common.v1.BankIdentifierUnavailableError"
+        },
+        {
           grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
           error_type: "net.pso.sra.provider.common.v1.InvalidRequestError"
         },

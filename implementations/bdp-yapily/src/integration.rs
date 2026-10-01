@@ -708,7 +708,8 @@ impl ConsentIntegration for YapilyIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &Self::ProviderData,
-        _institution_id: &str,
+        consent_id: &str,
+        institution_id: &str,
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         // Unreachable during sync (the orchestrator resolves the token first),
@@ -738,16 +739,20 @@ impl ConsentIntegration for YapilyIntegration {
         // error rather than degrade to None (identifiers feed downstream
         // dedup).
         let bank_identifier =
-            pick_account_bank_identifier(&account, self.fix_sandbox_iban_checksums).ok_or_else(
-                || {
+            pick_account_bank_identifier(&account, self.fix_sandbox_iban_checksums).map_err(
+                |reason| {
                     warn!(
+                        consent_id,
+                        institution_id,
                         account_id,
+                        reason,
                         "No bank identifier derivable from the account's IBAN"
                     );
-                    DomainError::ProviderError {
-                        message: format!(
-                            "Account {account_id} has no usable IBAN to derive a bank identifier",
-                        ),
+                    DomainError::BankIdentifierUnavailable {
+                        consent_id: consent_id.to_string(),
+                        institution_id: institution_id.to_string(),
+                        account_id: account_id.to_string(),
+                        reason,
                     }
                 },
             )?;
@@ -1152,16 +1157,16 @@ impl AccountIntegration for YapilyIntegration {
                     _ => true,
                 }
             })
-            .filter(|a| {
-                let derivable =
-                    pick_account_bank_identifier(a, fix_sandbox_iban_checksums).is_some();
-                if !derivable {
+            .filter(|a| match pick_account_bank_identifier(a, fix_sandbox_iban_checksums) {
+                Ok(_) => true,
+                Err(reason) => {
                     warn!(
                         account_id = %a.id,
-                        "Excluding Yapily account without a derivable bank identifier (no IBAN, malformed IBAN, or IBAN without a bank code)",
+                        reason,
+                        "Excluding Yapily account without a derivable bank identifier",
                     );
+                    false
                 }
-                derivable
             })
             .map(yapily_account_to_domain)
             .collect();
@@ -1312,8 +1317,8 @@ fn map_yapily_status(
 }
 
 /// Derive the per-account bank identifier (`"{country_code}:{bank_code}"`,
-/// scheme `dbc`) from a Yapily account's IBAN, or `None` when no usable IBAN
-/// exists. Accounts yielding `None` are excluded from `list_accounts` so that
+/// scheme `dbc`) from a Yapily account's IBAN, or why no usable IBAN exists.
+/// Accounts yielding an error are excluded from `list_accounts` so that
 /// downstream `resolve_bank_identifier` always succeeds — both call this,
 /// guaranteeing they agree on inclusion.
 ///
@@ -1323,30 +1328,34 @@ fn map_yapily_status(
 pub(crate) fn pick_account_bank_identifier(
     a: &crate::client::YapilyAccount,
     fix_sandbox_iban_checksums: bool,
-) -> Option<String> {
+) -> Result<String, String> {
     let iban_str = &a
         .identifications
         .iter()
-        .find(|id| id.identification_type == "Iban")?
+        .find(|id| id.identification_type == "Iban")
+        .ok_or("no IBAN")?
         .identification;
 
     let iban = match iban_str.parse::<iban::Iban>() {
         Ok(iban) => iban,
-        Err(_) if fix_sandbox_iban_checksums => {
-            let fixed = fix_iban_check_digits(iban_str)?;
-            let iban = fixed.parse::<iban::Iban>().ok()?;
+        Err(e) if fix_sandbox_iban_checksums => {
+            let iban = fix_iban_check_digits(iban_str)
+                .and_then(|fixed| fixed.parse::<iban::Iban>().ok())
+                .ok_or_else(|| format!("invalid IBAN: {e}"))?;
             warn!(
                 account_id = %a.id,
                 "Applied sandbox IBAN checksum fixup (must never happen in production)",
             );
             iban
         }
-        Err(_) => return None,
+        Err(e) => return Err(format!("invalid IBAN: {e}")),
     };
 
     let bban = iban.bban();
-    let bank_code = bban.bank_identifier()?;
-    Some(format!("{}:{}", iban.country_code(), bank_code))
+    let bank_code = bban
+        .bank_identifier()
+        .ok_or_else(|| format!("{} IBAN has no bank code", iban.country_code()))?;
+    Ok(format!("{}:{}", iban.country_code(), bank_code))
 }
 
 /// Recompute the MOD-97 check digits (ISO 13616) for an IBAN-shaped string,
@@ -2393,12 +2402,15 @@ mod tests {
         };
 
         // Production behavior: broken check digits → no identifier.
-        assert_eq!(pick_account_bank_identifier(&account, false), None);
+        assert_eq!(
+            pick_account_bank_identifier(&account, false),
+            Err("invalid IBAN: checksum validation failed".to_string()),
+        );
 
         // Sandbox gate on: check digits repaired, bank code derived normally.
         assert_eq!(
             pick_account_bank_identifier(&account, true),
-            Some("GB:OZON".to_string()),
+            Ok("GB:OZON".to_string()),
         );
     }
 
@@ -2417,11 +2429,11 @@ mod tests {
 
         assert_eq!(
             pick_account_bank_identifier(&account, false),
-            Some("GB:NWBK".to_string()),
+            Ok("GB:NWBK".to_string()),
         );
         assert_eq!(
             pick_account_bank_identifier(&account, true),
-            Some("GB:NWBK".to_string()),
+            Ok("GB:NWBK".to_string()),
         );
     }
 
@@ -2440,8 +2452,9 @@ mod tests {
             }],
         };
 
-        assert_eq!(pick_account_bank_identifier(&account, false), None);
-        assert_eq!(pick_account_bank_identifier(&account, true), None);
+        let invalid = Err("invalid IBAN: invalid check digit".to_string());
+        assert_eq!(pick_account_bank_identifier(&account, false), invalid);
+        assert_eq!(pick_account_bank_identifier(&account, true), invalid);
     }
 
     #[test]

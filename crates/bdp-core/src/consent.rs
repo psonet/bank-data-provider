@@ -898,24 +898,30 @@ where
         &self,
         consent_id: &str,
         account_id: &str,
-    ) -> Result<Option<BankIdentifier>, DomainError> {
+    ) -> Result<BankIdentifier, DomainError> {
         let record = self.store.get_by_id(consent_id).await?.ok_or_else(|| {
             DomainError::ConsentNotFound {
                 consent_id: consent_id.to_string(),
             }
         })?;
 
-        let scheme = record.bank_identifier_scheme;
-
-        let Some(value) = self
+        let value = self
             .provider
-            .resolve_bank_identifier(&record.provider_data, &record.institution_id, account_id)
+            .resolve_bank_identifier(
+                &record.provider_data,
+                consent_id,
+                &record.institution_id,
+                account_id,
+            )
             .await?
-        else {
-            return Ok(None);
-        };
+            .ok_or_else(|| DomainError::BankIdentifierUnavailable {
+                consent_id: consent_id.to_string(),
+                institution_id: record.institution_id.clone(),
+                account_id: account_id.to_string(),
+                reason: "provider resolved none".to_string(),
+            })?;
 
-        Ok(Some(BankIdentifier::new(scheme, value)))
+        Ok(BankIdentifier::new(record.bank_identifier_scheme, value))
     }
 
     async fn get_processing_version(
@@ -1361,6 +1367,26 @@ mod tests {
         store: Arc<InMemoryConsentStore>,
     ) -> ConsentServiceOrchestrator<ExtendMockProvider, InMemoryConsentStore> {
         ConsentServiceOrchestrator::new(Arc::new(provider), store, 300, Arc::new(Metrics::new()))
+    }
+
+    // ── get_bank_identifier tests ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_get_bank_identifier_fails_when_provider_resolves_none() {
+        let store = Arc::new(InMemoryConsentStore::new());
+        store.seed(make_authorized_record("c-1", vec![])).await;
+
+        let service = make_service(ExtendMockProvider::not_supported(), store).await;
+
+        let err = service
+            .get_bank_identifier("c-1", "acct-1")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "No bank identifier for account acct-1 (consent c-1, institution bank-1): \
+             provider resolved none"
+        );
     }
 
     // ── extend_consent tests ────────────────────────────────────────────
