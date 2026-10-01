@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v5.1.1 - 2026-10-01
+#### Bug Fixes
+- (**grpc**) name the consent and institution in BankIdentifierUnavailable - (c58a522) - Eduard Ruzsa
+- (**grpc**) fail a sync without a bank identifier as FAILED_PRECONDITION - (1134930) - Eduard Ruzsa
+
+- - -
+
 ## v5.1.0 - 2026-09-28
 #### Features
 - (**release**) publish the verifier CLI as an image - (c4b9231) - Ivan Drygin
