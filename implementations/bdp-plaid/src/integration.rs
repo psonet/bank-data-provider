@@ -639,7 +639,8 @@ impl ConsentIntegration for PlaidIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &Self::ProviderData,
-        _institution_id: &str,
+        consent_id: &str,
+        institution_id: &str,
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         // Defensive guard: an empty `account_id` cannot match any Plaid
@@ -693,11 +694,15 @@ impl ConsentIntegration for PlaidIntegration {
         // grant or account state is broken, so fail instead of degrading.
         let Some(bank_identifier) = pick_account_bank_identifier(scheme, &auth, account_id) else {
             warn!(
+                consent_id,
+                institution_id,
                 account_id,
                 scheme = %scheme,
                 "Plaid /auth/get has no bank identifier for the account",
             );
             return Err(DomainError::BankIdentifierUnavailable {
+                consent_id: consent_id.to_string(),
+                institution_id: institution_id.to_string(),
                 account_id: account_id.to_string(),
                 reason: "not in Plaid auth data".to_string(),
             });
@@ -3124,7 +3129,12 @@ mod tests {
 
         let integration = make_integration(&server.uri(), "US");
         let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "ignored-bank-id", "acct-1")
+            .resolve_bank_identifier(
+                &p3_provider_data(),
+                "consent-1",
+                "ignored-bank-id",
+                "acct-1",
+            )
             .await
             .expect("aba happy path must succeed");
         assert_eq!(result, Some(FIXTURE_ROUTING.to_string()));
@@ -3152,7 +3162,12 @@ mod tests {
 
         let integration = make_integration(&server.uri(), "GB");
         let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "ignored-bank-id", "acct-1")
+            .resolve_bank_identifier(
+                &p3_provider_data(),
+                "consent-1",
+                "ignored-bank-id",
+                "acct-1",
+            )
             .await
             .expect("dbc happy path must succeed");
         assert_eq!(result, Some(FIXTURE_IBAN_BANK_ID.to_string()));
@@ -3179,7 +3194,7 @@ mod tests {
 
         let integration = make_integration(&server.uri(), "US");
         let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "ignored", "acct-missing")
+            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-missing")
             .await;
         assert!(
             matches!(result, Err(DomainError::BankIdentifierUnavailable { .. })),
@@ -3209,7 +3224,7 @@ mod tests {
 
         let integration = make_integration(&server.uri(), "GB");
         let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "ignored", "acct-1")
+            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-1")
             .await;
         assert!(
             matches!(result, Err(DomainError::BankIdentifierUnavailable { .. })),
@@ -3227,7 +3242,7 @@ mod tests {
         data.access_token = None;
 
         let result = integration
-            .resolve_bank_identifier(&data, "ignored", "acct-1")
+            .resolve_bank_identifier(&data, "consent-1", "ignored", "acct-1")
             .await
             .expect("absent access_token must short-circuit to Ok(None)");
         assert_eq!(result, None);
@@ -3244,7 +3259,7 @@ mod tests {
         let integration = make_integration(&server.uri(), "US");
 
         let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "ignored-bank-id", "")
+            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored-bank-id", "")
             .await
             .expect("empty account_id must short-circuit to Ok(None)");
         assert_eq!(result, None);
@@ -3279,7 +3294,7 @@ mod tests {
 
         let integration = make_integration(&server.uri(), "US");
         let err = integration
-            .resolve_bank_identifier(&p3_provider_data(), "ignored", "acct-1")
+            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-1")
             .await
             .expect_err("4xx must surface as a DomainError");
         assert!(
@@ -3317,7 +3332,7 @@ mod tests {
 
         let integration = make_integration(&server.uri(), "US");
         let err = integration
-            .resolve_bank_identifier(&p3_provider_data(), "ignored", "acct-1")
+            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-1")
             .await
             .expect_err("5xx must surface as a DomainError");
         assert!(
@@ -3367,7 +3382,7 @@ mod tests {
 
         let integration = make_integration(&server.uri(), "US");
         let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "ignored", "acct-1")
+            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-1")
             .await
             .expect("retry-then-success path must succeed");
         assert_eq!(result, Some(FIXTURE_ROUTING.to_string()));

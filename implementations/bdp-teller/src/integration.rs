@@ -282,7 +282,8 @@ impl ConsentIntegration for TellerIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &TellerProviderData,
-        _institution_id: &str,
+        consent_id: &str,
+        institution_id: &str,
         account_id: &str,
     ) -> Result<Option<String>, DomainError> {
         let Some(access_token) = provider_data.access_token.as_deref() else {
@@ -313,8 +314,13 @@ impl ConsentIntegration for TellerIntegration {
             info!(account_id, "Resolved ABA routing number for Teller account");
             Ok(Some(routing))
         } else {
-            warn!(account_id, "Teller account has no ACH routing number");
+            warn!(
+                consent_id,
+                institution_id, account_id, "Teller account has no ACH routing number",
+            );
             Err(DomainError::BankIdentifierUnavailable {
+                consent_id: consent_id.to_string(),
+                institution_id: institution_id.to_string(),
                 account_id: account_id.to_string(),
                 reason: "no ACH routing number (enrollment missing the 'verify' product?)"
                     .to_string(),
@@ -864,7 +870,7 @@ mod tests {
             .await;
         let integ = make_integration(&server.uri());
         let bid = integ
-            .resolve_bank_identifier(&token_data("tok"), "my-bank", "acc_1")
+            .resolve_bank_identifier(&token_data("tok"), "consent-1", "my-bank", "acc_1")
             .await
             .unwrap();
         assert_eq!(bid, Some("021000021".to_string()));
@@ -887,7 +893,7 @@ mod tests {
         let integ = make_integration(&server.uri());
         assert!(matches!(
             integ
-                .resolve_bank_identifier(&token_data("tok"), "my-bank", "acc_1")
+                .resolve_bank_identifier(&token_data("tok"), "consent-1", "my-bank", "acc_1")
                 .await,
             Err(DomainError::BankIdentifierUnavailable { .. }),
         ));
@@ -898,7 +904,7 @@ mod tests {
         let integ = make_integration("https://api.example.com");
         assert!(matches!(
             integ
-                .resolve_bank_identifier(&no_token_data(), "my-bank", "acc_1")
+                .resolve_bank_identifier(&no_token_data(), "consent-1", "my-bank", "acc_1")
                 .await,
             Err(DomainError::ProviderError { .. }),
         ));

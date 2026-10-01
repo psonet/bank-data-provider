@@ -56,8 +56,16 @@ pub enum DomainError {
     /// The provider has no bank identifier for the account, so its
     /// transactions cannot be synced. Retrying the same account cannot
     /// succeed, so this maps to gRPC `FAILED_PRECONDITION`.
-    #[error("No bank identifier for account {account_id}: {reason}")]
-    BankIdentifierUnavailable { account_id: String, reason: String },
+    #[error(
+        "No bank identifier for account {account_id} \
+         (consent {consent_id}, institution {institution_id}): {reason}"
+    )]
+    BankIdentifierUnavailable {
+        consent_id: String,
+        institution_id: String,
+        account_id: String,
+        reason: String,
+    },
 
     /// An error occurred in the sync commitment layer (e.g. proof
     /// generation or state deserialization failed).
@@ -196,6 +204,8 @@ mod tests {
                 message: "fail".into(),
             },
             DomainError::BankIdentifierUnavailable {
+                consent_id: "c".into(),
+                institution_id: "i".into(),
                 account_id: "a".into(),
                 reason: "none".into(),
             },

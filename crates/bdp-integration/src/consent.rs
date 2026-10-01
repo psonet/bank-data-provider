@@ -575,13 +575,13 @@ pub trait ConsentOperations: Send + Sync {
 
     /// Resolve the bank identifier for a specific account under a consent.
     ///
-    /// Returns `None` when the provider does not support bank identifier
-    /// resolution.
+    /// Fails with [`DomainError::BankIdentifierUnavailable`] when the provider
+    /// resolves none: identifiers are mandatory for transaction sync.
     fn get_bank_identifier(
         &self,
         consent_id: &str,
         account_id: &str,
-    ) -> impl Future<Output = Result<Option<BankIdentifier>, DomainError>> + Send;
+    ) -> impl Future<Output = Result<BankIdentifier, DomainError>> + Send;
 
     /// Retrieve the processing version for a consent.
     fn get_processing_version(

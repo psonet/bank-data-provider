@@ -110,9 +110,17 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
                 ..Default::default()
             },
         ),
-        DomainError::BankIdentifierUnavailable { account_id, reason } => build_status_typed(
+        DomainError::BankIdentifierUnavailable {
+            consent_id,
+            institution_id,
+            account_id,
+            reason,
+        } => build_status_typed(
             Code::FailedPrecondition,
-            &format!("No bank identifier for account {account_id}: {reason}"),
+            &format!(
+                "No bank identifier for account {account_id} \
+                 (consent {consent_id}, institution {institution_id}): {reason}"
+            ),
             &BankIdentifierUnavailableError {
                 account_id: FastStr::from(account_id),
                 ..Default::default()
@@ -356,13 +364,15 @@ mod tests {
     #[test]
     fn test_bank_identifier_unavailable_maps_to_failed_precondition() {
         let status = domain_error_to_status(DomainError::BankIdentifierUnavailable {
+            consent_id: "consent-1".into(),
+            institution_id: "bank-1".into(),
             account_id: "acct-1".into(),
-            reason: "no usable IBAN".into(),
+            reason: "no IBAN".into(),
         });
         assert_eq!(status.code(), Code::FailedPrecondition);
         assert_eq!(
             status.message(),
-            "No bank identifier for account acct-1: no usable IBAN"
+            "No bank identifier for account acct-1 (consent consent-1, institution bank-1): no IBAN"
         );
 
         let any = Any::parse_from_bytes(status.details()).expect("status carries an Any detail");

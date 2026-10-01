@@ -376,6 +376,7 @@ impl ConsentIntegration for MockIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &MockProviderData,
+        _consent_id: &str,
         _institution_id: &str,
         _account_id: &str,
     ) -> Result<Option<String>, DomainError> {
@@ -725,7 +726,7 @@ mod tests {
 
         let consent_id = Uuid::parse_str(&init_result.consent_id).unwrap();
         let resolved = integration
-            .resolve_bank_identifier(&provider_data, "mock-bank", "any-account")
+            .resolve_bank_identifier(&provider_data, "consent-1", "mock-bank", "any-account")
             .await
             .unwrap()
             .unwrap();
@@ -748,7 +749,7 @@ mod tests {
         };
 
         let resolved = integration
-            .resolve_bank_identifier(&provider_data, "mock-bank", "any-account")
+            .resolve_bank_identifier(&provider_data, "consent-1", "mock-bank", "any-account")
             .await
             .unwrap();
 

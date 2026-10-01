@@ -426,7 +426,7 @@ mod tests {
                 &self,
                 consent_id: &str,
                 account_id: &str,
-            ) -> impl Future<Output = Result<Option<BankIdentifier>, DomainError>> + Send;
+            ) -> impl Future<Output = Result<BankIdentifier, DomainError>> + Send;
 
             fn get_processing_version(
                 &self,

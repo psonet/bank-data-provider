@@ -126,7 +126,8 @@ pub trait ConsentIntegration: Send + Sync {
     /// `institution_id` is the institution the consent was initialized with.
     /// Providers use this plus provider data to determine the value.
     /// This may involve calling the provider API (e.g. loading account
-    /// details to extract IBAN and derive BIC).
+    /// details to extract IBAN and derive BIC). `consent_id` only identifies
+    /// the consent in errors.
     ///
     /// # Default Implementation
     ///
@@ -135,6 +136,7 @@ pub trait ConsentIntegration: Send + Sync {
     fn resolve_bank_identifier(
         &self,
         _provider_data: &Self::ProviderData,
+        _consent_id: &str,
         _institution_id: &str,
         _account_id: &str,
     ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send {
