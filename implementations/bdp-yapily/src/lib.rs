@@ -386,7 +386,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -487,7 +487,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -513,7 +513,7 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -589,7 +589,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -615,7 +615,7 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -653,7 +653,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -754,7 +754,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -801,7 +801,7 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -871,7 +871,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: new_end,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -912,7 +912,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -966,7 +966,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1034,7 +1034,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1091,7 +1091,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1260,7 +1260,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1334,7 +1334,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1397,7 +1397,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1452,7 +1452,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1584,7 +1584,7 @@ mod tests {
                     LoadingOptions {
                         batch_info: current_batch_info,
                         end_timestamp,
-                        settlement_currency: None,
+                        settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                         processing_version: ProcessingVersion::default(),
                         bank_identifier: None,
                     },
@@ -1677,7 +1677,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1704,7 +1704,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1731,7 +1731,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1822,7 +1822,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: new_end,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
@@ -1850,7 +1850,7 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp: new_end,
-                    settlement_currency: None,
+                    settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },

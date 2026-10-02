@@ -62,10 +62,9 @@ message ListTransactionsRequest {
   google.protobuf.Timestamp end_timestamp = 5;
 
   // The currency the caller settles this consent in. Drives
-  // settlement_amount and exchange_rate on every change and, once the
-  // whole batch converts, BatchSeal.certified_total. Absent: changes are
-  // delivered without a settlement amount and with skip reason
-  // NO_SETTLEMENT_CURRENCY, and the batch is not totalled.
+  // settlement_amount and exchange_rate on every change and
+  // BatchSeal.certified_total. Required: absent (UNSPECIFIED) is
+  // INVALID_ARGUMENT, as is a code that is not ISO 4217.
   net.pso.common.v1.Currency settlement_currency = 6;
 }
 ```
@@ -279,9 +278,10 @@ provider adapter → commitment → exchange-rate → fingerprint → prover →
   settlement currency, a record without a settlement amount is **not
   claimed**, delivered with `FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE` beside
   its `settlement_amount_skip_reason` (and, for a refused rate, still its
-  `exchange_rate` with route). A request that names no settlement currency
-  claims as it always did. The claim carries the settlement amount, which is
-  what the seal totals (see "The certified total").
+  `exchange_rate` with route). Every request names a settlement currency
+  (a request without one is rejected, see "What the wire carries"), so a
+  claim always carries a settlement amount, which is what the seal totals
+  (see "The certified total").
 - **Above the prover**, delegating `ProvedChange` through the fingerprint
   stage to the commitment change so the RFC-0004 signing payload is
   byte-identical. The settlement amount is not under the per-change
@@ -307,7 +307,7 @@ Failure policy is the fingerprint stage's:
 | Retryable error (transport, deadline, rate-limited) | The request fails with a retryable status before any claim of the page goes out; the cursor does not advance; the consumer retries the page |
 | Permanent error (unsupported pair, no rate for the instant, a service failure, overflow) | Delivered with `settlement_amount_skip_reason` and **not claimed**: `fingerprint_skip_reason = NOT_SETTLEABLE`; the batch totals and seals over the records that were |
 | Reference check refused (`refuse` mode: a breach, or a check that could not run) | As a permanent error, with `RATE_OUT_OF_TOLERANCE` or `RATE_UNCHECKED` and the rate still on `exchange_rate` (RFC-0018) |
-| No `settlement_currency` on the request | Every record carries reason `NO_SETTLEMENT_CURRENCY`; claimed on the fingerprint stage's own rules; the batch totals in the records' own currency and is not sealed when they span several |
+| No `settlement_currency` on the request | The request fails with `INVALID_ARGUMENT` before anything loads, as for a code that is not ISO 4217: without a settlement currency no record could be settled, so none could be claimed |
 
 ### What the wire carries
 
@@ -357,7 +357,7 @@ message ExchangeRate {
 enum SettlementAmountSkipReason {
   SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED = 0;
   SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD = 1;              // REMOVED change, nothing to convert
-  SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY = 2; // the request named none
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY = 2; // never sent: such a request is rejected
   SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR = 3;
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE = 4;       // no rate for that instant
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE = 5;  // reference check, refuse mode
@@ -366,6 +366,7 @@ enum SettlementAmountSkipReason {
   SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION = 8;
   SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT = 9;
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNCHECKED = 10;        // reference check could not run, refuse mode (RFC-0018)
+  SETTLEMENT_AMOUNT_SKIP_REASON_NOT_SETTLED = 11;           // pending or cancelled: rated at settlement only
 }
 ```
 
@@ -381,13 +382,14 @@ tolerate a skip reason it does not know, in either enum.
   applying while both compute, so the two can be compared bit for bit.
   Conformance vectors (amount, rate, expected) live in the crate and are
   exported for a consumer to run against the implementation it retires.
-- The quote instant is **the record's initialization time** — the instant
-  the bank booked it, which is also when the transacting party saw the
-  price — falling back to the settlement time only for a record that
-  carries no initialization time. This is the instant consumers quote at
-  today, so the switch changes no settled value. The worldwide day a
-  record settles on is still derived from its settlement time; the two
-  instants may fall on different days, as they do today.
+- The quote instant is **the record's settlement time**, and only a
+  settled (posted) record is quoted: a pending or cancelled record carries
+  `NOT_SETTLED` and no rate, and a posted record without a settlement time
+  carries `NO_QUOTE_INSTANT`. Settlement is the instant the record's
+  fingerprint and claim pool are already taken from (RFC-0015), so the
+  rate, the reference check's quote day (RFC-0018) and the seal read one
+  instant. A settlement day the reference banks publish nothing on is
+  served by their latest publication within `lookback_days` before it.
 - The instant is a property of the record, never the wall clock, and the
   service contract requires a historical instant to answer identically on
   every call. Together these make the total deterministic: a retried sync
@@ -579,12 +581,11 @@ currency" becomes: sum `settlement_amount` over the claimed records. The
 fingerprint stage's `Claim` carries the settlement amount, so the prover's
 tally needs no change and no `SealError::Unconverted` is needed: a claimed
 record without a settlement amount cannot exist under a settlement
-currency. `SealError::MixedCurrencies` stays for the one case that still
-has no total, a request that named no settlement currency whose claimed
-records span currencies (the claims then carry the records' own amounts,
-as before conversion existed). The `settle_sig` body's `u16le(currency) ‖
-u64le(units) ‖ u64le(atto)` is thereby a statement the enclave can make
-about a mixed batch, and the consumer's check — recompute the sum from the
+currency. Every request names one, so `SealError::MixedCurrencies` is
+gone: the claims carry no currency of their own, and the prover totals
+every batch in the request's settlement currency. The `settle_sig` body's
+`u16le(currency) ‖ u64le(units) ‖ u64le(atto)` is thereby a statement the
+enclave can make about every batch, and the consumer's check — recompute the sum from the
 delivered settlement amounts over the fingerprinted records and compare
 before submitting — is the one the `BatchSeal` comment already promises.
 The request's `settlement_currency` is the currency of the seal.
@@ -630,7 +631,7 @@ each other.
   documents the section.
 - **Milestone**: met as far as this repository can show — the stage's tests
   cover the same-currency path, a foreign record quoted at its
-  initialization instant, a request without a settlement currency, removals
+  settlement instant, a record not yet settled, a request without a settlement currency, removals
   and non-consumption records, a retryable failure failing the request,
   permanent failures delivering their reasons, and the currency travelling
   to the next page; `buf lint` passes; the vectors pass in the crate. What
@@ -664,8 +665,8 @@ each other.
   stage above the exchange-rate stage, claiming only settled records, the
   claim carrying the settlement amount; `NOT_SETTLEABLE` (11) on
   `FingerprintSkipReason` and `RATE_UNCHECKED` (10) on
-  `SettlementAmountSkipReason`; `MixedCurrencies` kept for requests
-  without a settlement currency, `Unconverted` not needed.
+  `SettlementAmountSkipReason`; a request without a settlement currency
+  refused, so `MixedCurrencies` removed and `Unconverted` not needed.
 - **Milestone**: met in `crates/bdp-sync-fingerprint/tests/against_a_fake_service.rs`
   — a batch with a record the reference check refused seals over the
   settled one, `certified_total` in the request's currency. What remains

@@ -706,7 +706,7 @@ mod tests {
         LoadingOptions {
             batch_info: TellerBatchInfo::try_from_after(After::StartDate(start)).unwrap(),
             end_timestamp: end,
-            settlement_currency: None,
+            settlement_currency: bdp_core::integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
         }
@@ -1090,7 +1090,7 @@ mod tests {
         let opts = LoadingOptions {
             batch_info: TellerBatchInfo::try_from_after(After::Cursor(foreign)).unwrap(),
             end_timestamp: Utc::now(),
-            settlement_currency: None,
+            settlement_currency: bdp_core::integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
         };

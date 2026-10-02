@@ -181,6 +181,10 @@ where
         consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        // Every claim of the sync is in the request's settlement currency: a
+        // record is claimed only once it is settled in it (RFC-0017), so the
+        // seal totals in it.
+        let settlement_currency = options.settlement_currency as u16;
         // Delegate to inner pipeline for proved changes.
         let batch = self
             .inner
@@ -288,6 +292,7 @@ where
                 let mut seals = Vec::new();
                 if let Some(source) = &self.seal_source {
                     let claimed = crate::seal::tally_claimed(
+                        settlement_currency,
                         signed_changes.iter().filter_map(|c| c.change.claimed()),
                     );
                     let attempts = source.seals_for(&claimed, summary.sequence).await;
@@ -477,6 +482,7 @@ mod tests {
                 reference_sources: Vec::new(),
                 max_deviation_bps: 500,
                 reference_mode: crate::manifest::ReferenceMode::Warn,
+                lookback_days: 10,
             }
         }
 
@@ -583,11 +589,12 @@ mod tests {
         }
     }
 
+    /// A request settling in EUR, the currency the test claims are in.
     fn make_options() -> LoadingOptions<TestBatchInfo> {
         LoadingOptions {
             batch_info: TestBatchInfo,
             end_timestamp: Utc::now(),
-            settlement_currency: None,
+            settlement_currency: bdp_integration::types::Currency::Euro,
             processing_version: ProcessingVersion::default(),
             bank_identifier: None,
         }
@@ -639,7 +646,6 @@ mod tests {
                     // Distinct per record: the seal counts distinct
                     // fingerprints, not rows.
                     fingerprint: tx.id_hash,
-                    currency: 978,
                     units: 100,
                     atto: 0,
                     // Yesterday, so the stand-in committee's day (today)

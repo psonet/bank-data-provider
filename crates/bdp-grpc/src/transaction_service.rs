@@ -151,6 +151,25 @@ fn skip_reason_to_proto(reason: Option<NotFingerprinted>) -> ProtoFingerprintSki
     }
 }
 
+/// The request's settlement currency (RFC-0017). Every request names one: a
+/// record is fingerprinted and claimed only once it is settled in it, so
+/// without one nothing could be claimed. Unset (`UNSPECIFIED`) is a request
+/// error, like a value that is not an ISO 4217 code.
+#[expect(
+    clippy::result_large_err,
+    reason = "volo_grpc::Status is the transport's own error type; \
+              boxing it here would only unbox at the `?`"
+)]
+fn settlement_currency_of(code: i32) -> Result<DomainCurrency, Status> {
+    if code == 0 {
+        return Err(error::invalid_request("settlement_currency is required"));
+    }
+    u16::try_from(code)
+        .ok()
+        .and_then(|code| DomainCurrency::from_u16(code).ok())
+        .ok_or_else(|| error::invalid_request("settlement_currency is not an ISO 4217 currency"))
+}
+
 /// Convert the reason a record carries no settlement amount onto the wire.
 ///
 /// `None` means the record has one, which is what UNSPECIFIED says here.
@@ -161,10 +180,8 @@ fn settlement_skip_reason_to_proto(
     match reason {
         None => P::SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED,
         Some(NotConverted::NoRecord) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD,
-        Some(NotConverted::NoSettlementCurrency) => {
-            P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY
-        }
         Some(NotConverted::NotConsumption) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION,
+        Some(NotConverted::NotSettled) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NOT_SETTLED,
         Some(NotConverted::NoQuoteInstant) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT,
         Some(NotConverted::UnsupportedPair) => P::SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR,
         Some(NotConverted::RateUnavailable) => P::SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE,
@@ -323,20 +340,7 @@ where
             },
         };
 
-        // RFC-0017: the currency the caller settles this consent in. Unset
-        // (UNSPECIFIED) is allowed and means "no settlement amounts"; a value
-        // that is not an ISO 4217 code is a request error.
-        let settlement_currency = match req.settlement_currency.inner() {
-            0 => None,
-            code => Some(
-                u16::try_from(code)
-                    .ok()
-                    .and_then(|code| DomainCurrency::from_u16(code).ok())
-                    .ok_or_else(|| {
-                        error::invalid_request("settlement_currency is not an ISO 4217 currency")
-                    })?,
-            ),
-        };
+        let settlement_currency = settlement_currency_of(req.settlement_currency.inner())?;
 
         let load = self
             .orchestrator
@@ -405,11 +409,12 @@ where
                             // `bdp_sync_fingerprint`. Absence is routine, and it
                             // travels with the reason for it.
                             fingerprint: fingerprinted
-                                .fingerprint
-                                .map(|f| Bytes::from(f.into_bytes().to_vec()))
+                                .claim
+                                .as_ref()
+                                .map(|c| Bytes::from(c.fingerprint.into_bytes().to_vec()))
                                 .unwrap_or_default(),
                             fingerprint_skip_reason: skip_reason_to_proto(
-                                fingerprinted.fingerprint.err(),
+                                fingerprinted.claim.as_ref().err().copied(),
                             ),
                             prev_value: proved.prev_value.clone().unwrap_or_default().into(),
                             // RFC-0017: the amount in the request's settlement
@@ -603,6 +608,7 @@ where
                             reference_mode: u32::from(
                                 summary.runtime_manifest.reference_mode.as_byte(),
                             ),
+                            lookback_days: summary.runtime_manifest.lookback_days,
                             _unknown_fields: Default::default(),
                         }),
                         // RFC-0018: what the session's reference checks used,
@@ -710,5 +716,31 @@ fn proto_reference_evidence(evidence: &ReferenceEvidence) -> ProtoReferenceEvide
             })
             .collect(),
         _unknown_fields: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_must_name_a_known_settlement_currency() {
+        assert_eq!(
+            settlement_currency_of(978).expect("EUR"),
+            DomainCurrency::Euro
+        );
+        for (code, why) in [
+            (0, "settlement_currency is required"),
+            (999_999, "settlement_currency is not an ISO 4217 currency"),
+            (-1, "settlement_currency is not an ISO 4217 currency"),
+        ] {
+            let status = settlement_currency_of(code).expect_err("rejected");
+            assert_eq!(status.code(), volo_grpc::Code::InvalidArgument, "{code}");
+            assert!(
+                status.message().contains(why),
+                "{code}: {}",
+                status.message()
+            );
+        }
     }
 }

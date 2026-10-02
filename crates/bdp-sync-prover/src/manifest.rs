@@ -34,6 +34,7 @@
 //! ‖ u32le(n) ‖ [ u32le(len) ‖ source_key ‖ u32le(len) ‖ source_host ]*   (schema 7)
 //! ‖ u32le(max_deviation_bps)                             (schema 7, RFC-0018)
 //! ‖ reference_mode (1 byte: 0 warn, 1 refuse)            (schema 7, RFC-0018)
+//! ‖ u32le(lookback_days)                                 (schema 7, RFC-0018)
 //!
 //! rm_digest = SHA-256(canonical bytes)
 //! ```
@@ -234,6 +235,10 @@ pub struct RuntimeManifest {
     pub max_deviation_bps: u32,
     /// What a breach does. Disclosed whether or not the check is enabled.
     pub reference_mode: ReferenceMode,
+    /// How many days before a record's settlement day a reference row may
+    /// be dated, when the banks published nothing on the day itself. A
+    /// verifier refuses a route through an older row, or a later one.
+    pub lookback_days: u32,
 }
 
 /// Why a CA bundle could not be turned into upstream pins.
@@ -338,6 +343,7 @@ impl RuntimeManifest {
         }
         out.extend_from_slice(&self.max_deviation_bps.to_le_bytes());
         out.push(self.reference_mode.as_byte());
+        out.extend_from_slice(&self.lookback_days.to_le_bytes());
         out
     }
 
@@ -387,6 +393,7 @@ mod tests {
             ],
             max_deviation_bps: 500,
             reference_mode: ReferenceMode::Warn,
+            lookback_days: 10,
         }
     }
 
@@ -432,6 +439,7 @@ mod tests {
         }
         expected.extend_from_slice(&500u32.to_le_bytes());
         expected.push(0);
+        expected.extend_from_slice(&10u32.to_le_bytes());
         assert_eq!(m.canonical_bytes(), expected);
         let digest: [u8; 32] = Sha256::digest(&expected).into();
         assert_eq!(m.digest(), digest);
@@ -526,6 +534,10 @@ mod tests {
             },
             RuntimeManifest {
                 reference_mode: ReferenceMode::Refuse,
+                ..base.clone()
+            },
+            RuntimeManifest {
+                lookback_days: 11,
                 ..base.clone()
             },
         ];

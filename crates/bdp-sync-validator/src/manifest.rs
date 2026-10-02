@@ -33,6 +33,7 @@
 //! ‖ u32le(n) ‖ [ lp(source_key) ‖ lp(source_host) ]*    (schema 7)
 //! ‖ u32le(max_deviation_bps)                             (schema 7)
 //! ‖ reference_mode (1 byte: 0 warn, 1 refuse)            (schema 7)
+//! ‖ u32le(lookback_days)                                 (schema 7)
 //! ```
 
 use std::collections::BTreeMap;
@@ -103,6 +104,9 @@ pub struct ManifestFields<'a> {
     pub max_deviation_bps: u32,
     /// [`REFERENCE_MODE_WARN`] or [`REFERENCE_MODE_REFUSE`] (RFC-0018).
     pub reference_mode: u8,
+    /// How many days before a record's settlement day a reference row may
+    /// be dated (RFC-0018 carry-forward bound).
+    pub lookback_days: u32,
 }
 
 impl ManifestFields<'_> {
@@ -143,6 +147,7 @@ impl ManifestFields<'_> {
         }
         out.extend_from_slice(&self.max_deviation_bps.to_le_bytes());
         out.push(self.reference_mode);
+        out.extend_from_slice(&self.lookback_days.to_le_bytes());
         out
     }
 
@@ -768,6 +773,7 @@ mod tests {
             reference_sources: sources(),
             max_deviation_bps: 500,
             reference_mode: REFERENCE_MODE_WARN,
+            lookback_days: 10,
         }
     }
 
@@ -790,6 +796,7 @@ mod tests {
             reference_sources: &[],
             max_deviation_bps: 500,
             reference_mode: REFERENCE_MODE_WARN,
+            lookback_days: 10,
         }
     }
 
@@ -814,6 +821,7 @@ mod tests {
             reference_sources: sources().to_vec(),
             max_deviation_bps: 500,
             reference_mode: ReferenceMode::Warn,
+            lookback_days: 10,
         };
         let ours = teller_prod();
         assert_eq!(ours.canonical_bytes(), theirs.canonical_bytes());

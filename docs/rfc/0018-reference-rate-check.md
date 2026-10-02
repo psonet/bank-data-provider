@@ -84,6 +84,7 @@ contract itself does not change.
 ‖ u32le(n) ‖ [ lp(source_key) ‖ lp(source_host) ]*        enabled reference sources, one entry per (key, host), sorted by (key, host)
 ‖ u32le(max_deviation_bps)                                tolerance, basis points (500 = 5.00 %)
 ‖ u8(mode)                                                0 = warn, 1 = refuse
+‖ u32le(lookback_days)                                    carry-forward bound, days
 ```
 
 `source_key` is the `pso-cbr-providers` key (`ECB`, `FED`, `ECB:CHF`);
@@ -95,7 +96,10 @@ which name the bank's leaf certificate must carry, without consulting the
 binary. An adapter with several hosts is several entries with the same
 key; the list is sorted by `(key, host)` and deduplicated, so equal
 configurations give equal bytes. An empty list is how a verifier reads
-`enabled = false`; `max_deviation_bps` and `mode` are disclosed either way.
+`enabled = false`; `max_deviation_bps`, `mode` and `lookback_days` are
+disclosed either way. `lookback_days` is disclosed so a verifier can hold
+every row of a route to the window the enclave was bound by:
+`settlement day − lookback_days ≤ value_date ≤ settlement day`.
 
 The exchange-rate pins carry the meaning RFC-0016's `upstream_pins` have:
 a configured `exchange_rate.tls.ca_certificate` is trusted **exclusively**
@@ -198,8 +202,9 @@ only on rotation, so the cost is paid once per rotation, not per sync.
 The graph produces only the reference. The applied rate is the service's,
 and the settlement amount stays `amount × service rate` (RFC-0017).
 
-1. **Quote day.** The UTC calendar date of the record's quote instant, the
-   same instant the service was asked for.
+1. **Quote day.** The UTC calendar date of the record's settlement instant
+   — the quote instant of RFC-0017, the same instant the service was asked
+   for. Only settled records are quoted, so every checked record has one.
 2. **Per-provider snapshot.** For each enabled source, the day's own
    publication when there is one, otherwise the latest earlier one within
    `lookback_days` (`pso_cbr_core::carry_forward::snapshot`). Each row
@@ -215,6 +220,11 @@ and the settlement amount stays `amount × service rate` (RFC-0017).
    lexicographically by source key. Every step is deterministic on the
    snapshot, so a verifier holding the same rows reproduces the route.
    A route longer than `max_route_len` (default 3) yields no reference.
+   With no route, the skip is `UNAVAILABLE` when a source that has not
+   answered a fetch yet could still supply one — every row a source
+   publishes touches its home currency, so it could at most join that
+   currency to any other — and `NO_ROUTE` when even those edges leave the
+   pair beyond the bound.
 5. **Cross rate.** Walk the route in `rust_decimal::Decimal` with no
    intermediate rounding: at each hop multiply by the row's rate when the
    row's base is the currency held, otherwise divide. The result is
@@ -293,7 +303,7 @@ exchange_rate {
     max_deviation_bps    = 500               # 5.00 %; disclosed in the manifest
     mode                 = "warn"            # or "refuse"; disclosed. "refuse": settle and claim checked rates only; needs enabled = true
     window_days          = 45                # 21 (network look-back) + 23 (settlement period) + 1 (timezone buffer)
-    lookback_days        = 10                # carry-forward bound
+    lookback_days        = 10                # carry-forward bound; disclosed in the manifest
     max_route_len        = 3
     refresh_interval_secs      = 3600
   }
@@ -360,7 +370,7 @@ enum ReferenceSkipReason {
   REFERENCE_SKIP_REASON_UNSPECIFIED = 0;    // a reference was computed
   REFERENCE_SKIP_REASON_DISABLED = 1;
   REFERENCE_SKIP_REASON_NO_ROUTE = 2;       // no route within max_route_len on that day
-  REFERENCE_SKIP_REASON_UNAVAILABLE = 3;    // a source needed was not fetched
+  REFERENCE_SKIP_REASON_UNAVAILABLE = 3;    // a source that could supply the route has not answered
   REFERENCE_SKIP_REASON_SAME_CURRENCY = 4;
   REFERENCE_SKIP_REASON_OUTSIDE_WINDOW = 5; // quoted before today − window_days
 }
@@ -398,9 +408,14 @@ Added to the sequence of the operations guide, section 5:
    verifier's own accepted roots (its platform store, or `reference_roots`
    in its registry), and confirm the leaf names `host`. Cache per leaf
    hash.
-4. **Routes.** For every change with a route: each index resolves to a row
-   whose source has a verified entry in step 3; the route starts at the
-   record's currency and ends at the settlement currency; recompute the
+4. **Routes.** For every change with a route: the record is settled
+   (posted) and carries a settlement instant, since only settled records
+   are rated (RFC-0017); each index resolves to a row whose source has a
+   verified entry in step 3 and whose `value_date` lies within
+   `[settlement day − lookback_days, settlement day]` — never after the
+   record settled, never older than the enclave may carry a row; the route
+   starts at the record's currency and ends at the settlement currency;
+   recompute the
    cross rate and the deviation; compare with `max_deviation_bps`. Under
    `mode = refuse` a change carrying both a settlement amount and a
    breaching route fails, as does one carrying a fingerprint with no

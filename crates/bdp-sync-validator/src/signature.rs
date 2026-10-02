@@ -892,14 +892,13 @@ mod tests {
             ctx: [0xC7; 32],
             fs_epoch: 7,
             fingerprint,
-            currency: 826,
             units,
             atto,
             // Yesterday: the stand-in committee dates the batch to today,
             // and the enclave refuses a day that cannot cover the batch.
             settlement: chrono::Utc::now() - chrono::Duration::days(1),
         };
-        let claimed = tally_claimed([claim([0x11; 32], 42, 5), claim([0x22; 32], 8, 7)]);
+        let claimed = tally_claimed(826, [claim([0x11; 32], 42, 5), claim([0x22; 32], 8, 7)]);
         let attempts = source.seals_for(&claimed, 2).await;
         assert_eq!(attempts.len(), 1);
         let input = attempts[0]
@@ -926,6 +925,7 @@ mod tests {
             reference_sources: Vec::new(),
             max_deviation_bps: 500,
             reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
+            lookback_days: 10,
         };
         let enclave = LocalEnclave::new(SealingKey::new([0x42; 32]), manifest).unwrap();
         let rm = *enclave.rm_digest();
@@ -1200,6 +1200,7 @@ mod tests {
             reference_sources: Vec::new(),
             max_deviation_bps: 500,
             reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
+            lookback_days: 10,
         };
         let enclave = LocalEnclave::new([9u8; 32].into(), manifest).expect("enclave");
         let pk = enclave.public_key();

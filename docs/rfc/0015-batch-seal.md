@@ -258,9 +258,9 @@ reserved.
   what the batch contained", above).
 - `certified_total` is the sum over exactly those records, stated in one
   currency, computed in the enclave from the same records the commitment
-  covers. A batch whose claimed records span currencies has no total until
-  they are converted; until conversion exists such a batch is **not
-  sealed**, and the commitment says so.
+  covers. Conversion (RFC-0017) claims a record only once it is settled
+  in the request's settlement currency, so every batch totals in that
+  currency.
 - A `Modified` record contributes its **full amount**, exactly as an added
   one does: the enclave sums amounts, it never computes deltas. A
   modification that changes the amount is a different record to the
@@ -308,7 +308,7 @@ reserved.
   not below 10^18, or a total that does not fit a `u64`, marks the batch
   unsealable (`invalid_amount`) rather than wrapping. Each claimed batch's
   outcome is counted in `prover_seals_total{outcome}` (`sealed`,
-  `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`,
+  `not_served`, `invalid_amount`, `handle_invalid`,
   `epoch_entry_invalid`, `committee_error`).
 - The tally is per `(ctx, fs_epoch)`: the records claimed under one
   context in one sync, split by the claim pool the service recorded each

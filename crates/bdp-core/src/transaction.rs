@@ -99,12 +99,12 @@ where
         account_id: &str,
         after: After,
         end_timestamp: DateTime<Utc>,
-        settlement_currency: Option<Currency>,
+        settlement_currency: Currency,
     ) -> Result<SyncHandle<P::Change, P::Summary>, DomainError> {
         info!(
             consent_id,
             account_id,
-            settlement_currency = ?settlement_currency,
+            settlement_currency = settlement_currency.as_str(),
             "Loading transactions"
         );
 
@@ -444,7 +444,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
-                None,
+                bdp_integration::types::Currency::UsDollar,
             )
             .await
             .expect("load_transactions must succeed");
@@ -483,7 +483,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
-                None,
+                bdp_integration::types::Currency::UsDollar,
             )
             .await
             .expect("load_transactions must succeed");
@@ -523,7 +523,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
-                None,
+                bdp_integration::types::Currency::UsDollar,
             )
             .await;
 
@@ -563,7 +563,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
-                None,
+                bdp_integration::types::Currency::UsDollar,
             )
             .await
             .expect("load_transactions must succeed");
@@ -607,7 +607,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
-                None,
+                bdp_integration::types::Currency::UsDollar,
             )
             .await;
 

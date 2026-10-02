@@ -26,7 +26,7 @@ that applies now.
 | Storage | Every store value sealed per record with XChaCha20-Poly1305 (RFC-0010, RFC-0014): consents and sync heads under the deployment key derived from the enclave secret, snapshots and tree states under a random key per UTC day kept in the store and dropped after 60 days (which erases them), heartbeats in plaintext; deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
 | What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the release signing key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
-| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; a seal proposed per claimed batch, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | Currency conversion for mixed batches, the L2 contract |
+| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; a seal proposed per claimed batch, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | The L2 contract |
 
 ---
 
@@ -755,8 +755,8 @@ are the same bytes the transaction below submits.
   `exchange_rate.tls.ca_certificate` (its pins are disclosed; RFC-0018);
 - the reference check: `exchange_rate.reference.enabled`, the `sources`
   list (and so the hosts the adapters fetch from — a new build of the
-  adapters can move one), `max_deviation_bps` and `mode` (RFC-0018).
-  `window_days`, `lookback_days`, `max_route_len` and
+  adapters can move one), `max_deviation_bps`, `mode` and
+  `lookback_days` (RFC-0018). `window_days`, `max_route_len` and
   `refresh_interval_secs` are not disclosed and change nothing here.
 
 Nothing about the deduplication committee is in the manifest (RFC-0015),
@@ -1013,9 +1013,11 @@ Verification order, as the CLI does it and as a consumer should:
      Certificate Transparency log answers a fingerprint lookup. Cache the
      verdict per leaf hash: a bank's leaf changes on rotation only.
    - `verify_reference_route(RouteFields { route, from, to,
-     service_rate, has_settlement_amount }, evidence,
-     report.verified_keys(), manifest)` for every change with a route:
-     the indices resolve to rows of verified sources, the hops chain from
+     service_rate, has_settlement_amount, posted, settlement_day },
+     evidence, report.verified_keys(), manifest)` for every change with a
+     route: the record is posted and carries a settlement instant, the
+     indices resolve to rows of verified sources each dated within
+     `[settlement day − lookback_days, settlement day]`, the hops chain from
      the record's currency to the settlement currency, the cross rate and
      the deviation are recomputed (`deviation_bps`, the enclave's own
      arithmetic from `bdp-seal-codec`) and compared with the manifest's
@@ -1881,7 +1883,6 @@ Every claimed batch of every sync ends in exactly one
 | `sealed` | the committee certified the batch; the `SyncCommitment` carries its `BatchSeal` |
 | `not_served` | no proposal was made (no attester key), or the batch is sealed and the committee could not sign for its epoch — the batch stays sealed on the service and may be certified later, but this sync completes without one. Not an error |
 | `committee_error` | the service refused the proposal or could not be reached; the log carries its reason |
-| `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify. Only a request that named no `settlement_currency` can end here: under one, a record is claimed only once it is settled in it (RFC-0017), so every claimed batch totals in that currency |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
 | `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
 | `epoch_entry_invalid` | the directory entry delivered with the certificate is not a consistent entry for the epoch and key the handle verified under — a broken or dishonest service |
@@ -2345,8 +2346,7 @@ puts real digests there.
   signed with the organisation's attester key, and the enclave verifies the
   committee's handle under the key and tag delivered with it before signing
   `settle_sig`. A deployment whose address the fingerprint service does not
-  accept produces no seals, and neither does a batch whose claimed records
-  span currencies. A batch whose records straddle a committee epoch
+  accept produces no seals. A batch whose records straddle a committee epoch
   boundary is sealed once per epoch pool, under one context.
 - **Continuity is deployment-local.** Syncs of one account are serialized
   and a rolled-back or cloned instance quarantines itself (section 8), but
@@ -2486,7 +2486,7 @@ commitment {
 | Batch sealing | `batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=…`, or `batch sealing: no fingerprint.attester_key_file, so no seal is proposed … attester=…` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
 | Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; with no key: `no attester key configured: this deployment proposes no batch seals …`; refused: `batch not sealed … error=committee: …` |
-| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
+| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
 | Seal day mismatch (metric, alert on it) | `prover_seal_day_mismatches_total{reason}` — `not_a_date`, `out_of_span`: the committee's `worldwide_day` cannot date the batch; the seal is still made (section 9.2). Log: `batch sealed under a day that cannot date it: …` |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |

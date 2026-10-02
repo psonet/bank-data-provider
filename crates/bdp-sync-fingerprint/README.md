@@ -60,13 +60,12 @@ conversion has run first — because a record belongs in a settlement batch
 only when it can be settled. A claim cannot be undone, and the batch's
 certified total is made over the claimed records, so the settlement verdict
 has to exist before the claim goes out. The stage reads it through
-`HasSettlement`: under a settlement currency it claims only a record that
-carries an amount — one whose rate was obtained and, in `refuse` mode,
-checked and passed — and delivers the rest with `NOT_SETTLEABLE` beside the
-reason they have no amount. A request that names no settlement currency
-claims as it always did. The claim carries the settlement amount, so with a
-settlement currency named every batch with claimed records totals in that
-currency and seals.
+`HasSettlement`: it claims only a record that carries an amount — one whose
+rate was obtained and, in `refuse` mode, checked and passed — and delivers
+the rest with `NOT_SETTLEABLE` beside the reason they have no amount. Every
+request names a settlement currency, and the claim carries the settlement
+amount (`claim::request_for` decides it once), so every batch with claimed
+records totals in that currency and seals.
 
 **Above the prover**, at no cost to the signing payload: the stage implements
 `ProvedChange` by delegating to what it wraps, so the prover signs straight
@@ -221,10 +220,3 @@ it recorded, and certifies with a stand-in committee: a sealed batch's
 `settle_sig` is verified with `bdp-sync-validator`, and an attester the
 service does not accept, a batch it holds differently, a committee that
 cannot certify and a lost answer each end where they should.
-
-## Not here yet
-
-A batch claimed under a request that named no settlement currency totals in
-the records' own currencies; one that spans several has no total and is not
-sealed (`MixedCurrencies`). With a settlement currency named this cannot
-happen: every claimed record carries its amount in that currency.

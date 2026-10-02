@@ -21,6 +21,7 @@
 //! u32  n ‖ (lp source_key ‖ lp source_host)*
 //! u32  max_deviation_bps
 //! u8   reference_mode
+//! u32  lookback_days
 //! ```
 
 use bdp_sync_prover::attestation::EnclaveType;
@@ -101,6 +102,7 @@ impl Evidence {
         }
         out.extend_from_slice(&m.max_deviation_bps.to_le_bytes());
         out.push(m.reference_mode.as_byte());
+        out.extend_from_slice(&m.lookback_days.to_le_bytes());
         out
     }
 
@@ -193,6 +195,7 @@ impl Evidence {
                 ReferenceMode::from_byte(b)
                     .ok_or_else(|| RaTlsError::Evidence(format!("unknown reference mode {b}")))?
             },
+            lookback_days: u32::from_le_bytes(r.array::<4>()?),
         };
         if !r.is_at_end() {
             return Err(RaTlsError::Evidence("trailing bytes".into()));
@@ -243,6 +246,7 @@ mod tests {
                 reference_sources: Vec::new(),
                 max_deviation_bps: 500,
                 reference_mode: ReferenceMode::Warn,
+                lookback_days: 10,
             },
         }
     }

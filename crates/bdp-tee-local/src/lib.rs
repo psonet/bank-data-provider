@@ -445,6 +445,7 @@ mod tests {
             reference_sources: Vec::new(),
             max_deviation_bps: 500,
             reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
+            lookback_days: 10,
         }
     }
 

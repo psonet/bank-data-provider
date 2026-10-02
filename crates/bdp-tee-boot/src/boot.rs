@@ -321,6 +321,7 @@ pub async fn boot_prover<B>(
         reference_sources,
         max_deviation_bps: reference_policy.max_deviation_bps,
         reference_mode: manifest_reference_mode(reference_policy.mode),
+        lookback_days: reference_policy.lookback_days,
     };
 
     let boot = boot_tee(
