@@ -130,9 +130,11 @@ impl CacheState {
         self.sources[index].fetched
     }
 
-    /// Whether every source has answered at least one fetch.
-    pub(crate) fn all_fetched(&self) -> bool {
-        self.sources.iter().all(|s| s.fetched)
+    /// The sources that have not answered a fetch yet, by index.
+    pub(crate) fn unanswered(&self) -> Vec<usize> {
+        (0..self.sources.len())
+            .filter(|&i| !self.sources[i].fetched)
+            .collect()
     }
 
     /// The newest value date held for source `index`.
@@ -272,7 +274,7 @@ mod tests {
             cache.snapshot(d("2026-09-01"), 10).rows.is_empty(),
             "beyond the lookback"
         );
-        assert!(!cache.all_fetched() || cache.fetched(1));
+        assert!(cache.unanswered().is_empty());
     }
 
     #[test]

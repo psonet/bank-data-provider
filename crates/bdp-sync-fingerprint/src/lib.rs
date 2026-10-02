@@ -32,15 +32,14 @@
 //! and the batch's certified total is made over the claimed records, so
 //! the settlement verdict must exist before the claim goes out: this stage
 //! reads it through [`HasSettlement`](bdp_sync_exchange_rate::HasSettlement)
-//! and, under a settlement currency, claims only a record that carries an
-//! amount — one whose rate was obtained and, in `refuse` mode, checked and
-//! passed. The rest are delivered with
+//! and claims only a record that carries an amount — one whose rate was
+//! obtained and, in `refuse` mode, checked and passed. The rest are
+//! delivered with
 //! [`NotFingerprinted::NotSettleable`](crate::claim::NotFingerprinted::NotSettleable)
-//! beside the reason they have no amount. A request that names no
-//! settlement currency claims as it always did. The consequence for the
-//! seal: with a settlement currency named, every claimed record carries an
-//! amount in that currency, so every batch with claimed records totals and
-//! seals.
+//! beside the reason they have no amount. Every request names a settlement
+//! currency, and the claim carries the record's amount in it
+//! ([`Claimed`]), so every batch with claimed records
+//! totals and seals.
 //!
 //! Above the prover, so that inserting it costs the pipeline nothing: the prover
 //! signs through [`ProvedChange`](bdp_sync_prover::ProvedChange), which this
@@ -129,6 +128,7 @@ pub mod seal;
 
 mod stage;
 
+pub use claim::ClaimRequest;
 pub use claim::NotFingerprinted;
 pub use seal::{seal_request_message, FingerprintSealer, SEAL_REQUEST_DOMAIN};
-pub use stage::{FingerprintBatchInfo, FingerprintedChange, TransactionSyncFingerprinter};
+pub use stage::{Claimed, FingerprintBatchInfo, FingerprintedChange, TransactionSyncFingerprinter};

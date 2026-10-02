@@ -36,7 +36,9 @@ use bdp_integration::{
 };
 use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_sync_commitment::{BatchCommitment, CommitmentChange, CommitmentProof};
-use bdp_sync_exchange_rate::{ConvertedChange, NotConverted, Quoted, ReferenceSkip, Settlement};
+use bdp_sync_exchange_rate::{
+    ConvertedChange, HasRecord, NotConverted, Quoted, ReferenceSkip, Settlement,
+};
 use bdp_sync_fingerprint::{
     seal_request_message, FingerprintBatchInfo, FingerprintSealer, NotFingerprinted,
     TransactionSyncFingerprinter,
@@ -539,20 +541,29 @@ impl BatchInfo for TestBatchInfo {
     }
 }
 
-/// What the exchange-rate stage below hands up for a request that named no
-/// settlement currency: the change, unconverted.
-fn unconverted<C>(change: C) -> ConvertedChange<C> {
+/// What the exchange-rate stage below hands up when the request settles in
+/// the record's own currency: an amount unchanged, at a rate of one. A
+/// removal has no record, so nothing to settle.
+fn settled_as_is<C: HasRecord>(change: C) -> ConvertedChange<C> {
+    let settlement = match change.record() {
+        Some(tx) => Ok(Settlement {
+            source: tx.amount.currency,
+            amount: tx.amount.clone(),
+            rate: bdp_exchange_rate::Rate::one(tx.amount.currency, Utc::now()),
+        }),
+        None => Err(NotConverted::NoRecord),
+    };
     ConvertedChange {
         change,
-        settlement: Err(NotConverted::NoSettlementCurrency),
+        settlement,
         quoted: None,
     }
 }
 
 /// Serves one prepared page per call, reporting `HasMore` while pages remain —
 /// the shape a provider stage paginates in. Pages are handed up the way the
-/// exchange-rate stage below would hand them: unconverted, since no test
-/// here names a settlement currency.
+/// exchange-rate stage below would hand them under a request settling in the
+/// records' own currency: every record settled as is.
 struct MockInner {
     pages: Mutex<VecDeque<Vec<TransactionChange>>>,
 }
@@ -584,7 +595,7 @@ impl TransactionSyncIntegration for MockInner {
                 message: "no page prepared".into(),
             })?
             .into_iter()
-            .map(unconverted)
+            .map(settled_as_is)
             .collect();
         let state = if pages.is_empty() {
             BatchLoadingState::Finished(())
@@ -616,7 +627,7 @@ fn options() -> LoadingOptions<FingerprintBatchInfo<TestBatchInfo>> {
             inner: TestBatchInfo,
         },
         end_timestamp: Utc::now(),
-        settlement_currency: None,
+        settlement_currency: Currency::Euro,
         processing_version: Default::default(),
         bank_identifier: None,
     }
@@ -645,7 +656,12 @@ async fn run_with(
     let fingerprints = batch
         .changes
         .iter()
-        .map(|c| c.fingerprint.map(RecordFingerprint::into_bytes))
+        .map(|c| {
+            c.claim
+                .as_ref()
+                .map(|c| c.fingerprint.into_bytes())
+                .map_err(|e| *e)
+        })
         .collect();
     (fake, fingerprints)
 }
@@ -741,18 +757,14 @@ async fn drive(stage: &TransactionSyncFingerprinter<MockInner>) -> usize {
             .load_changes("consent-1", "account-1", "token", options)
             .await
             .expect("the page loads");
-        delivered += batch
-            .changes
-            .iter()
-            .filter(|c| c.fingerprint.is_ok())
-            .count();
+        delivered += batch.changes.iter().filter(|c| c.claim.is_ok()).count();
 
         match batch.state {
             BatchLoadingState::HasMore(next) => {
                 options = LoadingOptions {
                     batch_info: next,
                     end_timestamp: Utc::now(),
-                    settlement_currency: None,
+                    settlement_currency: bdp_integration::types::Currency::UsDollar,
                     processing_version: Default::default(),
                     bank_identifier: None,
                 }
@@ -906,6 +918,7 @@ fn manifest() -> RuntimeManifest {
         reference_sources: Vec::new(),
         max_deviation_bps: 500,
         reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
+        lookback_days: 10,
     }
 }
 
@@ -927,8 +940,8 @@ async fn sealed_sync(
     let (fake, enclave, metrics, batch) = sealed_sync_of(
         fake,
         timeout_secs,
-        ids.iter().map(|id| unconverted(proved(id))).collect(),
-        None,
+        ids.iter().map(|id| settled_as_is(proved(id))).collect(),
+        Currency::Euro,
     )
     .await;
     let BatchLoadingState::Finished(summary) = batch.state else {
@@ -955,7 +968,7 @@ async fn sealed_sync_of(
     fake: FakeFs,
     timeout_secs: u64,
     changes: Vec<ConvertedChange<CommitmentChange<TransactionChange>>>,
-    settlement_currency: Option<Currency>,
+    settlement_currency: Currency,
 ) -> (FakeFs, Arc<LocalEnclave>, Arc<Metrics>, SealedBatch) {
     let key = AttesterKey::from_seed(ATTESTER_SEED).expect("a valid secp256k1 scalar");
     let attester = *key.address().as_bytes();
@@ -1248,14 +1261,14 @@ async fn a_batch_with_a_refused_record_seals_over_the_settled_ones() {
         FakeFs::sealing(attester),
         10,
         vec![settled, refused],
-        Some(Currency::UsDollar),
+        Currency::UsDollar,
     )
     .await;
 
     let fingerprints: Vec<_> = batch
         .changes
         .iter()
-        .map(|c| c.change.fingerprint.map(|_| ()))
+        .map(|c| c.change.claim.as_ref().map(|_| ()).map_err(|e| *e))
         .collect();
     assert_eq!(
         fingerprints,

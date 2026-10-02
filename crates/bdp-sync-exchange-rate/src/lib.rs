@@ -43,17 +43,25 @@
 //! every `ListTransactions`, the provider stores nothing about it, and it
 //! reaches this stage in [`LoadingOptions`](bdp_integration::LoadingOptions)
 //! beside `end_timestamp` — a request constant every stage forwards, not
-//! batch state that changes between pages. A request that names none gets
-//! every record back with [`NotConverted::NoSettlementCurrency`].
+//! batch state that changes between pages. Every request names one: the
+//! gRPC surface rejects a request without it, so the type here is a
+//! `Currency`, not an option.
 //!
 //! # The quote instant
 //!
-//! A record is quoted at its initialization time — when the bank booked it,
-//! which is also when the transacting party saw the price — falling back to
-//! its settlement time only when it carries no initialization time. The
-//! instant is a property of the record and never the wall clock, so a retried
-//! sync converts to the same amount and the seal total it feeds is
-//! reproducible.
+//! A record is quoted at its settlement time, and only once it has settled
+//! (it is posted): a record still pending, or cancelled, is
+//! [`NotConverted::NotSettled`] and carries no rate, and a posted record
+//! without a settlement time is [`NotConverted::NoQuoteInstant`]. Settlement
+//! is the instant the record's fingerprint and claim pool are already taken
+//! from, so the rate, the reference check's quote day and the seal all
+//! read one instant. It is a property of the record and never the wall
+//! clock, so a retried sync converts to the same amount and the seal total
+//! it feeds is reproducible.
+//!
+//! A settlement day the banks publish nothing on — a weekend, a holiday —
+//! is served by the latest publication within `lookback_days` before it;
+//! see `bdp-reference-rate`.
 //!
 //! # One lookup per page
 //!

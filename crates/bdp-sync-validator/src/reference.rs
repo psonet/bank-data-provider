@@ -32,6 +32,7 @@ use std::fmt;
 use std::time::Duration;
 
 use base64::Engine as _;
+use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
 use rustls_pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
 use sha2::{Digest, Sha256};
@@ -469,6 +470,12 @@ pub struct RouteFields<'a> {
     /// Whether the change carries a `settlement_amount`: under `refuse` a
     /// breaching rate must not have been applied.
     pub has_settlement_amount: bool,
+    /// Whether the record is settled (`TRANSACTION_STATUS_POSTED`): only a
+    /// settled record is rated (RFC-0017), so a route on any other fails.
+    pub posted: bool,
+    /// The UTC day of the record's settlement instant, the day its rate
+    /// was quoted for; `None` when the record carries none.
+    pub settlement_day: Option<NaiveDate>,
 }
 
 /// `(units, atto)` of a wire `Money` as a decimal, the way the enclave
@@ -497,6 +504,32 @@ pub enum RouteError {
     /// An index does not name a row of the evidence.
     #[error("route index {index} is out of range ({rows} rows disclosed)")]
     IndexOutOfRange { index: u32, rows: usize },
+    /// The record is not settled, yet carries a rate: the enclave rates
+    /// settled records only.
+    #[error("the record is not settled, yet carries an exchange rate")]
+    NotSettled,
+    /// The record is settled but carries no settlement instant to have
+    /// been quoted at.
+    #[error("the record carries an exchange rate but no settlement instant")]
+    NoSettlementDay,
+    /// A hop's row is dated after the day the record settled.
+    #[error("hop {index} uses a row of {value_date}, after the settlement day {settlement_day}")]
+    RowAfterSettlement {
+        index: usize,
+        value_date: NaiveDate,
+        settlement_day: NaiveDate,
+    },
+    /// A hop's row is older than the manifest's carry-forward bound allows.
+    #[error(
+        "hop {index} uses a row of {value_date}, more than {lookback_days} days before the \
+         settlement day {settlement_day}"
+    )]
+    RowTooOld {
+        index: usize,
+        value_date: NaiveDate,
+        settlement_day: NaiveDate,
+        lookback_days: u32,
+    },
     /// A hop's source did not verify in step 3.
     #[error("hop {index} leans on source '{key}', which did not verify")]
     UnverifiedSource { index: usize, key: String },
@@ -554,11 +587,13 @@ pub fn currency_name(code: u16) -> String {
     currency(code).map_or_else(|_| code.to_string(), |c| c.as_str().to_string())
 }
 
-/// Step 4 of RFC-0018 "Verification" for one change: resolve the route's
-/// indices to rows every source of which verified, rebuild the route with
-/// the enclave's arithmetic, confirm it runs from the record's currency to
-/// the settlement currency, recompute the cross rate and the deviation, and
-/// compare with the manifest's tolerance.
+/// Step 4 of RFC-0018 "Verification" for one change: confirm the record is
+/// settled, resolve the route's indices to rows every source of which
+/// verified and each dated within `[settlement day − lookback_days,
+/// settlement day]`, rebuild the route with the enclave's arithmetic,
+/// confirm it runs from the record's currency to the settlement currency,
+/// recompute the cross rate and the deviation, and compare with the
+/// manifest's tolerance.
 ///
 /// Under `reference_mode = refuse` a change that carries both a settlement
 /// amount and a breaching route fails ([`RouteError::BreachUnderRefuse`]);
@@ -569,6 +604,13 @@ pub fn verify_reference_route(
     verified_sources: &BTreeSet<String>,
     manifest: &ManifestFields<'_>,
 ) -> Result<Deviation, RouteError> {
+    if !fields.posted {
+        return Err(RouteError::NotSettled);
+    }
+    let settlement_day = fields.settlement_day.ok_or(RouteError::NoSettlementDay)?;
+    let oldest = settlement_day
+        .checked_sub_days(Days::new(u64::from(manifest.lookback_days)))
+        .unwrap_or(NaiveDate::MIN);
     let from = currency(fields.from)?;
     let to = currency(fields.to)?;
     if fields.route.is_empty() && from != to {
@@ -587,6 +629,21 @@ pub fn verify_reference_route(
             return Err(RouteError::UnverifiedSource {
                 index: position,
                 key: row.source_key.clone(),
+            });
+        }
+        if row.value_date > settlement_day {
+            return Err(RouteError::RowAfterSettlement {
+                index: position,
+                value_date: row.value_date,
+                settlement_day,
+            });
+        }
+        if row.value_date < oldest {
+            return Err(RouteError::RowTooOld {
+                index: position,
+                value_date: row.value_date,
+                settlement_day,
+                lookback_days: manifest.lookback_days,
             });
         }
         hops.push(Hop {
@@ -670,6 +727,7 @@ mod tests {
             reference_sources: sources,
             max_deviation_bps: 500,
             reference_mode: mode,
+            lookback_days: 10,
         }
     }
 
@@ -1044,6 +1102,9 @@ mod tests {
             to: 392,
             service_rate: expected,
             has_settlement_amount: true,
+            posted: true,
+            // Monday: Friday's rows carried over the weekend.
+            settlement_day: Some(d("2024-01-08")),
         };
         let deviation = verify_reference_route(&fields, &evidence, &verified, &m).unwrap();
         assert_eq!(deviation.reference, expected);
@@ -1073,6 +1134,9 @@ mod tests {
             to: 392,
             service_rate: reference * dec("1.10"),
             has_settlement_amount: true,
+            posted: true,
+            // Monday: Friday's rows carried over the weekend.
+            settlement_day: Some(d("2024-01-08")),
         };
         let warn = manifest(&sources, REFERENCE_MODE_WARN);
         let deviation = verify_reference_route(&breaching, &evidence, &verified, &warn).unwrap();
@@ -1105,6 +1169,69 @@ mod tests {
     }
 
     #[test]
+    fn every_row_lies_within_the_lookback_before_a_settled_records_day() {
+        let (evidence, route) = two_hop_evidence();
+        let sources = sources();
+        let m = manifest(&sources, REFERENCE_MODE_WARN);
+        assert_eq!(m.lookback_days, 10);
+        let verified = BTreeSet::from(["ECB".to_string()]);
+        let settled_on = |day: &str| RouteFields {
+            route: &route,
+            from: 578,
+            to: 392,
+            service_rate: dec("14"),
+            has_settlement_amount: true,
+            posted: true,
+            settlement_day: Some(d(day)),
+        };
+        let verify =
+            |fields: &RouteFields<'_>| verify_reference_route(fields, &evidence, &verified, &m);
+
+        assert!(
+            verify(&settled_on("2024-01-05")).is_ok(),
+            "the day's own rows"
+        );
+        assert!(
+            verify(&settled_on("2024-01-15")).is_ok(),
+            "rows exactly lookback_days old"
+        );
+        assert_eq!(
+            verify(&settled_on("2024-01-04")),
+            Err(RouteError::RowAfterSettlement {
+                index: 0,
+                value_date: d("2024-01-05"),
+                settlement_day: d("2024-01-04"),
+            }),
+            "a rate published after the record settled"
+        );
+        assert_eq!(
+            verify(&settled_on("2024-01-16")),
+            Err(RouteError::RowTooOld {
+                index: 0,
+                value_date: d("2024-01-05"),
+                settlement_day: d("2024-01-16"),
+                lookback_days: 10,
+            }),
+            "older than the enclave may carry a row"
+        );
+        assert_eq!(
+            verify(&RouteFields {
+                posted: false,
+                ..settled_on("2024-01-08")
+            }),
+            Err(RouteError::NotSettled),
+            "a pending record is never rated"
+        );
+        assert_eq!(
+            verify(&RouteFields {
+                settlement_day: None,
+                ..settled_on("2024-01-08")
+            }),
+            Err(RouteError::NoSettlementDay)
+        );
+    }
+
+    #[test]
     fn a_route_must_resolve_chain_and_end_where_it_says() {
         let (evidence, route) = two_hop_evidence();
         let sources = sources();
@@ -1116,6 +1243,9 @@ mod tests {
             to: 392,
             service_rate: dec("14"),
             has_settlement_amount: true,
+            posted: true,
+            // Monday: Friday's rows carried over the weekend.
+            settlement_day: Some(d("2024-01-08")),
         };
 
         // An index past the rows.

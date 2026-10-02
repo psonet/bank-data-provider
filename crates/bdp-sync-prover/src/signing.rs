@@ -87,10 +87,9 @@ pub struct Claim {
     pub fs_epoch: u32,
     /// The record's fingerprint, as the deduplication network knows it.
     pub fingerprint: [u8; 32],
-    /// ISO 4217 numeric code of the amount: the settlement currency, or the
-    /// record's own when the request named none.
-    pub currency: u16,
-    /// Whole units of the amount.
+    /// Whole units of the amount, in the request's settlement currency: a
+    /// record is claimed only once it is settled in it (RFC-0017), so the
+    /// claim names no currency of its own.
     pub units: u64,
     /// The amount's fraction, in units of 10^-18.
     pub atto: u64,

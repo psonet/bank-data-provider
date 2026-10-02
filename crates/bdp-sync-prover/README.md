@@ -83,6 +83,7 @@ the boot IDENTITY report and covered by every `SyncCommitment` signature.
 | `reference_sources` | Enabled central-bank sources as `(key, host)`, sorted; empty = check disabled (RFC-0018) | 7 |
 | `max_deviation_bps` | Reference tolerance in basis points (RFC-0018) | 7 |
 | `reference_mode` | `warn` (0) or `refuse` (1) (RFC-0018) | 7 |
+| `lookback_days` | Carry-forward bound of the reference check: the oldest a route's row may be before the settlement day (RFC-0018) | 7 |
 
 The canonical encoding is in `manifest.rs`; `bdp-sync-validator`
 re-implements it from wire fields and cross-checks the bytes in its tests.

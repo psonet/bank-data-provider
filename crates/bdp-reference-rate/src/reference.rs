@@ -2,7 +2,7 @@
 //! and eviction, and the check of one quoted rate against a route through
 //! the day's rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -78,8 +78,8 @@ pub enum ReferenceSkip {
     Disabled,
     /// No route within `max_route_len` on that day.
     NoRoute,
-    /// A source the route would need has not answered a fetch with its
-    /// certificate yet.
+    /// No route on the rows held, and a source that has not answered a
+    /// fetch with its certificate yet could still supply one.
     Unavailable,
     /// The record is already in the settlement currency; rate one, nothing
     /// to check.
@@ -626,11 +626,29 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
             usize::try_from(self.policy.max_route_len).unwrap_or(usize::MAX),
         );
         let Some(route) = route else {
-            let all_fetched = self.read_state().all_fetched();
-            return self.skip(if all_fetched {
-                ReferenceSkip::NoRoute
-            } else {
+            // A bank that has not answered yet can only make a route
+            // exist if one could run through it. Its rows are unknown, but
+            // every row a source publishes touches its home currency, so
+            // the most it can add is an edge from that currency to any
+            // other: if even those edges leave the pair unreachable within
+            // the bound, the bank would not have helped.
+            let pending: Vec<CbrCurrency> = self
+                .read_state()
+                .unanswered()
+                .into_iter()
+                .map(|i| self.sources[i].info().home_currency)
+                .collect();
+            let reachable = reachable_through_pending(
+                &snapshot,
+                &pending,
+                CbrCurrency::Iso(source),
+                CbrCurrency::Iso(quote),
+                usize::try_from(self.policy.max_route_len).unwrap_or(usize::MAX),
+            );
+            return self.skip(if reachable {
                 ReferenceSkip::Unavailable
+            } else {
+                ReferenceSkip::NoRoute
             });
         };
 
@@ -721,6 +739,53 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
             age_days,
         })
     }
+}
+
+/// Whether `to` is within `max_len` hops of `from` over the snapshot's rows
+/// plus, for every currency in `pending`, an edge from it to every other
+/// currency: the most a source that has not answered could add, since all
+/// of its rows touch its home currency.
+fn reachable_through_pending(
+    snapshot: &DaySnapshot,
+    pending: &[CbrCurrency],
+    from: CbrCurrency,
+    to: CbrCurrency,
+    max_len: usize,
+) -> bool {
+    if pending.is_empty() {
+        return false;
+    }
+    let mut edges: HashMap<CbrCurrency, HashSet<CbrCurrency>> = HashMap::new();
+    for (_, row) in &snapshot.rows {
+        edges.entry(row.base).or_default().insert(row.quote);
+        edges.entry(row.quote).or_default().insert(row.base);
+    }
+    let mut seen: HashSet<CbrCurrency> = HashSet::from([from]);
+    let mut frontier = vec![from];
+    for _ in 0..max_len {
+        let mut next = Vec::new();
+        for currency in frontier {
+            // A pending home currency reaches everything, `to` included.
+            if pending.contains(&currency) {
+                return true;
+            }
+            let neighbours = edges
+                .get(&currency)
+                .into_iter()
+                .flatten()
+                .chain(pending.iter());
+            for &neighbour in neighbours {
+                if neighbour == to {
+                    return true;
+                }
+                if seen.insert(neighbour) {
+                    next.push(neighbour);
+                }
+            }
+        }
+        frontier = next;
+    }
+    false
 }
 
 /// The service's `(units, atto)` fixed point as a decimal.

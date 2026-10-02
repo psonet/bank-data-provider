@@ -128,8 +128,13 @@ message RuntimeManifest {
   // What a breach does: 0 = warn (the rate is applied, the breach counted),
   // 1 = refuse (the settlement amount is withheld with
   // SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE). Canonical form
-  // (schema 7): ... || u8(reference_mode), the last byte.
+  // (schema 7): ... || u8(reference_mode)
   uint32 reference_mode = 18;
+  // How many days before a record's settlement day a reference row may be
+  // dated when the banks published nothing on the day itself; a verifier
+  // refuses a route through an older or a later row. Canonical form
+  // (schema 7): ... || u32le(lookback_days), the last field.
+  uint32 lookback_days = 19;
 }
 
 // One enabled central-bank reference source of the runtime manifest

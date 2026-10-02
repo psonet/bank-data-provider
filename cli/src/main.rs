@@ -616,12 +616,13 @@ enum TransactionAction {
         /// policy rejects a chain it cannot check.
         #[arg(long = "amd-crl", value_name = "FILE")]
         amd_crl: Vec<String>,
-        /// Ask for settlement amounts in this currency (RFC-0017; ISO 4217
-        /// alpha-3 or numeric, e.g. `EUR`). Every converted change then
-        /// carries its rate and the reference route the enclave judged it
-        /// by (RFC-0018), which this command recomputes.
+        /// The currency to settle in (RFC-0017; ISO 4217 alpha-3 or
+        /// numeric, e.g. `EUR`). Required: the provider rejects a request
+        /// without one. Every converted change carries its rate and the
+        /// reference route the enclave judged it by (RFC-0018), which this
+        /// command recomputes.
         #[arg(long = "settlement-currency", value_name = "CODE")]
-        settlement_currency: Option<String>,
+        settlement_currency: String,
         /// Base URL of the provider's management HTTP surface, e.g.
         /// `http://provider.example:9090`: the certificate chains the
         /// reference evidence names by leaf hash are fetched from
@@ -693,9 +694,9 @@ enum TransactionAction {
         /// AMD certificate revocation list, PEM or DER (RFC-0016; repeatable).
         #[arg(long = "amd-crl", value_name = "FILE")]
         amd_crl: Vec<String>,
-        /// Ask for settlement amounts in this currency (RFC-0017).
+        /// The currency to settle in (RFC-0017). Required.
         #[arg(long = "settlement-currency", value_name = "CODE")]
-        settlement_currency: Option<String>,
+        settlement_currency: String,
         /// Base URL of the provider's management HTTP surface (RFC-0018).
         #[arg(long = "reference-certs-url", value_name = "BASE")]
         reference_certs_url: Option<String>,
@@ -711,7 +712,7 @@ enum TransactionAction {
 /// The RFC-0018 inputs of `transaction load` / `continue` that are not the
 /// registry's: where chains come from and which roots they may chain to.
 struct ReferenceInputs {
-    settlement_currency: Option<String>,
+    settlement_currency: String,
     certs_url: Option<String>,
     cert_files: Vec<String>,
     root_files: Vec<String>,
@@ -2329,6 +2330,11 @@ struct DisclosedRoute {
     service_atto: u64,
     has_settlement_amount: bool,
     skip_reason: i32,
+    /// Whether the record is posted: only a settled record is rated.
+    posted: bool,
+    /// The UTC day of the record's settlement instant, which bounds the
+    /// dates of the route's rows.
+    settlement_day: Option<chrono::NaiveDate>,
 }
 
 /// Fetch the chain a leaf hash names from the provider's retrieval
@@ -2492,12 +2498,13 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         let leaf: [u8; 32] = Sha256::digest(&chain[0]).into();
         reference_chains.insert(leaf, chain);
     }
-    let settlement_currency = reference_inputs.settlement_currency.as_deref().map(|code| {
+    let settlement_currency = {
+        let code = reference_inputs.settlement_currency.as_str();
         currency_code(code).unwrap_or_else(|| {
             eprintln!("--settlement-currency {code}: not an ISO 4217 code in force");
             std::process::exit(2);
         })
-    });
+    };
     // RFC-0016: revocation lists from the registry and the flags.
     let mut amd_crls = registry
         .amd_crl_bytes()
@@ -2569,9 +2576,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             nanos: 0,
             ..Default::default()
         }),
-        settlement_currency: settlement_currency
-            .map(|c| ProtoCurrency::from(i32::from(c)))
-            .unwrap_or_default(),
+        settlement_currency: ProtoCurrency::from(i32::from(settlement_currency)),
         ..Default::default()
     };
 
@@ -2648,6 +2653,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         reference_sources: Vec<(String, String)>,
         max_deviation_bps: u32,
         reference_mode: u8,
+        lookback_days: u32,
     }
     impl DisclosedManifest {
         fn fields(&self) -> ManifestFields<'_> {
@@ -2669,6 +2675,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 reference_sources: &self.reference_sources,
                 max_deviation_bps: self.max_deviation_bps,
                 reference_mode: self.reference_mode,
+                lookback_days: self.lookback_days,
             }
         }
     }
@@ -2832,6 +2839,12 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             service_atto: xr.rate.as_ref().map(|m| m.atto).unwrap_or(0),
                             has_settlement_amount: change.settlement_amount.is_some(),
                             skip_reason: xr.reference_skip_reason.inner(),
+                            posted: tx.status == TransactionStatus::TRANSACTION_STATUS_POSTED,
+                            settlement_day: tx
+                                .settlement_timestamp
+                                .as_ref()
+                                .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, 0))
+                                .map(|t| t.date_naive()),
                         });
 
                         // Buffer for deferred verification.
@@ -2984,6 +2997,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                     .collect(),
                                 max_deviation_bps: m.max_deviation_bps,
                                 reference_mode: u8::try_from(m.reference_mode).unwrap_or(u8::MAX),
+                                lookback_days: m.lookback_days,
                             });
                     match commitment
                         .reference_evidence
@@ -3164,6 +3178,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         to: r.to,
                         service_rate: money_to_decimal(r.service_units, r.service_atto),
                         has_settlement_amount: r.has_settlement_amount,
+                        posted: r.posted,
+                        settlement_day: r.settlement_day,
                     },
                     evidence,
                     &verified_keys,

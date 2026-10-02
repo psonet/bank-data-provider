@@ -68,8 +68,7 @@ enum FingerprintSkipReason {
   // permanently, an amount that overflows, or under
   // exchange_rate.reference.mode = "refuse" a rate the central-bank check
   // refused or could not judge (RFC-0018). A record belongs in a settlement
-  // batch only when it can be settled, so the provider did not claim it. A
-  // request that names no settlement currency never produces this.
+  // batch only when it can be settled, so the provider did not claim it.
   FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE = 11;
 }
 
@@ -301,8 +300,8 @@ enum ReferenceSkipReason {
   // No route from the record's currency to the settlement currency within
   // the deployment's route bound on that day.
   REFERENCE_SKIP_REASON_NO_ROUTE = 2;
-  // A source the route would need was not fetched, or presented no recorded
-  // certificate.
+  // No route on the rows held, and a source that has not answered a fetch
+  // with its certificate yet could still supply one.
   REFERENCE_SKIP_REASON_UNAVAILABLE = 3;
   // The record is already in the settlement currency: rate one, nothing to
   // check.
@@ -318,7 +317,8 @@ enum SettlementAmountSkipReason {
   SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED = 0;
   // A REMOVED change: nothing to convert.
   SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD = 1;
-  // The request named no settlement currency.
+  // Never sent: a request that names no settlement currency is rejected
+  // with INVALID_ARGUMENT. Kept so the number is not reused.
   SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY = 2;
   // The exchange-rate service does not quote this pair: the record's currency
   // is unknown to it, or the settlement currency is not one it quotes into.
@@ -337,8 +337,8 @@ enum SettlementAmountSkipReason {
   SETTLEMENT_AMOUNT_SKIP_REASON_AMOUNT_OVERFLOW = 7;
   // Not a consumption record: the provider converts spending only.
   SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION = 8;
-  // The record carries neither an initialization nor a settlement instant,
-  // so there is no instant to quote a rate at.
+  // The record is posted but carries no settlement instant, so there is no
+  // instant to quote a rate at.
   SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT = 9;
   // The central-bank check could not judge the rate — no route, a bank not
   // fetched, an instant outside the window — and the deployment runs
@@ -348,4 +348,8 @@ enum SettlementAmountSkipReason {
   // run; under `warn` the same record is settled and this value never
   // appears.
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNCHECKED = 10;
+  // The record has not settled (it is pending or cancelled). A rate is taken
+  // at settlement only, so the record carries no rate and no amount until
+  // it posts.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NOT_SETTLED = 11;
 }

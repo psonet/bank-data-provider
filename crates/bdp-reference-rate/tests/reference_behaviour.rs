@@ -491,6 +491,37 @@ async fn a_failed_source_is_unavailable_until_a_refresh_succeeds() {
 }
 
 #[tokio::test]
+async fn a_bank_yet_to_answer_makes_unavailable_only_the_pairs_it_could_route() {
+    let one_hop = ReferenceConfig {
+        max_route_len: 1,
+        ..config(ReferenceMode::Warn)
+    };
+    let world = world_with(&one_hop, ecb(), fed());
+    world.fed.set_failing(true);
+    world.rates.warm_start().await;
+    let check = |source: Currency, quote: Currency| {
+        world
+            .rates
+            .check(source, quote, at(today()), &rate(quote, 1, 0, at(today())))
+    };
+    assert_eq!(
+        check(Currency::UsDollar, Currency::CanadianDollar),
+        ReferenceOutcome::Skipped(ReferenceSkip::Unavailable),
+        "FED publishes in USD, so one of its rows could be USD/CAD"
+    );
+    assert_eq!(
+        check(Currency::Euro, Currency::CanadianDollar),
+        ReferenceOutcome::Skipped(ReferenceSkip::NoRoute),
+        "EUR/CAD in one hop needs a row touching EUR and CAD; FED's all touch USD"
+    );
+    assert_eq!(
+        check(Currency::NorwegianKrone, Currency::Yen),
+        ReferenceOutcome::Skipped(ReferenceSkip::NoRoute),
+        "ECB answered without the pair, and FED could not make it one hop"
+    );
+}
+
+#[tokio::test]
 async fn rows_that_come_without_a_certificate_are_not_held() {
     let world = world_with(&config(ReferenceMode::Warn), ecb(), fed());
     world.ecb.present_no_certificate();

@@ -81,13 +81,15 @@ impl TransactionSyncIntegration for PagedInner {
     }
 }
 
-fn tx(id: &str, currency: Currency, base: u64, booked: DateTime<Utc>) -> Transaction {
+/// A posted consumption record that settled at `settled`, the instant it
+/// is quoted at, booked a day before.
+fn tx(id: &str, currency: Currency, base: u64, settled: DateTime<Utc>) -> Transaction {
     Transaction::new(
         id.to_string(),
         "dbc:GB:NWBK".to_string(),
         Money::new(currency, base, 0).expect("valid money"),
-        Some(booked),
-        Some(booked + Duration::days(1)),
+        Some(settled - Duration::days(1)),
+        Some(settled),
         "a purchase".to_string(),
         TransactionStatus::TransactionStatusPosted,
         true,
@@ -134,7 +136,7 @@ fn first_page(quote: Currency) -> LoadingOptions<ConversionBatchInfo<TestBatchIn
         batch_info: ConversionBatchInfo::try_from_after(After::StartDate(at(0, 0)))
             .expect("fresh session"),
         end_timestamp: Utc::now(),
-        settlement_currency: Some(quote),
+        settlement_currency: quote,
         processing_version: Default::default(),
         bank_identifier: None,
     }
@@ -150,7 +152,7 @@ fn next_page(
     LoadingOptions {
         batch_info,
         end_timestamp: Utc::now(),
-        settlement_currency: Some(quote),
+        settlement_currency: quote,
         processing_version: Default::default(),
         bank_identifier: None,
     }

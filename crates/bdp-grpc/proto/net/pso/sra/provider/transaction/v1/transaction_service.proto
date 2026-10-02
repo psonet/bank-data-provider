@@ -73,14 +73,15 @@ message ListTransactionsRequest {
   // End of period for transaction fetching
   google.protobuf.Timestamp end_timestamp = 5;
 
-  // The currency the caller settles this consent in. When set, every
-  // consumption record on the stream carries `settlement_amount` and
-  // `exchange_rate` in this currency, or a `settlement_amount_skip_reason`.
-  // When unset (UNSPECIFIED), records are delivered without a settlement
-  // amount and with reason NO_SETTLEMENT_CURRENCY, and the batch is not
-  // totalled. The provider stores nothing about it: it is a property of the
-  // request, so a consumer that changes a consent's settlement currency
-  // needs no provider-side migration.
+  // The currency the caller settles this consent in. Required: a request
+  // without one (UNSPECIFIED), like one naming a code that is not ISO 4217,
+  // fails with INVALID_ARGUMENT — a record is fingerprinted and claimed only
+  // once it is settled in this currency, so without one nothing could be.
+  // Every consumption record on the stream carries `settlement_amount` and
+  // `exchange_rate` in it, or a `settlement_amount_skip_reason`. The
+  // provider stores nothing about it: it is a property of the request, so a
+  // consumer that changes a consent's settlement currency needs no
+  // provider-side migration.
   net.pso.common.v1.Currency settlement_currency = 6;
 }
 

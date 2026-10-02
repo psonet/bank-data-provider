@@ -11,7 +11,7 @@ use bdp_exchange_rate::{
     Tally,
 };
 use bdp_integration::error::DomainError;
-use bdp_integration::transaction::{After, Transaction, TransactionChange};
+use bdp_integration::transaction::{After, Transaction, TransactionChange, TransactionStatus};
 use bdp_integration::types::{Currency, Money};
 use bdp_integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
@@ -84,11 +84,12 @@ pub struct Settlement {
 pub enum NotConverted {
     /// A removal: no record, nothing to convert.
     NoRecord,
-    /// The request named no settlement currency.
-    NoSettlementCurrency,
     /// Not a consumption record; the provider converts spending only.
     NotConsumption,
-    /// Neither an initialization nor a settlement instant to quote at.
+    /// The record has not settled (it is not posted): a rate is taken at
+    /// settlement, so there is nothing to convert yet.
+    NotSettled,
+    /// Posted, but carrying no settlement instant to quote at.
     NoQuoteInstant,
     /// The service does not quote this pair.
     UnsupportedPair,
@@ -116,8 +117,8 @@ impl NotConverted {
     pub fn label(&self) -> &'static str {
         match self {
             Self::NoRecord => "no_record",
-            Self::NoSettlementCurrency => "no_settlement_currency",
             Self::NotConsumption => "not_consumption",
+            Self::NotSettled => "not_settled",
             Self::NoQuoteInstant => "no_quote_instant",
             Self::UnsupportedPair => "unsupported_pair",
             Self::RateUnavailable => "rate_unavailable",
@@ -331,22 +332,24 @@ enum Plan {
 /// so records at one instant are one query.
 fn plan(
     record: Option<&Transaction>,
-    settlement_currency: Option<Currency>,
+    quote: Currency,
     queries: &mut Vec<RateQuery>,
     index_of: &mut HashMap<RateQuery, usize>,
 ) -> Plan {
     let Some(tx) = record else {
         return Plan::Skip(NotConverted::NoRecord);
     };
-    let Some(quote) = settlement_currency else {
-        return Plan::Skip(NotConverted::NoSettlementCurrency);
-    };
     if !tx.is_spending {
         return Plan::Skip(NotConverted::NotConsumption);
     }
-    // Initialization time first: when the bank booked the record and the
-    // party saw the price. Settlement time only when there is nothing else.
-    let Some(at) = quote_instant(tx) else {
+    // A rate is taken at settlement, so only a settled record has one. By
+    // status rather than by the presence of a settlement date: some
+    // providers stamp one on every record, posted or not — the claim path
+    // tests it the same way (`bdp_sync_fingerprint::claim::request_for`).
+    if !matches!(tx.status, TransactionStatus::TransactionStatusPosted) {
+        return Plan::Skip(NotConverted::NotSettled);
+    }
+    let Some(at) = tx.settlement_date else {
         return Plan::Skip(NotConverted::NoQuoteInstant);
     };
     let source = tx.amount.currency;
@@ -366,11 +369,6 @@ fn plan(
         query,
         amount: tx.amount.clone(),
     }
-}
-
-/// The instant a record is quoted at. See the crate docs.
-fn quote_instant(tx: &Transaction) -> Option<DateTime<Utc>> {
-    tx.initiation_date.or(tx.settlement_date)
 }
 
 /// Apply a rate to the planned amount.
@@ -500,49 +498,51 @@ where
         // One lookup for the page. The source answers from the session's
         // cache what it can, asks the service for the rest, and records into
         // the session what it did; the tally becomes this page's metrics.
-        let answers = match (settlement_currency, queries.is_empty()) {
-            (None, _) | (_, true) => Answers::NoneNeeded,
-            (Some(quote), false) => {
-                let result = self.source.rates(&session, quote, &queries).await;
-                self.report(session.take_tally());
-                match result {
-                    Ok(results) => {
-                        debug_assert_eq!(results.len(), queries.len());
-                        Answers::PerQuery(results)
-                    }
-                    // Retryable: fail the whole request rather than serve a
-                    // page whose amounts are merely missing for now. The
-                    // consumer's response to a permanent absence — skip the
-                    // record, move its cursor — is the wrong response to a
-                    // service that was restarting, and a failed request costs
-                    // it one retry. See the crate docs.
-                    Err(e) if e.is_retryable() => {
-                        warn!(
-                            consent_id,
-                            account_id,
-                            queries = queries.len(),
-                            error = %e,
-                            "exchange-rate lookup failed retryably; failing the request so it can be retried",
-                        );
-                        return Err(DomainError::TemporarilyUnavailable {
-                            message: format!("exchange-rate service unavailable: {e}"),
-                        });
-                    }
-                    // Not retryable — a settlement currency the service does
-                    // not quote into, an answer that cannot be matched to the
-                    // queries — is a bug on one side or the other, which
-                    // retrying only repeats. The page is served, and every
-                    // record that needed a rate says why it has none.
-                    Err(e) => {
-                        warn!(
-                            consent_id,
-                            account_id,
-                            queries = queries.len(),
-                            error = %e,
-                            "exchange-rate lookup failed permanently; page carries no settlement amounts for the records that needed one",
-                        );
-                        Answers::WholePage(NotConverted::from_permanent(&e))
-                    }
+        let answers = if queries.is_empty() {
+            Answers::NoneNeeded
+        } else {
+            let result = self
+                .source
+                .rates(&session, settlement_currency, &queries)
+                .await;
+            self.report(session.take_tally());
+            match result {
+                Ok(results) => {
+                    debug_assert_eq!(results.len(), queries.len());
+                    Answers::PerQuery(results)
+                }
+                // Retryable: fail the whole request rather than serve a
+                // page whose amounts are merely missing for now. The
+                // consumer's response to a permanent absence — skip the
+                // record, move its cursor — is the wrong response to a
+                // service that was restarting, and a failed request costs
+                // it one retry. See the crate docs.
+                Err(e) if e.is_retryable() => {
+                    warn!(
+                        consent_id,
+                        account_id,
+                        queries = queries.len(),
+                        error = %e,
+                        "exchange-rate lookup failed retryably; failing the request so it can be retried",
+                    );
+                    return Err(DomainError::TemporarilyUnavailable {
+                        message: format!("exchange-rate service unavailable: {e}"),
+                    });
+                }
+                // Not retryable — a settlement currency the service does
+                // not quote into, an answer that cannot be matched to the
+                // queries — is a bug on one side or the other, which
+                // retrying only repeats. The page is served, and every
+                // record that needed a rate says why it has none.
+                Err(e) => {
+                    warn!(
+                        consent_id,
+                        account_id,
+                        queries = queries.len(),
+                        error = %e,
+                        "exchange-rate lookup failed permanently; page carries no settlement amounts for the records that needed one",
+                    );
+                    Answers::WholePage(NotConverted::from_permanent(&e))
                 }
             }
         };
@@ -576,9 +576,7 @@ where
                     Plan::Skip(reason) => (Err(reason), None, reason.label()),
                     Plan::Lookup { query, amount } => {
                         let RateQuery { source, at } = queries[query];
-                        let quote = settlement_currency
-                            .expect("a lookup is planned only under a settlement currency");
-                        let judged = reference_session.judged(source, quote, at);
+                        let judged = reference_session.judged(source, settlement_currency, at);
                         let reference = reference_of(&evidence, judged.as_ref().map(|j| &j.outcome));
                         match &answers {
                             Answers::PerQuery(results) => match &results[query] {
@@ -823,7 +821,7 @@ mod tests {
             .get()
     }
 
-    fn options(settlement: Option<Currency>) -> LoadingOptions<ConversionBatchInfo<TestBatchInfo>> {
+    fn options(settlement: Currency) -> LoadingOptions<ConversionBatchInfo<TestBatchInfo>> {
         LoadingOptions {
             batch_info: ConversionBatchInfo::try_from_after(After::StartDate(Utc::now()))
                 .expect("a fresh session"),
@@ -908,14 +906,16 @@ mod tests {
         )
     }
 
-    fn tx_at(id: &str, currency: Currency, base: u64, booked_secs: i64) -> Transaction {
-        let booked = DateTime::from_timestamp(booked_secs, 0).expect("valid");
+    /// A posted consumption record that settled at `settled_secs`, the
+    /// instant it is quoted at, booked a day before.
+    fn tx_at(id: &str, currency: Currency, base: u64, settled_secs: i64) -> Transaction {
+        let settled = DateTime::from_timestamp(settled_secs, 0).expect("valid");
         Transaction::new(
             id.to_string(),
             "dbc:GB:NWBK".to_string(),
             Money::new(currency, base, 0).expect("valid money"),
-            Some(booked),
-            Some(booked + Duration::days(1)),
+            Some(settled - Duration::days(1)),
+            Some(settled),
             "a purchase".to_string(),
             TransactionStatus::TransactionStatusPosted,
             true,
@@ -961,12 +961,7 @@ mod tests {
             None,
         );
         let batch = stage
-            .load_changes(
-                "consent",
-                "account",
-                "token",
-                options(Some(Currency::UsDollar)),
-            )
+            .load_changes("consent", "account", "token", options(Currency::UsDollar))
             .await
             .expect("page");
 
@@ -1042,12 +1037,7 @@ mod tests {
             Some(malformed),
         );
         let batch = stage
-            .load_changes(
-                "consent",
-                "account",
-                "token",
-                options(Some(Currency::UsDollar)),
-            )
+            .load_changes("consent", "account", "token", options(Currency::UsDollar))
             .await
             .expect("page is served");
         assert_eq!(batch.changes[0].settlement, Err(NotConverted::ServiceError));
@@ -1087,7 +1077,7 @@ mod tests {
             ))],
             state: BatchLoadingState::HasMore(TestBatchInfo),
         });
-        let first = options(Some(Currency::UsDollar));
+        let first = options(Currency::UsDollar);
         let session = Arc::clone(&first.batch_info.session);
         let batch = stage
             .load_changes("consent", "account", "token", first)
@@ -1106,7 +1096,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_foreign_record_is_converted_at_its_booking_instant() {
+    async fn a_foreign_record_is_converted_at_its_settlement_instant() {
         let (stage, source) = stage(
             vec![TransactionChange::Added(tx(
                 "t1",
@@ -1120,12 +1110,7 @@ mod tests {
             )],
         );
         let batch = stage
-            .load_changes(
-                "consent",
-                "account",
-                "token",
-                options(Some(Currency::UsDollar)),
-            )
+            .load_changes("consent", "account", "token", options(Currency::UsDollar))
             .await
             .expect("page");
         let s = batch.changes[0].settlement.as_ref().expect("converted");
@@ -1136,9 +1121,56 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0].2.timestamp(),
-            1_757_548_800,
-            "quoted at initialization time, not settlement time"
+            1_757_548_800 + 86_400,
+            "quoted at settlement time, a day after initialization"
         );
+    }
+
+    /// Only a posted record is rated: a pending one carries a settlement
+    /// date with some providers, and still gets no rate — foreign or not.
+    #[tokio::test]
+    async fn a_record_not_yet_settled_gets_no_rate_and_costs_no_call() {
+        let pending = |id: &str, currency: Currency| {
+            let mut record = tx(id, currency, 100, true);
+            record.status = TransactionStatus::TransactionStatusPending;
+            record
+        };
+        let mut cancelled = tx("t3", Currency::Euro, 100, true);
+        cancelled.status = TransactionStatus::TransactionStatusCancelled;
+        let mut no_settlement = tx("t4", Currency::Euro, 100, true);
+        no_settlement.settlement_date = None;
+        let (stage, source) = stage(
+            vec![
+                TransactionChange::Added(pending("t1", Currency::Euro)),
+                TransactionChange::Added(pending("t2", Currency::UsDollar)),
+                TransactionChange::Added(cancelled),
+                TransactionChange::Added(no_settlement),
+            ],
+            vec![(
+                (Currency::Euro, Currency::UsDollar),
+                Ok((1, 100_000_000_000_000_000)),
+            )],
+        );
+        let batch = stage
+            .load_changes("consent", "account", "token", options(Currency::UsDollar))
+            .await
+            .expect("page");
+        let reasons: Vec<_> = batch
+            .changes
+            .iter()
+            .map(|c| c.settlement.as_ref().err().copied())
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                Some(NotConverted::NotSettled),
+                Some(NotConverted::NotSettled),
+                Some(NotConverted::NotSettled),
+                Some(NotConverted::NoQuoteInstant),
+            ],
+            "pending, pending in the settlement currency, cancelled, posted without a settlement time"
+        );
+        assert!(source.calls.lock().expect("lock").is_empty());
     }
 
     #[tokio::test]
@@ -1153,12 +1185,7 @@ mod tests {
             vec![],
         );
         let batch = stage
-            .load_changes(
-                "consent",
-                "account",
-                "token",
-                options(Some(Currency::UsDollar)),
-            )
+            .load_changes("consent", "account", "token", options(Currency::UsDollar))
             .await
             .expect("page");
         let s = batch.changes[0].settlement.as_ref().expect("settled");
@@ -1180,12 +1207,7 @@ mod tests {
             vec![((Currency::Euro, Currency::UsDollar), Ok((1, 0)))],
         );
         let batch = stage
-            .load_changes(
-                "consent",
-                "account",
-                "token",
-                options(Some(Currency::UsDollar)),
-            )
+            .load_changes("consent", "account", "token", options(Currency::UsDollar))
             .await
             .expect("page");
         let foreign = batch.changes[0].settlement.as_ref().expect("converted");
@@ -1194,28 +1216,6 @@ mod tests {
         assert_eq!(source.calls.lock().expect("lock").len(), 1);
         assert_eq!(records_counted(&metrics, "converted"), 1);
         assert_eq!(records_counted(&metrics, "same_currency"), 1);
-    }
-
-    #[tokio::test]
-    async fn no_settlement_currency_means_no_conversion_and_no_call() {
-        let (stage, source) = stage(
-            vec![TransactionChange::Added(tx(
-                "t1",
-                Currency::Euro,
-                100,
-                true,
-            ))],
-            vec![],
-        );
-        let batch = stage
-            .load_changes("consent", "account", "token", options(None))
-            .await
-            .expect("page");
-        assert_eq!(
-            batch.changes[0].settlement,
-            Err(NotConverted::NoSettlementCurrency)
-        );
-        assert!(source.calls.lock().expect("lock").is_empty());
     }
 
     #[tokio::test]
@@ -1231,12 +1231,7 @@ mod tests {
             vec![],
         );
         let batch = stage
-            .load_changes(
-                "consent",
-                "account",
-                "token",
-                options(Some(Currency::UsDollar)),
-            )
+            .load_changes("consent", "account", "token", options(Currency::UsDollar))
             .await
             .expect("page");
         assert_eq!(batch.changes[0].settlement, Err(NotConverted::NoRecord));
@@ -1259,12 +1254,7 @@ mod tests {
             vec![((Currency::Euro, Currency::UsDollar), Err(unavailable))],
         );
         let err = stage
-            .load_changes(
-                "consent",
-                "account",
-                "token",
-                options(Some(Currency::UsDollar)),
-            )
+            .load_changes("consent", "account", "token", options(Currency::UsDollar))
             .await
             .expect_err("must fail");
         assert!(
@@ -1291,12 +1281,7 @@ mod tests {
             ],
         );
         let batch = stage
-            .load_changes(
-                "consent",
-                "account",
-                "token",
-                options(Some(Currency::UsDollar)),
-            )
+            .load_changes("consent", "account", "token", options(Currency::UsDollar))
             .await
             .expect("page is served");
         assert_eq!(
@@ -1400,7 +1385,7 @@ mod tests {
         )
         .await;
         let batch = stage
-            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
             .await
             .expect("the page is served");
         let change = &batch.changes[0];
@@ -1449,7 +1434,7 @@ mod tests {
         )
         .await;
         let batch = stage
-            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
             .await
             .expect("served");
         let change = &batch.changes[0];
@@ -1494,7 +1479,7 @@ mod tests {
         )
         .await;
         let batch = stage
-            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
             .await
             .expect("the page is served");
 
@@ -1538,7 +1523,7 @@ mod tests {
         )
         .await;
         let batch = stage
-            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
             .await
             .expect("served");
         let change = &batch.changes[0];
@@ -1571,7 +1556,7 @@ mod tests {
         )
         .await;
         let batch = stage
-            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
             .await
             .expect("served");
         let change = &batch.changes[0];
@@ -1608,7 +1593,7 @@ mod tests {
         )
         .await;
         let batch = stage
-            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
             .await
             .expect("served");
         let reference = |i: usize| {
@@ -1654,7 +1639,7 @@ mod tests {
             )],
         );
         let batch = stage
-            .load_changes("c", "a", "tok", options(Some(Currency::UsDollar)))
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
             .await
             .expect("served");
         assert_eq!(

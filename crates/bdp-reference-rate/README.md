@@ -49,9 +49,10 @@ For a record in `source` settled in `quote`, quoted at `at`:
 3. the day's rows form an undirected graph (`pso_cbr_core::route::Graph`);
    the route with the fewest rows from `source` to `quote`, at most
    `max_route_len`, ties broken by published pair count then source key,
-   is the reference's route; none within the bound is `NO_ROUTE`, or
-   `UNAVAILABLE` while a source has not answered a fetch or presented no
-   recorded certificate;
+   is the reference's route; none within the bound is `UNAVAILABLE` when
+   a source that has not answered a fetch yet could still supply one (its
+   rows all touch its home currency, so at most it joins that currency to
+   any other), and `NO_ROUTE` otherwise;
 4. the cross rate along the route in `Decimal`, with no rounding step;
 5. `|service ÷ reference − 1|` in basis points, rounded to nearest, ties
    to even (`bdp_seal_codec::reference::deviation_bps`), against

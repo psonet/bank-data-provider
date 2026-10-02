@@ -829,6 +829,7 @@ mod tests {
             reference_sources: Vec::new(),
             max_deviation_bps: 500,
             reference_mode: ReferenceMode::Warn,
+            lookback_days: 10,
         }
     }
 
