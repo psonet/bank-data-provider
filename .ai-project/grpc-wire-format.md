@@ -51,7 +51,8 @@ programmatic consumption:
 > Extends AR-6
 
 gRPC errors must include typed error detail messages packed as
-`google.protobuf.Any` in the `grpc-status-details-bin` trailer.
+`google.protobuf.Any` in the `details` of a `google.rpc.Status` carried by
+the `grpc-status-details-bin` trailer, whose `code` equals the gRPC status code.
 Error types are declared via `method_errors` option annotations on
 service RPCs.
 
