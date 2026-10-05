@@ -40,7 +40,7 @@ use bdp_grpc::google::protobuf::Timestamp;
 use bdp_grpc::net::pso::sra::provider::common::v1::Locale;
 
 // Error detail types
-use bdp_grpc::error::ProtoTypeUrl;
+use bdp_grpc::error::{status_detail, ProtoTypeUrl};
 use bdp_grpc::net::pso::sra::provider::common::v1::{
     ConsentFeatureNotSupportedError, ConsentNotFoundError, InvalidConsentStatus,
     InvalidRequestError, OperationNotSupportedError, PendingConsentExists, ReauthorizationRequired,
@@ -3659,9 +3659,9 @@ fn print_integration_details(details: &ConsentIntegrationDetails) {
 /// Prints a structured gRPC error, extracting typed details from the
 /// `grpc-status-details-bin` trailer when available.
 ///
-/// The server packs typed error details as `google.protobuf.Any` into
-/// `Status::details()`. This function decodes the `Any`, matches on
-/// the `type_url`, and prints the domain-specific fields.
+/// The server packs the typed error detail as the `google.protobuf.Any` of a
+/// `google.rpc.Status` in `Status::details()`. This function decodes it,
+/// matches on the `type_url`, and prints the domain-specific fields.
 fn print_grpc_error(status: &volo_grpc::Status) {
     eprintln!(
         "gRPC error: {} ({})",
@@ -3669,14 +3669,7 @@ fn print_grpc_error(status: &volo_grpc::Status) {
         format_grpc_code(status.code())
     );
 
-    let details = status.details();
-    if details.is_empty() {
-        return;
-    }
-
-    // Decode the Any envelope from the status details bytes.
-    // Any is a protobuf well-known type, so use protobuf::Message::parse_from_bytes.
-    let Ok(any) = Any::parse_from_bytes(details) else {
+    let Some(any) = status_detail(status) else {
         return;
     };
 

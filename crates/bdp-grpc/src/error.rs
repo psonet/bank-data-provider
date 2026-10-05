@@ -1,8 +1,8 @@
 //! gRPC rich error detail support.
 //!
 //! Packs typed error details (e.g. `ConsentNotFoundError`) into a
-//! `google.protobuf.Any` and attaches them to `volo_grpc::Status` via the
-//! `grpc-status-details-bin` trailer.
+//! `google.protobuf.Any` inside a `google.rpc.Status`, attached to
+//! `volo_grpc::Status` via the `grpc-status-details-bin` trailer.
 //!
 //! Error metadata (retryability, error category, gRPC status code) is declared
 //! in the proto `server_error` annotation on each error message and is not sent
@@ -27,9 +27,10 @@ use crate::net::pso::sra::provider::common::v1::{
     PendingConsentExists, ReauthorizationRequired,
 };
 use bdp_core::integration::error::DomainError;
+use pilota::pb::encoding::{self, DecodeContext, WireType};
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
-use pilota::FastStr;
+use pilota::{FastStr, LinkedBytes};
 use volo_grpc::codegen::Bytes;
 use volo_grpc::{Code, Status};
 
@@ -230,8 +231,9 @@ impl_proto_type_url!(
 );
 impl_proto_type_url!(BankIdentifierUnavailableError, file_descriptor_proto_errors);
 
-/// Builds a `volo_grpc::Status` with a typed error detail packed as
-/// `google.protobuf.Any` in the `grpc-status-details-bin` trailer.
+/// Builds a `volo_grpc::Status` whose `grpc-status-details-bin` trailer is a
+/// `google.rpc.Status` carrying the typed error detail as its one
+/// `google.protobuf.Any`.
 ///
 /// `type_url` is the fully-qualified proto type URL (e.g.
 /// `"type.googleapis.com/net.pso.sra.provider.common.v1.ConsentNotFoundError"`).
@@ -244,10 +246,36 @@ pub fn build_status(code: Code, message: &str, type_url: &str, detail: &impl Mes
         value,
         ..Default::default()
     };
-    let details = any
+    let any = any
         .write_to_bytes()
         .expect("Any serialization should not fail");
-    Status::with_details(code, message, Bytes::from(details))
+
+    // google.rpc.Status: `int32 code = 1; string message = 2; repeated Any details = 3;`.
+    // gRPC clients reject a trailer whose code differs from the status code.
+    let mut details = LinkedBytes::new();
+    encoding::int32::encode(1, &i32::from(code), &mut details);
+    encoding::string::encode(2, &message, &mut details);
+    encoding::bytes::encode(3, &any, &mut details);
+    Status::with_details(code, message, details.concat().freeze())
+}
+
+/// Returns the first typed error detail of a status built by [`build_status`],
+/// or `None` when its trailer carries no well-formed `google.rpc.Status`.
+pub fn status_detail(status: &Status) -> Option<Any> {
+    let mut buf = Bytes::copy_from_slice(status.details());
+    let mut ctx = DecodeContext::new(buf.clone());
+    while !buf.is_empty() {
+        let (tag, wire_type) = encoding::decode_key(&mut buf).ok()?;
+        if tag == 3 && wire_type == WireType::LengthDelimited {
+            let len = usize::try_from(encoding::decode_varint(&mut buf).ok()?).ok()?;
+            if len > buf.len() {
+                return None;
+            }
+            return Any::parse_from_bytes(&buf.split_to(len)).ok();
+        }
+        encoding::skip_field(wire_type, tag, &mut buf, &mut ctx).ok()?;
+    }
+    None
 }
 
 /// Builds a `volo_grpc::Status` with `type_url` auto-derived from the
@@ -359,6 +387,29 @@ mod tests {
         assert_eq!(status.code(), Code::InvalidArgument);
     }
 
+    #[test]
+    fn test_details_trailer_is_a_google_rpc_status_with_the_status_code() {
+        let status = invalid_request("bad request");
+
+        let mut buf = Bytes::copy_from_slice(status.details());
+        assert_eq!(
+            encoding::decode_key(&mut buf).expect("code key"),
+            (1, WireType::Varint)
+        );
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(encoding::decode_varint(&mut buf).expect("code"), 3);
+        assert_eq!(
+            encoding::decode_key(&mut buf).expect("message key"),
+            (2, WireType::LengthDelimited)
+        );
+        let len = usize::try_from(encoding::decode_varint(&mut buf).expect("message length"))
+            .expect("length fits usize");
+        assert_eq!(&buf.split_to(len)[..], b"bad request");
+
+        let any = status_detail(&status).expect("status carries a typed detail");
+        assert_eq!(any.type_url, InvalidRequestError::type_url());
+    }
+
     /// Retrying the same account cannot produce an identifier, so this must
     /// not arrive as `INTERNAL`, which clients retry.
     #[test]
@@ -375,7 +426,7 @@ mod tests {
             "No bank identifier for account acct-1 (consent consent-1, institution bank-1): no IBAN"
         );
 
-        let any = Any::parse_from_bytes(status.details()).expect("status carries an Any detail");
+        let any = status_detail(&status).expect("status carries a typed detail");
         assert_eq!(any.type_url, BankIdentifierUnavailableError::type_url());
         let detail =
             BankIdentifierUnavailableError::decode(Bytes::from(any.value)).expect("detail decodes");
