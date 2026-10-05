@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v5.1.2 - 2026-10-05
+#### Bug Fixes
+- (**grpc**) send error details as a google.rpc.Status - (f61f8a0) - Eduard Ruzsa
+#### Refactoring
+- (**grpc**) take a typed error's status code from its proto declaration - (202a968) - Eduard Ruzsa
+
+- - -
+
 ## v5.1.1 - 2026-10-01
 #### Bug Fixes
 - (**grpc**) name the consent and institution in BankIdentifierUnavailable - (c58a522) - Eduard Ruzsa
