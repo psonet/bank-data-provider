@@ -70,6 +70,8 @@ tee.snp.kds {
   base_url    = "https://kdsintf.amd.com"     # AMD's KDS; override for a mirror or a proxy
   product     = "auto"                        # auto | Milan | Genoa | Turin
   timeout_secs = 10
+  # cache_dir = "/var/lib/bdp"                 # keep a verified chain between starts;
+                                               # default: the directory of identity_cache_path
 }
 ```
 
@@ -107,6 +109,15 @@ most 64 KiB per answer, and logs the product and TCB it asked for. TLS
 trust for the fetch comes from the guest's platform CA store, so the
 image needs a CA bundle (`ca-certificates`) on table-less hosts. A host
 that does provision the table never contacts the KDS.
+
+A table-less host asks once per chip and TCB. The VCEK and the bundle are
+kept in `cache_dir` — by default the directory of `identity_cache_path` —
+once the chain has verified, and a later start reads them and verifies
+them exactly as it verifies a fetched chain. Writing only verified
+material means a mirror that answers wrongly once does not keep that
+answer. Without a cache every process start asks again, and the KDS
+throttles identical requests seconds apart, which is what a supervisor
+restarting a failed boot produces.
 
 ### Verifier registry (Stage 2)
 

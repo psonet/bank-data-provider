@@ -210,6 +210,15 @@ does not verify stops the boot (`the host-provisioned chain does not
 verify for this report`) instead of producing a stream every verifier
 rejects.
 
+A chain the KDS served is kept once it has verified, beside
+`identity_cache_path` unless `tee.snp.kds.cache_dir` names another
+directory. A later start reads those files and checks them exactly as it
+checks a fetched chain; a file that no longer parses is replaced from the
+KDS. Set neither and every start asks the KDS again: a supervisor that
+restarts a failed boot inside a pod is then throttled (`429`) within a few
+starts, which `kubectl get pods` does not show, because the container never
+restarts.
+
 Consequences:
 
 - The identity survives a restart on the same host (cache) and a host
@@ -2348,6 +2357,8 @@ tee {
       product      = "auto"                                # auto | Milan | Genoa | Turin | Venice (set for report version < 3)
       timeout_secs = 10
       retries      = 4                                     # on 429 / 5xx / connection errors, with backoff
+      # cache_dir  = "/var/lib/bdp"                        # keep a verified chain between starts, named by chip id and
+                                                           # TCB; default: the directory of identity_cache_path
       # allow_insecure_base_url = false                    # permit http:// for a loopback stand-in or proxy; never in production
     }
   }
