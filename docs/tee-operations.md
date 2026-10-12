@@ -1841,19 +1841,20 @@ enclave verifies the handle under exactly those, and the seal discloses
 both. A committee key rotation therefore touches no BDP configuration, no
 manifest digest and no registration.
 
-One setting decides whether this deployment seals at all — the
-organisation's attester credential:
+Every deployment proposes a seal for each claimed pool. The
+organisation's attester credential signs the proposals, with one optional
+knob beside it:
 
 ```hocon
 fingerprint {
   attester_key_file = "/etc/bdp/attester.seed"          # the organisation's credential
+  seal_attempts = 3                                     # proposals per pool within one sync
 }
 ```
 
 The file must hold the key of `fingerprint.attester`; a mismatch is a
-startup failure. There is no separate flag: the request is authenticated
-by a signature this key makes, so a deployment without the key has
-nothing to send.
+startup failure. Without the setting the provider still starts, and its
+proposals go unsigned (section 9.5).
 
 **The fingerprint service must accept the address.** It holds no public
 keys — it recovers the signer of each proposal and asks whether that
@@ -1874,12 +1875,10 @@ The refusal is correct; keep the deployment from provoking it with
 only rewritten when the volume root does not already match. The first
 committee restart after the initial DKG is where this shows up.
 
-The boot log says which of the two is in force, once, at startup:
+The boot log confirms it, once, at startup:
 
 ```text
-INFO batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=0x9f2c…
-INFO batch sealing: no fingerprint.attester_key_file, so no seal is proposed and syncs
-     complete without a settlement certificate (RFC-0015) attester=9f2c…
+INFO batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=0x9f2c… seal_attempts=3
 ```
 
 ### 9.2 What to expect per batch
@@ -1890,8 +1889,8 @@ Every claimed batch of every sync ends in exactly one
 | `outcome` | What happened |
 |---|---|
 | `sealed` | the committee certified the batch; the `SyncCommitment` carries its `BatchSeal` |
-| `not_served` | no proposal was made (no attester key), or the batch is sealed and the committee could not sign for its epoch — the batch stays sealed on the service and may be certified later, but this sync completes without one. Not an error |
-| `committee_error` | the service refused the proposal or could not be reached; the log carries its reason |
+| `unavailable` | no certificate within `fingerprint.seal_attempts` proposals, for reasons a later sync can fix: the service timed out, was unreachable or answered with a transient status, or recorded the attempt without certifying it. **The sync fails with `UNAVAILABLE`**, and the consumer's retry of the same cursor proposes again |
+| `committee_error` | the service refused the proposal; no retry changes that, so the sync completes and this pool carries no seal. The log carries its reason |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
 | `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
 | `epoch_entry_invalid` | the directory entry delivered with the certificate is not a consistent entry for the epoch and key the handle verified under — a broken or dishonest service |
@@ -1933,23 +1932,37 @@ days late does not trip it (its settlement opens the window). Until the
 fingerprint service exports `YYYYMMDD` days (PL-406), the genesis-relative
 index it sends counts as `not_a_date` on every seal.
 
-A `SealBatch` that times out is not a lost seal. The BDP reads the
-finalized record once (`GetSealedBatch`) and uses the certificate it
-returns, which is byte-identical; it does not propose the batch a second
-time within the call. If the read finds nothing sealed, the outcome is
-`committee_error` and the next sync of that account proposes afresh under
-the same context.
+**A seal is retried inside the sync.** Each pool gets up to
+`fingerprint.seal_attempts` proposals (default 3, at least 1), with pauses
+of 0.5 s, 1 s, 2 s, … between them, and each proposal re-sends the
+identical request, which the service answers idempotently. A `SealBatch`
+that times out is not a lost seal: the BDP first reads the attempt back by
+its `seal_id` (`GetSealedBatch`) and uses the certificate stored on it,
+proposing again only if the read finds none. Each retry logs `batch seal
+not obtained, proposing again` with its reason and the attempt number. A
+refusal is not retried. The sync request waits on all of it — up to
+`seal_attempts × (timeout_secs + one recovery read)` per pool, plus the
+pauses, pools one after another — so the consumer's deadline for a sync has
+to allow for that.
 
-**A re-run of a failed sync is safe by construction.** The seal id is the
-batch's, derived from the context and the account's commitment sequence,
-and both are stable until the batch commits — so the re-run sends the
-identical `(context, seal_id, count, f_fold)` tuple and the service answers
-it idempotently with the certificate it already made. There is nothing to
-tune here and no backoff to configure. The failure mode this rules out is
-the opposite one: a *different* tuple over a cursor already sealed is
-equivocation, the service refuses it, and that batch stays uncertified. If
-you ever see that, the two views of the batch have diverged (see the
-`count or fold` reason above) — it is not something to retry.
+**A re-run of a failed sync is a new attempt.** The seal id derives from
+the context, the account's commitment sequence and the pool, and the
+sequence advances when the commitment is emitted, before anything is
+sealed. A consumer that retries the same cursor therefore seals the same
+batch (same context, same pool) under a new `seal_id`. The service keeps
+every attempt and accepts a new one while the batch is only proposed — a
+seal request does not freeze the pool; settlement does — as long as its
+count and fold describe the pool as it stands now. Two consequences:
+
+- the pools the failed run had already sealed are sealed again by the
+  re-run, not lost;
+- a re-run that claims **fewer** records than the earlier run (the bank
+  dropped one between the two) cannot seal that pool: the earlier run's
+  claim stays in the service's pool, so the count and fold are refused as
+  `committee_error`, and that pool is delivered without a seal.
+
+The same `seal_id` with other contents is a conflict, refused as
+`committee_error`.
 
 ### 9.3 What a verifier does
 
@@ -2008,15 +2021,26 @@ the key it was made under, and there is no way to invalidate a signature
 the enclave already made. Whether a settlement against a retired key is
 still *accepted* is L2's decision, taken against the epoch directory.
 
-### 9.5 A deployment that does not seal
+### 9.5 A provider without the attester key
 
-Without `fingerprint.attester_key_file` every sync logs once `no attester
-key configured: this deployment proposes no batch seals, so syncs
-complete without a settlement certificate`, `seals` is empty and every
-claimed batch counts as `not_served`. Nothing else changes: records are still claimed,
-still delivered with their fingerprints, and a later boot that gains the
-key seals the batches it claims from then on. Seals are not retroactive —
-a batch is sealed by the sync that claimed it, or not at all.
+A provider without `fingerprint.attester_key_file` starts, warns at boot
+(`batch sealing: no fingerprint.attester_key_file, so seal proposals are
+unsigned; …`), and proposes every seal with an empty `attester_sig`,
+declaring `fingerprint.attester` as usual. What happens next is the
+fingerprint service's configuration:
+
+- **It does not authenticate attesters** (`attesters { authenticate =
+  false }`, a development setting there): it records the declared attester
+  as is and certifies the batch like any other. The seal verifies the same
+  way; nothing in it says the proposal was unsigned.
+- **It authenticates attesters** (any other setting): it refuses the
+  proposal (`PERMISSION_DENIED`). That refusal is final for the pool, so
+  the sync completes and the pool is delivered without a seal, counted as
+  `prover_seals_total{outcome="committee_error"}`.
+
+Seals are not retroactive — a batch is sealed by a sync that claimed it,
+or not at all — so in the second case every record such a provider claims
+is unsettleable. Against an authenticating service, configure the key.
 
 ### 9.6 Advancing the committee's epoch chain on L2
 
@@ -2457,8 +2481,8 @@ teller {                                       # likewise plaid { … } / yapily
 
 fingerprint {                                  # RFC-0015: no committee is configured — it is
                                                # disclosed with each seal (section 9.1)
-  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential and the sealing
-                                               # switch; address must be `attester`, and the
+  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential;
+                                               # address must be `attester`, and the
                                                # service must accept it (section 9.1)
 }
 
@@ -2494,10 +2518,10 @@ commitment {
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
-| Batch sealing | `batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=…`, or `batch sealing: no fingerprint.attester_key_file, so no seal is proposed … attester=…` |
+| Batch sealing | `batch sealing: proposing signed seals to the deduplication committee (RFC-0015) attester=… seal_attempts=…`; without the key, the warning `batch sealing: no fingerprint.attester_key_file, so seal proposals are unsigned; …` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
-| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; with no key: `no attester key configured: this deployment proposes no batch seals …`; refused: `batch not sealed … error=committee: …` |
-| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
+| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; refused: `batch not sealed … error=committee: …` (for an unsigned proposal the error ends `(the proposal was unsigned: no fingerprint.attester_key_file, …)`) |
+| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `unavailable` (the sync failed for a retry), `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
 | Seal day mismatch (metric, alert on it) | `prover_seal_day_mismatches_total{reason}` — `not_a_date`, `out_of_span`: the committee's `worldwide_day` cannot date the batch; the seal is still made (section 9.2). Log: `batch sealed under a day that cannot date it: …` |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |

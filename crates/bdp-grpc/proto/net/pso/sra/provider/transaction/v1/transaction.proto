@@ -263,6 +263,23 @@ message TransactionChange {
   // Every value is permanent for this delivery; a consumer MUST tolerate a
   // value it does not know.
   SettlementAmountSkipReason settlement_amount_skip_reason = 11;
+
+  // The claim pool this record was claimed into: the deduplication
+  // network's key epoch the record's settlement falls in, as the network
+  // recorded the claim. Meaningful only when `fingerprint` is set; 0
+  // otherwise, which is also a valid epoch, so read it only beside a
+  // fingerprint.
+  //
+  // A sync's fingerprinted records form one batch per pool, and each batch
+  // has its own seal: the `SyncCommitment.seals` entry whose `pool_epoch`
+  // is this value. A consumer settles a record only under its own pool's
+  // seal, and a pool without one cannot be settled.
+  //
+  // Like the fingerprint, a derived value carried beside the change: not
+  // part of the content hash or the commitment root, and not covered by
+  // `signature`. The seal binds it instead: its `count` and `f_fold` are
+  // over exactly the records that carry this value.
+  uint32 claim_pool_epoch = 12;
 }
 
 // The rate one unit of `source` was converted at: `1 source = rate`, where

@@ -23,7 +23,7 @@ use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
 use bdp_sync_prover::manifest::{upstream_pins_from_pem, PinError, ReferenceMode};
 use bdp_sync_prover::{
     AttesterKey, AttesterKeyError, BuildProfile, CommitteeSealSource, CommitteeSealer,
-    EnclaveOperations, NotServedYet, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
+    EnclaveOperations, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
 };
 use tracing::{info, warn};
 
@@ -338,9 +338,9 @@ pub async fn boot_prover<B>(
 
 /// Boot the TEE for a provider binary.
 ///
-/// In order: the committee sealer (a deployment holding
-/// `fingerprint.attester_key_file` proposes a seal per claimed batch under
-/// that key; one without it proposes none — the credential is the switch),
+/// In order: the committee sealer (the deployment proposes a seal per
+/// claimed batch, signed under `fingerprint.attester_key_file` or unsigned
+/// without it),
 /// the enclave `tee.platform` selects with its one IDENTITY report over
 /// `manifest`, the key-distribution listener for a clustered SEV-SNP member,
 /// the store envelope keys derived from the enclave secret and installed
@@ -422,36 +422,49 @@ pub async fn boot_tee(
     })
 }
 
-/// The committee sealer the attester credential selects (RFC-0015).
+/// The committee sealer over the attester credential (RFC-0015).
+///
+/// With `fingerprint.attester_key_file`, proposals are signed with that key,
+/// which must be `fingerprint.attester`'s. Without it they go unsigned, and
+/// only a fingerprint service that does not authenticate attesters
+/// (`attesters { authenticate = false }`) seals them; any other refuses every
+/// proposal, and every claimed pool is delivered without a seal. The boot
+/// log says which is in force.
 fn committee_sealer(
     fingerprint: &FingerprintConfig,
     client: Arc<FingerprintClient>,
 ) -> Result<Arc<dyn CommitteeSealer>, BootError> {
-    let Some(path) = &fingerprint.attester_key_file else {
+    let key = if let Some(path) = &fingerprint.attester_key_file {
+        // Reads, decodes and zeroizes what it read: the seed ends up in
+        // the key and nowhere else.
+        let key = AttesterKey::from_seed_file(path)?;
+        if *key.address().as_bytes() != fingerprint.attester {
+            return Err(BootError::AttesterMismatch {
+                key: key.address().to_string(),
+                configured: hex::encode(fingerprint.attester),
+            });
+        }
         info!(
-            attester = %hex::encode(fingerprint.attester),
-            "batch sealing: no fingerprint.attester_key_file, so no seal is proposed \
-             and syncs complete without a settlement certificate (RFC-0015)",
+            attester = %key.address(),
+            seal_attempts = fingerprint.seal_attempts,
+            "batch sealing: proposing signed seals to the deduplication committee (RFC-0015)",
         );
-        return Ok(Arc::new(NotServedYet::new(fingerprint.attester)));
+        Some(key)
+    } else {
+        warn!(
+            attester = %hex::encode(fingerprint.attester),
+            seal_attempts = fingerprint.seal_attempts,
+            "batch sealing: no fingerprint.attester_key_file, so seal proposals are unsigned; \
+             only a fingerprint service that does not authenticate attesters seals them, \
+             and any other leaves every claimed pool without a seal (RFC-0015)",
+        );
+        None
     };
-    // Reads, decodes and zeroizes what it read: the seed ends up in the
-    // key and nowhere else.
-    let key = AttesterKey::from_seed_file(path)?;
-    if *key.address().as_bytes() != fingerprint.attester {
-        return Err(BootError::AttesterMismatch {
-            key: key.address().to_string(),
-            configured: hex::encode(fingerprint.attester),
-        });
-    }
-    info!(
-        attester = %key.address(),
-        "batch sealing: proposing seals to the deduplication committee (RFC-0015)",
-    );
     Ok(Arc::new(FingerprintSealer::new(
         client,
         key,
         fingerprint.attester,
+        fingerprint.seal_attempts,
     )))
 }
 

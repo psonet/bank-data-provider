@@ -112,15 +112,24 @@ message SyncCommitment {
   google.protobuf.Timestamp sync_timestamp = 7;
 
   // Settlement certificates for the batches this sync claimed, one per
-  // deduplication context (RFC-0015).
+  // claim pool (RFC-0015): one per `TransactionChange.claim_pool_epoch` the
+  // fingerprinted records of this sync carry, named by
+  // `BatchSeal.pool_epoch`.
   //
   // Repeated rather than singular because a sync's records may fall into
   // more than one of the deduplication network's settlement epochs, and a
   // certificate is bound to exactly one of them.
   //
-  // Empty until the deduplication committee serves its two-step seal and
-  // the batch's records share one currency. A consumer MUST treat an empty
-  // list as a normal outcome and never as an error.
+  // A claim pool with no seal here is final for this delivery: the
+  // committee refused the batch, or certified something the enclave would
+  // not sign, and no retry of the sync can change that. Its records cannot
+  // be settled, and a consumer skips them. A seal a later sync can still
+  // obtain (the committee timed out, was unreachable, or recorded the batch
+  // without certifying it) is never left out: the provider fails the
+  // request with UNAVAILABLE instead, once its own retries are spent, and
+  // retrying the request from the same cursor is what obtains it. A
+  // consumer MUST treat a missing pool as a normal outcome and never as an
+  // error.
   repeated BatchSeal seals = 8;
 
   // Removed by RFC-0008: `rm_digest` (9) is SHA-256 of the canonical
@@ -252,18 +261,18 @@ message BatchSeal {
   reserved 1, 3, 4;
   reserved "deployment_id", "handle_signature", "submission_private_key";
 
-  // Identifies this batch. Derived in the enclave as
-  // SHA-256("bdp-seal-id-v1" || context || u64le(sequence)) from the
-  // deduplication context and the account's commitment sequence, both of
-  // which are stable until the batch commits — so an honest retry of a
-  // failed sync re-proposes the identical (context, seal_id, count, f_fold)
-  // tuple and the fingerprint service answers it idempotently, while a
-  // changed tuple over a cursor already sealed is equivocation and leaves
-  // that batch uncertified. Both inputs are known outside the enclave (the
-  // context is rederivable, the sequence is on the wire), so the id is NOT
-  // a secret and nothing may be built on its unpredictability: what binds
-  // it is the committee's signature over it and the enclave's over the
-  // seal. L2 spends it once.
+  // Identifies this attempt at the batch. Derived in the enclave as
+  // SHA-256("bdp-seal-id-v2" || context || u64le(sequence) || u32le(pool_epoch))
+  // from the deduplication context, the account's commitment sequence and
+  // the claim pool. The sequence advances with every commitment emitted, so
+  // a sync re-run from the same cursor seals the same batch (same context
+  // and pool) under a new id: a new attempt, which the fingerprint service
+  // accepts while the batch is only proposed and keeps beside the earlier
+  // ones until settlement chooses one. All three inputs are known outside
+  // the enclave (the context is rederivable, the sequence and the pool are
+  // on the wire), so the id is NOT a secret and nothing may be built on its
+  // unpredictability: what binds it is the committee's signature over it
+  // and the enclave's over the seal. L2 spends it once.
   bytes seal_id = 2;
 
   // The batch total: the sum over exactly the records this sync claimed —
@@ -314,6 +323,17 @@ message BatchSeal {
   // accumulated in. It selects the `fs_group_key` a verifier rebuilds the
   // payload with. Signed through the payload above.
   uint32 fs_epoch = 8;
+
+  // The claim pool this seal certifies: the key epoch its records were
+  // claimed under, the same value every record it covers carries in
+  // `TransactionChange.claim_pool_epoch`. A consumer groups the sync's
+  // fingerprinted records by that field and finds each group's seal here;
+  // `count` and `f_fold` are over exactly that group. Distinct from
+  // `fs_epoch`, the epoch that signed: a batch of an earlier pool is
+  // certified under the epoch live when it was sealed. Not signed into
+  // `settle_sig`, whose layout is fixed; `seal_id` derives from it, and the
+  // committee's handle certifies the pool's `count` and `f_fold`.
+  uint32 pool_epoch = 16;
 
   // The deduplication context this seal covers
   // (`SHA-256(CTX_DOMAIN || attester || prev_cursor)`, bound to the consent

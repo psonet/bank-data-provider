@@ -117,11 +117,10 @@
 //!
 //! [`FingerprintSealer`] is the production
 //! [`CommitteeSealer`](bdp_sync_prover::CommitteeSealer): it proposes a seal
-//! per claimed batch and is installed when the deployment holds an attester key
-//! (`fingerprint.attester_key_file`). Without one, nothing can be signed, so
-//! `NotServedYet` stays and syncs complete without a settlement certificate.
-//! See [`seal`] for the canonical bytes, what a refusal means, and why a
-//! timeout costs one read rather than a second proposal.
+//! per claimed batch, signed with the attester key every provider holds
+//! (`fingerprint.attester_key_file`, required at startup). See [`seal`] for
+//! the canonical bytes, what a refusal means, how a seal is retried within
+//! the sync, and why a sync re-run from the same cursor is a new attempt.
 
 pub mod claim;
 pub mod seal;

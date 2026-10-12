@@ -54,10 +54,12 @@ entry names that key.
 caller assembling the chain the L2 registry verifies; `Ok(None)` is the
 service's `NOT_FOUND`.
 
-`get_sealed_batch` reads the same certificate back out of finalized state.
-That is what a lost answer costs: the committee re-signs a message rebuilt
-from the record's own facts and threshold BLS is deterministic, so the
-bytes are identical, and the batch need not — must not — be proposed twice.
+`get_sealed_batch` reads one attempt's certificate back out of finalized
+state, named by its `seal_id`: the certificate is stored on the attempt's
+record, so the bytes are the ones `seal_batch` returned. That is what a lost
+answer costs. A seal request proposes an attempt rather than freezing the
+batch; a sync re-run from the same cursor proposes a sibling under a new
+`seal_id`, which is why the read names the attempt instead of the cursor.
 
 Both read the typed detail out of the status trailer, so a refusal says
 whether this deployment's attester is not one the service accepts

@@ -27,6 +27,9 @@ hex.workspace = true
 # Observability
 tracing.workspace = true
 
+# The pause between seal proposals of one pool
+tokio = { workspace = true, features = ["time"] }
+
 [dev-dependencies]
 bdp-misc.workspace = true
 # A rate of one, for changes the tests settle in place.

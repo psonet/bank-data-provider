@@ -416,6 +416,14 @@ where
                             fingerprint_skip_reason: skip_reason_to_proto(
                                 fingerprinted.claim.as_ref().err().copied(),
                             ),
+                            // The pool the record was claimed into, which
+                            // names the seal that settles it; 0 beside no
+                            // fingerprint.
+                            claim_pool_epoch: fingerprinted
+                                .claim
+                                .as_ref()
+                                .map(|c| c.fingerprint.fs_epoch())
+                                .unwrap_or_default(),
                             prev_value: proved.prev_value.clone().unwrap_or_default().into(),
                             // RFC-0017: the amount in the request's settlement
                             // currency and the rate it got there by, or why
@@ -524,6 +532,7 @@ where
                                 worldwide_day: seal.worldwide_day,
                                 settle_sig: seal.settle_sig.clone().into(),
                                 fs_epoch: seal.fs_epoch,
+                                pool_epoch: seal.pool_epoch,
                                 context: seal.context.to_vec().into(),
                                 // RFC-0015: the committee key and tag the
                                 // enclave verified the handle under, as the

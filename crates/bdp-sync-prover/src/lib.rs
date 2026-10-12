@@ -71,6 +71,6 @@ pub use registration::{
 };
 pub use seal::{
     seal_id, tally_claimed, verify_handle, ClaimedBatch, CommitteeHandle, CommitteeSealSource,
-    CommitteeSealer, NotServedYet, SealError, SealRequest,
+    CommitteeSealer, SealError, SealRequest,
 };
 pub use signing::{Claim, ClaimedRecord, ProvedChange, SignedChange};

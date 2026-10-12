@@ -23,11 +23,12 @@ const PINNED: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/common/v1/money.proto",
         "f21e47a6fb65a8f6bfcf0d7b0b6329d8bf699a50b6e35aab0c131ab8ac27abab",
     ),
-    // `EpochEntry`, `GetEpoch`, and the entry on both seal answers (fields
-    // 8 and 14); `group_key` is the epoch's attestation key.
+    // The two-step seal: a seal request proposes an attempt, `seal_id` names
+    // the attempt, `GetSealedBatchRequest.seal_id` (3) reads one back and
+    // `GetSealedBatchResponse.state` (15) says whether settlement chose it.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "1751136b3d9f081d3117ae4aadc4ad52810ed4e48fb45214ca5f456834b41482",
+        "03ed160a2fe9114a669efbfe4149deeabf023689af418960bb29dd64e05c72d1",
     ),
 ];
 
