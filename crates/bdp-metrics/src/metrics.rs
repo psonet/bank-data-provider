@@ -142,8 +142,8 @@ pub struct Metrics {
     /// Attestation report generation time (seconds)
     pub prover_attestation_duration_seconds: Histogram,
     /// Batch seal outcomes per claimed batch (RFC-0015): `sealed`,
-    /// `not_served`, `overflow`, `handle_invalid`,
-    /// `committee_error`, `tally_error`.
+    /// `unavailable` (the sync failed for a retry), `invalid_amount`,
+    /// `handle_invalid`, `epoch_entry_invalid`, `committee_error`.
     pub prover_seals_total: Family<OutcomeLabel, Counter>,
     /// Seals whose committee-stated `worldwide_day` cannot date the batch
     /// (RFC-0015): `not_a_date`, `out_of_span`. The seal is still made; this

@@ -9,9 +9,12 @@
 //!     tls_enabled = true                      # optional, defaults to false (plaintext)
 //!     attester = "0x1234…"                    # required — this SRA's L2 address
 //!                                             #            (its wallet key's Ethereum address)
+//!     attester_key_file = "/etc/bdp/attester.seed"  # the key `attester` names;
+//!                                             #            unset ⇒ unsigned seal proposals
 //!
 //!     # optional — these have canonical values and are rarely set
 //!     timeout_secs = 10
+//!     seal_attempts = 3
 //!     max_settlement_age_days = 21
 //!     future_skew_secs = 300
 //!
@@ -31,6 +34,9 @@ use crate::eligibility::{Window, DEFAULT_FUTURE_SKEW_SECS, MAX_SETTLEMENT_AGE_DA
 
 /// Per-call deadline in seconds when unset.
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
+
+/// Seal proposals per claim pool and sync when unset.
+const DEFAULT_SEAL_ATTEMPTS: u32 = 3;
 
 /// Connection and eligibility settings for the fingerprint service.
 ///
@@ -121,6 +127,28 @@ pub struct FingerprintConfig {
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 
+    /// How many times one sync proposes a claim pool's seal before it gives
+    /// up on the pool. At least 1; defaults to 3.
+    ///
+    /// Spent only on failures a retry can fix: a call that timed out, a
+    /// service that was unreachable or answered with a transient status,
+    /// and an attempt the service recorded without certifying. Every
+    /// proposal re-sends the identical request, which the service answers
+    /// idempotently, with a growing pause between proposals. A pool still
+    /// unsealed after the last one fails the sync with `UNAVAILABLE`, so
+    /// the consumer retries it; a refusal ends the pool at once, without a
+    /// seal.
+    ///
+    /// The cost lands on the sync request: a pool can take up to this many
+    /// proposals, each bounded by [`timeout_secs`](Self::timeout_secs) and
+    /// one recovery read, plus the pauses, and pools are sealed one after
+    /// another. A consumer's deadline for a sync has to allow for it.
+    #[serde(
+        default = "default_seal_attempts",
+        deserialize_with = "de_seal_attempts"
+    )]
+    pub seal_attempts: u32,
+
     /// Maximum settlement age in days.
     ///
     /// Defaults to [`MAX_SETTLEMENT_AGE_DAYS`] (21), the largest value the service
@@ -153,12 +181,12 @@ pub struct FingerprintConfig {
     /// recovers the address); its Ethereum address must be `attester`, and a
     /// file that holds another key is a startup failure.
     ///
-    /// **This field is the batch-sealing switch.** Set, the deployment
-    /// proposes a seal per claimed batch and the service must list this
-    /// address among its accepted attesters; absent, no proposal is made and
-    /// syncs complete without a settlement certificate. There is no separate
-    /// flag, because there is nothing a deployment could do with a flag on
-    /// and no key.
+    /// The service must list this address among its accepted attesters.
+    /// Unset, a provider proposes its seals **unsigned**: only a service that
+    /// does not authenticate attesters (`attesters { authenticate = false }`)
+    /// seals them, and any other refuses every proposal, so each claimed pool
+    /// is delivered without a seal. The provider starts either way and its
+    /// boot log says which is in force.
     #[serde(default)]
     pub attester_key_file: Option<String>,
 }
@@ -211,6 +239,23 @@ fn default_timeout_secs() -> u64 {
     DEFAULT_TIMEOUT_SECS
 }
 
+fn default_seal_attempts() -> u32 {
+    DEFAULT_SEAL_ATTEMPTS
+}
+
+/// Refuse zero proposals: a provider that never proposed would fail every
+/// sync that claims a record.
+fn de_seal_attempts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    use serde::de::Error as _;
+
+    match u32::deserialize(deserializer)? {
+        0 => Err(D::Error::custom(
+            "seal_attempts must be at least 1: a provider that proposes no seal fails every sync that claims a record",
+        )),
+        n => Ok(n),
+    }
+}
+
 fn default_max_settlement_age_days() -> i64 {
     MAX_SETTLEMENT_AGE_DAYS
 }
@@ -243,6 +288,7 @@ impl FingerprintConfig {
             tls_enabled: false,
             attester: [0u8; 20],
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            seal_attempts: DEFAULT_SEAL_ATTEMPTS,
             max_settlement_age_days: MAX_SETTLEMENT_AGE_DAYS,
             future_skew_secs: DEFAULT_FUTURE_SKEW_SECS,
             tls: None,
@@ -367,8 +413,28 @@ mod tests {
         assert_eq!(cfg.attester[0], 0x00);
         assert_eq!(cfg.attester[19], 0x33);
         assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(cfg.seal_attempts, DEFAULT_SEAL_ATTEMPTS);
         assert_eq!(cfg.max_settlement_age_days, MAX_SETTLEMENT_AGE_DAYS);
         assert_eq!(cfg.future_skew_secs, DEFAULT_FUTURE_SKEW_SECS);
+    }
+
+    #[test]
+    fn seal_attempts_are_at_least_one() {
+        let attester = r#""attester":"0x00112233445566778899aabbccddeeff00112233""#;
+        let five: FingerprintConfig = serde_json::from_str(&format!(
+            r#"{{"endpoint":"h:1",{attester},"seal_attempts":5}}"#
+        ))
+        .expect("five attempts");
+        assert_eq!(five.seal_attempts, 5);
+
+        let err = serde_json::from_str::<FingerprintConfig>(&format!(
+            r#"{{"endpoint":"h:1",{attester},"seal_attempts":0}}"#
+        ))
+        .expect_err("zero attempts");
+        assert!(
+            err.to_string().contains("seal_attempts"),
+            "error should name the key: {err}"
+        );
     }
 
     #[test]

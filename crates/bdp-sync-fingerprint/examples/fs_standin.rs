@@ -7,7 +7,11 @@
 //! `attester_sig` over the canonical request bytes, requires it to be one of
 //! the configured addresses, checks the declared `count` and `f_fold` against
 //! its own pool, and certifies the batch with a stand-in BLS committee (one
-//! key, its own tag). `GetSealedBatch` returns the same certificate.
+//! key, its own tag). A seal request proposes an attempt: the identical
+//! request gets the same certificate back, a new `seal_id` over the pool as
+//! it stands is a sibling attempt (a sync re-run from the same cursor), and
+//! the same `seal_id` with other contents is refused. `GetSealedBatch`
+//! returns an attempt's certificate, by `seal_id` or the latest.
 //!
 //! What it is not: a committee. One key signs, nothing is replicated, nothing
 //! survives a restart. A verifier accepts its certificates because the CLI
@@ -18,6 +22,10 @@
 //! FS_STANDIN_LISTEN=0.0.0.0:9443 FS_STANDIN_ATTESTERS=0xabc…,0xdef… \
 //!   cargo run -p bdp-sync-fingerprint --example fs_standin
 //! ```
+//!
+//! `FS_STANDIN_AUTHENTICATE=false` is the service's `attesters {
+//! authenticate = false }`: `attester_sig` is ignored and the declared
+//! attester recorded as is, so a provider without an attester key seals.
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +36,7 @@ use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_response::ItemFingerprint, ComputeBatchFingerprintRequest,
     ComputeBatchFingerprintResponse, DedupStatus, EpochEntry as WireEpochEntry, Fingerprint,
     FingerprintService, FingerprintServiceServer, GetEpochRequest, GetEpochResponse,
-    GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest, SealBatchResponse,
+    GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, SealState,
 };
 use bdp_sync_fingerprint::seal_request_message;
 use bdp_sync_prover::fold::FoldAccumulator;
@@ -41,16 +49,20 @@ use sha3::{Digest, Keccak256};
 use tracing::{info, warn};
 use volo_grpc::{Code, Request, Response, Status};
 
-/// A finalized seal: the answer, and the attester and seal id it was made for.
-type Sealed = (SealBatchResponse, [u8; 20], [u8; 32]);
+/// A proposed seal attempt: the answer, and the attester, seal id, count and
+/// fold it was made for.
+type Sealed = (SealBatchResponse, [u8; 20], [u8; 32], u64, [u8; 32]);
 
 #[derive(Clone)]
 struct StandIn {
     committee: Arc<StandInCommittee>,
     attesters: Arc<HashSet<[u8; 20]>>,
+    /// `false`: seals are accepted without authenticating the attester.
+    authenticate: bool,
     /// The distinct fingerprints each cursor won.
     pool: Arc<Mutex<HashMap<[u8; 32], BTreeSet<[u8; 32]>>>>,
-    sealed: Arc<Mutex<HashMap<[u8; 32], Sealed>>>,
+    /// The attempts proposed per cursor, in order.
+    sealed: Arc<Mutex<HashMap<[u8; 32], Vec<Sealed>>>>,
 }
 
 impl StandIn {
@@ -243,39 +255,50 @@ impl FingerprintService for StandIn {
         let f_fold = fixed::<32>(req.f_fold.as_ref(), "f_fold")?;
         let attester = fixed::<20>(req.attester.as_ref(), "attester")?;
         let id = fixed::<32>(req.seal_id.as_ref(), "seal_id")?;
-        let signature = fixed::<65>(req.attester_sig.as_ref(), "attester_sig")?;
-
-        let message = seal_request_message(&ctx, &id, req.count, &f_fold, req.fs_epoch);
-        let signer = recover_attester(&message, &signature)
-            .ok_or_else(|| attester_rejected("attester_sig does not recover a signer"))?;
-        if signer != attester {
-            return Err(attester_rejected(
-                "attester_sig recovers a different address than the request's attester",
-            ));
+        if self.authenticate {
+            let signature = fixed::<65>(req.attester_sig.as_ref(), "attester_sig")?;
+            let message = seal_request_message(&ctx, &id, req.count, &f_fold, req.fs_epoch);
+            let signer = recover_attester(&message, &signature)
+                .ok_or_else(|| attester_rejected("attester_sig does not recover a signer"))?;
+            if signer != attester {
+                return Err(attester_rejected(
+                    "attester_sig recovers a different address than the request's attester",
+                ));
+            }
+            if !self.attesters.contains(&signer) {
+                return Err(attester_rejected(
+                    "the signing address is not an active attester of this network",
+                ));
+            }
         }
-        if !self.attesters.contains(&signer) {
-            return Err(attester_rejected(
-                "the signing address is not an active attester of this network",
-            ));
-        }
 
-        // Idempotent re-proposal: the same tuple gets the same certificate.
-        if let Some((response, _, sealed_id)) = self
+        // A known attempt: the identical tuple gets the same certificate, the
+        // same id with other contents is a conflict.
+        let attempts = self
             .sealed
             .lock()
             .expect("lock poisoned")
             .get(&ctx)
             .cloned()
+            .unwrap_or_default();
+        if let Some((response, by, _, count, fold)) = attempts
+            .iter()
+            .find(|(_, _, sealed_id, ..)| *sealed_id == id)
         {
-            if sealed_id == id {
+            if *by == attester && *count == req.count && *fold == f_fold {
                 info!(
                     ctx = hex::encode(ctx),
-                    "SealBatch: already sealed, same certificate"
+                    "SealBatch: a known attempt, same certificate"
                 );
-                return Ok(Response::new(response));
+                return Ok(Response::new(response.clone()));
             }
             return Err(dedup_rejected(
-                "this cursor is sealed under another seal_id (equivocation)",
+                "this seal_id was proposed with other contents (seal conflict)",
+            ));
+        }
+        if attempts.first().is_some_and(|(_, by, ..)| *by != attester) {
+            return Err(dedup_rejected(
+                "the cursor's first attempt named another attester (seal conflict)",
             ));
         }
 
@@ -290,7 +313,9 @@ impl FingerprintService for StandIn {
         self.sealed
             .lock()
             .expect("lock poisoned")
-            .insert(ctx, (response.clone(), attester, id));
+            .entry(ctx)
+            .or_default()
+            .push((response.clone(), attester, id, req.count, f_fold));
         info!(
             ctx = hex::encode(ctx),
             attester = format!("0x{}", hex::encode(attester)),
@@ -304,20 +329,27 @@ impl FingerprintService for StandIn {
         &self,
         req: Request<GetSealedBatchRequest>,
     ) -> Result<Response<GetSealedBatchResponse>, Status> {
-        let ctx = fixed::<32>(req.into_inner().loader_context.as_ref(), "loader_context")?;
-        let record = self
+        let req = req.into_inner();
+        let ctx = fixed::<32>(req.loader_context.as_ref(), "loader_context")?;
+        let attempts = self
             .sealed
             .lock()
             .expect("lock poisoned")
             .get(&ctx)
-            .cloned();
-        let Some((record, attester, seal_id)) = record else {
+            .cloned()
+            .unwrap_or_default();
+        let record = if req.seal_id.is_empty() {
+            attempts.last().cloned()
+        } else {
+            let wanted = fixed::<32>(req.seal_id.as_ref(), "seal_id")?;
+            attempts.into_iter().find(|(_, _, id, ..)| *id == wanted)
+        };
+        let Some((record, attester, seal_id, count, fold)) = record else {
             return Ok(Response::new(GetSealedBatchResponse {
                 sealed: false,
                 ..Default::default()
             }));
         };
-        let (count, fold) = self.fold_of(&ctx);
         Ok(Response::new(GetSealedBatchResponse {
             sealed: true,
             count,
@@ -331,6 +363,8 @@ impl FingerprintService for StandIn {
             attester: Bytes::copy_from_slice(&attester),
             seal_id: Bytes::copy_from_slice(&seal_id),
             epoch_entry: record.epoch_entry,
+            // Nothing here settles, so no attempt is ever chosen.
+            state: SealState::SEAL_STATE_PROPOSED,
             _unknown_fields: Default::default(),
         }))
     }
@@ -377,6 +411,12 @@ async fn main() {
 
     let listen = std::env::var("FS_STANDIN_LISTEN").unwrap_or_else(|_| "127.0.0.1:9443".into());
     let attesters = parse_attesters(&std::env::var("FS_STANDIN_ATTESTERS").unwrap_or_default());
+    let authenticate = std::env::var("FS_STANDIN_AUTHENTICATE")
+        .map(|v| {
+            v.parse::<bool>()
+                .expect("FS_STANDIN_AUTHENTICATE is true or false")
+        })
+        .unwrap_or(true);
     let epoch: u32 = std::env::var("FS_STANDIN_EPOCH")
         .ok()
         .map(|e| e.parse().expect("FS_STANDIN_EPOCH is a u32"))
@@ -385,11 +425,14 @@ async fn main() {
     // enclave refuses a seal dated to a day that cannot belong to the batch,
     // and a genesis-relative index is not a date at all.
     let committee = StandInCommittee::random(epoch);
-    if attesters.is_empty() {
+    if !authenticate {
+        warn!("FS_STANDIN_AUTHENTICATE=false: every SealBatch is accepted unauthenticated");
+    } else if attesters.is_empty() {
         warn!("FS_STANDIN_ATTESTERS is empty: every SealBatch will be refused");
     }
     info!(
         listen,
+        authenticate,
         attesters = attesters.len(),
         fs_epoch = committee.epoch,
         worldwide_day = committee.worldwide_day,
@@ -400,6 +443,7 @@ async fn main() {
     let service = StandIn {
         committee: Arc::new(committee),
         attesters: Arc::new(attesters),
+        authenticate,
         pool: Arc::default(),
         sealed: Arc::default(),
     };

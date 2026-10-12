@@ -8,7 +8,7 @@ complete drift check.
 | --- | --- |
 | Upstream repo | `fingerprint-service-next` |
 | Upstream path | `crates/fp-grpc/proto/net/pso/transaction_fingerprinting/` |
-| Vendored revision | `59d8d4978f59a3915d6c2c3a878894c1cfaa34d0` (`v0.16.0-4-g59d8d49`: `GetEpoch`, `EpochEntry` and the entry on both seal answers; `group_key` is the epoch's attestation key `PK_att`) |
+| Vendored revision | `7b7de4ffdce03c9ef8a7f37eb74f589086cfd816` (`v0.18.0-1-g7b7de4f`, unreleased branch `feat/no-freeze-seal-on-request`; re-pin to the release tag: the two-step seal — a seal request proposes an attempt, `GetSealedBatch` reads one back by `seal_id` and reports its `state`) |
 
 ## Files
 
@@ -27,6 +27,15 @@ Every vendored file is pinned by its sha256 in `tests/vendored_idl.rs`, the way
 the service pins its own `proto/`: a resync updates the pins in the same commit,
 so the API change is reviewable as what it is, and an edit made here by hand
 fails the test.
+
+## Where the service is looser than this IDL
+
+`SealBatchRequest.attester_sig` is documented REQUIRED, but a service
+configured with `attesters { authenticate = false }` (upstream `0b4602d`,
+v0.15.0) skips the check: it ignores the field, accepts it empty and records
+the declared `attester` as is. A provider without `fingerprint.attester_key_file`
+relies on that and sends it empty; an authenticating service refuses that
+request with `PERMISSION_DENIED`.
 
 ## Why vendored
 

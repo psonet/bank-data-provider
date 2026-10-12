@@ -901,12 +901,7 @@ mod tests {
         let claimed = tally_claimed(826, [claim([0x11; 32], 42, 5), claim([0x22; 32], 8, 7)]);
         let attempts = source.seals_for(&claimed, 2).await;
         assert_eq!(attempts.len(), 1);
-        let input = attempts[0]
-            .result
-            .as_ref()
-            .expect("sealed")
-            .as_ref()
-            .expect("served");
+        let input = attempts[0].result.as_ref().expect("sealed");
 
         let manifest = bdp_sync_prover::RuntimeManifest {
             provider: "teller".into(),

@@ -72,7 +72,7 @@ beneficiary follows from the attester.
 ```protobuf
 message BatchSeal {
   reserved 1, 3, 4;                              // deployment_id, handle_signature, submission_private_key
-  bytes seal_id = 2;                             // this batch (enclave-derived; stable across retries)
+  bytes seal_id = 2;                             // this attempt at the batch (enclave-derived; new per sync)
   Money certified_total = 5;                     // the sum of the claimed records, in the settlement currency
   uint64 worldwide_day = 6;                      // the settlement day the enclave certified
   bytes settle_sig = 7;                          // Ed25519 under SyncCommitment.enclave_public_key, tag 0x12
@@ -82,6 +82,7 @@ message BatchSeal {
   string handle_dst = 11;                        // the RFC 9380 tag that key was used with
   uint64 count = 12;                             // the distinct fingerprints the batch claimed
   bytes f_fold = 13;                             // their fold under the context (32 bytes)
+  uint32 pool_epoch = 16;                        // the claim pool sealed (TransactionChange.claim_pool_epoch)
 }
 ```
 
@@ -308,7 +309,7 @@ reserved.
   not below 10^18, or a total that does not fit a `u64`, marks the batch
   unsealable (`invalid_amount`) rather than wrapping. Each claimed batch's
   outcome is counted in `prover_seals_total{outcome}` (`sealed`,
-  `not_served`, `invalid_amount`, `handle_invalid`,
+  `unavailable`, `invalid_amount`, `handle_invalid`,
   `epoch_entry_invalid`, `committee_error`).
 - The tally is per `(ctx, fs_epoch)`: the records claimed under one
   context in one sync, split by the claim pool the service recorded each
@@ -371,6 +372,58 @@ reserved.
   produce, the standalone verifier accepts `settle_sig` over the v3
   fields, a certificate over another count or fold seals nothing, and the
   handle point is pinned against the fingerprint service's vector.
+
+### Stage 2d — Attempts, retries and the pool on the wire — *implemented*
+
+The fingerprint service's two-step seal reached the BDP: a `SealBatch`
+**proposes an attempt** and no longer freezes the claim pool; the pool
+freezes only when settlement confirms one attempt. That changes what a
+retry is, and the BDP follows it.
+
+- **`seal_id` names an attempt, not the batch.** Its derivation is
+  unchanged — `SHA-256("bdp-seal-id-v2" ‖ ctx ‖ u64le(sequence) ‖
+  u32le(pool_epoch))` — but the stated property was wrong: the commitment
+  sequence advances when the commitment is emitted, before anything is
+  sealed (RFC-0012), so a sync re-run from the same cursor keeps the
+  context and derives a new id. The service accepts that new attempt
+  while the batch is only proposed, over the pool as it stands, and keeps
+  it beside the earlier ones; the same id with other contents is a
+  conflict. Within one sync the id is fixed.
+- **The seal is retried inside the sync.** `FingerprintSealer` makes up to
+  `fingerprint.seal_attempts` proposals per pool (default 3), each the
+  identical request, answered idempotently, with a growing pause between
+  them. A timeout costs a recovery read of the attempt by its `seal_id`
+  (`GetSealedBatchRequest.seal_id`) before the next proposal; an empty
+  `handle_sig` is retried, since re-sending runs the committee's round
+  again. A refusal ends the pool at once.
+- **A retryable failure fails the sync.** A pool still unsealed when the
+  budget is spent is `SealError::Unavailable`, and the prover fails the
+  sync with `UNAVAILABLE` instead of delivering the pool without a seal.
+  A pool missing from `seals` is therefore final for that delivery, and a
+  consumer skips its records. The re-run seals every pool again as a new
+  attempt, the ones the failed run sealed included, unless a pool now
+  holds claims the re-run does not make (a record the bank dropped
+  between the runs), which the service refuses.
+- **The pool is on the wire.** `TransactionChange.claim_pool_epoch` (12)
+  carries each fingerprinted record's pool and `BatchSeal.pool_epoch` (16)
+  the pool a seal certifies, so a consumer groups records by pool and
+  finds each group's seal without inferring it from dates; `fs_epoch`
+  stays the signing epoch. Neither is inside `settle_sig`: `seal_id`
+  derives from the pool, and the handle certifies the pool's `count` and
+  `f_fold`.
+- **Every claimed pool is proposed.** A provider without
+  `fingerprint.attester_key_file` proposes its seals unsigned (an empty
+  `attester_sig`) instead of none: a fingerprint service configured not
+  to authenticate attesters (`attesters { authenticate = false }`) seals
+  them under the declared attester, and any other refuses them as an
+  attester rejection, final for the pool. `NotServedYet` and the
+  `not_served` outcome are gone.
+- **Milestone**: against a stand-in service that keeps attempts, a
+  briefly unavailable service and a certificate a first round missed seal
+  within the sync, a committee that never certifies fails it with
+  `UNAVAILABLE` after the whole budget, a re-run from the same cursor seals
+  as a sibling attempt, and a re-run that claims fewer records leaves the
+  pool unsealed.
 
 ### Stage 3 — Documents — *implemented*
 

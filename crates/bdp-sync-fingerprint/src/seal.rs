@@ -21,6 +21,12 @@
 //! count and the fold — are inside the signature, and a request altered in
 //! flight authenticates as nobody.
 //!
+//! A deployment without the key (`fingerprint.attester_key_file` unset)
+//! proposes the same request **unsigned**, with an empty `attester_sig`. A
+//! service configured not to authenticate attesters (`attesters {
+//! authenticate = false }`) accepts it and records the declared attester as
+//! is; any other refuses it, and the pool ends without a seal.
+//!
 //! # What comes back, and what is done with it
 //!
 //! The committee's certificate: the signing epoch it certified under, the day
@@ -35,33 +41,46 @@
 //! and the sync completes without one —
 //! and the recovery read may return one for the same batch later.
 //!
-//! # The call is bounded
+//! # The call is bounded, and retried inside it
 //!
-//! [`CommitteeSealer`] requires it: the seal happens inside the sync's
-//! RFC-0012 lease, so a call that does not return holds the account's lease
-//! until it expires and no other instance can sync that account meanwhile.
-//! The budget here is the client's deadline plus **one** recovery read.
+//! The sync request waits on the seal, so [`FingerprintSealer`] bounds it:
+//! up to `fingerprint.seal_attempts` proposals per pool, each under the
+//! client's deadline plus **one** recovery read, with a growing pause
+//! between them. It spends that budget only on failures a retry can fix,
+//! and every proposal re-sends the **identical** request — within one sync
+//! the `seal_id` is fixed — which the service answers idempotently, with
+//! the attempt's original record and certificate:
 //!
-//! That read is what a timeout costs rather than a re-proposal. A `SealBatch`
-//! that timed out may well have sealed — the answer was lost, not the seal —
-//! and the certificate is recoverable from finalized state
-//! (`GetSealedBatch`), byte-identical, because the committee re-signs a
-//! message rebuilt from the record's own facts and threshold BLS is
-//! deterministic.
+//! - **The answer was lost** (a timeout). The seal may well have been made,
+//!   so the recovery read (`GetSealedBatch`, naming the attempt by its
+//!   `seal_id`) settles it from finalized state; a certificate found there
+//!   is the one the lost answer carried. Nothing found, or a read that
+//!   fails, means proposing again.
+//! - **The service failed transiently**: unreachable, or a status it
+//!   reports as retryable.
+//! - **The attempt is recorded but not certified** (an empty `handle_sig`):
+//!   the committee's round or its apply did not complete, and re-sending
+//!   the proposal runs the round again.
 //!
-//! Proposing again is not a second attempt at the same thing: the id is the
-//! *batch's*, derived from the context and the commitment sequence, and both
-//! are stable until the batch commits. So an honest re-run of a failed sync
-//! sends the identical `(ctx, seal_id, count, f_fold)` tuple, which the
-//! service answers idempotently; a re-proposal whose tuple differs over a
-//! cursor already sealed is equivocation, refused, and that batch completes
-//! uncertified.
+//! A refusal ends the pool at once: the service refused the batch on its
+//! merits or did not accept the attester, and no retry changes that. A pool
+//! still unsealed when the budget is spent is [`SealError::Unavailable`],
+//! which fails the sync so the consumer runs it again.
+//!
+//! That re-run is a new **attempt**: the commitment sequence advanced when
+//! the commitment was emitted, so the same cursor derives the same context
+//! and a new `seal_id`. The service accepts a new attempt over the batch's
+//! claim pool while the batch is only proposed — a seal request no longer
+//! freezes the pool; settlement does — so a re-run seals every pool again,
+//! the ones the failed run sealed included, as long as the pool still holds
+//! exactly the records the re-run claims.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use tracing::debug;
+use tracing::{debug, warn};
 
 use bdp_fingerprint::{FingerprintClient, FingerprintError, SealAnswer, SealProposal};
 use bdp_sync_prover::seal::{CommitteeHandle, CommitteeSealer, SealError, SealRequest};
@@ -102,18 +121,32 @@ pub fn seal_request_message(
     out
 }
 
+/// The pause before the second proposal of a pool; each later one doubles it.
+const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(500);
+
 /// The production [`CommitteeSealer`]: signs a proposal with the
-/// organisation's attester key and sends it to the fingerprint service.
+/// organisation's attester key, when the deployment holds one, and sends it
+/// to the fingerprint service, retrying within its budget (see the module
+/// docs).
 ///
-/// Installed in place of `NotServedYet` when the deployment holds an attester
-/// key (`fingerprint.attester_key_file`). It shares the client the
-/// fingerprinting stage claims with, so a seal goes to the same service, over
-/// the same connection settings and under the same deadline as the claims it
-/// seals.
+/// Every provider installs one. It shares the client the fingerprinting
+/// stage claims with, so a seal goes to the same service, over the same
+/// connection settings and under the same deadline as the claims it seals.
 pub struct FingerprintSealer {
     client: Arc<FingerprintClient>,
-    key: AttesterKey,
+    /// `None`: proposals go unsigned.
+    key: Option<AttesterKey>,
     attester: [u8; 20],
+    attempts: u32,
+    first_pause: Duration,
+}
+
+/// What one proposal came to, short of a certificate.
+enum Miss {
+    /// A later proposal of the identical request can still succeed.
+    Retry(String),
+    /// No proposal can: the pool ends without a seal.
+    Final(SealError),
 }
 
 impl std::fmt::Debug for FingerprintSealer {
@@ -121,28 +154,51 @@ impl std::fmt::Debug for FingerprintSealer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FingerprintSealer")
             .field("attester", &hex::encode(self.attester))
+            .field("signs", &self.signs())
             .finish_non_exhaustive()
     }
 }
 
 impl FingerprintSealer {
-    /// A sealer proposing as `attester`, signing with `key`.
+    /// A sealer proposing as `attester`, signing with `key` or unsigned
+    /// without one, up to `attempts` proposals per pool
+    /// (`fingerprint.seal_attempts`; at least one is always made).
     ///
     /// `attester` must be `key`'s own address — it is the identity the request
     /// declares, and the service recovers the signer and compares — which the
     /// binary establishes at startup by refusing to start otherwise. A
     /// proposal for any other attester is refused here rather than sent.
-    pub fn new(client: Arc<FingerprintClient>, key: AttesterKey, attester: [u8; 20]) -> Self {
+    pub fn new(
+        client: Arc<FingerprintClient>,
+        key: Option<AttesterKey>,
+        attester: [u8; 20],
+        attempts: u32,
+    ) -> Self {
         Self {
             client,
             key,
             attester,
+            attempts: attempts.max(1),
+            first_pause: FIRST_RETRY_PAUSE,
         }
+    }
+
+    /// The same sealer pausing `first_pause` before its second proposal,
+    /// doubling from there; tests set it to zero.
+    #[must_use]
+    pub fn with_first_pause(mut self, first_pause: Duration) -> Self {
+        self.first_pause = first_pause;
+        self
     }
 
     /// The attester this sealer proposes as.
     pub fn attester(&self) -> [u8; 20] {
         self.attester
+    }
+
+    /// Whether this sealer signs its proposals.
+    pub fn signs(&self) -> bool {
+        self.key.is_some()
     }
 
     /// The certificate an answer carries, or `None` when it carries none.
@@ -172,29 +228,56 @@ impl FingerprintSealer {
         })
     }
 
-    /// One `GetSealedBatch`, the whole of what a timed-out proposal costs.
-    async fn recover(&self, request: &SealRequest) -> Result<Option<CommitteeHandle>, SealError> {
+    /// One `GetSealedBatch` for this attempt, the whole of what a timed-out
+    /// proposal costs before the next one.
+    async fn recover(&self, request: &SealRequest) -> Result<CommitteeHandle, Miss> {
         match self
             .client
-            .get_sealed_batch(&request.ctx, request.fs_epoch)
+            .get_sealed_batch(&request.ctx, request.fs_epoch, &request.seal_id)
             .await
         {
-            // Sealed and certified: the same certificate the lost answer
-            // carried, re-signed deterministically over the same message.
-            Ok(Some(answer)) => Self::handle_of(request, answer).map(Some).ok_or_else(|| {
-                SealError::Committee(
-                    "timed out; the batch is sealed but carries no certificate".into(),
-                )
+            // Recorded and certified: the certificate the lost answer carried,
+            // stored on the attempt's record.
+            Ok(Some(answer)) => Self::handle_of(request, answer).ok_or_else(|| {
+                Miss::Retry("timed out; the attempt is recorded but not certified yet".into())
             }),
-            // Not sealed: the proposal did not land, and it is not this
-            // sealer's business to decide when to try again — the next sync of
-            // this account re-derives the same context and proposes afresh.
-            Ok(None) => Err(SealError::Committee(
-                "timed out; the batch is not sealed".into(),
+            // The proposal did not land; proposing it again is the retry.
+            Ok(None) => Err(Miss::Retry(
+                "timed out; the attempt was not recorded".into(),
             )),
-            Err(e) => Err(SealError::Committee(format!(
+            // Whether the proposal landed is unknown; the next proposal is
+            // answered idempotently either way.
+            Err(e) => Err(Miss::Retry(format!(
                 "timed out; the recovery read failed: {e}"
             ))),
+        }
+    }
+
+    /// One proposal of `proposal`, and the recovery read if it timed out.
+    async fn propose(
+        &self,
+        request: &SealRequest,
+        proposal: &SealProposal,
+    ) -> Result<CommitteeHandle, Miss> {
+        match self.client.seal_batch(proposal).await {
+            Ok(answer) => Self::handle_of(request, answer)
+                .ok_or_else(|| Miss::Retry("the attempt is recorded but not certified yet".into())),
+            // The answer was lost, which does not mean the seal was: one read
+            // of finalized state settles it.
+            Err(FingerprintError::Timeout { .. }) => self.recover(request).await,
+            Err(e @ FingerprintError::AttesterRejected { .. }) => {
+                let hint = if self.signs() {
+                    ""
+                } else {
+                    " (the proposal was unsigned: no fingerprint.attester_key_file, \
+                     which only a service that does not authenticate attesters accepts)"
+                };
+                Err(Miss::Final(SealError::Committee(format!(
+                    "attester rejected: {e}{hint}"
+                ))))
+            }
+            Err(e) if e.is_retryable() => Err(Miss::Retry(e.to_string())),
+            Err(e) => Err(Miss::Final(SealError::Committee(e.to_string()))),
         }
     }
 }
@@ -203,7 +286,7 @@ impl CommitteeSealer for FingerprintSealer {
     fn seal<'a>(
         &'a self,
         request: &'a SealRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>> {
         Box::pin(async move {
             if request.attester != self.attester {
                 return Err(SealError::Committee(
@@ -218,32 +301,55 @@ impl CommitteeSealer for FingerprintSealer {
                 count: request.count,
                 f_fold: request.f_fold,
                 attester: self.attester,
-                attester_sig: self.key.sign_message(&seal_request_message(
-                    &request.ctx,
-                    &request.seal_id,
-                    request.count,
-                    &request.f_fold,
-                    request.fs_epoch,
-                )),
+                attester_sig: self.key.as_ref().map(|key| {
+                    key.sign_message(&seal_request_message(
+                        &request.ctx,
+                        &request.seal_id,
+                        request.count,
+                        &request.f_fold,
+                        request.fs_epoch,
+                    ))
+                }),
             };
 
             debug!(
                 ctx = %hex::encode(request.ctx),
                 count = request.count,
+                signed = self.signs(),
                 "proposing a batch seal",
             );
 
-            match self.client.seal_batch(&proposal).await {
-                Ok(answer) => Ok(Self::handle_of(request, answer)),
-                // The answer was lost, which does not mean the seal was: one
-                // read of finalized state settles it, and it is the only
-                // retry this call is allowed.
-                Err(FingerprintError::Timeout { .. }) => self.recover(request).await,
-                Err(e @ FingerprintError::AttesterRejected { .. }) => {
-                    Err(SealError::Committee(format!("attester rejected: {e}")))
+            let mut pause = self.first_pause;
+            let mut last = String::new();
+            for attempt in 1..=self.attempts {
+                if attempt > 1 {
+                    tokio::time::sleep(pause).await;
+                    pause = pause.saturating_mul(2);
                 }
-                Err(e) => Err(SealError::Committee(e.to_string())),
+                match self.propose(request, &proposal).await {
+                    Ok(handle) => return Ok(handle),
+                    Err(Miss::Final(e)) => return Err(e),
+                    Err(Miss::Retry(why)) => {
+                        // The last miss is reported once, by the prover, as
+                        // the pool's outcome.
+                        if attempt < self.attempts {
+                            warn!(
+                                ctx = %hex::encode(&request.ctx[..8]),
+                                pool_epoch = request.fs_epoch,
+                                attempt,
+                                of = self.attempts,
+                                reason = %why,
+                                "batch seal not obtained, proposing again",
+                            );
+                        }
+                        last = why;
+                    }
+                }
             }
+            Err(SealError::Unavailable(format!(
+                "no certificate after {} proposals: {last}",
+                self.attempts
+            )))
         })
     }
 }
@@ -463,8 +569,9 @@ mod tests {
             )
             .expect("plaintext needs no TLS setup"),
         );
-        let sealer = FingerprintSealer::new(client, key, attester);
+        let sealer = FingerprintSealer::new(client, Some(key), attester, 3);
         assert_eq!(sealer.attester(), attester);
+        assert!(sealer.signs());
 
         let request = SealRequest {
             attester: [0xB0; 20],
@@ -492,7 +599,10 @@ mod tests {
             )
             .expect("plaintext needs no TLS setup"),
         );
-        let shown = format!("{:?}", FingerprintSealer::new(client, key, attester));
+        let shown = format!(
+            "{:?}",
+            FingerprintSealer::new(client, Some(key), attester, 3)
+        );
         assert!(shown.contains(&hex::encode(attester)));
         assert!(!shown.contains("11111111"), "the seed is not printable");
     }
