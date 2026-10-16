@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v5.1.3 - 2026-10-16
+#### Bug Fixes
+- (**release**) pin the reference OVMF to 2024.02-2ubuntu0.10 - (76c0d4b) - Qooqoot
+- (**snp**) cache the VCEK chain between process starts - (4701829) - Ivan Drygin
+
+- - -
+
 ## v5.1.2 - 2026-10-05
 #### Bug Fixes
 - (**grpc**) send error details as a google.rpc.Status - (f61f8a0) - Eduard Ruzsa
