@@ -16,6 +16,7 @@
 //! than weakening the identity.
 
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -52,6 +53,12 @@ pub struct KdsConfig {
     /// 5xx), with exponential backoff and jitter (AR-4). The KDS rate-limits.
     #[serde(default = "default_retries")]
     pub retries: u32,
+    /// Where a verified chain is kept between process starts, so a restart
+    /// loop does not ask the KDS for the same immutable material every few
+    /// seconds; it throttles. Unset: the directory of `identity_cache_path`;
+    /// with neither, no cache.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
     /// Allow a plain-`http://` `base_url`. The chain is verified to AMD's
     /// roots afterwards whatever the transport, but a cleartext mirror is
     /// still an on-path tampering surface; tests and lab proxies only.
@@ -87,6 +94,7 @@ impl Default for KdsConfig {
             product: default_product(),
             timeout_secs: default_timeout_secs(),
             retries: default_retries(),
+            cache_dir: None,
             allow_insecure_base_url: false,
         }
     }
@@ -416,11 +424,34 @@ impl KdsClient {
         }
     }
 
-    /// Fetch `[VCEK, ASK, ARK]` (DER) for `report`.
-    pub fn fetch_chain(&self, report_bytes: &[u8]) -> Result<Vec<Vec<u8>>, SnpError> {
+    /// `[VCEK, ASK, ARK]` (DER) for `report`, from the files if they hold it
+    /// and from the KDS otherwise.
+    pub fn fetch_chain(&self, report_bytes: &[u8]) -> Result<FetchedChain, SnpError> {
         let report = SnpReport::from_bytes(report_bytes)
             .map_err(|e| SnpError::MalformedReport(e.to_string()))?;
         let request = KdsRequest::from_report(&report, &self.config.product)?;
+        let cached = self.cache_paths(&request);
+        if let Some((vcek_path, chain_path)) = &cached {
+            match read_cached(vcek_path, chain_path) {
+                Ok(Some((vcek, bundle))) => match assemble_chain(&vcek, &bundle) {
+                    Ok(chain) => {
+                        info!(
+                            path = %vcek_path.display(),
+                            "VCEK chain read from the local cache; the KDS was not asked"
+                        );
+                        return Ok(FetchedChain {
+                            chain,
+                            pending: None,
+                        });
+                    }
+                    // A damaged entry must not stop the boot for ever.
+                    Err(e) => warn!(error = %e, "cached VCEK chain is unusable; fetching it again"),
+                },
+                Ok(None) => {}
+                Err(e) => warn!(error = %e, "could not read the cached VCEK chain"),
+            }
+        }
+
         info!(
             product = %request.product,
             chip_id = %hex::encode(request.chip_id),
@@ -439,16 +470,139 @@ impl KdsClient {
                 self.get_with_retries(client, &chain_url)?,
             ))
         })?;
-        let vcek = normalise_der(&vcek)?;
-        let bundle = split_pem_bundle(&bundle)?;
-        let [ask, ark] = <[Vec<u8>; 2]>::try_from(bundle).map_err(|b| {
-            SnpError::Kds(format!(
-                "cert_chain bundle holds {} certificates, expected ASK and ARK",
-                b.len()
-            ))
-        })?;
-        Ok(vec![vcek, ask, ark])
+        let chain = assemble_chain(&vcek, &bundle)?;
+        Ok(FetchedChain {
+            chain,
+            pending: cached.map(|(vcek_path, chain_path)| PendingCache {
+                vcek_path,
+                chain_path,
+                vcek,
+                bundle,
+            }),
+        })
     }
+
+    /// Where this chip and TCB keep their copy, if a cache is configured.
+    fn cache_paths(&self, request: &KdsRequest) -> Option<(PathBuf, PathBuf)> {
+        let dir = PathBuf::from(self.config.cache_dir.as_ref()?);
+        let key = format!(
+            "{}-{}-bl{}-tee{}-snp{}-uc{}",
+            request.product,
+            hex::encode(request.chip_id),
+            request.bootloader,
+            request.tee,
+            request.snp,
+            request.microcode
+        );
+        Some((
+            dir.join(format!("kds-{key}.vcek")),
+            dir.join(format!("kds-{key}.chain")),
+        ))
+    }
+}
+
+/// A chain, and what to keep once the caller has verified it. The files are
+/// written only then: a mirror that answered wrongly once would otherwise hold
+/// that answer for every later start, where before this a new start healed it.
+#[derive(Debug)]
+pub struct FetchedChain {
+    pub chain: Vec<Vec<u8>>,
+    pending: Option<PendingCache>,
+}
+
+#[derive(Debug)]
+struct PendingCache {
+    vcek_path: PathBuf,
+    chain_path: PathBuf,
+    vcek: Vec<u8>,
+    bundle: Vec<u8>,
+}
+
+impl FetchedChain {
+    /// A chain the host provisioned: there is nothing to keep.
+    fn host_provisioned(chain: Vec<Vec<u8>>) -> Self {
+        Self {
+            chain,
+            pending: None,
+        }
+    }
+
+    /// Keep what the KDS answered, now that it has verified for this host.
+    pub fn keep(&self) {
+        let Some(p) = &self.pending else { return };
+        match write_cached(&p.vcek_path, &p.chain_path, &p.vcek, &p.bundle) {
+            Ok(()) => info!(path = %p.vcek_path.display(), "VCEK chain cached"),
+            Err(e) => warn!(error = %e, "could not cache the VCEK chain"),
+        }
+    }
+}
+
+/// Parse and shape what the KDS answers, from the network or from the cache.
+fn assemble_chain(vcek: &[u8], bundle: &[u8]) -> Result<Vec<Vec<u8>>, SnpError> {
+    let vcek = normalise_der(vcek)?;
+    let bundle = split_pem_bundle(bundle)?;
+    let [ask, ark] = <[Vec<u8>; 2]>::try_from(bundle).map_err(|b| {
+        SnpError::Kds(format!(
+            "cert_chain bundle holds {} certificates, expected ASK and ARK",
+            b.len()
+        ))
+    })?;
+    Ok(vec![vcek, ask, ark])
+}
+
+/// `Ok(None)` when no entry exists yet, which is the first boot on a host.
+fn read_cached(
+    vcek_path: &Path,
+    chain_path: &Path,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, SnpError> {
+    let read = |p: &Path| -> Result<Option<Vec<u8>>, SnpError> {
+        match std::fs::read(p) {
+            Ok(b) if b.is_empty() || b.len() > MAX_KDS_BODY => Err(SnpError::Kds(format!(
+                "cached {}: {} bytes is not a certificate",
+                p.display(),
+                b.len()
+            ))),
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(SnpError::Kds(format!("read {}: {e}", p.display()))),
+        }
+    };
+    match (read(vcek_path)?, read(chain_path)?) {
+        (Some(v), Some(c)) => Ok(Some((v, c))),
+        _ => Ok(None),
+    }
+}
+
+/// Write both files, owner-only, through a temporary name so a reader never
+/// sees half of one.
+fn write_cached(
+    vcek_path: &Path,
+    chain_path: &Path,
+    vcek: &[u8],
+    bundle: &[u8],
+) -> Result<(), SnpError> {
+    for (path, bytes) in [(vcek_path, vcek), (chain_path, bundle)] {
+        // One temp name per file: two instances sharing a directory must not
+        // leave a VCEK where the bundle belongs.
+        let tmp = path.with_extension(format!(
+            "{}.tmp",
+            path.extension().unwrap_or_default().to_string_lossy()
+        ));
+        let write = || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options.open(&tmp)?.write_all(bytes)?;
+            std::fs::rename(&tmp, path)
+        };
+        write().map_err(|e| SnpError::Kds(format!("write {}: {e}", path.display())))?;
+    }
+    Ok(())
 }
 
 /// Why one request failed, and whether another may help.
@@ -501,8 +655,11 @@ impl<S> KdsReportSource<S> {
 impl<S: ReportSource> ReportSource for KdsReportSource<S> {
     fn identity_report(&self, report_data: [u8; 64]) -> Result<RawSnpReport, SnpError> {
         let mut raw = self.inner.identity_report(report_data)?;
-        let (chain, origin) = if raw.cert_chain.len() == CERT_CHAIN_LEN {
-            (std::mem::take(&mut raw.cert_chain), "host-provisioned")
+        let (fetched, origin) = if raw.cert_chain.len() == CERT_CHAIN_LEN {
+            (
+                FetchedChain::host_provisioned(std::mem::take(&mut raw.cert_chain)),
+                "host-provisioned",
+            )
         } else {
             if !self.client.config.enabled {
                 return Err(SnpError::IncompleteChain(format!(
@@ -520,12 +677,16 @@ impl<S: ReportSource> ReportSource for KdsReportSource<S> {
         // both host-controlled — run the same check a consumer runs: chain
         // to the trusted roots, report signed by the VCEK, before it is
         // ever presented.
-        bdp_sync_validator::verify_snp_report(&raw.report, &chain, &self.roots).map_err(|e| {
-            SnpError::UnverifiedChain(format!(
-                "the {origin} chain does not verify for this report: {e}"
-            ))
-        })?;
-        raw.cert_chain = chain;
+        bdp_sync_validator::verify_snp_report(&raw.report, &fetched.chain, &self.roots).map_err(
+            |e| {
+                SnpError::UnverifiedChain(format!(
+                    "the {origin} chain does not verify for this report: {e}"
+                ))
+            },
+        )?;
+        // Only here: the files then hold a chain that verified on this host.
+        fetched.keep();
+        raw.cert_chain = fetched.chain;
         Ok(raw)
     }
 }
@@ -672,8 +833,88 @@ mod tests {
             product: product.to_string(),
             timeout_secs: 5,
             retries: 2,
+            cache_dir: None,
             allow_insecure_base_url: true,
         }
+    }
+
+    /// The chain is immutable for one chip at one TCB, so a second start must
+    /// read the files and leave the KDS alone.
+    #[test]
+    fn test_a_kept_chain_is_used_and_the_kds_is_not_asked_again() {
+        let dir = std::env::temp_dir().join(format!("bdp-kds-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("cache dir");
+
+        let base = serve_kds(VCEK_DER.to_vec(), milan_bundle_pem());
+        let mut first_cfg = config(&base, "Milan");
+        first_cfg.cache_dir = Some(dir.to_string_lossy().into_owned());
+        let first = KdsClient::new(first_cfg)
+            .fetch_chain(&milan_report())
+            .expect("the first start fetches");
+        assert_eq!(first.chain.len(), CERT_CHAIN_LEN);
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "nothing is kept until the caller has verified the chain"
+        );
+        first.keep();
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            2,
+            "the VCEK and the bundle are both kept"
+        );
+
+        // Nothing listens on this port, so only the cache can answer.
+        let mut offline = config("http://127.0.0.1:1", "Milan");
+        offline.cache_dir = Some(dir.to_string_lossy().into_owned());
+        offline.retries = 0;
+        let second = KdsClient::new(offline)
+            .fetch_chain(&milan_report())
+            .expect("the second start reads the cache");
+        assert_eq!(
+            second.chain, first.chain,
+            "the kept chain is the fetched chain"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that no longer parses must not lock a host out of its chain:
+    /// the start says so and asks the KDS again.
+    #[test]
+    fn test_a_damaged_entry_is_replaced_rather_than_obeyed() {
+        let dir = std::env::temp_dir().join(format!("bdp-kds-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("cache dir");
+
+        let base = serve_kds(VCEK_DER.to_vec(), milan_bundle_pem());
+        let mut cfg = config(&base, "Milan");
+        cfg.cache_dir = Some(dir.to_string_lossy().into_owned());
+        let client = KdsClient::new(cfg);
+        client
+            .fetch_chain(&milan_report())
+            .expect("the first start fetches")
+            .keep();
+
+        let vcek_file = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "vcek"))
+            .expect("the VCEK was kept");
+        std::fs::write(&vcek_file, b"not a certificate").expect("damage it");
+
+        let again = client
+            .fetch_chain(&milan_report())
+            .expect("a damaged entry falls through to the KDS");
+        assert_eq!(again.chain.len(), CERT_CHAIN_LEN);
+        again.keep();
+        assert_eq!(
+            std::fs::read(&vcek_file).expect("read back"),
+            VCEK_DER.to_vec(),
+            "the damaged file is replaced by what the KDS answered"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A stand-in that fails `failures` times with 503, then serves.

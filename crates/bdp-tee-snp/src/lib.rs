@@ -308,6 +308,24 @@ impl SnpConfig {
             .collect()
     }
 
+    /// `tee.snp.kds`, with `cache_dir` defaulted to the directory that holds
+    /// the identity cache. A restart inside a living pod then reads the chain
+    /// from a file instead of asking the KDS, which is the case the KDS
+    /// throttles.
+    pub fn kds_with_cache_dir(&self) -> kds::KdsConfig {
+        let mut kds = self.kds.clone();
+        if kds.cache_dir.is_none() {
+            kds.cache_dir = self
+                .identity_cache_path
+                .as_ref()
+                .and_then(|p| std::path::Path::new(p).parent())
+                // A bare file name has no directory to keep the chain in.
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.to_string_lossy().into_owned());
+        }
+        kds
+    }
+
     /// The identity cache this configuration names, if any.
     pub fn identity_cache(&self) -> Option<IdentityCache> {
         self.identity_cache_path.as_ref().map(|p| {
@@ -686,7 +704,7 @@ impl SnpEnclave {
         let cluster = config.cluster()?;
         let roots = bdp_ra_tls::SnpRoots::amd().map_err(|e| SnpError::Peer(e.to_string()))?;
         boot_cluster(
-            kds::KdsReportSource::new(DeviceReportSource, config.kds.clone()),
+            kds::KdsReportSource::new(DeviceReportSource, config.kds_with_cache_dir()),
             &seal::DeviceSealer,
             config.identity_cache().as_ref(),
             manifest,
@@ -979,6 +997,28 @@ mod tests {
         };
         let cache = cfg.identity_cache().expect("cache");
         assert_eq!(cache.path(), std::path::Path::new("/tmp/x.seal"));
+        // The chain is kept beside the identity, so a restart inside a pod
+        // does not ask the KDS again.
+        assert_eq!(cfg.kds_with_cache_dir().cache_dir.as_deref(), Some("/tmp"));
+        let explicit = SnpConfig {
+            kds: kds::KdsConfig {
+                cache_dir: Some("/var/cache/bdp".into()),
+                ..kds::KdsConfig::default()
+            },
+            ..cfg.clone()
+        };
+        assert_eq!(
+            explicit.kds_with_cache_dir().cache_dir.as_deref(),
+            Some("/var/cache/bdp"),
+            "an explicit setting wins over the identity cache's directory"
+        );
+        assert!(
+            SnpConfig::default()
+                .kds_with_cache_dir()
+                .cache_dir
+                .is_none(),
+            "with neither set there is no cache"
+        );
         assert_eq!(
             cfg.peer_measurement_bytes().expect("hex"),
             vec![vec![0x8c; 48], vec![0xa0; 48]]
