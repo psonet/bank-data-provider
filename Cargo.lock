@@ -489,22 +489,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alloy-signer-local"
-version = "2.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58c81472fb0b73cbb18106e323e33e3f249f56318a330a8e0f6aa6e913e3519a"
-dependencies = [
- "alloy-consensus",
- "alloy-network",
- "alloy-primitives",
- "alloy-signer",
- "async-trait",
- "k256",
- "rand 0.8.5",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "alloy-sol-macro"
 version = "1.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2522,14 +2506,18 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 name = "cli"
 version = "0.1.0"
 dependencies = [
+ "alloy-consensus",
  "alloy-network",
  "alloy-primitives",
  "alloy-provider",
  "alloy-rpc-types-eth",
- "alloy-signer-local",
+ "alloy-signer",
  "alloy-sol-types",
  "ark-bls12-381",
  "ark-ff 0.5.0",
+ "async-trait",
+ "base64 0.22.1",
+ "bdp-attester-signer",
  "bdp-fingerprint",
  "bdp-grpc",
  "bdp-misc",
@@ -2541,6 +2529,7 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hex",
+ "k256",
  "pilota",
  "pso-chain-abi",
  "rand_core 0.6.4",
