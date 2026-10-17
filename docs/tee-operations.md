@@ -703,6 +703,42 @@ registration is only ever signed from a verified attestation document
 L2 lists an Ed25519 *consensus* key next to each attester. That key is the
 attester node's own L2 identity; the BDP never holds or uses it.
 
+#### Or: keep the key in a remote signer
+
+The attester key can instead live in a
+[Pop Signer](https://github.com/celestiaorg/popsigner), so that no seed file
+exists on any host: the BDP (`fingerprint.attester_signer`, section 9.1) and
+this CLI (`--signer-url`) send each digest to the signer and get the
+signature back. Nothing downstream can tell: the signature is the same bytes
+a seed file would produce, so registrations, L2 transactions and seal
+proposals are unchanged.
+
+1. Generate a **secp256k1** key inside the signer. Its Ethereum address is
+   the SRA's attester address: register it in the `AttestersRegistry` and
+   set it as `fingerprint.attester`, as you would the address `keygen`
+   prints.
+2. Issue an API key **bound to that one key**, with the `keys:read` and
+   `keys:sign` scopes. It is the only credential the BDP and the CLI hold.
+   Leaking it lets someone sign as the attester until you revoke it, but
+   revoking and reissuing it changes nothing else: the attester key stays
+   where it was, under the same address. Give the BDP and the operators
+   separate API keys, so that either can be revoked alone.
+3. Provide it through the environment as `POPSIGNER_API_KEY`, to the
+   provider (`api_key = ${?POPSIGNER_API_KEY}`) and to the CLI. It is never
+   a config value written to a file or a command-line flag.
+
+The signer must sign the 32-byte digest it is given **as is** (`prehashed`).
+A control plane that hashes it again produces signatures over a different
+digest. The BDP and the CLI recover the signer from every signature, so this
+fails at once with `the signature does not recover the attester …` instead
+of being sent anywhere. The psonet fork of the control plane honours the
+flag from commit `0db26f73`.
+
+The signer URL must be `https://`. Plain `http://` is accepted only to a
+non-global IP literal (loopback, RFC 1918, CGNAT, link-local), and only with
+`allow_private_ips = true` (`--signer-allow-private-ips` on the CLI). A host
+name never qualifies, `localhost` included.
+
 ### 4.2 Boot, then sign a registration
 
 Set `tee.identity_request_file` and the instance writes its identity
@@ -717,6 +753,21 @@ cli attester sign \
   --amd-crl milan.crl \                    # SNP: also refuse a revoked chain
   --out registration.hex
 ```
+
+With the key in a remote signer (4.1), replace `--key` with the signer. The
+same applies to every command below that takes `--key`:
+
+```sh
+export POPSIGNER_API_KEY=…                # bound to the attester key
+cli attester sign \
+  --signer-url https://signer.example \
+  --signer-key-id 6f1c2a51-3f0e-4d3c-9a0b-6a2f9e8d7c41 \
+  --identity-request /var/lib/bdp/identity-request.json \
+  --out registration.hex
+```
+
+The CLI reads the key from the signer before it does anything else, so a
+wrong URL, key id or API key fails before any verification or signing.
 
 The CLI **verifies the document before signing**: on SEV-SNP the chain to
 AMD's roots, the report signature, the identity binding of the enclave key
@@ -1856,6 +1907,49 @@ The file must hold the key of `fingerprint.attester`; a mismatch is a
 startup failure. Without the setting the provider still starts, and its
 proposals go unsigned (section 9.5).
 
+When the attester key lives in a remote signer (4.1), name the signer
+instead of the file. Setting both is a startup failure:
+
+```hocon
+fingerprint {
+  attester_signer {
+    url = "https://signer.example"
+    key_id = "6f1c2a51-3f0e-4d3c-9a0b-6a2f9e8d7c41"   # the key's UUID in the signer
+    api_key = ${?POPSIGNER_API_KEY}                    # from the environment, never the file
+    # allow_private_ips = false                        # http:// to a non-global IP literal
+    # timeout_secs = 10                                # per signing request
+  }
+  seal_attempts = 3
+}
+```
+
+The provider reads the key from the signer at startup and **refuses to
+start** in each of these cases:
+
+- the signer cannot be reached;
+- the API key is refused;
+- no secp256k1 key exists under `key_id`;
+- the key's address is not `fingerprint.attester`.
+
+Once running, a failed signature costs a single seal attempt, never the
+pool. A signer that is down, slower than `timeout_secs` or rejects the API
+key leaves that attempt without a proposal. The next attempt asks the signer
+again, after the same growing pause as a proposal. A pool still unsigned
+after `seal_attempts` fails the sync as `UNAVAILABLE`, so the consumer
+retries it. The signer is asked once per pool: a signature it returned is
+re-sent with every later proposal of that pool. Each signing request
+therefore costs up to `timeout_secs` on top of the proposal's own deadline,
+and the consumer's sync deadline has to allow for that.
+
+Two metrics cover the signer:
+
+- `attester_signer_requests_total{outcome}`, where the outcome is `ok` or
+  `error`;
+- `attester_signer_duration_seconds`, which also observes failures, so a
+  signer sliding into its timeout shows here before it shows as errors.
+
+Alert on any `error` and on a rising latency.
+
 **The fingerprint service must accept the address.** It holds no public
 keys — it recovers the signer of each proposal and asks whether that
 address is one it accepts — so the deployment's `fingerprint.attester`
@@ -1878,7 +1972,13 @@ committee restart after the initial DKG is where this shows up.
 The boot log confirms it, once, at startup:
 
 ```text
-INFO batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=0x9f2c… seal_attempts=3
+INFO batch sealing: proposing signed seals to the deduplication committee (RFC-0015) attester=0x9f2c… seal_attempts=3
+```
+
+or, with a remote signer:
+
+```text
+INFO batch sealing: proposing seals signed by the remote attester signer to the deduplication committee (RFC-0015) attester=0x9f2c… signer=https://signer.example/ key_id=6f1c2a51-… seal_attempts=3
 ```
 
 ### 9.2 What to expect per batch
@@ -2023,9 +2123,10 @@ still *accepted* is L2's decision, taken against the epoch directory.
 
 ### 9.5 A provider without the attester key
 
-A provider without `fingerprint.attester_key_file` starts, warns at boot
-(`batch sealing: no fingerprint.attester_key_file, so seal proposals are
-unsigned; …`), and proposes every seal with an empty `attester_sig`,
+A provider with neither `fingerprint.attester_key_file` nor
+`fingerprint.attester_signer` starts, warns at boot (`batch sealing: neither
+fingerprint.attester_key_file nor fingerprint.attester_signer, so seal
+proposals are unsigned; …`), and proposes every seal with an empty `attester_sig`,
 declaring `fingerprint.attester` as usual. What happens next is the
 fingerprint service's configuration:
 
@@ -2484,6 +2585,8 @@ fingerprint {                                  # RFC-0015: no committee is confi
   attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential;
                                                # address must be `attester`, and the
                                                # service must accept it (section 9.1)
+  # attester_signer { url, key_id, api_key }   # or the credential in a remote signer
+                                               # instead, not both (sections 4.1, 9.1)
 }
 
 commitment {
@@ -2518,9 +2621,9 @@ commitment {
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
-| Batch sealing | `batch sealing: proposing signed seals to the deduplication committee (RFC-0015) attester=… seal_attempts=…`; without the key, the warning `batch sealing: no fingerprint.attester_key_file, so seal proposals are unsigned; …` |
+| Batch sealing | `batch sealing: proposing signed seals to the deduplication committee (RFC-0015) attester=… seal_attempts=…`; through a remote signer, `batch sealing: proposing seals signed by the remote attester signer … signer=… key_id=…`; without either, the warning `batch sealing: neither fingerprint.attester_key_file nor fingerprint.attester_signer, so seal proposals are unsigned; …` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
-| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; refused: `batch not sealed … error=committee: …` (for an unsigned proposal the error ends `(the proposal was unsigned: no fingerprint.attester_key_file, …)`) |
+| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; refused: `batch not sealed … error=committee: …` (for an unsigned proposal the error ends `(the proposal was unsigned: neither fingerprint.attester_key_file nor fingerprint.attester_signer, …)`); a signer that never signed within the budget fails the sync: `no certificate after 3 proposals: the attester signer did not sign: …` |
 | Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `unavailable` (the sync failed for a retry), `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
 | Seal day mismatch (metric, alert on it) | `prover_seal_day_mismatches_total{reason}` — `not_a_date`, `out_of_span`: the committee's `worldwide_day` cannot date the batch; the seal is still made (section 9.2). Log: `batch sealed under a day that cannot date it: …` |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
