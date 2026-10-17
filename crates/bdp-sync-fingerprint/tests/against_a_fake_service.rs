@@ -48,8 +48,8 @@ use bdp_sync_prover::fold::FoldAccumulator;
 use bdp_sync_prover::seal::stand_in::StandInCommittee;
 use bdp_sync_prover::seal::{handle_message, seal_id};
 use bdp_sync_prover::{
-    AttesterKey, BuildProfile, CommitteeSealSource, EnclaveOperations, RuntimeManifest,
-    TransactionSyncProver,
+    AttesterAddress, AttesterKey, AttesterSigner, BuildProfile, CommitteeSealSource,
+    EnclaveOperations, RuntimeManifest, TransactionSyncProver,
 };
 use bdp_sync_validator::signature::{verify_settlement_signature, SettlementFields};
 use bdp_tee_local::LocalEnclave;
@@ -1150,8 +1150,33 @@ async fn try_sealed_sync_of(
     Result<SealedBatch, DomainError>,
 ) {
     let key = AttesterKey::from_seed(ATTESTER_SEED).expect("a valid secp256k1 scalar");
-    let attester = *key.address().as_bytes();
-    let key = signed.then_some(key);
+    try_sealed_sync_signed_by(
+        fake,
+        timeout_secs,
+        changes,
+        settlement_currency,
+        sequence,
+        signed.then_some(key),
+    )
+    .await
+}
+
+/// [`try_sealed_sync_of`] signing through `signer`, or unsigned without
+/// one; the attester is always the seal tests' own.
+async fn try_sealed_sync_signed_by<S: AttesterSigner + 'static>(
+    fake: FakeFs,
+    timeout_secs: u64,
+    changes: Vec<ConvertedChange<CommitmentChange<TransactionChange>>>,
+    settlement_currency: Currency,
+    sequence: u64,
+    key: Option<S>,
+) -> (
+    FakeFs,
+    Arc<LocalEnclave>,
+    Arc<Metrics>,
+    Result<SealedBatch, DomainError>,
+) {
+    let attester = attester_address();
     let client = Arc::new(serve_with_timeout(fake.clone(), timeout_secs).await);
     let metrics = Arc::new(Metrics::new());
 
@@ -1572,6 +1597,164 @@ async fn an_unsigned_proposal_is_refused_by_a_service_that_authenticates() {
         "a refusal is final: proposed once, not retried",
     );
     assert!(fake.sealed.lock().expect("lock poisoned").is_empty());
+}
+
+/// A remote attester signer as the sealer sees one: the seal tests' key,
+/// behind a service that fails its first `failures` requests the way an
+/// unreachable signer does.
+struct FlakySigner {
+    key: AttesterKey,
+    failures: u32,
+    calls: AtomicU32,
+}
+
+impl FlakySigner {
+    fn failing(failures: u32) -> Self {
+        Self {
+            key: AttesterKey::from_seed(ATTESTER_SEED).expect("a valid secp256k1 scalar"),
+            failures,
+            calls: AtomicU32::new(0),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Unreachable;
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("signer unreachable")
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+impl AttesterSigner for FlakySigner {
+    type Error = Unreachable;
+
+    fn address(&self) -> AttesterAddress {
+        self.key.address()
+    }
+
+    fn public_key(&self) -> [u8; 33] {
+        self.key.public_key()
+    }
+
+    async fn sign_prehash(&self, prehash: [u8; 32]) -> Result<[u8; 65], Unreachable> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) < self.failures {
+            return Err(Unreachable);
+        }
+        AttesterSigner::sign_prehash(&self.key, prehash)
+            .await
+            .map_err(|never| match never {})
+    }
+}
+
+/// [`try_sealed_sync`] signing through `signer`; the signer comes back for
+/// what it was asked.
+async fn try_sealed_sync_through(
+    fake: FakeFs,
+    signer: Arc<FlakySigner>,
+) -> (FakeFs, Arc<Metrics>, Result<SealedBatch, DomainError>) {
+    let (fake, _enclave, metrics, batch) = try_sealed_sync_signed_by(
+        fake,
+        10,
+        vec![settled_as_is(proved("t1"))],
+        Currency::Euro,
+        SEQUENCE,
+        Some(SharedSigner(signer)),
+    )
+    .await;
+    (fake, metrics, batch)
+}
+
+/// An `Arc` handed to the sealer, so the test keeps its own handle.
+struct SharedSigner(Arc<FlakySigner>);
+
+impl AttesterSigner for SharedSigner {
+    type Error = Unreachable;
+
+    fn address(&self) -> AttesterAddress {
+        self.0.address()
+    }
+
+    fn public_key(&self) -> [u8; 33] {
+        self.0.public_key()
+    }
+
+    async fn sign_prehash(&self, prehash: [u8; 32]) -> Result<[u8; 65], Unreachable> {
+        self.0.sign_prehash(prehash).await
+    }
+}
+
+#[tokio::test]
+async fn a_signer_that_fails_once_costs_one_attempt_and_signs_once() {
+    // The first attempt's signature never came, so nothing was proposed; the
+    // second asks the signer again and proposes. The signature it got is the
+    // one a key in memory makes, so the service accepts it as the attester.
+    let signer = Arc::new(FlakySigner::failing(1));
+    let fake = FakeFs::sealing(attester_address());
+    let (fake, metrics, result) = try_sealed_sync_through(fake, Arc::clone(&signer)).await;
+
+    let BatchLoadingState::Finished(summary) = result.expect("the sync completes").state else {
+        unreachable!("one page, released with the commitment")
+    };
+    assert_eq!(summary.seals.len(), 1, "the pool is sealed");
+    assert_eq!(seals_counted(&metrics, "sealed"), 1);
+    assert_eq!(
+        signer.calls.load(Ordering::SeqCst),
+        2,
+        "failed once, then signed"
+    );
+    assert_eq!(
+        fake.proposals.lock().expect("lock poisoned").len(),
+        1,
+        "no proposal went out unsigned while the signer was down",
+    );
+}
+
+#[tokio::test]
+async fn a_signed_proposal_is_reused_across_proposals() {
+    // A recorded-but-uncertified first round re-sends the identical
+    // proposal: the signature it carries is reused, not asked for again.
+    let signer = Arc::new(FlakySigner::failing(0));
+    let fake = FakeFs::sealing(attester_address()).with_uncertified(1);
+    let (fake, _metrics, result) = try_sealed_sync_through(fake, Arc::clone(&signer)).await;
+
+    result.expect("the sync completes");
+    assert_eq!(
+        signer.calls.load(Ordering::SeqCst),
+        1,
+        "signed once per pool"
+    );
+    let proposals = fake.proposals.lock().expect("lock poisoned");
+    assert_eq!(proposals.len(), 2);
+    assert_eq!(proposals[0].attester_sig, proposals[1].attester_sig);
+}
+
+#[tokio::test]
+async fn a_signer_that_never_answers_fails_the_sync_for_a_retry() {
+    // An unreachable signer is a failure a later sync can recover from, so
+    // the pool is not delivered unsealed (its records would be skipped for
+    // good): the budget is spent on the signer, and the sync fails.
+    let signer = Arc::new(FlakySigner::failing(u32::MAX));
+    let fake = FakeFs::sealing(attester_address());
+    let (fake, metrics, result) = try_sealed_sync_through(fake, Arc::clone(&signer)).await;
+
+    let Err(DomainError::TemporarilyUnavailable { message }) = result else {
+        panic!("expected TemporarilyUnavailable")
+    };
+    assert!(message.contains("attester signer"), "{message}");
+    assert_eq!(seals_counted(&metrics, "unavailable"), 1);
+    assert_eq!(
+        signer.calls.load(Ordering::SeqCst),
+        3,
+        "asked once per attempt"
+    );
+    assert!(
+        fake.proposals.lock().expect("lock poisoned").is_empty(),
+        "nothing is proposed without the signature",
+    );
 }
 
 #[tokio::test]

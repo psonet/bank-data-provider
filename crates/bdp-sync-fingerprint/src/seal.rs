@@ -21,8 +21,11 @@
 //! count and the fold — are inside the signature, and a request altered in
 //! flight authenticates as nobody.
 //!
-//! A deployment without the key (`fingerprint.attester_key_file` unset)
-//! proposes the same request **unsigned**, with an empty `attester_sig`. A
+//! The key signs either here, loaded from `fingerprint.attester_key_file`,
+//! or in a remote signing service named by `fingerprint.attester_signer`,
+//! which holds it so this process never does; the signature is the same
+//! bytes either way. A deployment with neither proposes the same request
+//! **unsigned**, with an empty `attester_sig`. A
 //! service configured not to authenticate attesters (`attesters {
 //! authenticate = false }`) accepts it and records the declared attester as
 //! is; any other refuses it, and the pool ends without a seal.
@@ -61,6 +64,10 @@
 //! - **The attempt is recorded but not certified** (an empty `handle_sig`):
 //!   the committee's round or its apply did not complete, and re-sending
 //!   the proposal runs the round again.
+//! - **The attester signer did not sign**: a remote signer that is
+//!   unreachable, slow or refuses the credential costs the attempt, and the
+//!   next one asks it again. The request is signed once, so a signer that
+//!   answered is not asked again for the proposals after it.
 //!
 //! A refusal ends the pool at once: the service refused the batch on its
 //! merits or did not accept the attester, and no retry changes that. A pool
@@ -82,9 +89,11 @@ use std::time::Duration;
 
 use tracing::{debug, warn};
 
-use bdp_fingerprint::{FingerprintClient, FingerprintError, SealAnswer, SealProposal};
+use bdp_fingerprint::{
+    FingerprintClient, FingerprintError, SealAnswer, SealProposal, ATTESTER_SIG_LEN,
+};
 use bdp_sync_prover::seal::{CommitteeHandle, CommitteeSealer, SealError, SealRequest};
-use bdp_sync_prover::AttesterKey;
+use bdp_sync_prover::{attester_prehash, AttesterSigner};
 
 /// Domain tag of the bytes an attester signs to ask for a seal, distinct from
 /// the handle's so neither statement can ever be replayed as the other.
@@ -124,21 +133,53 @@ pub fn seal_request_message(
 /// The pause before the second proposal of a pool; each later one doubles it.
 const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(500);
 
-/// The production [`CommitteeSealer`]: signs a proposal with the
-/// organisation's attester key, when the deployment holds one, and sends it
-/// to the fingerprint service, retrying within its budget (see the module
-/// docs).
+/// The production [`CommitteeSealer`]: signs a proposal as the
+/// organisation's attester, when the deployment holds an attester
+/// credential, and sends it to the fingerprint service, retrying within its
+/// budget (see the module docs).
+///
+/// `S` is what signs: the attester key held in this process, a signing
+/// service that holds it instead, or
+/// [`NoSigner`](bdp_sync_prover::NoSigner) for a deployment that proposes
+/// unsigned.
 ///
 /// Every provider installs one. It shares the client the fingerprinting
 /// stage claims with, so a seal goes to the same service, over the same
 /// connection settings and under the same deadline as the claims it seals.
-pub struct FingerprintSealer {
+pub struct FingerprintSealer<S> {
     client: Arc<FingerprintClient>,
     /// `None`: proposals go unsigned.
-    key: Option<AttesterKey>,
+    signer: Option<S>,
     attester: [u8; 20],
     attempts: u32,
     first_pause: Duration,
+}
+
+/// The certificate an answer carries, or `None` when it carries none.
+///
+/// The handle is built from the values **this side sent**, not from the
+/// response: the committee's signature covers the attester, the context,
+/// the seal id and — since the v3 handle message — the count and the
+/// fold, so a certificate over a different tuple fails the pairing check
+/// the enclave then runs. There is nothing to echo-check that the
+/// signature does not already bind.
+fn handle_of(request: &SealRequest, answer: SealAnswer) -> Option<CommitteeHandle> {
+    if answer.handle_sig.is_empty() {
+        return None;
+    }
+    Some(CommitteeHandle {
+        attester: request.attester,
+        ctx: request.ctx,
+        seal_id: request.seal_id.to_vec(),
+        count: request.count,
+        f_fold: request.f_fold,
+        fs_epoch: answer.fs_epoch,
+        group_key: answer.group_key,
+        dst: answer.dst.into_bytes(),
+        signature: answer.handle_sig,
+        worldwide_day: answer.worldwide_day,
+        epoch_entry: answer.epoch_entry,
+    })
 }
 
 /// What one proposal came to, short of a certificate.
@@ -149,8 +190,9 @@ enum Miss {
     Final(SealError),
 }
 
-impl std::fmt::Debug for FingerprintSealer {
-    // The key prints as its address and nothing else; see `AttesterKey`.
+impl<S: AttesterSigner> std::fmt::Debug for FingerprintSealer<S> {
+    // The signer is not printed: the attester is all there is to show, and a
+    // signer's own fields may hold a credential.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FingerprintSealer")
             .field("attester", &hex::encode(self.attester))
@@ -159,24 +201,25 @@ impl std::fmt::Debug for FingerprintSealer {
     }
 }
 
-impl FingerprintSealer {
-    /// A sealer proposing as `attester`, signing with `key` or unsigned
-    /// without one, up to `attempts` proposals per pool
+impl<S: AttesterSigner> FingerprintSealer<S> {
+    /// A sealer proposing as `attester`, signing through `signer` or
+    /// unsigned without one, up to `attempts` proposals per pool
     /// (`fingerprint.seal_attempts`; at least one is always made).
     ///
-    /// `attester` must be `key`'s own address — it is the identity the request
-    /// declares, and the service recovers the signer and compares — which the
-    /// binary establishes at startup by refusing to start otherwise. A
-    /// proposal for any other attester is refused here rather than sent.
+    /// `attester` must be `signer`'s own address — it is the identity the
+    /// request declares, and the service recovers the signer and compares —
+    /// which the binary establishes at startup by refusing to start
+    /// otherwise. A proposal for any other attester is refused here rather
+    /// than sent.
     pub fn new(
         client: Arc<FingerprintClient>,
-        key: Option<AttesterKey>,
+        signer: Option<S>,
         attester: [u8; 20],
         attempts: u32,
     ) -> Self {
         Self {
             client,
-            key,
+            signer,
             attester,
             attempts: attempts.max(1),
             first_pause: FIRST_RETRY_PAUSE,
@@ -198,34 +241,42 @@ impl FingerprintSealer {
 
     /// Whether this sealer signs its proposals.
     pub fn signs(&self) -> bool {
-        self.key.is_some()
+        self.signer.is_some()
     }
 
-    /// The certificate an answer carries, or `None` when it carries none.
+    /// The attester signature `proposal` goes out with: `None` unsigned,
+    /// else the one `signed` holds or, the first time, the signer's.
     ///
-    /// The handle is built from the values **this side sent**, not from the
-    /// response: the committee's signature covers the attester, the context,
-    /// the seal id and — since the v3 handle message — the count and the
-    /// fold, so a certificate over a different tuple fails the pairing check
-    /// the enclave then runs. There is nothing to echo-check that the
-    /// signature does not already bind.
-    fn handle_of(request: &SealRequest, answer: SealAnswer) -> Option<CommitteeHandle> {
-        if answer.handle_sig.is_empty() {
-            return None;
+    /// Signed once per pool, then re-sent with every proposal of it: the
+    /// request is identical each time, so is the signature. A signer that
+    /// fails costs the attempt and is asked again on the next one — an
+    /// unreachable signer is a failure a retry can fix, and so is a
+    /// credential the operator replaces, so neither ends the pool without
+    /// a seal.
+    async fn attester_sig(
+        &self,
+        request: &SealRequest,
+        signed: &mut Option<[u8; ATTESTER_SIG_LEN]>,
+    ) -> Result<Option<[u8; ATTESTER_SIG_LEN]>, Miss> {
+        let Some(signer) = &self.signer else {
+            return Ok(None);
+        };
+        if let Some(sig) = *signed {
+            return Ok(Some(sig));
         }
-        Some(CommitteeHandle {
-            attester: request.attester,
-            ctx: request.ctx,
-            seal_id: request.seal_id.to_vec(),
-            count: request.count,
-            f_fold: request.f_fold,
-            fs_epoch: answer.fs_epoch,
-            group_key: answer.group_key,
-            dst: answer.dst.into_bytes(),
-            signature: answer.handle_sig,
-            worldwide_day: answer.worldwide_day,
-            epoch_entry: answer.epoch_entry,
-        })
+        let prehash = attester_prehash(&seal_request_message(
+            &request.ctx,
+            &request.seal_id,
+            request.count,
+            &request.f_fold,
+            request.fs_epoch,
+        ));
+        let sig = signer
+            .sign_prehash(prehash)
+            .await
+            .map_err(|e| Miss::Retry(format!("the attester signer did not sign: {e}")))?;
+        *signed = Some(sig);
+        Ok(Some(sig))
     }
 
     /// One `GetSealedBatch` for this attempt, the whole of what a timed-out
@@ -238,7 +289,7 @@ impl FingerprintSealer {
         {
             // Recorded and certified: the certificate the lost answer carried,
             // stored on the attempt's record.
-            Ok(Some(answer)) => Self::handle_of(request, answer).ok_or_else(|| {
+            Ok(Some(answer)) => handle_of(request, answer).ok_or_else(|| {
                 Miss::Retry("timed out; the attempt is recorded but not certified yet".into())
             }),
             // The proposal did not land; proposing it again is the retry.
@@ -260,7 +311,7 @@ impl FingerprintSealer {
         proposal: &SealProposal,
     ) -> Result<CommitteeHandle, Miss> {
         match self.client.seal_batch(proposal).await {
-            Ok(answer) => Self::handle_of(request, answer)
+            Ok(answer) => handle_of(request, answer)
                 .ok_or_else(|| Miss::Retry("the attempt is recorded but not certified yet".into())),
             // The answer was lost, which does not mean the seal was: one read
             // of finalized state settles it.
@@ -269,8 +320,9 @@ impl FingerprintSealer {
                 let hint = if self.signs() {
                     ""
                 } else {
-                    " (the proposal was unsigned: no fingerprint.attester_key_file, \
-                     which only a service that does not authenticate attesters accepts)"
+                    " (the proposal was unsigned: neither fingerprint.attester_key_file nor \
+                     fingerprint.attester_signer, which only a service that does not \
+                     authenticate attesters accepts)"
                 };
                 Err(Miss::Final(SealError::Committee(format!(
                     "attester rejected: {e}{hint}"
@@ -282,7 +334,7 @@ impl FingerprintSealer {
     }
 }
 
-impl CommitteeSealer for FingerprintSealer {
+impl<S: AttesterSigner> CommitteeSealer for FingerprintSealer<S> {
     fn seal<'a>(
         &'a self,
         request: &'a SealRequest,
@@ -294,24 +346,6 @@ impl CommitteeSealer for FingerprintSealer {
                 ));
             }
 
-            let proposal = SealProposal {
-                ctx: request.ctx,
-                fs_epoch: request.fs_epoch,
-                seal_id: request.seal_id,
-                count: request.count,
-                f_fold: request.f_fold,
-                attester: self.attester,
-                attester_sig: self.key.as_ref().map(|key| {
-                    key.sign_message(&seal_request_message(
-                        &request.ctx,
-                        &request.seal_id,
-                        request.count,
-                        &request.f_fold,
-                        request.fs_epoch,
-                    ))
-                }),
-            };
-
             debug!(
                 ctx = %hex::encode(request.ctx),
                 count = request.count,
@@ -321,12 +355,28 @@ impl CommitteeSealer for FingerprintSealer {
 
             let mut pause = self.first_pause;
             let mut last = String::new();
+            let mut signed = None;
             for attempt in 1..=self.attempts {
                 if attempt > 1 {
                     tokio::time::sleep(pause).await;
                     pause = pause.saturating_mul(2);
                 }
-                match self.propose(request, &proposal).await {
+                let outcome = match self.attester_sig(request, &mut signed).await {
+                    Ok(attester_sig) => {
+                        let proposal = SealProposal {
+                            ctx: request.ctx,
+                            fs_epoch: request.fs_epoch,
+                            seal_id: request.seal_id,
+                            count: request.count,
+                            f_fold: request.f_fold,
+                            attester: self.attester,
+                            attester_sig,
+                        };
+                        self.propose(request, &proposal).await
+                    }
+                    Err(miss) => Err(miss),
+                };
+                match outcome {
                     Ok(handle) => return Ok(handle),
                     Err(Miss::Final(e)) => return Err(e),
                     Err(Miss::Retry(why)) => {
@@ -357,6 +407,7 @@ impl CommitteeSealer for FingerprintSealer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bdp_sync_prover::AttesterKey;
 
     /// The 20-byte attester and 32-byte cursor of the cross-repo pin, and the
     /// seal id they go with — the same fixed values the fingerprint
@@ -509,13 +560,13 @@ mod tests {
             epoch_entry: None,
         };
         assert!(
-            FingerprintSealer::handle_of(&request, answer.clone()).is_none(),
+            handle_of(&request, answer.clone()).is_none(),
             "an empty handle_sig is no certificate, and no error either",
         );
 
         // With one, the handle names what this side sent and carries the key
         // and tag the enclave will verify under.
-        let handle = FingerprintSealer::handle_of(
+        let handle = handle_of(
             &request,
             SealAnswer {
                 handle_sig: vec![0xBB; 48],
@@ -544,7 +595,7 @@ mod tests {
 
         // An entry travels into the handle untouched: the enclave checks it.
         let entry = bdp_sync_prover::seal::stand_in::StandInCommittee::new(1, 9).epoch_entry();
-        let handle = FingerprintSealer::handle_of(
+        let handle = handle_of(
             &request,
             SealAnswer {
                 handle_sig: vec![0xBB; 48],
