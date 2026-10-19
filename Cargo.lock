@@ -1360,6 +1360,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bdp-attester-signer"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bdp-metrics",
+ "bdp-sync-prover",
+ "hex",
+ "hocon",
+ "k256",
+ "popsigner",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "bdp-core"
 version = "0.1.0"
 dependencies = [
@@ -5964,6 +5985,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "popsigner"
+version = "0.1.0"
+source = "git+https://github.com/psonet/popsigner?rev=8de4c58cd78bb971205b991bd8f3b998fcc1157f#8de4c58cd78bb971205b991bd8f3b998fcc1157f"
+dependencies = [
+ "async-trait",
+ "base64 0.21.7",
+ "hex",
+ "reqwest 0.11.27",
+ "ripemd",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6788,6 +6827,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "webpki-roots 0.25.4",
  "winreg",
 ]
 
@@ -6879,6 +6919,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ripemd"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd124222d17ad93a644ed9d011a40f4fb64aa54275c08cc216524a9ea82fb09f"
+dependencies = [
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -9381,6 +9430,12 @@ checksum = "804f18a4ac2676ffb4e8b5b5fa9ae38af06df08162314f96a68d2a363e21a8ca"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "webpki-roots"
+version = "0.25.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f20c57d8d7db6d3b86154206ae5d8fba62dd39573114de97c2cb0578251f8e1"
 
 [[package]]
 name = "webpki-roots"
