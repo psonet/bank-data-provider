@@ -2,6 +2,20 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v5.2.0 - 2026-10-19
+
+- - -
+
+## v5.2.0-rc.2 - 2026-10-19
+#### Features
+- (**exchange-rate**) batch rate lookup - (4aa6017) - Qooqoot
+- (**reference-rate**) reference rate check against central banks - (a5c5369) - Qooqoot
+- (**seal**) retry seal attempts within a sync; put the claim pool on the wire - (6b711e9) - Qooqoot
+#### Bug Fixes
+- (**exchange-rate**) rate and claim only settled records - (a313b75) - Qooqoot
+
+- - -
+
 ## v5.1.3 - 2026-10-16
 #### Bug Fixes
 - (**release**) pin the reference OVMF to 2024.02-2ubuntu0.10 - (76c0d4b) - Qooqoot
