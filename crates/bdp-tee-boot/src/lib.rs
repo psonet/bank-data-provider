@@ -40,6 +40,22 @@ pub enum BootError {
     /// attester's.
     #[error("fingerprint.attester_key_file is not the key of fingerprint.attester (key address {key}, configured {configured})")]
     AttesterMismatch { key: String, configured: String },
+    /// Both `fingerprint.attester_key_file` and `fingerprint.attester_signer`
+    /// are set: the attester is signed for in one place.
+    #[error("fingerprint.attester_key_file and fingerprint.attester_signer are both set; the attester key is either a seed file here or held by the signer, not both")]
+    AttesterCredentials,
+    /// The remote signer in `fingerprint.attester_signer` could not be used:
+    /// unreachable, the API key refused, or no secp256k1 key under the id.
+    #[error("fingerprint.attester_signer: {0}")]
+    AttesterSigner(#[from] bdp_attester_signer::ConnectError),
+    /// The key `fingerprint.attester_signer` names is not the configured
+    /// attester's.
+    #[error("fingerprint.attester_signer key {key_id} is not the key of fingerprint.attester (key address {key}, configured {configured})")]
+    AttesterSignerMismatch {
+        key_id: String,
+        key: String,
+        configured: String,
+    },
     /// The `tee` section did not yield a usable sealing key.
     #[error("failed to create enclave from `tee` config: {0}")]
     SealingKey(#[from] TeeConfigError),

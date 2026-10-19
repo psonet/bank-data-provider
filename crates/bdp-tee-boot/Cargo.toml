@@ -17,6 +17,8 @@ bdp-ra-tls.workspace = true
 # sealer over the fingerprint client, the store envelope keys, metrics for
 # the prover it assembles
 bdp-fingerprint.workspace = true
+# The remote attester signer a deployment may seal through instead of a seed file
+bdp-attester-signer.workspace = true
 bdp-sync-fingerprint.workspace = true
 # RFC-0017: the exchange-rate client and the conversion stage over the
 # fingerprint stage
@@ -40,6 +42,9 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# A stand-in Pop Signer for the attester-signer boot path
+wiremock = "0.6"
+serde_json.workspace = true
 hocon = { version = "0.9", features = ["serde-support"] }
 # A private directory per test run for the boot documents a test writes
 tempfile = "3"

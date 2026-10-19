@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use bdp_attester_signer::PopSigner;
 use bdp_exchange_rate::{ExchangeRateConfig, GrpcExchangeRateSource};
 use bdp_fingerprint::{FingerprintClient, FingerprintConfig};
 use bdp_metrics::Metrics;
@@ -22,8 +23,9 @@ use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
 use bdp_sync_prover::manifest::{upstream_pins_from_pem, PinError, ReferenceMode};
 use bdp_sync_prover::{
-    AttesterKey, AttesterKeyError, BuildProfile, CommitteeSealSource, CommitteeSealer,
-    EnclaveOperations, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
+    AttesterKey, AttesterKeyError, AttesterSigner, BuildProfile, CommitteeSealSource,
+    CommitteeSealer, EnclaveOperations, NoSigner, RegistrationSlot, RuntimeManifest,
+    TransactionSyncProver,
 };
 use tracing::{info, warn};
 
@@ -330,6 +332,7 @@ pub async fn boot_prover<B>(
         fingerprint_client,
         runtime_manifest,
         envelope,
+        &metrics,
     )
     .await
     .unwrap_or_else(|e| panic!("TEE boot failed: {e}"));
@@ -339,8 +342,9 @@ pub async fn boot_prover<B>(
 /// Boot the TEE for a provider binary.
 ///
 /// In order: the committee sealer (the deployment proposes a seal per
-/// claimed batch, signed under `fingerprint.attester_key_file` or unsigned
-/// without it),
+/// claimed batch, signed under `fingerprint.attester_key_file`, by the
+/// remote signer `fingerprint.attester_signer` names, or unsigned without
+/// either),
 /// the enclave `tee.platform` selects with its one IDENTITY report over
 /// `manifest`, the key-distribution listener for a clustered SEV-SNP member,
 /// the store envelope keys derived from the enclave secret and installed
@@ -354,8 +358,9 @@ pub async fn boot_tee(
     fingerprint_client: Arc<FingerprintClient>,
     manifest: RuntimeManifest,
     envelope: &EnvelopeRuntime,
+    metrics: &Arc<Metrics>,
 ) -> Result<TeeBoot, BootError> {
-    let sealer = committee_sealer(fingerprint, fingerprint_client)?;
+    let sealer = committee_sealer(fingerprint, fingerprint_client, metrics).await?;
 
     // `tee.platform` selects the software enclave (sealing-key derived, the
     // all-zero placeholder refused unless explicitly allowed) or the AMD
@@ -424,48 +429,86 @@ pub async fn boot_tee(
 
 /// The committee sealer over the attester credential (RFC-0015).
 ///
-/// With `fingerprint.attester_key_file`, proposals are signed with that key,
-/// which must be `fingerprint.attester`'s. Without it they go unsigned, and
-/// only a fingerprint service that does not authenticate attesters
-/// (`attesters { authenticate = false }`) seals them; any other refuses every
-/// proposal, and every claimed pool is delivered without a seal. The boot
-/// log says which is in force.
-fn committee_sealer(
+/// With `fingerprint.attester_key_file`, proposals are signed with that key;
+/// with `fingerprint.attester_signer`, by the remote signer that holds it,
+/// whose key is read here, so an unreachable signer or a refused API key
+/// stops the boot. Either way the key must be `fingerprint.attester`'s, and
+/// setting both is refused. With neither, proposals go unsigned, and only a
+/// fingerprint service that does not authenticate attesters (`attesters {
+/// authenticate = false }`) seals them; any other refuses every proposal,
+/// and every claimed pool is delivered without a seal. The boot log says
+/// which is in force.
+async fn committee_sealer(
     fingerprint: &FingerprintConfig,
     client: Arc<FingerprintClient>,
+    metrics: &Arc<Metrics>,
 ) -> Result<Arc<dyn CommitteeSealer>, BootError> {
-    let key = if let Some(path) = &fingerprint.attester_key_file {
-        // Reads, decodes and zeroizes what it read: the seed ends up in
-        // the key and nowhere else.
-        let key = AttesterKey::from_seed_file(path)?;
-        if *key.address().as_bytes() != fingerprint.attester {
-            return Err(BootError::AttesterMismatch {
-                key: key.address().to_string(),
-                configured: hex::encode(fingerprint.attester),
-            });
+    match (&fingerprint.attester_key_file, &fingerprint.attester_signer) {
+        (Some(_), Some(_)) => Err(BootError::AttesterCredentials),
+        (Some(path), None) => {
+            // Reads, decodes and zeroizes what it read: the seed ends up in
+            // the key and nowhere else.
+            let key = AttesterKey::from_seed_file(path)?;
+            if *key.address().as_bytes() != fingerprint.attester {
+                return Err(BootError::AttesterMismatch {
+                    key: key.address().to_string(),
+                    configured: hex::encode(fingerprint.attester),
+                });
+            }
+            info!(
+                attester = %key.address(),
+                seal_attempts = fingerprint.seal_attempts,
+                "batch sealing: proposing signed seals to the deduplication committee (RFC-0015)",
+            );
+            Ok(fingerprint_sealer(fingerprint, client, Some(key)))
         }
-        info!(
-            attester = %key.address(),
-            seal_attempts = fingerprint.seal_attempts,
-            "batch sealing: proposing signed seals to the deduplication committee (RFC-0015)",
-        );
-        Some(key)
-    } else {
-        warn!(
-            attester = %hex::encode(fingerprint.attester),
-            seal_attempts = fingerprint.seal_attempts,
-            "batch sealing: no fingerprint.attester_key_file, so seal proposals are unsigned; \
-             only a fingerprint service that does not authenticate attesters seals them, \
-             and any other leaves every claimed pool without a seal (RFC-0015)",
-        );
-        None
-    };
-    Ok(Arc::new(FingerprintSealer::new(
+        (None, Some(remote)) => {
+            let signer = PopSigner::connect(remote)
+                .await?
+                .with_metrics(Arc::clone(metrics));
+            if *signer.address().as_bytes() != fingerprint.attester {
+                return Err(BootError::AttesterSignerMismatch {
+                    key_id: signer.key_id().to_string(),
+                    key: signer.address().to_string(),
+                    configured: hex::encode(fingerprint.attester),
+                });
+            }
+            info!(
+                attester = %signer.address(),
+                signer = %remote.url(),
+                key_id = %signer.key_id(),
+                seal_attempts = fingerprint.seal_attempts,
+                "batch sealing: proposing seals signed by the remote attester signer to the \
+                 deduplication committee (RFC-0015)",
+            );
+            Ok(fingerprint_sealer(fingerprint, client, Some(signer)))
+        }
+        (None, None) => {
+            warn!(
+                attester = %hex::encode(fingerprint.attester),
+                seal_attempts = fingerprint.seal_attempts,
+                "batch sealing: neither fingerprint.attester_key_file nor \
+                 fingerprint.attester_signer, so seal proposals are unsigned; only a \
+                 fingerprint service that does not authenticate attesters seals them, and \
+                 any other leaves every claimed pool without a seal (RFC-0015)",
+            );
+            Ok(fingerprint_sealer::<NoSigner>(fingerprint, client, None))
+        }
+    }
+}
+
+/// The sealer `fingerprint` configures, signing through `signer`.
+fn fingerprint_sealer<S: AttesterSigner + 'static>(
+    fingerprint: &FingerprintConfig,
+    client: Arc<FingerprintClient>,
+    signer: Option<S>,
+) -> Arc<dyn CommitteeSealer> {
+    Arc::new(FingerprintSealer::new(
         client,
-        key,
+        signer,
         fingerprint.attester,
         fingerprint.seal_attempts,
-    )))
+    ))
 }
 
 /// RFC-0010 / RFC-0014: the store's envelope keys are derived from the
@@ -507,4 +550,103 @@ async fn install_store_envelope(
         "Store envelope enabled (RFC-0010, RFC-0014)",
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
+    use super::*;
+    use bdp_attester_signer::SignerConfig;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const KEY_ID: &str = "6f1c2a51-3f0e-4d3c-9a0b-6a2f9e8d7c41";
+
+    fn attester_key() -> AttesterKey {
+        AttesterKey::from_seed([0x11; 32]).unwrap()
+    }
+
+    /// A fingerprint section under `attester`, signing through `signer`.
+    fn fingerprint(attester: [u8; 20], signer: Option<SignerConfig>) -> FingerprintConfig {
+        let mut cfg = FingerprintConfig::new("127.0.0.1:9091").unwrap();
+        cfg.attester = attester;
+        cfg.attester_signer = signer;
+        cfg
+    }
+
+    fn client(cfg: &FingerprintConfig) -> Arc<FingerprintClient> {
+        Arc::new(FingerprintClient::new(cfg).unwrap())
+    }
+
+    fn signer_at(url: &str) -> SignerConfig {
+        SignerConfig::new(url, KEY_ID, "api-key", true, 2).unwrap()
+    }
+
+    /// A Pop Signer holding the attester key under `KEY_ID`.
+    async fn signer_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/keys/{KEY_ID}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "id": KEY_ID,
+                    "name": "sra-attester",
+                    "namespace_id": "0b8e6f0e-0000-4000-8000-000000000001",
+                    "public_key": hex::encode(attester_key().public_key()),
+                    "address": "unused",
+                    "algorithm": "secp256k1",
+                    "exportable": false,
+                    "created_at": "2026-10-17T00:00:00Z",
+                }
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn test_a_signer_holding_the_attester_key_installs_a_sealer() {
+        let server = signer_server().await;
+        let attester = *attester_key().address().as_bytes();
+        let cfg = fingerprint(attester, Some(signer_at(&server.uri())));
+        let metrics = Arc::new(Metrics::new());
+        assert!(committee_sealer(&cfg, client(&cfg), &metrics).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_a_signer_holding_another_key_stops_the_boot() {
+        let server = signer_server().await;
+        let cfg = fingerprint([0xAB; 20], Some(signer_at(&server.uri())));
+        let metrics = Arc::new(Metrics::new());
+        let Err(err) = committee_sealer(&cfg, client(&cfg), &metrics).await else {
+            panic!("a key that is not the attester's must not seal")
+        };
+        assert!(
+            matches!(err, BootError::AttesterSignerMismatch { .. }),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_unreachable_signer_stops_the_boot() {
+        // Nothing listens on the discard port.
+        let cfg = fingerprint([0xAB; 20], Some(signer_at("http://127.0.0.1:9")));
+        let metrics = Arc::new(Metrics::new());
+        let Err(err) = committee_sealer(&cfg, client(&cfg), &metrics).await else {
+            panic!("an unreachable signer must stop the boot")
+        };
+        assert!(matches!(err, BootError::AttesterSigner(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_a_key_file_and_a_signer_together_are_refused() {
+        let mut cfg = fingerprint([0xAB; 20], Some(signer_at("https://signer.example")));
+        cfg.attester_key_file = Some("/etc/bdp/attester.seed".into());
+        let metrics = Arc::new(Metrics::new());
+        let Err(err) = committee_sealer(&cfg, client(&cfg), &metrics).await else {
+            panic!("two attester credentials must stop the boot")
+        };
+        assert!(matches!(err, BootError::AttesterCredentials), "{err}");
+    }
 }

@@ -25,6 +25,8 @@ chrono.workspace = true
 
 # Serialization — config deserialization
 serde.workspace = true
+# The remote attester signer's configuration, read under this section
+bdp-attester-signer.workspace = true
 
 # Observability
 tracing.workspace = true

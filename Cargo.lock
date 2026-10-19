@@ -1421,6 +1421,7 @@ dependencies = [
 name = "bdp-fingerprint"
 version = "0.1.0"
 dependencies = [
+ "bdp-attester-signer",
  "bdp-misc",
  "bdp-seal-codec",
  "chrono",
@@ -1929,6 +1930,7 @@ dependencies = [
 name = "bdp-tee-boot"
 version = "0.1.0"
 dependencies = [
+ "bdp-attester-signer",
  "bdp-exchange-rate",
  "bdp-fingerprint",
  "bdp-metrics",
@@ -1945,10 +1947,12 @@ dependencies = [
  "hex",
  "hocon",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]

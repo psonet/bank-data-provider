@@ -11,6 +11,12 @@
 //!                                             #            (its wallet key's Ethereum address)
 //!     attester_key_file = "/etc/bdp/attester.seed"  # the key `attester` names;
 //!                                             #            unset ⇒ unsigned seal proposals
+//!     # or, with the key held by a remote signer instead (not both):
+//!     # attester_signer {
+//!     #     url = "https://signer.example"
+//!     #     key_id = "<the key's UUID in the signer>"
+//!     #     api_key = ${?POPSIGNER_API_KEY}
+//!     # }
 //!
 //!     # optional — these have canonical values and are rarely set
 //!     timeout_secs = 10
@@ -182,13 +188,31 @@ pub struct FingerprintConfig {
     /// file that holds another key is a startup failure.
     ///
     /// The service must list this address among its accepted attesters.
-    /// Unset, a provider proposes its seals **unsigned**: only a service that
+    /// Unset, and with no [`attester_signer`](Self::attester_signer) either,
+    /// a provider proposes its seals **unsigned**: only a service that
     /// does not authenticate attesters (`attesters { authenticate = false }`)
     /// seals them, and any other refuses every proposal, so each claimed pool
     /// is delivered without a seal. The provider starts either way and its
     /// boot log says which is in force.
     #[serde(default)]
     pub attester_key_file: Option<String>,
+
+    /// The remote signer that holds the attester key, for a deployment that
+    /// does not hold it: a Pop Signer, its URL, the key's id there and an
+    /// API key bound to that key (see [`bdp_attester_signer`]).
+    ///
+    /// The alternative to [`attester_key_file`](Self::attester_key_file) —
+    /// setting both is a startup failure. The provider reads the key from
+    /// the signer at startup and refuses to start when the signer cannot be
+    /// reached or the key's address is not `attester`. A signer that fails
+    /// later costs the seal attempt it was asked for, never the pool: the
+    /// sync fails for a retry instead (see
+    /// [`seal_attempts`](Self::seal_attempts)).
+    ///
+    /// The API key is a secret: set it from the environment,
+    /// `api_key = ${?POPSIGNER_API_KEY}`, not in the file.
+    #[serde(default)]
+    pub attester_signer: Option<bdp_attester_signer::SignerConfig>,
 }
 
 /// Extra TLS settings for the connection to the fingerprint service.
@@ -293,6 +317,7 @@ impl FingerprintConfig {
             future_skew_secs: DEFAULT_FUTURE_SKEW_SECS,
             tls: None,
             attester_key_file: None,
+            attester_signer: None,
         })
     }
 
