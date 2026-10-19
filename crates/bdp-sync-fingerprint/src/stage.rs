@@ -11,47 +11,21 @@ use bdp_fingerprint::eligibility::Window;
 use bdp_fingerprint::{FingerprintClient, FingerprintRequestItem, RecordFingerprint};
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange};
+use bdp_integration::types::Money;
 use bdp_integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
 };
 use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_sync_commitment::CommitmentChange;
+use bdp_sync_exchange_rate::{HasRecord, HasSettlement};
 use bdp_sync_prover::{Claim, ProvedChange};
 
-use crate::claim::{self, NotFingerprinted};
+use crate::claim::{self, ClaimRequest, NotFingerprinted};
 
 /// Domain separation for batch-context derivation, so no other hash over the
 /// same bytes can coincide with a context. Named in the deduplication network's
 /// own tag style, since the derivation is a contract shared with it.
 const CTX_DOMAIN: &[u8] = b"PSO-FP-v1-BDP-CTX";
-
-/// A pipeline item this stage can read a record out of.
-///
-/// The stage needs the record's own fields — identifier, amount, settlement date —
-/// which are wrapped differently depending on how many stages have run. Rather
-/// than constrain the inner stage to one concrete change type, this trait names
-/// the one thing required of it.
-pub trait HasRecord {
-    /// The record this item concerns, or `None` when it carries no record.
-    ///
-    /// A removal names only a transaction id, so there is nothing to fingerprint.
-    fn record(&self) -> Option<&Transaction>;
-}
-
-impl HasRecord for TransactionChange {
-    fn record(&self) -> Option<&Transaction> {
-        match self {
-            Self::Added(tx) | Self::Modified(tx) => Some(tx),
-            Self::Removed { .. } => None,
-        }
-    }
-}
-
-impl<C: HasRecord> HasRecord for CommitmentChange<C> {
-    fn record(&self) -> Option<&Transaction> {
-        self.change.record()
-    }
-}
 
 /// A change carrying the fingerprint of the record it concerns, or the reason
 /// it has none.
@@ -67,11 +41,23 @@ impl<C: HasRecord> HasRecord for CommitmentChange<C> {
 pub struct FingerprintedChange<C> {
     /// The change this stage received.
     pub change: C,
-    /// The record's fingerprint, or why it has none.
-    pub fingerprint: Result<RecordFingerprint, NotFingerprinted>,
+    /// The record's claim — its fingerprint and the amount the seal totals
+    /// for it — or why it has none.
+    pub claim: Result<Claimed, NotFingerprinted>,
     /// The deduplication context the record was claimed under (RFC-0015):
     /// what a batch seal is made for.
     pub ctx: [u8; 32],
+}
+
+/// What a claimed record carries: the fingerprint the service recorded,
+/// and the amount the seal totals for it — the record's settlement amount
+/// (RFC-0017), decided once by [`claim::request_for`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claimed {
+    /// The record's fingerprint.
+    pub fingerprint: RecordFingerprint,
+    /// The record's amount in the request's settlement currency.
+    pub amount: Money,
 }
 
 impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedChange<C> {
@@ -79,7 +65,11 @@ impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedC
         // The fingerprint is the claim's identity, not an attribute of it: the
         // seal's count and fold range over the distinct fingerprints the batch
         // won, so a record with none is not in the batch at all.
-        let Ok(fingerprint) = &self.fingerprint else {
+        let Ok(Claimed {
+            fingerprint,
+            amount,
+        }) = &self.claim
+        else {
             return None;
         };
         let tx = match &self.change.commitment_change().change {
@@ -95,9 +85,8 @@ impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedC
             ctx: self.ctx,
             fs_epoch: fingerprint.fs_epoch(),
             fingerprint: *fingerprint.as_bytes(),
-            currency: tx.amount.currency as u16,
-            units: tx.amount.base,
-            atto: tx.amount.atto,
+            units: amount.base,
+            atto: amount.atto,
             settlement,
         })
     }
@@ -273,7 +262,7 @@ impl<B> TransactionSyncFingerprinter<B> {
 impl<B> TransactionSyncIntegration for TransactionSyncFingerprinter<B>
 where
     B: TransactionSyncIntegration + 'static,
-    B::Change: HasRecord,
+    B::Change: HasRecord + HasSettlement,
 {
     type BatchInfo = FingerprintBatchInfo<B::BatchInfo>;
     type Change = FingerprintedChange<B::Change>;
@@ -330,15 +319,19 @@ where
         // owns both the rules and the vocabulary they are reported in. The
         // window and currency checks are filters rather than errors because the
         // service rejects a claim batch *whole* — one unsendable record would
-        // cost every record on the page its fingerprint.
-        let prepared: Vec<Result<FingerprintRequestItem, NotFingerprinted>> = batch
+        // cost every record on the page its fingerprint. The settlement
+        // verdict is the stage below's: a record that cannot be settled is
+        // not claimed (RFC-0017).
+        let prepared: Vec<Result<ClaimRequest, NotFingerprinted>> = batch
             .changes
             .iter()
-            .map(|change| claim::request_for(change.record(), now, self.window))
+            .map(|change| {
+                claim::request_for(change.record(), change.settlement(), now, self.window)
+            })
             .collect();
         let items: Vec<FingerprintRequestItem> = prepared
             .iter()
-            .filter_map(|prepared| prepared.as_ref().ok().cloned())
+            .filter_map(|prepared| prepared.as_ref().ok().map(|r| r.item.clone()))
             .collect();
 
         // `None` once the page has been through the service and lost: every
@@ -424,19 +417,21 @@ where
             .into_iter()
             .zip(prepared)
             .map(|(change, prepared)| {
-                let fingerprint =
-                    prepared.and_then(|item| claim::outcome_for(item.item_id(), outcomes.as_ref()));
+                let claim = prepared.and_then(|ClaimRequest { item, amount }| {
+                    claim::outcome_for(item.item_id(), outcomes.as_ref()).map(|fingerprint| {
+                        Claimed {
+                            fingerprint,
+                            amount,
+                        }
+                    })
+                });
 
-                self.count_record(match fingerprint {
+                self.count_record(match claim {
                     Ok(_) => "delivered",
                     Err(reason) => reason.label(),
                 });
 
-                FingerprintedChange {
-                    change,
-                    fingerprint,
-                    ctx,
-                }
+                FingerprintedChange { change, claim, ctx }
             })
             .collect();
 
@@ -444,7 +439,7 @@ where
             consent_id,
             account_id,
             page_size = changes.len(),
-            fingerprinted = changes.iter().filter(|c| c.fingerprint.is_ok()).count(),
+            fingerprinted = changes.iter().filter(|c| c.claim.is_ok()).count(),
             "fingerprinting stage completed a page",
         );
 
@@ -463,8 +458,10 @@ where
 mod tests {
     use std::sync::Mutex;
 
+    use bdp_exchange_rate::Rate;
     use bdp_integration::transaction::TransactionStatus;
     use bdp_integration::types::{Currency, Money};
+    use bdp_sync_exchange_rate::{ConvertedChange, NotConverted, Settlement};
     use chrono::Duration;
 
     use super::*;
@@ -478,14 +475,40 @@ mod tests {
         }
     }
 
-    /// Inner stage returning one prepared page of domain changes.
+    /// What the stage below hands up: a change and its settlement verdict.
+    type Converted = ConvertedChange<TransactionChange>;
+
+    /// A change the stage below could not settle, for `reason`.
+    fn unsettled(change: TransactionChange, reason: NotConverted) -> Converted {
+        ConvertedChange {
+            change,
+            settlement: Err(reason),
+            quoted: None,
+        }
+    }
+
+    /// A change settled at one into its own currency.
+    fn settled(change: TransactionChange) -> Converted {
+        let tx = change.record().expect("a record").clone();
+        ConvertedChange {
+            change,
+            settlement: Ok(Settlement {
+                source: tx.amount.currency,
+                rate: Rate::one(tx.amount.currency, Utc::now()),
+                amount: tx.amount,
+            }),
+            quoted: None,
+        }
+    }
+
+    /// Inner stage returning one prepared page of converted changes.
     struct MockInner {
-        batch: Mutex<Option<ChangeBatch<TransactionChange, TestBatchInfo, ()>>>,
+        batch: Mutex<Option<ChangeBatch<Converted, TestBatchInfo, ()>>>,
     }
 
     impl TransactionSyncIntegration for MockInner {
         type BatchInfo = TestBatchInfo;
-        type Change = TransactionChange;
+        type Change = Converted;
         type Summary = ();
 
         async fn load_changes(
@@ -613,7 +636,7 @@ mod tests {
     // ── the stage: failure handling, and context threading ───────────────
 
     fn stage(
-        changes: Vec<TransactionChange>,
+        changes: Vec<Converted>,
         state: BatchLoadingState<TestBatchInfo, ()>,
     ) -> TransactionSyncFingerprinter<MockInner> {
         let inner = Arc::new(MockInner {
@@ -653,7 +676,7 @@ mod tests {
                 inner: TestBatchInfo,
             },
             end_timestamp: Utc::now(),
-            settlement_currency: None,
+            settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: Default::default(),
             bank_identifier: None,
         }
@@ -666,11 +689,11 @@ mod tests {
         // have been claimed a minute later. Failing costs a retry; serving
         // costs the records.
         let now = Utc::now();
-        let changes = vec![TransactionChange::Added(tx(
+        let changes = vec![settled(TransactionChange::Added(tx(
             "t1",
             Some(now - Duration::days(1)),
             true,
-        ))];
+        )))];
         let stage = stage(changes, BatchLoadingState::Finished(()));
 
         let error = stage
@@ -685,16 +708,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_settled_record_reaches_the_service() {
+        // The service is unreachable here, so the request fails: what
+        // matters is that the record was not filtered out before the call.
+        let now = Utc::now();
+        let change = settled(TransactionChange::Added(tx(
+            "t1",
+            Some(now - Duration::days(1)),
+            true,
+        )));
+        let stage = stage(vec![change], BatchLoadingState::Finished(()));
+        let error = stage
+            .load_changes("consent", "account", "token", options())
+            .await
+            .expect_err("the record was sent to a service that is not there");
+        assert!(matches!(error, DomainError::TemporarilyUnavailable { .. }));
+    }
+
+    /// A record belongs in a settlement batch only when it can be settled:
+    /// under a settlement currency, a record the stage below left without
+    /// an amount is not sent to the service at all, and says so beside the
+    /// reason it has no amount. No call is made, so the unreachable service
+    /// is never noticed.
+    #[tokio::test]
+    async fn a_record_without_a_settlement_amount_is_not_claimed() {
+        let now = Utc::now();
+        let eligible = || tx("t", Some(now - Duration::days(1)), true);
+        let changes = vec![
+            unsettled(
+                TransactionChange::Added(eligible()),
+                NotConverted::RateOutOfTolerance,
+            ),
+            unsettled(
+                TransactionChange::Added(eligible()),
+                NotConverted::RateUnchecked,
+            ),
+            unsettled(
+                TransactionChange::Added(eligible()),
+                NotConverted::UnsupportedPair,
+            ),
+            unsettled(
+                TransactionChange::Added(eligible()),
+                NotConverted::RateUnavailable,
+            ),
+            unsettled(
+                TransactionChange::Added(eligible()),
+                NotConverted::ServiceError,
+            ),
+            unsettled(
+                TransactionChange::Added(eligible()),
+                NotConverted::AmountOverflow,
+            ),
+        ];
+        let stage = stage(changes, BatchLoadingState::Finished(()));
+
+        let batch = stage
+            .load_changes("consent", "account", "token", options())
+            .await
+            .expect("nothing to send is routine, not a failure");
+
+        assert_eq!(batch.changes.len(), 6);
+        for change in &batch.changes {
+            assert_eq!(
+                change.claim,
+                Err(NotFingerprinted::NotSettleable),
+                "{:?}",
+                change.change.settlement
+            );
+            assert!(
+                change.change.settlement.is_err(),
+                "the reason it has no amount travels beside it"
+            );
+        }
+        assert_eq!(
+            stage
+                .metrics
+                .fingerprint_records_total
+                .get_or_create(&OutcomeLabel {
+                    outcome: "not_settleable".to_string(),
+                })
+                .get(),
+            6
+        );
+    }
+
+    #[tokio::test]
     async fn a_page_with_nothing_eligible_makes_no_call_and_still_streams() {
         // Every record outside the window: the service is never contacted, and
         // sending even one of these would have failed the whole claim batch.
         let now = Utc::now();
         let changes = vec![
-            TransactionChange::Added(tx("old", Some(now - Duration::days(60)), true)),
-            TransactionChange::Removed {
-                id: "gone".to_string(),
-                id_hash: [1u8; 32],
-            },
+            settled(TransactionChange::Added(tx(
+                "old",
+                Some(now - Duration::days(60)),
+                true,
+            ))),
+            unsettled(
+                TransactionChange::Removed {
+                    id: "gone".to_string(),
+                    id_hash: [1u8; 32],
+                },
+                NotConverted::NoRecord,
+            ),
         ];
         let stage = stage(changes, BatchLoadingState::Finished(()));
 
@@ -708,7 +823,7 @@ mod tests {
             batch
                 .changes
                 .iter()
-                .map(|c| c.fingerprint.expect_err("no fingerprint"))
+                .map(|c| c.claim.clone().expect_err("no fingerprint"))
                 .collect::<Vec<_>>(),
             vec![
                 NotFingerprinted::SettledTooLongAgo,

@@ -50,7 +50,7 @@ message TcbComponent {
 // is bound into the enclave's IDENTITY report (AttestationReport.report_data),
 // so a verifier recomputes it and rejects a manifest that does not match.
 message RuntimeManifest {
-  // Version of the canonical form above. Currently 6.
+  // Version of the canonical form above. Currently 7.
   uint32 schema_version = 1;
   // Provider type: "mock", "plaid", "yapily", "teller". "mock" means
   // fabricated data.
@@ -103,6 +103,48 @@ message RuntimeManifest {
   // client trusts the platform root store. Sorted; part of the canonical
   // form (schema 5).
   repeated bytes upstream_pins = 13;
+  // The `host:port` the exchange-rate client dials (RFC-0017 `exchange_rate.endpoint`):
+  // the service every settlement amount's rate comes from. Part of the
+  // canonical form (schema 7, RFC-0018): appended after the upstream pins as
+  //   ... || u32le(len) || exchange_rate_endpoint
+  string exchange_rate_endpoint = 14;
+  // SHA-256 of each DER CA certificate the exchange-rate client trusts
+  // exclusively (`exchange_rate.tls.ca_certificate`). Empty when the
+  // connection is plaintext or verified against the platform root store.
+  // Sorted, deduplicated; canonical form (schema 7):
+  //   ... || u32le(n) || [exchange_rate_pin (32 bytes)]*
+  repeated bytes exchange_rate_pins = 15;
+  // The central-bank reference sources the rate check is enabled for
+  // (RFC-0018), one entry per (source key, fetch host); a source with
+  // several hosts is several entries. Sorted by (key, host). Empty when the
+  // reference check is disabled, which is how a verifier reads `enabled`.
+  // Canonical form (schema 7):
+  //   ... || u32le(n) || [u32le(len) || key || u32le(len) || host]*
+  repeated ReferenceSourceEntry reference_sources = 16;
+  // Tolerance of the reference check in basis points (500 = 5.00 %);
+  // disclosed whether or not the check is enabled. Canonical form
+  // (schema 7): ... || u32le(max_deviation_bps)
+  uint32 max_deviation_bps = 17;
+  // What a breach does: 0 = warn (the rate is applied, the breach counted),
+  // 1 = refuse (the settlement amount is withheld with
+  // SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE). Canonical form
+  // (schema 7): ... || u8(reference_mode)
+  uint32 reference_mode = 18;
+  // How many days before a record's settlement day a reference row may be
+  // dated when the banks published nothing on the day itself; a verifier
+  // refuses a route through an older or a later row. Canonical form
+  // (schema 7): ... || u32le(lookback_days), the last field.
+  uint32 lookback_days = 19;
+}
+
+// One enabled central-bank reference source of the runtime manifest
+// (RFC-0018): the `pso-cbr-providers` key and one host its adapter fetches
+// from — the name the bank's leaf certificate must carry.
+message ReferenceSourceEntry {
+  // `ECB`, `FED`, `ECB:CHF`, ...
+  string source_key = 1;
+  // The host the rows are fetched from, as sent in SNI.
+  string host = 2;
 }
 
 // The SRA's attester key certifying the enclave key (RFC-0008, design

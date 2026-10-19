@@ -20,6 +20,9 @@ volo-grpc = { workspace = true, features = ["rustls"] }
 # Async runtime — per-call deadline
 tokio.workspace = true
 
+# Batch chunks and single lookups in flight under `max_concurrent_calls`
+futures.workspace = true
+
 # Date/time — the instant a rate is quoted at
 chrono.workspace = true
 
@@ -32,9 +35,25 @@ tracing.workspace = true
 # Error handling
 thiserror.workspace = true
 
+[features]
+# `fake`: an in-process implementation of the contract for tests of this
+# crate and of its dependants, and for the `rates_standin` example.
+test-util = []
+
+[[example]]
+name = "rates_standin"
+required-features = ["test-util"]
+
 [dev-dependencies]
 # Config deserialization tests and the conformance vectors in `vectors/`.
 serde_json.workspace = true
+
+# The integration tests run the client against the crate's own fake service.
+bdp-exchange-rate = { path = ".", features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
+
+# The stand-in example logs what it serves.
+tracing-subscriber.workspace = true
 
 [build-dependencies]
 # gRPC code generation from the contract, exported from the BSR at build time

@@ -604,7 +604,7 @@ mod tests {
                         start_date: None,
                     },
                     end_timestamp: Utc::now(),
-                    settlement_currency: None,
+                    settlement_currency: bdp_integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::current(),
                     bank_identifier: Some(BankIdentifier::new(
                         BankIdentifierScheme::Aba,

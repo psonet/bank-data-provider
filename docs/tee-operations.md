@@ -26,7 +26,7 @@ that applies now.
 | Storage | Every store value sealed per record with XChaCha20-Poly1305 (RFC-0010, RFC-0014): consents and sync heads under the deployment key derived from the enclave secret, snapshots and tree states under a random key per UTC day kept in the store and dropped after 60 days (which erases them), heartbeats in plaintext; deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
 | What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the release signing key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
-| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; a seal proposed per claimed batch, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | Currency conversion for mixed batches, the L2 contract |
+| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; a seal proposed per claimed batch, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | The L2 contract |
 
 ---
 
@@ -759,7 +759,14 @@ are the same bytes the transaction below submits.
 - provider, upstream URL, provider environment, bank identifier scheme or
   credential id;
 - the SRS the proofs are made under (section 7.3);
-- the peer allow-list of an SNP deployment (section 2.2).
+- the peer allow-list of an SNP deployment (section 2.2);
+- the exchange-rate service: `exchange_rate.endpoint`, or the CA bundle in
+  `exchange_rate.tls.ca_certificate` (its pins are disclosed; RFC-0018);
+- the reference check: `exchange_rate.reference.enabled`, the `sources`
+  list (and so the hosts the adapters fetch from — a new build of the
+  adapters can move one), `max_deviation_bps`, `mode` and
+  `lookback_days` (RFC-0018). `window_days`, `max_route_len` and
+  `refresh_interval_secs` are not disclosed and change nothing here.
 
 Nothing about the deduplication committee is in the manifest (RFC-0015),
 so a committee key rotation never requires a re-signed registration.
@@ -988,9 +995,46 @@ Verification order, as the CLI does it and as a consumer should:
 4. **Commitment signature.** `verify_commitment_signature(consent_id,
    account_id, CommitmentFields { prev_commitment_root, commitment_root,
    next_cursor, transaction_count, sync_timestamp_secs, rm_digest,
-   sequence }, signature, enclave_pk)`. This is what binds the cursor
-   progression, the live count, the manifest and the account's sequence
-   number to the session.
+   sequence, evidence_digest }, signature, enclave_pk)`. This is what
+   binds the cursor progression, the live count, the manifest, the
+   account's sequence number and the reference evidence to the session.
+   `evidence_digest` is not on the wire either: it is
+   `evidence_digest(reference_evidence)` — the canonical digest of the
+   disclosed `reference_evidence`, all zero when the commitment carries
+   none (RFC-0018).
+4a. **Reference evidence** (RFC-0018). Three checks over what the digest
+   of step 4 stands for, all pure functions of the stream, the manifest
+   and the chains you resolve:
+   - `verify_reference_evidence_digest(evidence, &evidence_digest,
+     changes_carry_routes)`: a stream whose changes name
+     `reference_route`s must disclose evidence; disclosed evidence must be
+     what was signed.
+   - `verify_reference_sources(evidence, manifest, chains, roots, policy)`:
+     for every disclosed bank — its key is enabled in the manifest and its
+     host is the manifest's (and the registry's `reference_sources`) host
+     for that key; the chain resolved for its `leaf_sha256` hashes to it,
+     validates for server authentication at `observed_at` against `roots`
+     (`RootSet::bundled()` plus the registry's `reference_roots`) and
+     names the host. `chains` is what you resolved, keyed by leaf hash:
+     the provider serves each chain it observed at
+     `GET /tee/reference-certs/{leaf_sha256_hex}` on its management
+     surface (PEM, leaf first; 404 when it never saw the leaf), or a
+     Certificate Transparency log answers a fingerprint lookup. Cache the
+     verdict per leaf hash: a bank's leaf changes on rotation only.
+   - `verify_reference_route(RouteFields { route, from, to,
+     service_rate, has_settlement_amount, posted, settlement_day },
+     evidence, report.verified_keys(), manifest)` for every change with a
+     route: the record is posted and carries a settlement instant, the
+     indices resolve to rows of verified sources each dated within
+     `[settlement day − lookback_days, settlement day]`, the hops chain from
+     the record's currency to the settlement currency, the cross rate and
+     the deviation are recomputed (`deviation_bps`, the enclave's own
+     arithmetic from `bdp-seal-codec`) and compared with the manifest's
+     `max_deviation_bps`. Under `reference_mode = refuse` a change
+     carrying a settlement amount at a breaching rate fails
+     (`BreachUnderRefuse`); under `warn` the breach is in the returned
+     `Deviation`. A route that does not resolve is the enclave
+     contradicting itself and is a rejection under any policy.
 4b. **Proofs.** Load the SRS the prover runs (`install_srs_from_spec`,
    section 7) and confirm `check_srs_digest(manifest.srs_digest)`; then
    for every change `verify_change_proof(commitment_root,
@@ -1014,10 +1058,16 @@ Verification order, as the CLI does it and as a consumer should:
    provider is not `mock`, release build, production host and environment
    for the provider, non-zero sealing key, not the development SRS
    (`forbid_dev_srs`; `accepted_srs_digests` must be non-empty and pins
-   the SRS), a committee pinned, the bank-identifier scheme fits the
-   disclosed `jurisdiction`, and the upstream pinned to a CA the policy
-   lists for the provider (`accepted_upstream_pins`; a provider with no
-   list is refused; RFC-0016).
+   the SRS), the bank-identifier scheme fits the disclosed
+   `jurisdiction`, the upstream pinned to a CA the policy lists for the
+   provider (`accepted_upstream_pins`; a provider with no list is
+   refused; RFC-0016), and the reference check enabled with every source
+   accepted from the accepted host (`reference_sources`; a policy with
+   no list is refused), the tolerance within `max_accepted_deviation_bps`
+   and, when `require_refuse_mode`, the mode `refuse` (RFC-0018). The
+   manifest also discloses the rate service (`exchange_rate_endpoint`,
+   `exchange_rate_pins`), which the CLI prints and no policy field judges
+   yet.
 7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
    for the account and require the next commitment to carry
    `sequence + 1` with that root as its `prev_commitment_root`
@@ -1028,13 +1078,26 @@ Verification order, as the CLI does it and as a consumer should:
 
 Steps 1, 2, 5 and 6 depend only on the boot identity, so their result may
 be cached per `(enclave_public_key, rm_digest)`, for as long as the CRL
-consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload.
+consulted in step 2 is current; steps 3, 4, 4b and 7 run per payload, and
+step 4a's chain verdicts cache per leaf hash.
 The measurements step 2 accepts should come from a release fragment the
 release signing key signed (section 10), not from a file someone handed
 you. The library is `bdp-sync-validator`; the C FFI (built with
 `cargo build -p bdp-sync-validator --features ffi`) exposes
-`bdp_verify_change_signature`, `bdp_verify_commitment_signature` and
-`bdp_verify_proof` for non-Rust consumers.
+`bdp_verify_change_signature`, `bdp_verify_commitment_signature` (with
+the `evidence_digest` argument since RFC-0018) and `bdp_verify_proof` for
+non-Rust consumers.
+
+The CLI runs step 4a with `--settlement-currency <CODE>` (so the stream
+carries rates and routes), `--reference-certs-url http://<management
+host:port>` (chains are fetched from the provider's retrieval endpoint,
+once per leaf), `--reference-cert <pem>` (a chain you resolved yourself,
+leaf first; repeatable) and `--reference-root <pem>` (roots beyond the
+bundled set and the registry's; repeatable). It prints the evidence
+summary — every source with its leaf hash and observation time, the row
+count, a `REF` column with each change's recomputed deviation and the
+breaches — beside the manifest, which now also shows the rate service, the
+enabled sources, the tolerance and the mode.
 
 What verification does **not** tell you: that the bank data itself is
 genuine. The commitment and signatures prove the attested code emitted
@@ -1058,6 +1121,11 @@ document rather than a set of flags (RFC-0013):
   "srs_digests":  [ "61c0…" ],
   "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
   "upstream_pins": { "teller": [ "4f8b…" ] },
+  "reference_sources": { "ECB": "data-api.ecb.europa.eu", "FED": "www.federalreserve.gov" },
+  "reference_roots": [],
+  "max_accepted_deviation_bps": 500,
+  "require_reference_check": true,
+  "require_refuse_mode": false,
   "release_signers": [ { "public_key": "5f9c…", "label": "release signing key" } ],
   "amd_crls": [ "-----BEGIN X509 CRL-----…" ],
   "revoked_chip_ids": [],
@@ -1079,6 +1147,11 @@ document rather than a set of flags (RFC-0013):
 | `revoked_chip_ids` | Chip ids this verifier no longer trusts (section 10). |
 | `revoked_measurements` | Launch measurements withdrawn by this verifier; removed from the merge whoever signed them (section 10). |
 | `local_attestation_keys` | Local-profile signing keys accepted (section 10). |
+| `reference_sources` | Per central-bank source key, the one host a deployment may fetch it from; under production every enabled source of a manifest must be listed with this host (RFC-0018). |
+| `reference_roots` | PEM root certificates (one string or a list) bank chains may validate against, on top of the bundled Mozilla roots (RFC-0018). |
+| `max_accepted_deviation_bps` | Cap on the reference tolerance a manifest may disclose (RFC-0018). Absent means no cap (`u32::MAX`); the check runs either way. Merging takes the minimum. |
+| `require_reference_check` | Refuse a manifest whose reference check is disabled; implied by `require_production` (RFC-0018). |
+| `require_refuse_mode` | Refuse a manifest in `warn` mode (RFC-0018). Off by default: `refuse` is not the recommended mode until the deviation distribution is known. |
 
 `amd_crls`, `revoked_chip_ids`, `revoked_measurements` and
 `local_attestation_keys` are the revocation and trust-root inputs of
@@ -1121,8 +1194,11 @@ discloses (section 9.3).
 
 `cli transaction load … --registry policy.json --release-fragment
 attestation-registry-1.4.0.json` merges the policy files (lists union,
-floors take the maximum, `require_production` if any says so), adds the
-fragment's signed measurements, and the flags add to the result. Library consumers load the same file with
+floors take the maximum, `max_accepted_deviation_bps` the minimum, the
+booleans if any says so, a `reference_sources` key the host of the first
+file that named it), adds the fragment's signed measurements, and the
+flags add to the result. The reference fields are policy fields: a
+fragment cannot add a root, a source or a requirement. Library consumers load the same file with
 `VerifierRegistry::load` and derive `attestation_policy()` and
 `source_policy()`. A malformed file is refused
 naming the field. `deploy/verifier/registry.example.json` is a template.
@@ -1743,7 +1819,10 @@ What to do with them in practice:
   counts the whole account.
 - **A count lower than the records delivered is normal.** Records another
   SRA claimed first arrive without a fingerprint and are not part of the
-  batch; so are repeat deliveries of one record.
+  batch; so are repeat deliveries of one record, and — under a
+  `settlement_currency` — records the provider could not settle
+  (`FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE`, the settlement skip reason
+  beside it saying why), which are never claimed (RFC-0017).
 - **`f_fold` is for a verifier, not for an eye.** Comparing the first
   bytes tells you two seals are not the same batch; agreeing on the full
   value is what the standalone verifier and the service do.
@@ -1762,19 +1841,20 @@ enclave verifies the handle under exactly those, and the seal discloses
 both. A committee key rotation therefore touches no BDP configuration, no
 manifest digest and no registration.
 
-One setting decides whether this deployment seals at all — the
-organisation's attester credential:
+Every deployment proposes a seal for each claimed pool. The
+organisation's attester credential signs the proposals, with one optional
+knob beside it:
 
 ```hocon
 fingerprint {
   attester_key_file = "/etc/bdp/attester.seed"          # the organisation's credential
+  seal_attempts = 3                                     # proposals per pool within one sync
 }
 ```
 
 The file must hold the key of `fingerprint.attester`; a mismatch is a
-startup failure. There is no separate flag: the request is authenticated
-by a signature this key makes, so a deployment without the key has
-nothing to send.
+startup failure. Without the setting the provider still starts, and its
+proposals go unsigned (section 9.5).
 
 **The fingerprint service must accept the address.** It holds no public
 keys — it recovers the signer of each proposal and asks whether that
@@ -1795,12 +1875,10 @@ The refusal is correct; keep the deployment from provoking it with
 only rewritten when the volume root does not already match. The first
 committee restart after the initial DKG is where this shows up.
 
-The boot log says which of the two is in force, once, at startup:
+The boot log confirms it, once, at startup:
 
 ```text
-INFO batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=0x9f2c…
-INFO batch sealing: no fingerprint.attester_key_file, so no seal is proposed and syncs
-     complete without a settlement certificate (RFC-0015) attester=9f2c…
+INFO batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=0x9f2c… seal_attempts=3
 ```
 
 ### 9.2 What to expect per batch
@@ -1811,9 +1889,8 @@ Every claimed batch of every sync ends in exactly one
 | `outcome` | What happened |
 |---|---|
 | `sealed` | the committee certified the batch; the `SyncCommitment` carries its `BatchSeal` |
-| `not_served` | no proposal was made (no attester key), or the batch is sealed and the committee could not sign for its epoch — the batch stays sealed on the service and may be certified later, but this sync completes without one. Not an error |
-| `committee_error` | the service refused the proposal or could not be reached; the log carries its reason |
-| `mixed_currencies` | the batch's claimed records span currencies, so there is no total to certify — not sealed until conversion exists |
+| `unavailable` | no certificate within `fingerprint.seal_attempts` proposals, for reasons a later sync can fix: the service timed out, was unreachable or answered with a transient status, or recorded the attempt without certifying it. **The sync fails with `UNAVAILABLE`**, and the consumer's retry of the same cursor proposes again |
+| `committee_error` | the service refused the proposal; no retry changes that, so the sync completes and this pool carries no seal. The log carries its reason |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
 | `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
 | `epoch_entry_invalid` | the directory entry delivered with the certificate is not a consistent entry for the epoch and key the handle verified under — a broken or dishonest service |
@@ -1855,23 +1932,37 @@ days late does not trip it (its settlement opens the window). Until the
 fingerprint service exports `YYYYMMDD` days (PL-406), the genesis-relative
 index it sends counts as `not_a_date` on every seal.
 
-A `SealBatch` that times out is not a lost seal. The BDP reads the
-finalized record once (`GetSealedBatch`) and uses the certificate it
-returns, which is byte-identical; it does not propose the batch a second
-time within the call. If the read finds nothing sealed, the outcome is
-`committee_error` and the next sync of that account proposes afresh under
-the same context.
+**A seal is retried inside the sync.** Each pool gets up to
+`fingerprint.seal_attempts` proposals (default 3, at least 1), with pauses
+of 0.5 s, 1 s, 2 s, … between them, and each proposal re-sends the
+identical request, which the service answers idempotently. A `SealBatch`
+that times out is not a lost seal: the BDP first reads the attempt back by
+its `seal_id` (`GetSealedBatch`) and uses the certificate stored on it,
+proposing again only if the read finds none. Each retry logs `batch seal
+not obtained, proposing again` with its reason and the attempt number. A
+refusal is not retried. The sync request waits on all of it — up to
+`seal_attempts × (timeout_secs + one recovery read)` per pool, plus the
+pauses, pools one after another — so the consumer's deadline for a sync has
+to allow for that.
 
-**A re-run of a failed sync is safe by construction.** The seal id is the
-batch's, derived from the context and the account's commitment sequence,
-and both are stable until the batch commits — so the re-run sends the
-identical `(context, seal_id, count, f_fold)` tuple and the service answers
-it idempotently with the certificate it already made. There is nothing to
-tune here and no backoff to configure. The failure mode this rules out is
-the opposite one: a *different* tuple over a cursor already sealed is
-equivocation, the service refuses it, and that batch stays uncertified. If
-you ever see that, the two views of the batch have diverged (see the
-`count or fold` reason above) — it is not something to retry.
+**A re-run of a failed sync is a new attempt.** The seal id derives from
+the context, the account's commitment sequence and the pool, and the
+sequence advances when the commitment is emitted, before anything is
+sealed. A consumer that retries the same cursor therefore seals the same
+batch (same context, same pool) under a new `seal_id`. The service keeps
+every attempt and accepts a new one while the batch is only proposed — a
+seal request does not freeze the pool; settlement does — as long as its
+count and fold describe the pool as it stands now. Two consequences:
+
+- the pools the failed run had already sealed are sealed again by the
+  re-run, not lost;
+- a re-run that claims **fewer** records than the earlier run (the bank
+  dropped one between the two) cannot seal that pool: the earlier run's
+  claim stays in the service's pool, so the count and fold are refused as
+  `committee_error`, and that pool is delivered without a seal.
+
+The same `seal_id` with other contents is a conflict, refused as
+`committee_error`.
 
 ### 9.3 What a verifier does
 
@@ -1930,15 +2021,26 @@ the key it was made under, and there is no way to invalidate a signature
 the enclave already made. Whether a settlement against a retired key is
 still *accepted* is L2's decision, taken against the epoch directory.
 
-### 9.5 A deployment that does not seal
+### 9.5 A provider without the attester key
 
-Without `fingerprint.attester_key_file` every sync logs once `no attester
-key configured: this deployment proposes no batch seals, so syncs
-complete without a settlement certificate`, `seals` is empty and every
-claimed batch counts as `not_served`. Nothing else changes: records are still claimed,
-still delivered with their fingerprints, and a later boot that gains the
-key seals the batches it claims from then on. Seals are not retroactive —
-a batch is sealed by the sync that claimed it, or not at all.
+A provider without `fingerprint.attester_key_file` starts, warns at boot
+(`batch sealing: no fingerprint.attester_key_file, so seal proposals are
+unsigned; …`), and proposes every seal with an empty `attester_sig`,
+declaring `fingerprint.attester` as usual. What happens next is the
+fingerprint service's configuration:
+
+- **It does not authenticate attesters** (`attesters { authenticate =
+  false }`, a development setting there): it records the declared attester
+  as is and certifies the batch like any other. The seal verifies the same
+  way; nothing in it says the proposal was unsigned.
+- **It authenticates attesters** (any other setting): it refuses the
+  proposal (`PERMISSION_DENIED`). That refusal is final for the pool, so
+  the sync completes and the pool is delivered without a seal, counted as
+  `prover_seals_total{outcome="committee_error"}`.
+
+Seals are not retroactive — a batch is sealed by a sync that claimed it,
+or not at all — so in the second case every record such a provider claims
+is unsettleable. Against an authenticating service, configure the key.
 
 ### 9.6 Advancing the committee's epoch chain on L2
 
@@ -2277,8 +2379,7 @@ puts real digests there.
   signed with the organisation's attester key, and the enclave verifies the
   committee's handle under the key and tag delivered with it before signing
   `settle_sig`. A deployment whose address the fingerprint service does not
-  accept produces no seals, and neither does a batch whose claimed records
-  span currencies. A batch whose records straddle a committee epoch
+  accept produces no seals. A batch whose records straddle a committee epoch
   boundary is sealed once per epoch pool, under one context.
 - **Continuity is deployment-local.** Syncs of one account are serialized
   and a rolled-back or cloned instance quarantines itself (section 8), but
@@ -2380,8 +2481,8 @@ teller {                                       # likewise plaid { … } / yapily
 
 fingerprint {                                  # RFC-0015: no committee is configured — it is
                                                # disclosed with each seal (section 9.1)
-  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential and the sealing
-                                               # switch; address must be `attester`, and the
+  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential;
+                                               # address must be `attester`, and the
                                                # service must accept it (section 9.1)
 }
 
@@ -2417,10 +2518,10 @@ commitment {
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
-| Batch sealing | `batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=…`, or `batch sealing: no fingerprint.attester_key_file, so no seal is proposed … attester=…` |
+| Batch sealing | `batch sealing: proposing signed seals to the deduplication committee (RFC-0015) attester=… seal_attempts=…`; without the key, the warning `batch sealing: no fingerprint.attester_key_file, so seal proposals are unsigned; …` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
-| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; with no key: `no attester key configured: this deployment proposes no batch seals …`; refused: `batch not sealed … error=committee: …` |
-| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `not_served`, `mixed_currencies`, `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
+| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; refused: `batch not sealed … error=committee: …` (for an unsigned proposal the error ends `(the proposal was unsigned: no fingerprint.attester_key_file, …)`) |
+| Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `unavailable` (the sync failed for a retry), `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
 | Seal day mismatch (metric, alert on it) | `prover_seal_day_mismatches_total{reason}` — `not_a_date`, `out_of_span`: the committee's `worldwide_day` cannot date the batch; the seal is still made (section 9.2). Log: `batch sealed under a day that cannot date it: …` |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |

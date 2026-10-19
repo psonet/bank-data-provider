@@ -1,6 +1,6 @@
 # RFC-0017: Settlement Amount — Currency Conversion in the Provider
 
-- **Status**: Stage 1 implemented (the provider converts); stages 2–4 planned — see "Stages"
+- **Status**: Stages 1, 4 and 5 implemented (the provider converts, the seal totals the settlement amounts, batch lookup); stage 2 external; stage 3 specified by RFC-0018 — see "Stages"
 - **Created**: 2026-09-11
 - **Depends on**: RFC-0002 (delta sync response, `TransactionChange`),
   RFC-0015 (batch seal, `certified_total`), RFC-0016 (upstream pinning in
@@ -62,10 +62,9 @@ message ListTransactionsRequest {
   google.protobuf.Timestamp end_timestamp = 5;
 
   // The currency the caller settles this consent in. Drives
-  // settlement_amount and exchange_rate on every change and, once the
-  // whole batch converts, BatchSeal.certified_total. Absent: changes are
-  // delivered without a settlement amount and with skip reason
-  // NO_SETTLEMENT_CURRENCY, and the batch is not totalled.
+  // settlement_amount and exchange_rate on every change and
+  // BatchSeal.certified_total. Required: absent (UNSPECIFIED) is
+  // INVALID_ARGUMENT, as is a code that is not ISO 4217.
   net.pso.common.v1.Currency settlement_currency = 6;
 }
 ```
@@ -258,44 +257,57 @@ wrapping each change in a `ConvertedChange<C>`, exactly as
 `content_hash` are untouched.
 
 ```text
-provider adapter → commitment → fingerprint → exchange-rate → prover → gRPC
+provider adapter → commitment → exchange-rate → fingerprint → prover → gRPC
 ```
 
 - **Below the commitment stage**, for the reason `bdp-sync-fingerprint`
   gives for itself: a derived value has no place in the authenticated state
   whose roots chain across syncs, and a value that depends on an upstream's
   reachability must not move a record's hash.
-- **Below the fingerprint stage.** The fingerprint is a function of the
-  record as the bank reported it; it does not depend on the settlement
-  currency or the rate, so conversion has no business ahead of it. The
-  stage wraps a `FingerprintedChange<C>` and so knows whether the record
-  was claimed, which is what the seal total needs.
-- **Above the prover**, delegating `ProvedChange` to the wrapped change so
-  the RFC-0004 signing payload is byte-identical. The settlement amount is
-  not under the per-change signature yet, for the same reason `F` is not
-  (RFC-0015): binding it moves producer and verifiers together.
+- **Above the fingerprint stage** — it runs first, and the fingerprint
+  stage wraps its change — because a record belongs in a settlement batch
+  only when it can be settled. The fingerprint stage
+  claims a record into the deduplication batch — a claim that cannot be
+  undone, and one the batch's certified total is made over — so the
+  settlement verdict must exist before the claim goes out. The fingerprint
+  itself is a function of the record as the bank reported it and does not
+  depend on the rate, so nothing about the claim changes for a record that
+  is settled. The fingerprint stage wraps a `ConvertedChange<C>` and reads
+  the verdict through `HasSettlement`; its eligibility gains one rule,
+  evaluated last so the more specific reasons keep their identity: under a
+  settlement currency, a record without a settlement amount is **not
+  claimed**, delivered with `FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE` beside
+  its `settlement_amount_skip_reason` (and, for a refused rate, still its
+  `exchange_rate` with route). Every request names a settlement currency
+  (a request without one is rejected, see "What the wire carries"), so a
+  claim always carries a settlement amount, which is what the seal totals
+  (see "The certified total").
+- **Above the prover**, delegating `ProvedChange` through the fingerprint
+  stage to the commitment change so the RFC-0004 signing payload is
+  byte-identical. The settlement amount is not under the per-change
+  signature yet, for the same reason `F` is not (RFC-0015): binding it
+  moves producer and verifiers together.
 
-One consequence of this order is written down rather than designed away:
-a record can be **claimed and not converted** (a permanent conversion
-failure on an eligible record). The seal totals the claimed records, so
-such a batch has no total and is not sealed — the same disposition as a
-batch that spans currencies today — while the records themselves are still
-delivered. In practice the case is narrow: the fingerprint stage already
-skips currencies the deduplication service does not support
-(`FINGERPRINT_SKIP_REASON_UNSUPPORTED_CURRENCY`), and the set of pairs a
-rate service quotes is a superset of that. If the case turns out to bite,
-"convertible" can become a fingerprint eligibility rule later; nothing here
-prevents it.
+The stage first ran between the fingerprint stage and the prover, and the
+consequence — a record **claimed and not converted**, leaving its batch
+without a total — was written down rather than designed away. RFC-0018's
+`refuse` mode made it bite: a rate the reference check refused could only
+withhold the amount of a record already in the batch, so the batch went
+unsealed. The order above is the "convertible" eligibility rule that
+paragraph anticipated, and under `refuse` it extends to "checked":
+a record whose rate the check could not judge is not settled and not
+claimed either (RFC-0018 "Configuration").
 
 Failure policy is the fingerprint stage's:
 
 | Outcome | Effect |
 |---|---|
-| Same currency | `settlement_amount = amount`, rate exactly one |
-| Rate obtained | `settlement_amount`, `exchange_rate` set |
-| Retryable error (transport, deadline, rate-limited) | The request fails with a retryable status; the cursor does not advance; the consumer retries the page |
-| Permanent error (unsupported pair, no rate for the instant) | Delivered with `settlement_amount_skip_reason`; fingerprinted and claimed as usual; a batch containing such a record is not totalled and gets no seal |
-| No `settlement_currency` on the request | Every record carries reason `NO_SETTLEMENT_CURRENCY`; the batch is not totalled |
+| Same currency | `settlement_amount = amount`, rate exactly one; claimed |
+| Rate obtained (and, under `refuse`, checked within tolerance) | `settlement_amount`, `exchange_rate` set; claimed |
+| Retryable error (transport, deadline, rate-limited) | The request fails with a retryable status before any claim of the page goes out; the cursor does not advance; the consumer retries the page |
+| Permanent error (unsupported pair, no rate for the instant, a service failure, overflow) | Delivered with `settlement_amount_skip_reason` and **not claimed**: `fingerprint_skip_reason = NOT_SETTLEABLE`; the batch totals and seals over the records that were |
+| Reference check refused (`refuse` mode: a breach, or a check that could not run) | As a permanent error, with `RATE_OUT_OF_TOLERANCE` or `RATE_UNCHECKED` and the rate still on `exchange_rate` (RFC-0018) |
+| No `settlement_currency` on the request | The request fails with `INVALID_ARGUMENT` before anything loads, as for a code that is not ISO 4217: without a settlement currency no record could be settled, so none could be claimed |
 
 ### What the wire carries
 
@@ -322,6 +334,15 @@ message TransactionChange {
   SettlementAmountSkipReason settlement_amount_skip_reason = 11;
 }
 
+enum FingerprintSkipReason {
+  // ... RFC-0015's values ...
+  // The request named a settlement currency and the record has no
+  // settlement_amount in it; settlement_amount_skip_reason says why. A
+  // record belongs in a settlement batch only when it can be settled,
+  // so it was not claimed.
+  FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE = 11;
+}
+
 // In net.pso.sra.provider.transaction.v1. 1 `source` = `rate`, where
 // rate.currency is the settlement currency and (units, atto) the
 // 18-decimal fixed point — the same shape the rate service returns.
@@ -336,15 +357,22 @@ message ExchangeRate {
 enum SettlementAmountSkipReason {
   SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED = 0;
   SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD = 1;              // REMOVED change, nothing to convert
-  SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY = 2; // the request named none
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY = 2; // never sent: such a request is rejected
   SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR = 3;
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE = 4;       // no rate for that instant
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE = 5;  // reference check, refuse mode
+  SETTLEMENT_AMOUNT_SKIP_REASON_SERVICE_ERROR = 6;
+  SETTLEMENT_AMOUNT_SKIP_REASON_AMOUNT_OVERFLOW = 7;
+  SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION = 8;
+  SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT = 9;
+  SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNCHECKED = 10;        // reference check could not run, refuse mode (RFC-0018)
+  SETTLEMENT_AMOUNT_SKIP_REASON_NOT_SETTLED = 11;           // pending or cancelled: rated at settlement only
 }
 ```
 
 The `REMOVED` change carries no record and so no amount; the consumer
-already holds the previous settlement amount for it.
+already holds the previous settlement amount for it. A consumer MUST
+tolerate a skip reason it does not know, in either enum.
 
 ### Arithmetic and the quote instant
 
@@ -354,13 +382,14 @@ already holds the previous settlement amount for it.
   applying while both compute, so the two can be compared bit for bit.
   Conformance vectors (amount, rate, expected) live in the crate and are
   exported for a consumer to run against the implementation it retires.
-- The quote instant is **the record's initialization time** — the instant
-  the bank booked it, which is also when the transacting party saw the
-  price — falling back to the settlement time only for a record that
-  carries no initialization time. This is the instant consumers quote at
-  today, so the switch changes no settled value. The worldwide day a
-  record settles on is still derived from its settlement time; the two
-  instants may fall on different days, as they do today.
+- The quote instant is **the record's settlement time**, and only a
+  settled (posted) record is quoted: a pending or cancelled record carries
+  `NOT_SETTLED` and no rate, and a posted record without a settlement time
+  carries `NO_QUOTE_INSTANT`. Settlement is the instant the record's
+  fingerprint and claim pool are already taken from (RFC-0015), so the
+  rate, the reference check's quote day (RFC-0018) and the seal read one
+  instant. A settlement day the reference banks publish nothing on is
+  served by their latest publication within `lookback_days` before it.
 - The instant is a property of the record, never the wall clock, and the
   service contract requires a historical instant to answer identically on
   every call. Together these make the total deterministic: a retried sync
@@ -372,16 +401,18 @@ already holds the previous settlement amount for it.
 The exchange-rate service is an upstream the enclave talks to. Its
 connection is configured the way the fingerprint service's is
 (`exchange_rate.tls_enabled`, an optional `tls { ca_certificate,
-server_name }` block whose CA is *added* to the platform roots), and the
-endpoint and transport are logged at boot.
+server_name }` block), and the endpoint and transport are logged at boot.
 
-Disclosing it in the attested runtime manifest is **deferred**. RFC-0016's
-`upstream_pins` are, by definition, the CA digests of the *provider's*
-upstream client and are what the verifier's per-provider policy is checked
-against; appending the rate service's CA to that list would make every
-conforming verifier reject the stream. A separate manifest field for the
-rate service is a manifest schema bump, which is its own change with its
-own verifier update, and is listed as a follow-up below.
+The endpoint and the CA are disclosed in the attested runtime manifest
+since schema 7 (RFC-0018 stage 3: `exchange_rate_endpoint`,
+`exchange_rate_pins`), which resolved what this RFC first deferred.
+RFC-0016's `upstream_pins` stay, by definition, the CA digests of the
+*provider's* upstream client and are what the verifier's per-provider
+policy is checked against; the rate service has its own field. With the
+disclosure the trust semantics became those of `upstream_pins`: a
+configured `ca_certificate` is trusted **exclusively**, no longer added
+to the platform roots, so the pins name exactly the CAs the client
+accepts and an empty list means the platform root store (or plaintext).
 
 The request carries `(source, quote, at)` and nothing else. No amount, no
 identifier and no account leaves the enclave, so the upstream learns which
@@ -389,7 +420,119 @@ currency pairs a deployment converts at which instants and nothing about
 whose records they were. `docs/data-flow-and-classification.md` gains the
 row.
 
+### Batch rate lookup
+
+The stage above asks the service for one rate per foreign-currency record,
+eight calls in flight per page. A page of a hundred such records is a
+hundred round trips for what is usually a handful of distinct answers,
+because records on a page share days and a service quotes at some
+granularity (`time_window`). The contract gains one additive method, and
+the client gains the batching around it.
+
+**Rates, not conversions.** The batch asks for rates only. The enclave
+keeps computing `amount × rate` in measured code, half-up to 18 decimals,
+so a consumer recomputes every settlement amount from the delivered rate
+exactly as today, and nothing the service returns is signed without being
+re-derived. A service that converted amounts would also receive the
+amounts, which today never leave the enclave (see "Egress and
+classification"); the batch discloses exactly what the single call does,
+`(source, settlement, at)`, plus a request-local index.
+
+**Request-local references.** Items are matched by a `ref` the client
+assigns per request — never by fingerprint, which is the deduplication
+committee's identifier and would make records linkable across services,
+and never by anything derived from the record.
+
+```protobuf
+service CurrencyExchangeRateService {
+  rpc GetExchangeRate(GetExchangeRateRequest) returns (GetExchangeRateResponse);
+  // Same determinism promise as GetExchangeRate: a historical instant
+  // answers identically on every call, in a batch or alone.
+  rpc BatchGetExchangeRates(BatchGetExchangeRatesRequest) returns (BatchGetExchangeRatesResponse);
+}
+
+message BatchGetExchangeRatesRequest {
+  net.pso.common.v1.Currency settlement_currency = 1;
+  message Query {
+    uint32 ref = 1;                                  // request-local, echoed back
+    net.pso.common.v1.Currency source_currency = 2;
+    google.protobuf.Timestamp timestamp = 3;
+  }
+  repeated Query queries = 2;                        // at most MAX_BATCH (256), a hard limit of the contract; the client chunks
+}
+
+message BatchGetExchangeRatesResponse {
+  enum ItemStatus {
+    ITEM_STATUS_UNSPECIFIED = 0;
+    ITEM_STATUS_OK = 1;
+    ITEM_STATUS_UNKNOWN_SOURCE_CURRENCY = 2;         // never retry
+    ITEM_STATUS_RATE_NOT_FOUND = 3;                  // no rate for that instant; never retry
+  }
+  message Result {
+    uint32 ref = 1;
+    ItemStatus status = 2;
+    GetExchangeRateResponse rate = 3;                // set only when status == OK
+  }
+  repeated Result results = 1;                       // exactly one per query
+}
+```
+
+**Two levels of failure.** Everything retryable is call-level and stays a
+gRPC status with the `method_errors` annotation, as for the single call:
+`UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED` retry;
+`INVALID_ARGUMENT` with `UnsupportedSettlementCurrencyError` for the
+batch's one settlement currency, `INVALID_ARGUMENT` with
+`BatchTooLargeError` for a batch over the contract's hard limit of 256 (an
+empty detail: the bound is fixed, no service may announce one of its own,
+and the caller knows how many queries it sent), and `INTERNAL` never
+retry. What is left per item is permanent and a closed
+set, so it is an enum rather than a `google.rpc.Status` per item: the
+client knows the currency and instant it asked for, so the error needs no
+payload. A consumer MUST tolerate an `ItemStatus` it does not know.
+
+**Client mapping.** `UNKNOWN_SOURCE_CURRENCY` is skip reason
+`UNSUPPORTED_PAIR`; `RATE_NOT_FOUND` is `RATE_UNAVAILABLE`; an unknown
+status value is treated as `RATE_UNAVAILABLE` and counted
+(`exchange_rate_batch_unknown_status_total`). A response that is missing a
+`ref`, repeats one, or answers a `ref` never asked is malformed and fails
+the call as permanent, since the client cannot tell which records it
+covers.
+
+**Client behaviour.** `ExchangeRateSource` gains
+`rates(&[Query]) -> Vec<Result<Rate, ExchangeRateError>>` with a default
+implementation that loops over `rate`, so a table in a test and a service
+without the batch method keep working. The gRPC implementation:
+
+1. collects a page's foreign-currency records and deduplicates them to
+   distinct `(source, at)` keys — records at the same instant are one
+   query;
+2. answers from a **session cache** first: a rate whose `time_window`
+   covers another record's instant is reused without asking, so the cut
+   applies even before the service adopts the method;
+3. chunks the remaining keys at `MAX_BATCH` and issues the chunks with the
+   existing concurrency bound, the per-call deadline scaled by chunk size
+   from `timeout_secs`. `MAX_BATCH` is the contract's hard limit, so a
+   `BatchTooLargeError` is a service that violates the contract: the call
+   fails as permanent and the client never re-chunks;
+4. maps results back by `ref` and applies the conversion per record.
+
+The stage therefore moves from streaming records through eight concurrent
+single calls to a per-page collect, deduplicate, fetch once, apply
+pattern — the same shape the fingerprint stage already has for claiming a
+page. Whether the service offers the batch method is a capability the
+client learns from an `UNIMPLEMENTED` status on first use and remembers
+for the process lifetime, falling back to single calls; the
+`exchange_rate.batch = false` key forces the fallback.
+
+The RFC-0018 reference check is unaffected: its decorator checks each
+returned rate as it does today, per record, after the batch returns.
+
 ### The reference check
+
+> Superseded in detail by [RFC-0018](0018-reference-rate-check.md). The
+> paragraphs below are the original sketch; RFC-0018 replaces the
+> configuration block, moves the banks from the manifest's pins to
+> per-sync attested evidence, and specifies the cache and the route.
 
 An exchange-rate service is one source. The stage checks each rate it
 applies against the reference rate of the quote currency's central bank,
@@ -431,18 +574,21 @@ not publish).
 
 ### The certified total
 
-With claimed records carrying a `settlement_amount` in the request's
-currency, RFC-0015's step "sums the certified total over exactly the
-records this sync claimed, in one currency" becomes: sum
-`settlement_amount` over the claimed records. `SealError::MixedCurrencies`
-retires in favour of `SealError::Unconverted`, raised when a claimed record
-carries no settlement amount; the batch is then delivered unsealed, as a
-mixed batch is today. The `settle_sig` body's `u16le(currency) ‖ u64le(units) ‖
-u64le(atto)` is then a statement the enclave can make about a mixed batch,
-and the consumer's check — recompute the sum from the delivered
-settlement amounts and compare before submitting — is the one the
-`BatchSeal` comment already promises. The request's `settlement_currency`
-is the currency of the seal.
+With every claimed record carrying a `settlement_amount` in the request's
+currency — the pipeline order above guarantees it — RFC-0015's step "sums
+the certified total over exactly the records this sync claimed, in one
+currency" becomes: sum `settlement_amount` over the claimed records. The
+fingerprint stage's `Claim` carries the settlement amount, so the prover's
+tally needs no change and no `SealError::Unconverted` is needed: a claimed
+record without a settlement amount cannot exist under a settlement
+currency. Every request names one, so `SealError::MixedCurrencies` is
+gone: the claims carry no currency of their own, and the prover totals
+every batch in the request's settlement currency. The `settle_sig` body's
+`u16le(currency) ‖ u64le(units) ‖ u64le(atto)` is thereby a statement the
+enclave can make about every batch, and the consumer's check — recompute the sum from the
+delivered settlement amounts over the fingerprinted records and compare
+before submitting — is the one the `BatchSeal` comment already promises.
+The request's `settlement_currency` is the currency of the seal.
 
 ### The consumer's side
 
@@ -485,7 +631,7 @@ each other.
   documents the section.
 - **Milestone**: met as far as this repository can show — the stage's tests
   cover the same-currency path, a foreign record quoted at its
-  initialization instant, a request without a settlement currency, removals
+  settlement instant, a record not yet settled, a request without a settlement currency, removals
   and non-consumption records, a retryable failure failing the request,
   permanent failures delivering their reasons, and the currency travelling
   to the next page; `buf lint` passes; the vectors pass in the crate. What
@@ -503,21 +649,73 @@ each other.
 - **Milestone**: the consumer publishes from delivered amounts only and
   holds no rate client.
 
-### Stage 3 — The reference check — *planned*
+### Stage 3 — The reference check — *superseded by RFC-0018*
 
-- `pso-cbr-providers` in the workspace (pinned; `rust_decimal` arrives with
-  it), the per-day cache, the deviation configuration, the two metrics,
-  `RATE_OUT_OF_TOLERANCE`, the banks in the manifest's pins.
-- **Milestone**: deviation is charted per pair on a live deployment; a stub
-  breach exercises `warn` and `refuse` in e2e.
+- Specified in full by [RFC-0018](0018-reference-rate-check.md): the
+  central-bank reference as attested evidence on the commitment, the
+  route graph for pairs no single bank publishes, the bounded cache, and
+  the verifier's checks. The sketch under "The reference check" above is
+  kept for the record; where the two differ, RFC-0018 governs.
+- `RATE_OUT_OF_TOLERANCE` (5) stays the skip reason a breach delivers in
+  `refuse` mode.
 
-### Stage 4 — The certified total — *planned*
+### Stage 4 — The certified total — *implemented in the provider*
 
-- The sum over claimed `settlement_amount`s in the prover; `MixedCurrencies`
-  replaced by `Unconverted`; the CLI verifies a mixed batch's seal.
-- **Milestone**: a mixed-currency batch on the mock server seals with a
-  non-zero `certified_total` in the request's currency, and the CLI shows
-  the sum it recomputed from the stream equals the certified one.
+- The pipeline order under "A stage in the sync pipeline": the fingerprint
+  stage above the exchange-rate stage, claiming only settled records, the
+  claim carrying the settlement amount; `NOT_SETTLEABLE` (11) on
+  `FingerprintSkipReason` and `RATE_UNCHECKED` (10) on
+  `SettlementAmountSkipReason`; a request without a settlement currency
+  refused, so `MixedCurrencies` removed and `Unconverted` not needed.
+- **Milestone**: met in `crates/bdp-sync-fingerprint/tests/against_a_fake_service.rs`
+  — a batch with a record the reference check refused seals over the
+  settled one, `certified_total` in the request's currency. What remains
+  outside this repository's tests: the CLI showing the sum it recomputed
+  from a mixed-currency stream equals the certified one.
+
+### Stage 5 — Batch rate lookup — *implemented*
+
+- The contract change in `pso-currency-exchange-rate`
+  (`BatchGetExchangeRates`, `ItemStatus`, `BatchTooLargeError`), written
+  against the contract as it fixed the sketch above: result order is
+  unspecified and answers are matched by `ref`; an empty batch is valid;
+  two queries may name one `(source, timestamp)` under different refs; a
+  batch over the contract's hard limit of 256 is `INVALID_ARGUMENT` with
+  an empty `BatchTooLargeError` (the bound is fixed and the caller knows
+  what it sent), no service may announce a bound of its own, and a
+  duplicate `ref` or missing
+  `timestamp` is `INVALID_ARGUMENT` without a detail. `rates` on
+  `ExchangeRateSource` (`(session, quote, &[RateQuery]) → Result<Vec<Result<Rate>>>`,
+  outer failure for the call, inner per query) with its default over
+  `rate`; the session cache by `time_window`, owned by the stage as
+  `ConversionBatchInfo` and travelling from page to page of one sync;
+  deduplication, chunking at 256 with the per-chunk deadline
+  `timeout_secs × ⌈n/64⌉`, `ref` mapping and the malformed-response rule;
+  `BatchTooLargeError` a permanent call-level failure, never re-chunked,
+  since the client already chunks at the contract's limit; the
+  `UNIMPLEMENTED` fallback (single calls one
+  currency at a time in instant order, so each window serves the instants
+  after it) and `exchange_rate.batch`; `exchange_rate_batch_size`,
+  `exchange_rate_batch_unknown_status_total` and the `cache_hit` outcome;
+  the stage's per-page collect, deduplicate, fetch once, apply.
+- A permanent call-level failure — a malformed batch answer, a settlement
+  currency the service does not quote into — follows the fingerprint
+  stage: the page is served and every record that needed a rate carries
+  the mapped reason (`SERVICE_ERROR` for a malformed answer,
+  `UNSUPPORTED_PAIR` for the currency); records needing no call are
+  unaffected. Only retryable failures fail the request.
+- **Contract pin**: `CONTRACT_COMMIT` in `crates/bdp-exchange-rate/build.rs`
+  names the v0.3.0 release of `pso-currency-exchange-rate`, the first with
+  `BatchGetExchangeRates`. The service implementer adopts the contract
+  independently; a deployment whose service has not is served through the
+  fallback.
+- **Milestone**: met in `crates/bdp-sync-exchange-rate/tests/against_a_fake_service.rs`
+  over the real gRPC source and the crate's fake service — a page of a
+  hundred EUR records over ten distinct days costs one batch call against
+  a fake that implements the method and ten single calls against one
+  that does not; every per-item status maps to its skip reason; a
+  duplicate `ref` fails the call as permanent and the page is served with
+  `SERVICE_ERROR` on the records that needed a rate.
 
 ## Wire Compatibility
 

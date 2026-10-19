@@ -10,7 +10,7 @@ use bdp_ra_tls::{
     client_config, issue_identity, peer_identity, server_config, verify_peer_certificate, Attester,
     PeerIdentity, PeerPolicy, RaTlsError, TlsIdentity,
 };
-use bdp_sync_prover::manifest::{BuildProfile, RuntimeManifest};
+use bdp_sync_prover::manifest::{BuildProfile, ReferenceMode, RuntimeManifest};
 use bdp_sync_prover::{EnclaveOperations, TeePlatform};
 use bdp_sync_validator::test_pki::{unsigned_report, TestPki};
 use bdp_sync_validator::{AttestationPolicy, PolicyViolation};
@@ -31,6 +31,12 @@ fn manifest(env: &str) -> RuntimeManifest {
         srs_digest: [0u8; 32],
         jurisdiction: String::new(),
         upstream_pins: Vec::new(),
+        exchange_rate_endpoint: String::new(),
+        exchange_rate_pins: Vec::new(),
+        reference_sources: Vec::new(),
+        max_deviation_bps: 500,
+        reference_mode: ReferenceMode::Warn,
+        lookback_days: 10,
     }
 }
 

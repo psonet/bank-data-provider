@@ -61,6 +61,15 @@ enum FingerprintSkipReason {
   // The deduplication network failed in a way retrying cannot fix. A retryable
   // failure never appears here — it fails the request.
   FINGERPRINT_SKIP_REASON_SERVICE_ERROR = 10;
+
+  // The request named a settlement currency and the record has no
+  // settlement_amount in it (RFC-0017): settlement_amount_skip_reason says
+  // why — no rate for its pair or instant, a rate service that failed
+  // permanently, an amount that overflows, or under
+  // exchange_rate.reference.mode = "refuse" a rate the central-bank check
+  // refused or could not judge (RFC-0018). A record belongs in a settlement
+  // batch only when it can be settled, so the provider did not claim it.
+  FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE = 11;
 }
 
 enum TransactionStatus {
@@ -172,7 +181,12 @@ message TransactionChange {
   // Presence carries one meaning: this record is in this sync's
   // deduplication claim pool, so a total computed over the records that
   // carry a fingerprint is a total over exactly the records the
-  // deduplication network agrees this provider won.
+  // deduplication network agrees this provider won. When the request named
+  // a settlement currency, every such record also carries
+  // `settlement_amount` in it (RFC-0017): the provider claims a record only
+  // once it is settled, so the total over the fingerprinted records is a
+  // total in that currency, and it is what BatchSeal.certified_total
+  // certifies.
   //
   // Absence is always final for this delivery. The provider does not serve a
   // page whose fingerprints were lost to a *retryable* failure: it fails the
@@ -249,6 +263,23 @@ message TransactionChange {
   // Every value is permanent for this delivery; a consumer MUST tolerate a
   // value it does not know.
   SettlementAmountSkipReason settlement_amount_skip_reason = 11;
+
+  // The claim pool this record was claimed into: the deduplication
+  // network's key epoch the record's settlement falls in, as the network
+  // recorded the claim. Meaningful only when `fingerprint` is set; 0
+  // otherwise, which is also a valid epoch, so read it only beside a
+  // fingerprint.
+  //
+  // A sync's fingerprinted records form one batch per pool, and each batch
+  // has its own seal: the `SyncCommitment.seals` entry whose `pool_epoch`
+  // is this value. A consumer settles a record only under its own pool's
+  // seal, and a pool without one cannot be settled.
+  //
+  // Like the fingerprint, a derived value carried beside the change: not
+  // part of the content hash or the commitment root, and not covered by
+  // `signature`. The seal binds it instead: its `count` and `f_fold` are
+  // over exactly the records that carry this value.
+  uint32 claim_pool_epoch = 12;
 }
 
 // The rate one unit of `source` was converted at: `1 source = rate`, where
@@ -266,6 +297,35 @@ message ExchangeRate {
   // exchange-rate service answers a historical instant identically on every
   // call, so a retried sync converts to the same amount.
   google.protobuf.Timestamp quoted_at = 3;
+
+  // The central-bank reference the rate was checked against (RFC-0018):
+  // indices into the sync's reference evidence rows, in route order from the
+  // record's currency to the settlement currency. Empty when the record had
+  // no reference; `reference_skip_reason` says why. A rate refused under
+  // `refuse` mode (`SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE`)
+  // still carries its route, so a reader sees the breach the enclave saw.
+  repeated uint32 reference_route = 4;
+  ReferenceSkipReason reference_skip_reason = 5;
+}
+
+// Why a delivered rate carries no central-bank reference (RFC-0018).
+enum ReferenceSkipReason {
+  // Not skipped: a reference was computed and `reference_route` names it.
+  REFERENCE_SKIP_REASON_UNSPECIFIED = 0;
+  // The deployment runs no reference check.
+  REFERENCE_SKIP_REASON_DISABLED = 1;
+  // No route from the record's currency to the settlement currency within
+  // the deployment's route bound on that day.
+  REFERENCE_SKIP_REASON_NO_ROUTE = 2;
+  // No route on the rows held, and a source that has not answered a fetch
+  // with its certificate yet could still supply one.
+  REFERENCE_SKIP_REASON_UNAVAILABLE = 3;
+  // The record is already in the settlement currency: rate one, nothing to
+  // check.
+  REFERENCE_SKIP_REASON_SAME_CURRENCY = 4;
+  // The record was quoted before today minus the deployment's window; the
+  // cache never fetches on demand.
+  REFERENCE_SKIP_REASON_OUTSIDE_WINDOW = 5;
 }
 
 // Why a change carries no `settlement_amount`.
@@ -274,15 +334,18 @@ enum SettlementAmountSkipReason {
   SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED = 0;
   // A REMOVED change: nothing to convert.
   SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD = 1;
-  // The request named no settlement currency.
+  // Never sent: a request that names no settlement currency is rejected
+  // with INVALID_ARGUMENT. Kept so the number is not reused.
   SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY = 2;
   // The exchange-rate service does not quote this pair: the record's currency
   // is unknown to it, or the settlement currency is not one it quotes into.
   SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR = 3;
   // The pair is known but the service holds no rate for the record's instant.
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE = 4;
-  // Reserved: the rate strayed too far from the central-bank reference and
-  // the deployment refuses such rates. Not emitted yet.
+  // The rate strayed from the central-bank reference by more than the
+  // deployment tolerates, under `exchange_rate.reference.mode = "refuse"`
+  // (RFC-0018). The change still carries `exchange_rate` with the refused
+  // rate and its `reference_route`.
   SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE = 5;
   // The service failed in a way retrying does not fix (a malformed answer,
   // an internal error). The page is served; the record carries no amount.
@@ -291,7 +354,19 @@ enum SettlementAmountSkipReason {
   SETTLEMENT_AMOUNT_SKIP_REASON_AMOUNT_OVERFLOW = 7;
   // Not a consumption record: the provider converts spending only.
   SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION = 8;
-  // The record carries neither an initialization nor a settlement instant,
-  // so there is no instant to quote a rate at.
+  // The record is posted but carries no settlement instant, so there is no
+  // instant to quote a rate at.
   SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT = 9;
+  // The central-bank check could not judge the rate — no route, a bank not
+  // fetched, an instant outside the window — and the deployment runs
+  // `exchange_rate.reference.mode = "refuse"`, which settles checked rates
+  // only (RFC-0018). The change still carries `exchange_rate` with the
+  // quoted rate, whose `reference_skip_reason` says why the check did not
+  // run; under `warn` the same record is settled and this value never
+  // appears.
+  SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNCHECKED = 10;
+  // The record has not settled (it is pending or cancelled). A rate is taken
+  // at settlement only, so the record carries no rate and no amount until
+  // it posts.
+  SETTLEMENT_AMOUNT_SKIP_REASON_NOT_SETTLED = 11;
 }

@@ -28,16 +28,17 @@ use bdp_integration::error::DomainError;
 use bdp_integration::{BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration};
 use bdp_metrics::{Metrics, OutcomeLabel, ReasonLabel};
 use bdp_seal_codec::epoch_entry::SignedEpochEntry;
+use bdp_seal_codec::reference::ReferenceEvidence;
 use bdp_sync_commitment::BatchCommitment;
 
-use crate::attestation::{AttestedBatchCommitment, BatchSeal};
+use crate::attestation::{AttestedBatchCommitment, BatchSeal, CommitmentSummary};
 use crate::enclave::EnclaveOperations;
 use crate::identity::{
     change_signing_message, commitment_signing_message, settlement_signing_message,
-    CommitmentPayload, SessionContext, SettlementPayload, SigningTag,
+    CommitmentPayload, SessionContext, SettlementPayload, SigningTag, NO_REFERENCE_EVIDENCE,
 };
 use crate::registration::RegistrationSlot;
-use crate::seal::CommitteeSealSource;
+use crate::seal::{CommitteeSealSource, SealError};
 use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange};
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
@@ -68,6 +69,9 @@ pub struct SealInput {
     pub count: u64,
     /// The fold of those fingerprints under `context`, likewise.
     pub f_fold: [u8; 32],
+    /// The claim pool the batch was recorded in: the key epoch its records
+    /// were claimed under, from the enclave's own tally.
+    pub pool_epoch: u32,
     /// The committee signing epoch that certified the batch.
     pub fs_epoch: u32,
     /// The committee key the handle verified under, as the committee
@@ -105,8 +109,9 @@ pub struct SealInput {
 ///
 /// - `B`: The inner pipeline stage — must produce changes that expose a
 ///   `CommitmentChange<TransactionChange>` via [`ProvedChange`] (the
-///   commitment stage itself, or any stage wrapping it) and
-///   `BatchCommitment<R>` as the summary.
+///   commitment stage itself, or any stage wrapping it) and a summary the
+///   prover can read a `BatchCommitment<R>` out of ([`CommitmentSummary`]:
+///   the commitment itself, or a stage's wrapper adding sync facts to it).
 /// - `E`: The enclave implementation providing signing and identity.
 pub struct TransactionSyncProver<B, E> {
     inner: Arc<B>,
@@ -161,16 +166,16 @@ impl<B, E> TransactionSyncProver<B, E> {
     }
 }
 
-impl<B, C, E, R> TransactionSyncIntegration for TransactionSyncProver<B, E>
+impl<B, C, E> TransactionSyncIntegration for TransactionSyncProver<B, E>
 where
-    B: TransactionSyncIntegration<Change = C, Summary = BatchCommitment<R>> + 'static,
+    B: TransactionSyncIntegration<Change = C> + 'static,
+    B::Summary: CommitmentSummary,
     C: ProvedChange + ClaimedRecord + Send + Sync + 'static,
-    R: AsRef<[u8]> + Clone + Debug + Send + Sync + 'static,
     E: EnclaveOperations + 'static,
 {
     type BatchInfo = B::BatchInfo;
     type Change = SignedChange<C>;
-    type Summary = AttestedBatchCommitment<R>;
+    type Summary = AttestedBatchCommitment<<B::Summary as CommitmentSummary>::Root>;
 
     async fn load_changes(
         &self,
@@ -179,6 +184,10 @@ where
         consent_token: &str,
         options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
+        // Every claim of the sync is in the request's settlement currency: a
+        // record is claimed only once it is settled in it (RFC-0017), so the
+        // seal totals in it.
+        let settlement_currency = options.settlement_currency as u16;
         // Delegate to inner pipeline for proved changes.
         let batch = self
             .inner
@@ -220,10 +229,20 @@ where
                 state: BatchLoadingState::HasMore(next_bi),
             }),
             BatchLoadingState::Finished(summary) => {
+                // RFC-0018: the exchange-rate stage hands up what its
+                // reference checks used with its final page; the prover
+                // attests it beside the commitment.
+                let (summary, reference_evidence) = summary.into_parts();
                 let attest_start = Instant::now();
                 let enclave_public_key = self.enclave.public_key();
                 let rm_digest = *self.enclave.rm_digest();
                 let sync_timestamp = Utc::now();
+                // The evidence digest joins the signed payload, so what the
+                // stream discloses is what the enclave vouched for; a session
+                // without a reference signs the all-zero placeholder.
+                let evidence_digest = reference_evidence
+                    .as_ref()
+                    .map_or(NO_REFERENCE_EVIDENCE, ReferenceEvidence::digest);
 
                 // Sign the session-level facts that RFC-0004 left unsigned.
                 let payload = CommitmentPayload {
@@ -234,6 +253,7 @@ where
                     sync_timestamp_secs: sync_timestamp.timestamp(),
                     rm_digest: &rm_digest,
                     sequence: summary.sequence,
+                    evidence_digest: &evidence_digest,
                 };
                 let message = commitment_signing_message(&ctx, &payload);
                 let signed = self.enclave.sign(&message);
@@ -266,7 +286,7 @@ where
                 );
 
                 // RFC-0015: sign a seal for every batch the seal source
-                // hands back (none if this deployment proposes no seals).
+                // hands back.
                 //
                 // `signed_changes` is every change of this sync, not of this
                 // page: the commitment stage below this one holds inner pages
@@ -275,6 +295,7 @@ where
                 let mut seals = Vec::new();
                 if let Some(source) = &self.seal_source {
                     let claimed = crate::seal::tally_claimed(
+                        settlement_currency,
                         signed_changes.iter().filter_map(|c| c.change.claimed()),
                     );
                     let attempts = source.seals_for(&claimed, summary.sequence).await;
@@ -294,7 +315,27 @@ where
                                 .inc();
                         }
                     }
-                    let inputs = attempts.into_iter().filter_map(|a| a.result.ok().flatten());
+                    // A pool a later sync can still seal fails this one: a
+                    // consumer skips the records of a pool delivered without
+                    // a seal for good, so that is only delivered when no
+                    // retry could produce one. A retry from the same cursor
+                    // proposes a new attempt over the same pool, which the
+                    // fingerprint service accepts while the batch is only
+                    // proposed.
+                    if let Some(retryable) = attempts
+                        .iter()
+                        .find(|a| a.result.as_ref().is_err_and(SealError::is_retryable))
+                    {
+                        let error = retryable.result.as_ref().err().map(ToString::to_string);
+                        return Err(DomainError::TemporarilyUnavailable {
+                            message: format!(
+                                "batch seal for claim pool {}: {}; retry the sync",
+                                retryable.pool_epoch,
+                                error.unwrap_or_default(),
+                            ),
+                        });
+                    }
+                    let inputs = attempts.into_iter().filter_map(|a| a.result.ok());
                     for input in inputs {
                         let payload = SettlementPayload {
                             context: &input.context,
@@ -321,6 +362,7 @@ where
                             consent_id,
                             account_id,
                             context = hex::encode(input.context),
+                            pool_epoch = input.pool_epoch,
                             fs_epoch = input.fs_epoch,
                             worldwide_day = input.worldwide_day,
                             "Batch seal signed",
@@ -333,6 +375,7 @@ where
                             // carries (RFC-0015).
                             count: input.count,
                             f_fold: input.f_fold,
+                            pool_epoch: input.pool_epoch,
                             fs_epoch: input.fs_epoch,
                             // The seal discloses the committee key and tag
                             // the enclave verified the handle under
@@ -361,6 +404,7 @@ where
                     sync_timestamp,
                     commitment_signature,
                     deployment_registration,
+                    reference_evidence,
                 };
 
                 Ok(ChangeBatch {
@@ -391,7 +435,11 @@ mod tests {
     use crate::enclave::EnclaveError;
     use crate::identity::{identity_report_data, DOMAIN_SEPARATOR};
     use crate::manifest::{BuildProfile, RuntimeManifest};
+    use std::future::Future;
+    use std::pin::Pin;
+
     use crate::seal::stand_in::{StandInCommittee, STAND_IN_HANDLE_DST};
+    use crate::seal::{CommitteeHandle, CommitteeSealer, SealRequest};
     use crate::signing::Claim;
 
     // ── Test fixtures ──────────────────────────────────────────────────
@@ -458,6 +506,12 @@ mod tests {
                 srs_digest: [0u8; 32],
                 jurisdiction: String::new(),
                 upstream_pins: Vec::new(),
+                exchange_rate_endpoint: String::new(),
+                exchange_rate_pins: Vec::new(),
+                reference_sources: Vec::new(),
+                max_deviation_bps: 500,
+                reference_mode: crate::manifest::ReferenceMode::Warn,
+                lookback_days: 10,
             }
         }
 
@@ -564,11 +618,12 @@ mod tests {
         }
     }
 
+    /// A request settling in EUR, the currency the test claims are in.
     fn make_options() -> LoadingOptions<TestBatchInfo> {
         LoadingOptions {
             batch_info: TestBatchInfo,
             end_timestamp: Utc::now(),
-            settlement_currency: None,
+            settlement_currency: bdp_integration::types::Currency::Euro,
             processing_version: ProcessingVersion::default(),
             bank_identifier: None,
         }
@@ -595,71 +650,66 @@ mod tests {
 
     // ── Tests ──────────────────────────────────────────────────────────
 
-    /// RFC-0015: every batch the committee seals is signed under tag 0x12
-    /// over the settlement payload, committee key included.
-    #[tokio::test]
-    async fn test_prover_signs_batch_seals() {
-        /// A change carrying a claim, as a fingerprinting stage's does
-        /// (`CommitmentChange` itself claims nothing).
-        struct ClaimedChange(CommitmentChange<TransactionChange>);
+    /// A change carrying a claim, as a fingerprinting stage's does
+    /// (`CommitmentChange` itself claims nothing).
+    struct ClaimedChange(CommitmentChange<TransactionChange>);
 
-        impl ProvedChange for ClaimedChange {
-            fn commitment_change(&self) -> &CommitmentChange<TransactionChange> {
-                &self.0
-            }
+    impl ProvedChange for ClaimedChange {
+        fn commitment_change(&self) -> &CommitmentChange<TransactionChange> {
+            &self.0
         }
+    }
 
-        impl ClaimedRecord for ClaimedChange {
-            fn claimed(&self) -> Option<Claim> {
-                let TransactionChange::Added(tx) = &self.0.change else {
-                    return None;
-                };
-                Some(Claim {
-                    ctx: [0xC7; 32],
-                    fs_epoch: 5,
-                    // Distinct per record: the seal counts distinct
-                    // fingerprints, not rows.
-                    fingerprint: tx.id_hash,
-                    currency: 978,
-                    units: 100,
-                    atto: 0,
-                    // Yesterday, so the stand-in committee's day (today)
-                    // can date the batch.
-                    settlement: Utc::now() - chrono::Duration::days(1),
+    impl ClaimedRecord for ClaimedChange {
+        fn claimed(&self) -> Option<Claim> {
+            let TransactionChange::Added(tx) = &self.0.change else {
+                return None;
+            };
+            Some(Claim {
+                ctx: [0xC7; 32],
+                fs_epoch: 5,
+                // Distinct per record: the seal counts distinct
+                // fingerprints, not rows.
+                fingerprint: tx.id_hash,
+                units: 100,
+                atto: 0,
+                // Yesterday, so the stand-in committee's day (today)
+                // can date the batch.
+                settlement: Utc::now() - chrono::Duration::days(1),
+            })
+        }
+    }
+
+    struct ClaimingInner {
+        batch: Mutex<Option<ChangeBatch<ClaimedChange, TestBatchInfo, BatchCommitment<Vec<u8>>>>>,
+    }
+
+    impl TransactionSyncIntegration for ClaimingInner {
+        type BatchInfo = TestBatchInfo;
+        type Change = ClaimedChange;
+        type Summary = BatchCommitment<Vec<u8>>;
+
+        async fn load_changes(
+            &self,
+            _consent_id: &str,
+            _account_id: &str,
+            _consent_token: &str,
+            _options: LoadingOptions<Self::BatchInfo>,
+        ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>
+        {
+            self.batch
+                .lock()
+                .expect("lock poisoned")
+                .take()
+                .ok_or(DomainError::Internal {
+                    message: "no batch prepared".into(),
                 })
-            }
         }
+    }
 
-        struct ClaimingInner {
-            batch:
-                Mutex<Option<ChangeBatch<ClaimedChange, TestBatchInfo, BatchCommitment<Vec<u8>>>>>,
-        }
-
-        impl TransactionSyncIntegration for ClaimingInner {
-            type BatchInfo = TestBatchInfo;
-            type Change = ClaimedChange;
-            type Summary = BatchCommitment<Vec<u8>>;
-
-            async fn load_changes(
-                &self,
-                _consent_id: &str,
-                _account_id: &str,
-                _consent_token: &str,
-                _options: LoadingOptions<Self::BatchInfo>,
-            ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>
-            {
-                self.batch
-                    .lock()
-                    .expect("lock poisoned")
-                    .take()
-                    .ok_or(DomainError::Internal {
-                        message: "no batch prepared".into(),
-                    })
-            }
-        }
-
-        let enclave = Arc::new(MockEnclave::new());
-        let inner = Arc::new(ClaimingInner {
+    /// One finished sync of two claimed records, both in claim pool 5.
+    fn claiming_inner() -> Arc<ClaimingInner> {
+        Arc::new(ClaimingInner {
             batch: Mutex::new(Some(ChangeBatch {
                 changes: vec![
                     ClaimedChange(make_commitment_change("tx-1")),
@@ -673,15 +723,27 @@ mod tests {
                     sequence: 1,
                 }),
             })),
-        });
-        let committee = Arc::new(StandInCommittee::new(3, 7));
-        let prover =
-            TransactionSyncProver::new(inner, Arc::clone(&enclave), Arc::new(Metrics::new()))
-                .with_seal_source(Arc::new(CommitteeSealSource::new(
-                    committee, [0xA7; 20],
-                    // `bdp_fingerprint::Window`'s default future skew.
-                    300,
-                )));
+        })
+    }
+
+    /// A prover over [`claiming_inner`] whose seals `sealer` answers.
+    fn sealing_prover(
+        enclave: Arc<MockEnclave>,
+        sealer: Arc<dyn CommitteeSealer>,
+    ) -> TransactionSyncProver<ClaimingInner, MockEnclave> {
+        TransactionSyncProver::new(claiming_inner(), enclave, Arc::new(Metrics::new()))
+            .with_seal_source(Arc::new(CommitteeSealSource::new(
+                sealer, [0xA7; 20], // `bdp_fingerprint::Window`'s default future skew.
+                300,
+            )))
+    }
+
+    /// RFC-0015: every batch the committee seals is signed under tag 0x12
+    /// over the settlement payload, committee key included.
+    #[tokio::test]
+    async fn test_prover_signs_batch_seals() {
+        let enclave = Arc::new(MockEnclave::new());
+        let prover = sealing_prover(Arc::clone(&enclave), Arc::new(StandInCommittee::new(3, 7)));
         let result = prover
             .load_changes("consent-1", "account-1", "token", make_options())
             .await
@@ -691,7 +753,8 @@ mod tests {
         };
         assert_eq!(summary.seals.len(), 1);
         let seal = &summary.seals[0];
-        assert_eq!(seal.fs_epoch, 7);
+        // Signed under the committee's epoch 7, for the records' pool 5.
+        assert_eq!((seal.fs_epoch, seal.pool_epoch), (7, 5));
         // The seal discloses the batch as the tally stated it: two distinct
         // fingerprints, 100 + 100 EUR.
         assert_eq!(
@@ -724,6 +787,60 @@ mod tests {
             "the settlement message was signed"
         );
         assert_eq!(expected[14], 0x12);
+    }
+
+    /// A committee that cannot answer this sync fails it, so the consumer
+    /// retries rather than receiving the pool without a seal and skipping
+    /// its records for good.
+    #[tokio::test]
+    async fn test_a_seal_a_later_sync_can_still_get_fails_the_sync() {
+        struct Unavailable;
+        impl CommitteeSealer for Unavailable {
+            fn seal<'a>(
+                &'a self,
+                _request: &'a SealRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>>
+            {
+                Box::pin(async { Err(SealError::Unavailable("timed out".into())) })
+            }
+        }
+        let prover = sealing_prover(Arc::new(MockEnclave::new()), Arc::new(Unavailable));
+        let Err(err) = prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await
+        else {
+            panic!("a retryable seal failure fails the sync")
+        };
+        let DomainError::TemporarilyUnavailable { message } = err else {
+            panic!("expected TemporarilyUnavailable, got {err:?}")
+        };
+        assert!(message.contains("claim pool 5"), "{message}");
+    }
+
+    /// A committee that refuses the batch for good delivers the sync
+    /// without that pool's seal: no retry could produce one.
+    #[tokio::test]
+    async fn test_a_seal_no_sync_can_get_leaves_the_pool_unsealed() {
+        struct Refuses;
+        impl CommitteeSealer for Refuses {
+            fn seal<'a>(
+                &'a self,
+                _request: &'a SealRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>>
+            {
+                Box::pin(async { Err(SealError::Committee("seal conflict".into())) })
+            }
+        }
+        let prover = sealing_prover(Arc::new(MockEnclave::new()), Arc::new(Refuses));
+        let result = prover
+            .load_changes("consent-1", "account-1", "token", make_options())
+            .await
+            .expect("a permanent seal failure still delivers the sync");
+        let BatchLoadingState::Finished(summary) = result.state else {
+            panic!("finished")
+        };
+        assert!(summary.seals.is_empty());
+        assert_eq!(result.changes.len(), 2);
     }
 
     #[tokio::test]
@@ -842,9 +959,11 @@ mod tests {
                 sync_timestamp_secs: summary.sync_timestamp.timestamp(),
                 rm_digest: &rm,
                 sequence: 1,
+                evidence_digest: &NO_REFERENCE_EVIDENCE,
             },
         );
         assert_eq!(commitment_msg, &expected);
+        assert!(summary.reference_evidence.is_none());
         assert_eq!(summary.commitment_signature.len(), 64);
 
         // Verify inner commitment data is preserved

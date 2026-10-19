@@ -265,7 +265,8 @@ pub const ATTESTER_ADDRESS_LEN: usize = 20;
 /// but `attester` are covered by `attester_sig`, so nothing here can be
 /// altered in flight without the service recovering another signer and
 /// refusing the seal. The signature is produced where the attester key is —
-/// this client holds none — which is why the proposal arrives already signed.
+/// this client holds none — which is why the proposal arrives already signed,
+/// or unsigned when the deployment holds no key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealProposal {
     /// The batch cursor being sealed.
@@ -285,8 +286,11 @@ pub struct SealProposal {
     /// The Ethereum address of the attester the request claims to be.
     pub attester: [u8; ATTESTER_ADDRESS_LEN],
     /// The attester's recoverable signature over the request's canonical
-    /// bytes.
-    pub attester_sig: [u8; ATTESTER_SIG_LEN],
+    /// bytes, or `None` for an unsigned proposal, sent with an empty
+    /// `attester_sig`. Only a service that does not authenticate attesters
+    /// (`attesters { authenticate = false }`) accepts one; any other refuses
+    /// it as [`FingerprintError::AttesterRejected`].
+    pub attester_sig: Option<[u8; ATTESTER_SIG_LEN]>,
 }
 
 /// What the service returns about a sealed batch: the committee's certificate,
@@ -317,12 +321,12 @@ pub struct SealAnswer {
     /// The RFC 9380 hash-to-curve tag `handle_sig` verifies under.
     pub dst: String,
     /// The committee's threshold signature over the handle message:
-    /// BLS12-381 G1, compressed. **Empty means not yet certified** — the batch
-    /// is sealed, but the committee could not sign for its epoch — which is an
-    /// answer, not an error. It is not a final answer either: the batch stays
-    /// sealed, and a later recovery read
-    /// ([`get_sealed_batch`](FingerprintClient::get_sealed_batch)) may return
-    /// a certificate for it. The sync that proposed it completes without one.
+    /// BLS12-381 G1, compressed. **Empty means not yet certified** — the
+    /// attempt is recorded, but the committee's round or its apply did not
+    /// complete — which is an answer, not an error. It is not a final answer
+    /// either: re-sending the identical
+    /// [`seal_batch`](FingerprintClient::seal_batch) runs the round again,
+    /// which is how the service heals a failed one.
     pub handle_sig: Vec<u8>,
     /// The signing epoch's self-certifying directory entry: the statement
     /// that `group_key` is the committee's attestation key for `fs_epoch`,
@@ -580,7 +584,10 @@ impl FingerprintClient {
     /// canonical bytes and requires it to equal `attester` and to be an active
     /// attester in its registry. Only then is the batch's `count` and `f_fold`
     /// checked against the claims it finalized for the context, and the
-    /// committee asked to certify the result.
+    /// committee asked to certify the result. A service configured not to
+    /// authenticate attesters skips the signature check and records the
+    /// declared `attester` as is, which is what an unsigned proposal relies
+    /// on.
     ///
     /// # Errors
     ///
@@ -600,7 +607,9 @@ impl FingerprintClient {
             fs_epoch: proposal.fs_epoch,
             count: proposal.count,
             f_fold: Bytes::copy_from_slice(&proposal.f_fold),
-            attester_sig: Bytes::copy_from_slice(&proposal.attester_sig),
+            attester_sig: proposal
+                .attester_sig
+                .map_or_else(Bytes::new, |sig| Bytes::copy_from_slice(&sig)),
             attester: Bytes::copy_from_slice(&proposal.attester),
             seal_id: Bytes::copy_from_slice(&proposal.seal_id),
             // The enclave quote the identity milestone will carry. The service
@@ -622,24 +631,31 @@ impl FingerprintClient {
         Ok(response.into())
     }
 
-    /// Read a batch's finalized seal record by cursor (RFC-0015
-    /// `GetSealedBatch`), certificate included.
+    /// Read one seal attempt's finalized record (RFC-0015 `GetSealedBatch`),
+    /// certificate included: the attempt `seal_id` names at the claim pool
+    /// `(ctx, fs_epoch)`.
     ///
     /// A pure read of finalized state: nothing is submitted, and the answer is
-    /// the same certificate `seal_batch` returned — the committee re-signs a
-    /// message it rebuilds from the record's own facts, and threshold BLS is
-    /// deterministic, so the bytes are identical. That is what makes a lost
-    /// `SealBatch` response recoverable rather than a batch to propose again.
+    /// the certificate stored on that attempt's record, the same bytes
+    /// `seal_batch` returned. That is what makes a lost `SealBatch` response
+    /// recoverable rather than an attempt to propose again.
     ///
-    /// `Ok(None)` means the cursor is not sealed.
+    /// The read always names the attempt. A cursor re-synced after a failed
+    /// sync proposes a sibling attempt over the same pool, and a read that
+    /// named none would be answered with the pool's latest attempt, which need
+    /// not be the caller's.
+    ///
+    /// `Ok(None)` means no such attempt was proposed.
     pub async fn get_sealed_batch(
         &self,
         ctx: &[u8; 32],
         fs_epoch: u32,
+        seal_id: &[u8; 32],
     ) -> Result<Option<SealAnswer>, FingerprintError> {
         let request = GetSealedBatchRequest {
             loader_context: Bytes::copy_from_slice(ctx),
             fs_epoch,
+            seal_id: Bytes::copy_from_slice(seal_id),
             _unknown_fields: Default::default(),
         };
 
@@ -1215,7 +1231,7 @@ mod tests {
         };
         let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");
         let err = client
-            .get_sealed_batch(&[0u8; 32], 1)
+            .get_sealed_batch(&[0u8; 32], 1, &[0u8; 32])
             .await
             .expect_err("nothing is listening");
         assert!(

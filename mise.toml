@@ -8,7 +8,7 @@
 # View logs:          mise run mock:logs
 
 [tools]
-rust = "1.94"
+rust = "1.98"
 # Required to build: the gRPC bindings are generated from contracts the build
 # scripts export from the Buf Schema Registry (see crates/bdp-idl-build).
 buf = "1.63.0"

@@ -51,16 +51,19 @@ pub use bdp_seal_codec::wire;
 
 // Re-export the main types at crate root.
 pub use attestation::{
-    AttestationReport, AttestedBatchCommitment, BatchSeal, EnclaveType, IdentityRequest,
-    IdentityRequestError, PolicyFlags, TcbComponent, TeePlatform,
+    AttestationReport, AttestedBatchCommitment, BatchSeal, CommitmentSummary, EnclaveType,
+    IdentityRequest, IdentityRequestError, PolicyFlags, TcbComponent, TeePlatform,
 };
 pub use bdp_seal_codec::epoch_entry::{EpochEntry, SignedEpochEntry};
+/// The reference evidence a sync's commitment carries (RFC-0018), shared
+/// with every verifier through `bdp-seal-codec`.
+pub use bdp_seal_codec::reference::{ReferenceEvidence, ReferenceRow, ReferenceSource};
 pub use enclave::{EnclaveError, EnclaveOperations};
 pub use identity::{
     identity_report_data, settlement_signing_message, CommitmentPayload, SessionContext,
-    SettlementPayload, SigningTag, DOMAIN_SEPARATOR, NO_RUNTIME_MANIFEST,
+    SettlementPayload, SigningTag, DOMAIN_SEPARATOR, NO_REFERENCE_EVIDENCE, NO_RUNTIME_MANIFEST,
 };
-pub use manifest::{BuildProfile, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
+pub use manifest::{BuildProfile, ReferenceMode, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
 pub use prover::{SealInput, TransactionSyncProver};
 pub use registration::{
     AttesterAddress, AttesterKey, AttesterKeyError, DeploymentRegistration, RegistrationError,
@@ -68,6 +71,6 @@ pub use registration::{
 };
 pub use seal::{
     seal_id, tally_claimed, verify_handle, ClaimedBatch, CommitteeHandle, CommitteeSealSource,
-    CommitteeSealer, NotServedYet, SealError, SealRequest,
+    CommitteeSealer, SealError, SealRequest,
 };
 pub use signing::{Claim, ClaimedRecord, ProvedChange, SignedChange};

@@ -18,6 +18,7 @@ service about one batch.
 graph TD
     PROVER["TransactionSyncProver<br/><i>bdp-sync-prover</i>"]
     FP["TransactionSyncFingerprinter<br/><i>bdp-sync-fingerprint</i>"]
+    XR["TransactionSyncExchangeRate<br/><i>bdp-sync-exchange-rate</i>"]
     TSC["TransactionSyncCommitment<br/><i>bdp-sync-commitment</i>"]
     CLIENT["FingerprintClient<br/><i>bdp-fingerprint</i>"]
     FS["Fingerprint Service<br/><i>threshold OPRF, first-claim dedup</i>"]
@@ -26,7 +27,8 @@ graph TD
 
     PROVER --> FP
     PROVER -->|"one seal per claimed batch"| SEALER
-    FP --> TSC
+    FP -->|"claims settled records only"| XR
+    XR --> TSC
     FP --> CLIENT
     SEALER --> CLIENT
     CLIENT -->|"one call per page"| FS
@@ -37,11 +39,12 @@ graph TD
 ### Placement
 
 ```
-TransactionSyncAdapter               (raw bank API -> TransactionChange)
-  -> TransactionSyncCommitment       (enriches with proofs -> CommitmentChange)
-    -> TransactionSyncFingerprinter  (this crate)
-      -> TransactionSyncProver       (Ed25519 signature + TEE attestation)
-        -> TransactionSyncOrchestrator  (consent + pagination + streaming -> gRPC)
+TransactionSyncAdapter                 (raw bank API -> TransactionChange)
+  -> TransactionSyncCommitment         (enriches with proofs -> CommitmentChange)
+    -> TransactionSyncExchangeRate     (settlement amount and rate -> ConvertedChange, RFC-0017)
+      -> TransactionSyncFingerprinter  (this crate)
+        -> TransactionSyncProver       (Ed25519 signature + TEE attestation)
+          -> TransactionSyncOrchestrator  (consent + pagination + streaming -> gRPC)
 ```
 
 **Below the commitment stage**, because the fingerprint is a derived value
@@ -51,6 +54,18 @@ something the record does not contain -- and, because this stage fails open,
 the same record would hash differently depending on whether the service was
 reachable, so the next sync would report it as modified when nothing about it
 had changed.
+
+**Below the exchange-rate stage** — this stage wraps its change, so the
+conversion has run first — because a record belongs in a settlement batch
+only when it can be settled. A claim cannot be undone, and the batch's
+certified total is made over the claimed records, so the settlement verdict
+has to exist before the claim goes out. The stage reads it through
+`HasSettlement`: it claims only a record that carries an amount — one whose
+rate was obtained and, in `refuse` mode, checked and passed — and delivers
+the rest with `NOT_SETTLEABLE` beside the reason they have no amount. Every
+request names a settlement currency, and the claim carries the settlement
+amount (`claim::request_for` decides it once), so every batch with claimed
+records totals in that currency and seals.
 
 **Above the prover**, at no cost to the signing payload: the stage implements
 `ProvedChange` by delegating to what it wraps, so the prover signs straight
@@ -77,9 +92,11 @@ no fingerprint. Retrying only repeats it.
 
 Records that simply cannot be fingerprinted are neither: not settled — no
 settlement date, or not posted yet — outside the window, not consumption,
-cancelled, zero-amount, an unknown currency. Those are
-routine — most of a first historical sync is not fingerprintable at all — and the
-page is served with each record's own reason.
+cancelled, zero-amount, an unknown currency, or — under a settlement
+currency — not settleable, because the exchange-rate stage below left the
+record without an amount. Those are routine — most of a first historical
+sync is not fingerprintable at all — and the page is served with each
+record's own reason.
 
 ## What a delivered fingerprint means
 
@@ -121,8 +138,8 @@ re-claim of a record it already holds once — and asks the seal source to
 certify each batch. `FingerprintSealer` is what answers:
 
 ```text
-seal_request_message = "pso-fp-seal-request-v1" ‖ ctx(32) ‖ seal_id(32)
-                       ‖ u64le(count) ‖ f_fold(32)
+seal_request_message = "pso-fp-seal-request-v2" ‖ ctx(32) ‖ seal_id(32)
+                       ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
 attester_sig         = secp256k1 recoverable ECDSA over keccak256(message),
                        low-s, no EIP-191 prefix
 ```
@@ -144,24 +161,34 @@ not a blanket authorization for the cursor. Nothing here checks any of it:
 `CommitteeSealSource` does, in the enclave, under exactly the key and tag
 delivered, checks the entry names that key, and the `BatchSeal` it signs
 discloses the key, the tag, the entry, the count and the fold. An empty
-signature means the batch is sealed with no certificate yet, which is an
-answer and not an error.
+signature means the attempt is recorded but not certified yet; re-sending
+the proposal runs the committee's round again.
 
-**The call is bounded**, because it happens inside the sync's RFC-0012
-lease: the client's deadline plus one `GetSealedBatch`. A timed-out
-proposal may have sealed — the answer was lost, not the seal — and the
-read returns the identical certificate, which is cheaper than proposing
-again for the same answer. Re-proposing is not unsafe in itself: the seal
-id is the batch's, derived from the cursor and the commitment sequence,
-both stable until the batch commits, so an honest re-run sends the same
-tuple and is answered idempotently. What the service refuses is a
-*different* tuple over a cursor already sealed — equivocation — and that
-batch then completes uncertified.
+**A seal request proposes an attempt.** The fingerprint service records it
+without freezing the claim pool; settlement chooses one attempt later. The
+`seal_id` names the attempt: it derives from the context, the commitment
+sequence and the pool, and the sequence advances when the commitment is
+emitted, so a sync re-run from the same cursor seals the same batch under a
+new id. The service accepts that new attempt while the batch is only
+proposed, as long as its count and fold describe the pool as it stands; the
+same id with other contents is a conflict.
 
-**Enabled by `fingerprint.attester_key_file`.** A deployment holding the
-organisation's attester key installs this sealer; one without it installs
-`NotServedYet` and completes syncs with no certificate. See
-`docs/tee-operations.md` §9.
+**The call is retried inside the sync, and bounded.** Up to
+`fingerprint.seal_attempts` proposals per pool (default 3), each under the
+client's deadline plus one `GetSealedBatch` naming the attempt, with a
+growing pause between them. Within one sync every proposal is the identical
+request, answered idempotently. The budget is spent only on what a retry
+can fix: a timeout whose recovery read finds no certificate, a transient
+status, an attempt recorded without a certificate. A refusal ends the pool
+at once and the pool is delivered without a seal. A pool still unsealed
+when the budget is spent fails the sync with `UNAVAILABLE`, and the
+consumer's retry of the same cursor is a new attempt.
+
+**`fingerprint.attester_key_file`** is the organisation's attester key, which
+signs every proposal. Without it the sealer proposes unsigned, which only a
+fingerprint service that does not authenticate attesters (`attesters {
+authenticate = false }`) accepts; any other refuses every proposal, and each
+claimed pool is delivered without a seal. See `docs/tee-operations.md` §9.
 
 ## Primary Types
 
@@ -171,7 +198,7 @@ organisation's attester key installs this sealer; one without it installs
 | `FingerprintedChange<C>` | A change plus the fingerprint of the record it concerns, if this batch claimed it |
 | `FingerprintBatchInfo<BI>` | Per-batch state: the starting position the context derives from |
 | `NotFingerprinted` | Why a record carries no fingerprint — the reason delivered on the wire and used as the metric label |
-| `HasRecord` | What the stage needs of an inner change: the record, or `None` for a removal |
+| `HasRecord`, `HasSettlement` (from `bdp-sync-exchange-rate`) | What the stage needs of an inner change: the record, or `None` for a removal, and the exchange-rate stage's verdict on settling it |
 | `FingerprintSealer` | The production `CommitteeSealer`: signs a seal proposal with the attester key and sends it |
 | `seal_request_message` | The canonical bytes the attester signs — a cross-repo contract, byte-pinned |
 
@@ -183,6 +210,7 @@ organisation's attester key installs this sealer; one without it installs
 | `bdp-fingerprint` | The fingerprint-service client, eligibility window, dedup verdicts |
 | `bdp-sync-commitment` | `CommitmentChange`, `BatchCommitment` |
 | `bdp-sync-prover` | `ProvedChange` -- the seam that lets this stage sit under the prover; `CommitteeSealer`, `AttesterKey` and the fold, for the seal |
+| `bdp-sync-exchange-rate` | `HasRecord` and `HasSettlement` -- the seams this stage reads the record and its settlement verdict through; `Settlement`, whose amount the claim carries |
 | `bdp-metrics` | Page, record, verdict and latency metrics |
 | `sha2` | Batch-context derivation |
 | `hex` | Contexts and attester addresses in logs |
@@ -201,12 +229,6 @@ stand-in, which authenticates the proposal the way the real service does
 it recorded, and certifies with a stand-in committee: a sealed batch's
 `settle_sig` is verified with `bdp-sync-validator`, and an attester the
 service does not accept, a batch it holds differently, a committee that
-cannot certify and a lost answer each end where they should.
-
-## Not here yet
-
-A batch whose claimed records span several currencies has no total until
-they are converted into the one it settles in, so it is not sealed. Nor is
-one whose claimed records straddle a committee epoch boundary: the tally is
-keyed by context alone, the committee's pool is per `(ctx, fs_epoch)`, and
-returning the epoch per record from the claim response is the follow-up.
+cannot certify, a lost answer, a briefly unavailable service, a
+certificate a first round missed, a re-run from the same cursor and a
+re-run that claims fewer records each end where they should.

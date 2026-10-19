@@ -17,7 +17,8 @@ use crate::google::protobuf::Timestamp;
 use crate::net::pso::common::v1::{Currency as ProtoCurrency, Money as ProtoMoney};
 use crate::net::pso::sra::provider::attestation::v1::{
     AttestationReport as ProtoAttestationReport,
-    DeploymentRegistration as ProtoDeploymentRegistration, RuntimeManifest as ProtoRuntimeManifest,
+    DeploymentRegistration as ProtoDeploymentRegistration,
+    ReferenceSourceEntry as ProtoReferenceSourceEntry, RuntimeManifest as ProtoRuntimeManifest,
     TcbComponent as ProtoTcbComponent, TeePlatform as ProtoTeePlatform,
 };
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
@@ -25,7 +26,9 @@ use crate::net::pso::sra::provider::transaction::v1::{
     list_transactions_response_item, BatchSeal as ProtoBatchSeal, ChangeType as ProtoChangeType,
     CommitmentProof as ProtoCommitmentProof, ExchangeRate as ProtoExchangeRate,
     FingerprintSkipReason as ProtoFingerprintSkipReason, ListTransactionsRequest,
-    ListTransactionsResponseItem, SettlementAmountSkipReason as ProtoSettlementAmountSkipReason,
+    ListTransactionsResponseItem, ReferenceEvidence as ProtoReferenceEvidence,
+    ReferenceSkipReason as ProtoReferenceSkipReason,
+    SettlementAmountSkipReason as ProtoSettlementAmountSkipReason,
     SyncCommitment as ProtoSyncCommitment, Transaction as ProtoTransaction,
     TransactionChange as ProtoTransactionChange, TransactionStatus as ProtoTransactionStatus,
 };
@@ -44,10 +47,11 @@ use bdp_sync_commitment::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment::{
     BatchCommitment, CommitmentChange, CommitmentSupport, SyncCommitment, SyncCommitmentState,
 };
-use bdp_sync_exchange_rate::{NotConverted, TransactionSyncExchangeRate};
+use bdp_sync_exchange_rate::{NotConverted, ReferenceSkip, TransactionSyncExchangeRate};
 use bdp_sync_fingerprint::{NotFingerprinted, TransactionSyncFingerprinter};
 use bdp_sync_prover::{
-    EnclaveOperations, TeePlatform, TransactionSyncProver, MANIFEST_SCHEMA_VERSION,
+    EnclaveOperations, ReferenceEvidence, TeePlatform, TransactionSyncProver,
+    MANIFEST_SCHEMA_VERSION,
 };
 use chrono::{MappedLocalTime, TimeZone, Utc};
 use tracing::{info, warn};
@@ -57,16 +61,16 @@ use volo_grpc::{BoxStream, Request, Response, Status};
 /// gRPC implementation of the Transaction Service.
 ///
 /// Delegates to a [`TransactionSyncOrchestrator`] which runs the full
-/// pipeline (adapter → commitment → fingerprint → prover) and streams changes through
-/// a channel. The orchestrator's completion handle yields the pipeline's
-/// `Summary` type directly — no separate commitment reference or
-/// oneshot channel needed.
+/// pipeline (adapter → commitment → exchange-rate → fingerprint → prover)
+/// and streams changes through a channel. The orchestrator's completion
+/// handle yields the pipeline's `Summary` type directly — no separate
+/// commitment reference or oneshot channel needed.
 /// The composed sync pipeline this service serves from, outermost stage first:
-/// prover over exchange-rate over fingerprinter over commitment (RFC-0017).
+/// prover over fingerprinter over exchange-rate over commitment (RFC-0017: a
+/// record is claimed only once it is settled).
 type SyncPipeline<B, SS, T, HS, X, E> = TransactionSyncProver<
-    TransactionSyncExchangeRate<
-        TransactionSyncFingerprinter<TransactionSyncCommitment<B, SS, T, HS>>,
-        X,
+    TransactionSyncFingerprinter<
+        TransactionSyncExchangeRate<TransactionSyncCommitment<B, SS, T, HS>, X>,
     >,
     E,
 >;
@@ -141,7 +145,29 @@ fn skip_reason_to_proto(reason: Option<NotFingerprinted>) -> ProtoFingerprintSki
         Some(NotFingerprinted::ServiceError) => {
             ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_SERVICE_ERROR
         }
+        Some(NotFingerprinted::NotSettleable) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE
+        }
     }
+}
+
+/// The request's settlement currency (RFC-0017). Every request names one: a
+/// record is fingerprinted and claimed only once it is settled in it, so
+/// without one nothing could be claimed. Unset (`UNSPECIFIED`) is a request
+/// error, like a value that is not an ISO 4217 code.
+#[expect(
+    clippy::result_large_err,
+    reason = "volo_grpc::Status is the transport's own error type; \
+              boxing it here would only unbox at the `?`"
+)]
+fn settlement_currency_of(code: i32) -> Result<DomainCurrency, Status> {
+    if code == 0 {
+        return Err(error::invalid_request("settlement_currency is required"));
+    }
+    u16::try_from(code)
+        .ok()
+        .and_then(|code| DomainCurrency::from_u16(code).ok())
+        .ok_or_else(|| error::invalid_request("settlement_currency is not an ISO 4217 currency"))
 }
 
 /// Convert the reason a record carries no settlement amount onto the wire.
@@ -154,15 +180,32 @@ fn settlement_skip_reason_to_proto(
     match reason {
         None => P::SETTLEMENT_AMOUNT_SKIP_REASON_UNSPECIFIED,
         Some(NotConverted::NoRecord) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_RECORD,
-        Some(NotConverted::NoSettlementCurrency) => {
-            P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_SETTLEMENT_CURRENCY
-        }
         Some(NotConverted::NotConsumption) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NOT_CONSUMPTION,
+        Some(NotConverted::NotSettled) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NOT_SETTLED,
         Some(NotConverted::NoQuoteInstant) => P::SETTLEMENT_AMOUNT_SKIP_REASON_NO_QUOTE_INSTANT,
         Some(NotConverted::UnsupportedPair) => P::SETTLEMENT_AMOUNT_SKIP_REASON_UNSUPPORTED_PAIR,
         Some(NotConverted::RateUnavailable) => P::SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNAVAILABLE,
         Some(NotConverted::ServiceError) => P::SETTLEMENT_AMOUNT_SKIP_REASON_SERVICE_ERROR,
         Some(NotConverted::AmountOverflow) => P::SETTLEMENT_AMOUNT_SKIP_REASON_AMOUNT_OVERFLOW,
+        Some(NotConverted::RateOutOfTolerance) => {
+            P::SETTLEMENT_AMOUNT_SKIP_REASON_RATE_OUT_OF_TOLERANCE
+        }
+        Some(NotConverted::RateUnchecked) => P::SETTLEMENT_AMOUNT_SKIP_REASON_RATE_UNCHECKED,
+    }
+}
+
+/// Convert the reason a rate carries no central-bank reference onto the
+/// wire (RFC-0018). `None` means a reference was computed and
+/// `reference_route` names it, which is what UNSPECIFIED says here.
+fn reference_skip_reason_to_proto(reason: Option<ReferenceSkip>) -> ProtoReferenceSkipReason {
+    use ProtoReferenceSkipReason as P;
+    match reason {
+        None => P::REFERENCE_SKIP_REASON_UNSPECIFIED,
+        Some(ReferenceSkip::Disabled) => P::REFERENCE_SKIP_REASON_DISABLED,
+        Some(ReferenceSkip::NoRoute) => P::REFERENCE_SKIP_REASON_NO_ROUTE,
+        Some(ReferenceSkip::Unavailable) => P::REFERENCE_SKIP_REASON_UNAVAILABLE,
+        Some(ReferenceSkip::SameCurrency) => P::REFERENCE_SKIP_REASON_SAME_CURRENCY,
+        Some(ReferenceSkip::OutsideWindow) => P::REFERENCE_SKIP_REASON_OUTSIDE_WINDOW,
     }
 }
 
@@ -297,20 +340,7 @@ where
             },
         };
 
-        // RFC-0017: the currency the caller settles this consent in. Unset
-        // (UNSPECIFIED) is allowed and means "no settlement amounts"; a value
-        // that is not an ISO 4217 code is a request error.
-        let settlement_currency = match req.settlement_currency.inner() {
-            0 => None,
-            code => Some(
-                u16::try_from(code)
-                    .ok()
-                    .and_then(|code| DomainCurrency::from_u16(code).ok())
-                    .ok_or_else(|| {
-                        error::invalid_request("settlement_currency is not an ISO 4217 currency")
-                    })?,
-            ),
-        };
+        let settlement_currency = settlement_currency_of(req.settlement_currency.inner())?;
 
         let load = self
             .orchestrator
@@ -336,9 +366,9 @@ where
         tokio::spawn(async move {
             // Stream signed proved changes to the client.
             while let Some(signed_change) = change_rx.recv().await {
-                let converted = &signed_change.change;
-                let fingerprinted = &converted.change;
-                let proved = &fingerprinted.change;
+                let fingerprinted = &signed_change.change;
+                let converted = &fingerprinted.change;
+                let proved = &converted.change;
 
                 let (change_type, proto_tx) = match &proved.change {
                     DomainTransactionChange::Added(tx) => {
@@ -379,12 +409,21 @@ where
                             // `bdp_sync_fingerprint`. Absence is routine, and it
                             // travels with the reason for it.
                             fingerprint: fingerprinted
-                                .fingerprint
-                                .map(|f| Bytes::from(f.into_bytes().to_vec()))
+                                .claim
+                                .as_ref()
+                                .map(|c| Bytes::from(c.fingerprint.into_bytes().to_vec()))
                                 .unwrap_or_default(),
                             fingerprint_skip_reason: skip_reason_to_proto(
-                                fingerprinted.fingerprint.err(),
+                                fingerprinted.claim.as_ref().err().copied(),
                             ),
+                            // The pool the record was claimed into, which
+                            // names the seal that settles it; 0 beside no
+                            // fingerprint.
+                            claim_pool_epoch: fingerprinted
+                                .claim
+                                .as_ref()
+                                .map(|c| c.fingerprint.fs_epoch())
+                                .unwrap_or_default(),
                             prev_value: proved.prev_value.clone().unwrap_or_default().into(),
                             // RFC-0017: the amount in the request's settlement
                             // currency and the rate it got there by, or why
@@ -395,24 +434,33 @@ where
                                 .as_ref()
                                 .ok()
                                 .map(|s| money_to_proto(&s.amount)),
-                            exchange_rate: converted.settlement.as_ref().ok().map(|s| {
-                                ProtoExchangeRate {
-                                    source: ProtoCurrency::from(i32::from(s.source as u16)),
-                                    rate: Some(ProtoMoney {
-                                        currency: ProtoCurrency::from(i32::from(
-                                            s.rate.quote as u16,
-                                        )),
-                                        units: s.rate.units,
-                                        atto: s.rate.atto,
-                                        _unknown_fields: Default::default(),
-                                    }),
-                                    quoted_at: Some(Timestamp {
-                                        seconds: s.rate.quoted_at.timestamp(),
-                                        nanos: 0,
-                                        _unknown_fields: Default::default(),
-                                    }),
+                            // The quoted rate travels whenever one was
+                            // obtained — also for a rate refused under
+                            // RFC-0018's `refuse` mode — with the reference
+                            // route it was judged by, or why it had none.
+                            exchange_rate: converted.quoted.as_ref().map(|q| ProtoExchangeRate {
+                                source: ProtoCurrency::from(i32::from(q.source as u16)),
+                                rate: Some(ProtoMoney {
+                                    currency: ProtoCurrency::from(i32::from(q.rate.quote as u16)),
+                                    units: q.rate.units,
+                                    atto: q.rate.atto,
                                     _unknown_fields: Default::default(),
-                                }
+                                }),
+                                quoted_at: Some(Timestamp {
+                                    seconds: q.rate.quoted_at.timestamp(),
+                                    nanos: 0,
+                                    _unknown_fields: Default::default(),
+                                }),
+                                reference_route: q
+                                    .reference
+                                    .as_ref()
+                                    .ok()
+                                    .map(|route| route.0.clone())
+                                    .unwrap_or_default(),
+                                reference_skip_reason: reference_skip_reason_to_proto(
+                                    q.reference.as_ref().err().copied(),
+                                ),
+                                _unknown_fields: Default::default(),
                             }),
                             settlement_amount_skip_reason: settlement_skip_reason_to_proto(
                                 converted.settlement.as_ref().err().copied(),
@@ -484,6 +532,7 @@ where
                                 worldwide_day: seal.worldwide_day,
                                 settle_sig: seal.settle_sig.clone().into(),
                                 fs_epoch: seal.fs_epoch,
+                                pool_epoch: seal.pool_epoch,
                                 context: seal.context.to_vec().into(),
                                 // RFC-0015: the committee key and tag the
                                 // enclave verified the handle under, as the
@@ -542,8 +591,42 @@ where
                                 .into_iter()
                                 .map(|p| Bytes::from(p.to_vec()))
                                 .collect(),
+                            // RFC-0018 (schema 7): the rate service and the
+                            // reference policy the enclave ran under.
+                            exchange_rate_endpoint: summary
+                                .runtime_manifest
+                                .exchange_rate_endpoint
+                                .into(),
+                            exchange_rate_pins: summary
+                                .runtime_manifest
+                                .exchange_rate_pins
+                                .into_iter()
+                                .map(|p| Bytes::from(p.to_vec()))
+                                .collect(),
+                            reference_sources: summary
+                                .runtime_manifest
+                                .reference_sources
+                                .into_iter()
+                                .map(|(key, host)| ProtoReferenceSourceEntry {
+                                    source_key: key.into(),
+                                    host: host.into(),
+                                    _unknown_fields: Default::default(),
+                                })
+                                .collect(),
+                            max_deviation_bps: summary.runtime_manifest.max_deviation_bps,
+                            reference_mode: u32::from(
+                                summary.runtime_manifest.reference_mode.as_byte(),
+                            ),
+                            lookback_days: summary.runtime_manifest.lookback_days,
                             _unknown_fields: Default::default(),
                         }),
+                        // RFC-0018: what the session's reference checks used,
+                        // in canonical order; its digest is under the
+                        // commitment signature.
+                        reference_evidence: summary
+                            .reference_evidence
+                            .as_ref()
+                            .map(proto_reference_evidence),
                         deployment_registration: summary.deployment_registration.map(|reg| {
                             // `enclave_public_key` and `rm_digest` of the payload are
                             // the commitment's own; the verifier rebuilds the payload
@@ -605,5 +688,68 @@ where
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(stream_rx))))
+    }
+}
+
+/// The wire form of a sync's reference evidence (RFC-0018), both lists in
+/// the canonical order the evidence type keeps them in, so the indices a
+/// change's `reference_route` carries resolve on the reader's side.
+fn proto_reference_evidence(evidence: &ReferenceEvidence) -> ProtoReferenceEvidence {
+    use crate::net::pso::sra::provider::transaction::v1::reference_evidence::{
+        Row as ProtoRow, Source as ProtoSource,
+    };
+    ProtoReferenceEvidence {
+        sources: evidence
+            .sources()
+            .iter()
+            .map(|s| ProtoSource {
+                source_key: s.source_key.clone().into(),
+                host: s.host.clone().into(),
+                observed_at: Some(Timestamp {
+                    seconds: s.observed_at_secs,
+                    nanos: 0,
+                    _unknown_fields: Default::default(),
+                }),
+                leaf_sha256: s.leaf_sha256.to_vec().into(),
+            })
+            .collect(),
+        rows: evidence
+            .rows()
+            .iter()
+            .map(|r| ProtoRow {
+                source_key: r.source_key.clone().into(),
+                base: ProtoCurrency::from(i32::from(r.base)),
+                quote: ProtoCurrency::from(i32::from(r.quote)),
+                value_date: r.value_date.format("%Y-%m-%d").to_string().into(),
+                rate: r.rate_string().into(),
+            })
+            .collect(),
+        _unknown_fields: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_must_name_a_known_settlement_currency() {
+        assert_eq!(
+            settlement_currency_of(978).expect("EUR"),
+            DomainCurrency::Euro
+        );
+        for (code, why) in [
+            (0, "settlement_currency is required"),
+            (999_999, "settlement_currency is not an ISO 4217 currency"),
+            (-1, "settlement_currency is not an ISO 4217 currency"),
+        ] {
+            let status = settlement_currency_of(code).expect_err("rejected");
+            assert_eq!(status.code(), volo_grpc::Code::InvalidArgument, "{code}");
+            assert!(
+                status.message().contains(why),
+                "{code}: {}",
+                status.message()
+            );
+        }
     }
 }

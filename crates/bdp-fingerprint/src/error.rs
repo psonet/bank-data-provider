@@ -83,8 +83,9 @@ pub enum FingerprintError {
 
     /// A seal proposal was refused on its merits (`DedupRejectedError`, or a
     /// response reporting the batch unsealed): the count or the fold does not
-    /// match the claims the service finalized for the context, or the context
-    /// was already sealed under a different attempt.
+    /// match the claim pool the service finalized for the context, the same
+    /// `seal_id` was already proposed with other contents or by another
+    /// attester, or settlement has already chosen another attempt.
     #[error("fingerprint service refused the seal: {reason}")]
     SealRejected {
         /// Why the service refused the batch, in its own terms.

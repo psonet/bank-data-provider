@@ -293,6 +293,12 @@ mod tests {
             srs_digest: [0u8; 32],
             jurisdiction: String::new(),
             upstream_pins: Vec::new(),
+            exchange_rate_endpoint: String::new(),
+            exchange_rate_pins: Vec::new(),
+            reference_sources: Vec::new(),
+            max_deviation_bps: 500,
+            reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
+            lookback_days: 10,
         }
     }
 

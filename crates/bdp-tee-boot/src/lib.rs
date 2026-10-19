@@ -23,7 +23,10 @@ pub mod boot;
 pub mod config;
 
 pub use bdp_ra_tls::KeyDistributionServer;
-pub use boot::{boot_prover, boot_tee, upstream_pins, BootedProver, ProviderManifest, TeeBoot};
+pub use boot::{
+    boot_prover, boot_tee, upstream_pins, BootedProver, BootedRateSource, ProviderManifest,
+    SettlementInputs, TeeBoot,
+};
 pub use config::{TeeConfig, TeeConfigError, TeePlatformKind};
 
 /// Why the TEE did not boot. Every variant is a startup failure: the
@@ -68,6 +71,10 @@ pub enum BootError {
     /// The configured registration does not certify this enclave.
     #[error("tee.deployment_registration_file: {0}")]
     Registration(#[from] RegistrationError),
+    /// A configured file the runtime manifest discloses could not be read
+    /// or understood (RFC-0018 `exchange_rate.tls.ca_certificate`).
+    #[error("{message}")]
+    Config { message: String },
 }
 
 /// The software enclave from the `tee` section, under the operator's
@@ -229,6 +236,12 @@ mod tests {
             srs_digest: [0u8; 32],
             jurisdiction: String::new(),
             upstream_pins: Vec::new(),
+            exchange_rate_endpoint: String::new(),
+            exchange_rate_pins: Vec::new(),
+            reference_sources: Vec::new(),
+            max_deviation_bps: 500,
+            reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
+            lookback_days: 10,
         }
     }
 

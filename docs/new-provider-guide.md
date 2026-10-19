@@ -624,6 +624,7 @@ use bdp_store::{ConsentStoreKv, SnapshotStoreKv, CommitmentStoreKv};
 use bdp_fingerprint::FingerprintClient;
 use bdp_sync_fingerprint::TransactionSyncFingerprinter;
 use bdp_exchange_rate::GrpcExchangeRateSource;
+use bdp_reference_rate::{reference_certs_router, CheckedExchangeRateSource, KvChainStore, ReferenceRates};
 use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_prover::TransactionSyncProver;
 use bdp_tee_local::LocalEnclave;
@@ -640,6 +641,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("sync_state").with_ttl(retention),
         NamespaceConfig::new("sync_heads"), // RFC-0012: per-account lease and sequence
         NamespaceConfig::new("instances"),  // RFC-0012: instance heartbeat
+        NamespaceConfig::new("reference_certs"), // RFC-0018: observed bank certificate chains
         NamespaceConfig::new("store_meta"), // RFC-0014: envelope epoch ledger
     ]
 }
@@ -675,29 +677,50 @@ async fn run_server<CS, SS, SSS>(
         TransactionSyncCommitment::new(tracked_integration, commitment_store)
     );
 
-    // 4. Wrap with cross-provider deduplication fingerprints
-    let fingerprint_client = Arc::new(FingerprintClient::new(&config.fingerprint));
-    let fingerprint_pipeline = Arc::new(
-        TransactionSyncFingerprinter::new(
+    // 4. Wrap with settlement-amount conversion (RFC-0017). Wraps the
+    // commitment stage and is wrapped by the fingerprint stage: a record is
+    // claimed into the deduplication batch only once it is settled, so the
+    // claim reads this stage's verdict. `exchange_rate` is a required config
+    // section with the same shape as `fingerprint`; the conversion happens
+    // only for requests that name a `settlement_currency`. The source takes
+    // a page's rates in one batch call and caches them for the sync; the
+    // stage owns the cache.
+    //
+    // RFC-0018: every quoted rate is checked against the central banks. The
+    // reference cache warm-starts here, before serving, and keeps the
+    // certificate chains the banks presented in `reference_certs`, which the
+    // management server serves at /tee/reference-certs/{leaf}. `boot`
+    // refuses `mode = "refuse"` with the check disabled. In practice
+    // `bdp_tee_boot::boot_prover` does all of this for you.
+    let reference_certs = Arc::new(KvChainStore::new(stores.reference_certs.clone()));
+    let reference = ReferenceRates::boot(
+        &config.exchange_rate.reference,
+        reference_certs.clone(),
+        metrics.clone(),
+    )
+    .await?;
+    let rate_source = Arc::new(CheckedExchangeRateSource::new(
+        GrpcExchangeRateSource::new(&config.exchange_rate)?,
+        reference,
+    ));
+    let converted_pipeline = Arc::new(
+        TransactionSyncExchangeRate::new(
             commitment_pipeline,
-            fingerprint_client,
-            config.fingerprint.attester,
-            config.fingerprint.window(),
+            rate_source,
             metrics.clone(),
         )
     );
 
-    // 4b. Wrap with settlement-amount conversion (RFC-0017). Sits above the
-    // fingerprint stage — the fingerprint does not depend on the rate — and
-    // below the prover. `exchange_rate` is a required config section with the
-    // same shape as `fingerprint`; the conversion happens only for requests
-    // that name a `settlement_currency`.
-    let rate_source = Arc::new(GrpcExchangeRateSource::new(&config.exchange_rate)?);
-    let converted_pipeline = Arc::new(
-        TransactionSyncExchangeRate::new(
-            fingerprint_pipeline,
-            rate_source,
-            config.exchange_rate.max_concurrent_calls,
+    // 4b. Wrap with cross-provider deduplication fingerprints, over the
+    // conversion: under a settlement currency only a settled record is
+    // claimed (and under `refuse`, only one whose rate was checked).
+    let fingerprint_client = Arc::new(FingerprintClient::new(&config.fingerprint));
+    let fingerprint_pipeline = Arc::new(
+        TransactionSyncFingerprinter::new(
+            converted_pipeline,
+            fingerprint_client,
+            config.fingerprint.attester,
+            config.fingerprint.window(),
             metrics.clone(),
         )
     );
@@ -735,7 +758,7 @@ async fn run_server<CS, SS, SSS>(
     // `tee.platform` picks the software enclave or the AMD SEV-SNP profile.
     let enclave = Arc::new(build_enclave(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
-        TransactionSyncProver::new(converted_pipeline, enclave)
+        TransactionSyncProver::new(fingerprint_pipeline, enclave)
     );
 
     // 6. Account service
@@ -783,24 +806,35 @@ async fn run_server<CS, SSS>(
         TransactionSyncCommitment::new(integration.clone(), commitment_store)
     );
 
-    let fingerprint_client = Arc::new(FingerprintClient::new(&config.fingerprint));
-    let fingerprint_pipeline = Arc::new(
-        TransactionSyncFingerprinter::new(
+    // Settlement-amount conversion above the commitment stage (RFC-0017),
+    // every quoted rate checked against the central banks (RFC-0018) — see
+    // Path A for the reference boot and the certificate endpoint.
+    let reference = ReferenceRates::boot(
+        &config.exchange_rate.reference,
+        Arc::new(KvChainStore::new(stores.reference_certs.clone())),
+        metrics.clone(),
+    )
+    .await?;
+    let rate_source = Arc::new(CheckedExchangeRateSource::new(
+        GrpcExchangeRateSource::new(&config.exchange_rate)?,
+        reference,
+    ));
+    let converted_pipeline = Arc::new(
+        TransactionSyncExchangeRate::new(
             commitment_pipeline,
-            fingerprint_client,
-            config.fingerprint.attester,
-            config.fingerprint.window(),
+            rate_source,
             metrics.clone(),
         )
     );
 
-    // Settlement-amount conversion above the fingerprint stage (RFC-0017).
-    let rate_source = Arc::new(GrpcExchangeRateSource::new(&config.exchange_rate)?);
-    let converted_pipeline = Arc::new(
-        TransactionSyncExchangeRate::new(
-            fingerprint_pipeline,
-            rate_source,
-            config.exchange_rate.max_concurrent_calls,
+    // Fingerprints over the conversion: only a settled record is claimed.
+    let fingerprint_client = Arc::new(FingerprintClient::new(&config.fingerprint));
+    let fingerprint_pipeline = Arc::new(
+        TransactionSyncFingerprinter::new(
+            converted_pipeline,
+            fingerprint_client,
+            config.fingerprint.attester,
+            config.fingerprint.window(),
             metrics.clone(),
         )
     );
@@ -823,7 +857,7 @@ async fn run_server<CS, SSS>(
     };
     let enclave = Arc::new(bdp_tee_boot::local_enclave(&config.tee, runtime_manifest).expect("tee config"));
     let prover_pipeline = Arc::new(
-        TransactionSyncProver::new(converted_pipeline, enclave)
+        TransactionSyncProver::new(fingerprint_pipeline, enclave)
     );
 
     let account_service = Arc::new(
@@ -899,14 +933,17 @@ async fn main() {
 - **Path B**: No `SnapshotStore` or `TransactionSyncAdapter` needed.
   Your integration is passed directly to the commitment pipeline because
   it already implements `TransactionSyncIntegration`.
-- **Both paths**: `TransactionSyncFingerprinter` wraps the commitment
-  pipeline to add each claimed record's cross-provider deduplication
-  fingerprint, and `TransactionSyncProver` wraps that to add per-change
-  Ed25519 signing and TEE attestation (RFC-0004). An unreachable fingerprint
-  service fails the sync request with `UNAVAILABLE` so the consumer can retry
-  it, rather than delivering records it cannot claim and will never be sent
-  again; the stage signs straight through to the prover, so the signing
-  payload is the same whether it is present or not. The `LocalEnclave` is
+- **Both paths**: `TransactionSyncExchangeRate` wraps the commitment
+  pipeline to add each consumption record's settlement amount (RFC-0017),
+  `TransactionSyncFingerprinter` wraps that to add each claimed record's
+  cross-provider deduplication fingerprint — claiming, under a settlement
+  currency, only records that were settled — and `TransactionSyncProver`
+  wraps that to add per-change Ed25519 signing and TEE attestation
+  (RFC-0004). An unreachable fingerprint or exchange-rate service fails the
+  sync request with `UNAVAILABLE` so the consumer can retry it, rather than
+  delivering records it cannot claim and will never be sent again; both
+  stages sign straight through to the prover, so the signing payload is the
+  same whether they are present or not. The `LocalEnclave` is
   used for development; production deployments will use a
   platform-specific enclave implementation.
 - Store backends are selected via HOCON config: `InMemoryBackend` for

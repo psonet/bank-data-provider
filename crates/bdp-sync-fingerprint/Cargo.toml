@@ -11,6 +11,9 @@ bdp-fingerprint.workspace = true
 bdp-metrics.workspace = true
 bdp-sync-commitment.workspace = true
 bdp-sync-prover.workspace = true
+# RFC-0017: the settlement verdict this stage reads before it claims, and
+# the record seam it reads through
+bdp-sync-exchange-rate.workspace = true
 
 # Date/time — settlement-age eligibility
 chrono.workspace = true
@@ -24,8 +27,13 @@ hex.workspace = true
 # Observability
 tracing.workspace = true
 
+# The pause between seal proposals of one pool
+tokio = { workspace = true, features = ["time"] }
+
 [dev-dependencies]
 bdp-misc.workspace = true
+# A rate of one, for changes the tests settle in place.
+bdp-exchange-rate.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
 
 # The stand-in committee that signs handles in the integration tests.

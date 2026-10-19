@@ -21,16 +21,17 @@ use bdp_grpc::net::pso::sra::provider::consent::v1::ConsentServiceServer;
 use bdp_grpc::net::pso::sra::provider::transaction::v1::TransactionServiceServer;
 use bdp_grpc::{AccountServiceGrpcApi, ConsentServiceGrpcApi, HealthRegistry, TransactionGrpcApi};
 use bdp_kv_store::{KvStore, NamespaceConfig};
-use bdp_metrics::{start_management_server, verbosity_to_filter, Metrics};
+use bdp_metrics::{start_management_server_with_routes, verbosity_to_filter, Metrics};
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
     callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
     PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
 };
+use bdp_reference_rate::{reference_certs_router, ChainStore, KvChainStore};
 use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
-use bdp_tee_boot::{boot_prover, upstream_pins, ProviderManifest};
+use bdp_tee_boot::{boot_prover, upstream_pins, ProviderManifest, SettlementInputs};
 use clap::Parser;
 use hocon::HoconLoader;
 use tracing::info;
@@ -72,6 +73,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("sync_state").with_ttl(retention),
         NamespaceConfig::new("sync_heads"),
         NamespaceConfig::new("instances"),
+        NamespaceConfig::new("reference_certs"), // RFC-0018: observed bank certificate chains
         NamespaceConfig::new("store_meta"),
     ]
 }
@@ -99,11 +101,22 @@ async fn run_server<S>(
         tokio::spawn(heartbeat.run(every));
     }
 
-    // ── Management HTTP server (metrics + health) ────────────────────────
-    let management_handle = start_management_server(&config.management, Arc::clone(&metrics), {
-        let quarantine = quarantine.clone();
-        move || quarantine.is_quarantined()
-    });
+    // RFC-0018: the certificate chains the reference sources present, kept
+    // under their leaf hash for the boot to fill and the management server
+    // to serve.
+    let reference_certs: Arc<dyn ChainStore> =
+        Arc::new(KvChainStore::new(stores.reference_certs.clone()));
+
+    // ── Management HTTP server (metrics, health, reference certificates) ──
+    let management_handle = start_management_server_with_routes(
+        &config.management,
+        Arc::clone(&metrics),
+        {
+            let quarantine = quarantine.clone();
+            move || quarantine.is_quarantined()
+        },
+        reference_certs_router(Arc::clone(&reference_certs)),
+    );
 
     let consent_service = Arc::new(
         ConsentServiceOrchestrator::new(
@@ -163,7 +176,10 @@ async fn run_server<S>(
         },
         &config.tee,
         &config.fingerprint,
-        &config.exchange_rate,
+        SettlementInputs {
+            exchange_rate: &config.exchange_rate,
+            reference_certs,
+        },
         &config.commitment.srs,
         &stores.envelope,
         commitment,

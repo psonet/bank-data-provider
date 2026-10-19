@@ -29,6 +29,12 @@
 //! ‖ srs_digest (32 bytes)                                (schema 3, RFC-0010)
 //! ‖ u32le(len) ‖ jurisdiction                            (schema 5, RFC-0016)
 //! ‖ u32le(n) ‖ [ upstream_pin (32 bytes) ]*             (schema 5, RFC-0016)
+//! ‖ u32le(len) ‖ exchange_rate_endpoint                  (schema 7, RFC-0018)
+//! ‖ u32le(n) ‖ [ exchange_rate_pin (32 bytes) ]*        (schema 7, RFC-0018)
+//! ‖ u32le(n) ‖ [ u32le(len) ‖ source_key ‖ u32le(len) ‖ source_host ]*   (schema 7)
+//! ‖ u32le(max_deviation_bps)                             (schema 7, RFC-0018)
+//! ‖ reference_mode (1 byte: 0 warn, 1 refuse)            (schema 7, RFC-0018)
+//! ‖ u32le(lookback_days)                                 (schema 7, RFC-0018)
 //!
 //! rm_digest = SHA-256(canonical bytes)
 //! ```
@@ -47,6 +53,7 @@
 
 use std::fmt;
 
+use bdp_seal_codec::wire::{push_len_prefixed, push_u32};
 use sha2::{Digest, Sha256};
 
 use crate::identity::DOMAIN_SEPARATOR;
@@ -55,7 +62,7 @@ use crate::identity::DOMAIN_SEPARATOR;
 
 /// Version of the canonical form. Bump on any change to the field set or
 /// encoding.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 6;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 7;
 
 /// Domain label for [`RuntimeManifest::credential_commitment`].
 const CREDENTIAL_COMMITMENT_LABEL: &[u8] = b"credential-id-v1";
@@ -104,6 +111,52 @@ impl BuildProfile {
 }
 
 impl fmt::Display for BuildProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ── ReferenceMode ────────────────────────────────────────────────────────
+
+/// What the enclave does with a quoted rate that strays from its
+/// central-bank reference by more than the disclosed tolerance (RFC-0018).
+///
+/// The wire byte is contract: never renumber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ReferenceMode {
+    /// The rate is applied; the breach is counted and logged.
+    Warn = 0,
+    /// The record is delivered without a settlement amount
+    /// (`RATE_OUT_OF_TOLERANCE`), still carrying the rate and its route.
+    Refuse = 1,
+}
+
+impl ReferenceMode {
+    /// The byte the canonical form carries.
+    pub fn as_byte(self) -> u8 {
+        self as u8
+    }
+
+    /// The mode a wire byte names, if any.
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Warn),
+            1 => Some(Self::Refuse),
+            _ => None,
+        }
+    }
+
+    /// The configuration spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Refuse => "refuse",
+        }
+    }
+}
+
+impl fmt::Display for ReferenceMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -161,6 +214,31 @@ pub struct RuntimeManifest {
     /// Empty when the client trusts the platform root store. Sorted, so
     /// the same set of certificates always yields the same digest.
     pub upstream_pins: Vec<[u8; 32]>,
+    /// The `host:port` the exchange-rate client dials (RFC-0018;
+    /// `exchange_rate.endpoint`), the service every settlement amount's rate
+    /// comes from.
+    pub exchange_rate_endpoint: String,
+    /// SHA-256 of each DER CA certificate the exchange-rate client trusts
+    /// *exclusively* (`exchange_rate.tls.ca_certificate`). Empty when the
+    /// connection is plaintext or verified against the platform root store.
+    /// Sorted and deduplicated.
+    pub exchange_rate_pins: Vec<[u8; 32]>,
+    /// The central-bank reference sources the check is enabled for, as
+    /// `(source_key, host)`: the `pso-cbr-providers` key and one host the
+    /// adapter fetches from — a source with several hosts is several
+    /// entries. Sorted by `(key, host)` and deduplicated. Empty when the
+    /// reference check is disabled, which is how a verifier reads
+    /// `enabled`.
+    pub reference_sources: Vec<(String, String)>,
+    /// Tolerance of the reference check in basis points (500 = 5.00 %).
+    /// Disclosed whether or not the check is enabled.
+    pub max_deviation_bps: u32,
+    /// What a breach does. Disclosed whether or not the check is enabled.
+    pub reference_mode: ReferenceMode,
+    /// How many days before a record's settlement day a reference row may
+    /// be dated, when the banks published nothing on the day itself. A
+    /// verifier refuses a route through an older row, or a later one.
+    pub lookback_days: u32,
 }
 
 /// Why a CA bundle could not be turned into upstream pins.
@@ -252,6 +330,20 @@ impl RuntimeManifest {
         for pin in &self.upstream_pins {
             out.extend_from_slice(pin);
         }
+        // Schema 7 (RFC-0018): the rate service and the reference policy.
+        push_len_prefixed(&mut out, self.exchange_rate_endpoint.as_bytes());
+        push_u32(&mut out, self.exchange_rate_pins.len());
+        for pin in &self.exchange_rate_pins {
+            out.extend_from_slice(pin);
+        }
+        push_u32(&mut out, self.reference_sources.len());
+        for (key, host) in &self.reference_sources {
+            push_len_prefixed(&mut out, key.as_bytes());
+            push_len_prefixed(&mut out, host.as_bytes());
+        }
+        out.extend_from_slice(&self.max_deviation_bps.to_le_bytes());
+        out.push(self.reference_mode.as_byte());
+        out.extend_from_slice(&self.lookback_days.to_le_bytes());
         out
     }
 
@@ -293,6 +385,15 @@ mod tests {
             srs_digest: [0xD1; 32],
             jurisdiction: "US".into(),
             upstream_pins: vec![[0xCA; 32]],
+            exchange_rate_endpoint: "rates.example:8443".into(),
+            exchange_rate_pins: vec![[0xEE; 32]],
+            reference_sources: vec![
+                ("ECB".into(), "data-api.ecb.europa.eu".into()),
+                ("FED".into(), "www.federalreserve.gov".into()),
+            ],
+            max_deviation_bps: 500,
+            reference_mode: ReferenceMode::Warn,
+            lookback_days: 10,
         }
     }
 
@@ -300,7 +401,7 @@ mod tests {
     fn test_canonical_layout_is_pinned() {
         let m = sample();
         let mut expected = Vec::new();
-        expected.extend_from_slice(&6u16.to_le_bytes());
+        expected.extend_from_slice(&7u16.to_le_bytes());
         for f in [
             "teller",
             "release",
@@ -321,6 +422,24 @@ mod tests {
         expected.extend_from_slice(b"US");
         expected.extend_from_slice(&1u32.to_le_bytes());
         expected.extend_from_slice(&[0xCA; 32]);
+        // Schema 7.
+        expected.extend_from_slice(&18u32.to_le_bytes());
+        expected.extend_from_slice(b"rates.example:8443");
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&[0xEE; 32]);
+        expected.extend_from_slice(&2u32.to_le_bytes());
+        for (k, h) in [
+            ("ECB", "data-api.ecb.europa.eu"),
+            ("FED", "www.federalreserve.gov"),
+        ] {
+            expected.extend_from_slice(&u32::try_from(k.len()).expect("fits").to_le_bytes());
+            expected.extend_from_slice(k.as_bytes());
+            expected.extend_from_slice(&u32::try_from(h.len()).expect("fits").to_le_bytes());
+            expected.extend_from_slice(h.as_bytes());
+        }
+        expected.extend_from_slice(&500u32.to_le_bytes());
+        expected.push(0);
+        expected.extend_from_slice(&10u32.to_le_bytes());
         assert_eq!(m.canonical_bytes(), expected);
         let digest: [u8; 32] = Sha256::digest(&expected).into();
         assert_eq!(m.digest(), digest);
@@ -382,6 +501,45 @@ mod tests {
                 upstream_pins: vec![[0xCA; 32], [0xCB; 32]],
                 ..base.clone()
             },
+            RuntimeManifest {
+                exchange_rate_endpoint: "rates.example:8444".into(),
+                ..base.clone()
+            },
+            RuntimeManifest {
+                exchange_rate_pins: vec![],
+                ..base.clone()
+            },
+            RuntimeManifest {
+                exchange_rate_pins: vec![[0xEE; 32], [0xEF; 32]],
+                ..base.clone()
+            },
+            RuntimeManifest {
+                reference_sources: vec![("ECB".into(), "data-api.ecb.europa.eu".into())],
+                ..base.clone()
+            },
+            RuntimeManifest {
+                reference_sources: vec![
+                    ("ECB".into(), "data-api.ecb.europa.eu".into()),
+                    ("FED".into(), "mirror.example".into()),
+                ],
+                ..base.clone()
+            },
+            RuntimeManifest {
+                reference_sources: vec![],
+                ..base.clone()
+            },
+            RuntimeManifest {
+                max_deviation_bps: 501,
+                ..base.clone()
+            },
+            RuntimeManifest {
+                reference_mode: ReferenceMode::Refuse,
+                ..base.clone()
+            },
+            RuntimeManifest {
+                lookback_days: 11,
+                ..base.clone()
+            },
         ];
         for (i, v) in variants.iter().enumerate() {
             assert_ne!(v.digest(), base.digest(), "variant {i}");
@@ -397,7 +555,7 @@ mod tests {
     fn test_first_five_fields_keep_their_offsets() {
         let bytes = sample().canonical_bytes();
         assert_eq!(&bytes[0..2], &MANIFEST_SCHEMA_VERSION.to_le_bytes());
-        assert_eq!(&bytes[0..2], &[6, 0]);
+        assert_eq!(&bytes[0..2], &[7, 0]);
         // (offset of the length prefix, field value) for fields 2–5 of the
         // sample: "teller" ends at 12, "release" at 23,
         // "https://api.teller.io" at 48, "production" at 62.
@@ -443,6 +601,32 @@ mod tests {
             ..sample()
         };
         assert_ne!(a.digest(), b.digest());
+    }
+
+    /// A source key and host cannot trade bytes across their boundary, nor
+    /// can two source entries be re-cut into one.
+    #[test]
+    fn test_reference_source_boundaries_are_unambiguous() {
+        let a = RuntimeManifest {
+            reference_sources: vec![("ECB".into(), "x.example".into())],
+            ..sample()
+        };
+        let b = RuntimeManifest {
+            reference_sources: vec![("ECBx".into(), ".example".into())],
+            ..sample()
+        };
+        assert_ne!(a.digest(), b.digest());
+    }
+
+    #[test]
+    fn test_reference_mode_round_trips() {
+        for m in [ReferenceMode::Warn, ReferenceMode::Refuse] {
+            assert_eq!(ReferenceMode::from_byte(m.as_byte()), Some(m));
+        }
+        assert_eq!(ReferenceMode::Warn.as_byte(), 0);
+        assert_eq!(ReferenceMode::Refuse.as_byte(), 1);
+        assert_eq!(ReferenceMode::from_byte(2), None);
+        assert_eq!(ReferenceMode::Refuse.as_str(), "refuse");
     }
 
     #[test]

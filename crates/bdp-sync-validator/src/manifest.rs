@@ -18,6 +18,23 @@
 //! The canonical encoding is re-implemented here from wire fields, without
 //! depending on `bdp-sync-prover` (the cursor itself is `bdp-seal-codec`'s,
 //! shared with it); tests cross-check the two byte for byte.
+//!
+//! ```text
+//! u16le(schema_version)
+//! ‖ lp(provider) ‖ lp(build_profile) ‖ lp(effective_base_url)
+//! ‖ lp(provider_environment) ‖ lp(bank_identifier_scheme) ‖ lp(credential_id)
+//! ‖ sealing_key_is_zero (1 byte)
+//! ‖ u32le(n) ‖ [ lp(peer_measurement) ]*                 (schema 2)
+//! ‖ srs_digest (32 bytes)                                (schema 3)
+//! ‖ lp(jurisdiction)                                     (schema 5)
+//! ‖ u32le(n) ‖ [ upstream_pin (32 bytes) ]*             (schema 5)
+//! ‖ lp(exchange_rate_endpoint)                           (schema 7, RFC-0018)
+//! ‖ u32le(n) ‖ [ exchange_rate_pin (32 bytes) ]*        (schema 7)
+//! ‖ u32le(n) ‖ [ lp(source_key) ‖ lp(source_host) ]*    (schema 7)
+//! ‖ u32le(max_deviation_bps)                             (schema 7)
+//! ‖ reference_mode (1 byte: 0 warn, 1 refuse)            (schema 7)
+//! ‖ u32le(lookback_days)                                 (schema 7)
+//! ```
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,10 +48,17 @@ use crate::domain::push_len_prefixed;
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Version of the canonical form this verifier understands.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 6;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 7;
 
 /// Provider name of the mock data source.
 pub const MOCK_PROVIDER: &str = "mock";
+
+/// The `reference_mode` byte of a deployment that applies a breaching rate
+/// and counts the breach (RFC-0018).
+pub const REFERENCE_MODE_WARN: u8 = 0;
+/// The `reference_mode` byte of a deployment that withholds the settlement
+/// amount of a breaching rate (RFC-0018).
+pub const REFERENCE_MODE_REFUSE: u8 = 1;
 
 // ── ManifestFields ───────────────────────────────────────────────────────
 
@@ -67,6 +91,22 @@ pub struct ManifestFields<'a> {
     /// SHA-256 of each CA certificate the upstream client trusts
     /// exclusively (RFC-0016); empty means the platform root store.
     pub upstream_pins: &'a [[u8; 32]],
+    /// The `host:port` the exchange-rate client dials (RFC-0018).
+    pub exchange_rate_endpoint: &'a str,
+    /// SHA-256 of each CA certificate the exchange-rate client trusts
+    /// exclusively (RFC-0018); empty means plaintext or the platform root
+    /// store. Sorted.
+    pub exchange_rate_pins: &'a [[u8; 32]],
+    /// The enabled central-bank reference sources as `(key, host)`, sorted
+    /// (RFC-0018). Empty when the reference check is disabled.
+    pub reference_sources: &'a [(String, String)],
+    /// Tolerance of the reference check, basis points (RFC-0018).
+    pub max_deviation_bps: u32,
+    /// [`REFERENCE_MODE_WARN`] or [`REFERENCE_MODE_REFUSE`] (RFC-0018).
+    pub reference_mode: u8,
+    /// How many days before a record's settlement day a reference row may
+    /// be dated (RFC-0018 carry-forward bound).
+    pub lookback_days: u32,
 }
 
 impl ManifestFields<'_> {
@@ -95,7 +135,36 @@ impl ManifestFields<'_> {
         for pin in self.upstream_pins {
             out.extend_from_slice(pin);
         }
+        push_len_prefixed(&mut out, self.exchange_rate_endpoint.as_bytes());
+        push_u32(&mut out, self.exchange_rate_pins.len());
+        for pin in self.exchange_rate_pins {
+            out.extend_from_slice(pin);
+        }
+        push_u32(&mut out, self.reference_sources.len());
+        for (key, host) in self.reference_sources {
+            push_len_prefixed(&mut out, key.as_bytes());
+            push_len_prefixed(&mut out, host.as_bytes());
+        }
+        out.extend_from_slice(&self.max_deviation_bps.to_le_bytes());
+        out.push(self.reference_mode);
+        out.extend_from_slice(&self.lookback_days.to_le_bytes());
         out
+    }
+
+    /// Whether the manifest discloses an enabled reference check: at least
+    /// one source (RFC-0018).
+    pub fn reference_check_enabled(&self) -> bool {
+        !self.reference_sources.is_empty()
+    }
+
+    /// The disclosed host for a reference source key, if the source is
+    /// enabled. A source with several hosts has several entries; this
+    /// returns them all.
+    pub fn reference_hosts<'s>(&'s self, key: &'s str) -> impl Iterator<Item = &'s str> + 's {
+        self.reference_sources
+            .iter()
+            .filter(move |(k, _)| k == key)
+            .map(|(_, h)| h.as_str())
     }
 
     /// `SHA-256(canonical_bytes)`.
@@ -206,6 +275,29 @@ pub enum SourceViolation {
     /// and has none: without one any pinned CA, including the operator's
     /// own, would pass (RFC-0016).
     NoAcceptedUpstreamPins { provider: String },
+    /// The reference check is disabled (no source enabled) and the policy
+    /// requires it (RFC-0018).
+    ReferenceCheckDisabled,
+    /// The disclosed tolerance exceeds the policy's cap (RFC-0018).
+    ReferenceToleranceExceeded { actual_bps: u32, cap_bps: u32 },
+    /// The deployment applies breaching rates (`warn`) and the policy
+    /// requires `refuse` (RFC-0018).
+    ReferenceModeWarn,
+    /// The `reference_mode` byte is not one this verifier knows.
+    UnknownReferenceMode(u8),
+    /// An enabled reference source is not in the policy's accepted list
+    /// (RFC-0018).
+    UnknownReferenceSource { key: String, host: String },
+    /// An enabled reference source is fetched from a host other than the
+    /// one the policy accepts for it (RFC-0018).
+    ReferenceSourceHostMismatch {
+        key: String,
+        expected: String,
+        actual: String,
+    },
+    /// The policy requires the reference check and lists no accepted
+    /// sources: without a list any bank an operator names would pass.
+    NoAcceptedReferenceSources,
 }
 
 impl fmt::Display for SourceViolation {
@@ -256,9 +348,42 @@ impl fmt::Display for SourceViolation {
                 f,
                 "the policy lists no accepted upstream CA for provider '{provider}' (upstream_pins)"
             ),
+            Self::ReferenceCheckDisabled => {
+                f.write_str("the central-bank reference check is disabled (no source enabled)")
+            }
+            Self::ReferenceToleranceExceeded {
+                actual_bps,
+                cap_bps,
+            } => write!(
+                f,
+                "reference tolerance {actual_bps} bps exceeds the accepted {cap_bps} bps"
+            ),
+            Self::ReferenceModeWarn => {
+                f.write_str("reference mode is warn (breaching rates are applied); refuse required")
+            }
+            Self::UnknownReferenceMode(b) => write!(f, "unknown reference mode byte {b}"),
+            Self::UnknownReferenceSource { key, host } => {
+                write!(f, "reference source '{key}' at {host} is not accepted")
+            }
+            Self::ReferenceSourceHostMismatch {
+                key,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "reference source '{key}' is fetched from {actual}, accepted host is {expected}"
+            ),
+            Self::NoAcceptedReferenceSources => f.write_str(
+                "the policy lists no accepted reference sources (reference_sources) while requiring the check",
+            ),
         }
     }
 }
+
+/// The deviation cap that accepts any disclosed tolerance (RFC-0018): what
+/// a policy holds when no registry names a cap. A cap is always checked,
+/// so forgetting one is this value, not a skipped rule.
+pub const NO_DEVIATION_CAP: u32 = u32::MAX;
 
 /// What a consumer requires of the disclosed data source.
 ///
@@ -307,6 +432,20 @@ pub struct SourcePolicy {
     /// Refuse a provider with no `accepted_upstream_pins` entry: a
     /// production verifier must say which CAs it accepts for the upstream.
     pub require_accepted_upstream_pins: bool,
+    /// Cap on the disclosed reference tolerance, basis points (RFC-0018);
+    /// [`NO_DEVIATION_CAP`] accepts any tolerance. Always checked.
+    pub max_accepted_deviation_bps: u32,
+    /// Reject a manifest whose reference check is disabled (RFC-0018), and
+    /// judge every enabled source against `reference_sources` — a policy
+    /// that requires the check and lists no source refuses rather than
+    /// accepts any bank.
+    pub require_reference_check: bool,
+    /// Accepted host per reference source key (RFC-0018). An enabled source
+    /// not in the map, or fetched from another host, is refused when the
+    /// map is non-empty or the check is required.
+    pub reference_sources: BTreeMap<String, String>,
+    /// Reject `reference_mode = warn` (RFC-0018).
+    pub require_refuse_mode: bool,
 }
 
 /// The production jurisdiction → scheme table (RFC-0016): which
@@ -360,6 +499,10 @@ impl SourcePolicy {
             accepted_upstream_pins: BTreeMap::new(),
             require_accepted_srs: false,
             require_accepted_upstream_pins: false,
+            max_accepted_deviation_bps: NO_DEVIATION_CAP,
+            require_reference_check: false,
+            reference_sources: BTreeMap::new(),
+            require_refuse_mode: false,
         }
     }
 
@@ -404,6 +547,13 @@ impl SourcePolicy {
             // policy without them refuses rather than accepts anything.
             require_accepted_srs: true,
             require_accepted_upstream_pins: true,
+            // RFC-0018: the check must run, against banks the verifier
+            // names; the cap comes from the registry, and `refuse` is not
+            // required until the deviation distribution is known.
+            max_accepted_deviation_bps: NO_DEVIATION_CAP,
+            require_reference_check: true,
+            reference_sources: BTreeMap::new(),
+            require_refuse_mode: false,
         }
     }
 
@@ -502,6 +652,47 @@ impl SourcePolicy {
             None => {}
         }
 
+        // RFC-0018: the reference policy the enclave ran under.
+        if self.require_reference_check && !m.reference_check_enabled() {
+            violations.push(SourceViolation::ReferenceCheckDisabled);
+        }
+        if m.max_deviation_bps > self.max_accepted_deviation_bps {
+            violations.push(SourceViolation::ReferenceToleranceExceeded {
+                actual_bps: m.max_deviation_bps,
+                cap_bps: self.max_accepted_deviation_bps,
+            });
+        }
+        match m.reference_mode {
+            REFERENCE_MODE_REFUSE => {}
+            REFERENCE_MODE_WARN => {
+                if self.require_refuse_mode {
+                    violations.push(SourceViolation::ReferenceModeWarn);
+                }
+            }
+            other => violations.push(SourceViolation::UnknownReferenceMode(other)),
+        }
+        if self.require_reference_check && self.reference_sources.is_empty() {
+            violations.push(SourceViolation::NoAcceptedReferenceSources);
+        }
+        if self.require_reference_check || !self.reference_sources.is_empty() {
+            for (key, host) in m.reference_sources {
+                match self.reference_sources.get(key) {
+                    Some(expected) if expected == host => {}
+                    Some(expected) => {
+                        violations.push(SourceViolation::ReferenceSourceHostMismatch {
+                            key: key.clone(),
+                            expected: expected.clone(),
+                            actual: host.clone(),
+                        });
+                    }
+                    None => violations.push(SourceViolation::UnknownReferenceSource {
+                        key: key.clone(),
+                        host: host.clone(),
+                    }),
+                }
+            }
+        }
+
         if violations.is_empty() {
             Ok(())
         } else {
@@ -520,6 +711,17 @@ mod tests {
     const SRS: &[u8; 32] = &[0xD1; 32];
     const PINS: &[[u8; 32]] = &[[0xCA; 32]];
     const NO_PINS: &[[u8; 32]] = &[];
+    const RATE_PINS: &[[u8; 32]] = &[[0xEE; 32]];
+
+    fn sources() -> &'static [(String, String)] {
+        static SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+        SOURCES.get_or_init(|| {
+            vec![
+                ("ECB".into(), "data-api.ecb.europa.eu".into()),
+                ("FED".into(), "www.federalreserve.gov".into()),
+            ]
+        })
+    }
 
     /// The production policy as a verifier's registry would fill it: the
     /// ceremony digest and the providers' CA pins; `SourcePolicy::production`
@@ -531,6 +733,10 @@ mod tests {
             p.accepted_upstream_pins
                 .insert(provider.into(), vec![[0xCA; 32]]);
         }
+        for (k, h) in sources() {
+            p.reference_sources.insert(k.clone(), h.clone());
+        }
+        p.max_accepted_deviation_bps = 500;
         p
     }
 
@@ -544,12 +750,13 @@ mod tests {
                 provider: "teller".into()
             })
         );
+        assert!(violations.contains(&SourceViolation::NoAcceptedReferenceSources));
         assert_eq!(production().evaluate(&teller_prod()), Ok(()));
     }
 
     fn teller_prod() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 6,
+            schema_version: 7,
             provider: "teller",
             build_profile: "release",
             effective_base_url: "https://api.teller.io",
@@ -561,12 +768,18 @@ mod tests {
             srs_digest: SRS,
             jurisdiction: "US",
             upstream_pins: PINS,
+            exchange_rate_endpoint: "rates.example:8443",
+            exchange_rate_pins: RATE_PINS,
+            reference_sources: sources(),
+            max_deviation_bps: 500,
+            reference_mode: REFERENCE_MODE_WARN,
+            lookback_days: 10,
         }
     }
 
     fn mock() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 6,
+            schema_version: 7,
             provider: "mock",
             build_profile: "release",
             effective_base_url: "",
@@ -578,12 +791,18 @@ mod tests {
             srs_digest: SRS,
             jurisdiction: "mock",
             upstream_pins: NO_PINS,
+            exchange_rate_endpoint: "",
+            exchange_rate_pins: NO_PINS,
+            reference_sources: &[],
+            max_deviation_bps: 500,
+            reference_mode: REFERENCE_MODE_WARN,
+            lookback_days: 10,
         }
     }
 
     #[test]
     fn test_canonical_bytes_match_prover_crate() {
-        use bdp_sync_prover::manifest::{BuildProfile, RuntimeManifest};
+        use bdp_sync_prover::manifest::{BuildProfile, ReferenceMode, RuntimeManifest};
 
         let theirs = RuntimeManifest {
             provider: "teller".into(),
@@ -597,6 +816,12 @@ mod tests {
             srs_digest: [0xD1; 32],
             jurisdiction: "US".into(),
             upstream_pins: vec![[0xCA; 32]],
+            exchange_rate_endpoint: "rates.example:8443".into(),
+            exchange_rate_pins: vec![[0xEE; 32]],
+            reference_sources: sources().to_vec(),
+            max_deviation_bps: 500,
+            reference_mode: ReferenceMode::Warn,
+            lookback_days: 10,
         };
         let ours = teller_prod();
         assert_eq!(ours.canonical_bytes(), theirs.canonical_bytes());
@@ -623,12 +848,20 @@ mod tests {
         ));
 
         let future = ManifestFields {
-            schema_version: 7,
+            schema_version: 8,
             ..m.clone()
         };
         assert!(matches!(
             verify_manifest_digest(&future, &future.digest()),
-            Err(ManifestVerificationError::UnsupportedSchema { version: 7 })
+            Err(ManifestVerificationError::UnsupportedSchema { version: 8 })
+        ));
+        let past = ManifestFields {
+            schema_version: 6,
+            ..m.clone()
+        };
+        assert!(matches!(
+            verify_manifest_digest(&past, &past.digest()),
+            Err(ManifestVerificationError::UnsupportedSchema { version: 6 })
         ));
     }
 
@@ -833,5 +1066,117 @@ mod tests {
     #[test]
     fn test_permissive_policy_accepts_mock() {
         assert_eq!(SourcePolicy::permissive().evaluate(&mock()), Ok(()));
+    }
+
+    /// RFC-0018 "Verification" step 5: the production policy refuses a
+    /// disabled check, a tolerance over the cap, `warn` when `refuse` is
+    /// required, and a source it does not accept or fetched elsewhere.
+    #[test]
+    fn test_production_policy_judges_the_reference_policy() {
+        let policy = production();
+        assert_eq!(policy.evaluate(&teller_prod()), Ok(()));
+
+        let disabled = ManifestFields {
+            reference_sources: &[],
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&disabled),
+            Err(vec![SourceViolation::ReferenceCheckDisabled])
+        );
+        assert_eq!(SourcePolicy::permissive().evaluate(&disabled), Ok(()));
+
+        let loose = ManifestFields {
+            max_deviation_bps: 501,
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&loose),
+            Err(vec![SourceViolation::ReferenceToleranceExceeded {
+                actual_bps: 501,
+                cap_bps: 500,
+            }])
+        );
+
+        let mut strict = production();
+        strict.require_refuse_mode = true;
+        assert_eq!(
+            strict.evaluate(&teller_prod()),
+            Err(vec![SourceViolation::ReferenceModeWarn])
+        );
+        let refusing = ManifestFields {
+            reference_mode: REFERENCE_MODE_REFUSE,
+            ..teller_prod()
+        };
+        assert_eq!(strict.evaluate(&refusing), Ok(()));
+
+        let odd = ManifestFields {
+            reference_mode: 7,
+            ..teller_prod()
+        };
+        assert_eq!(
+            SourcePolicy::permissive().evaluate(&odd),
+            Err(vec![SourceViolation::UnknownReferenceMode(7)]),
+            "an unknown mode byte fails under every policy"
+        );
+
+        let elsewhere = vec![
+            ("ECB".to_string(), "mirror.example".to_string()),
+            ("BOE".to_string(), "www.bankofengland.co.uk".to_string()),
+        ];
+        let foreign = ManifestFields {
+            reference_sources: &elsewhere,
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&foreign),
+            Err(vec![
+                SourceViolation::ReferenceSourceHostMismatch {
+                    key: "ECB".into(),
+                    expected: "data-api.ecb.europa.eu".into(),
+                    actual: "mirror.example".into(),
+                },
+                SourceViolation::UnknownReferenceSource {
+                    key: "BOE".into(),
+                    host: "www.bankofengland.co.uk".into(),
+                },
+            ])
+        );
+        // A permissive policy with a source list still judges the sources
+        // it names; one without a list accepts any bank.
+        let mut listed = SourcePolicy::permissive();
+        listed
+            .reference_sources
+            .insert("ECB".into(), "data-api.ecb.europa.eu".into());
+        assert!(listed.evaluate(&foreign).is_err());
+        assert_eq!(SourcePolicy::permissive().evaluate(&foreign), Ok(()));
+
+        // Fewer sources than accepted is fine: the list is what may run,
+        // not what must.
+        let subset = vec![("ECB".to_string(), "data-api.ecb.europa.eu".to_string())];
+        let one = ManifestFields {
+            reference_sources: &subset,
+            ..teller_prod()
+        };
+        assert_eq!(policy.evaluate(&one), Ok(()));
+    }
+
+    #[test]
+    fn test_reference_hosts_lists_every_entry_of_a_key() {
+        let two = vec![
+            ("ECB".to_string(), "a.example".to_string()),
+            ("ECB".to_string(), "b.example".to_string()),
+            ("FED".to_string(), "c.example".to_string()),
+        ];
+        let m = ManifestFields {
+            reference_sources: &two,
+            ..teller_prod()
+        };
+        assert_eq!(
+            m.reference_hosts("ECB").collect::<Vec<_>>(),
+            ["a.example", "b.example"]
+        );
+        assert_eq!(m.reference_hosts("BOE").count(), 0);
+        assert!(m.reference_check_enabled());
     }
 }

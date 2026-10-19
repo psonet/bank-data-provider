@@ -1,14 +1,39 @@
 //! The rate source: one trait, one gRPC implementation.
+//!
+//! # One page, one call
+//!
+//! A page of records usually shares a handful of days, and a service quotes
+//! at some granularity, so [`ExchangeRateSource::rates`] takes every rate a
+//! page needs at once. The gRPC implementation deduplicates the queries to
+//! distinct `(currency, instant)` pairs, answers what it can from the sync's
+//! [`RateSession`] cache, and asks the service for the rest in one
+//! `BatchGetExchangeRates` call per [`MAX_BATCH`] queries — or, against a
+//! service that lacks the method, one `GetExchangeRate` call per pair, one
+//! currency at a time so each answer's window serves the instants after it.
+//!
+//! # Deadlines
+//!
+//! `timeout_secs` is the deadline of a single lookup. A batch call's deadline
+//! scales with the queries it carries, in steps of
+//! [`QUERIES_PER_DEADLINE_UNIT`]: `timeout_secs × ⌈n / 64⌉`, so a chunk of up
+//! to 64 queries has the single-call deadline and a full 256-query chunk four
+//! times it. One round trip does not get cheaper with fewer queries, and a
+//! service that answers one lookup in its budget should answer sixty-four.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
+use futures::stream::{self, StreamExt};
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
 use pilota::Bytes;
-use tracing::debug;
+use tracing::{debug, info};
 use volo::net::tls::{ClientTlsConfig, TlsConnector};
+use volo_grpc::Code;
 
 use bdp_integration::types::Currency;
 
@@ -16,18 +41,57 @@ use crate::config::{ExchangeRateConfig, TlsConfig};
 use crate::error::ExchangeRateError;
 use crate::google::protobuf::Timestamp as ProtoTimestamp;
 use crate::net::pso::common::v1::Currency as WireCurrency;
+use crate::net::pso::sra::exchange_rate::v1::batch_get_exchange_rates_request::Query as WireQuery;
+use crate::net::pso::sra::exchange_rate::v1::batch_get_exchange_rates_response::{
+    ItemStatus, Result as WireResult,
+};
 use crate::net::pso::sra::exchange_rate::v1::{
-    CurrencyExchangeRateServiceClient, CurrencyExchangeRateServiceClientBuilder,
-    ExchangeRateNotFoundError, GetExchangeRateRequest, GetExchangeRateResponse,
-    UnknownCurrencyError, UnsupportedSettlementCurrencyError,
+    BatchGetExchangeRatesRequest, BatchTooLargeError, CurrencyExchangeRateServiceClient,
+    CurrencyExchangeRateServiceClientBuilder, ExchangeRateNotFoundError, GetExchangeRateRequest,
+    GetExchangeRateResponse, UnknownCurrencyError, UnsupportedSettlementCurrencyError,
 };
 use crate::rate::Rate;
+use crate::session::RateSession;
+
+/// The most queries one `BatchGetExchangeRates` call carries: the contract's
+/// hard limit, which every implementation enforces alike and none may lower.
+/// The client always chunks at it, so a `BatchTooLargeError` is a service
+/// that violates the contract and fails the call as permanent; the client
+/// never re-chunks.
+pub const MAX_BATCH: usize = 256;
+
+/// How many batch queries share one `timeout_secs` of deadline. See the
+/// module docs.
+pub const QUERIES_PER_DEADLINE_UNIT: usize = 64;
+
+/// One rate wanted: `1 source = ? quote` at `at`, the quote being the one
+/// passed with the whole set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RateQuery {
+    /// The record's currency.
+    pub source: Currency,
+    /// The instant the rate is wanted for.
+    pub at: DateTime<Utc>,
+}
+
+/// The rates for a set of queries: one result per query, in the queries'
+/// order, or one failure for the set.
+///
+/// The outer `Err` is a failure of the lookup as a whole — the service could
+/// not be reached, refused the settlement currency, or answered in a way that
+/// cannot be matched to the queries — and carries its own
+/// [`is_retryable`](ExchangeRateError::is_retryable) verdict. An inner `Err`
+/// concerns one query alone and is always permanent: no rate for that
+/// currency, or for that instant.
+pub type RatesResult = Result<Vec<Result<Rate, ExchangeRateError>>, ExchangeRateError>;
 
 /// Where the pipeline gets a rate from.
 ///
-/// One method, so a test can substitute a table and the stage that converts
-/// amounts never depends on the transport. The gRPC implementation is
-/// [`GrpcExchangeRateSource`].
+/// Two methods, one of which is enough to implement: a test substitutes a
+/// table through [`rate`](Self::rate) and gets [`rates`](Self::rates) for
+/// free, and the stage that converts amounts never depends on the transport.
+/// A decorator wraps another source by implementing both and forwarding.
+/// The gRPC implementation is [`GrpcExchangeRateSource`].
 pub trait ExchangeRateSource: Send + Sync {
     /// The rate `1 source = ? quote` in force at `at`.
     fn rate(
@@ -36,20 +100,79 @@ pub trait ExchangeRateSource: Send + Sync {
         quote: Currency,
         at: DateTime<Utc>,
     ) -> impl Future<Output = Result<Rate, ExchangeRateError>> + Send;
+
+    /// The rates `1 source = ? quote` for every query, for one sync
+    /// `session`. See [`RatesResult`] for the two levels of failure.
+    ///
+    /// The default asks [`rate`](Self::rate) once per query, in order,
+    /// recording each call in the session: a retryable failure ends the set
+    /// as a whole (the request is going to be retried; nothing after it
+    /// matters), a permanent one is that query's answer.
+    fn rates(
+        &self,
+        session: &RateSession,
+        quote: Currency,
+        queries: &[RateQuery],
+    ) -> impl Future<Output = RatesResult> + Send {
+        async move {
+            let mut out = Vec::with_capacity(queries.len());
+            for query in queries {
+                let started = Instant::now();
+                let result = self.rate(query.source, quote, query.at).await;
+                session.record_call(
+                    match &result {
+                        Ok(_) => "ok",
+                        Err(e) => e.label(),
+                    },
+                    started.elapsed(),
+                    None,
+                );
+                match result {
+                    Err(e) if e.is_retryable() => return Err(e),
+                    result => out.push(result),
+                }
+            }
+            Ok(out)
+        }
+    }
 }
 
 /// The exchange-rate service over gRPC.
+///
+/// Holds one thing learned at run time and kept for the life of the
+/// process: whether the service offers `BatchGetExchangeRates` (an
+/// `UNIMPLEMENTED` answer says it does not, and the client asks one rate at a
+/// time from then on). The batch bound is not learned: it is the contract's
+/// [`MAX_BATCH`].
 pub struct GrpcExchangeRateSource {
     inner: CurrencyExchangeRateServiceClient,
     timeout: Duration,
+    max_concurrent_calls: usize,
+    batch_supported: AtomicBool,
 }
 
 impl std::fmt::Debug for GrpcExchangeRateSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GrpcExchangeRateSource")
             .field("timeout", &self.timeout)
+            .field("max_concurrent_calls", &self.max_concurrent_calls)
+            .field(
+                "batch_supported",
+                &self.batch_supported.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
+}
+
+/// The answers of one currency group of single lookups: each miss's index
+/// and its result.
+type Answered = Vec<(usize, Result<Rate, ExchangeRateError>)>;
+
+/// A rate as the service answered it: the rate, and how long it stands.
+struct Quoted {
+    rate: Rate,
+    /// The end of the answer's `time_window`, exclusive, if it gave one.
+    valid_until: Option<DateTime<Utc>>,
 }
 
 impl GrpcExchangeRateSource {
@@ -81,12 +204,222 @@ impl GrpcExchangeRateSource {
             debug!(endpoint = %endpoint, %server_name, "exchange-rate client will use TLS");
         }
 
-        debug!(endpoint = %endpoint, timeout_secs = config.timeout_secs, "exchange-rate client built");
+        if !config.batch {
+            info!(
+                endpoint = %endpoint,
+                "exchange_rate.batch is off: rates are looked up one call at a time"
+            );
+        }
+
+        debug!(
+            endpoint = %endpoint,
+            timeout_secs = config.timeout_secs,
+            max_concurrent_calls = config.max_concurrent_calls,
+            batch = config.batch,
+            "exchange-rate client built"
+        );
 
         Ok(Self {
             inner: builder.build(),
-            timeout: Duration::from_secs(config.timeout_secs),
+            timeout: Duration::from_secs(config.timeout_secs.get()),
+            max_concurrent_calls: config.max_concurrent_calls.get(),
+            batch_supported: AtomicBool::new(config.batch),
         })
+    }
+
+    /// Whether the next lookup will use the batch method: configured on and
+    /// not yet answered `UNIMPLEMENTED`.
+    pub fn batch_enabled(&self) -> bool {
+        self.batch_supported.load(Ordering::Relaxed)
+    }
+
+    /// The deadline for a batch of `n` queries. See the module docs.
+    fn batch_deadline(&self, n: usize) -> Duration {
+        let units = u32::try_from(n.div_ceil(QUERIES_PER_DEADLINE_UNIT).max(1)).unwrap_or(u32::MAX);
+        self.timeout.saturating_mul(units)
+    }
+
+    /// One `GetExchangeRate` call, timed.
+    async fn call_single(
+        &self,
+        source: Currency,
+        quote: Currency,
+        at: DateTime<Utc>,
+    ) -> (Result<Quoted, ExchangeRateError>, Duration) {
+        let started = Instant::now();
+        let result = async {
+            let request = GetExchangeRateRequest {
+                source_currency: wire_currency(source)?,
+                settlement_currency: wire_currency(quote)?,
+                timestamp: Some(wire_timestamp(at)),
+                _unknown_fields: Default::default(),
+            };
+            let response =
+                match tokio::time::timeout(self.timeout, self.inner.get_exchange_rate(request))
+                    .await
+                {
+                    Ok(Ok(response)) => response.into_inner(),
+                    Ok(Err(status)) => return Err(status_error(&status, Some((source, quote)))),
+                    Err(_elapsed) => {
+                        return Err(ExchangeRateError::Timeout {
+                            timeout_secs: self.timeout.as_secs(),
+                        })
+                    }
+                };
+            quoted_from_response(response, quote, at)
+        }
+        .await;
+        (result, started.elapsed())
+    }
+
+    /// The misses of one page through the batch method: chunked at
+    /// [`MAX_BATCH`], the chunks in flight under `max_concurrent_calls`.
+    ///
+    /// `Err` with `UNIMPLEMENTED` is the caller's cue to fall back.
+    async fn batch_lookups(
+        &self,
+        session: &RateSession,
+        quote: Currency,
+        misses: &[RateQuery],
+    ) -> RatesResult {
+        let mut calls = Vec::with_capacity(misses.len().div_ceil(MAX_BATCH));
+        for chunk in misses.chunks(MAX_BATCH) {
+            calls.push(self.batch_call(session, quote, chunk));
+        }
+        let answered: Vec<Result<Vec<Result<Rate, ExchangeRateError>>, ExchangeRateError>> =
+            stream::iter(calls)
+                .buffered(self.max_concurrent_calls)
+                .collect()
+                .await;
+        merge_chunks(answered)
+    }
+
+    /// One `BatchGetExchangeRates` call for `keys`, refs being positions in
+    /// `keys`, timed and tallied on the session. `keys` holds at most
+    /// [`MAX_BATCH`] queries, so a `BatchTooLargeError` is the service's
+    /// doing and comes back as is: permanent, never re-chunked.
+    async fn batch_call(
+        &self,
+        session: &RateSession,
+        quote: Currency,
+        keys: &[RateQuery],
+    ) -> Result<Vec<Result<Rate, ExchangeRateError>>, ExchangeRateError> {
+        let started = Instant::now();
+        let result = self.batch_call_once(session, quote, keys).await;
+        session.record_call(
+            match &result {
+                Ok(_) => "ok",
+                Err(e) => e.label(),
+            },
+            started.elapsed(),
+            Some(keys.len()),
+        );
+        result
+    }
+
+    async fn batch_call_once(
+        &self,
+        session: &RateSession,
+        quote: Currency,
+        keys: &[RateQuery],
+    ) -> Result<Vec<Result<Rate, ExchangeRateError>>, ExchangeRateError> {
+        let mut queries = Vec::with_capacity(keys.len());
+        for (index, key) in keys.iter().enumerate() {
+            queries.push(WireQuery {
+                r#ref: u32::try_from(index).expect("a batch holds at most MAX_BATCH queries"),
+                source_currency: wire_currency(key.source)?,
+                timestamp: Some(wire_timestamp(key.at)),
+            });
+        }
+        let request = BatchGetExchangeRatesRequest {
+            settlement_currency: wire_currency(quote)?,
+            queries,
+            _unknown_fields: Default::default(),
+        };
+        let deadline = self.batch_deadline(keys.len());
+        let response = match tokio::time::timeout(
+            deadline,
+            self.inner.batch_get_exchange_rates(request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response.into_inner(),
+            Ok(Err(status)) => return Err(status_error(&status, None)),
+            Err(_elapsed) => {
+                return Err(ExchangeRateError::Timeout {
+                    timeout_secs: deadline.as_secs(),
+                })
+            }
+        };
+        map_results(response.results, keys, quote, session)
+    }
+
+    /// The misses of one page through single calls: one currency at a time,
+    /// in instant order, so each answer's window can serve the instants after
+    /// it; the currencies run concurrently under `max_concurrent_calls`.
+    async fn single_lookups(
+        &self,
+        session: &RateSession,
+        quote: Currency,
+        misses: &[RateQuery],
+    ) -> RatesResult {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut group_of: HashMap<Currency, usize> = HashMap::new();
+        for (index, key) in misses.iter().enumerate() {
+            let g = *group_of.entry(key.source).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[g].push(index);
+        }
+        for group in &mut groups {
+            group.sort_by_key(|&i| misses[i].at);
+        }
+
+        let per_group: Vec<Result<Answered, ExchangeRateError>> = stream::iter(groups)
+            .map(|group| async move {
+                let mut out = Vec::with_capacity(group.len());
+                for index in group {
+                    let key = misses[index];
+                    if let Some(rate) = session.cached(key.source, quote, key.at) {
+                        out.push((index, Ok(rate)));
+                        continue;
+                    }
+                    let (result, took) = self.call_single(key.source, quote, key.at).await;
+                    session.record_call(
+                        match &result {
+                            Ok(_) => "ok",
+                            Err(e) => e.label(),
+                        },
+                        took,
+                        None,
+                    );
+                    match result {
+                        Ok(quoted) => {
+                            session.remember(key.source, quote, quoted.valid_until, &quoted.rate);
+                            out.push((index, Ok(quoted.rate)));
+                        }
+                        Err(e) if e.is_retryable() => return Err(e),
+                        Err(e) => out.push((index, Err(e))),
+                    }
+                }
+                Ok(out)
+            })
+            .buffer_unordered(self.max_concurrent_calls)
+            .collect()
+            .await;
+
+        let mut slots: Vec<Option<Result<Rate, ExchangeRateError>>> =
+            misses.iter().map(|_| None).collect();
+        for group in per_group {
+            for (index, result) in group? {
+                slots[index] = Some(result);
+            }
+        }
+        Ok(slots
+            .into_iter()
+            .map(|slot| slot.expect("every miss belongs to exactly one currency group"))
+            .collect())
     }
 }
 
@@ -97,29 +430,183 @@ impl ExchangeRateSource for GrpcExchangeRateSource {
         quote: Currency,
         at: DateTime<Utc>,
     ) -> Result<Rate, ExchangeRateError> {
-        let request = GetExchangeRateRequest {
-            source_currency: wire_currency(source)?,
-            settlement_currency: wire_currency(quote)?,
-            timestamp: Some(ProtoTimestamp {
-                seconds: at.timestamp(),
-                nanos: 0,
-                _unknown_fields: Default::default(),
-            }),
-            _unknown_fields: Default::default(),
-        };
+        self.call_single(source, quote, at).await.0.map(|q| q.rate)
+    }
 
-        let response =
-            match tokio::time::timeout(self.timeout, self.inner.get_exchange_rate(request)).await {
-                Ok(Ok(response)) => response.into_inner(),
-                Ok(Err(status)) => return Err(status_error(&status, source, quote)),
-                Err(_elapsed) => {
-                    return Err(ExchangeRateError::Timeout {
-                        timeout_secs: self.timeout.as_secs(),
-                    })
+    async fn rates(
+        &self,
+        session: &RateSession,
+        quote: Currency,
+        queries: &[RateQuery],
+    ) -> RatesResult {
+        // Distinct keys in first-seen order, and each query's key.
+        let mut keys: Vec<RateQuery> = Vec::new();
+        let mut key_of: Vec<usize> = Vec::with_capacity(queries.len());
+        let mut index_of: HashMap<RateQuery, usize> = HashMap::new();
+        for query in queries {
+            let index = *index_of.entry(*query).or_insert_with(|| {
+                keys.push(*query);
+                keys.len() - 1
+            });
+            key_of.push(index);
+        }
+
+        // The session first: what an earlier page, or an earlier call of this
+        // one, already obtained for a window covering the instant.
+        let mut answers: Vec<Option<Result<Rate, ExchangeRateError>>> =
+            keys.iter().map(|_| None).collect();
+        let mut misses: Vec<(usize, RateQuery)> = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            match session.cached(key.source, quote, key.at) {
+                Some(rate) => answers[index] = Some(Ok(rate)),
+                None => misses.push((index, *key)),
+            }
+        }
+
+        if !misses.is_empty() {
+            let miss_keys: Vec<RateQuery> = misses.iter().map(|(_, key)| *key).collect();
+            let fetched = if self.batch_enabled() {
+                match self.batch_lookups(session, quote, &miss_keys).await {
+                    Err(ExchangeRateError::Status {
+                        code: Code::Unimplemented,
+                        ..
+                    }) => {
+                        if self
+                            .batch_supported
+                            .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            info!(
+                                "exchange-rate service does not implement BatchGetExchangeRates; \
+                                 looking rates up one call at a time for the rest of the process"
+                            );
+                        }
+                        self.single_lookups(session, quote, &miss_keys).await?
+                    }
+                    other => other?,
                 }
+            } else {
+                self.single_lookups(session, quote, &miss_keys).await?
             };
+            debug_assert_eq!(fetched.len(), misses.len());
+            for ((index, _), result) in misses.into_iter().zip(fetched) {
+                answers[index] = Some(result);
+            }
+        }
 
-        rate_from_response(response, quote, at)
+        // Fan the per-key answers back out to the queries.
+        Ok(key_of
+            .into_iter()
+            .map(|index| {
+                answers[index]
+                    .clone()
+                    .expect("every key was answered by the cache or the service")
+            })
+            .collect())
+    }
+}
+
+/// Collate the chunks of one batch lookup: `UNIMPLEMENTED` first (the
+/// caller falls back), then any retryable failure (the request is retried),
+/// then any permanent one; else the concatenation in chunk order.
+fn merge_chunks(
+    chunks: Vec<Result<Vec<Result<Rate, ExchangeRateError>>, ExchangeRateError>>,
+) -> RatesResult {
+    let mut failures: Vec<ExchangeRateError> = Vec::new();
+    let mut out = Vec::new();
+    for chunk in chunks {
+        match chunk {
+            Ok(results) => out.extend(results),
+            Err(e) => failures.push(e),
+        }
+    }
+    if failures.is_empty() {
+        return Ok(out);
+    }
+    let rank = |e: &ExchangeRateError| match e {
+        ExchangeRateError::Status {
+            code: Code::Unimplemented,
+            ..
+        } => 0,
+        e if e.is_retryable() => 1,
+        _ => 2,
+    };
+    failures.sort_by_key(rank);
+    Err(failures.remove(0))
+}
+
+/// Match a batch answer to the queries it was asked for, by `ref`, and read
+/// each item. A response that answers a `ref` never asked, answers one
+/// twice, or leaves one unanswered is malformed as a whole: the client
+/// cannot tell which queries the answers cover.
+fn map_results(
+    results: Vec<WireResult>,
+    keys: &[RateQuery],
+    quote: Currency,
+    session: &RateSession,
+) -> Result<Vec<Result<Rate, ExchangeRateError>>, ExchangeRateError> {
+    let mut out: Vec<Option<Result<Rate, ExchangeRateError>>> = keys.iter().map(|_| None).collect();
+    for result in results {
+        let index = usize::try_from(result.r#ref)
+            .ok()
+            .filter(|index| *index < keys.len())
+            .ok_or_else(|| ExchangeRateError::MalformedResponse {
+                what: format!(
+                    "batch answered ref {} which the request never asked ({} queries)",
+                    result.r#ref,
+                    keys.len()
+                ),
+            })?;
+        if out[index].is_some() {
+            return Err(ExchangeRateError::MalformedResponse {
+                what: format!("batch answered ref {} twice", result.r#ref),
+            });
+        }
+        out[index] = Some(item_result(result, keys[index], quote, session));
+    }
+    out.into_iter()
+        .enumerate()
+        .map(|(index, answer)| {
+            answer.ok_or_else(|| ExchangeRateError::MalformedResponse {
+                what: format!("batch left ref {index} unanswered"),
+            })
+        })
+        .collect()
+}
+
+/// Read one batch item for the query it answers.
+fn item_result(
+    result: WireResult,
+    key: RateQuery,
+    quote: Currency,
+    session: &RateSession,
+) -> Result<Rate, ExchangeRateError> {
+    let status = result.status;
+    if status == ItemStatus::ITEM_STATUS_OK {
+        let response = result
+            .rate
+            .ok_or_else(|| ExchangeRateError::MalformedResponse {
+                what: format!("batch item ref {} is OK but carries no rate", result.r#ref),
+            })?;
+        let quoted = quoted_from_response(response, quote, key.at)?;
+        session.remember(key.source, quote, quoted.valid_until, &quoted.rate);
+        Ok(quoted.rate)
+    } else if status == ItemStatus::ITEM_STATUS_UNKNOWN_SOURCE_CURRENCY {
+        Err(ExchangeRateError::UnknownCurrency {
+            code: key.source as u16,
+        })
+    } else if status == ItemStatus::ITEM_STATUS_RATE_NOT_FOUND {
+        Err(ExchangeRateError::RateNotFound {
+            from: key.source as u16,
+            to: quote as u16,
+        })
+    } else {
+        // UNSPECIFIED, or a value added after this client was written: no
+        // rate for this query, and the rest of the batch stands.
+        session.record_unknown_status();
+        Err(ExchangeRateError::UnknownItemStatus {
+            status: status.inner(),
+        })
     }
 }
 
@@ -131,6 +618,14 @@ fn wire_currency(currency: Currency) -> Result<WireCurrency, ExchangeRateError> 
         .ok_or(ExchangeRateError::UnrepresentableCurrency { code })
 }
 
+fn wire_timestamp(at: DateTime<Utc>) -> ProtoTimestamp {
+    ProtoTimestamp {
+        seconds: at.timestamp(),
+        nanos: 0,
+        _unknown_fields: Default::default(),
+    }
+}
+
 /// Read the rate out of a successful reply, refusing one that does not
 /// describe a usable rate in the currency asked for.
 fn rate_from_response(
@@ -138,6 +633,15 @@ fn rate_from_response(
     quote: Currency,
     at: DateTime<Utc>,
 ) -> Result<Rate, ExchangeRateError> {
+    quoted_from_response(response, quote, at).map(|q| q.rate)
+}
+
+/// [`rate_from_response`], keeping the end of the answer's window.
+fn quoted_from_response(
+    response: GetExchangeRateResponse,
+    quote: Currency,
+    at: DateTime<Utc>,
+) -> Result<Quoted, ExchangeRateError> {
     let money = response
         .rate
         .ok_or_else(|| ExchangeRateError::MalformedResponse {
@@ -154,6 +658,8 @@ fn rate_from_response(
         });
     }
 
+    let instant = |ts: &ProtoTimestamp| Utc.timestamp_opt(ts.seconds, 0).single();
+
     // The instant the rate stands for: the window's start, else when the
     // service last refreshed, else the instant asked for.
     let quoted_at = response
@@ -161,8 +667,13 @@ fn rate_from_response(
         .as_ref()
         .and_then(|w| w.start_time.as_ref())
         .or(response.last_updated_at.as_ref())
-        .and_then(|ts| Utc.timestamp_opt(ts.seconds, 0).single())
+        .and_then(instant)
         .unwrap_or(at);
+    let valid_until = response
+        .time_window
+        .as_ref()
+        .and_then(|w| w.end_time.as_ref())
+        .and_then(instant);
 
     let rate = Rate {
         quote,
@@ -178,34 +689,43 @@ fn rate_from_response(
             ),
         });
     }
-    Ok(rate)
+    Ok(Quoted { rate, valid_until })
 }
 
 /// Map a status onto an error, reading the typed detail the service packs
 /// into the `grpc-status-details-bin` trailer where there is one.
+///
+/// `pair` is the `(source, quote)` a single call asked for, which a
+/// `NOT_FOUND` is about; a batch call has no one pair, and a call-level
+/// `NOT_FOUND` from one — which the contract does not provide for — keeps
+/// its code.
 fn status_error(
     status: &volo_grpc::Status,
-    source: Currency,
-    quote: Currency,
+    pair: Option<(Currency, Currency)>,
 ) -> ExchangeRateError {
+    let not_found = |status: &volo_grpc::Status| match pair {
+        Some((source, quote)) => ExchangeRateError::RateNotFound {
+            from: source as u16,
+            to: quote as u16,
+        },
+        None => ExchangeRateError::Status {
+            code: Code::NotFound,
+            message: status.message().to_string(),
+        },
+    };
     match typed_detail(status) {
         Some(TypedDetail::UnknownCurrency(code)) => ExchangeRateError::UnknownCurrency { code },
         Some(TypedDetail::UnsupportedSettlementCurrency(code)) => {
             ExchangeRateError::UnsupportedSettlementCurrency { code }
         }
-        Some(TypedDetail::RateNotFound) => ExchangeRateError::RateNotFound {
-            from: source as u16,
-            to: quote as u16,
-        },
+        Some(TypedDetail::RateNotFound) => not_found(status),
+        Some(TypedDetail::BatchTooLarge) => ExchangeRateError::BatchTooLarge,
         // No decodable detail: the code alone. The two codes with a domain
         // meaning are classified here, where the pair asked for is known, so
         // nothing downstream needs to know what a gRPC status is.
         None => match status.code() {
-            volo_grpc::Code::NotFound => ExchangeRateError::RateNotFound {
-                from: source as u16,
-                to: quote as u16,
-            },
-            volo_grpc::Code::InvalidArgument => ExchangeRateError::Refused {
+            Code::NotFound => not_found(status),
+            Code::InvalidArgument => ExchangeRateError::Refused {
                 message: status.message().to_string(),
             },
             code => ExchangeRateError::Status {
@@ -220,6 +740,7 @@ enum TypedDetail {
     UnknownCurrency(u16),
     UnsupportedSettlementCurrency(u16),
     RateNotFound,
+    BatchTooLarge,
 }
 
 /// An ISO 4217 numeric code as it arrives from protobuf (`i32`) narrowed to the
@@ -231,7 +752,7 @@ fn iso_numeric(code: i32) -> Option<u16> {
 }
 
 /// Decode the `google.protobuf.Any` in the status trailer, if it holds one
-/// of the contract's three details. Anything else — no trailer, an unknown
+/// of the contract's four details. Anything else — no trailer, an unknown
 /// detail, bytes that do not parse — is `None`, and the caller falls back to
 /// the status code.
 fn typed_detail(status: &volo_grpc::Status) -> Option<TypedDetail> {
@@ -254,28 +775,39 @@ fn typed_detail(status: &volo_grpc::Status) -> Option<TypedDetail> {
         "ExchangeRateNotFoundError" => ExchangeRateNotFoundError::decode(value)
             .ok()
             .map(|_| TypedDetail::RateNotFound),
+        "BatchTooLargeError" => BatchTooLargeError::decode(value)
+            .ok()
+            .map(|_| TypedDetail::BatchTooLarge),
         _ => None,
     }
 }
 
 /// Build the TLS connector, with or without extra settings. ALPN `h2` is
-/// advertised explicitly and a configured CA is added to the platform roots,
-/// for the reasons the fingerprint client gives.
+/// advertised explicitly, for the reasons the fingerprint client gives.
+///
+/// A configured CA is trusted **exclusively**: the platform roots are
+/// dropped, so the connection verifies against that bundle and nothing
+/// else. The runtime manifest discloses the bundle's pins
+/// (`exchange_rate_pins`, RFC-0018) with the meaning "the CAs the client
+/// trusts", the same meaning `upstream_pins` has for the provider
+/// (RFC-0016); adding the CA to the platform roots would make the pins
+/// name one CA among hundreds a verifier cannot see.
 fn tls_connector(tls: Option<&TlsConfig>) -> Result<TlsConnector, ExchangeRateError> {
     let mut builder = TlsConnector::builder().with_alpn_protocols(["h2"]);
 
     if let Some(path) = tls.and_then(|tls| tls.ca_certificate.as_ref()) {
         builder = builder
+            .enable_default_root_certs(false)
             .add_pem_from_file(path)
             .map_err(|source| ExchangeRateError::Tls {
                 message: format!("reading CA certificate {path:?}"),
-                source,
+                source: Arc::new(source),
             })?;
     }
 
     builder.build().map_err(|source| ExchangeRateError::Tls {
         message: "building the TLS connector".to_string(),
-        source,
+        source: Arc::new(source),
     })
 }
 
@@ -353,7 +885,7 @@ mod tests {
     #[test]
     fn a_bare_status_keeps_its_code() {
         let status = volo_grpc::Status::new(volo_grpc::Code::Unavailable, "down");
-        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        let err = status_error(&status, Some((Currency::Euro, Currency::UsDollar)));
         assert!(matches!(
             err,
             ExchangeRateError::Status {
@@ -382,7 +914,7 @@ mod tests {
             "no rate",
             Bytes::from(any.write_to_bytes().expect("encode")),
         );
-        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        let err = status_error(&status, Some((Currency::Euro, Currency::UsDollar)));
         assert!(matches!(
             err,
             ExchangeRateError::RateNotFound { from: 978, to: 840 }
@@ -407,7 +939,7 @@ mod tests {
             "unknown currency",
             Bytes::from(any.write_to_bytes().expect("encode")),
         );
-        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        let err = status_error(&status, Some((Currency::Euro, Currency::UsDollar)));
         assert!(matches!(
             err,
             ExchangeRateError::UnknownCurrency { code: 8 }
@@ -434,7 +966,7 @@ mod tests {
             "not quoted",
             Bytes::from(any.write_to_bytes().expect("encode")),
         );
-        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        let err = status_error(&status, Some((Currency::Euro, Currency::UsDollar)));
         assert!(matches!(
             err,
             ExchangeRateError::UnsupportedSettlementCurrency { code: 840 }
@@ -447,7 +979,7 @@ mod tests {
     #[test]
     fn a_bare_not_found_is_the_pair_asked_for_having_no_rate() {
         let status = volo_grpc::Status::new(volo_grpc::Code::NotFound, "no rate");
-        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        let err = status_error(&status, Some((Currency::Euro, Currency::UsDollar)));
         assert!(matches!(
             err,
             ExchangeRateError::RateNotFound { from: 978, to: 840 }
@@ -458,7 +990,7 @@ mod tests {
     #[test]
     fn a_bare_invalid_argument_is_a_refusal() {
         let status = volo_grpc::Status::new(volo_grpc::Code::InvalidArgument, "bad request");
-        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        let err = status_error(&status, Some((Currency::Euro, Currency::UsDollar)));
         assert!(matches!(err, ExchangeRateError::Refused { .. }));
         assert!(!err.is_retryable());
     }
@@ -470,7 +1002,7 @@ mod tests {
             "bad",
             Bytes::from_static(b"not an Any"),
         );
-        let err = status_error(&status, Currency::Euro, Currency::UsDollar);
+        let err = status_error(&status, Some((Currency::Euro, Currency::UsDollar)));
         assert!(matches!(err, ExchangeRateError::Refused { .. }));
     }
 

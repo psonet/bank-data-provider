@@ -16,6 +16,9 @@
 //! - [`epoch_entry`]: the fingerprint service's epoch directory entry, the
 //!   statement that a committee key is the key of an epoch, and the checks
 //!   the enclave runs on one before a seal carries it.
+//! - [`reference`](mod@reference): the central-bank rows and certificates a sync's
+//!   reference checks used (RFC-0018), in the order the evidence digest
+//!   and the wire fix.
 //!
 //! This crate is a leaf: it depends on the BLS12-381 arithmetic the
 //! committee key needs and on nothing else in the workspace, so a verifier
@@ -26,5 +29,6 @@ pub mod domain;
 pub mod epoch_entry;
 pub mod group_key;
 pub mod handle;
+pub mod reference;
 pub mod settlement;
 pub mod wire;

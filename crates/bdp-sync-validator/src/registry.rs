@@ -11,6 +11,11 @@
 //!   "srs_digests":  [ "61c0…" ],
 //!   "binaries":     [ { "name": "plaid-server", "sha256": "…" } ],
 //!   "upstream_pins": { "teller": [ "sha256 of the DER of the CA the deployment may trust" ] },
+//!   "reference_sources": { "ECB": "data-api.ecb.europa.eu" },
+//!   "reference_roots": [ "-----BEGIN CERTIFICATE-----…" ],
+//!   "max_accepted_deviation_bps": 500,
+//!   "require_reference_check": true,
+//!   "require_refuse_mode": false,
 //!   "release_signers": [ { "public_key": "ed25519 hex", "label": "release_signer release key" } ],
 //!   "signatures": [ { "signer": "ed25519 hex", "signature": "hex", "label": "release_signer release 1.4.0" } ]
 //! }
@@ -33,9 +38,12 @@
 //! committee's to L2, which holds the committee's epoch directory.
 //!
 //! Several registries merge (a verifier's own policy plus a release's
-//! published measurements): lists union, floors take the maximum, and
-//! `require_production` holds if any file sets it. From the merged
-//! document the existing policy objects are derived.
+//! published measurements): lists union, floors take the maximum,
+//! `max_accepted_deviation_bps` takes the minimum, the booleans
+//! (`require_production`, `require_reference_check`, `require_refuse_mode`)
+//! hold if any file sets them, and a `reference_sources` key keeps the host
+//! of the first document that named it. From the merged document the
+//! existing policy objects are derived.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -44,7 +52,7 @@ use std::path::Path;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::SourcePolicy;
+use crate::manifest::{SourcePolicy, NO_DEVIATION_CAP};
 use crate::policy::AttestationPolicy;
 
 /// The registry schema this version reads and writes.
@@ -176,6 +184,56 @@ pub struct VerifierRegistry {
     /// (RFC-0016). Empty means any.
     #[serde(default)]
     pub local_attestation_keys: Vec<String>,
+    /// Root certificates (PEM, one string or a list of strings, each
+    /// holding one or more `CERTIFICATE` blocks) the certificate chains of
+    /// central banks are validated against (RFC-0018), in addition to the
+    /// bundled Mozilla roots. A policy field.
+    #[serde(default, deserialize_with = "string_or_strings")]
+    pub reference_roots: Vec<String>,
+    /// Per central-bank source key, the one host a deployment may fetch it
+    /// from (RFC-0018). Under the production policy every enabled source of
+    /// a manifest must be listed here with this host. A policy field.
+    #[serde(default)]
+    pub reference_sources: BTreeMap<String, String>,
+    /// Cap on the reference tolerance a manifest may disclose, in basis
+    /// points (RFC-0018). Absent means any ([`NO_DEVIATION_CAP`]), and is
+    /// left out when written. A policy field.
+    #[serde(
+        default = "no_deviation_cap",
+        skip_serializing_if = "is_no_deviation_cap"
+    )]
+    pub max_accepted_deviation_bps: u32,
+    /// Refuse a manifest whose reference check is disabled (RFC-0018).
+    /// Implied by `require_production`. A policy field.
+    #[serde(default)]
+    pub require_reference_check: bool,
+    /// Refuse a manifest in `warn` mode (RFC-0018). A policy field.
+    #[serde(default)]
+    pub require_refuse_mode: bool,
+}
+
+fn no_deviation_cap() -> u32 {
+    NO_DEVIATION_CAP
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+fn is_no_deviation_cap(cap: &u32) -> bool {
+    *cap == NO_DEVIATION_CAP
+}
+
+/// `"pem"` or `["pem", "pem"]`, for a field an operator pastes one
+/// certificate into as often as a list.
+fn string_or_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 fn default_schema_version() -> u32 {
@@ -198,6 +256,11 @@ impl Default for VerifierRegistry {
             revoked_chip_ids: Vec::new(),
             amd_crls: Vec::new(),
             local_attestation_keys: Vec::new(),
+            reference_roots: Vec::new(),
+            reference_sources: BTreeMap::new(),
+            max_accepted_deviation_bps: NO_DEVIATION_CAP,
+            require_reference_check: false,
+            require_refuse_mode: false,
         }
     }
 }
@@ -358,7 +421,47 @@ impl VerifierRegistry {
         self.revoked_chip_id_bytes()?;
         self.amd_crl_bytes()?;
         self.local_attestation_key_bytes()?;
+        self.reference_root_bytes()?;
+        for (key, host) in &self.reference_sources {
+            if key.trim().is_empty() || host.trim().is_empty() || host.contains('/') {
+                return Err(RegistryError::InvalidHex {
+                    field: "reference_sources",
+                    value: format!("{key}: {host}"),
+                    reason: "expected a non-empty source key and a bare host name".into(),
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// The reference roots as DER certificates (RFC-0018), every block of
+    /// every entry; refused when an entry holds no certificate.
+    pub fn reference_root_bytes(&self) -> Result<Vec<Vec<u8>>, RegistryError> {
+        let mut out = Vec::new();
+        for pem in &self.reference_roots {
+            let ders =
+                crate::reference::pem_certificates(pem).map_err(|e| RegistryError::InvalidHex {
+                    field: "reference_roots",
+                    value: pem.chars().take(24).collect(),
+                    reason: e.to_string(),
+                })?;
+            out.extend(ders);
+        }
+        Ok(out)
+    }
+
+    /// The root set bank chains are validated against (RFC-0018): the
+    /// bundled Mozilla roots plus every `reference_roots` entry.
+    pub fn reference_root_set(&self) -> Result<crate::reference::RootSet, RegistryError> {
+        let mut roots = crate::reference::RootSet::bundled();
+        for der in self.reference_root_bytes()? {
+            roots.add_der(&der).map_err(|e| RegistryError::InvalidHex {
+                field: "reference_roots",
+                value: hex::encode(&der[..der.len().min(12)]),
+                reason: e.to_string(),
+            })?;
+        }
+        Ok(roots)
     }
 
     /// The revoked chip ids as bytes.
@@ -511,6 +614,11 @@ impl VerifierRegistry {
             || !self.revoked_chip_ids.is_empty()
             || !self.amd_crls.is_empty()
             || !self.local_attestation_keys.is_empty()
+            || !self.reference_roots.is_empty()
+            || !self.reference_sources.is_empty()
+            || self.max_accepted_deviation_bps != NO_DEVIATION_CAP
+            || self.require_reference_check
+            || self.require_refuse_mode
     }
 
     /// Merge the verifier's `policy` documents and the release `fragments`
@@ -630,9 +738,24 @@ impl VerifierRegistry {
             .collect()
     }
     /// Fold `other` into this registry: lists union (dedup by value),
-    /// floors take the maximum, `require_production` if either says so.
+    /// floors take the maximum, the deviation cap the minimum, the
+    /// booleans if either says so, and a `reference_sources` key keeps the
+    /// host already held.
     pub fn merge(&mut self, other: Self) {
         self.require_production |= other.require_production;
+        self.require_reference_check |= other.require_reference_check;
+        self.require_refuse_mode |= other.require_refuse_mode;
+        self.max_accepted_deviation_bps = self
+            .max_accepted_deviation_bps
+            .min(other.max_accepted_deviation_bps);
+        for r in other.reference_roots {
+            if !self.reference_roots.contains(&r) {
+                self.reference_roots.push(r);
+            }
+        }
+        for (key, host) in other.reference_sources {
+            self.reference_sources.entry(key).or_insert(host);
+        }
         for m in other.measurements {
             if !self
                 .measurements
@@ -781,12 +904,20 @@ impl VerifierRegistry {
         };
         policy.accepted_srs_digests = self.srs_digest_bytes()?;
         policy.accepted_upstream_pins = self.upstream_pin_bytes()?;
+        // RFC-0018: the reference policy. `require_production` already
+        // requires the check; a registry may require it on its own too.
+        policy.require_reference_check |= self.require_reference_check;
+        policy.require_refuse_mode |= self.require_refuse_mode;
+        policy.max_accepted_deviation_bps = self.max_accepted_deviation_bps;
+        policy.reference_sources = self.reference_sources.clone();
         Ok(policy)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)] // test code: a panic is the report
+
     use super::*;
 
     const SAMPLE: &str = r#"{
@@ -1243,6 +1374,89 @@ mod tests {
         // The merge clears signatures, so a merged document is policy again.
         let merged = VerifierRegistry::merge_all(vec![reloaded], Vec::new()).unwrap();
         assert!(!merged.registry.is_fragment());
+    }
+
+    /// RFC-0018: the reference fields parse, validate, merge (cap takes the
+    /// minimum, booleans OR, first host wins) and reach the source policy
+    /// and the root set.
+    #[test]
+    fn test_reference_fields_parse_merge_and_reach_the_policy() {
+        let mut mine = VerifierRegistry::from_json(
+            r#"{ "reference_sources": { "ECB": "data-api.ecb.europa.eu" },
+                  "max_accepted_deviation_bps": 300, "require_refuse_mode": true }"#,
+        )
+        .unwrap();
+        let theirs = VerifierRegistry::from_json(
+            r#"{ "reference_sources": { "ECB": "mirror.example", "FED": "www.federalreserve.gov" },
+                  "max_accepted_deviation_bps": 500, "require_reference_check": true }"#,
+        )
+        .unwrap();
+        assert!(theirs.carries_policy_fields());
+        mine.merge(theirs);
+        assert_eq!(mine.max_accepted_deviation_bps, 300);
+        assert!(mine.require_reference_check && mine.require_refuse_mode);
+        assert_eq!(mine.reference_sources["ECB"], "data-api.ecb.europa.eu");
+        assert_eq!(mine.reference_sources["FED"], "www.federalreserve.gov");
+
+        let policy = mine.source_policy().unwrap();
+        assert!(policy.require_reference_check && policy.require_refuse_mode);
+        assert_eq!(policy.max_accepted_deviation_bps, 300);
+        assert_eq!(policy.reference_sources, mine.reference_sources);
+        // Without the flag and without production, the check is not required.
+        let open = VerifierRegistry::from_json(r#"{ "max_accepted_deviation_bps": 500 }"#).unwrap();
+        let policy = open.source_policy().unwrap();
+        assert!(!policy.require_reference_check);
+        assert_eq!(policy.max_accepted_deviation_bps, 500);
+        // A cap on one side only is kept.
+        let mut one = VerifierRegistry::default();
+        assert_eq!(one.max_accepted_deviation_bps, NO_DEVIATION_CAP);
+        assert!(!one.carries_policy_fields(), "no cap is no policy");
+        assert!(
+            !one.to_json().contains("max_accepted_deviation_bps"),
+            "no cap is not written out"
+        );
+        one.merge(open);
+        assert_eq!(one.max_accepted_deviation_bps, 500);
+
+        // Roots: one string or a list; every entry must hold a certificate.
+        use base64::Engine as _;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD
+                .encode(params.self_signed(&key).unwrap().der())
+        );
+        let as_string = VerifierRegistry::from_json(
+            &serde_json::json!({ "reference_roots": root }).to_string(),
+        )
+        .unwrap();
+        let as_list = VerifierRegistry::from_json(
+            &serde_json::json!({ "reference_roots": [root] }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(as_string.reference_roots, as_list.reference_roots);
+        assert_eq!(as_list.reference_root_bytes().unwrap().len(), 1);
+        let bundled = crate::reference::RootSet::bundled().len();
+        assert_eq!(as_list.reference_root_set().unwrap().len(), bundled + 1);
+        assert!(
+            VerifierRegistry::from_json(r#"{ "reference_roots": [ "not a certificate" ] }"#)
+                .is_err()
+        );
+        assert!(
+            VerifierRegistry::from_json(r#"{ "reference_sources": { "ECB": "https://x" } }"#)
+                .is_err()
+        );
+        assert!(
+            VerifierRegistry::from_json(r#"{ "reference_sources": { "": "x.example" } }"#).is_err()
+        );
+
+        // A fragment cannot add a root, a source or a requirement.
+        let merged = VerifierRegistry::merge_all(Vec::new(), vec![mine.clone()]).unwrap();
+        assert!(merged.registry.reference_sources.is_empty());
+        assert!(!merged.registry.require_refuse_mode);
+        assert_eq!(merged.stripped, vec![0]);
     }
 
     #[test]

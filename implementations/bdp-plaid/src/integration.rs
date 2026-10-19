@@ -2624,7 +2624,7 @@ mod tests {
                 scope_hash: 0,
             },
             end_timestamp: Utc::now(),
-            settlement_currency: None,
+            settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
         }
@@ -2794,7 +2794,7 @@ mod tests {
                 scope_hash: compute_scope_hash("other-consent", "other-account"),
             },
             end_timestamp: Utc::now(),
-            settlement_currency: None,
+            settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
         };

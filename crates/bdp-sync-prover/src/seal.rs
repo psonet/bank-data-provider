@@ -3,11 +3,13 @@
 //! A sealed batch needs three things the enclave establishes before it
 //! signs `settle_sig`: the deduplication committee's **handle** over the
 //! batch, verified here against the committee key the handle carries; the
-//! **certified total**, the sum of the records this sync claimed, in one
-//! currency; and a **seal id** for the batch. The id is not a secret — it is
-//! derived from the context and the account's commitment sequence, both of
-//! which whoever holds the stream can compute — what binds it is the
-//! committee's signature over it and the enclave's over the seal.
+//! **certified total**, the sum of the records this sync claimed, in the
+//! request's settlement currency — a record is claimed only once it is
+//! settled in it (RFC-0017); and a **seal id** naming this attempt at the
+//! batch. The id is not a secret — it is derived from the context, the
+//! claim pool and the account's commitment sequence, all of which whoever
+//! holds the stream can compute — what binds it is the committee's
+//! signature over it and the enclave's over the seal.
 //!
 //! **The BDP holds no committee configuration**: no group key, no committee
 //! id, no hash-to-curve tag, no pin. The fingerprint service returns, with
@@ -35,9 +37,9 @@
 //!
 //! [`CommitteeSealSource`] consumes the committee's two-step seal through a
 //! [`CommitteeSealer`]; the production one lives in `bdp-sync-fingerprint`,
-//! which holds the client and the attester key a proposal needs.
-//! [`NotServedYet`] is what a deployment without that key installs: it can
-//! sign no proposal, so it sends none. The handle format this crate accepts:
+//! which holds the client and the attester key a proposal needs. Every
+//! deployment holds that key: a provider refuses to start without one. The
+//! handle format this crate accepts:
 //!
 //! ```text
 //! handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
@@ -96,10 +98,15 @@ pub enum SealError {
     /// entry for the key the handle verified under: the committee handed
     /// over a certificate whose parts disagree, and the seal is refused.
     EpochEntryInvalid(EpochEntryError),
-    /// The committee could not be reached or refused.
+    /// The committee refused the batch, or answered in a way no later sync
+    /// can change: this pool of this sync carries no seal.
     Committee(String),
-    /// The batch spans currencies; no total until they are converted.
-    MixedCurrencies,
+    /// The committee could not answer within this sync's retry budget, and
+    /// a later sync can still seal the batch: the service timed out, was
+    /// unreachable, failed in a way it reports as transient, or recorded
+    /// the attempt without certifying it. The sync fails rather than
+    /// deliver the pool unsealed (see [`SealError::is_retryable`]).
+    Unavailable(String),
     /// A record's amount is malformed (`atto` not below 10^18) or the
     /// batch total does not fit a u64; the enclave signs no total it did
     /// not compute exactly.
@@ -114,7 +121,7 @@ impl fmt::Display for SealError {
                 write!(f, "committee epoch entry is inconsistent: {why}")
             }
             Self::Committee(why) => write!(f, "committee: {why}"),
-            Self::MixedCurrencies => f.write_str("claimed records span currencies; no total"),
+            Self::Unavailable(why) => write!(f, "committee unavailable: {why}"),
             Self::InvalidAmount(why) => write!(f, "amount: {why}"),
         }
     }
@@ -122,20 +129,37 @@ impl fmt::Display for SealError {
 
 impl std::error::Error for SealError {}
 
-/// `SHA-256("bdp-seal-id-v1" ‖ ctx ‖ u64le(sequence))`: the id of a batch,
-/// not of an attempt at one.
+impl SealError {
+    /// Whether a later sync can still seal this batch.
+    ///
+    /// The prover fails the whole sync on a retryable error instead of
+    /// delivering the pool without a seal: a consumer that receives a pool
+    /// without a seal skips its records for good, and that is the right
+    /// answer only when no retry could produce one. A retry from the same
+    /// cursor keeps the context and proposes a new attempt under a new seal
+    /// id, which the fingerprint service accepts while the batch is only
+    /// proposed.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+}
+
+/// `SHA-256("bdp-seal-id-v2" ‖ ctx ‖ u64le(sequence) ‖ u32le(fs_epoch))`:
+/// the id of one **attempt** at a batch, not of the batch.
 ///
-/// **This is what makes a retry safe.** Both inputs are stable until the
-/// batch commits — the context is derived from the previous cursor and
-/// `sequence` is the account's commitment sequence, which advances only
-/// when the batch commits (RFC-0012) — so a sync that fails and is run
-/// again re-derives the identical `(ctx, seal_id, count, f_fold)` tuple and
-/// the service answers it idempotently, with the certificate it already
-/// made. A *different* tuple over a cursor already sealed is not a retry
-/// but equivocation: the service refuses it, and that batch completes
-/// uncertified. Nothing here retries on its own; see
-/// [`CommitteeSealer`]'s contract for the one recovery read a timeout is
-/// allowed.
+/// The context is derived from the previous cursor, so a sync re-run from
+/// the same cursor seals the same batch. `sequence` is the account's
+/// commitment sequence, which the commitment stage advances when it emits
+/// the commitment, before anything is sealed (RFC-0012), so the re-run
+/// derives a **new** id. The fingerprint service treats that as a new
+/// attempt over the same claim pool and accepts it while the batch is only
+/// proposed: every attempt keeps its own record and certificate until
+/// settlement chooses one. The same id with other contents is equivocation
+/// and refused.
+///
+/// Within one sync the id is fixed, so [`CommitteeSealer`] re-sends the
+/// identical `(ctx, seal_id, count, f_fold)` tuple when it retries, and
+/// the service answers it idempotently with the certificate already made.
 ///
 /// Every input is known outside the enclave — the context is rederivable,
 /// `sequence` is on the wire in the commitment and `fs_epoch` is the pool
@@ -425,63 +449,22 @@ pub struct SealRequest {
 ///
 /// # Implementation Contract
 ///
-/// `Ok(None)` means the committee does not seal this batch (or does not
-/// serve seals yet); the sync completes without a certificate. The
-/// implementation **bounds the call itself** — a deadline and a retry
-/// budget — because it runs inside the sync's RFC-0012 lease: a call that
-/// does not return holds the account's lease until it expires, and no other
-/// instance can sync that account meanwhile.
+/// `Ok` carries the committee's certificate for exactly `request`. An
+/// error says why there is none, and its kind decides what the sync does:
+/// [`SealError::Unavailable`] when a later sync can still get one, which
+/// fails the sync so the consumer retries, and any other variant when none
+/// can, which delivers the pool without a seal.
+///
+/// The implementation **bounds the call itself**, a deadline and a retry
+/// budget, and spends that budget before answering `Unavailable`: the
+/// consumer's request waits on it, and a retry inside the sync re-sends the
+/// identical request, which a retry of the whole sync cannot.
 pub trait CommitteeSealer: Send + Sync {
     /// Ask the committee to seal `request`; see the contract above.
     fn seal<'a>(
         &'a self,
         request: &'a SealRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>;
-}
-
-/// The sealer of a deployment that holds no attester key: it can sign no
-/// proposal, so it sends none, seals nothing, and says so once.
-///
-/// A seal request is authenticated by a signature the organisation's
-/// attester key makes over it, and this deployment has no such key
-/// (`fingerprint.attester_key_file` is unset). It still holds the attester
-/// *address*, so a request for another attester is a bug worth naming
-/// rather than a silent no-op.
-#[derive(Debug)]
-pub struct NotServedYet {
-    attester: [u8; 20],
-    logged: std::sync::atomic::AtomicBool,
-}
-
-impl NotServedYet {
-    pub fn new(attester: [u8; 20]) -> Self {
-        Self {
-            attester,
-            logged: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-}
-
-impl CommitteeSealer for NotServedYet {
-    fn seal<'a>(
-        &'a self,
-        request: &'a SealRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>> {
-        Box::pin(async move {
-            if request.attester != self.attester {
-                return Err(SealError::Committee(
-                    "request is for another attester".into(),
-                ));
-            }
-            if !self.logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                info!(
-                    "no attester key configured: this deployment proposes no batch seals, \
-                     so syncs complete without a settlement certificate"
-                );
-            }
-            Ok(None)
-        })
-    }
+    ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>>;
 }
 
 /// A batch this sync claimed, as the prover tallies it from the records that
@@ -506,8 +489,9 @@ pub struct ClaimedBatch {
     /// recomputes from its own finalized claims to decide whether this batch
     /// is the batch it holds (see [`crate::fold`]).
     pub f_fold: [u8; 32],
-    /// ISO 4217 numeric code, or `None` when the records span currencies.
-    pub currency: Option<u16>,
+    /// ISO 4217 numeric code of the total: the request's settlement
+    /// currency, which every claim is in.
+    pub currency: u16,
     /// Whole units of the batch total.
     pub units: u64,
     /// The total's fraction, in units of 10^-18.
@@ -566,15 +550,13 @@ impl CommitteeSealSource {
         &self,
         batch: &ClaimedBatch,
         sequence: u64,
-    ) -> Result<(Option<SealInput>, Option<DayMismatch>), SealError> {
+    ) -> Result<(SealInput, Option<DayMismatch>), SealError> {
         // The enclave certifies a total only over records whose amounts it
         // could add exactly.
         if let Some(reason) = &batch.invalid {
             return Err(SealError::InvalidAmount(reason.clone()));
         }
-        let Some(currency) = batch.currency else {
-            return Err(SealError::MixedCurrencies);
-        };
+        let currency = batch.currency;
         let id = seal_id(&batch.ctx, batch.fs_epoch, sequence);
         let request = SealRequest {
             attester: self.attester,
@@ -584,9 +566,7 @@ impl CommitteeSealSource {
             count: batch.count,
             f_fold: batch.f_fold,
         };
-        let Some(handle) = self.sealer.seal(&request).await? else {
-            return Ok((None, None));
-        };
+        let handle = self.sealer.seal(&request).await?;
         if handle.ctx != batch.ctx || handle.seal_id != id || handle.attester != self.attester {
             return Err(SealError::HandleInvalid(
                 "handle is for another attester, context or attempt".into(),
@@ -645,6 +625,7 @@ impl CommitteeSealSource {
             seal_id: id.to_vec(),
             count: batch.count,
             f_fold: batch.f_fold,
+            pool_epoch: batch.fs_epoch,
             fs_epoch: handle.fs_epoch,
             fs_group_key: handle.group_key,
             handle_dst: handle.dst,
@@ -654,7 +635,7 @@ impl CommitteeSealSource {
             atto: batch.atto,
             worldwide_day: handle.worldwide_day,
         };
-        Ok((Some(input), day_mismatch))
+        Ok((input, day_mismatch))
     }
 }
 
@@ -662,9 +643,10 @@ impl CommitteeSealSource {
     /// The batches of this session that are sealed and ready to sign, given
     /// what the session claimed per context and the commitment's sequence.
     ///
-    /// Called inside the sync's RFC-0012 lease, so it returns promptly: a
-    /// batch the committee does not seal comes back as a failed attempt,
-    /// never as a wait.
+    /// Every pool is attempted, one after another, each within the
+    /// sealer's own deadline and retry budget: a batch the committee does
+    /// not seal comes back as a failed attempt, and whether that fails the
+    /// sync is the caller's decision ([`SealError::is_retryable`]).
     pub async fn seals_for(&self, claimed: &[ClaimedBatch], sequence: u64) -> Vec<SealAttempt> {
         let mut out = Vec::with_capacity(claimed.len());
         for batch in claimed {
@@ -675,13 +657,16 @@ impl CommitteeSealSource {
             if let Err(e) = &result {
                 warn!(
                     ctx = %hex::encode(&batch.ctx[..8]),
+                    pool_epoch = batch.fs_epoch,
                     count = batch.count,
+                    retryable = e.is_retryable(),
                     error = %e,
                     "batch not sealed"
                 );
             }
             out.push(SealAttempt {
                 ctx: batch.ctx,
+                pool_epoch: batch.fs_epoch,
                 result,
                 day_mismatch,
             });
@@ -690,13 +675,14 @@ impl CommitteeSealSource {
     }
 }
 
-/// One claimed batch's seal outcome: the facts to sign, nothing (no
-/// proposal was made, or the committee could not certify the batch), or why
-/// not.
+/// One claimed batch's seal outcome: the facts to sign, or why there are
+/// none.
 #[derive(Debug)]
 pub struct SealAttempt {
     pub ctx: [u8; 32],
-    pub result: Result<Option<SealInput>, SealError>,
+    /// The claim pool the batch was recorded in.
+    pub pool_epoch: u32,
+    pub result: Result<SealInput, SealError>,
     /// The committee dated the batch to a day that cannot date it. The seal
     /// is still made; this is for the log and
     /// `prover_seal_day_mismatches_total{reason}`.
@@ -707,13 +693,12 @@ impl SealAttempt {
     /// A label for the `prover_seals` metric.
     pub fn outcome(&self) -> &'static str {
         match &self.result {
-            Ok(Some(_)) => "sealed",
-            Ok(None) => "not_served",
-            Err(SealError::MixedCurrencies) => "mixed_currencies",
+            Ok(_) => "sealed",
             Err(SealError::InvalidAmount(_)) => "invalid_amount",
             Err(SealError::HandleInvalid(_)) => "handle_invalid",
             Err(SealError::EpochEntryInvalid(_)) => "epoch_entry_invalid",
             Err(SealError::Committee(_)) => "committee_error",
+            Err(SealError::Unavailable(_)) => "unavailable",
         }
     }
 }
@@ -731,7 +716,9 @@ impl SealAttempt {
 /// totalled it twice would state a batch the service does not hold and be
 /// refused. So the second sighting contributes nothing at all, amount
 /// included: the sync won one record, and the seal certifies what it won.
-pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBatch> {
+///
+/// Every batch totals in `currency`, the request's settlement currency.
+pub fn tally_claimed(currency: u16, records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBatch> {
     const ATTO: u64 = 1_000_000_000_000_000_000;
     /// A batch in progress: the tally, its fold, and the fingerprints seen.
     type Tally = (ClaimedBatch, FoldAccumulator, BTreeSet<[u8; 32]>);
@@ -740,7 +727,6 @@ pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBat
         ctx,
         fs_epoch,
         fingerprint,
-        currency,
         units,
         atto,
         settlement,
@@ -753,7 +739,7 @@ pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBat
                     fs_epoch,
                     count: 0,
                     f_fold: FoldAccumulator::new().root_bytes(),
-                    currency: Some(currency),
+                    currency,
                     units: 0,
                     atto: 0,
                     earliest_settlement: settlement,
@@ -770,9 +756,6 @@ pub fn tally_claimed(records: impl IntoIterator<Item = Claim>) -> Vec<ClaimedBat
         entry.earliest_settlement = entry.earliest_settlement.min(settlement);
         fold.add(&fingerprint, &ctx);
         entry.f_fold = fold.root_bytes();
-        if entry.currency != Some(currency) {
-            entry.currency = None;
-        }
         if entry.invalid.is_some() {
             continue;
         }
@@ -927,9 +910,8 @@ pub mod stand_in {
         fn seal<'a>(
             &'a self,
             request: &'a SealRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
-        {
-            Box::pin(async move { Ok(Some(self.handle(request))) })
+        ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>> {
+            Box::pin(async move { Ok(self.handle(request)) })
         }
     }
 }
@@ -963,8 +945,7 @@ mod tests {
         fn seal<'a>(
             &'a self,
             request: &'a SealRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
-        {
+        ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>> {
             let mut other = request.clone();
             match self.swap {
                 Swap::Attester => other.attester = [0xB0; 20],
@@ -973,7 +954,7 @@ mod tests {
                 Swap::Count => other.count += 1,
                 Swap::Fold => other.f_fold[0] ^= 0xFF,
             }
-            Box::pin(async move { Ok(Some(self.committee.handle(&other))) })
+            Box::pin(async move { Ok(self.committee.handle(&other)) })
         }
     }
 
@@ -989,26 +970,36 @@ mod tests {
         fn seal<'a>(
             &'a self,
             request: &'a SealRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
-        {
+        ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>> {
             let handle = CommitteeHandle {
                 group_key: self.other.group_key(),
                 ..self.committee.handle(request)
             };
-            Box::pin(async move { Ok(Some(handle)) })
+            Box::pin(async move { Ok(handle) })
         }
     }
 
-    /// A committee that cannot be reached.
+    /// A committee that refuses the batch.
     struct RefusingCommittee;
 
     impl CommitteeSealer for RefusingCommittee {
         fn seal<'a>(
             &'a self,
             _request: &'a SealRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
-        {
-            Box::pin(async { Err(SealError::Committee("connection refused".into())) })
+        ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>> {
+            Box::pin(async { Err(SealError::Committee("seal conflict".into())) })
+        }
+    }
+
+    /// A committee that could not answer within the sealer's budget.
+    struct UnavailableCommittee;
+
+    impl CommitteeSealer for UnavailableCommittee {
+        fn seal<'a>(
+            &'a self,
+            _request: &'a SealRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>> {
+            Box::pin(async { Err(SealError::Unavailable("connection refused".into())) })
         }
     }
 
@@ -1026,9 +1017,12 @@ mod tests {
             .expect("a valid instant")
     }
 
+    /// The settlement currency every test batch totals in (GBP).
+    const GBP: u16 = 826;
+
     /// A claim of one record, with a fingerprint distinct per `n`.
-    fn claim(ctx: [u8; 32], n: u8, currency: u16, units: u64, atto: u64) -> Claim {
-        claim_settled(ctx, n, currency, units, atto, settled_at())
+    fn claim(ctx: [u8; 32], n: u8, units: u64, atto: u64) -> Claim {
+        claim_settled(ctx, n, units, atto, settled_at())
     }
 
     /// The pool every test claim is recorded in unless a test says otherwise.
@@ -1037,7 +1031,6 @@ mod tests {
     fn claim_settled(
         ctx: [u8; 32],
         n: u8,
-        currency: u16,
         units: u64,
         atto: u64,
         settlement: DateTime<Utc>,
@@ -1046,7 +1039,6 @@ mod tests {
             ctx,
             fs_epoch: POOL,
             fingerprint: [n; 32],
-            currency,
             units,
             atto,
             settlement,
@@ -1054,7 +1046,7 @@ mod tests {
     }
 
     fn one_batch() -> ClaimedBatch {
-        tally_claimed([claim([0xC7; 32], 1, 826, 42, 0)])
+        tally_claimed(GBP, [claim([0xC7; 32], 1, 42, 0)])
             .pop()
             .expect("one context")
     }
@@ -1457,7 +1449,7 @@ mod tests {
                 "sealed",
                 "day {bad} is signed through"
             );
-            let input = attempts[0].result.as_ref().unwrap().as_ref().unwrap();
+            let input = attempts[0].result.as_ref().unwrap();
             assert_eq!(input.worldwide_day, bad, "as the committee stated it");
             assert_eq!(
                 attempts[0].day_mismatch.as_ref().map(DayMismatch::label),
@@ -1471,11 +1463,14 @@ mod tests {
     fn test_the_tally_reports_the_earliest_settlement_of_the_batch() {
         let early = "2026-09-08T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let late = "2026-09-12T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let batches = tally_claimed([
-            claim_settled([7u8; 32], 1, 826, 1, 0, late),
-            claim_settled([7u8; 32], 2, 826, 1, 0, early),
-            claim_settled([7u8; 32], 2, 826, 1, 0, early - Duration::days(1)),
-        ]);
+        let batches = tally_claimed(
+            GBP,
+            [
+                claim_settled([7u8; 32], 1, 1, 0, late),
+                claim_settled([7u8; 32], 2, 1, 0, early),
+                claim_settled([7u8; 32], 2, 1, 0, early - Duration::days(1)),
+            ],
+        );
         assert_eq!(batches.len(), 1);
         assert_eq!(
             batches[0].earliest_settlement, early,
@@ -1484,22 +1479,25 @@ mod tests {
     }
 
     #[test]
-    fn test_tally_sums_per_context_and_flags_mixed_currencies() {
+    fn test_tally_sums_per_context_in_the_settlement_currency() {
         const ATTO: u64 = 1_000_000_000_000_000_000;
-        let batches = tally_claimed([
-            claim([1u8; 32], 1, 826, 10, ATTO - 1),
-            claim([1u8; 32], 2, 826, 5, 2),
-            claim([2u8; 32], 3, 826, 1, 0),
-            claim([2u8; 32], 4, 978, 1, 0),
-        ]);
+        let batches = tally_claimed(
+            GBP,
+            [
+                claim([1u8; 32], 1, 10, ATTO - 1),
+                claim([1u8; 32], 2, 5, 2),
+                claim([2u8; 32], 3, 1, 0),
+                claim([2u8; 32], 4, 1, 0),
+            ],
+        );
         assert_eq!(batches.len(), 2);
         let one = &batches[0];
         assert_eq!(
             (one.count, one.currency, one.units, one.atto),
-            (2, Some(826), 16, 1)
+            (2, GBP, 16, 1)
         );
         let two = &batches[1];
-        assert_eq!((two.count, two.currency), (2, None));
+        assert_eq!((two.count, two.currency, two.units), (2, GBP, 2));
         assert_ne!(
             one.f_fold, two.f_fold,
             "the context is inside every leaf, so two batches never share a fold",
@@ -1511,21 +1509,15 @@ mod tests {
         // The same fingerprint under one context is one claim to the
         // committee (`Idempotent`), so a seal that counted, folded or
         // totalled it twice would describe a batch the service does not hold.
-        let twice = tally_claimed([
-            claim([5u8; 32], 1, 826, 7, 0),
-            claim([5u8; 32], 1, 826, 7, 0),
-        ]);
-        let once = tally_claimed([claim([5u8; 32], 1, 826, 7, 0)]);
+        let twice = tally_claimed(GBP, [claim([5u8; 32], 1, 7, 0), claim([5u8; 32], 1, 7, 0)]);
+        let once = tally_claimed(GBP, [claim([5u8; 32], 1, 7, 0)]);
         assert_eq!(twice.len(), 1);
         assert_eq!(twice[0].count, 1);
         assert_eq!(twice[0].units, 7);
         assert_eq!(twice[0], once[0]);
 
         // Two records that really are two still count and fold as two.
-        let two = tally_claimed([
-            claim([5u8; 32], 1, 826, 7, 0),
-            claim([5u8; 32], 2, 826, 7, 0),
-        ]);
+        let two = tally_claimed(GBP, [claim([5u8; 32], 1, 7, 0), claim([5u8; 32], 2, 7, 0)]);
         assert_eq!((two[0].count, two[0].units), (2, 14));
         assert_ne!(two[0].f_fold, once[0].f_fold);
     }
@@ -1538,7 +1530,7 @@ mod tests {
         // cannot quietly fold something else (a different order, the amounts,
         // no context).
         let ctx = [0xC7u8; 32];
-        let batches = tally_claimed([claim(ctx, 0x22, 826, 1, 0), claim(ctx, 0x11, 826, 2, 0)]);
+        let batches = tally_claimed(GBP, [claim(ctx, 0x22, 1, 0), claim(ctx, 0x11, 2, 0)]);
         let mut expected = crate::fold::FoldAccumulator::new();
         expected.add(&[0x11; 32], &ctx);
         expected.add(&[0x22; 32], &ctx);
@@ -1548,12 +1540,12 @@ mod tests {
     #[tokio::test]
     async fn test_tally_refuses_to_wrap_or_accept_malformed_amounts() {
         const ATTO: u64 = 1_000_000_000_000_000_000;
-        let over = tally_claimed([
-            claim([3u8; 32], 1, 826, u64::MAX, 0),
-            claim([3u8; 32], 2, 826, 1, 0),
-        ]);
+        let over = tally_claimed(
+            GBP,
+            [claim([3u8; 32], 1, u64::MAX, 0), claim([3u8; 32], 2, 1, 0)],
+        );
         assert!(over[0].invalid.as_deref().unwrap().contains("exceeds"));
-        let bad_atto = tally_claimed([claim([4u8; 32], 1, 826, 1, ATTO)]);
+        let bad_atto = tally_claimed(GBP, [claim([4u8; 32], 1, 1, ATTO)]);
         assert!(bad_atto[0].invalid.as_deref().unwrap().contains("10^18"));
         // A bad batch is reported as such by the seal source, not sealed.
         let committee = Arc::new(StandInCommittee::new(3, 9));
@@ -1571,20 +1563,23 @@ mod tests {
         let committee = Arc::new(StandInCommittee::new(3, 9));
         let source =
             CommitteeSealSource::new(Arc::<StandInCommittee>::clone(&committee), ATTESTER, SKEW);
-        let claimed = tally_claimed([
-            claim([0xC7; 32], 1, 826, 42, 0),
-            claim([0xC8; 32], 2, 826, 1, 0),
-            claim([0xC8; 32], 3, 978, 1, 0),
-        ]);
+        let claimed = tally_claimed(
+            GBP,
+            [
+                claim([0xC7; 32], 1, 42, 0),
+                claim([0xC8; 32], 2, 1, 0),
+                claim([0xC8; 32], 3, 1, 0),
+            ],
+        );
         let attempts = source.seals_for(&claimed, 4).await;
-        // The mixed-currency batch is not sealed, and says so; the other is.
+        // One seal per context, each in the settlement currency.
         assert_eq!(attempts.len(), 2);
         let seals: Vec<&SealInput> = attempts
             .iter()
-            .filter_map(|a| a.result.as_ref().ok().and_then(|o| o.as_ref()))
+            .filter_map(|a| a.result.as_ref().ok())
             .collect();
-        assert_eq!(seals.len(), 1);
-        assert!(attempts.iter().any(|a| a.outcome() == "mixed_currencies"));
+        assert_eq!(seals.len(), 2);
+        assert!(attempts.iter().all(|a| a.outcome() == "sealed"));
         let s = seals[0];
         assert_eq!(s.context, [0xC7; 32]);
         assert_eq!(s.seal_id, seal_id(&[0xC7; 32], POOL, 4).to_vec());
@@ -1604,12 +1599,8 @@ mod tests {
             "the seal carries the entry that names the key it was verified under",
         );
 
-        let sealed = |attempts: Vec<SealAttempt>| {
-            attempts
-                .iter()
-                .filter(|a| matches!(a.result, Ok(Some(_))))
-                .count()
-        };
+        let sealed =
+            |attempts: Vec<SealAttempt>| attempts.iter().filter(|a| a.result.is_ok()).count();
         // A committee whose signature does not match the key it delivered
         // seals nothing.
         let liar = Arc::new(SignsUnderAnotherKey {
@@ -1619,17 +1610,6 @@ mod tests {
         let source = CommitteeSealSource::new(liar, ATTESTER, SKEW);
         let attempts = source.seals_for(&claimed, 4).await;
         assert!(attempts.iter().any(|a| a.outcome() == "handle_invalid"));
-        assert_eq!(sealed(attempts), 0);
-        // Not served yet: nothing, no error.
-        let source =
-            CommitteeSealSource::new(Arc::new(NotServedYet::new(ATTESTER)), ATTESTER, SKEW);
-        let attempts = source.seals_for(&claimed, 4).await;
-        // The single-currency batch is not served; the mixed one is refused
-        // before the committee is asked.
-        assert!(attempts
-            .iter()
-            .all(|a| matches!(a.outcome(), "not_served" | "mixed_currencies")));
-        assert!(attempts.iter().any(|a| a.outcome() == "not_served"));
         assert_eq!(sealed(attempts), 0);
     }
 
@@ -1645,19 +1625,18 @@ mod tests {
         fn seal<'a>(
             &'a self,
             request: &'a SealRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<CommitteeHandle>, SealError>> + Send + 'a>>
-        {
+        ) -> Pin<Box<dyn Future<Output = Result<CommitteeHandle, SealError>> + Send + 'a>> {
             let handle = CommitteeHandle {
                 epoch_entry: self.entry.clone(),
                 ..self.committee.handle(request)
             };
-            Box::pin(async move { Ok(Some(handle)) })
+            Box::pin(async move { Ok(handle) })
         }
     }
 
     #[tokio::test]
     async fn test_an_entry_that_does_not_certify_the_handles_key_refuses_the_seal() {
-        let claimed = tally_claimed([claim([0xC7; 32], 1, 826, 42, 0)]);
+        let claimed = tally_claimed(GBP, [claim([0xC7; 32], 1, 42, 0)]);
         let seal_with = |entry: Option<EpochEntry>| async {
             let sealer = Arc::new(DeliversAnotherEntry {
                 committee: StandInCommittee::new(3, 9),
@@ -1708,30 +1687,8 @@ mod tests {
 
         // No entry at all is an answer: sealed, and the seal carries none.
         let attempt = seal_with(None).await;
-        let input = attempt.result.expect("sealed").expect("a seal");
+        let input = attempt.result.expect("sealed");
         assert_eq!(input.epoch_entry, None);
-    }
-
-    #[tokio::test]
-    async fn test_not_served_yet_refuses_a_request_for_another_attester() {
-        let sealer = NotServedYet::new(ATTESTER);
-        let request = SealRequest {
-            attester: ATTESTER,
-            ctx: [0xC7; 32],
-            fs_epoch: 1,
-            seal_id: seal_id(&[0xC7; 32], 1, 1),
-            count: 1,
-            f_fold: [0xF0; 32],
-        };
-        assert_eq!(sealer.seal(&request).await, Ok(None));
-        let other = SealRequest {
-            attester: [0xB0; 20],
-            ..request
-        };
-        assert!(matches!(
-            sealer.seal(&other).await,
-            Err(SealError::Committee(_))
-        ));
     }
 
     #[tokio::test]
@@ -1773,6 +1730,34 @@ mod tests {
         let attempts = source.seals_for(std::slice::from_ref(&batch), 4).await;
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].outcome(), "committee_error");
+        assert!(
+            !attempts[0].result.as_ref().unwrap_err().is_retryable(),
+            "a refusal is final: no later sync seals this batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_committee_that_cannot_answer_is_retryable() {
+        let source = CommitteeSealSource::new(Arc::new(UnavailableCommittee), ATTESTER, SKEW);
+        let batch = one_batch();
+        let attempts = source.seals_for(std::slice::from_ref(&batch), 4).await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome(), "unavailable");
+        assert_eq!(attempts[0].pool_epoch, batch.fs_epoch);
+        assert!(attempts[0].result.as_ref().unwrap_err().is_retryable());
+    }
+
+    #[test]
+    fn test_only_an_unavailable_committee_is_retryable() {
+        assert!(SealError::Unavailable("timed out".into()).is_retryable());
+        for permanent in [
+            SealError::Committee("seal conflict".into()),
+            SealError::HandleInvalid("pairing".into()),
+            SealError::InvalidAmount("overflow".into()),
+            SealError::EpochEntryInvalid(EpochEntryError::Digest),
+        ] {
+            assert!(!permanent.is_retryable(), "{permanent}");
+        }
     }
 
     #[test]

@@ -13,10 +13,10 @@
 //!
 //! # Placement
 //!
-//! This stage sits **between the commitment stage and the prover**:
+//! This stage sits **between the exchange-rate stage and the prover**:
 //!
 //! ```text
-//! provider adapter → commitment → fingerprint → prover → gRPC
+//! provider adapter → commitment → exchange-rate → fingerprint → prover → gRPC
 //! ```
 //!
 //! Below the commitment stage, because `F` is a derived value and has no place
@@ -25,6 +25,21 @@
 //! not contain — and, because this stage fails open, the same record would hash
 //! differently depending on whether the service was reachable, so the next sync
 //! would report it as modified when nothing about it had changed.
+//!
+//! Below the exchange-rate stage (RFC-0017) — this stage wraps its change,
+//! so the conversion has run first — because a record belongs in a
+//! settlement batch only when it can be settled. A claim cannot be undone
+//! and the batch's certified total is made over the claimed records, so
+//! the settlement verdict must exist before the claim goes out: this stage
+//! reads it through [`HasSettlement`](bdp_sync_exchange_rate::HasSettlement)
+//! and claims only a record that carries an amount — one whose rate was
+//! obtained and, in `refuse` mode, checked and passed. The rest are
+//! delivered with
+//! [`NotFingerprinted::NotSettleable`](crate::claim::NotFingerprinted::NotSettleable)
+//! beside the reason they have no amount. Every request names a settlement
+//! currency, and the claim carries the record's amount in it
+//! ([`Claimed`]), so every batch with claimed records
+//! totals and seals.
 //!
 //! Above the prover, so that inserting it costs the pipeline nothing: the prover
 //! signs through [`ProvedChange`](bdp_sync_prover::ProvedChange), which this
@@ -102,19 +117,17 @@
 //!
 //! [`FingerprintSealer`] is the production
 //! [`CommitteeSealer`](bdp_sync_prover::CommitteeSealer): it proposes a seal
-//! per claimed batch and is installed when the deployment holds an attester key
-//! (`fingerprint.attester_key_file`). Without one, nothing can be signed, so
-//! `NotServedYet` stays and syncs complete without a settlement certificate.
-//! See [`seal`] for the canonical bytes, what a refusal means, and why a
-//! timeout costs one read rather than a second proposal.
+//! per claimed batch, signed with the attester key every provider holds
+//! (`fingerprint.attester_key_file`, required at startup). See [`seal`] for
+//! the canonical bytes, what a refusal means, how a seal is retried within
+//! the sync, and why a sync re-run from the same cursor is a new attempt.
 
 pub mod claim;
 pub mod seal;
 
 mod stage;
 
+pub use claim::ClaimRequest;
 pub use claim::NotFingerprinted;
 pub use seal::{seal_request_message, FingerprintSealer, SEAL_REQUEST_DOMAIN};
-pub use stage::{
-    FingerprintBatchInfo, FingerprintedChange, HasRecord, TransactionSyncFingerprinter,
-};
+pub use stage::{Claimed, FingerprintBatchInfo, FingerprintedChange, TransactionSyncFingerprinter};

@@ -192,6 +192,17 @@ identifier or the account — so the exchange-rate service learns which
 pairs a deployment converts at which instants and nothing about whose
 records they were.
 
+Each quoted rate is held against the central banks' published rates
+(RFC-0018). What leaves the enclave for that is a request to a bank's
+public data endpoint for **a range of value dates** — no currency pair the
+deployment converts, no instant, no amount, no identifier — because the
+cache fetches every pair a bank publishes for the whole window on a
+schedule, never on demand for a record. What comes back is public data. The
+banks' certificate chains are kept (see `reference_certs` below) and the
+routes and rows a sync's checks used travel with its commitment as
+evidence; neither says anything about a record beyond the pairs and days
+the sync converted.
+
 ### 3.3 Transaction Changes
 
 Transaction changes are produced in one of two ways depending on the
@@ -455,7 +466,7 @@ Attestation reports and enclave signatures do not contain PII or PFI:
 
 ### 5.5 State continuity and envelope records (RFC-0012, RFC-0014)
 
-Three namespaces hold operational state with no PII or PFI:
+Four namespaces hold operational state with no PII or PFI:
 
 - `store_meta`: the envelope epoch ledger (current and retired key epochs,
   re-wrap progress, the key id of every epoch ever open). Metadata.
@@ -467,6 +478,11 @@ Three namespaces hold operational state with no PII or PFI:
   through it (the consent records themselves are sealed).
 - `instances`: one record per running instance, a random instance id and
   a beat counter, used to detect clones and rolled-back stores.
+- `reference_certs` (RFC-0018): the certificate chain each central bank
+  presented on the connections its rates were fetched over, keyed by the
+  SHA-256 of the end-entity certificate, stored plaintext and served at
+  `GET /tee/reference-certs/{leaf}`. Public documents — nothing an
+  observer of the bank's TLS could not see.
 
 ### 5.6 Transport Security
 
@@ -499,6 +515,7 @@ Three namespaces hold operational state with no PII or PFI:
 | Sync head (sequence, cursor, root, lease) | Metadata / Cryptographic Material | Yes | `sequence` on the gRPC stream | `sync_heads` |
 | Instance heartbeat | Metadata | Yes | No | `instances` |
 | Envelope epoch ledger | Metadata | Yes | No | `store_meta` |
+| Central-bank certificate chains | Metadata (public documents) | Yes | Yes (`/tee/reference-certs/{leaf}`) | `reference_certs` |
 | Transaction changes | PFI | No | Yes (gRPC stream) | Memory only |
 | Ed25519 signatures | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
 | Attestation report | Cryptographic Material | No | Yes (gRPC stream) | Memory only |

@@ -43,12 +43,17 @@ pub const NS_SYNC_STATE: &str = "sync_state";
 pub const NS_SYNC_HEADS: &str = "sync_heads";
 /// Instance heartbeats (RFC-0012; plaintext).
 pub const NS_INSTANCES: &str = "instances";
+/// Certificate chains the central-bank reference sources presented, by the
+/// SHA-256 of their end-entity certificate (RFC-0018; plaintext:
+/// certificates are public documents, and the retrieval endpoint serves
+/// them as such).
+pub const NS_REFERENCE_CERTS: &str = "reference_certs";
 /// Store-wide metadata: the epoch rows (RFC-0014), sealed under the wrap
 /// key.
 pub const NS_STORE_META: &str = crate::envelope::META_NAMESPACE;
 
 /// The namespaces [`wire_sealed_stores`] opens, in the order it opens them.
-pub const NAMESPACES: [&str; 8] = [
+pub const NAMESPACES: [&str; 9] = [
     NS_CONSENT_RECORDS,
     NS_PENDING_INDEX,
     NS_PROVIDER_REF_INDEX,
@@ -56,6 +61,7 @@ pub const NAMESPACES: [&str; 8] = [
     NS_SYNC_STATE,
     NS_SYNC_HEADS,
     NS_INSTANCES,
+    NS_REFERENCE_CERTS,
     NS_STORE_META,
 ];
 
@@ -80,6 +86,10 @@ pub struct SealedStores<S, State> {
     /// The instance heartbeat and its interval, when `heartbeat_secs > 0`;
     /// run it with `tokio::spawn(heartbeat.run(interval))` (RFC-0012).
     pub heartbeat: Option<(Heartbeat<EnvelopeKvStore<S>>, Duration)>,
+    /// The `reference_certs` namespace (RFC-0018): the certificate chains
+    /// the reference sources presented, for `bdp_reference_rate::KvChainStore`
+    /// and the `/tee/reference-certs/{leaf}` endpoint.
+    pub reference_certs: EnvelopeKvStore<S>,
 }
 
 impl<S: std::fmt::Debug, State> std::fmt::Debug for SealedStores<S, State> {
@@ -146,6 +156,7 @@ where
     } else {
         None
     };
+    let reference_certs = sealed(NS_REFERENCE_CERTS)?;
     Ok(SealedStores {
         consent_store,
         snapshot_store,
@@ -154,6 +165,7 @@ where
         envelope,
         eraser,
         heartbeat,
+        reference_certs,
     })
 }
 
@@ -278,6 +290,11 @@ mod tests {
         )
         .expect("wired");
         assert!(without.heartbeat.is_none());
+        assert_eq!(
+            without.reference_certs.strategy(),
+            SealStrategy::None,
+            "certificate chains are public and stored as such"
+        );
 
         let mut bad = EnvelopeConfig::default();
         bad.namespaces.insert("typo".into(), SealStrategy::None);

@@ -15,6 +15,7 @@
 //! seal, verified by the standalone verifier a consumer would use.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
@@ -25,7 +26,7 @@ use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_response::ItemFingerprint, ComputeBatchFingerprintRequest,
     ComputeBatchFingerprintResponse, DedupStatus, Direction, Fingerprint, FingerprintService,
     FingerprintServiceServer, GetEpochRequest, GetEpochResponse, GetSealedBatchRequest,
-    GetSealedBatchResponse, SealBatchRequest, SealBatchResponse,
+    GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, SealState,
 };
 use bdp_fingerprint::{FingerprintClient, FingerprintConfig, RecordFingerprint, Window};
 use bdp_integration::error::DomainError;
@@ -36,6 +37,9 @@ use bdp_integration::{
 };
 use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_sync_commitment::{BatchCommitment, CommitmentChange, CommitmentProof};
+use bdp_sync_exchange_rate::{
+    ConvertedChange, HasRecord, NotConverted, Quoted, ReferenceSkip, Settlement,
+};
 use bdp_sync_fingerprint::{
     seal_request_message, FingerprintBatchInfo, FingerprintSealer, NotFingerprinted,
     TransactionSyncFingerprinter,
@@ -72,11 +76,11 @@ enum SealMode {
     /// Answer with a certificate the stand-in committee signed.
     #[default]
     Certify,
-    /// Seal the batch and answer with no certificate: what a committee that
-    /// could not sign for the epoch looks like. An answer, not an error.
+    /// Record the attempt and never certify it: a committee that cannot
+    /// sign for the epoch however often it is asked.
     NoCertificate,
-    /// Record the seal, then never answer — the response is lost, not the
-    /// seal. The caller's one recovery read is what has to find it.
+    /// Record the attempt, then never answer — the response is lost, not the
+    /// seal. The caller's recovery read is what has to find it.
     LoseTheAnswer,
     /// Certify a batch of another size: a valid threshold signature over a
     /// statement about something else.
@@ -92,11 +96,22 @@ enum SealMode {
 /// `attester_sig` from the canonical bytes, requires that address to be the one
 /// the request declares and one it accepts, and checks the declared count and
 /// fold against the claims it recorded for the cursor. Only then does the
-/// stand-in committee certify the batch.
+/// stand-in committee certify the batch. A seal request proposes an
+/// **attempt**: the identical tuple is answered idempotently, a new `seal_id`
+/// over the pool as it stands is a sibling attempt, and the same `seal_id`
+/// with other contents is a conflict.
 /// A claim pool: the cursor and the key epoch the service recorded it in.
 type PoolKey = ([u8; 32], u32);
-/// A finalized seal: the answer, and the attester and seal id it was made for.
-type SealedRecord = (SealBatchResponse, [u8; 20], [u8; 32]);
+
+/// One proposed seal attempt at a pool, as the service records it.
+#[derive(Clone)]
+struct Attempt {
+    response: SealBatchResponse,
+    attester: [u8; 20],
+    seal_id: [u8; 32],
+    count: u64,
+    f_fold: [u8; 32],
+}
 
 #[derive(Clone)]
 struct FakeFs {
@@ -106,6 +121,9 @@ struct FakeFs {
     committee: Arc<StandInCommittee>,
     /// The addresses this deployment holds as active attesters.
     attesters: Arc<HashSet<[u8; 20]>>,
+    /// `false`: `attesters { authenticate = false }`, where `attester_sig`
+    /// is ignored and the declared attester is recorded as is.
+    authenticate: bool,
     /// What was claimed per `(cursor, pool)`: the distinct fingerprints it won.
     pool: Arc<Mutex<HashMap<PoolKey, BTreeSet<[u8; 32]>>>>,
     /// Item ids the service records in the pool after the committee's
@@ -114,12 +132,16 @@ struct FakeFs {
     /// A fingerprint the service records as this cursor's that the caller
     /// never saw — a divergence between the two views of the batch.
     phantom_claim: Option<[u8; 32]>,
-    /// Finalized seal records, by `(cursor, pool)`.
-    // The answer plus the attester and attempt it was recorded for, which the
-    // read returns so a reader can rebuild the handle message from it alone.
-    sealed: Arc<Mutex<HashMap<PoolKey, SealedRecord>>>,
+    /// Proposed seal attempts, by `(cursor, pool)`, in the order proposed.
+    sealed: Arc<Mutex<HashMap<PoolKey, Vec<Attempt>>>>,
     /// Every seal proposal received, in order.
     proposals: Arc<Mutex<Vec<SealBatchRequest>>>,
+    /// How many of the next proposals to answer `UNAVAILABLE` before looking
+    /// at them: a service that is briefly unreachable.
+    unavailable: Arc<AtomicU32>,
+    /// How many of the next certificates to leave empty: a committee round
+    /// that did not complete, which a re-sent proposal runs again.
+    uncertified: Arc<AtomicU32>,
     mode: SealMode,
 }
 
@@ -130,11 +152,14 @@ impl Default for FakeFs {
             seen: Arc::default(),
             committee: Arc::new(StandInCommittee::new(11, 9)),
             attesters: Arc::new(HashSet::new()),
+            authenticate: true,
             pool: Arc::default(),
             late_items: HashSet::new(),
             phantom_claim: None,
             sealed: Arc::default(),
             proposals: Arc::default(),
+            unavailable: Arc::default(),
+            uncertified: Arc::default(),
             mode: SealMode::default(),
         }
     }
@@ -160,6 +185,33 @@ impl FakeFs {
 
     fn with_mode(self, mode: SealMode) -> Self {
         Self { mode, ..self }
+    }
+
+    /// Accept every seal without authenticating its attester.
+    fn unauthenticated(self) -> Self {
+        Self {
+            authenticate: false,
+            ..self
+        }
+    }
+
+    /// Answer the next `n` proposals `UNAVAILABLE`.
+    fn with_unavailable(self, n: u32) -> Self {
+        self.unavailable.store(n, Ordering::SeqCst);
+        self
+    }
+
+    /// Leave the next `n` certificates empty.
+    fn with_uncertified(self, n: u32) -> Self {
+        self.uncertified.store(n, Ordering::SeqCst);
+        self
+    }
+
+    /// The attempts proposed at the one pool of a one-pool sync.
+    fn attempts(&self) -> Vec<Attempt> {
+        let sealed = self.sealed.lock().expect("lock poisoned");
+        assert!(sealed.len() <= 1, "one pool");
+        sealed.values().next().cloned().unwrap_or_default()
     }
 
     /// Record these items in the pool after the committee's epoch: a batch
@@ -209,7 +261,11 @@ impl FakeFs {
             SealMode::CertifyAnotherFold => (count, [0x99; 32]),
             _ => (count, *f_fold),
         };
-        let handle_sig = if self.mode == SealMode::NoCertificate {
+        let uncertified = self
+            .uncertified
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        let handle_sig = if self.mode == SealMode::NoCertificate || uncertified {
             Bytes::new()
         } else {
             Bytes::from(self.committee.sign(&handle_message(
@@ -377,34 +433,82 @@ impl FingerprintService for FakeFs {
             .lock()
             .expect("lock poisoned")
             .push(req.clone());
+        if self
+            .unavailable
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(Status::new(Code::Unavailable, "the service is restarting"));
+        }
 
         let ctx = fixed::<32>(req.loader_context.as_ref(), "loader_context")?;
         let f_fold = fixed::<32>(req.f_fold.as_ref(), "f_fold")?;
         let attester = fixed::<20>(req.attester.as_ref(), "attester")?;
         let id = fixed::<32>(req.seal_id.as_ref(), "seal_id")?;
-        let signature = fixed::<65>(req.attester_sig.as_ref(), "attester_sig")?;
-
         // Authenticate first: an unauthenticated proposal is refused and
         // nothing about the batch is looked at, let alone recorded.
-        let message = seal_request_message(&ctx, &id, req.count, &f_fold, req.fs_epoch);
-        let signer = recover_attester(&message, &signature)
-            .ok_or_else(|| attester_rejected("no signer could be recovered"))?;
-        if signer != attester {
-            return Err(attester_rejected(
-                "recovered an address other than `attester`",
-            ));
-        }
-        if !self.attesters.contains(&signer) {
-            return Err(attester_rejected("not an active attester"));
+        if self.authenticate {
+            let signature = fixed::<65>(req.attester_sig.as_ref(), "attester_sig")?;
+            let message = seal_request_message(&ctx, &id, req.count, &f_fold, req.fs_epoch);
+            let signer = recover_attester(&message, &signature)
+                .ok_or_else(|| attester_rejected("no signer could be recovered"))?;
+            if signer != attester {
+                return Err(attester_rejected(
+                    "recovered an address other than `attester`",
+                ));
+            }
+            if !self.attesters.contains(&signer) {
+                return Err(attester_rejected("not an active attester"));
+            }
         }
 
-        // Then the two aggregates the service can recompute from its own
-        // finalized claims, in the pool the request names.
+        // An attempt already proposed: the identical tuple is a retry and
+        // gets that attempt's record back, its certificate made now if the
+        // round did not complete before; the same id with anything else
+        // differing is a conflict, since an attempt is immutable.
+        let key = (ctx, req.fs_epoch);
+        let known = self
+            .sealed
+            .lock()
+            .expect("lock poisoned")
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(at) = known.iter().position(|a| a.seal_id == id) {
+            let mut attempt = known[at].clone();
+            if attempt.attester != attester
+                || attempt.count != req.count
+                || attempt.f_fold != f_fold
+            {
+                return Err(dedup_rejected(
+                    "this seal_id was proposed with other contents (seal conflict)",
+                ));
+            }
+            if attempt.response.handle_sig.is_empty() {
+                attempt.response = self.certificate(&ctx, &attester, &id, req.count, &f_fold);
+                self.sealed
+                    .lock()
+                    .expect("lock poisoned")
+                    .get_mut(&key)
+                    .expect("known")[at] = attempt.clone();
+            }
+            return Ok(Response::new(attempt.response));
+        }
+        // The pool's first attempt binds its attester.
+        if known.first().is_some_and(|a| a.attester != attester) {
+            return Err(dedup_rejected(
+                "the pool's first attempt named another attester (seal conflict)",
+            ));
+        }
+
+        // A new attempt: the two aggregates the service can recompute from
+        // its own finalized claims, in the pool the request names, as the
+        // pool stands now.
         let won = self
             .pool
             .lock()
             .expect("lock poisoned")
-            .get(&(ctx, req.fs_epoch))
+            .get(&key)
             .cloned()
             .unwrap_or_default();
         let mut expected = FoldAccumulator::new();
@@ -421,10 +525,18 @@ impl FingerprintService for FakeFs {
         self.sealed
             .lock()
             .expect("lock poisoned")
-            .insert((ctx, req.fs_epoch), (response.clone(), attester, id));
+            .entry(key)
+            .or_default()
+            .push(Attempt {
+                response: response.clone(),
+                attester,
+                seal_id: id,
+                count: req.count,
+                f_fold,
+            });
 
         if self.mode == SealMode::LoseTheAnswer {
-            // Sealed and recorded; the answer simply never arrives.
+            // Recorded; the answer simply never arrives.
             tokio::time::sleep(StdDuration::from_secs(30)).await;
         }
         Ok(Response::new(response))
@@ -436,45 +548,43 @@ impl FingerprintService for FakeFs {
     ) -> Result<Response<GetSealedBatchResponse>, Status> {
         let req = req.into_inner();
         let ctx = fixed::<32>(req.loader_context.as_ref(), "loader_context")?;
-        let record = self
+        let attempts = self
             .sealed
-            .lock()
-            .expect("lock poisoned")
-            .get(&(ctx, req.fs_epoch))
-            .cloned();
-        let Some((record, attester, seal_id)) = record else {
-            return Ok(Response::new(GetSealedBatchResponse {
-                sealed: false,
-                ..Default::default()
-            }));
-        };
-        // The read returns the same certificate the seal did: the committee
-        // re-signs a message rebuilt from the record's own facts, and
-        // threshold BLS is deterministic, so the bytes are identical.
-        let won = self
-            .pool
             .lock()
             .expect("lock poisoned")
             .get(&(ctx, req.fs_epoch))
             .cloned()
             .unwrap_or_default();
-        let mut fold = FoldAccumulator::new();
-        for f in &won {
-            fold.add(f, &ctx);
-        }
+        // A named attempt, or the pool's latest when none is named.
+        let attempt = if req.seal_id.is_empty() {
+            attempts.last().cloned()
+        } else {
+            let id = fixed::<32>(req.seal_id.as_ref(), "seal_id")?;
+            attempts.into_iter().find(|a| a.seal_id == id)
+        };
+        let Some(attempt) = attempt else {
+            return Ok(Response::new(GetSealedBatchResponse {
+                sealed: false,
+                ..Default::default()
+            }));
+        };
+        // The read returns the certificate stored on the attempt's record.
+        let record = attempt.response;
         Ok(Response::new(GetSealedBatchResponse {
             sealed: true,
-            count: won.len() as u64,
+            count: attempt.count,
             applied_height: record.applied_height,
-            f_fold: Bytes::from(fold.root_bytes().to_vec()),
+            f_fold: Bytes::from(attempt.f_fold.to_vec()),
             fs_epoch: record.fs_epoch,
             worldwide_day: record.worldwide_day,
             group_key: record.group_key,
             dst: record.dst,
             handle_sig: record.handle_sig,
-            attester: Bytes::copy_from_slice(&attester),
-            seal_id: Bytes::copy_from_slice(&seal_id),
+            attester: Bytes::copy_from_slice(&attempt.attester),
+            seal_id: Bytes::copy_from_slice(&attempt.seal_id),
             epoch_entry: record.epoch_entry,
+            // Nothing here settles, so no attempt is ever chosen.
+            state: SealState::SEAL_STATE_PROPOSED,
             _unknown_fields: Default::default(),
         }))
     }
@@ -538,8 +648,29 @@ impl BatchInfo for TestBatchInfo {
     }
 }
 
+/// What the exchange-rate stage below hands up when the request settles in
+/// the record's own currency: an amount unchanged, at a rate of one. A
+/// removal has no record, so nothing to settle.
+fn settled_as_is<C: HasRecord>(change: C) -> ConvertedChange<C> {
+    let settlement = match change.record() {
+        Some(tx) => Ok(Settlement {
+            source: tx.amount.currency,
+            amount: tx.amount.clone(),
+            rate: bdp_exchange_rate::Rate::one(tx.amount.currency, Utc::now()),
+        }),
+        None => Err(NotConverted::NoRecord),
+    };
+    ConvertedChange {
+        change,
+        settlement,
+        quoted: None,
+    }
+}
+
 /// Serves one prepared page per call, reporting `HasMore` while pages remain —
-/// the shape a provider stage paginates in.
+/// the shape a provider stage paginates in. Pages are handed up the way the
+/// exchange-rate stage below would hand them under a request settling in the
+/// records' own currency: every record settled as is.
 struct MockInner {
     pages: Mutex<VecDeque<Vec<TransactionChange>>>,
 }
@@ -554,7 +685,7 @@ impl MockInner {
 
 impl TransactionSyncIntegration for MockInner {
     type BatchInfo = TestBatchInfo;
-    type Change = TransactionChange;
+    type Change = ConvertedChange<TransactionChange>;
     type Summary = ();
 
     async fn load_changes(
@@ -565,9 +696,14 @@ impl TransactionSyncIntegration for MockInner {
         _options: LoadingOptions<Self::BatchInfo>,
     ) -> Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError> {
         let mut pages = self.pages.lock().expect("lock poisoned");
-        let changes = pages.pop_front().ok_or(DomainError::Internal {
-            message: "no page prepared".into(),
-        })?;
+        let changes = pages
+            .pop_front()
+            .ok_or(DomainError::Internal {
+                message: "no page prepared".into(),
+            })?
+            .into_iter()
+            .map(settled_as_is)
+            .collect();
         let state = if pages.is_empty() {
             BatchLoadingState::Finished(())
         } else {
@@ -598,7 +734,7 @@ fn options() -> LoadingOptions<FingerprintBatchInfo<TestBatchInfo>> {
             inner: TestBatchInfo,
         },
         end_timestamp: Utc::now(),
-        settlement_currency: None,
+        settlement_currency: Currency::Euro,
         processing_version: Default::default(),
         bank_identifier: None,
     }
@@ -627,7 +763,12 @@ async fn run_with(
     let fingerprints = batch
         .changes
         .iter()
-        .map(|c| c.fingerprint.map(RecordFingerprint::into_bytes))
+        .map(|c| {
+            c.claim
+                .as_ref()
+                .map(|c| c.fingerprint.into_bytes())
+                .map_err(|e| *e)
+        })
         .collect();
     (fake, fingerprints)
 }
@@ -723,18 +864,14 @@ async fn drive(stage: &TransactionSyncFingerprinter<MockInner>) -> usize {
             .load_changes("consent-1", "account-1", "token", options)
             .await
             .expect("the page loads");
-        delivered += batch
-            .changes
-            .iter()
-            .filter(|c| c.fingerprint.is_ok())
-            .count();
+        delivered += batch.changes.iter().filter(|c| c.claim.is_ok()).count();
 
         match batch.state {
             BatchLoadingState::HasMore(next) => {
                 options = LoadingOptions {
                     batch_info: next,
                     end_timestamp: Utc::now(),
-                    settlement_currency: None,
+                    settlement_currency: bdp_integration::types::Currency::UsDollar,
                     processing_version: Default::default(),
                     bank_identifier: None,
                 }
@@ -821,12 +958,14 @@ async fn a_retried_batch_claims_under_the_same_context() {
 /// and releases them all with `Finished` (RFC-0010's three-pass proving) — the
 /// tally is over the whole sync, which is what a seal is made for.
 struct CommittedInner {
-    changes: Mutex<Option<Vec<CommitmentChange<TransactionChange>>>>,
+    changes: Mutex<Option<Vec<ConvertedChange<CommitmentChange<TransactionChange>>>>>,
+    /// The commitment sequence the sync is emitted under.
+    sequence: u64,
 }
 
 impl TransactionSyncIntegration for CommittedInner {
     type BatchInfo = TestBatchInfo;
-    type Change = CommitmentChange<TransactionChange>;
+    type Change = ConvertedChange<CommitmentChange<TransactionChange>>;
     type Summary = BatchCommitment<Vec<u8>>;
 
     async fn load_changes(
@@ -851,7 +990,7 @@ impl TransactionSyncIntegration for CommittedInner {
                 commitment_root: vec![0x11; 48],
                 prev_commitment_root: vec![0x00; 48],
                 transaction_count: 1,
-                sequence: SEQUENCE,
+                sequence: self.sequence,
             }),
         })
     }
@@ -883,6 +1022,12 @@ fn manifest() -> RuntimeManifest {
         sealing_key_is_zero: false,
         peer_measurements: Vec::new(),
         srs_digest: [0u8; 32],
+        exchange_rate_endpoint: String::new(),
+        exchange_rate_pins: Vec::new(),
+        reference_sources: Vec::new(),
+        max_deviation_bps: 500,
+        reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
+        lookback_days: 10,
     }
 }
 
@@ -901,13 +1046,118 @@ async fn sealed_sync(
     Arc<Metrics>,
     bdp_sync_prover::AttestedBatchCommitment<Vec<u8>>,
 ) {
+    let (fake, enclave, metrics, batch) = sealed_sync_of(
+        fake,
+        timeout_secs,
+        ids.iter().map(|id| settled_as_is(proved(id))).collect(),
+        Currency::Euro,
+    )
+    .await;
+    let BatchLoadingState::Finished(summary) = batch.state else {
+        unreachable!("one page, released with the commitment")
+    };
+    (fake, enclave, metrics, summary)
+}
+
+/// What the whole pipeline delivers: every change signed, fingerprinted over
+/// its settlement verdict, and the attested summary.
+type SealedBatch = ChangeBatch<
+    bdp_sync_prover::SignedChange<
+        bdp_sync_fingerprint::FingerprintedChange<
+            ConvertedChange<CommitmentChange<TransactionChange>>,
+        >,
+    >,
+    FingerprintBatchInfo<TestBatchInfo>,
+    bdp_sync_prover::AttestedBatchCommitment<Vec<u8>>,
+>;
+
+/// [`sealed_sync`] over the changes as the exchange-rate stage handed them
+/// up, under `settlement_currency`, returning the whole delivered batch.
+async fn sealed_sync_of(
+    fake: FakeFs,
+    timeout_secs: u64,
+    changes: Vec<ConvertedChange<CommitmentChange<TransactionChange>>>,
+    settlement_currency: Currency,
+) -> (FakeFs, Arc<LocalEnclave>, Arc<Metrics>, SealedBatch) {
+    let (fake, enclave, metrics, batch) = try_sealed_sync_of(
+        fake,
+        timeout_secs,
+        changes,
+        settlement_currency,
+        SEQUENCE,
+        true,
+    )
+    .await;
+    (fake, enclave, metrics, batch.expect("the sync completes"))
+}
+
+/// One sync of `ids` emitted under commitment `sequence`, from the same
+/// cursor every time: what a consumer's retry of a failed sync looks like.
+/// Returns the sync's result rather than insisting it completes.
+async fn try_sealed_sync(
+    fake: FakeFs,
+    ids: &[&str],
+    sequence: u64,
+) -> (FakeFs, Arc<Metrics>, Result<SealedBatch, DomainError>) {
+    let (fake, _enclave, metrics, batch) = try_sealed_sync_of(
+        fake,
+        10,
+        ids.iter().map(|id| settled_as_is(proved(id))).collect(),
+        Currency::Euro,
+        sequence,
+        true,
+    )
+    .await;
+    (fake, metrics, batch)
+}
+
+/// [`sealed_sync`] by a deployment that holds no attester key, so its
+/// proposals go unsigned.
+async fn unsigned_sealed_sync(
+    fake: FakeFs,
+    ids: &[&str],
+) -> (
+    FakeFs,
+    Arc<Metrics>,
+    bdp_sync_prover::AttestedBatchCommitment<Vec<u8>>,
+) {
+    let (fake, _enclave, metrics, batch) = try_sealed_sync_of(
+        fake,
+        10,
+        ids.iter().map(|id| settled_as_is(proved(id))).collect(),
+        Currency::Euro,
+        SEQUENCE,
+        false,
+    )
+    .await;
+    let BatchLoadingState::Finished(summary) = batch.expect("the sync completes").state else {
+        unreachable!("one page, released with the commitment")
+    };
+    (fake, metrics, summary)
+}
+
+async fn try_sealed_sync_of(
+    fake: FakeFs,
+    timeout_secs: u64,
+    changes: Vec<ConvertedChange<CommitmentChange<TransactionChange>>>,
+    settlement_currency: Currency,
+    sequence: u64,
+    signed: bool,
+) -> (
+    FakeFs,
+    Arc<LocalEnclave>,
+    Arc<Metrics>,
+    Result<SealedBatch, DomainError>,
+) {
     let key = AttesterKey::from_seed(ATTESTER_SEED).expect("a valid secp256k1 scalar");
     let attester = *key.address().as_bytes();
+    let key = signed.then_some(key);
     let client = Arc::new(serve_with_timeout(fake.clone(), timeout_secs).await);
     let metrics = Arc::new(Metrics::new());
 
     let inner = Arc::new(CommittedInner {
-        changes: Mutex::new(Some(ids.iter().map(|id| proved(id)).collect())),
+        changes: Mutex::new(Some(changes)),
+        sequence,
     });
     let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
         inner,
@@ -920,8 +1170,11 @@ async fn sealed_sync(
         LocalEnclave::new(bdp_tee_local::SealingKey::new([0x5E; 32]), manifest())
             .expect("a non-zero sealing key"),
     );
-    // What the binary installs when the deployment holds an attester key.
-    let sealer = Arc::new(FingerprintSealer::new(client, key, attester));
+    // What the binary installs, with the default three proposals per pool
+    // and no pause between them.
+    let sealer = Arc::new(
+        FingerprintSealer::new(client, key, attester, 3).with_first_pause(StdDuration::ZERO),
+    );
     let prover =
         TransactionSyncProver::new(fingerprinter, Arc::clone(&enclave), Arc::clone(&metrics))
             .with_seal_source(Arc::new(CommitteeSealSource::new(
@@ -941,17 +1194,13 @@ async fn sealed_sync(
                     inner: TestBatchInfo,
                 },
                 end_timestamp: Utc::now(),
-                settlement_currency: None,
+                settlement_currency,
                 processing_version: Default::default(),
                 bank_identifier: None,
             },
         )
-        .await
-        .expect("the sync completes");
-    let BatchLoadingState::Finished(summary) = batch.state else {
-        unreachable!("one page, released with the commitment")
-    };
-    (fake, enclave, metrics, summary)
+        .await;
+    (fake, enclave, metrics, batch)
 }
 
 /// How many claimed batches ended in `outcome`.
@@ -992,7 +1241,7 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     assert_eq!(
         proposal.seal_id.as_ref(),
         &seal_id(&ctx, fake.committee.epoch, SEQUENCE),
-        "the seal id derives from the cursor, the pool and the commitment sequence, all stable until the batch commits",
+        "the seal id derives from the cursor, the pool and the commitment sequence: this sync's attempt",
     );
     assert_eq!(proposal.attester.as_ref(), &attester);
     assert_eq!(proposal.attester_sig.len(), 65);
@@ -1149,6 +1398,102 @@ async fn a_sync_straddling_an_epoch_boundary_is_sealed_once_per_pool() {
     assert_eq!(seals_counted(&metrics, "sealed"), 2);
 }
 
+/// RFC-0017: a record belongs in a settlement batch only when it can be
+/// settled. With a settlement currency named, a record the exchange-rate
+/// stage refused — here a rate the reference check would not accept — is
+/// delivered unclaimed, the service is never asked to claim it, and the
+/// batch seals over the records that were settled, totalled in the
+/// request's currency. Nothing about the refused record leaves the batch
+/// without a total.
+#[tokio::test]
+async fn a_batch_with_a_refused_record_seals_over_the_settled_ones() {
+    let attester = attester_address();
+    let quoted_at = Utc::now() - Duration::days(2);
+    // 12.34 EUR at 1.10 = 13.574 USD.
+    let settled = ConvertedChange {
+        change: proved("t1"),
+        settlement: Ok(Settlement {
+            source: Currency::Euro,
+            amount: Money::new(Currency::UsDollar, 13, 574_000_000_000_000_000)
+                .expect("valid money"),
+            rate: bdp_exchange_rate::Rate {
+                quote: Currency::UsDollar,
+                units: 1,
+                atto: 100_000_000_000_000_000,
+                quoted_at,
+            },
+        }),
+        quoted: None,
+    };
+    // The same record shape, quoted 545 bps over the reference and refused.
+    let refused = ConvertedChange {
+        change: proved("t2"),
+        settlement: Err(NotConverted::RateOutOfTolerance),
+        quoted: Some(Quoted {
+            source: Currency::Euro,
+            rate: bdp_exchange_rate::Rate {
+                quote: Currency::UsDollar,
+                units: 1,
+                atto: 160_000_000_000_000_000,
+                quoted_at,
+            },
+            reference: Err(ReferenceSkip::Disabled),
+        }),
+    };
+    let (fake, _enclave, metrics, batch) = sealed_sync_of(
+        FakeFs::sealing(attester),
+        10,
+        vec![settled, refused],
+        Currency::UsDollar,
+    )
+    .await;
+
+    let fingerprints: Vec<_> = batch
+        .changes
+        .iter()
+        .map(|c| c.change.claim.as_ref().map(|_| ()).map_err(|e| *e))
+        .collect();
+    assert_eq!(
+        fingerprints,
+        vec![Ok(()), Err(NotFingerprinted::NotSettleable)],
+        "the refused record is delivered, unclaimed, with its reason"
+    );
+    assert_eq!(
+        batch.changes[1].change.change.settlement,
+        Err(NotConverted::RateOutOfTolerance),
+        "beside the reason it has no amount"
+    );
+    assert!(
+        batch.changes[1].change.change.quoted.is_some(),
+        "and still the rate it was refused at"
+    );
+
+    let seen = fake.seen.lock().expect("lock poisoned");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].transaction_batch.len(),
+        1,
+        "the refused record was never sent to the service"
+    );
+    drop(seen);
+
+    let BatchLoadingState::Finished(summary) = batch.state else {
+        unreachable!("one page, released with the commitment")
+    };
+    assert_eq!(summary.seals.len(), 1, "the batch seals");
+    let seal = &summary.seals[0];
+    assert_eq!(
+        seal.count, 1,
+        "over the one record the batch settled and won"
+    );
+    assert_eq!(
+        (seal.currency, seal.units, seal.atto),
+        (840, 13, 574_000_000_000_000_000),
+        "the certified total is the settlement amount, in the request's currency",
+    );
+    assert_eq!(seals_counted(&metrics, "sealed"), 1);
+}
+
 #[tokio::test]
 async fn a_certificate_over_another_count_or_fold_seals_nothing() {
     // The committee certifies what the service checked; a certificate whose
@@ -1196,40 +1541,190 @@ async fn a_seal_this_service_does_not_accept_the_attester_of_leaves_the_sync_int
 }
 
 #[tokio::test]
+async fn an_unsigned_proposal_is_sealed_by_a_service_that_does_not_authenticate() {
+    // No attester key: the proposal goes out with an empty `attester_sig`,
+    // and a service with `attesters { authenticate = false }` records the
+    // declared attester as is and certifies the batch like any other.
+    let fake = FakeFs::sealing(attester_address()).unauthenticated();
+    let (fake, metrics, summary) = unsigned_sealed_sync(fake, &["t1"]).await;
+
+    assert_eq!(summary.seals.len(), 1, "the pool is sealed");
+    assert_eq!(seals_counted(&metrics, "sealed"), 1);
+    let proposals = fake.proposals.lock().expect("lock poisoned");
+    assert_eq!(proposals.len(), 1);
+    assert!(proposals[0].attester_sig.is_empty(), "sent unsigned");
+    assert_eq!(proposals[0].attester.as_ref(), attester_address());
+}
+
+#[tokio::test]
+async fn an_unsigned_proposal_is_refused_by_a_service_that_authenticates() {
+    // The same unsigned proposal to a service that authenticates: refused
+    // as an attester rejection, which no retry changes, so the pool ends
+    // without a seal and the sync completes.
+    let fake = FakeFs::sealing(attester_address());
+    let (fake, metrics, summary) = unsigned_sealed_sync(fake, &["t1"]).await;
+
+    assert!(summary.seals.is_empty());
+    assert_eq!(seals_counted(&metrics, "committee_error"), 1);
+    assert_eq!(
+        fake.proposals.lock().expect("lock poisoned").len(),
+        1,
+        "a refusal is final: proposed once, not retried",
+    );
+    assert!(fake.sealed.lock().expect("lock poisoned").is_empty());
+}
+
+#[tokio::test]
 async fn a_batch_the_service_holds_differently_is_not_sealed() {
     // The service recorded a claim this sync never saw, so the count and the
     // fold it recomputes are not the ones proposed. That disagreement is the
     // whole point of the two fields: it is refused rather than sealed over a
     // set neither side agrees on.
     let fake = FakeFs::sealing(attester_address()).with_phantom_claim([0x99; 32]);
-    let (_fake, _enclave, metrics, summary) = sealed_sync(fake, 10, &["t1"]).await;
-
-    assert!(summary.seals.is_empty());
-    assert_eq!(seals_counted(&metrics, "committee_error"), 1);
-}
-
-#[tokio::test]
-async fn a_batch_the_committee_cannot_certify_completes_without_a_seal() {
-    // Sealed, but no certificate: an answer and not an error, and the sync
-    // completes exactly as it does where seals are not served at all.
-    let fake = FakeFs::sealing(attester_address()).with_mode(SealMode::NoCertificate);
     let (fake, _enclave, metrics, summary) = sealed_sync(fake, 10, &["t1"]).await;
 
     assert!(summary.seals.is_empty());
-    assert_eq!(seals_counted(&metrics, "not_served"), 1);
-    assert_eq!(seals_counted(&metrics, "committee_error"), 0);
-    assert!(
-        !fake.sealed.lock().expect("lock poisoned").is_empty(),
-        "the batch is sealed on the service; only the certificate is missing",
+    assert_eq!(seals_counted(&metrics, "committee_error"), 1);
+    assert_eq!(
+        fake.proposals.lock().expect("lock poisoned").len(),
+        1,
+        "a refusal is final: proposed once, not retried",
     );
 }
 
 #[tokio::test]
+async fn a_batch_the_committee_never_certifies_fails_the_sync_for_a_retry() {
+    // Recorded, but never certified: a later sync can still get the
+    // certificate, so the sync fails rather than deliver the pool unsealed,
+    // once the sealer's three proposals are spent.
+    let fake = FakeFs::sealing(attester_address()).with_mode(SealMode::NoCertificate);
+    let (fake, metrics, result) = try_sealed_sync(fake, &["t1"], SEQUENCE).await;
+
+    let Err(DomainError::TemporarilyUnavailable { message }) = result else {
+        panic!("expected TemporarilyUnavailable")
+    };
+    assert!(message.contains("3 proposals"), "{message}");
+    assert_eq!(seals_counted(&metrics, "unavailable"), 1);
+    let proposals = fake.proposals.lock().expect("lock poisoned");
+    assert_eq!(proposals.len(), 3, "the whole budget, then the sync fails");
+    assert!(
+        proposals.iter().all(|p| p.seal_id == proposals[0].seal_id),
+        "every proposal re-sends the identical attempt"
+    );
+    drop(proposals);
+    assert_eq!(
+        fake.attempts().len(),
+        1,
+        "one attempt, proposed three times"
+    );
+}
+
+#[tokio::test]
+async fn a_certificate_the_first_round_missed_arrives_on_a_later_proposal() {
+    // The first proposal is recorded without a certificate; re-sending the
+    // identical proposal runs the committee's round again.
+    let fake = FakeFs::sealing(attester_address()).with_uncertified(1);
+    let (fake, metrics, result) = try_sealed_sync(fake, &["t1"], SEQUENCE).await;
+
+    let batch = result.expect("the sync completes");
+    let BatchLoadingState::Finished(summary) = batch.state else {
+        unreachable!("one page, released with the commitment")
+    };
+    assert_eq!(summary.seals.len(), 1);
+    assert_eq!(seals_counted(&metrics, "sealed"), 1);
+    assert_eq!(fake.proposals.lock().expect("lock poisoned").len(), 2);
+    assert_eq!(fake.attempts().len(), 1, "the same attempt, certified");
+}
+
+#[tokio::test]
+async fn a_briefly_unavailable_service_is_retried_within_the_sync() {
+    let fake = FakeFs::sealing(attester_address()).with_unavailable(2);
+    let (fake, metrics, result) = try_sealed_sync(fake, &["t1"], SEQUENCE).await;
+
+    let batch = result.expect("the third proposal seals");
+    let BatchLoadingState::Finished(summary) = batch.state else {
+        unreachable!("one page, released with the commitment")
+    };
+    assert_eq!(summary.seals.len(), 1);
+    assert_eq!(seals_counted(&metrics, "sealed"), 1);
+    assert_eq!(fake.proposals.lock().expect("lock poisoned").len(), 3);
+}
+
+#[tokio::test]
+async fn a_service_unavailable_for_the_whole_budget_fails_the_sync() {
+    let fake = FakeFs::sealing(attester_address()).with_unavailable(3);
+    let (fake, metrics, result) = try_sealed_sync(fake, &["t1"], SEQUENCE).await;
+
+    assert!(matches!(
+        result,
+        Err(DomainError::TemporarilyUnavailable { .. })
+    ));
+    assert_eq!(seals_counted(&metrics, "unavailable"), 1);
+    assert!(fake.attempts().is_empty(), "nothing was ever recorded");
+}
+
+#[tokio::test]
+async fn a_rerun_from_the_same_cursor_proposes_a_new_attempt() {
+    // The first run seals its pool and fails for another reason after it;
+    // the consumer runs the same cursor again. The commitment sequence has
+    // advanced, so the re-run carries a new seal id over the same claim
+    // pool, which the service accepts while the batch is only proposed:
+    // the pool the failed run sealed is sealed again, not lost.
+    let fake = FakeFs::sealing(attester_address());
+    let (fake, _metrics, first) = try_sealed_sync(fake, &["t1", "t2"], SEQUENCE).await;
+    first.expect("the first run seals");
+    let (fake, metrics, rerun) = try_sealed_sync(fake, &["t1", "t2"], SEQUENCE + 1).await;
+
+    let batch = rerun.expect("the re-run seals");
+    let BatchLoadingState::Finished(summary) = batch.state else {
+        unreachable!("one page, released with the commitment")
+    };
+    assert_eq!(summary.seals.len(), 1);
+    assert_eq!(seals_counted(&metrics, "sealed"), 1);
+    let ctx = summary.seals[0].context;
+    let epoch = fake.committee.epoch;
+    assert_eq!(
+        summary.seals[0].seal_id,
+        seal_id(&ctx, epoch, SEQUENCE + 1).to_vec(),
+        "the re-run's own attempt"
+    );
+    let ids: Vec<[u8; 32]> = fake.attempts().iter().map(|a| a.seal_id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            seal_id(&ctx, epoch, SEQUENCE),
+            seal_id(&ctx, epoch, SEQUENCE + 1)
+        ],
+        "two sibling attempts at one pool"
+    );
+}
+
+#[tokio::test]
+async fn a_rerun_that_claims_fewer_records_cannot_seal_the_pool() {
+    // The bank dropped a record between the two runs. Its claim stays in the
+    // service's pool, so the re-run's count and fold describe a smaller pool
+    // than the service holds: refused, and no retry can change that, so the
+    // pool is delivered without a seal rather than failing the sync.
+    let fake = FakeFs::sealing(attester_address());
+    let (fake, _metrics, first) = try_sealed_sync(fake, &["t1", "t2"], SEQUENCE).await;
+    first.expect("the first run seals");
+    let (fake, metrics, rerun) = try_sealed_sync(fake, &["t1"], SEQUENCE + 1).await;
+
+    let batch = rerun.expect("a refusal still delivers the sync");
+    let BatchLoadingState::Finished(summary) = batch.state else {
+        unreachable!("one page, released with the commitment")
+    };
+    assert!(summary.seals.is_empty());
+    assert_eq!(seals_counted(&metrics, "committee_error"), 1);
+    assert_eq!(fake.attempts().len(), 1, "only the first run's attempt");
+}
+
+#[tokio::test]
 async fn a_lost_seal_answer_is_recovered_by_reading_the_finalized_record() {
-    // The proposal landed and the batch was sealed; the response never
-    // arrived. The one thing this call is allowed is a read of finalized
-    // state, which returns the identical certificate — cheaper than a
-    // re-proposal and with the same answer.
+    // The proposal landed and the attempt was recorded; the response never
+    // arrived. A read of finalized state, naming the attempt, returns the
+    // identical certificate — cheaper than a re-proposal and with the same
+    // answer.
     let fake = FakeFs::sealing(attester_address()).with_mode(SealMode::LoseTheAnswer);
     let (fake, enclave, metrics, summary) = sealed_sync(fake, 1, &["t1"]).await;
 
@@ -1266,6 +1761,6 @@ async fn a_lost_seal_answer_is_recovered_by_reading_the_finalized_record() {
     assert_eq!(
         fake.proposals.lock().expect("lock poisoned").len(),
         1,
-        "the timeout costs one read, never a second proposal",
+        "the timeout costs one read, not a second proposal",
     );
 }

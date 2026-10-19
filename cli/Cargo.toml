@@ -42,8 +42,13 @@ sha2.workspace = true
 # `cli release sign`: wipe the signing seed after building the key
 zeroize.workspace = true
 
-# Date/time
+# Date/time, and the decimal a reference-evidence row's rate is read into
 chrono.workspace = true
+rust_decimal.workspace = true
+
+# `transaction load --reference-certs-url`: fetch the certificate chains
+# central banks presented from the provider's retrieval endpoint (RFC-0018)
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 thiserror.workspace = true
 # The chain's own contract bindings: `sol!` generates the EnclaveRegistry

@@ -36,6 +36,8 @@ bdp-sync-commitment-verkle = { workspace = true, features = ["fetch"] }
 # Sync pipeline — prover (TEE attestation)
 bdp-sync-prover.workspace = true
 bdp-tee-boot.workspace = true
+# RFC-0018: the observed-chain store and the /tee/reference-certs endpoint
+bdp-reference-rate.workspace = true
 
 # Store abstraction (for consent/snapshot stores)
 bdp-kv-store.workspace = true
