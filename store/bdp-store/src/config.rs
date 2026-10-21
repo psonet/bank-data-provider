@@ -72,7 +72,7 @@ fn default_pool_idle_timeout() -> u64 {
 ///
 /// ```hocon
 /// commitment {
-///     retention_days = 21
+///     retention_days = 60
 /// }
 /// ```
 #[derive(Debug, Clone, Deserialize)]
@@ -80,7 +80,8 @@ pub struct CommitmentConfig {
     /// Number of days to retain commitment tree states per cursor.
     ///
     /// Each sync produces a tree state keyed to its outgoing cursor.
-    /// States older than this are evicted. Defaults to 21 days.
+    /// States older than this are evicted. Defaults to 60 days, the epoch
+    /// retention (RFC-0014): a longer value would outlive the key that seals them.
     #[serde(default = "default_commitment_retention_days")]
     pub retention_days: u32,
 
@@ -108,7 +109,7 @@ impl Default for CommitmentConfig {
 }
 
 fn default_commitment_retention_days() -> u32 {
-    21
+    60
 }
 
 fn default_sync_lease_secs() -> u32 {

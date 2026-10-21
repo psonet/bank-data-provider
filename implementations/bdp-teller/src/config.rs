@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(c.application_id, "app_test");
         assert_eq!(c.environment, "sandbox");
         assert!(matches!(c.store, StoreConfig::InMemory));
-        assert_eq!(c.commitment.retention_days, 21);
+        assert_eq!(c.commitment.retention_days, 60);
         assert_eq!(c.bank_identifier_scheme, BankIdentifierScheme::Aba);
         assert_eq!(c.authorization_url_ttl_secs, 1800);
     }

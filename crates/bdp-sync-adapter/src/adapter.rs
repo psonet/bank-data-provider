@@ -133,13 +133,25 @@ where
         let bank_identifier = options.bank_identifier;
         let mut tracked_info = options.batch_info;
 
-        // Load previous snapshot on first page (when seen_ids is empty).
+        // Load previous snapshot on first page (when seen_ids is empty); only
+        // the initial sync may diff against an empty one.
         if tracked_info.seen_ids.is_empty() {
-            tracked_info.previous_snapshot = self
+            tracked_info.previous_snapshot = match self
                 .snapshot_store
                 .load(consent_id, account_id, &tracked_info.incoming_cursor)
                 .await?
-                .unwrap_or_default();
+            {
+                Some(snapshot) => snapshot,
+                None if tracked_info.incoming_cursor == NO_CURSOR => Snapshot::new(),
+                None => {
+                    return Err(DomainError::Internal {
+                        message: format!(
+                            "no snapshot is held for a continued sync of consent {consent_id} \
+                             account {account_id}"
+                        ),
+                    })
+                }
+            };
         }
 
         // Load raw batch from inner integration
@@ -1009,5 +1021,41 @@ mod tests {
             vec!["tx-B"],
             "only mutable tx-B should be Removed (not immutable tx-A)"
         );
+    }
+
+    /// A continued sync with no snapshot is refused before the provider is
+    /// asked, instead of diffing against an empty snapshot.
+    #[tokio::test]
+    async fn test_cursor_without_snapshot_is_refused() {
+        let provider = Arc::new(MockProvider {
+            batches: Mutex::new(vec![DataBatch {
+                transactions: vec![make_tx("tx-1")],
+                state: BatchLoadingState::Finished("cursor-out".to_string()),
+            }]),
+        });
+        let store = Arc::new(MemSnapshotStore::new());
+        let adapter = TransactionSyncAdapter::new(
+            Arc::clone(&provider),
+            Arc::clone(&store),
+            Arc::new(Metrics::new()),
+        );
+
+        let err = adapter
+            .load_changes(
+                "c1",
+                "a1",
+                "token",
+                make_options(make_tracked_info("never-issued")),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
+        assert_eq!(
+            provider.batches.lock().unwrap().len(),
+            1,
+            "provider not asked"
+        );
+        assert!(store.get_stored("c1", "a1", "cursor-out").is_none());
     }
 }

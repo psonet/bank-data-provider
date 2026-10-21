@@ -39,9 +39,9 @@ This crate provides a SQL-backed storage layer for the Bank Data Provider (BDP) 
 |---|---|---|
 | `consent_records` | Persistent | User authorization metadata |
 | `pending_index` | Persistent | Pending consent state machine |
-| `snapshots` | 21 days (configurable) | Transaction hashes |
-| `sync_state` | 21 days (configurable) | Commitment tree state |
-| `plaid_sync` | 21 days (configurable) | Held Plaid changes (Plaid only, RFC-0020) |
+| `snapshots` | 60 days (configurable) | Transaction hashes |
+| `sync_state` | 60 days (configurable) | Commitment tree state |
+| `plaid_sync` | 60 days (configurable) | Held Plaid changes (Plaid only, RFC-0020) |
 
 ## Setup
 

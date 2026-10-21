@@ -163,6 +163,19 @@ message WorldwideDayNotAfterCursorError {
   uint32 requested_day = 3;
 }
 
+// Error returned when a ListTransactions cursor has no sync state behind it
+// (expired, or never issued): the caller starts again from a `start_timestamp`.
+message CursorStateNotHeldError {
+  option (net.pso.common.v1.server_error) = {
+    error_code: OPERATION_ERROR_CODE_INVALID_INPUT
+    is_retryable: false
+    grpc_status_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
+  };
+
+  string consent_id = 1;
+  string account_id = 2;
+}
+
 // Error returned when a ListTransactions request's end_timestamp lies more
 // than the provider's configured tolerance after its own clock (RFC-0019 B5):
 // the day the request names has not ended. The same request succeeds once it

@@ -57,6 +57,17 @@ pub enum DomainError {
         requested_day: u32,
     },
 
+    /// No sync state is held for the request's cursor (expired, or never
+    /// issued): the caller starts again from a start date. `INVALID_ARGUMENT`.
+    #[error(
+        "no commitment state is held for this cursor of consent {consent_id} account \
+         {account_id} (expired or never issued)"
+    )]
+    CursorStateNotHeld {
+        consent_id: String,
+        account_id: String,
+    },
+
     /// The request's `end_timestamp` lies more than the provider's tolerance
     /// after its own clock (RFC-0019 B5): the day it names has not ended.
     /// The same request succeeds once it has, so this maps to gRPC
@@ -233,6 +244,10 @@ mod tests {
                 consent_id: "c".into(),
                 cursor_day: 20_260_910,
                 requested_day: 20_260_910,
+            },
+            DomainError::CursorStateNotHeld {
+                consent_id: "c".into(),
+                account_id: "a".into(),
             },
             DomainError::DayNotEnded {
                 worldwide_day: 20_260_910,

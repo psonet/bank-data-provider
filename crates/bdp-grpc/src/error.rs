@@ -24,8 +24,8 @@ use crate::google::protobuf::Timestamp;
 use crate::net::pso::common::v1::OperationError;
 use crate::net::pso::sra::provider::common::v1::{
     file_descriptor_proto_errors, BankIdentifierUnavailableError, ConsentFeatureNotSupportedError,
-    ConsentNotFoundError, DayNotEndedError, InvalidConsentStatus, InvalidRequestError,
-    OperationNotSupportedError, PendingConsentExists, ReauthorizationRequired,
+    ConsentNotFoundError, CursorStateNotHeldError, DayNotEndedError, InvalidConsentStatus,
+    InvalidRequestError, OperationNotSupportedError, PendingConsentExists, ReauthorizationRequired,
     WorldwideDayNotAfterCursorError,
 };
 use bdp_core::account::is_well_formed_account_id;
@@ -138,6 +138,17 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
                 consent_id: FastStr::from(consent_id.clone()),
                 cursor_day,
                 requested_day,
+                ..Default::default()
+            },
+        ),
+        DomainError::CursorStateNotHeld {
+            ref consent_id,
+            ref account_id,
+        } => build_status_typed(
+            &err.to_string(),
+            &CursorStateNotHeldError {
+                consent_id: FastStr::from(consent_id.clone()),
+                account_id: FastStr::from(account_id.clone()),
                 ..Default::default()
             },
         ),
@@ -310,6 +321,7 @@ impl_typed_error!(
     WorldwideDayNotAfterCursorError,
     file_descriptor_proto_errors
 );
+impl_typed_error!(CursorStateNotHeldError, file_descriptor_proto_errors);
 impl_typed_error!(DayNotEndedError, file_descriptor_proto_errors);
 
 /// Builds a `volo_grpc::Status` whose `grpc-status-details-bin` trailer is a
@@ -518,7 +530,26 @@ mod tests {
             WorldwideDayNotAfterCursorError::grpc_code(),
             Code::InvalidArgument
         );
+        assert_eq!(CursorStateNotHeldError::grpc_code(), Code::InvalidArgument);
         assert_eq!(DayNotEndedError::grpc_code(), Code::FailedPrecondition);
+    }
+
+    /// A cursor with no state behind it is told apart from any other invalid
+    /// request by its typed detail, so the submitter can start again.
+    #[test]
+    fn a_cursor_without_state_is_a_typed_invalid_argument() {
+        let status = domain_error_to_status(DomainError::CursorStateNotHeld {
+            consent_id: "consent-1".into(),
+            account_id: "account-1".into(),
+        });
+        assert_eq!(status.code(), Code::InvalidArgument);
+
+        let any = status_detail(&status).expect("status carries a typed detail");
+        assert_eq!(any.type_url, CursorStateNotHeldError::type_url());
+        let detail =
+            CursorStateNotHeldError::decode(Bytes::from(any.value)).expect("detail decodes");
+        assert_eq!(detail.consent_id, "consent-1");
+        assert_eq!(detail.account_id, "account-1");
     }
 
     /// RFC-0019 B3: the submitter reads the refusal from the typed detail,

@@ -493,27 +493,73 @@ where
 
         // Lazy-initialise tree on first call, loading from cursor-keyed store.
         if commitment_info.tree.is_none() {
+            let incoming_cursor = commitment_info.incoming_cursor.as_str();
+            let head = &commitment_info
+                .head
+                .as_ref()
+                .expect("lease taken on the first page")
+                .head;
             let prev_state = self
                 .sync_state_store
-                .load(consent_id, account_id, &commitment_info.incoming_cursor)
+                .load(consent_id, account_id, incoming_cursor)
                 .await?;
 
-            let tree: T = if let Some(state) = prev_state {
-                info!(
-                    consent_id,
-                    account_id,
-                    cursor = %commitment_info.incoming_cursor,
-                    "Loaded previous commitment state",
-                );
-                T::from_state(state).map_err(|e| DomainError::Internal {
-                    message: e.to_string(),
-                })?
-            } else {
-                info!(
-                    consent_id,
-                    account_id, "No previous commitment state — starting fresh",
-                );
-                T::new()
+            // A cursor without state is refused rather than restarted from an
+            // empty tree; only a start date may begin from one.
+            let tree: T = match prev_state {
+                Some(state) => {
+                    info!(
+                        consent_id,
+                        account_id,
+                        cursor = %incoming_cursor,
+                        "Loaded previous commitment state",
+                    );
+                    let tree = T::from_state(state).map_err(|e| DomainError::Internal {
+                        message: e.to_string(),
+                    })?;
+                    if head.sequence > 0
+                        && incoming_cursor == head.cursor
+                        && tree.root().as_ref() != head.commitment_root.as_slice()
+                    {
+                        warn!(
+                            consent_id,
+                            account_id,
+                            sequence = head.sequence,
+                            "tree state of the head's cursor does not open to the head's root: refusing to extend it",
+                        );
+                        return Err(DomainError::InvalidCursor {
+                            message: format!(
+                                "the tree state stored for commitment {} of consent {consent_id} \
+                                 account {account_id} does not match its root; continue from an \
+                                 earlier cursor or a start date",
+                                head.sequence
+                            ),
+                        });
+                    }
+                    tree
+                }
+                None if incoming_cursor != NO_CURSOR => {
+                    return Err(DomainError::CursorStateNotHeld {
+                        consent_id: consent_id.to_string(),
+                        account_id: account_id.to_string(),
+                    });
+                }
+                None => {
+                    if head.sequence > 0 {
+                        warn!(
+                            consent_id,
+                            account_id,
+                            sequence = head.sequence,
+                            "start date on an account with commitments: starting a fork from the empty tree",
+                        );
+                    } else {
+                        info!(
+                            consent_id,
+                            account_id, "No previous commitment state — starting fresh",
+                        );
+                    }
+                    T::new()
+                }
             };
 
             commitment_info.prev_commitment_root = Some(tree.root());
@@ -615,7 +661,16 @@ where
                     .expect("prev_commitment_root must exist after lazy init");
                 let transaction_count = tree.len() as u64;
 
-                // Persist state keyed to the outgoing cursor.
+                let mut handle = commitment_info
+                    .head
+                    .take()
+                    .expect("lease taken on the first page");
+                // Re-check the lease right before the write: state stored under
+                // a cursor is what the next sync from it extends.
+                let lease_secs = i64::try_from(self.lease.as_secs()).unwrap_or(i64::MAX);
+                self.head_store
+                    .renew(consent_id, account_id, &mut handle, unix_now(), lease_secs)
+                    .await?;
                 self.sync_state_store
                     .store(consent_id, account_id, &cursor, &state)
                     .await?;
@@ -623,10 +678,6 @@ where
                 // RFC-0012: advance the account's head under our lease. A
                 // conflict means the lease expired and was taken over, so
                 // this commitment must not be emitted.
-                let handle = commitment_info
-                    .head
-                    .take()
-                    .expect("lease taken on the first page");
                 let sequence = handle.head.sequence + 1;
                 self.head_store
                     .advance(

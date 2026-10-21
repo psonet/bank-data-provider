@@ -1316,9 +1316,9 @@ scheme (§5–6: epoch KEKs derived by a threshold OPRF) is not built.
 | `consent_records` | Consent metadata and the provider tokens (`provider_data`) | **Sealed, `seed`** (6.2): the database, its backups and anyone with SQL access see ciphertext; readable for the life of the enclave identity |
 | `pending_index`, `provider_ref_index` | `installation_id:institution_id` / provider reference → consent id | Values sealed, `seed`; the lookup **keys are plaintext identifiers** (design §6.4 blinding is not built) |
 | `sync_heads` | Per-account commitment sequence, cursor, root and lease (RFC-0012) | Sealed, `seed`: losing a head breaks the account's chain, so it never expires with an epoch; erased with the consent |
-| `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | Sealed, `epoch` (6.4): unreadable once the day's epoch is dropped; 21-day TTL; erased with the consent on delete (RFC-0014) |
-| `sync_state` | Verkle tree state: KZG commitments and leaf hashes | Sealed, `epoch`; 21-day TTL; erased with the consent on delete (RFC-0014) |
-| `plaid_sync` | Per `(consent, account, cursor)`: the account's Plaid cursor and the transactions its stream reported that the submitter has not received yet (RFC-0020) | Sealed, `epoch` only (the configuration refuses another strategy); 21-day TTL; the next sync deletes its predecessor's state; erased with the consent on delete |
+| `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | Sealed, `epoch` (6.4): unreadable once the day's epoch is dropped; 60-day TTL; erased with the consent on delete (RFC-0014) |
+| `sync_state` | Verkle tree state: KZG commitments and leaf hashes | Sealed, `epoch`; 60-day TTL; erased with the consent on delete (RFC-0014) |
+| `plaid_sync` | Per `(consent, account, cursor)`: the account's Plaid cursor and the transactions its stream reported that the submitter has not received yet (RFC-0020) | Sealed, `epoch` only (the configuration refuses another strategy); 60-day TTL; the next sync deletes its predecessor's state; erased with the consent on delete |
 | `instances` | Instance heartbeats (RFC-0012) | Plaintext (`none`): 15-second liveness records |
 | `store_meta` | One row per UTC day, `epoch:<day>`: that day's epoch key (RFC-0014) | Sealed under the wrap key; inserted with compare-and-swap; dropped after `epoch_retention_days` |
 | `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | Ciphertext under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it |
@@ -1717,6 +1717,16 @@ the same kind of fork: the tree starts again from genesis (`Prev root`
 all-zero) while the sequence advances. That is the designed signal, not
 failover; to check that a surviving instance continued a stopped one's
 state, use `continue` with the last cursor and `--after`.
+
+A cursor the store holds no state for (expired, or never issued) is
+refused with `INVALID_ARGUMENT` and the typed `CursorStateNotHeldError`
+instead of being continued from an empty tree. A cursor whose stored
+state does not open to the root the head recorded for it is refused with
+`INVALID_ARGUMENT` too; neither emits a commitment. Tree states expire
+after `commitment.retention_days` while `sync_heads` rows do not, so an
+account left idle longer than that can only start again with a fresh
+`load`, which reads the requested day and not the days since its last
+cursor.
 
 **What a `REMOVED` change means.** On the snapshot-diff path (the mock,
 Yapily, Teller) the adapter reports a *mutable* record — one still

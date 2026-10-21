@@ -393,9 +393,9 @@ mod tests {
     // ── CommitmentConfig ─────────────────────────────────────────────
 
     #[test]
-    fn test_commitment_default_retention_21_days() {
+    fn test_commitment_default_retention_60_days() {
         let config = CommitmentConfig::default();
-        assert_eq!(config.retention_days, 21);
+        assert_eq!(config.retention_days, 60);
     }
 
     // ── PlaidConfig Debug ────────────────────────────────────────────
