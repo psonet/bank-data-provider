@@ -11,15 +11,17 @@
 //! - Only ES256 algorithm is accepted (no algorithm confusion attacks)
 //! - JWK keys fetched exclusively from Plaid API (no external key injection)
 //! - JWT timestamps validated with bounded clock skew
+//! - A verified token is acted on once within that window (replay dedupe,
+//!   per replica: each process remembers only the webhooks it handled)
 //! - Request body SHA-256 integrity check
 
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::Signature as P256Signature;
 use p256::ecdsa::VerifyingKey as P256VerifyingKey;
@@ -33,7 +35,7 @@ use volo_http::server::route::{post, Router};
 use volo_http::server::IntoResponse;
 use volo_http::utils::Extension;
 
-use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
+use bdp_core::consent::{ConsentErrorCode, ConsentRecord, ConsentRecordStatus};
 use bdp_core::ConsentStore;
 use bdp_integration::error::DomainError;
 
@@ -68,6 +70,9 @@ const JWK_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Longest `kid` accepted. Plaid issues UUIDs (36 characters).
 const MAX_KID_LEN: usize = 64;
+
+/// Upper bound on remembered tokens. Only Plaid-signed tokens get in.
+const MAX_SEEN_TOKENS: usize = 10_000;
 
 // ── Error type ─────────────────────────────────────────────────────────
 
@@ -229,6 +234,7 @@ fn verify_jwt(
 struct CachedKey {
     verifying_key: P256VerifyingKey,
     fetched_at: Instant,
+    expired_at: Option<i64>,
 }
 
 /// What the cache holds for a `kid`.
@@ -326,7 +332,7 @@ impl JwkKeyCache {
         if !is_well_formed_kid(kid) {
             return Err(WebhookError::InvalidJwt("malformed kid".into()));
         }
-        if let Lookup::Fresh(key) = self.lookup(kid).await {
+        if let Lookup::Fresh(key) = self.lookup(kid).await? {
             return Ok(key);
         }
 
@@ -337,7 +343,7 @@ impl JwkKeyCache {
 
     /// Fetch `kid` unless a request ahead of this one already settled it.
     async fn refresh(&self, kid: &str) -> Result<P256VerifyingKey, WebhookError> {
-        let stale = match self.lookup(kid).await {
+        let stale = match self.lookup(kid).await? {
             Lookup::Fresh(key) => return Ok(key),
             Lookup::Stale(key) => Some(key),
             Lookup::Absent => None,
@@ -369,6 +375,7 @@ impl JwkKeyCache {
                     CachedKey {
                         verifying_key,
                         fetched_at: Instant::now(),
+                        expired_at: response.key.expired_at,
                     },
                 );
                 Ok(verifying_key)
@@ -419,16 +426,20 @@ impl JwkKeyCache {
         Ok(())
     }
 
-    async fn lookup(&self, kid: &str) -> Lookup {
-        match self.cache.read().await.get(kid) {
+    /// What the cache holds for `kid`, refusing a cached key whose
+    /// `expired_at` has passed.
+    async fn lookup(&self, kid: &str) -> Result<Lookup, WebhookError> {
+        Ok(match self.cache.read().await.get(kid) {
             Some(cached) if cached.fetched_at.elapsed() < JWK_CACHE_TTL => {
+                check_not_expired(kid, cached.expired_at)?;
                 Lookup::Fresh(cached.verifying_key)
             }
             Some(cached) if cached.fetched_at.elapsed() < JWK_CACHE_TTL + JWK_STALE_GRACE => {
+                check_not_expired(kid, cached.expired_at)?;
                 Lookup::Stale(cached.verifying_key)
             }
             _ => Lookup::Absent,
-        }
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, FetchState> {
@@ -485,16 +496,7 @@ fn verifying_key_of(kid: &str, jwk: &WebhookJwk) -> Result<P256VerifyingKey, Web
         )));
     }
 
-    // Check if key is expired
-    if let Some(expired_at) = jwk.expired_at {
-        let now_unix = Utc::now().timestamp();
-        if expired_at <= now_unix {
-            return Err(WebhookError::JwkFetchFailed(format!(
-                "JWK key '{}' expired at {}",
-                kid, expired_at
-            )));
-        }
-    }
+    check_not_expired(kid, jwk.expired_at)?;
 
     // Parse JWK to P-256 public key
     let jwk_json = serde_json::json!({
@@ -509,12 +511,62 @@ fn verifying_key_of(kid: &str, jwk: &WebhookJwk) -> Result<P256VerifyingKey, Web
     Ok(P256VerifyingKey::from(public_key))
 }
 
+/// Reject a key whose Plaid-reported `expired_at` (Unix seconds) has passed.
+fn check_not_expired(kid: &str, expired_at: Option<i64>) -> Result<(), WebhookError> {
+    match expired_at {
+        Some(expired_at) if expired_at <= Utc::now().timestamp() => Err(
+            WebhookError::JwkFetchFailed(format!("JWK key '{kid}' expired at {expired_at}")),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Whether `kid` is a plausible Plaid key id: short and URL-safe.
 fn is_well_formed_kid(kid: &str) -> bool {
     (1..=MAX_KID_LEN).contains(&kid.len())
         && kid
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+// ── Replay protection ──────────────────────────────────────────────────
+
+/// SHA-256 digests of the signing inputs (`header.payload`) of recently
+/// handled webhooks, each with the last Unix second its token verifies.
+///
+/// Keyed on the signing input rather than the token: the signature segment
+/// has several valid encodings of one signature (raw or DER, and high-S).
+#[derive(Default)]
+struct SeenTokens(HashMap<[u8; 32], i64>);
+
+impl SeenTokens {
+    /// Reserve `key` until `valid_until`; `false` if it is still reserved
+    /// at `now`. At the cap, expired entries go first, then the oldest.
+    fn reserve(&mut self, key: [u8; 32], valid_until: i64, now: i64) -> bool {
+        if self.0.get(&key).is_some_and(|&until| now <= until) {
+            return false;
+        }
+        if self.0.len() >= MAX_SEEN_TOKENS {
+            self.0.retain(|_, until| now <= *until);
+        }
+        if self.0.len() >= MAX_SEEN_TOKENS {
+            if let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| *k)
+            {
+                self.0.remove(&oldest);
+            }
+        }
+        self.0.insert(key, valid_until);
+        true
+    }
+
+    /// Give up a reservation, so a redelivery of the same webhook is handled.
+    fn release(&mut self, key: &[u8; 32]) {
+        self.0.remove(key);
+    }
 }
 
 // ── Webhook payload types ──────────────────────────────────────────────
@@ -530,6 +582,9 @@ pub(crate) struct WebhookPayload {
     pub item_id: String,
     /// Error details, present for error-type webhooks.
     pub error: Option<WebhookPayloadError>,
+    /// When the Item's consent expires, sent with `ITEM/PENDING_EXPIRATION`.
+    #[serde(default)]
+    pub consent_expiration_time: Option<DateTime<Utc>>,
 }
 
 /// Error details included in error-type webhook payloads.
@@ -554,11 +609,18 @@ pub(crate) enum WebhookAction {
         new_status: ConsentRecordStatus,
         error_detail: Option<String>,
     },
+    /// The consent stays authorized; its expiry moved to `expires_at`.
+    ConsentExpiryUpdate {
+        item_id: String,
+        expires_at: DateTime<Utc>,
+    },
     /// The webhook was recognized but no action is needed.
     Ignored {
         webhook_type: String,
         webhook_code: String,
     },
+    /// The same verified token was already handled; nothing is done again.
+    Replayed,
 }
 
 // ── PlaidWebhookHandler ────────────────────────────────────────────────
@@ -575,6 +637,7 @@ pub(crate) enum WebhookAction {
 pub struct PlaidWebhookHandler<S> {
     key_cache: Arc<JwkKeyCache>,
     store: Arc<S>,
+    seen_tokens: std::sync::Mutex<SeenTokens>,
 }
 
 impl<S> PlaidWebhookHandler<S>
@@ -583,7 +646,11 @@ where
 {
     /// Create a new webhook handler.
     pub fn new(key_cache: Arc<JwkKeyCache>, store: Arc<S>) -> Self {
-        Self { key_cache, store }
+        Self {
+            key_cache,
+            store,
+            seen_tokens: std::sync::Mutex::default(),
+        }
     }
 
     /// Verify and process a webhook request.
@@ -605,9 +672,37 @@ where
         let verifying_key = self.key_cache.get_key(&header.kid).await?;
 
         // Verify JWT
-        let _claims = verify_jwt(verification_header, &verifying_key, raw_body)?;
+        let claims = verify_jwt(verification_header, &verifying_key, raw_body)?;
         debug!("Webhook JWT verified successfully");
 
+        let signing_input = verification_header
+            .rsplit_once('.')
+            .map_or(verification_header, |(input, _signature)| input);
+        let key: [u8; 32] = Sha256::digest(signing_input.as_bytes()).into();
+        let valid_until = claims.iat.saturating_add(MAX_CLOCK_SKEW_SECONDS);
+        if !self
+            .seen_tokens()
+            .reserve(key, valid_until, Utc::now().timestamp())
+        {
+            info!("Ignoring replayed Plaid webhook");
+            return Ok(WebhookAction::Replayed);
+        }
+
+        let handled = self.process(raw_body).await;
+        if handled.is_err() {
+            self.seen_tokens().release(&key);
+        }
+        handled
+    }
+
+    fn seen_tokens(&self) -> MutexGuard<'_, SeenTokens> {
+        self.seen_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Parse a verified payload and act on it.
+    async fn process(&self, raw_body: &[u8]) -> Result<WebhookAction, WebhookError> {
         // Parse payload
         let payload: WebhookPayload = serde_json::from_slice(raw_body)
             .map_err(|e| WebhookError::InvalidPayload(e.to_string()))?;
@@ -634,7 +729,12 @@ where
                 })
             }
             ("ITEM", "PENDING_EXPIRATION") => {
-                self.update_consent_status(&payload.item_id, ConsentRecordStatus::Expired, None)
+                let expires_at = payload.consent_expiration_time.ok_or_else(|| {
+                    WebhookError::InvalidPayload(
+                        "PENDING_EXPIRATION without consent_expiration_time".into(),
+                    )
+                })?;
+                self.record_pending_expiration(&payload.item_id, expires_at)
                     .await
             }
             ("ITEM", "USER_PERMISSION_REVOKED") => {
@@ -667,6 +767,67 @@ where
         }
     }
 
+    /// The consent an item belongs to, warning when there is none.
+    async fn consent_for_item(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<ConsentRecord<PlaidProviderData>>, WebhookError> {
+        let record = self.store.get_by_provider_ref(item_id).await?;
+        if record.is_none() {
+            warn!(
+                item_id = %item_id,
+                "Webhook received for unknown item_id, ignoring",
+            );
+        }
+        Ok(record)
+    }
+
+    /// Record the expiry Plaid announced ahead of time on an authorized
+    /// consent. The consent keeps syncing until then.
+    async fn record_pending_expiration(
+        &self,
+        item_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<WebhookAction, WebhookError> {
+        let Some(mut record) = self.consent_for_item(item_id).await? else {
+            return Ok(unknown_item());
+        };
+        if record.status() != ConsentRecordStatus::Authorized {
+            info!(
+                consent_id = %record.consent_id,
+                status = ?record.status(),
+                "Pending expiration for a consent that is not authorized, ignoring",
+            );
+            return Ok(WebhookAction::Ignored {
+                webhook_type: "ITEM".into(),
+                webhook_code: "PENDING_EXPIRATION".into(),
+            });
+        }
+
+        info!(
+            consent_id = %record.consent_id,
+            item_id = %item_id,
+            %expires_at,
+            "Recording consent expiry from webhook",
+        );
+        let read_at = record.updated_at;
+        record.reconcile_authorized(Utc::now(), expires_at);
+        if !self.store.update_if_unchanged(record, read_at).await? {
+            // A 5xx makes Plaid redeliver; the retry sees the current record.
+            return Err(DomainError::TemporarilyUnavailable {
+                message: format!(
+                    "consent for item {item_id} changed while the webhook was handled"
+                ),
+            }
+            .into());
+        }
+
+        Ok(WebhookAction::ConsentExpiryUpdate {
+            item_id: item_id.to_string(),
+            expires_at,
+        })
+    }
+
     /// Find the consent record for an item and update its status.
     ///
     /// If no consent is found for the given item_id, returns `Ignored`
@@ -678,17 +839,8 @@ where
         new_status: ConsentRecordStatus,
         error_detail: Option<String>,
     ) -> Result<WebhookAction, WebhookError> {
-        let maybe_record = self.store.get_by_provider_ref(item_id).await?;
-
-        let Some(mut record) = maybe_record else {
-            warn!(
-                item_id = %item_id,
-                "Webhook received for unknown item_id, ignoring",
-            );
-            return Ok(WebhookAction::Ignored {
-                webhook_type: "ITEM".into(),
-                webhook_code: "unknown_item".into(),
-            });
+        let Some(mut record) = self.consent_for_item(item_id).await? else {
+            return Ok(unknown_item());
         };
 
         info!(
@@ -734,6 +886,14 @@ where
             new_status,
             error_detail,
         })
+    }
+}
+
+/// What a webhook for an item with no consent here comes to.
+fn unknown_item() -> WebhookAction {
+    WebhookAction::Ignored {
+        webhook_type: "ITEM".into(),
+        webhook_code: "unknown_item".into(),
     }
 }
 
@@ -1244,6 +1404,163 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_jwk_cache_rejects_cached_key_once_expired() {
+        let sk = make_signing_key();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/webhook_verification_key/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(jwk_response_from_key(&sk, "ES256", None)),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        let cache = JwkKeyCache::new(Arc::new(PlaidClient::new_without_auth(&server.uri())));
+        cache.cache.write().await.insert(
+            "test-key-id".into(),
+            CachedKey {
+                verifying_key: make_verifying_key(&sk),
+                fetched_at: Instant::now(),
+                expired_at: Some(Utc::now().timestamp() - 1),
+            },
+        );
+
+        let err = cache.get_key("test-key-id").await.unwrap_err();
+        match err {
+            WebhookError::JwkFetchFailed(msg) => {
+                assert!(msg.contains("expired"), "Expected 'expired' in: {msg}");
+            }
+            other => panic!("Expected JwkFetchFailed, got: {other:?}"),
+        }
+    }
+
+    // ── Replay tests ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_handle_webhook_ignores_replayed_token() {
+        let sk = make_signing_key();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/webhook_verification_key/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(jwk_response_from_key(&sk, "ES256", None)),
+            )
+            .mount(&server)
+            .await;
+        let key_cache = Arc::new(JwkKeyCache::new(Arc::new(PlaidClient::new_without_auth(
+            &server.uri(),
+        ))));
+        let handler = PlaidWebhookHandler::new(key_cache, Arc::new(make_store()));
+
+        let body = br#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"item-1"}"#;
+        let jwt = make_test_jwt(&sk, body, 0);
+
+        let first = handler.handle_webhook(&jwt, body).await.unwrap();
+        assert!(
+            matches!(&first, WebhookAction::TriggerSync { item_id } if item_id == "item-1"),
+            "Expected TriggerSync, got: {first:?}"
+        );
+        let second = handler.handle_webhook(&jwt, body).await.unwrap();
+        assert!(
+            matches!(second, WebhookAction::Replayed),
+            "Expected Replayed, got: {second:?}"
+        );
+
+        let fresh = make_test_jwt(&sk, body, -10);
+        let third = handler.handle_webhook(&fresh, body).await.unwrap();
+        assert!(matches!(third, WebhookAction::TriggerSync { .. }));
+    }
+
+    #[test]
+    fn test_seen_tokens_refuse_a_live_key_and_accept_it_once_expired() {
+        let mut seen = SeenTokens::default();
+        assert!(seen.reserve([1; 32], 1_000, 700));
+        assert!(
+            !seen.reserve([1; 32], 1_000, 1_000),
+            "live through its last second"
+        );
+        assert!(
+            seen.reserve([1; 32], 1_300, 1_001),
+            "expired: the token no longer verifies"
+        );
+        seen.release(&[1; 32]);
+        assert!(
+            seen.reserve([1; 32], 1_300, 1_002),
+            "released: a redelivery is handled"
+        );
+    }
+
+    #[test]
+    fn test_seen_tokens_at_the_cap_evict_the_oldest() {
+        let mut seen = SeenTokens::default();
+        let key = |i: usize| {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
+            k
+        };
+        for i in 0..MAX_SEEN_TOKENS {
+            assert!(seen.reserve(key(i), 1_000 + i64::try_from(i).unwrap(), 0));
+        }
+        assert!(seen.reserve(key(MAX_SEEN_TOKENS), 50_000, 0));
+        assert_eq!(seen.0.len(), MAX_SEEN_TOKENS);
+        assert!(!seen.0.contains_key(&key(0)), "the oldest went");
+        assert!(seen.0.contains_key(&key(1)));
+    }
+
+    /// Webhook handler over a JWK served for `sk`, with an empty store.
+    async fn handler_trusting(sk: &P256SigningKey) -> (MockServer, PlaidWebhookHandler<TestStore>) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/webhook_verification_key/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(jwk_response_from_key(sk, "ES256", None)),
+            )
+            .mount(&server)
+            .await;
+        let key_cache = Arc::new(JwkKeyCache::new(Arc::new(PlaidClient::new_without_auth(
+            &server.uri(),
+        ))));
+        (
+            server,
+            PlaidWebhookHandler::new(key_cache, Arc::new(make_store())),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_handle_webhook_treats_a_re_encoded_signature_as_a_replay() {
+        let sk = make_signing_key();
+        let (_server, handler) = handler_trusting(&sk).await;
+        let body = br#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"item-1"}"#;
+        let raw = make_test_jwt(&sk, body, 0);
+        let (signing_input, signature) = raw.rsplit_once('.').unwrap();
+        let der = P256Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).unwrap())
+            .unwrap()
+            .to_der();
+        let re_encoded = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(der.as_bytes()));
+        assert_ne!(re_encoded, raw);
+
+        assert!(matches!(
+            handler.handle_webhook(&raw, body).await.unwrap(),
+            WebhookAction::TriggerSync { .. }
+        ));
+        let again = handler.handle_webhook(&re_encoded, body).await.unwrap();
+        assert!(matches!(again, WebhookAction::Replayed), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn test_handle_webhook_a_failed_webhook_is_handled_again_when_redelivered() {
+        let sk = make_signing_key();
+        let (_server, handler) = handler_trusting(&sk).await;
+        let body = br#"{"webhook_type":"ITEM"}"#;
+        let jwt = make_test_jwt(&sk, body, 0);
+
+        for _ in 0..2 {
+            let err = handler.handle_webhook(&jwt, body).await.unwrap_err();
+            assert!(matches!(err, WebhookError::InvalidPayload(_)), "{err:?}");
+        }
+    }
+
     /// Mount Plaid's answer for an unknown `kid`, expecting `calls` requests.
     async fn mount_unknown_kid(server: &MockServer, calls: u64) {
         Mock::given(method("POST"))
@@ -1561,6 +1878,7 @@ mod tests {
             webhook_code: "SYNC_UPDATES_AVAILABLE".into(),
             item_id: "item-123".into(),
             error: None,
+            consent_expiration_time: None,
         };
 
         let action = handler.dispatch_webhook(&payload).await.unwrap();
@@ -1582,6 +1900,7 @@ mod tests {
             webhook_code: "DEFAULT_UPDATE".into(),
             item_id: "item-456".into(),
             error: None,
+            consent_expiration_time: None,
         };
 
         let action = handler.dispatch_webhook(&payload).await.unwrap();
@@ -1594,37 +1913,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_dispatch_pending_expiration_updates_consent() {
+    async fn test_dispatch_pending_expiration_keeps_consent_authorized() {
         let store = Arc::new(make_store());
         let record = make_consent_record("consent-exp", "item-exp");
+        let authorized_at = record.authorized_at();
         save_with_ref(&*store, record).await;
 
         let handler = make_handler_for_dispatch(store.clone()).await;
 
+        let expires_at: DateTime<Utc> = "2026-11-01T12:00:00Z".parse().unwrap();
         let payload = WebhookPayload {
             webhook_type: "ITEM".into(),
             webhook_code: "PENDING_EXPIRATION".into(),
             item_id: "item-exp".into(),
             error: None,
+            consent_expiration_time: Some(expires_at),
         };
 
         let action = handler.dispatch_webhook(&payload).await.unwrap();
         match action {
-            WebhookAction::ConsentStatusUpdate {
+            WebhookAction::ConsentExpiryUpdate {
                 item_id,
-                new_status,
-                ..
+                expires_at: recorded,
             } => {
                 assert_eq!(item_id, "item-exp");
-                assert_eq!(new_status, ConsentRecordStatus::Expired);
+                assert_eq!(recorded, expires_at);
             }
-            other => panic!("Expected ConsentStatusUpdate, got: {other:?}"),
+            other => panic!("Expected ConsentExpiryUpdate, got: {other:?}"),
         }
 
-        // Verify the store was updated
         let updated: ConsentRecord<PlaidProviderData> =
             store.get_by_id("consent-exp").await.unwrap().unwrap();
-        assert_eq!(updated.status(), ConsentRecordStatus::Expired);
+        assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
+        match updated.state {
+            ConsentRecordState::Authorized(state) => {
+                assert_eq!(state.expires_at, expires_at);
+                assert_eq!(Some(state.authorized_at), authorized_at);
+            }
+            other => panic!("Expected Authorized, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_pending_expiration_payload_parses_consent_expiration_time() {
+        let payload: WebhookPayload = serde_json::from_str(
+            r#"{
+                "webhook_type": "ITEM",
+                "webhook_code": "PENDING_EXPIRATION",
+                "item_id": "item-exp",
+                "consent_expiration_time": "2026-11-01T12:00:00Z",
+                "environment": "sandbox"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            payload.consent_expiration_time,
+            Some("2026-11-01T12:00:00Z".parse().unwrap())
+        );
     }
 
     #[tokio::test]
@@ -1640,6 +1985,7 @@ mod tests {
             webhook_code: "USER_PERMISSION_REVOKED".into(),
             item_id: "item-rev".into(),
             error: None,
+            consent_expiration_time: None,
         };
 
         let action = handler.dispatch_webhook(&payload).await.unwrap();
@@ -1677,6 +2023,7 @@ mod tests {
                 error_code: "ITEM_LOCKED".into(),
                 error_message: "The account is locked".into(),
             }),
+            consent_expiration_time: None,
         };
 
         let action = handler.dispatch_webhook(&payload).await.unwrap();
@@ -1719,6 +2066,7 @@ mod tests {
                 error_code: "ITEM_LOGIN_REQUIRED".into(),
                 error_message: "the login details of this item have changed".into(),
             }),
+            consent_expiration_time: None,
         };
 
         let action = handler.dispatch_webhook(&payload).await.unwrap();
@@ -1880,6 +2228,7 @@ mod tests {
             webhook_code: "PRODUCT_READY".into(),
             item_id: "item-xyz".into(),
             error: None,
+            consent_expiration_time: None,
         };
 
         let action = handler.dispatch_webhook(&payload).await.unwrap();
@@ -1906,6 +2255,7 @@ mod tests {
             webhook_code: "PENDING_EXPIRATION".into(),
             item_id: "item-unknown".into(),
             error: None,
+            consent_expiration_time: Some(Utc::now() + chrono::Duration::days(7)),
         };
 
         let action = handler.dispatch_webhook(&payload).await.unwrap();

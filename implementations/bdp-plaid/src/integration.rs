@@ -348,8 +348,13 @@ impl ConsentIntegration for PlaidIntegration {
                 .map_err(plaid_to_domain)?;
 
             match response.item.error {
+                // An Item can still read clean past the expiry Plaid announced;
+                // the consent ends at that time all the same.
                 None => Ok(ConsentRefreshResult {
-                    status: ConsentRecordStatus::Authorized,
+                    status: match response.item.consent_expiration_time {
+                        Some(expiry) if expiry <= Utc::now() => ConsentRecordStatus::Expired,
+                        _ => ConsentRecordStatus::Authorized,
+                    },
                     provider_data,
                     error_detail: None,
                     error_code: None,
@@ -3549,6 +3554,35 @@ mod tests {
             .expect("RFC3339 timestamp literal is valid")
             .to_utc();
         assert_eq!(result.expires_at, Some(expected));
+    }
+
+    /// A clean item past its consent expiry → `Expired`.
+    #[tokio::test]
+    async fn test_refresh_consent_status_past_its_expiry_is_expired() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(item_get_response_body(
+                    "item-1",
+                    Some("2020-06-01T00:00:00Z"),
+                    None,
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let result = integration
+            .refresh_consent_status(&p3_provider_data())
+            .await
+            .expect("refresh must succeed");
+
+        assert_eq!(result.status, ConsentRecordStatus::Expired);
     }
 
     /// An item-level `ITEM_LOGIN_REQUIRED` error → `ReauthorizationRequired`.
