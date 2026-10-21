@@ -185,21 +185,26 @@ pub struct SnpConfig {
     #[serde(default)]
     pub allow_genesis: bool,
 
-    /// Minimum TCB security versions a peer must report (`bootloader`,
-    /// `tee`, `snp`, `microcode`). Empty means no floor is applied to
-    /// peers.
+    /// Minimum TCB security versions a peer must report (`fmc`,
+    /// `bootloader`, `tee`, `snp`, `microcode`). Required when `peers` or
+    /// `peer_listen_address` is set, with at least one floor above 0.
     #[serde(default)]
     pub peer_tcb_floors: std::collections::BTreeMap<String, u32>,
 
+    /// Chip ids (hex, 64 bytes) a peer must not run on (RFC-0016), matched
+    /// against the `hwID` of the peer's VCEK.
+    #[serde(default)]
+    pub peer_revoked_chip_ids: Vec<String>,
+
     /// AMD certificate revocation list(s), PEM or DER, consulted for a
-    /// joiner's or member's chain (RFC-0016). Absent: peers' chains are not
-    /// checked for revocation.
+    /// joiner's or member's chain (RFC-0016). Required when `peers` or
+    /// `peer_listen_address` is set.
     ///
     /// The peer policy is the production one, so a list past its
     /// `nextUpdate` refuses **every** joiner (`RevocationListStale`):
-    /// refresh it on AMD's cadence or leave the setting unset. The file is
-    /// read once, at boot ([`SnpConfig::peer_crls`]), so a refreshed file
-    /// takes effect at the next restart.
+    /// refresh it on AMD's cadence. The file is read once, at boot
+    /// ([`SnpConfig::peer_crls`]), so a refreshed file takes effect at the
+    /// next restart.
     #[serde(default)]
     pub amd_crl_file: Option<String>,
 
@@ -221,6 +226,7 @@ impl Default for SnpConfig {
             join_rounds: default_join_rounds(),
             allow_genesis: false,
             peer_tcb_floors: std::collections::BTreeMap::new(),
+            peer_revoked_chip_ids: Vec::new(),
             amd_crl_file: None,
             kds: kds::KdsConfig::default(),
         }
@@ -281,6 +287,23 @@ impl SnpConfig {
                 )));
             }
         }
+        if !self.peer_tcb_floors.is_empty() && self.peer_tcb_floors.values().all(|v| *v == 0) {
+            return Err(SnpError::Config(
+                "peer_tcb_floors must set at least one floor above 0".into(),
+            ));
+        }
+        if !self.peers.is_empty() || self.peer_listen_address.is_some() {
+            if self.peer_tcb_floors.is_empty() {
+                return Err(SnpError::Config(
+                    "peer_tcb_floors is required when peers or peer_listen_address is set".into(),
+                ));
+            }
+            if self.amd_crl_file.is_none() {
+                return Err(SnpError::Config(
+                    "amd_crl_file is required when peers or peer_listen_address is set".into(),
+                ));
+            }
+        }
         self.kds.validate()?;
         Ok(ClusterConfig {
             peers: self.peers.clone(),
@@ -290,29 +313,22 @@ impl SnpConfig {
             join_rounds: self.join_rounds,
             allow_genesis: self.allow_genesis,
             peer_tcb_floors: self.peer_tcb_floors.clone(),
+            peer_revoked_chip_ids: self.peer_revoked_chip_id_bytes()?,
             crls: self.peer_crls()?,
         })
+    }
+
+    /// `peer_revoked_chip_ids` decoded from hex: 64-byte chip ids only, since
+    /// a truncated value would never match.
+    pub fn peer_revoked_chip_id_bytes(&self) -> Result<Vec<Vec<u8>>, SnpError> {
+        decode_fixed_hex("peer revoked chip id", &self.peer_revoked_chip_ids, 64)
     }
 
     /// `peer_measurements` decoded from hex: 48-byte SEV-SNP launch
     /// measurements, nothing else (a truncated value would silently never
     /// match and be baked into the manifest).
     pub fn peer_measurement_bytes(&self) -> Result<Vec<Vec<u8>>, SnpError> {
-        self.peer_measurements
-            .iter()
-            .map(|m| {
-                let bytes = hex_decode(m).ok_or_else(|| {
-                    SnpError::Config(format!("peer measurement '{m}' is not hex"))
-                })?;
-                if bytes.len() != 48 {
-                    return Err(SnpError::Config(format!(
-                        "peer measurement '{m}' is {} bytes, a SEV-SNP measurement is 48",
-                        bytes.len()
-                    )));
-                }
-                Ok(bytes)
-            })
-            .collect()
+        decode_fixed_hex("peer measurement", &self.peer_measurements, 48)
     }
 
     /// `tee.snp.kds`, with `cache_dir` defaulted to the directory that holds
@@ -755,6 +771,21 @@ impl EnclaveOperations for SnpEnclave {
     }
 }
 
+/// Operator-supplied hex `values` of exactly `len` bytes each; `what` names
+/// the setting in the error.
+fn decode_fixed_hex(what: &str, values: &[String], len: usize) -> Result<Vec<Vec<u8>>, SnpError> {
+    values
+        .iter()
+        .map(|value| {
+            hex_decode(value)
+                .filter(|bytes| bytes.len() == len)
+                .ok_or_else(|| {
+                    SnpError::Config(format!("{what} '{value}' is not {len} bytes of hex"))
+                })
+        })
+        .collect()
+}
+
 /// An operator-supplied hex string (`0x` prefix and surrounding whitespace
 /// tolerated); `None` for odd length, non-hex or non-ASCII input.
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
@@ -1061,6 +1092,64 @@ mod tests {
             bad.peer_measurement_bytes(),
             Err(SnpError::Config(_))
         ));
+    }
+
+    #[test]
+    fn test_a_clustered_config_requires_peer_floors_and_a_crl() {
+        let dir = std::env::temp_dir().join(format!("bdp-snp-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crl = dir.join("amd.crl");
+        std::fs::write(&crl, bdp_sync_validator::test_pki::TestPki::get().crl(&[])).unwrap();
+
+        let listener = SnpConfig {
+            peer_listen_address: Some("[::]:8443".into()),
+            ..SnpConfig::default()
+        };
+        let joiner = SnpConfig {
+            peers: vec!["bdp-a:8443".into()],
+            ..SnpConfig::default()
+        };
+        for clustered in [listener, joiner] {
+            assert_eq!(
+                clustered.validate().unwrap_err().to_string(),
+                "tee.snp: peer_tcb_floors is required when peers or peer_listen_address is set"
+            );
+            let with_floors = SnpConfig {
+                peer_tcb_floors: [(TCB_SNP.to_string(), 22)].into(),
+                ..clustered
+            };
+            assert_eq!(
+                with_floors.validate().unwrap_err().to_string(),
+                "tee.snp: amd_crl_file is required when peers or peer_listen_address is set"
+            );
+            let complete = SnpConfig {
+                amd_crl_file: Some(crl.to_string_lossy().into_owned()),
+                peer_revoked_chip_ids: vec!["c1".repeat(64)],
+                ..with_floors
+            };
+            let cluster = complete.cluster().unwrap();
+            assert_eq!(cluster.peer_revoked_chip_ids, vec![vec![0xC1; 64]]);
+            assert_eq!(cluster.crls.len(), 1);
+        }
+
+        let all_zero = SnpConfig {
+            peer_tcb_floors: [(TCB_SNP.to_string(), 0), (TCB_MICROCODE.to_string(), 0)].into(),
+            ..SnpConfig::default()
+        };
+        assert_eq!(
+            all_zero.validate().unwrap_err().to_string(),
+            "tee.snp: peer_tcb_floors must set at least one floor above 0"
+        );
+
+        let short_chip_id = SnpConfig {
+            peer_revoked_chip_ids: vec!["c1c1".into()],
+            ..SnpConfig::default()
+        };
+        assert_eq!(
+            short_chip_id.validate().unwrap_err().to_string(),
+            "tee.snp: peer revoked chip id 'c1c1' is not 64 bytes of hex"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

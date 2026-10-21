@@ -138,10 +138,9 @@ never accepts one.
   policy runs — the CLI, RA-TLS peers, any library consumer. Empty means
   any key, the development setting. The chain of a SNP report still has to
   reach AMD's roots; instances verifying each other over RA-TLS check
-  revocation whenever `tee.snp.amd_crl_file` is set, and since the peer
-  policy is the production one the check is then required — a list past
-  its `nextUpdate` refuses every joiner. With no `amd_crl_file` the peer
-  path carries no list and does not check.
+  revocation against `tee.snp.amd_crl_file`, which a configuration with
+  peers or a listener must set, and since the peer policy is the
+  production one a list past its `nextUpdate` refuses every joiner.
 - **A production policy refuses to run empty.** `AttestationPolicy::
   production` rejects with `NoAcceptedMeasurements` / `NoTcbFloors` when
   its lists are empty, and `SourcePolicy::production` with `NoAcceptedSrs`

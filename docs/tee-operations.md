@@ -169,6 +169,8 @@ tee {
     peer_listen_address   = "[::]:8443"                     # serve the key to joiners
     peers                 = ["bdp-a:8443", "bdp-b:8443"]    # ask these when the cache misses
     peer_measurements     = ["8c1e…"]                       # who may join (own always allowed)
+    peer_tcb_floors       { snp = 21, microcode = 209 }     # required with peers or a listener
+    amd_crl_file          = "/etc/bdp/amd-milan.crl"        # required with peers or a listener
   }
 }
 ```
@@ -186,8 +188,10 @@ What happens at boot (RFC-0009 boot order: cache → peers → genesis):
    member in turn for the deployment's key, over `join_rounds` rounds
    with backoff (peers are often still booting during a rolling restart).
    Both sides must prove a measurement in the allow-list and the **same
-   runtime manifest**; with `peer_tcb_floors` and `amd_crl_file` set,
-   also the floors and a chain not on the revocation list. If no peer
+   runtime manifest**, the floors in `peer_tcb_floors`, a chain not on
+   the revocation list in `amd_crl_file` and a chip not in
+   `peer_revoked_chip_ids`. The first two are required whenever `peers` or
+   `peer_listen_address` is set; boot refuses the section without them. If no peer
    answers, the boot **fails**: a new identity here would fork the
    deployment and could not read a single existing consent (the store key
    derives from the seed). Set `allow_genesis = true` for the one boot
@@ -2617,11 +2621,14 @@ tee {
     join_rounds           = 6                              # rounds over the peer list, with backoff
     allow_genesis         = false                          # peers configured but none answered: refuse (default)
                                                            # or start a NEW deployment identity (true, one boot)
-    peer_tcb_floors       { snp = 21, microcode = 209 }    # optional: floors a peer must report
-    amd_crl_file          = "/etc/bdp/amd-milan.crl"       # optional: revocation checked for peers' chains.
+    peer_tcb_floors       { snp = 21, microcode = 209 }    # floors a peer must report; required with
+                                                           # peers or peer_listen_address
+    peer_revoked_chip_ids = []                             # chip ids (hex, 64 bytes) no peer may run on
+    amd_crl_file          = "/etc/bdp/amd-milan.crl"       # revocation checked for peers' chains; required
+                                                           # with peers or peer_listen_address.
                                                            # The peer policy is the production one, so a list
                                                            # past its nextUpdate refuses EVERY joiner: refresh
-                                                           # it on AMD's cadence or leave it unset.
+                                                           # it on AMD's cadence.
                                                            # A file that is not a CRL fails at startup.
     kds {                                                  # RFC-0013: when the host provisions no certificate table
       enabled      = true                                  # fetch VCEK → ASK → ARK from AMD's KDS; verified to

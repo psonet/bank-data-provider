@@ -170,8 +170,9 @@ tee {
   proves a measurement in the allow-list and the same manifest; the
   manifest holds no secret. Anyone who can launch the approved image with
   the same configuration on SEV-SNP hardware and reach
-  `peer_listen_address` obtains `enclave_sk`. Peers can now be held to
-  TCB floors (`peer_tcb_floors`) and a revocation list (`amd_crl_file`);
+  `peer_listen_address` obtains `enclave_sk`. Peers are held to TCB
+  floors (`peer_tcb_floors`) and a revocation list (`amd_crl_file`), both
+  required, and to the chip ids in `peer_revoked_chip_ids`;
   binding admission to the operator's ID block (`ID_KEY_DIGEST` /
   `AUTHOR_KEY_DIGEST` in the report) or a provisioned join secret remains
   open until the anchored policy of design §9.2 exists.
