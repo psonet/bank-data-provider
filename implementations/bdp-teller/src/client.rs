@@ -14,7 +14,9 @@
 
 use std::time::Duration;
 
-use bdp_sync_adapter::http::{pin_upstream, with_retry, Attempt, RetryPolicy};
+use bdp_sync_adapter::http::{
+    pin_upstream, upstream_client_builder, with_retry, Attempt, RetryPolicy,
+};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -24,6 +26,8 @@ pub const DEFAULT_BASE_URL: &str = "https://api.teller.io";
 
 /// Escaped in an account id path segment: everything but `-`, `_` and `~`.
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'~');
+/// Request timeout for Teller calls, which wait on the bank for transaction pages.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Exponential backoff for HTTP 429 responses.
 const RETRY_POLICY: RetryPolicy = RetryPolicy {
@@ -204,7 +208,7 @@ impl TellerClient {
         client_cert_pem: Option<&[u8]>,
         upstream_ca_pem: Option<&[u8]>,
     ) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder().use_rustls_tls();
+        let mut builder = upstream_client_builder(REQUEST_TIMEOUT).use_rustls_tls();
         if let Some(pem) = upstream_ca_pem {
             builder = pin_upstream(builder, pem)
                 .map_err(|e| anyhow::anyhow!("invalid Teller upstream CA bundle: {e}"))?;
@@ -227,7 +231,9 @@ impl TellerClient {
     /// Test/sandbox constructor without a client certificate.
     pub fn new_without_cert(base_url: &str) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: upstream_client_builder(REQUEST_TIMEOUT)
+                .build()
+                .expect("failed to build HTTP client"),
             base_url: base_url.trim_end_matches('/').to_string(),
         }
     }
@@ -444,6 +450,39 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed_with_the_access_token() {
+        let server = MockServer::start().await;
+        let elsewhere = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/accounts", elsewhere.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+
+        let client = TellerClient::new(&server.uri(), None).expect("client");
+        let err = client.list_accounts("test-token").await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TellerError::Api {
+                    http_status: 302,
+                    ..
+                }
+            ),
+            "{err}"
+        );
     }
 
     #[tokio::test]

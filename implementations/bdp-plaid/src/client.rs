@@ -11,13 +11,18 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use bdp_sync_adapter::http::{pin_upstream, with_retry, Attempt, RetryPolicy};
+use bdp_sync_adapter::http::{
+    pin_upstream, upstream_client_builder, with_retry, Attempt, RetryPolicy,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use tracing::debug;
 
 const PLAID_VERSION: &str = "2020-09-14";
+
+/// Request timeout for Plaid calls; a first `/transactions/sync` page waits on the bank.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Exponential backoff for HTTP 429 rate limiting.
 const RETRY_POLICY: RetryPolicy = RetryPolicy {
@@ -508,7 +513,7 @@ impl PlaidClient {
             reqwest::header::HeaderValue::from_static(PLAID_VERSION),
         );
 
-        let mut builder = reqwest::Client::builder().default_headers(default_headers);
+        let mut builder = upstream_client_builder(REQUEST_TIMEOUT).default_headers(default_headers);
         if let Some(pem) = upstream_ca_pem {
             builder = pin_upstream(builder, pem)?;
         }
@@ -2202,6 +2207,33 @@ mod tests {
             .await;
 
         client.item_remove("access-token").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_redirect_is_not_followed_with_credentials() {
+        let server = MockServer::start().await;
+        let elsewhere = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{}/item/remove", elsewhere.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "request_id": "r" })))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+
+        let client = PlaidClient::new(&server.uri(), "client-id", "plaid-secret");
+        let err = client.item_remove("access-token").await.unwrap_err();
+        assert!(
+            matches!(&err, PlaidError::Deserialization(msg) if msg.contains("307")),
+            "Expected the redirect itself as the response, got: {err:?}"
+        );
     }
 
     #[tokio::test]

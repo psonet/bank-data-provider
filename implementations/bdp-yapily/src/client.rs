@@ -5,9 +5,11 @@
 //! swissknife-banking-sdk (`YapilyClient::new`, `TransactionOptions`,
 //! `TransactionList`).
 
+use std::time::Duration;
+
 use base64::Engine;
 use bdp_misc::category;
-use bdp_sync_adapter::http::pin_upstream;
+use bdp_sync_adapter::http::{pin_upstream, upstream_client_builder};
 use chrono::{DateTime, Utc};
 use sha2::Digest;
 
@@ -24,6 +26,9 @@ use api_client::types;
 
 const DEFAULT_BASE_URL: &str = "https://api.yapily.com";
 const DEFAULT_PAGE_LIMIT: i32 = 100;
+
+/// Request timeout for Yapily calls, which wait on the bank for account and transaction pages.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 // ── Yapily client error type ─────────────────────────────────────────────────
 
@@ -434,7 +439,7 @@ impl YapilyClient {
                 .expect("invalid credentials for HTTP header"),
         );
 
-        let mut builder = reqwest::Client::builder().default_headers(default_headers);
+        let mut builder = upstream_client_builder(REQUEST_TIMEOUT).default_headers(default_headers);
         if let Some(pem) = upstream_ca_pem {
             builder = pin_upstream(builder, pem)?;
         }
@@ -1440,5 +1445,41 @@ mod tests {
             .unwrap();
 
         assert_eq!(consent.status, Some(types::AuthorisationStatus::Authorized));
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed_with_the_credentials() {
+        let server = MockServer::start().await;
+        let elsewhere = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/elsewhere", elsewhere.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+
+        let client = YapilyClient::new_pinned(&server.uri(), "key", "secret", None).unwrap();
+        let err = client
+            .get_hosted_consent_request("req-1")
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                YapilyError::Api {
+                    http_status: Some(302),
+                    ..
+                }
+            ),
+            "{err}"
+        );
     }
 }
