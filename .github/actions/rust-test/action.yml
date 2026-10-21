@@ -45,14 +45,14 @@ runs:
       with:
         token: ${{ inputs.token }}
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: host-test
         save-if: ${{ inputs.save-cache }}
 
     # The Rust build generates gRPC bindings from contracts on the Buf Schema
     # Registry: build scripts run `buf export`, so buf must be on PATH.
-    - uses: bufbuild/buf-action@v1
+    - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
       with:
         setup_only: true
 
@@ -61,7 +61,7 @@ runs:
     # .config/nextest.toml, retries, and a JUnit report the flaky reporter
     # reads back. `--no-fail-fast` is no longer passed per-step — the ci
     # profile sets `fail-fast = false` once.
-    - uses: taiki-e/install-action@v2
+    - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
       with:
         tool: cargo-nextest
 

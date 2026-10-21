@@ -42,8 +42,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           ref: ${{ env.RELEASE_TAG }}
 
       - name: Build server binaries
@@ -53,7 +54,7 @@ jobs:
           save-cache: "false"
 
       - name: Upload binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bins
           path: dist/
@@ -98,8 +99,9 @@ jobs:
             tag_suffix: cli
             dockerfile: Dockerfile.cli
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           ref: ${{ env.RELEASE_TAG }}
 
       - name: Resolve version from tag
@@ -137,15 +139,16 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           ref: ${{ env.RELEASE_TAG }}
 
       - name: Install Rust (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: build-cli
           save-if: "false"
@@ -172,7 +175,7 @@ jobs:
           sha256sum $(jq -r '[.ovmf.path, .kernel.path, .initrd.path][]' "$profile")
 
       # Build scripts export the gRPC contracts from the Buf Schema Registry.
-      - uses: bufbuild/buf-action@v1
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
           setup_only: true
 
@@ -181,7 +184,7 @@ jobs:
           token: ${{ secrets.PSONET_REPO_TOKEN }}
 
       - name: Download release binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bins
           path: dist
@@ -209,7 +212,7 @@ jobs:
           cat "attestation-registry-${version}.json"
 
       - name: Upload the unsigned registry fragment
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: attestation-registry-unsigned
           path: attestation-registry-*.json
@@ -218,7 +221,7 @@ jobs:
       # The signing and publishing jobs run the same CLI this commit builds,
       # so neither of them needs a toolchain or the repository.
       - name: Upload the CLI
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-cli
           path: target/release/cli
@@ -243,13 +246,13 @@ jobs:
       contents: read
     steps:
       - name: Download the CLI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-cli
           path: bin
 
       - name: Download the unsigned registry fragment
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: attestation-registry-unsigned
           path: .
@@ -284,7 +287,7 @@ jobs:
           bin/cli release verify --registry "attestation-registry-${version}.json" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
 
       - name: Upload the signed registry fragment
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: attestation-registry
           path: attestation-registry-*.json
@@ -302,13 +305,13 @@ jobs:
       contents: write
     steps:
       - name: Download registry fragment
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: attestation-registry
           path: registry
 
       - name: Download the CLI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-cli
           path: bin
@@ -367,7 +370,7 @@ jobs:
           cat body.md
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           body_path: body.md
@@ -386,12 +389,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
-      - uses: bufbuild/buf-action@v1
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
           setup_only: true
           token: ${{ secrets.BUF_TOKEN }}

@@ -33,9 +33,6 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
-  # The coverage job rewrites one sticky comment on the PR.
-  pull-requests: write
 
 env:
   REGISTRY: ghcr.io
@@ -50,10 +47,11 @@ jobs:
     name: proto
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: bufbuild/buf-action@v1
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
           setup_only: true
       - name: buf format
@@ -73,7 +71,9 @@ jobs:
     name: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/rust-check
         with:
           token: ${{ secrets.PSONET_REPO_TOKEN }}
@@ -90,7 +90,9 @@ jobs:
       matrix:
         partition: [1, 2]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/rust-test
         with:
           token: ${{ secrets.PSONET_REPO_TOKEN }}
@@ -103,8 +105,10 @@ jobs:
     name: typos
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: crate-ci/typos@v1.50.2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: crate-ci/typos@512fc24f32f44ab01972217aaaf3dc86ec234d53 # v1.50.2
         with:
           config: ./typos.toml
 
@@ -123,13 +127,15 @@ jobs:
     name: supply chain
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       # cargo metadata resolves build-dependencies, and the build scripts
       # here shell out to buf.
-      - uses: bufbuild/buf-action@v1
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
           setup_only: true
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-deny,cargo-audit
       - uses: ./.github/actions/configure-private-git
@@ -179,7 +185,9 @@ jobs:
     name: coverage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
@@ -190,13 +198,13 @@ jobs:
       - uses: ./.github/actions/configure-private-git
         with:
           token: ${{ secrets.PSONET_REPO_TOKEN }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: host-coverage
-      - uses: bufbuild/buf-action@v1
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
           setup_only: true
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-llvm-cov,cargo-nextest
 
@@ -212,16 +220,7 @@ jobs:
           python3 .github/scripts/coverage_report.py coverage.json > coverage.md
           cat coverage.md >> "$GITHUB_STEP_SUMMARY"
 
-      # One comment that gets rewritten on each push rather than a new one per
-      # run; `header` is what makes it sticky.
-      - name: Coverage PR comment
-        if: github.event_name == 'pull_request'
-        uses: marocchino/sticky-pull-request-comment@v2
-        with:
-          header: coverage
-          path: coverage.md
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: coverage-lcov
           path: |
@@ -230,11 +229,36 @@ jobs:
             coverage.md
           retention-days: 14
 
+  # Posts the report the coverage job rendered, so the job that runs the PR's
+  # code never holds a token that can write to the PR.
+  coverage-comment:
+    name: coverage comment
+    runs-on: ubuntu-latest
+    needs: coverage
+    if: github.event_name == 'pull_request'
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: coverage-lcov
+          path: coverage
+
+      # One comment that gets rewritten on each push rather than a new one per
+      # run; `header` is what makes it sticky.
+      - name: Coverage PR comment
+        uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
+        with:
+          header: coverage
+          path: coverage/coverage.md
+
   build:
     name: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Build server binaries
         uses: ./.github/actions/build-binaries
@@ -242,7 +266,7 @@ jobs:
           token: ${{ secrets.PSONET_REPO_TOKEN }}
 
       - name: Upload binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bins
           path: dist/
@@ -256,6 +280,9 @@ jobs:
     # and GHCR login/push would fail. Same-repo PRs (incl. Dependabot on this
     # repo) have write access and proceed normally.
     if: github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -278,7 +305,9 @@ jobs:
             tag_suffix: cli
             dockerfile: Dockerfile.cli
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Compute image tag prefix
         id: tags
@@ -310,7 +339,7 @@ jobs:
     name: ci
     runs-on: ubuntu-latest
     if: always()
-    needs: [proto, lint, test, build, images, typos, supply-chain, coverage]
+    needs: [proto, lint, test, build, images, typos, supply-chain, coverage, coverage-comment]
     steps:
       - name: Check dependency results
         env:

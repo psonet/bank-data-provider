@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Bumps the commit pins of every action and the version comment beside
+  # them; the composite actions pin actions too, which `/` alone misses.
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: weekly
+  # Bumps the digest pins of the Dockerfiles' base images.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
