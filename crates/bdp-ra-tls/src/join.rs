@@ -16,8 +16,9 @@
 //!
 //! The seed travels only inside the TLS session; the server never logs it.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -107,6 +108,8 @@ pub struct KeyDistributionServer {
     verifier: Arc<RaTlsVerifier>,
     /// The 32-byte enclave seed this member hands out.
     seed: [u8; 32],
+    max_joins_per_source: usize,
+    handshake_timeout: Duration,
 }
 
 impl std::fmt::Debug for KeyDistributionServer {
@@ -136,7 +139,21 @@ impl KeyDistributionServer {
             acceptor,
             verifier,
             seed,
+            max_joins_per_source: DEFAULT_MAX_JOINS_PER_SOURCE,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         })
+    }
+
+    /// Allow each source address `max_joins_per_source` concurrent
+    /// connections, each `handshake_timeout` to finish its TLS handshake.
+    pub fn with_join_limits(
+        mut self,
+        max_joins_per_source: usize,
+        handshake_timeout: Duration,
+    ) -> Self {
+        self.max_joins_per_source = max_joins_per_source;
+        self.handshake_timeout = handshake_timeout;
+        self
     }
 
     /// The bound address (useful when binding port 0).
@@ -146,12 +163,18 @@ impl KeyDistributionServer {
 
     /// Serve joiners until the task is dropped.
     ///
-    /// Each connection gets one bounded slot and a deadline covering the
-    /// handshake and the exchange: an unauthenticated client cannot hold a
-    /// task forever or flood the listener with handshakes (each of which
+    /// Each connection gets one bounded slot, with a few per source address,
+    /// a short deadline for the handshake and a longer one covering the
+    /// exchange: an unauthenticated client cannot hold the slots other
+    /// joiners need or flood the listener with handshakes (each of which
     /// costs a full chain verification).
     pub async fn run(self) {
         let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_JOINS));
+        let sources = Arc::new(SourceSlots {
+            held: Mutex::default(),
+            limit: self.max_joins_per_source,
+        });
+        let handshake_timeout = self.handshake_timeout;
         loop {
             let (tcp, from) = match self.listener.accept().await {
                 Ok(c) => c,
@@ -167,15 +190,24 @@ impl KeyDistributionServer {
                 drop(tcp);
                 continue;
             };
+            let Some(source_slot) = sources.try_acquire(from.ip()) else {
+                warn!(%from, "key distribution: too many connections from this source, dropping connection");
+                drop(tcp);
+                continue;
+            };
             let acceptor = self.acceptor.clone();
             let verifier = Arc::clone(&self.verifier);
             let seed = self.seed;
             tokio::spawn(async move {
+                // Released in reverse: the source's slot, then the global permit.
                 let _permit = permit;
-                match tokio::time::timeout(JOIN_DEADLINE, serve_one(tcp, acceptor, &verifier, seed))
-                    .await
-                {
+                let _source_slot = source_slot;
+                let served = serve_one(tcp, acceptor, &verifier, seed, handshake_timeout);
+                match tokio::time::timeout(JOIN_DEADLINE, served).await {
                     Ok(Ok(())) => {}
+                    Ok(Err(e @ RaTlsError::HandshakeTimeout(_))) => {
+                        warn!(%from, error = %e, "key distribution: joiner timed out");
+                    }
                     // A fatal alert from the client means the *joiner* did
                     // not accept this member's certificate (its own policy:
                     // measurement or manifest) and walked away; anything
@@ -195,20 +227,73 @@ impl KeyDistributionServer {
 
 /// Concurrent joiner handshakes the listener will hold at once.
 const MAX_CONCURRENT_JOINS: usize = 16;
+/// Concurrent connections one source address may hold unless configured; a
+/// joiner needs one.
+pub const DEFAULT_MAX_JOINS_PER_SOURCE: usize = 4;
+/// How long the TLS handshake may take unless configured.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Handshake plus exchange must finish within this.
 const JOIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Connections held per source address, at most `limit` each.
+#[derive(Debug)]
+struct SourceSlots {
+    held: Mutex<HashMap<IpAddr, usize>>,
+    limit: usize,
+}
+
+impl SourceSlots {
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<SourceSlot> {
+        // A dual-stack listener reports IPv4 peers as IPv4-mapped IPv6.
+        let ip = ip.to_canonical();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = held.entry(ip).or_default();
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        Some(SourceSlot {
+            slots: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+/// One connection's share of its source's allowance, returned on drop.
+struct SourceSlot {
+    slots: Arc<SourceSlots>,
+    ip: IpAddr,
+}
+
+impl Drop for SourceSlot {
+    fn drop(&mut self) {
+        let mut held = self
+            .slots
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let count = held
+            .get_mut(&self.ip)
+            .expect("a held source slot is counted until it is dropped");
+        *count -= 1;
+        if *count == 0 {
+            held.remove(&self.ip);
+        }
+    }
+}
 
 async fn serve_one(
     tcp: TcpStream,
     acceptor: TlsAcceptor,
     verifier: &RaTlsVerifier,
     seed: [u8; 32],
+    handshake_timeout: Duration,
 ) -> Result<(), RaTlsError> {
     // The handshake already enforced the policy on the client certificate;
     // read its result for the log line.
-    let mut tls = acceptor
-        .accept(tcp)
+    let mut tls = tokio::time::timeout(handshake_timeout, acceptor.accept(tcp))
         .await
+        .map_err(|_| RaTlsError::HandshakeTimeout(handshake_timeout))?
         .map_err(|e| RaTlsError::Peer(format!("handshake: {e}")))?;
     let joiner = verifier.verified_identity(tls.get_ref().1)?;
 

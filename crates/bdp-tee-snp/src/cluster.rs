@@ -43,6 +43,10 @@ pub struct ClusterConfig {
     pub listen_address: Option<String>,
     /// Per-peer timeout for the join exchange.
     pub join_timeout: Duration,
+    /// How long a joiner has to finish the TLS handshake with the listener.
+    pub join_handshake_timeout: Duration,
+    /// Concurrent connections the listener accepts from one source address.
+    pub max_joins_per_source: usize,
     /// Rounds over the peer list before giving up.
     pub join_rounds: u32,
     /// Start a new identity when peers are configured but none answered.
@@ -209,7 +213,8 @@ where
         (Some(addr), Some(identity), Some(policy)) => {
             let server = KeyDistributionServer::bind(addr, identity, policy.clone(), seed)
                 .await
-                .map_err(|e| SnpError::Peer(e.to_string()))?;
+                .map_err(|e| SnpError::Peer(e.to_string()))?
+                .with_join_limits(cluster.max_joins_per_source, cluster.join_handshake_timeout);
             info!(addr = ?server.local_addr(), "key distribution listener ready");
             Some(server)
         }
@@ -310,6 +315,8 @@ mod tests {
             peer_measurements: allowed.iter().map(|m| m.to_vec()).collect(),
             listen_address: listen.then(|| "127.0.0.1:0".to_string()),
             join_timeout: Duration::from_secs(5),
+            join_handshake_timeout: bdp_ra_tls::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_joins_per_source: bdp_ra_tls::DEFAULT_MAX_JOINS_PER_SOURCE,
             join_rounds: 1,
             allow_genesis: true,
             peer_tcb_floors: [("snp".to_string(), 21)].into(),

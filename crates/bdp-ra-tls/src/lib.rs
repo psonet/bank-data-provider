@@ -41,7 +41,9 @@ pub mod verify;
 pub use bdp_sync_validator::{AttestationPolicy, SnpRoots};
 pub use cert::{issue_identity, TlsIdentity};
 pub use evidence::Evidence;
-pub use join::{fetch_seed, KeyDistributionServer};
+pub use join::{
+    fetch_seed, KeyDistributionServer, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_JOINS_PER_SOURCE,
+};
 pub use tls::{
     client_config, client_config_with_verifier, peer_identity, server_config,
     server_config_with_verifier, RaTlsVerifier,
@@ -101,6 +103,9 @@ pub enum RaTlsError {
     /// The key-distribution exchange with a peer failed.
     #[error("peer exchange: {0}")]
     Peer(String),
+    /// A joiner did not finish the TLS handshake in time.
+    #[error("TLS handshake did not finish within {0:?}")]
+    HandshakeTimeout(std::time::Duration),
 }
 
 // ── Binding ──────────────────────────────────────────────────────────────

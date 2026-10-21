@@ -2618,6 +2618,9 @@ tee {
     peer_measurements     = ["8c1e…", "a04f…"]             # who may join; own measurement always allowed;
                                                            # disclosed in the runtime manifest
     join_timeout_secs     = 10                             # per peer
+    join_handshake_timeout_secs = 5                        # listener: TLS handshake deadline per joiner
+    max_joins_per_source  = 4                              # listener: connections per source address; joiners
+                                                           # behind a shared NAT or L4 proxy share it
     join_rounds           = 6                              # rounds over the peer list, with backoff
     allow_genesis         = false                          # peers configured but none answered: refuse (default)
                                                            # or start a NEW deployment identity (true, one boot)

@@ -172,6 +172,15 @@ pub struct SnpConfig {
     #[serde(default = "default_join_timeout_secs")]
     pub join_timeout_secs: u64,
 
+    /// Seconds a joiner has to finish the TLS handshake with this listener.
+    #[serde(default = "default_join_handshake_timeout_secs")]
+    pub join_handshake_timeout_secs: u64,
+
+    /// Concurrent connections the listener accepts from one source address.
+    /// Joiners behind a shared NAT or L4 proxy share this allowance.
+    #[serde(default = "default_max_joins_per_source")]
+    pub max_joins_per_source: usize,
+
     /// Rounds over the peer list before giving up (with backoff between
     /// rounds). Peers are often still booting during a rolling restart.
     #[serde(default = "default_join_rounds")]
@@ -223,6 +232,8 @@ impl Default for SnpConfig {
             peers: Vec::new(),
             peer_measurements: Vec::new(),
             join_timeout_secs: default_join_timeout_secs(),
+            join_handshake_timeout_secs: default_join_handshake_timeout_secs(),
+            max_joins_per_source: default_max_joins_per_source(),
             join_rounds: default_join_rounds(),
             allow_genesis: false,
             peer_tcb_floors: std::collections::BTreeMap::new(),
@@ -238,6 +249,12 @@ fn default_join_timeout_secs() -> u64 {
 }
 fn default_join_rounds() -> u32 {
     6
+}
+fn default_join_handshake_timeout_secs() -> u64 {
+    bdp_ra_tls::DEFAULT_HANDSHAKE_TIMEOUT.as_secs()
+}
+fn default_max_joins_per_source() -> usize {
+    bdp_ra_tls::DEFAULT_MAX_JOINS_PER_SOURCE
 }
 
 impl SnpConfig {
@@ -280,6 +297,16 @@ impl SnpConfig {
         if self.join_rounds == 0 {
             return Err(SnpError::Config("join_rounds must be at least 1".into()));
         }
+        if self.join_handshake_timeout_secs == 0 {
+            return Err(SnpError::Config(
+                "join_handshake_timeout_secs must be at least 1".into(),
+            ));
+        }
+        if self.max_joins_per_source == 0 {
+            return Err(SnpError::Config(
+                "max_joins_per_source must be at least 1".into(),
+            ));
+        }
         for name in self.peer_tcb_floors.keys() {
             if !TCB_COMPONENTS.contains(&name.as_str()) {
                 return Err(SnpError::Config(format!(
@@ -310,6 +337,10 @@ impl SnpConfig {
             peer_measurements: self.peer_measurement_bytes()?,
             listen_address: self.peer_listen_address.clone(),
             join_timeout: std::time::Duration::from_secs(self.join_timeout_secs),
+            join_handshake_timeout: std::time::Duration::from_secs(
+                self.join_handshake_timeout_secs,
+            ),
+            max_joins_per_source: self.max_joins_per_source,
             join_rounds: self.join_rounds,
             allow_genesis: self.allow_genesis,
             peer_tcb_floors: self.peer_tcb_floors.clone(),
@@ -1083,6 +1114,22 @@ mod tests {
             ..SnpConfig::default()
         };
         assert!(zero_timeout.validate().is_err());
+        let zero_handshake = SnpConfig {
+            join_handshake_timeout_secs: 0,
+            ..SnpConfig::default()
+        };
+        assert_eq!(
+            zero_handshake.validate().unwrap_err().to_string(),
+            SnpError::Config("join_handshake_timeout_secs must be at least 1".into()).to_string()
+        );
+        let zero_per_source = SnpConfig {
+            max_joins_per_source: 0,
+            ..SnpConfig::default()
+        };
+        assert_eq!(
+            zero_per_source.validate().unwrap_err().to_string(),
+            SnpError::Config("max_joins_per_source must be at least 1".into()).to_string()
+        );
         assert!(SnpConfig::default().validate().is_ok());
         let bad = SnpConfig {
             peer_measurements: vec!["zz".into()],
