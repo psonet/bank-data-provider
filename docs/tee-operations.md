@@ -698,7 +698,9 @@ identity; leaking it lets someone speak for you wherever the SRA is
 recognised — though not certify an enclave of their own making, since a
 registration is only ever signed from a verified attestation document
 (4.2) — so treat it as a production secret
-(`chmod 600`, custody, backup) rather than a file on a laptop.
+(`chmod 600`, custody, backup) rather than a file on a laptop. It is not
+configured on the BDP host: the BDP's own requests are signed by its
+enclave, which this key registers.
 
 L2 lists an Ed25519 *consensus* key next to each attester. That key is the
 attester node's own L2 identity; the BDP never holds or uses it.
@@ -1841,29 +1843,31 @@ enclave verifies the handle under exactly those, and the seal discloses
 both. A committee key rotation therefore touches no BDP configuration, no
 manifest digest and no registration.
 
-Every deployment proposes a seal for each claimed pool. The
-organisation's attester credential signs the proposals, with one optional
-knob beside it:
+Every deployment proposes a seal for each claimed pool, signed by its
+**enclave** — as is every claim page it sends (RFC-0015 Stage 4). No key is
+configured for it; one optional knob remains:
 
 ```hocon
 fingerprint {
-  attester_key_file = "/etc/bdp/attester.seed"          # the organisation's credential
   seal_attempts = 3                                     # proposals per pool within one sync
 }
 ```
 
-The file must hold the key of `fingerprint.attester`; a mismatch is a
-startup failure. Without the setting the provider still starts, and its
-proposals go unsigned (section 9.5).
+The retired `fingerprint.attester_key_file` stops the process at startup
+if it is still set: remove it, and the attester key from the host.
 
-**The fingerprint service must accept the address.** It holds no public
-keys — it recovers the signer of each proposal and asks whether that
-address is one it accepts — so the deployment's `fingerprint.attester`
-has to appear in the service's `attesters { addresses = [...] }`. Adding
-the key here without adding the address there produces syncs that
-complete with no seal and a `permission denied` reason in the log; it
-costs nothing else, because the records are claimed before a seal is ever
-proposed.
+**The fingerprint service must hold the enclave.** It verifies each claim
+page and each proposal under the request's `enclave_pk` and accepts it only
+if L2's `EnclaveRegistry` holds that key as an active deployment registered
+under the request's `attester` — so the deployment has to be registered
+(section 4) under `fingerprint.attester`, and the registration has to stay
+active (attester active, measurement allowlisted, TCB at the floor, no
+revoked chip). A deployment the service does not hold gets
+`permission denied` on every page: those pages are served without
+fingerprints and their records cannot be claimed again. That is why the
+provider sends nothing until a registration is installed (section 9.5). A
+service that cannot reach L2 answers `unavailable`, which fails the sync
+for a retry and spends nothing.
 
 **Restarting the committee on Kubernetes.** The fingerprint service
 refuses to start when its persisted DKG share files are readable beyond
@@ -1878,7 +1882,7 @@ committee restart after the initial DKG is where this shows up.
 The boot log confirms it, once, at startup:
 
 ```text
-INFO batch sealing: proposing seals to the deduplication committee (RFC-0015) attester=0x9f2c… seal_attempts=3
+INFO batch sealing: seal proposals are signed by the enclave and sent once the deployment is registered (RFC-0015) attester=0x9f2c… seal_attempts=3
 ```
 
 ### 9.2 What to expect per batch
@@ -2021,26 +2025,48 @@ the key it was made under, and there is no way to invalidate a signature
 the enclave already made. Whether a settlement against a retired key is
 still *accepted* is L2's decision, taken against the epoch directory.
 
-### 9.5 A provider without the attester key
+### 9.5 Before the deployment is registered
 
-A provider without `fingerprint.attester_key_file` starts, warns at boot
-(`batch sealing: no fingerprint.attester_key_file, so seal proposals are
-unsigned; …`), and proposes every seal with an empty `attester_sig`,
-declaring `fingerprint.attester` as usual. What happens next is the
-fingerprint service's configuration:
+The enclave key exists only once the deployment has booted, and the
+registration is issued over it, so every deployment starts unregistered at
+least once. Until a registration for `fingerprint.attester` is installed,
+the provider sends **nothing** to the fingerprint service: the service
+would refuse the requests, and a refused page spends its records for good.
+It warns at boot (`Deployment is unregistered: no
+tee.deployment_registration_file; nothing is sent to the deduplication
+service …`), and every sync with records to fingerprint fails with
+`UNAVAILABLE` — counted as `fingerprint_pages_total{outcome="unregistered"}`
+— so the consumer retries it later. A page with nothing to claim streams as
+usual.
 
-- **It does not authenticate attesters** (`attesters { authenticate =
-  false }`, a development setting there): it records the declared attester
-  as is and certifies the batch like any other. The seal verifies the same
-  way; nothing in it says the proposal was unsigned.
-- **It authenticates attesters** (any other setting): it refuses the
-  proposal (`PERMISSION_DENIED`). That refusal is final for the pool, so
-  the sync completes and the pool is delivered without a seal, counted as
-  `prover_seals_total{outcome="committee_error"}`.
+First start, in order:
 
-Seals are not retroactive — a batch is sealed by a sync that claimed it,
-or not at all — so in the second case every record such a provider claims
-is unsettleable. Against an authenticating service, configure the key.
+1. Boot with `tee.identity_request_file` set; the instance writes its
+   identity request and logs `enclave_public_key`.
+2. `cli attester sign` the request (section 4.2).
+3. `cli attester register` it on L2 (section 4.3) and wait for the
+   transaction to finalise. Do this **before** the next step: a provider
+   with a registration the service cannot see on L2 sends pages that are
+   refused.
+4. Set `tee.deployment_registration_file` and restart. The enclave key is
+   unchanged by the restart only where it survives one (below).
+
+A registration for another attester than `fingerprint.attester` counts as
+none (`registered_for_another_attester`), and a warning at boot says so.
+
+**When the enclave key changes, register again.** Under SEV-SNP the key
+survives a restart only through the sealed identity cache
+(`tee.snp.identity_cache_path`) or the RFC-0009 peer path; without either,
+every boot is a new key. With `seal_with_measurement = true` (the default)
+the cache does not survive a binary upgrade either, so **every upgrade is a
+new key**: the old `tee.deployment_registration_file` no longer certifies
+the enclave and stops the boot (design threat A7). Clear it, boot, and
+repeat steps 2–4; claims and seals stall until the new key is registered.
+Instances share one key — and one registration — only through the peer
+path. The local profile derives its key from `tee.sealing_key`, a
+host-visible secret: it is for development, registered with
+`adminRegister` on a devnet or against a fingerprint service that does not
+authenticate.
 
 ### 9.6 Advancing the committee's epoch chain on L2
 
@@ -2481,9 +2507,9 @@ teller {                                       # likewise plaid { … } / yapily
 
 fingerprint {                                  # RFC-0015: no committee is configured — it is
                                                # disclosed with each seal (section 9.1)
-  attester_key_file = "/etc/bdp/attester.seed" # the organisation's credential;
-                                               # address must be `attester`, and the
-                                               # service must accept it (section 9.1)
+  attester = "0x…"                             # the attester the deployment is registered
+                                               # under; no key here — the enclave signs
+                                               # claim pages and seals (section 9.5)
 }
 
 commitment {
@@ -2502,7 +2528,8 @@ commitment {
 | Key received from a member | `SEV-SNP enclave identity received from a deployment member; registration remains valid` |
 | New identity (register it) | `SEV-SNP enclave generated a NEW identity: register it (cli attester sign)…` |
 | Registration installed | `Deployment registered under attester 0x…` |
-| Unregistered | `Deployment is unregistered: no tee.deployment_registration_file…` |
+| Unregistered | `Deployment is unregistered: no tee.deployment_registration_file; nothing is sent to the deduplication service…` (syncs with records to fingerprint fail `UNAVAILABLE` until registered; section 9.5) |
+| Retired attester key setting (startup failure) | `fingerprint.attester_key_file (…) is no longer used: claim pages and seal proposals are signed by the enclave…` |
 | Serving the key | `Serving the enclave key to attested peers (RFC-0009)` |
 | SRS installed | `KZG SRS installed from pinned source` (a warning names the development SRS) |
 | Store envelope on | `Store envelope enabled (RFC-0010, RFC-0014) kek_id=… today=… epochs=[…] pruned=[…] epoch_retention_days=60 namespaces={…}` |
@@ -2518,9 +2545,10 @@ commitment {
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
-| Batch sealing | `batch sealing: proposing signed seals to the deduplication committee (RFC-0015) attester=… seal_attempts=…`; without the key, the warning `batch sealing: no fingerprint.attester_key_file, so seal proposals are unsigned; …` |
+| Batch sealing | `batch sealing: seal proposals are signed by the enclave and sent once the deployment is registered (RFC-0015) attester=… seal_attempts=…` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
-| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; refused: `batch not sealed … error=committee: …` (for an unsigned proposal the error ends `(the proposal was unsigned: no fingerprint.attester_key_file, …)`) |
+| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; refused: `batch not sealed … error=committee: …` (an enclave the service does not hold: `enclave rejected: …`); unregistered: `batch not sealed … error=… the deployment is not registered …` |
+| Page not sent | `page not sent: the enclave does not sign it; failing the request so it can be retried` (unregistered, or registered under another attester; section 9.5) |
 | Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `unavailable` (the sync failed for a retry), `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
 | Seal day mismatch (metric, alert on it) | `prover_seal_day_mismatches_total{reason}` — `not_a_date`, `out_of_span`: the committee's `worldwide_day` cannot date the batch; the seal is still made (section 9.2). Log: `batch sealed under a day that cannot date it: …` |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |

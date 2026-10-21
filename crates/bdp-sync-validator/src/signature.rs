@@ -878,10 +878,17 @@ mod tests {
         use bdp_tee_local::{LocalEnclave, SealingKey};
 
         let committee = std::sync::Arc::new(StandInCommittee::new(11, 3));
-        let attester = [0xA7; 20];
+        // A registered deployment's proposals, signed by its enclave.
+        let signer = bdp_sync_prover::request_signer::test_util::registered_signer(
+            std::sync::Arc::new(
+                bdp_sync_prover::request_signer::test_util::StandInEnclave::new([0x21; 32]),
+            ),
+            &bdp_sync_prover::AttesterKey::from_seed([0x11; 32]).unwrap(),
+        );
+        let attester = signer.attester();
         let source = CommitteeSealSource::new(
             std::sync::Arc::<StandInCommittee>::clone(&committee),
-            attester,
+            signer,
             // `bdp_fingerprint::Window`'s default future skew.
             300,
         );

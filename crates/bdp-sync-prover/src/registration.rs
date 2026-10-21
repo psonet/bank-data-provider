@@ -4,9 +4,11 @@
 //! Identity is a two-level delegation. The **attester key** is the
 //! organisation's long-lived secp256k1 wallet key, whose Ethereum address
 //! is the SRA's identity in L2's `AttestersRegistry`; it signs deployment
-//! registrations and the requests this provider makes to the fingerprint
-//! service. The **enclave key** is an Ed25519 key derived in-TEE and
-//! report-bound. A [`DeploymentRegistration`] is the attester's signature
+//! registrations, and with them L2's `EnclaveRegistry` records which
+//! enclaves speak for the SRA. The **enclave key** is an Ed25519 key derived
+//! in-TEE and report-bound; it signs everything the provider sends, the
+//! requests to the fingerprint service included
+//! ([`crate::request_signer`]). A [`DeploymentRegistration`] is the attester's signature
 //! over `(enclave_pk, measurement set, platform_tcb, rm_digest)`, so a
 //! verifier can answer "which SRA stands behind this enclave?" and notice a
 //! silent re-genesis (threat A7): a payload under an enclave key nobody
@@ -468,10 +470,10 @@ fn verify_recoverable(
 
 /// The SRA's attester key: the organisation's secp256k1 wallet key.
 ///
-/// Its Ethereum address is the SRA's identity on L2. Every system that
-/// speaks for the SRA holds it — it signs deployment registrations here and
-/// the provider's requests to the fingerprint service — so it is a
-/// deployment secret, not an offline-only root.
+/// Its Ethereum address is the SRA's identity on L2. It signs deployment
+/// registrations here and the SRA's L2 transactions elsewhere; the provider
+/// itself does not hold it, since its requests to the fingerprint service
+/// are signed by its enclave, which this key registers.
 ///
 /// A registration is only as good as the attestation behind it:
 /// `cli attester sign` verifies the enclave's identity report before

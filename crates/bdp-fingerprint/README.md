@@ -32,16 +32,32 @@ graph TD
 
 | Module | Purpose |
 |--------|---------|
-| `client` | The client and its wire mapping (`FingerprintClient`, `DedupVerdict`, `RecordFingerprint`), including the batch seal (`SealProposal`, `SealAnswer`) |
+| `client` | The client and its wire mapping (`FingerprintClient`, `DedupVerdict`, `RecordFingerprint`), the signed claim page (`UnsignedClaimPage`, `ClaimPage`) and the batch seal (`SealProposal`, `SealAnswer`) |
 | `config` | Connection and window settings, deserialized from the app config |
 | `eligibility` | Which records may be sent, and why that filter is load-bearing |
 | `error` | Failure classification, for metrics and for telling an operator where to look |
 
+## Authenticated requests
+
+A claim page and a seal proposal both write to the service's replicated
+state, so the service accepts each only with the **enclave's** Ed25519
+signature over it (`bdp_seal_codec::request`), under the request's
+`enclave_pk`, which must be an active L2 `EnclaveRegistry` deployment of the
+request's `attester`. This client holds no key. `UnsignedClaimPage` builds a
+page for the wire and rebuilds the bytes to sign from that request
+(`signing_body`), the way the service rebuilds them from what it receives,
+so what is signed is what is sent; `signed` attaches the caller's signature
+and `compute_batch` sends it.
+
+A refusal is `PERMISSION_DENIED` with `EnclaveRejectedError`. A service that
+cannot check the enclave because its view of L2 is unavailable answers
+`UNAVAILABLE` (`EnclaveRegistryUnavailableError`), which is retryable.
+
 ## The batch seal
 
-`seal_batch` sends a proposal the caller already signed with the
-organisation's attester key — the cursor, the seal id, the count and
-the fold of the fingerprints the batch won — and returns the committee's
+`seal_batch` sends a proposal the caller already signed with the enclave
+key — the attester, the cursor, the seal id, the count, the fold of the
+fingerprints the batch won and the pool — and returns the committee's
 certificate: the epoch and day it established, the group key, tag and
 signature a handle is verified under, and the signing epoch's directory
 entry (`EpochEntry`, from `bdp-seal-codec`): the canonical statement that
@@ -62,8 +78,8 @@ batch; a sync re-run from the same cursor proposes a sibling under a new
 `seal_id`, which is why the read names the attempt instead of the cursor.
 
 Both read the typed detail out of the status trailer, so a refusal says
-whether this deployment's attester is not one the service accepts
-(`AttesterRejectedError`) or the batch described is not the batch the
+whether this deployment's enclave is not one the service accepts
+(`EnclaveRejectedError`) or the batch described is not the batch the
 service holds (`DedupRejectedError`). The status codes alone do not say,
 and the two have entirely different fixes.
 
@@ -96,7 +112,8 @@ fingerprint {
 
 `attester` is the Ethereum address of the SRA's secp256k1 attester (wallet)
 key — the key that signs this deployment's registration, RFC-0008 — written
-as hex with or without `0x`, in any case. L2's per-attester Ed25519 consensus
+as hex with or without `0x`, in any case. The key itself is not configured
+here: requests are signed by the enclave the registration certifies. L2's per-attester Ed25519 consensus
 key is the attester node's own identity and is not used here.
 
 There is no on/off switch and no `Default` impl, and the providers' embedded

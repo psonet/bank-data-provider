@@ -226,8 +226,9 @@ enum AttesterAction {
     Keygen {
         /// Where to write the seed. The attester key is the SRA's secp256k1
         /// wallet key — the organisation's credential (RFC-0015): keep it in
-        /// the secret store, from which the BDP (`fingerprint.attester_key_file`),
-        /// the submitter and this CLI load it.
+        /// the secret store, from which the submitter and this CLI load it.
+        /// The BDP does not hold it: its requests are signed by its enclave,
+        /// which this key registers.
         #[arg(long)]
         out: String,
     },

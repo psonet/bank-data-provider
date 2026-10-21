@@ -9,8 +9,6 @@
 //!     tls_enabled = true                      # optional, defaults to false (plaintext)
 //!     attester = "0x1234…"                    # required — this SRA's L2 address
 //!                                             #            (its wallet key's Ethereum address)
-//!     attester_key_file = "/etc/bdp/attester.seed"  # the key `attester` names;
-//!                                             #            unset ⇒ unsigned seal proposals
 //!
 //!     # optional — these have canonical values and are rarely set
 //!     timeout_secs = 10
@@ -105,13 +103,16 @@ pub struct FingerprintConfig {
     /// The SRA is the organisation operating this provider, not this process:
     /// one attester covers every BDP instance the SRA runs. It is used here to
     /// derive the batch's deduplication context, which the settled protocol
-    /// binds to the attester so two SRAs can never share a claim pool.
+    /// binds to the attester so two SRAs can never share a claim pool, and it
+    /// is the attester every claim page and seal proposal names.
     ///
-    /// The address must be the address of the wallet key this deployment
-    /// signs with — the key that signs its deployment registration
-    /// (`cli attester keygen` prints both). A deployment that names one
-    /// SRA's address while signing with another's key claims batches it
-    /// cannot then stand behind.
+    /// The address must be the address of the wallet key that signs this
+    /// deployment's registration (`cli attester keygen` prints both). The
+    /// deduplication service accepts a request only from an enclave that L2's
+    /// `EnclaveRegistry` records under this address, and the provider sends
+    /// none until a registration under it is installed
+    /// (`tee.deployment_registration_file`). The key itself is not held here:
+    /// requests are signed by the enclave.
     ///
     /// The Ed25519 *consensus* key L2 lists next to each attester is that
     /// attester node's own L2 identity. It is not this key, and nothing in
@@ -174,21 +175,16 @@ pub struct FingerprintConfig {
     #[serde(default)]
     pub tls: Option<TlsConfig>,
 
-    /// Path to the organisation's attester key seed: the SRA's secp256k1
-    /// wallet key as a 32-byte hex scalar (the file `cli attester keygen
-    /// --out` writes). The BDP signs its seal requests to the committee with
-    /// it (RFC-0015; recoverable ECDSA over keccak256, so the service
-    /// recovers the address); its Ethereum address must be `attester`, and a
-    /// file that holds another key is a startup failure.
+    /// The retired `attester_key_file` setting, read only so that a config
+    /// still naming it is refused at startup instead of silently ignored.
     ///
-    /// The service must list this address among its accepted attesters.
-    /// Unset, a provider proposes its seals **unsigned**: only a service that
-    /// does not authenticate attesters (`attesters { authenticate = false }`)
-    /// seals them, and any other refuses every proposal, so each claimed pool
-    /// is delivered without a seal. The provider starts either way and its
-    /// boot log says which is in force.
-    #[serde(default)]
-    pub attester_key_file: Option<String>,
+    /// The provider used to sign its seal proposals with the organisation's
+    /// attester key. Claim pages and seals are now signed by the enclave, so
+    /// the key has no use here, and a config that still points at it
+    /// usually means the key is still on this host — which is what the
+    /// change exists to end.
+    #[serde(default, rename = "attester_key_file")]
+    pub retired_attester_key_file: Option<String>,
 }
 
 /// Extra TLS settings for the connection to the fingerprint service.
@@ -292,7 +288,7 @@ impl FingerprintConfig {
             max_settlement_age_days: MAX_SETTLEMENT_AGE_DAYS,
             future_skew_secs: DEFAULT_FUTURE_SKEW_SECS,
             tls: None,
-            attester_key_file: None,
+            retired_attester_key_file: None,
         })
     }
 

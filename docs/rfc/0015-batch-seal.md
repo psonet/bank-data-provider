@@ -33,28 +33,35 @@ wire it has three problems:
 
 Two keys, two roles:
 
-- **The attester key is the organisation.** One SRA runs a BDP, a
-  transaction processor and a batch submitter; all of them speak for the
-  organisation with the attester key, which is what the L2 registry and
-  the fingerprint service authenticate. Under one attester several BDP
+- **The attester key is the organisation.** One SRA runs BDP deployments
+  and a batch submitter; the attester key is what the L2 registry
+  authenticates the organisation by. Under one attester several BDP
   deployments may exist, each with its own enclave key, each registered
-  by the attester (RFC-0008). The BDP therefore **holds the attester key**
-  like any other system of the organisation, for authenticating to the
-  fingerprint service; compromising it is compromising the organisation's
-  identity and is handled like any organisational credential. It does not
-  make an enclave: the enclave key does. Because the same key signs
-  deployment registrations, a registration is only ever signed **from a
-  verified attestation**: `cli attester sign` takes the enclave's identity
-  request (`tee.identity_request_file`, the attestation document and its
-  chain), verifies the document binds the enclave key and manifest digest,
-  and signs the measurement and TCB read out of it. Whoever holds the key
-  can therefore certify enclaves that measured code produced, not keys of
-  their own making.
+  by the attester (RFC-0008) — L2's `EnclaveRegistry` records which
+  enclaves speak for which attester. The BDP **does not hold the attester
+  key**: it registers the enclave (`cli attester sign`/`register`) and signs
+  the SRA's L2 transactions, wherever the organisation keeps it.
+  Compromising it is compromising the organisation's identity and is
+  handled like any organisational credential, but it does not make an
+  enclave, and it does not let its holder claim or seal anything at the
+  fingerprint service: those are enclave statements (below). A
+  registration is only ever signed **from a verified attestation**:
+  `cli attester sign` takes the enclave's identity request
+  (`tee.identity_request_file`, the attestation document and its chain),
+  verifies the document binds the enclave key and manifest digest, and
+  signs the measurement and TCB read out of it; L2 verifies the report
+  again at registration. Whoever holds the key can therefore certify
+  enclaves that measured code produced, not keys of their own making.
 - **The enclave key is the hardware-rooted statement.** `enclave_pk` is
   generated in the TEE, bound into the boot report with the runtime
   manifest, certified by the attester. A signature under it says: this
   measured code, on this hardware, with this data source, certifies these
-  facts.
+  facts. That includes the BDP's requests to the fingerprint service: every
+  claim page (tag `0x16`) and every seal proposal (tag `0x17`) is signed
+  by the enclave (`bdp_seal_codec::request`), and the service accepts one
+  only under a key L2 records as an active deployment of the declared
+  attester (Stage 4). The numbers a seal certifies were therefore tallied
+  by measured code, not stated by whoever holds an organisational key.
 
 A settled batch therefore needs **one enclave signature** for the facts and
 **the attester's signature on the submission** for the organisation. L2
@@ -333,7 +340,7 @@ reserved.
 
 - BLS12-381 handle verification (RFC 9380 hash-to-curve) under the key and
   tag the handle carries, the attester key as a BDP credential
-  (`fingerprint.attester_key_file`), `seal_id` derivation, the certified
+  (`fingerprint.attester_key_file`; retired in Stage 4), `seal_id` derivation, the certified
   total over claimed records, and `CommitteeSealSource` behind a
   `CommitteeSealer` interface. The runtime manifest carries no committee
   field: `fs_committee` was reserved zero from this RFC on and dropped
@@ -350,7 +357,8 @@ reserved.
   `tally_claimed`), `seal_batch`/`get_sealed_batch` on the v2 client with
   the typed refusals decoded, and `FingerprintSealer` — the production
   `CommitteeSealer` — signing the canonical request bytes with the
-  attester key and installed by every binary that holds one.
+  attester key and installed by every binary that holds one (Stage 4 moved
+  the signature to the enclave).
 - **Milestone**: against a stand-in service that recovers the signer the
   way the real one does, checks the count and the fold against the claims
   it recorded, and certifies with a stand-in committee, a full sync
@@ -417,13 +425,48 @@ retry is, and the BDP follows it.
   to authenticate attesters (`attesters { authenticate = false }`) seals
   them under the declared attester, and any other refuses them as an
   attester rejection, final for the pool. `NotServedYet` and the
-  `not_served` outcome are gone.
+  `not_served` outcome are gone. (Superseded by Stage 4: proposals are
+  signed by the enclave, and none is sent unregistered.)
 - **Milestone**: against a stand-in service that keeps attempts, a
   briefly unavailable service and a certificate a first round missed seal
   within the sync, a committee that never certifies fails it with
   `UNAVAILABLE` after the whole budget, a re-run from the same cursor seals
   as a sibling attempt, and a re-run that claims fewer records leaves the
   pool unsealed.
+
+### Stage 4 — Enclave-signed requests — *implemented*
+
+Supersedes the attester-key authentication of Stages 2, 2b and 2d: anyone
+holding the attester key could seal a batch with arbitrary contents, and
+claim pages were not authenticated at all.
+
+- **Both writes are signed by the enclave.** A claim page carries
+  `page_sig` over `DST ‖ 0x16 ‖ attester ‖ loader_context ‖ u32le(n) ‖ items`
+  (the raw values as sent, no normalisation) with `attester` and
+  `enclave_pk`; a seal proposal carries `enclave_sig` over
+  `DST ‖ 0x17 ‖ attester ‖ ctx ‖ seal_id ‖ u64le(count) ‖ f_fold ‖ u32le(fs_epoch)`
+  with `enclave_pk`. Both layouts live in `bdp_seal_codec::request` and are
+  pinned against the fingerprint service's vectors. The service verifies
+  the signature, then requires `enclave_pk` to be active in L2's
+  `EnclaveRegistry` (deployment status, attester active, provider, TCB
+  floor, measurement allowlist, revoked chips) and registered under the
+  declared `attester`. A refusal is `PERMISSION_DENIED`
+  (`EnclaveRejectedError`); a service whose view of L2 is unavailable
+  answers `UNAVAILABLE` (`EnclaveRegistryUnavailableError`), retryable.
+- **The attester address stays the identity** everywhere it is recorded:
+  the batch context, the handle message, the pool's attester binding. A
+  new enclave key — an upgrade, a restart without the identity cache —
+  changes nothing about an open pool.
+- **Nothing is sent unregistered.** The enclave key exists only once the
+  deployment has booted, so a first start necessarily runs unregistered.
+  A refused page spends its records and a refused seal delivers its pool
+  unsealed, so while no registration for `fingerprint.attester` is
+  installed the fingerprint stage and the seal source send nothing and
+  fail the sync as `UNAVAILABLE`; the consumer retries once the operator
+  has registered the enclave and restarted.
+- **`fingerprint.attester_key_file` is retired.** A config that still sets
+  it stops the process at startup, so a stale key does not stay on the host
+  unnoticed.
 
 ### Stage 3 — Documents — *implemented*
 
