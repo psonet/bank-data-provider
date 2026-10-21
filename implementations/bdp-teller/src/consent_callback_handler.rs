@@ -25,7 +25,9 @@ use volo_http::server::route::{get, post, Router};
 use volo_http::server::IntoResponse;
 use volo_http::utils::Extension;
 
-use bdp_core::consent::{record_status_to_domain, ConsentErrorCode, ConsentRecordStatus};
+use bdp_core::consent::{
+    changed_consent_error, record_status_to_domain, ConsentErrorCode, ConsentRecordStatus,
+};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
@@ -274,7 +276,8 @@ where
         }
         let account_ids: Vec<String> = usable_accounts.iter().map(|a| a.id.clone()).collect();
 
-        record.provider_data.access_token = Some(access_token);
+        let read_at = record.updated_at;
+        record.provider_data.access_token = Some(access_token.clone());
         record.provider_data.enrollment_id = Some(enrollment_id.clone());
         record.provider_data.user_id = user_id;
         record.provider_data.institution_id = first.institution.id.clone();
@@ -289,7 +292,30 @@ where
 
         let installation_id = record.installation_id.clone();
         let redirect_url = record.redirect_url.clone();
-        self.store.update(record).await?;
+        if !self.store.update_if_unchanged(record, read_at).await? {
+            // A duplicate submit of this enrollment may have won the write; the
+            // consent then holds this enrollment, so it must not be deleted.
+            if let Ok(Some(current)) = self.store.get_by_id(consent_id).await {
+                if current.status() == ConsentRecordStatus::Authorized
+                    && current.provider_data.enrollment_id.as_ref() == Some(&enrollment_id)
+                {
+                    info!(%consent_id, "Teller consent authorized by a duplicate callback — re-emitting redirect");
+                    return build_client_redirect(
+                        current.redirect_url.as_str(),
+                        consent_id,
+                        &current.installation_id,
+                        true,
+                        None,
+                    );
+                }
+            }
+            // The consent changed (revoked, deleted) while this enrollment was
+            // validated: nothing will hold it, so remove it at Teller.
+            if let Err(e) = self.client.delete_enrollment(&access_token).await {
+                warn!(%consent_id, error = %e, "Teller callback: could not delete the enrollment of a consent that changed");
+            }
+            return Err(changed_consent_error(self.store.as_ref(), consent_id).await);
+        }
 
         // Index the enrollment id so webhook events can find this consent.
         self.store
@@ -316,8 +342,11 @@ where
         let consent_id = record.consent_id.clone();
         let installation_id = record.installation_id.clone();
         let redirect_url = record.redirect_url.clone();
+        let read_at = record.updated_at;
         record.set_error(Utc::now(), code, detail);
-        self.store.update(record).await?;
+        if !self.store.update_if_unchanged(record, read_at).await? {
+            return Err(changed_consent_error(self.store.as_ref(), &consent_id).await);
+        }
         build_client_redirect(
             redirect_url.as_str(),
             &consent_id,
@@ -775,6 +804,209 @@ mod tests {
             ),
             "got: {result:?}"
         );
+    }
+
+    /// A store whose conditional writes always lose, as when the consent is
+    /// revoked while the callback runs. The record it holds, if any, is
+    /// stored first, as by the concurrent request that won.
+    struct LosingStore(Arc<TestStore>, Option<ConsentRecord<TellerProviderData>>);
+
+    impl ConsentStore<TellerProviderData> for LosingStore {
+        async fn save(&self, record: ConsentRecord<TellerProviderData>) -> Result<(), DomainError> {
+            self.0.save(record).await
+        }
+        async fn get_by_id(
+            &self,
+            consent_id: &str,
+        ) -> Result<Option<ConsentRecord<TellerProviderData>>, DomainError> {
+            self.0.get_by_id(consent_id).await
+        }
+        async fn find_pending_by_installation_and_institution(
+            &self,
+            installation_id: &str,
+            institution_id: &str,
+        ) -> Result<Option<ConsentRecord<TellerProviderData>>, DomainError> {
+            self.0
+                .find_pending_by_installation_and_institution(installation_id, institution_id)
+                .await
+        }
+        async fn update(
+            &self,
+            record: ConsentRecord<TellerProviderData>,
+        ) -> Result<(), DomainError> {
+            self.0.update(record).await
+        }
+        async fn update_if_unchanged(
+            &self,
+            _record: ConsentRecord<TellerProviderData>,
+            _expected_updated_at: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            if let Some(winner) = &self.1 {
+                self.0.update(winner.clone()).await?;
+            }
+            Ok(false)
+        }
+        async fn delete(&self, consent_id: &str) -> Result<(), DomainError> {
+            ConsentStore::<TellerProviderData>::delete(&*self.0, consent_id).await
+        }
+        async fn list_all(&self) -> Result<Vec<ConsentRecord<TellerProviderData>>, DomainError> {
+            self.0.list_all().await
+        }
+        async fn find_by<F>(
+            &self,
+            predicate: F,
+        ) -> Result<Option<ConsentRecord<TellerProviderData>>, DomainError>
+        where
+            F: Fn(&ConsentRecord<TellerProviderData>) -> bool + Send + Sync,
+        {
+            self.0.find_by(predicate).await
+        }
+        async fn set_provider_ref(
+            &self,
+            provider_ref: &str,
+            consent_id: &str,
+        ) -> Result<(), DomainError> {
+            ConsentStore::<TellerProviderData>::set_provider_ref(&*self.0, provider_ref, consent_id)
+                .await
+        }
+        async fn get_by_provider_ref(
+            &self,
+            provider_ref: &str,
+        ) -> Result<Option<ConsentRecord<TellerProviderData>>, DomainError> {
+            self.0.get_by_provider_ref(provider_ref).await
+        }
+        async fn delete_provider_ref(&self, provider_ref: &str) -> Result<(), DomainError> {
+            ConsentStore::<TellerProviderData>::delete_provider_ref(&*self.0, provider_ref).await
+        }
+    }
+
+    /// Run the callback of `test-token` (enrollment `enr_1`) for the pending
+    /// `consent_id`, losing its write to `winner` if given, against a Teller
+    /// that expects `deletes` enrollment deletions.
+    async fn callback_losing_the_write(
+        consent_id: &str,
+        winner: Option<ConsentRecord<TellerProviderData>>,
+        deletes: u64,
+    ) -> (Arc<TestStore>, Result<String, DomainError>) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "acc_1",
+                    "enrollment_id": "enr_1",
+                    "name": "Checking",
+                    "type": "depository",
+                    "currency": "USD",
+                    "last_four": "1234",
+                    "institution": { "id": "chase", "name": "Chase" }
+                }
+            ])))
+            .mount(&server)
+            .await;
+        mock_details(&server, "acc_1", Some("021000021")).await;
+        Mock::given(method("DELETE"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(deletes)
+            .mount(&server)
+            .await;
+
+        let inner = make_store();
+        ConsentStore::<TellerProviderData>::save(&*inner, pending_record(consent_id))
+            .await
+            .expect("seed the pending consent");
+        let handler = TellerConnectHandler::new(
+            Arc::new(LosingStore(Arc::clone(&inner), winner)),
+            Arc::new(TellerClient::new_without_cert(&server.uri())),
+            "app_test".to_string(),
+            "sandbox".to_string(),
+            &["transactions".to_string(), "verify".to_string()],
+            None,
+            7_776_000,
+        )
+        .expect("sandbox handler");
+
+        let result = handler
+            .process_callback(consent_id, "test-token".to_string(), None, None, vec![])
+            .await;
+        (inner, result)
+    }
+
+    fn authorized_record(
+        consent_id: &str,
+        access_token: &str,
+        enrollment_id: &str,
+    ) -> ConsentRecord<TellerProviderData> {
+        let mut record = pending_record(consent_id);
+        record.provider_data.access_token = Some(access_token.to_string());
+        record.provider_data.enrollment_id = Some(enrollment_id.to_string());
+        record.set_authorized(Utc::now(), Utc::now() + Duration::days(90));
+        record
+    }
+
+    /// An authorize write that loses to a concurrent change removes the
+    /// enrollment it validated, so no live Teller access is left behind.
+    #[tokio::test]
+    async fn callback_that_loses_the_write_deletes_the_enrollment() {
+        let (inner, result) = callback_losing_the_write("c-lost", None, 1).await;
+
+        assert!(result.is_err(), "{result:?}");
+        let stored: ConsentRecord<TellerProviderData> =
+            inner.get_by_id("c-lost").await.unwrap().unwrap();
+        assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
+    }
+
+    /// A double submit whose second request loses the write to the first
+    /// answers as for an authorized consent and keeps the enrollment.
+    #[tokio::test]
+    async fn duplicate_callback_that_loses_the_write_keeps_the_enrollment() {
+        let winner = authorized_record("c-dup", "test-token", "enr_1");
+        let (store, result) = callback_losing_the_write("c-dup", Some(winner), 0).await;
+
+        assert_eq!(
+            result.expect("the success redirect"),
+            "https://app.example.com/done?consentId=c-dup&installationId=inst-1&success=true"
+        );
+        let stored: ConsentRecord<TellerProviderData> = store
+            .get_by_id("c-dup")
+            .await
+            .expect("store read")
+            .expect("consent kept");
+        assert_eq!(stored.status(), ConsentRecordStatus::Authorized);
+        assert_eq!(
+            stored.provider_data.access_token.as_deref(),
+            Some("test-token")
+        );
+        assert_eq!(stored.provider_data.enrollment_id.as_deref(), Some("enr_1"));
+    }
+
+    /// A write lost to a consent authorized with another enrollment leaves
+    /// this one held by nothing, so it is removed.
+    #[tokio::test]
+    async fn callback_that_loses_the_write_to_another_enrollment_deletes_its_own() {
+        let winner = authorized_record("c-other", "other-token", "enr_2");
+        let (store, result) = callback_losing_the_write("c-other", Some(winner), 1).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(DomainError::InvalidConsentStatus {
+                    status: bdp_core::consent::ConsentStatus::Active,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        let stored: ConsentRecord<TellerProviderData> = store
+            .get_by_id("c-other")
+            .await
+            .expect("store read")
+            .expect("consent kept");
+        assert_eq!(stored.provider_data.enrollment_id.as_deref(), Some("enr_2"));
     }
 
     #[tokio::test]

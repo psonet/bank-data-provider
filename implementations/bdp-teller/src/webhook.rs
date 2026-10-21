@@ -193,6 +193,7 @@ where
 
         if record.status() != status {
             let consent_id = record.consent_id.clone();
+            let read_at = record.updated_at;
             let now = Utc::now();
             // Each status owns its data in a distinct state variant, so route to
             // the matching transition rather than assigning fields directly.
@@ -211,7 +212,13 @@ where
                     record.updated_at = now
                 }
             }
-            self.store.update(record).await?;
+            if !self.store.update_if_unchanged(record, read_at).await? {
+                // A 5xx makes Teller redeliver; the retry sees the current record.
+                return Err(DomainError::TemporarilyUnavailable {
+                    message: format!("consent {consent_id} changed while the webhook was handled"),
+                }
+                .into());
+            }
             info!(%consent_id, ?status, "Teller webhook updated consent status");
             return Ok(WebhookAction::StatusUpdated { consent_id, status });
         }

@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use volo_http::http::header::{CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use volo_http::http::StatusCode;
 use volo_http::response::Response;
@@ -32,7 +32,7 @@ use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
-use bdp_core::consent::{ConsentErrorCode, ConsentRecordState};
+use bdp_core::consent::{changed_consent_error, ConsentErrorCode, ConsentRecordState};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
@@ -192,6 +192,7 @@ where
         let consent_id = record.consent_id.clone();
         let installation_id = record.installation_id.clone();
         let redirect_url = record.redirect_url.to_string();
+        let read_at = record.updated_at;
 
         // Dispatch on the consent's current state:
         //   - AwaitingAuthorization: the expected case — exchange tokens below.
@@ -269,63 +270,72 @@ where
                 message: format!("Failed to exchange public token: {e}"),
             })?;
 
-        // 3. Update provider data
+        // Nothing uses the new Item unless the record below is written, so
+        // every failure from here on removes it rather than leave it live.
         let access_token = exchange.access_token.clone();
-        record.provider_data.access_token = Some(exchange.access_token);
-        record.provider_data.item_id = Some(exchange.item_id);
-        record.provider_data.link_token = None; // Clear for data minimization
+        let item_id = exchange.item_id.clone();
+        let authorized: Result<(), DomainError> = async {
+            // 3. Update provider data
+            record.provider_data.access_token = Some(exchange.access_token);
+            record.provider_data.item_id = Some(exchange.item_id);
+            record.provider_data.link_token = None; // Clear for data minimization
 
-        // Populate institution_id and accounts from metadata. The user picks
-        // the institution inside Hosted Link, so the actual selection may
-        // differ from the caller-requested one — the record follows reality.
-        if let Some(ref inst) = metadata.institution {
-            record.provider_data.institution_id = Some(inst.institution_id.clone());
+            // Populate institution_id and accounts from metadata. The user picks
+            // the institution inside Hosted Link, so the actual selection may
+            // differ from the caller-requested one — the record follows reality.
+            if let Some(ref inst) = metadata.institution {
+                record.provider_data.institution_id = Some(inst.institution_id.clone());
 
-            if record.institution_id != inst.institution_id {
-                warn!(
-                    requested_institution_id = %record.institution_id,
-                    actual_institution_id = %inst.institution_id,
-                    "Institution changed after Plaid Link (user selected different bank)",
-                );
-                record.institution_id = inst.institution_id.clone();
+                if record.institution_id != inst.institution_id {
+                    warn!(
+                        requested_institution_id = %record.institution_id,
+                        actual_institution_id = %inst.institution_id,
+                        "Institution changed after Plaid Link (user selected different bank)",
+                    );
+                    record.institution_id = inst.institution_id.clone();
+                }
             }
-        }
 
-        record.provider_data.available_account_ids =
-            metadata.accounts.iter().map(|a| a.id.clone()).collect();
+            record.provider_data.available_account_ids =
+                metadata.accounts.iter().map(|a| a.id.clone()).collect();
 
-        // 3b. Fetch consent expiration from Plaid.
-        //     Some institutions (mostly European) return a concrete expiration;
-        //     when absent we fall back to the configured default.
-        let item_response =
-            self.client
-                .item_get(&access_token)
-                .await
-                .map_err(|e| DomainError::ProviderError {
+            // 3b. Fetch consent expiration from Plaid.
+            //     Some institutions (mostly European) return a concrete expiration;
+            //     when absent we fall back to the configured default.
+            let item_response = self.client.item_get(&access_token).await.map_err(|e| {
+                DomainError::ProviderError {
                     message: format!("Failed to get item details: {e}"),
-                })?;
+                }
+            })?;
 
-        let expires_at = item_response
-            .item
-            .consent_expiration_time
-            .unwrap_or_else(|| {
-                // Config-derived; saturate rather than wrap so an absurd value
-                // means "far future" instead of "already expired".
-                let days = i64::try_from(self.default_consent_expiration_days).unwrap_or(i64::MAX);
-                Utc::now() + chrono::Duration::days(days)
-            });
+            let expires_at = item_response
+                .item
+                .consent_expiration_time
+                .unwrap_or_else(|| {
+                    // Config-derived; saturate rather than wrap so an absurd value
+                    // means "far future" instead of "already expired".
+                    let days =
+                        i64::try_from(self.default_consent_expiration_days).unwrap_or(i64::MAX);
+                    Utc::now() + chrono::Duration::days(days)
+                });
 
-        // 4. Mark as Authorized and record reconfirmation timestamp.
-        let item_id = record.provider_data.item_id.clone();
-        let now = Utc::now();
-        record.provider_data.last_confirmed_at = Some(now);
-        record.set_authorized(now, expires_at);
-        self.store.update(record).await?;
+            // 4. Mark as Authorized and record reconfirmation timestamp.
+            let now = Utc::now();
+            record.provider_data.last_confirmed_at = Some(now);
+            record.set_authorized(now, expires_at);
+            if !self.store.update_if_unchanged(record, read_at).await? {
+                return Err(changed_consent_error(self.store.as_ref(), &consent_id).await);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = authorized {
+            self.remove_item(&consent_id, &item_id, &access_token).await;
+            return Err(e);
+        }
 
         // Register item_id → consent_id for O(1) webhook lookup.
-        if let Some(ref item_id) = item_id {
-            self.store.set_provider_ref(item_id, &consent_id).await?;
-        }
+        self.store.set_provider_ref(&item_id, &consent_id).await?;
 
         info!(%consent_id, "Plaid consent authorized via callback");
 
@@ -335,6 +345,14 @@ where
             redirect_url: Some(redirect_url),
             link_error: None,
         })
+    }
+
+    /// Remove an Item the callback exchanged but could not record.
+    async fn remove_item(&self, consent_id: &str, item_id: &str, access_token: &str) {
+        warn!(%consent_id, "Consent not authorized after the token exchange, removing the new Plaid Item");
+        if let Err(e) = self.client.item_remove(access_token).await {
+            error!(%consent_id, %item_id, error = %e, "Failed to remove the Plaid Item; it is orphaned");
+        }
     }
 }
 
@@ -419,7 +437,7 @@ mod tests {
     use std::collections::HashMap;
 
     use chrono::Utc;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use bdp_core::consent::{
@@ -1010,5 +1028,165 @@ mod tests {
             diff < 5,
             "expires_at should be ~{custom_days} days from now, diff was {diff}s"
         );
+    }
+
+    // ── Consent changed while Plaid was called ────────────────────
+
+    /// What another request does to the consent while the callback waits on
+    /// Plaid's `/item/get`.
+    #[derive(Clone, Copy)]
+    enum RacingWrite {
+        Revoke,
+        Delete,
+    }
+
+    /// Answers `/item/get` only after applying the racing write, so the write
+    /// lands after the callback read the record and exchanged the token.
+    struct RaceThenAnswer {
+        store: Arc<TestStore>,
+        race: RacingWrite,
+    }
+
+    impl wiremock::Respond for RaceThenAnswer {
+        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+            futures::executor::block_on(async {
+                match self.race {
+                    RacingWrite::Revoke => {
+                        let mut record: ConsentRecord<PlaidProviderData> =
+                            self.store.get_by_id("consent-race").await.unwrap().unwrap();
+                        record.set_revoked(Utc::now());
+                        self.store.update(record).await.unwrap();
+                    }
+                    RacingWrite::Delete => {
+                        ConsentStore::<PlaidProviderData>::delete(&*self.store, "consent-race")
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+            ResponseTemplate::new(200).set_body_json(item_get_body())
+        }
+    }
+
+    fn item_get_body() -> serde_json::Value {
+        serde_json::json!({
+            "item": {
+                "item_id": "item-sandbox-123",
+                "institution_id": "ins_3",
+                "error": null,
+                "available_products": [],
+                "billed_products": ["transactions"],
+                "update_type": "background",
+                "consent_expiration_time": null,
+                "webhook": null
+            },
+            "request_id": "req-789"
+        })
+    }
+
+    /// Expect the exchanged Item to be removed exactly once.
+    async fn expect_item_removed(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .and(body_partial_json(
+                serde_json::json!({ "access_token": "access-sandbox-new-token" }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "request_id": "r" })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn callback_racing(
+        race: RacingWrite,
+    ) -> (Result<CallbackResult, DomainError>, Arc<TestStore>) {
+        let store = Arc::new(make_store());
+        ConsentStore::<PlaidProviderData>::save(&*store, make_pending_record("consent-race", None))
+            .await
+            .unwrap();
+
+        let server = MockServer::start().await;
+        mount_link_token_get(&server, "ins_3").await;
+        mount_exchange(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(RaceThenAnswer {
+                store: Arc::clone(&store),
+                race,
+            })
+            .mount(&server)
+            .await;
+        expect_item_removed(&server).await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let handler = PlaidCallbackHandler::new(client, Arc::clone(&store), TEST_EXPIRATION_DAYS);
+        (handler.process_callback("consent-race").await, store)
+    }
+
+    #[tokio::test]
+    async fn test_callback_does_not_overwrite_a_concurrent_revoke() {
+        let (result, store) = callback_racing(RacingWrite::Revoke).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(DomainError::InvalidConsentStatus {
+                    status: bdp_core::consent::ConsentStatus::Revoked,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        let record: ConsentRecord<PlaidProviderData> =
+            store.get_by_id("consent-race").await.unwrap().unwrap();
+        assert_eq!(record.status(), ConsentRecordStatus::Revoked);
+        assert_eq!(record.provider_data.access_token, None);
+        let by_item: Option<ConsentRecord<PlaidProviderData>> =
+            store.get_by_provider_ref("item-sandbox-123").await.unwrap();
+        assert!(by_item.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_callback_removes_the_item_of_a_concurrently_deleted_consent() {
+        let (result, store) = callback_racing(RacingWrite::Delete).await;
+
+        assert!(
+            matches!(result, Err(DomainError::ConsentNotFound { .. })),
+            "{result:?}"
+        );
+        let record: Option<ConsentRecord<PlaidProviderData>> =
+            store.get_by_id("consent-race").await.unwrap();
+        assert!(record.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_callback_removes_the_item_when_a_step_after_the_exchange_fails() {
+        let server = MockServer::start().await;
+        mount_link_token_get(&server, "ins_3").await;
+        mount_exchange(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        expect_item_removed(&server).await;
+
+        let store = Arc::new(make_store());
+        ConsentStore::<PlaidProviderData>::save(&*store, make_pending_record("consent-1", None))
+            .await
+            .unwrap();
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let handler = PlaidCallbackHandler::new(client, Arc::clone(&store), TEST_EXPIRATION_DAYS);
+
+        let result = handler.process_callback("consent-1").await;
+        assert!(
+            matches!(result, Err(DomainError::ProviderError { .. })),
+            "{result:?}"
+        );
+        let record: ConsentRecord<PlaidProviderData> =
+            store.get_by_id("consent-1").await.unwrap().unwrap();
+        assert_eq!(record.status(), ConsentRecordStatus::AwaitingAuthorization);
     }
 }

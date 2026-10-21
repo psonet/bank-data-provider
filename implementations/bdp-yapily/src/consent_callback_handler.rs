@@ -23,7 +23,8 @@ use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
 use bdp_core::consent::{
-    record_status_to_domain, ConsentErrorCode, ConsentRecord, ConsentRecordState,
+    changed_consent_error, record_status_to_domain, ConsentErrorCode, ConsentRecord,
+    ConsentRecordState,
 };
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
@@ -345,6 +346,7 @@ where
         let consent_id = record.consent_id.clone();
         let installation_id = record.installation_id.clone();
         let redirect_url = record.redirect_url.to_string();
+        let read_at = record.updated_at;
         let redirect = |bank_error| CallbackResult {
             consent_id: consent_id.clone(),
             installation_id: installation_id.clone(),
@@ -411,17 +413,23 @@ where
                     params.error.as_deref().unwrap_or("<unset>"),
                 );
                 record.set_error(now, code, error_detail);
-                self.store.update(record).await?;
+                if !self.store.update_if_unchanged(record, read_at).await? {
+                    return Err(changed_consent_error(self.store.as_ref(), &consent_id).await);
+                }
                 return Ok(redirect(Some(code)));
             }
             HostedOutcome::Expired => {
                 record.set_expired(now);
-                self.store.update(record).await?;
+                if !self.store.update_if_unchanged(record, read_at).await? {
+                    return Err(changed_consent_error(self.store.as_ref(), &consent_id).await);
+                }
                 return Ok(redirect(Some(ConsentErrorCode::UrlExpired)));
             }
             HostedOutcome::Revoked => {
                 record.set_revoked(now);
-                self.store.update(record).await?;
+                if !self.store.update_if_unchanged(record, read_at).await? {
+                    return Err(changed_consent_error(self.store.as_ref(), &consent_id).await);
+                }
                 return Ok(redirect(Some(
                     classified_error.unwrap_or(ConsentErrorCode::Unknown),
                 )));
@@ -463,7 +471,9 @@ where
 
         record.provider_data.last_confirmed_at = Some(now);
         record.set_authorized(now, expires_at);
-        self.store.update(record).await?;
+        if !self.store.update_if_unchanged(record, read_at).await? {
+            return Err(changed_consent_error(self.store.as_ref(), &consent_id).await);
+        }
 
         info!(
             %consent_id,

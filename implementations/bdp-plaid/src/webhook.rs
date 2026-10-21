@@ -488,6 +488,7 @@ where
             "Updating consent status from webhook",
         );
 
+        let read_at = record.updated_at;
         let now = Utc::now();
         match &new_status {
             ConsentRecordStatus::ReauthorizationRequired => {
@@ -507,7 +508,15 @@ where
                 record.updated_at = now
             }
         }
-        self.store.update(record).await?;
+        if !self.store.update_if_unchanged(record, read_at).await? {
+            // A 5xx makes Plaid redeliver; the retry sees the current record.
+            return Err(DomainError::TemporarilyUnavailable {
+                message: format!(
+                    "consent for item {item_id} changed while the webhook was handled"
+                ),
+            }
+            .into());
+        }
 
         Ok(WebhookAction::ConsentStatusUpdate {
             item_id: item_id.to_string(),
@@ -1225,6 +1234,133 @@ mod tests {
             updated.status(),
             ConsentRecordStatus::ReauthorizationRequired
         );
+    }
+
+    /// A store whose conditional updates always find the record changed:
+    /// another writer got there between the read and the write.
+    struct ConflictingStore(TestStore);
+
+    impl ConsentStore<PlaidProviderData> for ConflictingStore {
+        async fn save(&self, record: ConsentRecord<PlaidProviderData>) -> Result<(), DomainError> {
+            self.0.save(record).await
+        }
+
+        async fn get_by_id(
+            &self,
+            consent_id: &str,
+        ) -> Result<Option<ConsentRecord<PlaidProviderData>>, DomainError> {
+            self.0.get_by_id(consent_id).await
+        }
+
+        async fn find_pending_by_installation_and_institution(
+            &self,
+            installation_id: &str,
+            institution_id: &str,
+        ) -> Result<Option<ConsentRecord<PlaidProviderData>>, DomainError> {
+            self.0
+                .find_pending_by_installation_and_institution(installation_id, institution_id)
+                .await
+        }
+
+        async fn update(
+            &self,
+            record: ConsentRecord<PlaidProviderData>,
+        ) -> Result<(), DomainError> {
+            self.0.update(record).await
+        }
+
+        async fn update_if_unchanged(
+            &self,
+            _record: ConsentRecord<PlaidProviderData>,
+            _expected_updated_at: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+
+        async fn delete(&self, consent_id: &str) -> Result<(), DomainError> {
+            ConsentStore::<PlaidProviderData>::delete(&self.0, consent_id).await
+        }
+
+        async fn list_all(&self) -> Result<Vec<ConsentRecord<PlaidProviderData>>, DomainError> {
+            self.0.list_all().await
+        }
+
+        async fn find_by<F>(
+            &self,
+            predicate: F,
+        ) -> Result<Option<ConsentRecord<PlaidProviderData>>, DomainError>
+        where
+            F: Fn(&ConsentRecord<PlaidProviderData>) -> bool + Send + Sync,
+        {
+            self.0.find_by(predicate).await
+        }
+
+        async fn set_provider_ref(
+            &self,
+            provider_ref: &str,
+            consent_id: &str,
+        ) -> Result<(), DomainError> {
+            ConsentStore::<PlaidProviderData>::set_provider_ref(&self.0, provider_ref, consent_id)
+                .await
+        }
+
+        async fn get_by_provider_ref(
+            &self,
+            provider_ref: &str,
+        ) -> Result<Option<ConsentRecord<PlaidProviderData>>, DomainError> {
+            self.0.get_by_provider_ref(provider_ref).await
+        }
+
+        async fn delete_provider_ref(&self, provider_ref: &str) -> Result<(), DomainError> {
+            ConsentStore::<PlaidProviderData>::delete_provider_ref(&self.0, provider_ref).await
+        }
+    }
+
+    /// A status update that loses the race to another writer answers 5xx,
+    /// so Plaid redelivers the webhook against the record as it is now.
+    #[tokio::test]
+    async fn test_webhook_losing_a_concurrent_write_answers_5xx() {
+        let sk = make_signing_key();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/webhook_verification_key/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(jwk_response_from_key(&sk, "ES256", None)),
+            )
+            .mount(&server)
+            .await;
+        let store = ConflictingStore(make_store());
+        save_with_ref(&store, make_consent_record("consent-race", "item-race")).await;
+        let key_cache = Arc::new(JwkKeyCache::new(Arc::new(PlaidClient::new_without_auth(
+            &server.uri(),
+        ))));
+        let state = Arc::new(WebhookState {
+            handler: Arc::new(PlaidWebhookHandler::new(key_cache, Arc::new(store))),
+        });
+
+        let body = r#"{"webhook_type":"ITEM","webhook_code":"USER_PERMISSION_REVOKED","item_id":"item-race"}"#;
+        let jwt = make_test_jwt(&sk, body.as_bytes(), 0);
+        let err = state
+            .handler
+            .handle_webhook(&jwt, body.as_bytes())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                WebhookError::Processing(DomainError::TemporarilyUnavailable { .. })
+            ),
+            "{err:?}"
+        );
+
+        let response = handle_webhook::<ConflictingStore>(
+            Extension(Arc::clone(&state)),
+            PlaidVerificationHeader(make_test_jwt(&sk, body.as_bytes(), 0)),
+            body.to_string(),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]

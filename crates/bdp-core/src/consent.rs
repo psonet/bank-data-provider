@@ -60,6 +60,16 @@ pub trait ConsentStore<D: Clone + Send + Sync + Debug>: Send + Sync {
         record: ConsentRecord<D>,
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
 
+    /// Update a consent record only if the stored one still has
+    /// `expected_updated_at`, i.e. nothing wrote or deleted it since the
+    /// caller read it. Every state transition restamps `updated_at`.
+    /// Returns `false`, having written nothing, when the record changed.
+    fn update_if_unchanged(
+        &self,
+        record: ConsentRecord<D>,
+        expected_updated_at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<bool, DomainError>> + Send;
+
     /// Delete a consent record by its internal ID.
     fn delete(&self, consent_id: &str) -> impl Future<Output = Result<(), DomainError>> + Send;
 
@@ -310,6 +320,33 @@ where
 }
 
 // ── Domain mapping helpers ──────────────────────────────────────────────────
+
+/// The error for a conditional update that found `consent_id` changed since
+/// it was read: the status the consent has now, or that it is gone.
+pub async fn changed_consent_error<D, S>(store: &S, consent_id: &str) -> DomainError
+where
+    D: Clone + Send + Sync + Debug,
+    S: ConsentStore<D>,
+{
+    match store.get_by_id(consent_id).await {
+        Ok(Some(record)) => DomainError::InvalidConsentStatus {
+            consent_id: consent_id.to_string(),
+            status: record_status_to_domain(&record.status()),
+        },
+        Ok(None) => DomainError::ConsentNotFound {
+            consent_id: consent_id.to_string(),
+        },
+        Err(e) => e,
+    }
+}
+
+/// A consent written by someone else while this request was changing it.
+/// Retryable: the next attempt reads the record as it is now.
+fn changed_while(consent_id: &str, operation: &str) -> DomainError {
+    DomainError::TemporarilyUnavailable {
+        message: format!("consent {consent_id} changed while it was being {operation}; retry"),
+    }
+}
 
 /// The domain [`ConsentStatus`] a stored record status is reported as.
 pub fn record_status_to_domain(status: &ConsentRecordStatus) -> ConsentStatus {
@@ -724,6 +761,7 @@ where
         if record.status() == ConsentRecordStatus::Revoked {
             info!(consent_id, "Consent already revoked, ignore request");
         } else {
+            let read_at = record.updated_at;
             // 2. Revoke at provider only in Authorized state
             if record.status() == ConsentRecordStatus::Authorized {
                 self.provider.revoke(&record.provider_data).await?;
@@ -731,7 +769,9 @@ where
 
             // 3. Update local status
             record.set_revoked(Utc::now());
-            self.store.update(record).await?;
+            if !self.store.update_if_unchanged(record, read_at).await? {
+                return Err(changed_while(consent_id, "revoked"));
+            }
             info!(consent_id, "Consent revoked");
         }
 
@@ -781,6 +821,20 @@ where
                 consent_id: consent_id.to_string(),
                 status: record_status_to_domain(&record.status()),
             });
+        }
+
+        // Only a pending consent can gain a grant from a callback. Restamp it before
+        // anything is torn down, so a callback that read it earlier loses its write.
+        if record.status() == ConsentRecordStatus::AwaitingAuthorization {
+            let mut fenced = record.clone();
+            fenced.updated_at = Utc::now();
+            if !self
+                .store
+                .update_if_unchanged(fenced, record.updated_at)
+                .await?
+            {
+                return Err(changed_while(consent_id, "deleted"));
+            }
         }
 
         // Capture the provider_ref index key before the record is gone, so the
@@ -1302,6 +1356,24 @@ mod tests {
                 Err(DomainError::ConsentNotFound {
                     consent_id: record.consent_id,
                 })
+            }
+        }
+
+        async fn update_if_unchanged(
+            &self,
+            record: ConsentRecord<TestProviderData>,
+            expected_updated_at: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            let mut records = self.records.write().await;
+            match records
+                .iter_mut()
+                .find(|r| r.consent_id == record.consent_id)
+            {
+                Some(existing) if existing.updated_at == expected_updated_at => {
+                    *existing = record;
+                    Ok(true)
+                }
+                _ => Ok(false),
             }
         }
 
@@ -1977,6 +2049,23 @@ mod tests {
         async fn update(&self, record: ConsentRecord<TestProviderData>) -> Result<(), DomainError> {
             *self.record.lock().expect("lock poisoned") = Some(record);
             Ok(())
+        }
+
+        async fn update_if_unchanged(
+            &self,
+            record: ConsentRecord<TestProviderData>,
+            expected_updated_at: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            let mut stored = self.record.lock().expect("lock poisoned");
+            if stored
+                .as_ref()
+                .is_some_and(|r| r.updated_at == expected_updated_at)
+            {
+                *stored = Some(record);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
 
         async fn delete(&self, _consent_id: &str) -> Result<(), DomainError> {
@@ -3288,6 +3377,57 @@ mod tests {
                 "the provider item must survive for the retry"
             );
             assert!(store.get_by_id("c-syncing").await.unwrap().is_some());
+        }
+
+        /// Retention ages a consent from `updated_at`: a terminal consent whose
+        /// delete failed stays due, so the next sweep retries it.
+        #[tokio::test]
+        async fn test_failed_delete_of_a_terminal_consent_leaves_updated_at_unchanged() {
+            let old = record("c-old", revoked(40), chrono::Duration::days(40));
+            let read_at = old.updated_at;
+            let (service, store, _provider) =
+                service_with_eraser(vec![old], Arc::new(CountingEraser::refusing())).await;
+
+            let err = ConsentOperations::delete_consent(service.as_ref(), "c-old")
+                .await
+                .expect_err("the eraser refuses");
+
+            assert!(matches!(err, DomainError::SyncInProgress { .. }), "{err:?}");
+            let stored = store
+                .get_by_id("c-old")
+                .await
+                .expect("store read")
+                .expect("consent kept");
+            assert_eq!(stored.updated_at, read_at);
+        }
+
+        /// A callback that read a pending consent before a delete started must
+        /// lose its write, even when the delete then fails.
+        #[tokio::test]
+        async fn test_failed_delete_of_a_pending_consent_restamps_it() {
+            let pending = record(
+                "c-pending",
+                ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                    provider_ref: String::new(),
+                    authorization_url_expires_at: Utc::now(),
+                }),
+                chrono::Duration::hours(30),
+            );
+            let read_at = pending.updated_at;
+            let (service, store, _provider) =
+                service_with_eraser(vec![pending], Arc::new(CountingEraser::refusing())).await;
+
+            let err = ConsentOperations::delete_consent(service.as_ref(), "c-pending")
+                .await
+                .expect_err("the eraser refuses");
+
+            assert!(matches!(err, DomainError::SyncInProgress { .. }), "{err:?}");
+            let stored = store
+                .get_by_id("c-pending")
+                .await
+                .expect("store read")
+                .expect("consent kept");
+            assert!(stored.updated_at > read_at, "{stored:?}");
         }
 
         #[tokio::test]
