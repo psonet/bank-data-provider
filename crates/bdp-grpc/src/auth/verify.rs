@@ -54,6 +54,8 @@ struct JwtClaims {
     iss: String,
 }
 
+// Truncation to whole seconds is the documented behaviour for fractional NumericDates.
+#[allow(clippy::cast_possible_truncation)]
 fn numeric_date<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     let seconds = f64::deserialize(deserializer)?;
     Ok(seconds as i64)
@@ -86,6 +88,7 @@ impl JwtVerifier {
 
     /// Verifies the token in the request metadata, mapping every failure to
     /// a generic `UNAUTHENTICATED` status.
+    #[allow(clippy::result_large_err)]
     pub async fn verify(&self, metadata: &MetadataMap) -> Result<(), Status> {
         self.check(metadata).await.map_err(|err| {
             tracing::warn!(error = %err, "Rejecting request: service token verification failed");
@@ -158,7 +161,8 @@ impl JwtVerifier {
 
         let now = chrono::Utc::now().timestamp();
         // saturating_add: a hostile exp near i64::MAX must not overflow
-        if claims.exp.saturating_add(self.clock_skew.as_secs() as i64) <= now {
+        let skew = i64::try_from(self.clock_skew.as_secs()).unwrap_or(i64::MAX);
+        if claims.exp.saturating_add(skew) <= now {
             return Err(AuthError::Expired);
         }
         if !self.allowed_issuers.contains(&claims.iss) {
