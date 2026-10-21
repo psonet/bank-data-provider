@@ -167,7 +167,7 @@ Legend:
 | callback success → **Authorized** *(Yapily)* | set | n/a | **set**¹ | set¹ | set | `consent_callback_handler.rs:461-480` (yapily) |
 | callback success → **Authorized** *(Plaid)* | set | n/a | **set**² | set³ | set | `consent_callback_handler.rs:330-357` (plaid) |
 | callback success → **Authorized** *(mock)* | set | n/a | set | set | set | `consent_page.rs:249-265` |
-| callback failure / cancel → **Error** (only once the provider confirms the failure) | set | set | n/a | — | set | `consent_callback_handler.rs:385-397` (yapily) |
+| callback failure / cancel → **Error** (only once the provider confirms the failure; Teller only for a token Teller accepted) | set | set | n/a | — | set | `consent_callback_handler.rs:409-424` (yapily) |
 | force-refresh reconcile → **provider status** | set | set?⁴ | set?⁴ | set | set | `consent.rs:367-402` |
 | refresh signals reauth → **ReauthorizationRequired** | set | n/a⁵ | n/a | — | set | `consent.rs:407-416` |
 | Plaid webhook → **ReauthRequired / Expired / Revoked / Error** | set | set?⁶ | n/a | — | set | `webhook.rs:441-503` |

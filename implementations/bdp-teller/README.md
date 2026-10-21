@@ -20,7 +20,9 @@ Teller differs from the other providers in three ways that shape this crate:
   (`GET /connect?consent_id=...`), which embeds the widget and POSTs the
   enrollment access token to `POST /callback?consent_id=...`. The callback
   validates the selected institution, records the token, indexes the enrollment
-  id for webhooks, and marks the consent authorized.
+  id for webhooks, and marks the consent authorized. A callback with a missing or
+  invalid enrollment signature, or a token Teller refuses, gets a 400 and leaves
+  the consent pending; a Teller outage gets a 502, also leaving it pending.
 - **Hand-written REST client.** Teller publishes no OpenAPI spec, so
   `client.rs` is a thin `reqwest` wrapper (no `progenitor`/`build.rs`).
 

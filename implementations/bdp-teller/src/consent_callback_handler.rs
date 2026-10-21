@@ -25,12 +25,12 @@ use volo_http::server::route::{get, post, Router};
 use volo_http::server::IntoResponse;
 use volo_http::utils::Extension;
 
-use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
+use bdp_core::consent::{record_status_to_domain, ConsentErrorCode, ConsentRecordStatus};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 
-use crate::client::TellerClient;
+use crate::client::{TellerClient, TellerError};
 use crate::integration::{accounts_with_ach_routing, TellerProviderData};
 
 /// HTML page template embedded at compile time.
@@ -113,7 +113,8 @@ where
     ///
     /// Returns the URL to redirect the user's browser to (the client app's
     /// redirect with the standard `consentId`/`installationId`/`success`
-    /// params), or a [`DomainError`] when the consent cannot be resolved.
+    /// params), or a [`DomainError`] when the consent cannot be resolved or the
+    /// callback does not carry a verified, working Teller access token.
     async fn process_callback(
         &self,
         consent_id: &str,
@@ -143,7 +144,7 @@ where
         if record.status() != ConsentRecordStatus::AwaitingAuthorization {
             return Err(DomainError::InvalidConsentStatus {
                 consent_id: consent_id.to_string(),
-                status: bdp_core::consent::ConsentStatus::Pending,
+                status: record_status_to_domain(&record.status()),
             });
         }
 
@@ -153,13 +154,8 @@ where
         // callback POSTs. Done before any API call so a forgery costs nothing.
         if let Some(ref key) = self.token_signing_key {
             let (Some(uid), Some(eid)) = (user_id.as_deref(), enrollment_id.as_deref()) else {
-                return self
-                    .mark_error(
-                        record,
-                        ConsentErrorCode::ProviderError,
-                        "missing user_id/enrollment_id for signature verification".to_string(),
-                    )
-                    .await;
+                warn!(%consent_id, "Teller callback: missing user_id/enrollment_id for signature verification");
+                return Err(callback_rejected());
             };
             let nonce = record.provider_data.nonce.clone().unwrap_or_default();
             if !verify_enrollment_signature(
@@ -172,13 +168,7 @@ where
                 &signatures,
             ) {
                 warn!(%consent_id, "Teller callback: enrollment signature verification failed");
-                return self
-                    .mark_error(
-                        record,
-                        ConsentErrorCode::ProviderError,
-                        "enrollment signature verification failed".to_string(),
-                    )
-                    .await;
+                return Err(callback_rejected());
             }
             info!(%consent_id, "Teller enrollment signature verified");
         }
@@ -187,15 +177,20 @@ where
         // the institution the user actually selected in Teller Connect.
         let accounts = match self.client.list_accounts(&access_token).await {
             Ok(accounts) => accounts,
+            Err(
+                e @ TellerError::Api {
+                    http_status: 401 | 403,
+                    ..
+                },
+            ) => {
+                warn!(%consent_id, error = %e, "Teller callback: access token refused by Teller");
+                return Err(callback_rejected());
+            }
             Err(e) => {
                 warn!(%consent_id, error = %e, "Teller callback: list_accounts failed");
-                return self
-                    .mark_error(
-                        record,
-                        ConsentErrorCode::ProviderError,
-                        format!("Teller list_accounts failed: {e}"),
-                    )
-                    .await;
+                return Err(DomainError::ProviderError {
+                    message: "Teller account lookup failed".into(),
+                });
             }
         };
 
@@ -326,6 +321,14 @@ where
     }
 }
 
+/// The one answer to a callback without a verified, accepted Teller token;
+/// the reason is logged, not returned.
+fn callback_rejected() -> DomainError {
+    DomainError::InvalidRequest {
+        message: "Teller callback rejected".into(),
+    }
+}
+
 // ── HTTP wiring ──────────────────────────────────────────────────────────────
 
 /// Query parameters for both the page and the callback.
@@ -443,8 +446,12 @@ where
         ),
         Err(e) => {
             warn!(consent_id = %query.consent_id, error = %e, "Teller callback failed");
+            let status = match e {
+                DomainError::ProviderError { .. } => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::BAD_REQUEST,
+            };
             json_response(
-                StatusCode::BAD_REQUEST,
+                status,
                 &CallbackResponse {
                     success: false,
                     redirect: None,
@@ -713,6 +720,36 @@ mod tests {
             .process_callback("nope", "tok".to_string(), None, None, vec![])
             .await;
         assert!(matches!(result, Err(DomainError::ConsentNotFound { .. })));
+    }
+
+    #[tokio::test]
+    async fn callback_for_a_failed_consent_reports_its_status() {
+        let store = make_store();
+        let mut record = pending_record("c-err");
+        record.set_error(
+            Utc::now(),
+            ConsentErrorCode::ProviderError,
+            "boom".to_string(),
+        );
+        ConsentStore::<TellerProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+        let handler = make_handler(store, "http://127.0.0.1:1");
+
+        let result = handler
+            .process_callback("c-err", "tok".to_string(), None, None, vec![])
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(DomainError::InvalidConsentStatus {
+                    status: bdp_core::consent::ConsentStatus::Error,
+                    ..
+                })
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[tokio::test]
@@ -1025,7 +1062,7 @@ mod tests {
             "enr_1",
             "sandbox",
         );
-        let redirect = handler
+        let result = handler
             .process_callback(
                 "c-bad",
                 "test-token".to_string(),
@@ -1033,12 +1070,159 @@ mod tests {
                 Some("enr_1".to_string()),
                 vec![sig],
             )
+            .await;
+
+        assert_rejected_and_pending(&store, "c-bad", result).await;
+    }
+
+    #[tokio::test]
+    async fn callback_without_enrollment_ids_is_rejected_when_signing_key_set() {
+        let store = make_store();
+        ConsentStore::<TellerProviderData>::save(&*store, pending_record("c-ids"))
             .await
             .unwrap();
-        assert!(redirect.contains("success=false"));
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let handler = make_handler_with_key(
+            store.clone(),
+            "http://127.0.0.1:1",
+            Some(signing_key.verifying_key()),
+        );
 
-        let updated: ConsentRecord<TellerProviderData> =
-            store.get_by_id("c-bad").await.unwrap().unwrap();
-        assert_eq!(updated.status(), ConsentRecordStatus::Error);
+        let result = handler
+            .process_callback("c-ids", "test-token".to_string(), None, None, vec![])
+            .await;
+
+        assert_rejected_and_pending(&store, "c-ids", result).await;
+    }
+
+    #[tokio::test]
+    async fn callback_with_unusable_token_is_rejected() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = make_store();
+        ConsentStore::<TellerProviderData>::save(&*store, pending_record("c-tok"))
+            .await
+            .unwrap();
+        let handler = make_handler(store.clone(), &server.uri());
+
+        let result = handler
+            .process_callback("c-tok", "forged-token".to_string(), None, None, vec![])
+            .await;
+
+        assert_rejected_and_pending(&store, "c-tok", result).await;
+    }
+
+    async fn assert_rejected_and_pending(
+        store: &TestStore,
+        consent_id: &str,
+        result: Result<String, DomainError>,
+    ) {
+        match result {
+            Err(DomainError::InvalidRequest { message }) => {
+                assert_eq!(message, "Teller callback rejected");
+            }
+            other => panic!("expected InvalidRequest, got: {other:?}"),
+        }
+        assert_pending(store, consent_id).await;
+    }
+
+    async fn assert_pending(store: &TestStore, consent_id: &str) {
+        let record: ConsentRecord<TellerProviderData> =
+            store.get_by_id(consent_id).await.unwrap().unwrap();
+        assert_eq!(record.status(), ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(record.provider_data.access_token, None);
+    }
+
+    /// POST the callback for `consent_id` through the HTTP handler and return
+    /// its status and JSON body.
+    async fn post_callback(
+        handler: TellerConnectHandler<TestStore>,
+        consent_id: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = handle_callback(
+            Extension(Arc::new(ConnectState {
+                handler: Arc::new(handler),
+            })),
+            Query(ConsentQuery {
+                consent_id: consent_id.to_string(),
+            }),
+            r#"{"access_token": "some-token"}"#.to_string(),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .unwrap();
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    async fn pending_handler(
+        consent_id: &str,
+        base_url: &str,
+    ) -> (Arc<TestStore>, TellerConnectHandler<TestStore>) {
+        let store = make_store();
+        ConsentStore::<TellerProviderData>::save(&*store, pending_record(consent_id))
+            .await
+            .unwrap();
+        let handler = make_handler(store.clone(), base_url);
+        (store, handler)
+    }
+
+    #[tokio::test]
+    async fn callback_with_refused_token_returns_400_with_the_opaque_message() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let (store, handler) = pending_handler("c-401", &server.uri()).await;
+
+        let (status, body) = post_callback(handler, "c-401").await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], CALLBACK_FAILED);
+        assert_pending(&store, "c-401").await;
+    }
+
+    #[tokio::test]
+    async fn callback_with_teller_5xx_returns_502_and_stays_pending() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let (store, handler) = pending_handler("c-500", &server.uri()).await;
+
+        let (status, _) = post_callback(handler, "c-500").await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_pending(&store, "c-500").await;
+    }
+
+    #[tokio::test]
+    async fn callback_with_teller_unreachable_returns_502_and_stays_pending() {
+        let (store, handler) = pending_handler("c-down", "http://127.0.0.1:1").await;
+
+        let (status, _) = post_callback(handler, "c-down").await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_pending(&store, "c-down").await;
     }
 }
