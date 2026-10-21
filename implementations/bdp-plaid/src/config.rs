@@ -310,7 +310,7 @@ impl PlaidConfig {
         // Inbound gRPC auth is mandatory in all build modes; devmode only
         // relaxes the HTTPS requirement on the JWKS URL.
         if let Err(err) = self.auth.validate(cfg!(feature = "devmode")) {
-            panic!("{err}");
+            panic!("{err:#}");
         }
     }
 }
