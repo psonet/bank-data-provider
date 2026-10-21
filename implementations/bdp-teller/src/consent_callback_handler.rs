@@ -509,7 +509,8 @@ where
             },
         ),
         Err(e) => {
-            warn!(consent_id = %query.consent_id, error = %e, "Teller callback failed");
+            // Debug-escaped: both can carry the caller's query value.
+            warn!(consent_id = ?query.consent_id, error = ?e.to_string(), "Teller callback failed");
             let status = match e {
                 DomainError::ProviderError { .. } => StatusCode::BAD_GATEWAY,
                 _ => StatusCode::BAD_REQUEST,

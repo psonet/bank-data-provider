@@ -35,7 +35,7 @@ use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
     FingerprintServiceServer, GetEpochRequest, GetEpochResponse, GetSealedBatchRequest,
     GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, SealState,
 };
-use bdp_fingerprint::{FingerprintClient, FingerprintConfig, RecordFingerprint};
+use bdp_fingerprint::{FingerprintClient, FingerprintConfig, RecordFingerprint, UnsignedClaimPage};
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange, TransactionStatus};
 use bdp_integration::types::{Currency, Money};
@@ -46,10 +46,10 @@ use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_seal_codec::request::{ClaimPageFields, ClaimPageItem, SealRequestFields};
 use bdp_sync_commitment::{BatchCommitment, CommitmentChange, CommitmentProof};
 use bdp_sync_exchange_rate::{
-    ConvertedChange, HasRecord, NotConverted, Quoted, ReferenceSkip, Settlement,
+    ConvertedChange, HasRecord, HasSettlement, NotConverted, Quoted, ReferenceSkip, Settlement,
 };
 use bdp_sync_fingerprint::{
-    FingerprintBatchInfo, FingerprintSealer, NotFingerprinted, TransactionSyncFingerprinter,
+    claim, FingerprintBatchInfo, FingerprintSealer, NotFingerprinted, TransactionSyncFingerprinter,
 };
 use bdp_sync_prover::fold::FoldAccumulator;
 use bdp_sync_prover::request_signer::test_util::registered_signer;
@@ -160,6 +160,8 @@ struct FakeFs {
     /// A fingerprint the service records as this cursor's that the caller
     /// never saw — a divergence between the two views of the batch.
     phantom_claim: Option<[u8; 32]>,
+    /// Item ids the service leaves out of its answer.
+    omitted_items: HashSet<String>,
     /// Proposed seal attempts, by `(cursor, pool)`, in the order proposed.
     sealed: Arc<Mutex<HashMap<PoolKey, Vec<Attempt>>>>,
     /// Every seal proposal received, in order.
@@ -187,6 +189,7 @@ impl Default for FakeFs {
             late_items: HashSet::new(),
             refused_items: HashMap::new(),
             phantom_claim: None,
+            omitted_items: HashSet::new(),
             sealed: Arc::default(),
             proposals: Arc::default(),
             unavailable: Arc::default(),
@@ -261,6 +264,14 @@ impl FakeFs {
                 .iter()
                 .map(|(id, refusal)| (id.to_string(), *refusal))
                 .collect(),
+            ..self
+        }
+    }
+
+    /// Leave these items out of the answer.
+    fn omitting(self, ids: &[&str]) -> Self {
+        Self {
+            omitted_items: ids.iter().map(|id| id.to_string()).collect(),
             ..self
         }
     }
@@ -450,6 +461,7 @@ impl FingerprintService for FakeFs {
         let results: Vec<ItemFingerprint> = req
             .transaction_batch
             .iter()
+            .filter(|item| !self.omitted_items.contains(item.item_id.as_str()))
             .map(|item| {
                 // A fingerprint that is distinct per item and reproducible here.
                 let mut f = [0u8; 32];
@@ -871,6 +883,51 @@ async fn run_against(
 }
 
 // ── tests ───────────────────────────────────────────────────────────────
+
+/// A record the stage filters out is not in the request, so an error names a
+/// record by its place among the request's items, not on the page.
+#[tokio::test]
+async fn a_missing_result_names_the_request_item() {
+    let income = TransactionChange::Added(Transaction::new(
+        "t2".to_string(),
+        "dbc:GB:NWBK".to_string(),
+        Money::new(Currency::Euro, 5, 0).expect("valid money"),
+        None,
+        Some(Utc::now() - Duration::days(2)),
+        "a refund".to_string(),
+        TransactionStatus::TransactionStatusPosted,
+        false,
+        false,
+    ));
+    let page: Vec<_> = vec![spending("t1"), income, spending("t3")]
+        .into_iter()
+        .map(settled_as_is)
+        .collect();
+    let now = Utc::now();
+    let items: Vec<_> = page
+        .iter()
+        .filter_map(|change| claim::request_for(change.record(), change.settlement(), now).ok())
+        .map(|request| request.item)
+        .collect();
+    assert_eq!(items.len(), 2, "the income record is filtered out");
+
+    let client = serve(FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting(&["t3"])).await;
+    let signer = signer(&enclave());
+    let page = UnsignedClaimPage::new(&[7u8; 32], &signer.attester(), &signer.enclave_pk(), &items);
+    let signature = signer
+        .sign_claim_page(&page.signing_body())
+        .expect("a registered signer signs");
+    let err = client
+        .compute_batch(page.signed(&signature.signature))
+        .await
+        .expect_err("t3 has no result");
+
+    assert_eq!(err.request_item(), Some(1));
+    assert_eq!(
+        err.to_string(),
+        "fingerprint service response is missing request item 1 of 2"
+    );
+}
 
 #[tokio::test]
 async fn a_record_this_batch_won_arrives_with_its_fingerprint() {

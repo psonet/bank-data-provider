@@ -761,7 +761,7 @@ impl ConsentIntegration for YapilyIntegration {
 
         info!(
             account_id,
-            bank_identifier = %bank_identifier,
+            scheme = %self.bank_identifier_scheme,
             "Resolved domestic bank code from IBAN",
         );
 

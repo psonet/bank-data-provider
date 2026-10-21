@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use bdp_fingerprint::{
-    FingerprintClient, FingerprintRequestItem, RecordFingerprint, UnsignedClaimPage,
+    FingerprintClient, FingerprintError, FingerprintRequestItem, RecordFingerprint,
+    UnsignedClaimPage,
 };
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange};
@@ -360,6 +361,24 @@ where
             self.metrics
                 .fingerprint_call_duration_seconds
                 .observe(started.elapsed().as_secs_f64());
+            if let Some(request_item) = result
+                .as_ref()
+                .err()
+                .and_then(FingerprintError::request_item)
+            {
+                // Records filtered above are not in the request, so map back.
+                let page_position = prepared
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, prepared)| prepared.is_ok())
+                    .nth(request_item)
+                    .map(|(position, _)| position);
+                debug!(
+                    request_item,
+                    ?page_position,
+                    "fingerprint error names this record"
+                );
+            }
 
             match result {
                 Ok(outcomes) => {

@@ -292,14 +292,12 @@ where
     if is_reauth {
         info!(
             consent_id,
-            consent_token = %consent_token,
             %expires_at,
             "Mock bank consent re-authorized (recovery), expiration extended",
         );
     } else {
         info!(
             consent_id,
-            consent_token = %consent_token,
             %expires_at,
             "Mock bank consent authorized",
         );

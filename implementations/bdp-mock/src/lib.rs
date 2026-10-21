@@ -176,6 +176,11 @@ fn parse_account_id(s: &str) -> Result<Uuid, DomainError> {
     })
 }
 
+/// `url` without its query, which carries the signature that authorizes it.
+fn without_query(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(page, _)| page)
+}
+
 // ── MockIntegration ────────────────────────────────────────────────────
 
 /// Mock bank integration implementing all three provider traits.
@@ -249,7 +254,7 @@ impl ConsentIntegration for MockIntegration {
         info!(
             consent_id = %consent_id_str,
             institution_id,
-            %authorization_url,
+            authorization_url = without_query(&authorization_url),
             "Mock consent initialized",
         );
 
@@ -382,7 +387,7 @@ impl ConsentIntegration for MockIntegration {
 
         info!(
             consent_id = %consent_id_str,
-            %authorization_url,
+            authorization_url = without_query(&authorization_url),
             "Consent recovery: new authorization URL generated",
         );
 
@@ -682,11 +687,7 @@ impl AccountIntegration for MockIntegration {
             })
             .observe(api_start.elapsed().as_secs_f64());
 
-        info!(
-            consent_token,
-            count = accounts.len(),
-            "Mock accounts loaded"
-        );
+        info!(count = accounts.len(), "Mock accounts loaded");
 
         Ok(accounts.into_iter().map(Account::from).collect())
     }
@@ -736,6 +737,18 @@ mod tests {
 
     fn test_keys() -> CursorKeys {
         CursorKeys::installed([0x5C; 32])
+    }
+
+    #[test]
+    fn without_query_drops_the_signed_parameters() {
+        assert_eq!(
+            without_query("https://bank.example/consent?consent_id=c-1&bank=b&sig=0a1b"),
+            "https://bank.example/consent"
+        );
+        assert_eq!(
+            without_query("https://bank.example/consent"),
+            "https://bank.example/consent"
+        );
     }
 
     #[test]

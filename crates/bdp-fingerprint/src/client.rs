@@ -676,14 +676,12 @@ impl FingerprintClient {
             by_id.insert(result.item_id.as_ref(), result);
         }
 
-        let mut outcomes = HashMap::with_capacity(item_ids.len());
-        for item_id in item_ids {
-            let result =
-                by_id
-                    .get(item_id.as_str())
-                    .ok_or_else(|| FingerprintError::MissingResult {
-                        item_id: item_id.clone(),
-                    })?;
+        let of = item_ids.len();
+        let mut outcomes = HashMap::with_capacity(of);
+        for (index, item_id) in item_ids.into_iter().enumerate() {
+            let result = by_id
+                .get(item_id.as_str())
+                .ok_or(FingerprintError::MissingResult { index, of })?;
 
             // A refused item carries no fingerprint (RFC-0019): its epoch is
             // one the service does not serve, and the rest of the page was
@@ -708,7 +706,8 @@ impl FingerprintClient {
                 bytes
                     .try_into()
                     .map_err(|_| FingerprintError::MalformedFingerprint {
-                        item_id: item_id.clone(),
+                        index,
+                        of,
                         len: bytes.len(),
                     })?;
 

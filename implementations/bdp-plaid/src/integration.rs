@@ -745,15 +745,11 @@ impl ConsentIntegration for PlaidIntegration {
             });
         };
 
-        // Logging the derived `{country}:{bank_id}` pair (or routing
-        // value) is DH-1-safe: this is the public output that ships
-        // on the wire in Transaction. The raw IBAN / full account
-        // number is NEVER logged. See `pick_account_bank_identifier`
-        // doc comment for the trust-boundary rationale.
+        // Only the scheme: the identifier names the user's bank account and
+        // stays out of logs like the raw IBAN / account number it comes from.
         info!(
             account_id,
             scheme = %scheme,
-            bank_identifier = %bank_identifier,
             "Resolved per-account bank identifier from Plaid /auth/get",
         );
         Ok(Some(bank_identifier))

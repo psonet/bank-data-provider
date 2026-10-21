@@ -316,7 +316,7 @@ where
         params: ConsentCallbackParams,
     ) -> Result<CallbackResult, DomainError> {
         info!(
-            application_user_id = %params.application_user_id,
+            application_user_id = ?params.application_user_id,
             consent_request_id = ?params.consent_request_id,
             has_error = params.error_source.is_some(),
             "Processing consent callback",
@@ -481,7 +481,7 @@ where
 
         info!(
             %consent_id,
-            application_user_id = %params.application_user_id,
+            application_user_id = ?params.application_user_id,
             %yapily_consent_id,
             "Consent authorized via callback",
         );
@@ -599,7 +599,7 @@ fn outcome_response(outcome: &CallbackOutcome) -> Response {
             message,
             bank_error,
         } => {
-            warn!(%message, ?bank_error, "Callback resulted in error");
+            warn!(?message, ?bank_error, "Callback resulted in error");
             plain_text(
                 StatusCode::BAD_REQUEST,
                 match bank_error {

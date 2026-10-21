@@ -170,7 +170,7 @@ where
             consent_id,
             account_id,
             %processing_version,
-            bank_identifier = ?bank_identifier,
+            bank_identifier_scheme = %bank_identifier.scheme,
             "Transaction sync context resolved",
         );
 
