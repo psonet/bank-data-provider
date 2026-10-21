@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use k256::ecdsa::VerifyingKey;
 use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::config::AuthConfig;
 
@@ -54,6 +54,9 @@ pub(super) struct JwksCache {
     ttl: Duration,
     min_refetch_interval: Duration,
     state: RwLock<CacheState>,
+    /// Serialises fetches so callers arriving during one wait for its result
+    /// instead of being rate-limited into `UnknownKey`.
+    refresh: Mutex<()>,
 }
 
 impl JwksCache {
@@ -71,6 +74,7 @@ impl JwksCache {
                 last_success: None,
                 last_attempt: None,
             }),
+            refresh: Mutex::new(()),
         }
     }
 
@@ -108,14 +112,19 @@ impl JwksCache {
     }
 
     /// Refetches the JWKS unless a fetch was already attempted within the
-    /// rate-limit interval (which also stops concurrent callers from
-    /// stampeding the authorization server).
+    /// rate-limit interval. Concurrent callers queue on `refresh` and return
+    /// as soon as the fetch they waited for has landed.
     ///
     /// The network call runs without holding the state lock, so a slow
     /// authorization server never blocks verification of cached keys.
     async fn maybe_refresh(&self) {
+        let waiting_since = Instant::now();
+        let _in_flight = self.refresh.lock().await;
         {
             let mut state = self.state.write().await;
+            if state.last_success.is_some_and(|t| t >= waiting_since) {
+                return;
+            }
             let attempt_allowed = state
                 .last_attempt
                 .is_none_or(|t| t.elapsed() >= self.min_refetch_interval);
@@ -346,5 +355,27 @@ mod tests {
             cache.get_key("rsa-kid").await,
             Err(AuthError::UnknownKey(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_caller_arriving_during_warm_up_waits_for_its_result() {
+        let server = MockServer::start().await;
+        let key = signing_key(7);
+        Mock::given(method("GET"))
+            .and(path(JWKS_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(jwks_body(&[(KID, key.verifying_key())]))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cache = cache(&server, 3600, 3600);
+
+        // `warm_up` starts the fetch first; the lookup must queue behind it
+        // rather than be rate-limited into `UnknownKey`.
+        let ((), looked_up) = tokio::join!(cache.warm_up(), cache.get_key(KID));
+        assert_eq!(looked_up.unwrap(), *key.verifying_key());
     }
 }
