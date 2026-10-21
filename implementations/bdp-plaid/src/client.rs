@@ -1283,8 +1283,11 @@ impl PlaidClient {
 impl PlaidClient {
     /// Test-only constructor that skips authentication.
     /// Used with wiremock where API key verification is not needed.
+    ///
+    /// Without the generated client's timeouts, so a test on a paused clock
+    /// times out only where the code under test says so.
     pub(crate) fn new_without_auth(base_url: &str) -> Self {
-        let inner = api_client::Client::new(base_url);
+        let inner = api_client::Client::new_with_client(base_url, reqwest::Client::new());
         Self { inner }
     }
 }

@@ -105,7 +105,7 @@ prettyplease = "0.2"
 
 [dev-dependencies]
 # Testing — async runtime and HTTP mocking
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 wiremock = "0.6"
 rand_core = { version = "0.6", features = ["getrandom"] }
 # In-process tracing capture for log-content assertions (DH-1, DH-3 tests)
