@@ -38,6 +38,18 @@ pub(super) enum AuthError {
     IssuerNotAllowed(String),
 }
 
+/// Token fields chosen by the caller are logged escaped and truncated, so a
+/// rejected request cannot flood or forge log lines.
+pub(super) fn abridged(value: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    let shown: String = value.chars().take(MAX_CHARS).collect();
+    if value.chars().count() > MAX_CHARS {
+        format!("{shown:?}…")
+    } else {
+        format!("{shown:?}")
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct JwtHeader {
     alg: String,
@@ -130,7 +142,7 @@ impl JwtVerifier {
             .map_err(|e| AuthError::InvalidToken(format!("header JSON parse failed: {e}")))?;
 
         if header.alg != "ES256K" {
-            return Err(AuthError::UnsupportedAlgorithm(header.alg));
+            return Err(AuthError::UnsupportedAlgorithm(abridged(&header.alg)));
         }
         let kid = header
             .kid
@@ -166,7 +178,7 @@ impl JwtVerifier {
             return Err(AuthError::Expired);
         }
         if !self.allowed_issuers.contains(&claims.iss) {
-            return Err(AuthError::IssuerNotAllowed(claims.iss));
+            return Err(AuthError::IssuerNotAllowed(abridged(&claims.iss)));
         }
 
         Ok(())

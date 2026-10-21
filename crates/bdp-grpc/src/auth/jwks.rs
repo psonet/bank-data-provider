@@ -112,7 +112,7 @@ impl JwksCache {
             .keys
             .get(kid)
             .copied()
-            .ok_or_else(|| AuthError::UnknownKey(kid.to_string()))
+            .ok_or_else(|| AuthError::UnknownKey(super::verify::abridged(kid)))
     }
 
     /// Refetches the JWKS unless a fetch was already attempted within the
