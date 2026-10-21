@@ -186,8 +186,12 @@ What the contract says, as the client uses it:
   describe where it came from. The client records `time_window.start_time`
   in the delivered `exchange_rate.quoted_at`.
 - A failed call is a `Status`. The client classifies by code
-  (`UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED` retryable;
-  `INVALID_ARGUMENT`, `NOT_FOUND`, `INTERNAL` permanent) and refines by the
+  (`UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED`, `UNKNOWN`
+  and, against the contract's advice, `INTERNAL` retryable, as the
+  fingerprint client does; `INVALID_ARGUMENT`, `NOT_FOUND` permanent; an
+  answer that does not match the queries fails the call retryably, while
+  an unusable rate or an unknown item status stays that query's
+  permanent answer) and refines by the
   typed detail in the trailer, mapping it to the skip reasons below; a
   status without a decodable detail keeps its code's classification. This
   is the decoder `bdp-fingerprint` already has.
@@ -304,9 +308,9 @@ Failure policy is the fingerprint stage's:
 |---|---|
 | Same currency | `settlement_amount = amount`, rate exactly one; claimed |
 | Rate obtained (and, under `refuse`, checked within tolerance) | `settlement_amount`, `exchange_rate` set; claimed |
-| Retryable error (transport, deadline, rate-limited) | The request fails with a retryable status before any claim of the page goes out; the cursor does not advance; the consumer retries the page |
-| Permanent error (unsupported pair, no rate for the instant, a service failure, overflow) | Delivered with `settlement_amount_skip_reason` and **not claimed**: `fingerprint_skip_reason = NOT_SETTLEABLE`; the batch totals and seals over the records that were |
-| Reference check refused (`refuse` mode: a breach, or a check that could not run) | As a permanent error, with `RATE_OUT_OF_TOLERANCE` or `RATE_UNCHECKED` and the rate still on `exchange_rate` (RFC-0018) |
+| Retryable error (transport, deadline, rate-limited, `INTERNAL`, an answer that does not match the queries) | The request fails with a retryable status before any claim of the page goes out; the cursor does not advance; the consumer retries the page |
+| Permanent error (unsupported pair, no rate for the instant, an unusable rate, a batch refused as too large, overflow) | Delivered with `settlement_amount_skip_reason` and **not claimed**: `fingerprint_skip_reason = NOT_SETTLEABLE`; the batch totals and seals over the records that were |
+| Reference check refused (`refuse` mode: a breach, or a check that could not run) | As a permanent error, with `RATE_OUT_OF_TOLERANCE` or `RATE_UNCHECKED` and the rate still on `exchange_rate` (RFC-0018); a check waiting on a bank's first answer fails the request as a retryable error instead |
 | No `settlement_currency` on the request | The request fails with `INVALID_ARGUMENT` before anything loads, as for a code that is not ISO 4217: without a settlement currency no record could be settled, so none could be claimed |
 
 ### What the wire carries

@@ -226,7 +226,7 @@ async fn an_unknown_item_status_is_no_rate_for_that_query_and_is_counted() {
 }
 
 #[tokio::test]
-async fn a_batch_with_mismatched_refs_fails_the_call_permanently() {
+async fn a_batch_with_mismatched_refs_fails_the_call_retryably() {
     for corruption in [
         Corruption::DuplicateRef,
         Corruption::UnaskedRef,
@@ -244,10 +244,10 @@ async fn a_batch_with_mismatched_refs_fails_the_call_permanently() {
             .await
             .expect_err("malformed");
         assert!(
-            matches!(err, ExchangeRateError::MalformedResponse { .. }),
+            matches!(err, ExchangeRateError::IncompleteResponse { .. }),
             "{corruption:?}: {err:?}"
         );
-        assert!(!err.is_retryable(), "{corruption:?}");
+        assert!(err.is_retryable(), "{corruption:?}");
     }
 }
 

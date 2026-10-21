@@ -85,6 +85,17 @@ pub struct RateQuery {
 /// currency, or for that instant.
 pub type RatesResult = Result<Vec<Result<Rate, ExchangeRateError>>, ExchangeRateError>;
 
+/// One query's answer for a [`RatesResult`], or the whole set's failure when
+/// the answer failed retryably: a per-query `Err` must be permanent.
+pub fn per_query_answer(
+    answer: Result<Rate, ExchangeRateError>,
+) -> Result<Result<Rate, ExchangeRateError>, ExchangeRateError> {
+    match answer {
+        Err(e) if e.is_retryable() => Err(e),
+        answer => Ok(answer),
+    }
+}
+
 /// Where the pipeline gets a rate from.
 ///
 /// Two methods, one of which is enough to implement: a test substitutes a
@@ -127,10 +138,7 @@ pub trait ExchangeRateSource: Send + Sync {
                     started.elapsed(),
                     None,
                 );
-                match result {
-                    Err(e) if e.is_retryable() => return Err(e),
-                    result => out.push(result),
-                }
+                out.push(per_query_answer(result)?);
             }
             Ok(out)
         }
@@ -394,14 +402,11 @@ impl GrpcExchangeRateSource {
                         took,
                         None,
                     );
-                    match result {
-                        Ok(quoted) => {
-                            session.remember(key.source, quote, quoted.valid_until, &quoted.rate);
-                            out.push((index, Ok(quoted.rate)));
-                        }
-                        Err(e) if e.is_retryable() => return Err(e),
-                        Err(e) => out.push((index, Err(e))),
-                    }
+                    let answer = result.map(|quoted| {
+                        session.remember(key.source, quote, quoted.valid_until, &quoted.rate);
+                        quoted.rate
+                    });
+                    out.push((index, per_query_answer(answer)?));
                 }
                 Ok(out)
             })
@@ -538,7 +543,8 @@ fn merge_chunks(
 /// Match a batch answer to the queries it was asked for, by `ref`, and read
 /// each item. A response that answers a `ref` never asked, answers one
 /// twice, or leaves one unanswered is malformed as a whole: the client
-/// cannot tell which queries the answers cover.
+/// cannot tell which queries the answers cover. An item that failed
+/// retryably fails the call too.
 fn map_results(
     results: Vec<WireResult>,
     keys: &[RateQuery],
@@ -550,7 +556,7 @@ fn map_results(
         let index = usize::try_from(result.r#ref)
             .ok()
             .filter(|index| *index < keys.len())
-            .ok_or_else(|| ExchangeRateError::MalformedResponse {
+            .ok_or_else(|| ExchangeRateError::IncompleteResponse {
                 what: format!(
                     "batch answered ref {} which the request never asked ({} queries)",
                     result.r#ref,
@@ -558,20 +564,22 @@ fn map_results(
                 ),
             })?;
         if out[index].is_some() {
-            return Err(ExchangeRateError::MalformedResponse {
+            return Err(ExchangeRateError::IncompleteResponse {
                 what: format!("batch answered ref {} twice", result.r#ref),
             });
         }
         out[index] = Some(item_result(result, keys[index], quote, session));
     }
-    out.into_iter()
+    let answers: Vec<Result<Rate, ExchangeRateError>> = out
+        .into_iter()
         .enumerate()
         .map(|(index, answer)| {
-            answer.ok_or_else(|| ExchangeRateError::MalformedResponse {
+            answer.ok_or_else(|| ExchangeRateError::IncompleteResponse {
                 what: format!("batch left ref {index} unanswered"),
             })
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    answers.into_iter().map(per_query_answer).collect()
 }
 
 /// Read one batch item for the query it answers.
@@ -585,7 +593,7 @@ fn item_result(
     if status == ItemStatus::ITEM_STATUS_OK {
         let response = result
             .rate
-            .ok_or_else(|| ExchangeRateError::MalformedResponse {
+            .ok_or_else(|| ExchangeRateError::IncompleteResponse {
                 what: format!("batch item ref {} is OK but carries no rate", result.r#ref),
             })?;
         let quoted = quoted_from_response(response, quote, key.at)?;
@@ -644,7 +652,7 @@ fn quoted_from_response(
 ) -> Result<Quoted, ExchangeRateError> {
     let money = response
         .rate
-        .ok_or_else(|| ExchangeRateError::MalformedResponse {
+        .ok_or_else(|| ExchangeRateError::IncompleteResponse {
             what: "no rate in the answer".to_string(),
         })?;
 
@@ -873,12 +881,12 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_rate_is_malformed() {
+    fn a_missing_rate_is_incomplete() {
         let mut r = reply(840, 1, 0);
         r.rate = None;
         assert!(matches!(
             rate_from_response(r, Currency::UsDollar, at()),
-            Err(ExchangeRateError::MalformedResponse { .. })
+            Err(ExchangeRateError::IncompleteResponse { .. })
         ));
     }
 

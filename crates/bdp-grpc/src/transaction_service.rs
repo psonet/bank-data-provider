@@ -305,7 +305,9 @@ fn reference_skip_reason_to_proto(reason: Option<ReferenceSkip>) -> ProtoReferen
         None => P::REFERENCE_SKIP_REASON_UNSPECIFIED,
         Some(ReferenceSkip::Disabled) => P::REFERENCE_SKIP_REASON_DISABLED,
         Some(ReferenceSkip::NoRoute) => P::REFERENCE_SKIP_REASON_NO_ROUTE,
-        Some(ReferenceSkip::Unavailable) => P::REFERENCE_SKIP_REASON_UNAVAILABLE,
+        Some(ReferenceSkip::Unavailable | ReferenceSkip::Pending | ReferenceSkip::Inconsistent) => {
+            P::REFERENCE_SKIP_REASON_UNAVAILABLE
+        }
         Some(ReferenceSkip::SameCurrency) => P::REFERENCE_SKIP_REASON_SAME_CURRENCY,
         Some(ReferenceSkip::OutsideWindow) => P::REFERENCE_SKIP_REASON_OUTSIDE_WINDOW,
     }

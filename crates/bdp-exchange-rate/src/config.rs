@@ -160,7 +160,9 @@ pub enum ReferenceMode {
     /// delivers the record without a settlement amount, with skip reason
     /// `RATE_OUT_OF_TOLERANCE`; a rate the check could not judge (no
     /// route, a bank not fetched, an instant outside the window) delivers
-    /// it with `RATE_UNCHECKED` and the reference skip reason saying why.
+    /// it with `RATE_UNCHECKED` and the reference skip reason saying why;
+    /// while a bank that could judge it is still due its first answer,
+    /// the request fails retryably instead.
     /// Either way the record still carries the rate and the route it was
     /// judged by, and — a record belonging in a settlement batch only when
     /// it can be settled — is not claimed into the deduplication batch.

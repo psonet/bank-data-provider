@@ -332,7 +332,7 @@ async fn an_unknown_item_status_is_rate_unavailable_and_counted() {
 }
 
 #[tokio::test]
-async fn a_duplicate_ref_fails_the_call_as_permanent_and_the_page_says_so() {
+async fn a_duplicate_ref_fails_the_request() {
     let fake = quoting_fake().corrupting(Some(Corruption::DuplicateRef));
     let (stage, metrics) = stage_over(
         &fake,
@@ -343,7 +343,7 @@ async fn a_duplicate_ref_fails_the_call_as_permanent_and_the_page_says_so() {
         ]],
     )
     .await;
-    let batch = stage
+    let err = stage
         .load_changes(
             "consent",
             "account",
@@ -351,15 +351,43 @@ async fn a_duplicate_ref_fails_the_call_as_permanent_and_the_page_says_so() {
             first_page(Currency::UsDollar),
         )
         .await
-        .expect("permanent: the page is served, not the request failed");
-    assert_eq!(batch.changes[0].settlement, Err(NotConverted::ServiceError));
-    assert_eq!(batch.changes[1].settlement, Err(NotConverted::ServiceError));
+        .expect_err("retryable: the request fails, the page is not served");
     assert!(
-        batch.changes[2].settlement.is_ok(),
-        "a record needing no call is unaffected"
+        matches!(err, DomainError::TemporarilyUnavailable { .. }),
+        "{err:?}"
     );
-    assert_eq!(calls_counted(&metrics, "malformed_response"), 1);
-    assert_eq!(records_counted(&metrics, "service_error"), 2);
+    assert_eq!(calls_counted(&metrics, "incomplete_response"), 1);
+    assert_eq!(records_counted(&metrics, "service_error"), 0);
+}
+
+/// An `INTERNAL` from the rate service fails the request: served, the page
+/// would leave every foreign-currency record unsettled and never claimed.
+#[tokio::test]
+async fn an_internal_error_fails_the_request_rather_than_the_records() {
+    let fake = quoting_fake().failing_with(Some(volo_grpc::Code::Internal));
+    let (stage, metrics) = stage_over(
+        &fake,
+        vec![vec![
+            TransactionChange::Added(tx("a", Currency::Euro, 10, at(1, 1))),
+            TransactionChange::Added(tx("same", Currency::UsDollar, 10, at(1, 1))),
+        ]],
+    )
+    .await;
+    let err = stage
+        .load_changes(
+            "consent",
+            "account",
+            "token",
+            first_page(Currency::UsDollar),
+        )
+        .await
+        .expect_err("fails");
+    assert!(
+        matches!(err, DomainError::TemporarilyUnavailable { .. }),
+        "{err:?}"
+    );
+    assert_eq!(calls_counted(&metrics, "internal"), 1);
+    assert_eq!(records_counted(&metrics, "service_error"), 0);
 }
 
 #[tokio::test]

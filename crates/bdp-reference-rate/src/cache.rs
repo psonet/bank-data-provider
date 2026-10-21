@@ -31,6 +31,9 @@ struct SourceState {
     /// Whether any fetch from this source has succeeded. Until one has, the
     /// source yields no reference (`unavailable`) rather than an absent one.
     fetched: bool,
+    /// Whether a fetch from this source has failed. A source that neither
+    /// succeeded nor failed yet is pending: its first answer is still due.
+    failed: bool,
 }
 
 /// One day's rows across sources, after carry-forward: the input of that
@@ -130,10 +133,22 @@ impl CacheState {
         self.sources[index].fetched
     }
 
+    /// Record that a fetch from source `index` failed.
+    pub(crate) fn mark_failed(&mut self, index: usize) {
+        self.sources[index].failed = true;
+    }
+
     /// The sources that have not answered a fetch yet, by index.
     pub(crate) fn unanswered(&self) -> Vec<usize> {
         (0..self.sources.len())
             .filter(|&i| !self.sources[i].fetched)
+            .collect()
+    }
+
+    /// The sources whose first fetch has neither succeeded nor failed yet.
+    pub(crate) fn pending(&self) -> Vec<usize> {
+        (0..self.sources.len())
+            .filter(|&i| !self.sources[i].fetched && !self.sources[i].failed)
             .collect()
     }
 
