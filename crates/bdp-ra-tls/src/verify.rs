@@ -133,6 +133,7 @@ pub fn verify_peer_certificate(
                 summary.platform_tcb,
                 summary.policy_bits,
                 ChipEvidence {
+                    vmpl: Some(summary.vmpl),
                     chip_id: Some(summary.chip_id),
                     cert_chip_id: summary.cert_chip_id,
                     signing_key: Some(summary.signing_key),
@@ -172,6 +173,7 @@ pub fn verify_peer_certificate(
             measurement: &measurement,
             platform_tcb: &facts_tcb,
             policy_bits: facts_bits,
+            vmpl: chip.vmpl,
             chip_id: chip.chip_id.as_ref().map(|c| &c[..]),
             cert_chip_id: chip.cert_chip_id.as_ref().map(|c| &c[..]),
             signing_key: chip.signing_key,
@@ -200,6 +202,7 @@ pub fn verify_peer_certificate(
 /// The chip facts of an SEV-SNP report; all `None` for the Local profile.
 #[derive(Default)]
 struct ChipEvidence {
+    vmpl: Option<u32>,
     chip_id: Option<[u8; 64]>,
     cert_chip_id: Option<[u8; 64]>,
     signing_key: Option<ReportSigningKey>,

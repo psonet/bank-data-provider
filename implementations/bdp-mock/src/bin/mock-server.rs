@@ -343,9 +343,15 @@ async fn main() {
     let root: ConfigRoot = loader.resolve().expect("failed to resolve config");
     let config = root.mock;
 
+    let bank_data_options = config
+        .bank_data_connection_string
+        .parse()
+        .expect("mock.bank_data_connection_string is not a PostgreSQL connection string");
     info!(
         bank_name = %config.bank_name,
-        bank_data_connection = %bdp_store::redact_connection_string(&config.bank_data_connection_string),
+        bank_data_host = %bdp_store::pg_host(&bank_data_options),
+        bank_data_port = bank_data_options.get_port(),
+        bank_data_database = bank_data_options.get_database().unwrap_or_default(),
         min_accounts = config.generation.min_accounts,
         max_accounts = config.generation.max_accounts,
         min_transactions = config.generation.min_transactions,
@@ -357,7 +363,7 @@ async fn main() {
     let bank_data_pool = PgPoolOptions::new()
         .max_connections(config.bank_data_sql.pool_size)
         .idle_timeout(Duration::from_secs(config.bank_data_sql.pool_idle_timeout))
-        .connect(&config.bank_data_connection_string)
+        .connect_with(bank_data_options)
         .await
         .expect("failed to connect to bank data PostgreSQL");
 

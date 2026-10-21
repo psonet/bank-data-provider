@@ -22,7 +22,9 @@ pub mod sync_head;
 pub mod wiring;
 
 pub use commitment::CommitmentStoreKv;
-pub use config::{CommitmentConfig, CommonConsentConfig, SqlStoreConfig, StoreConfig};
+pub use config::{
+    CommitmentConfig, CommonConsentConfig, ConnectionString, SqlStoreConfig, StoreConfig,
+};
 pub use consent::ConsentStoreKv;
 pub use envelope::{
     today, Activation, EnvelopeConfig, EnvelopeError, EnvelopeKeyring, EnvelopeKvStore,
@@ -34,8 +36,8 @@ pub use heartbeat::{BeatOutcome, Heartbeat};
 pub use snapshot::SnapshotStoreKv;
 pub use sync_head::SyncHeadStoreKv;
 pub use wiring::{
-    open_stores_and_run, redact_connection_string, wire_sealed_stores, RunWithStores, SealedStores,
-    NAMESPACES,
+    open_stores_and_run, pg_host, redact_connection_string, wire_sealed_stores, RunWithStores,
+    SealedStores, NAMESPACES,
 };
 
 use bdp_integration::error::DomainError;

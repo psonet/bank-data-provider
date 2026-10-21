@@ -210,6 +210,7 @@ fn test_snp_peer_with_a_revoked_chain_is_rejected_by_crls() {
         PkiSource {
             measurement: [0x4D; 48],
             debug: false,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -293,18 +294,16 @@ async fn test_handshake_fails_when_server_is_not_local_accepted() {
 struct PkiSource {
     measurement: [u8; 48],
     debug: bool,
+    vmpl: u32,
 }
 
 impl ReportSource for PkiSource {
     fn identity_report(&self, report_data: [u8; 64]) -> Result<RawSnpReport, SnpError> {
         let pki = TestPki::get();
+        let mut report = unsigned_report(report_data, self.measurement, self.debug, 21);
+        report.vmpl = self.vmpl;
         Ok(RawSnpReport {
-            report: pki.sign_report(unsigned_report(
-                report_data,
-                self.measurement,
-                self.debug,
-                21,
-            )),
+            report: pki.sign_report(report),
             cert_chain: pki.chain.clone(),
         })
     }
@@ -331,6 +330,7 @@ fn test_snp_identity_verifies_against_injected_root_and_production_policy() {
         PkiSource {
             measurement: [0x4D; 48],
             debug: false,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -357,6 +357,7 @@ fn test_snp_identity_verifies_against_injected_root_and_production_policy() {
         PkiSource {
             measurement: [0x4D; 48],
             debug: true,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -371,6 +372,7 @@ fn test_snp_identity_verifies_against_injected_root_and_production_policy() {
         PkiSource {
             measurement: [0x00; 48],
             debug: false,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -389,6 +391,7 @@ fn test_snp_evidence_transplanted_to_another_certificate_fails_binding() {
         PkiSource {
             measurement: [0x4D; 48],
             debug: false,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -416,6 +419,7 @@ async fn test_mutual_handshake_between_two_snp_enclaves() {
     let source = || PkiSource {
         measurement: [0x4D; 48],
         debug: false,
+        vmpl: 0,
     };
     let a = SnpAttester::new(source(), manifest("production"));
     let b = SnpAttester::new(source(), manifest("production"));
@@ -516,4 +520,22 @@ async fn test_an_idle_connection_is_dropped_after_the_handshake_timeout() {
         (Duration::from_millis(1900)..Duration::from_secs(5)).contains(&elapsed),
         "{elapsed:?}"
     );
+}
+
+/// A peer whose report was requested below VMPL 0 is refused.
+#[test]
+fn test_snp_peer_below_vmpl0_is_rejected() {
+    let source = PkiSource {
+        measurement: [0x4D; 48],
+        debug: false,
+        vmpl: 1,
+    };
+    let identity =
+        issue_identity(&SnpAttester::new(source, manifest("production"))).expect("issue");
+    match verify_peer_certificate(&identity.certificate, &snp_policy(None)) {
+        Err(RaTlsError::Policy(v)) => {
+            assert_eq!(v, vec![PolicyViolation::VmplNotZero { vmpl: 1 }]);
+        }
+        other => panic!("a report below VMPL 0 must be rejected: {other:?}"),
+    }
 }

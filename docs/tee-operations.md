@@ -289,9 +289,13 @@ Pass `--after <sequence>:<root>` from the previous run to check
 policy flags, and `--amd-crl <file>` (section 10) for a SEV-SNP stream.
 
 The exit code is 1 whenever a signature, a proof or the commitment
-signature fails to verify, whatever the flags. Add `--require-production`
-to also gate on the policies (attestation, source, registration, an
-unattested stream); against the mock provider that gate fails by design
+signature fails to verify, or the stream's `SyncCommitment` lacks the
+enclave key, the commitment signature, the manifest or the sync time
+needed to verify them, whatever the flags. A stream that ends without a
+`SyncCommitment` verifies nothing; it fails under `--after` or
+`--require-production` and otherwise exits 0. Add
+`--require-production` to also gate on the policies (attestation, source,
+registration); against the mock provider that gate fails by design
 (`provider is mock`, `all-zero sealing key`, development SRS, no
 jurisdiction rule for `mock`, no upstream pinned). A production registry
 must carry `measurements`, `tcb_floors`, `srs_digests` and `upstream_pins`
@@ -775,7 +779,8 @@ wrong URL, key id or API key fails before any verification or signing.
 
 The CLI **verifies the document before signing**: on SEV-SNP the chain to
 AMD's roots, the report signature, the identity binding of the enclave key
-and manifest digest, debug and migration off, and the CRL when passed; the
+and manifest digest, debug and migration off, a report requested at VMPL 0,
+and the CRL when passed; the
 measurement and TCB that go into the registration are read out of the
 verified report, never typed. It also refuses a request whose
 `runtime_manifest` does not hash to its `rm_digest`. A local-profile
@@ -839,7 +844,7 @@ cli attester register \
   --registration registration.hex \
   --identity-request /var/lib/bdp/identity-request.json \
   --amd-crl milan.crl
-# SEV-SNP report verified: chain to AMD's roots, identity binding, debug and migration off, chain not revoked
+# SEV-SNP report verified: chain to AMD's roots, identity binding, debug and migration off, VMPL 0, chain not revoked
 # Product line: Milan (from the VCEK issuer)
 # Registration certifies the verified document (attester 0x5e4A…)
 # register transaction
@@ -1045,7 +1050,8 @@ Verification order, as the CLI does it and as a consumer should:
    (RFC-0016, section 10) — is checked against the verifier's
    `revoked_chip_ids`; the production policy refuses a chain it could not
    check, a stale list, an empty measurement list, empty TCB floors, a
-   masked or unbound chip id, and a VLEK-signed report. Pass `&[]` for
+   masked or unbound chip id, a VLEK-signed report, and a report requested
+   at a VMPL other than 0. Pass `&[]` for
    `crls` when the caller holds none. Both return the
    **measurement read from the verified document**; never trust a
    measurement from anywhere else. A local document's summary also names
@@ -2516,6 +2522,12 @@ puts real digests there.
   the production policy therefore rejects it (`this verifier supports the
   VCEK only`). A cloud image that attests with a VLEK cannot be verified
   here; use a host that serves the VCEK chain.
+- **Only VMPL 0 reports are accepted under production.** A report states
+  the VMPL it was requested at; one requested from a less privileged
+  level, as a guest OS under an SVSM does, is rejected by the production
+  and peer policies
+  (`report was requested at VMPL 1, only VMPL 0 is accepted`), and
+  `cli attester sign` refuses to certify it.
 - **Trusted development roots.** A local-profile stream prints
   `Local key:`, the P-384 key that signed the document. With
   `local_attestation_keys` empty any key is accepted (the development
