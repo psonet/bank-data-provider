@@ -8,7 +8,7 @@ complete drift check.
 | --- | --- |
 | Upstream repo | `fingerprint-service-next` |
 | Upstream path | `crates/fp-grpc/proto/net/pso/transaction_fingerprinting/` |
-| Vendored revision | `7b7de4ffdce03c9ef8a7f37eb74f589086cfd816` (`v0.18.0-1-g7b7de4f`, unreleased branch `feat/no-freeze-seal-on-request`; re-pin to the release tag: the two-step seal — a seal request proposes an attempt, `GetSealedBatch` reads one back by `seal_id` and reports its `state`) |
+| Vendored revision | `v0.20.0-rc.1` (`d9511ad`); re-pin to `v0.20.0` once it is released: claim pages and seals are authenticated by the BDP enclave's Ed25519 key (`page_sig`, `enclave_pk`, `enclave_sig`) instead of the attester key, and `AttesterRejectedError` became `EnclaveRejectedError` beside a new `EnclaveRegistryUnavailableError` |
 
 ## Files
 
@@ -28,14 +28,17 @@ the service pins its own `proto/`: a resync updates the pins in the same commit,
 so the API change is reviewable as what it is, and an edit made here by hand
 fails the test.
 
-## Where the service is looser than this IDL
+## What the service checks that this IDL cannot say
 
-`SealBatchRequest.attester_sig` is documented REQUIRED, but a service
-configured with `attesters { authenticate = false }` (upstream `0b4602d`,
-v0.15.0) skips the check: it ignores the field, accepts it empty and records
-the declared `attester` as is. A provider without `fingerprint.attester_key_file`
-relies on that and sends it empty; an authenticating service refuses that
-request with `PERMISSION_DENIED`.
+`ComputeBatchFingerprintRequest.page_sig` and `SealBatchRequest.enclave_sig`
+are Ed25519 signatures by the enclave over the layouts in
+`bdp_seal_codec::request`, verified under the request's `enclave_pk`. The
+service then requires that key to be an active L2 `EnclaveRegistry`
+deployment of the request's `attester`, so a deployment that is not
+registered there is refused with `PERMISSION_DENIED` (`EnclaveRejectedError`).
+A service configured with `authenticate = false` skips both checks. A service
+whose view of L2 is unavailable or stale answers `UNAVAILABLE`
+(`EnclaveRegistryUnavailableError`) rather than refusing.
 
 ## Why vendored
 

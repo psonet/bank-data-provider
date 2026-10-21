@@ -27,10 +27,10 @@ use volo::net::tls::{ClientTlsConfig, TlsConnector};
 use crate::config::{FingerprintConfig, TlsConfig};
 use crate::eligibility::{self, Ineligible, Window};
 use crate::error::FingerprintError;
-use crate::net::pso::transaction_fingerprinting::common::v1::{
-    AttesterRejectedError, DedupRejectedError,
-};
 use crate::net::pso::transaction_fingerprinting::common::v1::{Currency, Money};
+use crate::net::pso::transaction_fingerprinting::common::v1::{
+    DedupRejectedError, EnclaveRejectedError,
+};
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_request::Item, ComputeBatchFingerprintRequest, DedupStatus,
     Direction, EpochEntry as ProtoEpochEntry, FingerprintServiceClient,
@@ -38,6 +38,7 @@ use crate::net::pso::transaction_fingerprinting::fingerprint::v2::{
     GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, TransactionFingerprintData,
 };
 pub use bdp_seal_codec::epoch_entry::EpochEntry;
+use bdp_seal_codec::request::{ClaimPageFields, ClaimPageItem};
 
 /// A record's fingerprint: the 32-byte field element the service returned.
 ///
@@ -253,8 +254,11 @@ impl DedupVerdict {
     }
 }
 
-/// Length of a recoverable secp256k1 attester signature: `r(32) ‖ s(32) ‖ v(1)`.
-pub const ATTESTER_SIG_LEN: usize = 65;
+/// Length of an enclave signature (Ed25519).
+pub const ENCLAVE_SIG_LEN: usize = 64;
+
+/// Length of an enclave public key (Ed25519).
+pub const ENCLAVE_PK_LEN: usize = 32;
 
 /// Length of an attester's Ethereum address.
 pub const ATTESTER_ADDRESS_LEN: usize = 20;
@@ -262,11 +266,11 @@ pub const ATTESTER_ADDRESS_LEN: usize = 20;
 /// A seal the caller proposes for one batch (RFC-0015).
 ///
 /// Every field is the caller's own statement about a batch it claimed, and all
-/// but `attester` are covered by `attester_sig`, so nothing here can be
-/// altered in flight without the service recovering another signer and
-/// refusing the seal. The signature is produced where the attester key is —
-/// this client holds none — which is why the proposal arrives already signed,
-/// or unsigned when the deployment holds no key.
+/// of them are covered by `enclave_sig`
+/// (`bdp_seal_codec::request::SealRequestFields`), so nothing here can be
+/// altered in flight without the signature failing and the service refusing
+/// the seal. The signature is produced where the enclave key is — this client
+/// holds none — which is why the proposal arrives already signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealProposal {
     /// The batch cursor being sealed.
@@ -283,14 +287,121 @@ pub struct SealProposal {
     /// The fold of those fingerprints, which the service recomputes from its
     /// own finalized claims.
     pub f_fold: [u8; 32],
-    /// The Ethereum address of the attester the request claims to be.
+    /// The Ethereum address of the attester the request claims to be: the
+    /// attester L2's `EnclaveRegistry` must record for `enclave_pk`.
     pub attester: [u8; ATTESTER_ADDRESS_LEN],
-    /// The attester's recoverable signature over the request's canonical
-    /// bytes, or `None` for an unsigned proposal, sent with an empty
-    /// `attester_sig`. Only a service that does not authenticate attesters
-    /// (`attesters { authenticate = false }`) accepts one; any other refuses
-    /// it as [`FingerprintError::AttesterRejected`].
-    pub attester_sig: Option<[u8; ATTESTER_SIG_LEN]>,
+    /// The enclave key the proposal is signed with.
+    pub enclave_pk: [u8; ENCLAVE_PK_LEN],
+    /// The enclave's Ed25519 signature over the proposal. A service refuses a
+    /// signature that does not verify, or a key that is not an active
+    /// deployment of `attester`, as [`FingerprintError::EnclaveRejected`].
+    pub enclave_sig: [u8; ENCLAVE_SIG_LEN],
+}
+
+/// One page of records to claim, built for the wire and not yet signed.
+///
+/// A claim page writes to the service's replicated state — the first claim of
+/// a fingerprint wins it — so the service accepts one only with the enclave's
+/// signature over it (`page_sig`, `bdp_seal_codec::request::ClaimPageFields`).
+/// The page is built here, once, and the bytes to sign are rebuilt from the
+/// request itself ([`signing_body`](Self::signing_body)), exactly as the
+/// service rebuilds them from what it receives: what is signed is what is
+/// sent, with no second mapping of the records to drift from the first.
+#[derive(Debug, Clone)]
+pub struct UnsignedClaimPage {
+    request: ComputeBatchFingerprintRequest,
+}
+
+impl UnsignedClaimPage {
+    /// A page of `items` claimed under the batch cursor `ctx`, for
+    /// `attester`, to be signed by the enclave whose key is `enclave_pk`.
+    pub fn new(
+        ctx: &[u8; 32],
+        attester: &[u8; ATTESTER_ADDRESS_LEN],
+        enclave_pk: &[u8; ENCLAVE_PK_LEN],
+        items: &[FingerprintRequestItem],
+    ) -> Self {
+        Self {
+            request: ComputeBatchFingerprintRequest {
+                transaction_batch: items.iter().map(build_item).collect(),
+                loader_context: Bytes::copy_from_slice(ctx),
+                attester: Bytes::copy_from_slice(attester),
+                enclave_pk: Bytes::copy_from_slice(enclave_pk),
+                page_sig: Bytes::new(),
+                _unknown_fields: Default::default(),
+            },
+        }
+    }
+
+    /// Whether the page has no items: there is nothing to claim and nothing
+    /// is sent.
+    pub fn is_empty(&self) -> bool {
+        self.request.transaction_batch.is_empty()
+    }
+
+    /// The bytes the enclave signs for this page, before the domain separator
+    /// and tag: `ClaimPageFields::to_bytes` over the request's own fields.
+    pub fn signing_body(&self) -> Vec<u8> {
+        claim_page_body(&self.request)
+    }
+
+    /// The page with the enclave's signature over
+    /// [`signing_body`](Self::signing_body), ready to send.
+    pub fn signed(mut self, page_sig: &[u8; ENCLAVE_SIG_LEN]) -> ClaimPage {
+        self.request.page_sig = Bytes::copy_from_slice(page_sig);
+        ClaimPage {
+            request: self.request,
+        }
+    }
+}
+
+/// A signed claim page, for [`FingerprintClient::compute_batch`].
+#[derive(Debug, Clone)]
+pub struct ClaimPage {
+    request: ComputeBatchFingerprintRequest,
+}
+
+/// `ClaimPageFields::to_bytes` over a request's decoded fields: what the
+/// service rebuilds before it verifies `page_sig`.
+///
+/// The values are the request's own, exactly as they travel: no
+/// normalisation, the enum numbers as numbers, and an absent
+/// `transaction_data` or `amount` as its proto3 defaults.
+fn claim_page_body(request: &ComputeBatchFingerprintRequest) -> Vec<u8> {
+    let items: Vec<ClaimPageItem<'_>> = request
+        .transaction_batch
+        .iter()
+        .map(|item| {
+            let data = item.transaction_data.as_ref();
+            let amount = data.and_then(|data| data.amount.as_ref());
+            ClaimPageItem {
+                item_id: item.item_id.as_str(),
+                bank_identifier: data.map_or("", |data| data.bank_identifier.as_str()),
+                // The enum number's bits, read as the `u32` the layout writes.
+                currency: amount.map_or(0, |amount| {
+                    u32::from_le_bytes(amount.currency.inner().to_le_bytes())
+                }),
+                units: amount.map_or(0, |amount| amount.units),
+                atto: amount.map_or(0, |amount| amount.atto),
+                settlement_date: data.map_or(0, |data| data.settlement_date),
+                // The layout's one byte: every direction the service knows
+                // fits it, so the low byte is the whole number.
+                direction: data.map_or(0, |data| data.direction.inner().to_le_bytes()[0]),
+            }
+        })
+        .collect();
+    ClaimPageFields {
+        attester: &fixed_or_zero(&request.attester),
+        loader_context: &fixed_or_zero(&request.loader_context),
+        items: &items,
+    }
+    .to_bytes()
+}
+
+/// A fixed-width field of a request this client built itself, so always of
+/// that width; zeros otherwise, which no service accepts.
+fn fixed_or_zero<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    bytes.try_into().unwrap_or([0; N])
 }
 
 /// What the service returns about a sealed batch: the committee's certificate,
@@ -479,12 +590,18 @@ impl FingerprintClient {
         })
     }
 
-    /// Fingerprint one page of records under a batch context.
+    /// Fingerprint and claim one signed page of records
+    /// ([`UnsignedClaimPage`]).
     ///
-    /// `ctx` is the 32-byte batch cursor every record on this page is claimed
-    /// under. It spans the whole batch, not this page: a batch is every record in
-    /// the requested window, which pages many times, and all of those pages share
-    /// one context.
+    /// The page's batch cursor spans the whole batch, not this page: a batch
+    /// is every record in the requested window, which pages many times, and
+    /// all of those pages share one context.
+    ///
+    /// The service verifies `page_sig` before anything is claimed: under
+    /// `enclave_pk`, which must be an active L2 deployment of the page's
+    /// attester. A page it refuses for that comes back `permission_denied`;
+    /// one it cannot check because its view of L2 is unavailable comes back
+    /// `unavailable`, which [`FingerprintError::is_retryable`] retries.
     ///
     /// # Errors
     ///
@@ -498,27 +615,17 @@ impl FingerprintClient {
     /// receive one computes its own.
     pub async fn compute_batch(
         &self,
-        ctx: &[u8; 32],
-        items: &[FingerprintRequestItem],
+        page: ClaimPage,
     ) -> Result<HashMap<String, FingerprintOutcome>, FingerprintError> {
-        if items.is_empty() {
+        let request = page.request;
+        if request.transaction_batch.is_empty() {
             return Ok(HashMap::new());
         }
-
-        let request = ComputeBatchFingerprintRequest {
-            transaction_batch: items.iter().map(build_item).collect(),
-            loader_context: ctx.to_vec().into(),
-            // Identity fields: the wire carries them and the service does not
-            // verify them yet. `attester_sig`/`attester` are the organisation's
-            // attester-key signature over the page and its address (checked by
-            // the service against the L2 AttestersRegistry, never an enclave key);
-            // this client holds no attester key, so they stay empty until the
-            // page canonicalisation is pinned with the service.
-            attester_sig: Default::default(),
-            attester: Default::default(),
-            page_sig: Default::default(),
-            _unknown_fields: Default::default(),
-        };
+        let item_ids: Vec<String> = request
+            .transaction_batch
+            .iter()
+            .map(|item| item.item_id.to_string())
+            .collect();
 
         let response =
             match tokio::time::timeout(self.timeout, self.inner.compute_batch_fingerprint(request))
@@ -544,13 +651,14 @@ impl FingerprintClient {
             by_id.insert(result.item_id.as_ref(), result);
         }
 
-        let mut outcomes = HashMap::with_capacity(items.len());
-        for item in items {
-            let result = by_id.get(item.item_id.as_str()).ok_or_else(|| {
-                FingerprintError::MissingResult {
-                    item_id: item.item_id.clone(),
-                }
-            })?;
+        let mut outcomes = HashMap::with_capacity(item_ids.len());
+        for item_id in item_ids {
+            let result =
+                by_id
+                    .get(item_id.as_str())
+                    .ok_or_else(|| FingerprintError::MissingResult {
+                        item_id: item_id.clone(),
+                    })?;
 
             let bytes = result
                 .fingerprint
@@ -561,12 +669,12 @@ impl FingerprintClient {
                 bytes
                     .try_into()
                     .map_err(|_| FingerprintError::MalformedFingerprint {
-                        item_id: item.item_id.clone(),
+                        item_id: item_id.clone(),
                         len: bytes.len(),
                     })?;
 
             outcomes.insert(
-                item.item_id.clone(),
+                item_id,
                 FingerprintOutcome {
                     fingerprint: RecordFingerprint::new(fingerprint, result.fs_epoch),
                     dedup: DedupVerdict::from_wire(result.dedup_status),
@@ -579,19 +687,15 @@ impl FingerprintClient {
 
     /// Propose a seal for one batch (RFC-0015 `SealBatch`).
     ///
-    /// The service verifies `attester_sig` before anything is submitted: it
-    /// recovers the signer's address from the signature over the request's
-    /// canonical bytes and requires it to equal `attester` and to be an active
-    /// attester in its registry. Only then is the batch's `count` and `f_fold`
-    /// checked against the claims it finalized for the context, and the
-    /// committee asked to certify the result. A service configured not to
-    /// authenticate attesters skips the signature check and records the
-    /// declared `attester` as is, which is what an unsigned proposal relies
-    /// on.
+    /// The service verifies `enclave_sig` before anything is submitted: under
+    /// `enclave_pk`, which must be an active L2 `EnclaveRegistry` deployment
+    /// whose recorded attester is `attester`. Only then is the batch's `count`
+    /// and `f_fold` checked against the claims it finalized for the context,
+    /// and the committee asked to certify the result.
     ///
     /// # Errors
     ///
-    /// [`FingerprintError::AttesterRejected`] when the request did not
+    /// [`FingerprintError::EnclaveRejected`] when the request did not
     /// authenticate, [`FingerprintError::SealRejected`] when the service
     /// refused the batch on its merits, and [`FingerprintError::Timeout`] when
     /// the deadline elapsed — which says nothing about whether the seal
@@ -607,13 +711,13 @@ impl FingerprintClient {
             fs_epoch: proposal.fs_epoch,
             count: proposal.count,
             f_fold: Bytes::copy_from_slice(&proposal.f_fold),
-            attester_sig: proposal
-                .attester_sig
-                .map_or_else(Bytes::new, |sig| Bytes::copy_from_slice(&sig)),
             attester: Bytes::copy_from_slice(&proposal.attester),
             seal_id: Bytes::copy_from_slice(&proposal.seal_id),
-            // The enclave quote the identity milestone will carry. The service
-            // does not verify it yet and this client does not hold one.
+            enclave_pk: Bytes::copy_from_slice(&proposal.enclave_pk),
+            enclave_sig: Bytes::copy_from_slice(&proposal.enclave_sig),
+            // An enclave quote over the seal. The service does not verify it,
+            // and does not need one: L2's `EnclaveRegistry` already holds the
+            // verified report for `enclave_pk`.
             attestation: Bytes::new(),
             _unknown_fields: Default::default(),
         };
@@ -707,15 +811,16 @@ impl FingerprintClient {
 /// on.
 ///
 /// Branching on the detail rather than on the code is what separates "this
-/// deployment's attester is not one the service accepts" from "the batch you
+/// deployment's enclave is not one the service accepts" from "the batch you
 /// described is not the batch the service holds" — two operator-facing faults
 /// with entirely different fixes, and both `PERMISSION_DENIED`/`ABORTED` on
-/// the code alone.
+/// the code alone. A service that cannot check the enclave because its view
+/// of L2 is unavailable answers `UNAVAILABLE`
+/// (`EnclaveRegistryUnavailableError`); that detail is not decoded, since the
+/// code alone already makes it the retryable status it is.
 fn status_error(status: &volo_grpc::Status) -> FingerprintError {
     match typed_reason(status) {
-        Some(TypedReason::AttesterRejected(reason)) => {
-            FingerprintError::AttesterRejected { reason }
-        }
+        Some(TypedReason::EnclaveRejected(reason)) => FingerprintError::EnclaveRejected { reason },
         Some(TypedReason::SealRejected(reason)) => FingerprintError::SealRejected { reason },
         None => FingerprintError::Status {
             code: status_label(status),
@@ -726,7 +831,7 @@ fn status_error(status: &volo_grpc::Status) -> FingerprintError {
 
 /// A typed error detail this client acts on.
 enum TypedReason {
-    AttesterRejected(String),
+    EnclaveRejected(String),
     SealRejected(String),
 }
 
@@ -745,9 +850,9 @@ fn typed_reason(status: &volo_grpc::Status) -> Option<TypedReason> {
     let value = Bytes::from(any.value);
     // `type.googleapis.com/net.pso.transaction_fingerprinting.common.v1.<Name>`
     match any.type_url.rsplit('.').next()? {
-        "AttesterRejectedError" => AttesterRejectedError::decode(value)
+        "EnclaveRejectedError" => EnclaveRejectedError::decode(value)
             .ok()
-            .map(|e| TypedReason::AttesterRejected(e.reason.to_string())),
+            .map(|e| TypedReason::EnclaveRejected(e.reason.to_string())),
         "DedupRejectedError" => DedupRejectedError::decode(value)
             .ok()
             .map(|e| TypedReason::SealRejected(e.message.to_string())),
@@ -1081,21 +1186,151 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_attester_is_named_by_the_services_own_reason() {
-        // The reason is what tells a wrong key from an unregistered
-        // organisation from an encoder bug, and no status code carries it.
+    fn a_rejected_enclave_is_named_by_the_services_own_reason() {
+        // The reason is what tells an unregistered deployment from a retired
+        // one from an encoder bug, and no status code carries it.
         let status = with_detail(
             volo_grpc::Code::PermissionDenied,
-            "AttesterRejectedError",
-            &AttesterRejectedError {
-                reason: "recovered address is not an active attester".into(),
+            "EnclaveRejectedError",
+            &EnclaveRejectedError {
+                reason: "enclave_pk is not an active deployment".into(),
                 ..Default::default()
             },
         );
         let err = status_error(&status);
-        assert_eq!(err.label(), "attester_rejected");
+        assert_eq!(err.label(), "enclave_rejected");
         assert!(!err.is_retryable(), "the same request is refused again");
-        assert!(err.to_string().contains("not an active attester"), "{err}");
+        assert!(
+            err.to_string().contains("not an active deployment"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_service_that_cannot_check_the_enclave_is_retried() {
+        // Not a verdict: the service's view of L2 is unavailable, and the same
+        // request succeeds once it is back.
+        let status = with_detail(
+            volo_grpc::Code::Unavailable,
+            "EnclaveRegistryUnavailableError",
+            &crate::net::pso::transaction_fingerprinting::common::v1::EnclaveRegistryUnavailableError {
+                reason: "no current EnclaveRegistry view".into(),
+                ..Default::default()
+            },
+        );
+        let err = status_error(&status);
+        assert_eq!(err.label(), "unavailable");
+        assert!(err.is_retryable());
+    }
+
+    fn page_items() -> Vec<FingerprintRequestItem> {
+        let now = Utc::now();
+        vec![
+            FingerprintRequestItem::new(
+                "item-1",
+                "dbc:GB:BARC20000",
+                826,
+                12,
+                500_000_000_000_000_000,
+                Some(now - chrono::Duration::days(1)),
+                now,
+                Window::default(),
+            )
+            .expect("sendable"),
+            FingerprintRequestItem::new(
+                "item-2",
+                "aba:021000021",
+                840,
+                7,
+                0,
+                Some(now - chrono::Duration::days(2)),
+                now,
+                Window::default(),
+            )
+            .expect("sendable"),
+        ]
+    }
+
+    /// What the enclave signs is the codec's layout over exactly the values
+    /// the request carries — the bytes the service rebuilds from what it
+    /// receives.
+    #[test]
+    fn a_claim_page_signs_what_it_sends() {
+        let items = page_items();
+        let page = UnsignedClaimPage::new(&[0xC7; 32], &[0xA7; 20], &[0x42; 32], &items);
+        let request = &page.request;
+        let wire: Vec<ClaimPageItem<'_>> = request
+            .transaction_batch
+            .iter()
+            .map(|item| {
+                let data = item.transaction_data.as_ref().expect("data");
+                let amount = data.amount.as_ref().expect("amount");
+                ClaimPageItem {
+                    item_id: item.item_id.as_str(),
+                    bank_identifier: data.bank_identifier.as_str(),
+                    currency: u32::try_from(amount.currency.inner()).expect("an ISO code"),
+                    units: amount.units,
+                    atto: amount.atto,
+                    settlement_date: data.settlement_date,
+                    direction: u8::try_from(data.direction.inner()).expect("a direction"),
+                }
+            })
+            .collect();
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0].currency, 826);
+        assert_eq!(
+            wire[0].direction, 1,
+            "every record this provider sends is a debit"
+        );
+        assert_eq!(
+            page.signing_body(),
+            ClaimPageFields {
+                attester: &[0xA7; 20],
+                loader_context: &[0xC7; 32],
+                items: &wire,
+            }
+            .to_bytes()
+        );
+        assert_eq!(request.attester.as_ref(), &[0xA7; 20]);
+        assert_eq!(request.enclave_pk.as_ref(), &[0x42; 32]);
+        assert!(request.page_sig.is_empty(), "unsigned until signed");
+
+        let signed = page.clone().signed(&[0x5A; 64]);
+        assert_eq!(signed.request.page_sig.as_ref(), &[0x5A; 64]);
+        // Signing touches nothing the signature covers.
+        assert_eq!(claim_page_body(&signed.request), page.signing_body());
+    }
+
+    /// Absent nested messages are their proto3 defaults, as the service reads
+    /// them, rather than a refusal to build the bytes.
+    #[test]
+    fn an_absent_transaction_is_its_defaults() {
+        let request = ComputeBatchFingerprintRequest {
+            transaction_batch: vec![Item {
+                item_id: "x".into(),
+                transaction_data: None,
+            }],
+            loader_context: Bytes::copy_from_slice(&[0xC7; 32]),
+            attester: Bytes::copy_from_slice(&[0xA7; 20]),
+            ..Default::default()
+        };
+        assert_eq!(
+            claim_page_body(&request),
+            ClaimPageFields {
+                attester: &[0xA7; 20],
+                loader_context: &[0xC7; 32],
+                items: &[ClaimPageItem {
+                    item_id: "x",
+                    bank_identifier: "",
+                    currency: 0,
+                    units: 0,
+                    atto: 0,
+                    settlement_date: 0,
+                    direction: 0,
+                }],
+            }
+            .to_bytes()
+        );
     }
 
     #[test]
@@ -1248,8 +1483,10 @@ mod tests {
         let config = FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint");
         let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");
         // Nothing is listening, so a call would fail; an empty page must not make one.
+        let page = UnsignedClaimPage::new(&[0u8; 32], &[0u8; 20], &[0u8; 32], &[]);
+        assert!(page.is_empty());
         let outcomes = client
-            .compute_batch(&[0u8; 32], &[])
+            .compute_batch(page.signed(&[0u8; 64]))
             .await
             .expect("no call attempted");
         assert!(outcomes.is_empty());

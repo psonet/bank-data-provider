@@ -1,13 +1,14 @@
 //! A one-process stand-in for the fingerprint service, for BDP/TEE end-to-end
 //! runs where the real four-node committee is not the thing under test.
 //!
-//! What it does, the way the real service does it: answers every claim
-//! `FIRST` with a fingerprint derived from the item id, keeps the won
-//! fingerprints per cursor, and on `SealBatch` recovers the attester from
-//! `attester_sig` over the canonical request bytes, requires it to be one of
-//! the configured addresses, checks the declared `count` and `f_fold` against
-//! its own pool, and certifies the batch with a stand-in BLS committee (one
-//! key, its own tag). A seal request proposes an attempt: the identical
+//! What it does, the way the real service does it: authenticates every claim
+//! page and every seal — the enclave's Ed25519 signature over the bytes it
+//! rebuilds from the request, under `enclave_pk`, which must be one of the
+//! configured deployments of the declared attester (its stand-in for L2's
+//! `EnclaveRegistry`) — answers every claim `FIRST` with a fingerprint derived
+//! from the item id, keeps the won fingerprints per cursor, and on `SealBatch`
+//! checks the declared `count` and `f_fold` against its own pool and certifies
+//! the batch with a stand-in BLS committee (one key, its own tag). A seal request proposes an attempt: the identical
 //! request gets the same certificate back, a new `seal_id` over the pool as
 //! it stands is a sibling attempt (a sync re-run from the same cursor), and
 //! the same `seal_id` with other contents is refused. `GetSealedBatch`
@@ -19,18 +20,22 @@
 //! is L2's check, which this run does not make.
 //!
 //! ```text
-//! FS_STANDIN_LISTEN=0.0.0.0:9443 FS_STANDIN_ATTESTERS=0xabc…,0xdef… \
+//! FS_STANDIN_LISTEN=0.0.0.0:9443 FS_STANDIN_ENCLAVES=<enclave_pk>=<attester>,… \
 //!   cargo run -p bdp-sync-fingerprint --example fs_standin
 //! ```
 //!
-//! `FS_STANDIN_AUTHENTICATE=false` is the service's `attesters {
-//! authenticate = false }`: `attester_sig` is ignored and the declared
-//! attester recorded as is, so a provider without an attester key seals.
-use std::collections::{BTreeSet, HashMap, HashSet};
+//! `FS_STANDIN_ENCLAVES` lists the deployments it accepts, each as the
+//! enclave public key (the `enclave_public_key` the provider logs at boot)
+//! and the attester address it is registered under, both hex.
+//! `FS_STANDIN_AUTHENTICATE=false` is the service's `authenticate = false`:
+//! signatures are not checked and the declared attester is recorded as is.
+//! The provider still sends nothing until its own registration is installed
+//! (`tee.deployment_registration_file`).
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use bdp_fingerprint::net::pso::transaction_fingerprinting::common::v1::{
-    AttesterRejectedError, DedupRejectedError,
+    DedupRejectedError, EnclaveRejectedError,
 };
 use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_response::ItemFingerprint, ComputeBatchFingerprintRequest,
@@ -38,14 +43,14 @@ use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
     FingerprintService, FingerprintServiceServer, GetEpochRequest, GetEpochResponse,
     GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, SealState,
 };
-use bdp_sync_fingerprint::seal_request_message;
+use bdp_seal_codec::request::{ClaimPageFields, ClaimPageItem, SealRequestFields};
 use bdp_sync_prover::fold::FoldAccumulator;
 use bdp_sync_prover::seal::handle_message;
 use bdp_sync_prover::seal::stand_in::StandInCommittee;
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
 use pilota::{Bytes, FastStr};
-use sha3::{Digest, Keccak256};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 use volo_grpc::{Code, Request, Response, Status};
 
@@ -56,8 +61,9 @@ type Sealed = (SealBatchResponse, [u8; 20], [u8; 32], u64, [u8; 32]);
 #[derive(Clone)]
 struct StandIn {
     committee: Arc<StandInCommittee>,
-    attesters: Arc<HashSet<[u8; 20]>>,
-    /// `false`: seals are accepted without authenticating the attester.
+    /// The deployments it accepts requests from: enclave key → attester.
+    enclaves: Arc<HashMap<[u8; 32], [u8; 20]>>,
+    /// `false`: requests are accepted without checking their signature.
     authenticate: bool,
     /// The distinct fingerprints each cursor won.
     pool: Arc<Mutex<HashMap<[u8; 32], BTreeSet<[u8; 32]>>>>,
@@ -133,12 +139,12 @@ fn refusal(code: Code, name: &str, detail: &impl Message) -> Status {
     )
 }
 
-fn attester_rejected(reason: &str) -> Status {
-    warn!(reason, "SealBatch refused");
+fn enclave_rejected(reason: &str) -> Status {
+    warn!(reason, "request refused");
     refusal(
         Code::PermissionDenied,
-        "AttesterRejectedError",
-        &AttesterRejectedError {
+        "EnclaveRejectedError",
+        &EnclaveRejectedError {
             reason: FastStr::from(reason.to_string()),
             ..Default::default()
         },
@@ -157,29 +163,42 @@ fn dedup_rejected(message: &str) -> Status {
     )
 }
 
-/// Recover the Ethereum address that signed `message`, as the service does:
-/// keccak256 of the canonical bytes, no EIP-191 prefix, low-s only.
-fn recover_attester(message: &[u8], sig: &[u8; 65]) -> Option<[u8; 20]> {
-    use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+impl StandIn {
+    /// The service's check of a request: the enclave signature over
+    /// `message` verifies under `enclave_pk`, a configured deployment of
+    /// `attester`.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the service trait's own error type; boxing it would not match the signature"
+    )]
+    fn authenticate(
+        &self,
+        message: &[u8],
+        attester: &[u8; 20],
+        enclave_pk: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Status> {
+        use ed25519_dalek::{Signature, VerifyingKey};
 
-    let recovery = match sig[64] {
-        v @ (27 | 28) => v - 27,
-        v @ (0 | 1) => v,
-        _ => return None,
-    };
-    let signature = Signature::from_slice(&sig[..64]).ok()?;
-    if signature.normalize_s().is_some() {
-        return None;
+        if !self.authenticate {
+            return Ok(());
+        }
+        let enclave_pk = fixed::<32>(enclave_pk, "enclave_pk")?;
+        let signature = fixed::<64>(signature, "the enclave signature")?;
+        VerifyingKey::from_bytes(&enclave_pk)
+            .and_then(|key| key.verify_strict(message, &Signature::from_bytes(&signature)))
+            .map_err(|_| enclave_rejected("the signature does not verify under enclave_pk"))?;
+        match self.enclaves.get(&enclave_pk) {
+            None => Err(enclave_rejected(&format!(
+                "enclave_pk {} is not a configured deployment (FS_STANDIN_ENCLAVES)",
+                hex::encode(enclave_pk)
+            ))),
+            Some(registered) if registered != attester => Err(enclave_rejected(
+                "enclave_pk is configured under another attester",
+            )),
+            Some(_) => Ok(()),
+        }
     }
-    let key = VerifyingKey::recover_from_prehash(
-        &Keccak256::digest(message),
-        &signature,
-        RecoveryId::try_from(recovery).ok()?,
-    )
-    .ok()?;
-    let uncompressed = key.to_encoded_point(false);
-    let digest = Keccak256::digest(&uncompressed.as_bytes()[1..]);
-    Some(digest[12..32].try_into().expect("20 bytes"))
 }
 
 #[expect(
@@ -198,13 +217,40 @@ impl FingerprintService for StandIn {
         req: Request<ComputeBatchFingerprintRequest>,
     ) -> Result<Response<ComputeBatchFingerprintResponse>, Status> {
         let req = req.into_inner();
+        let attester = fixed::<20>(req.attester.as_ref(), "attester")?;
+        let ctx = fixed::<32>(req.loader_context.as_ref(), "loader_context")?;
+        let items: Vec<ClaimPageItem<'_>> = req
+            .transaction_batch
+            .iter()
+            .map(|item| {
+                let data = item.transaction_data.as_ref();
+                let amount = data.and_then(|d| d.amount.as_ref());
+                ClaimPageItem {
+                    item_id: item.item_id.as_str(),
+                    bank_identifier: data.map_or("", |d| d.bank_identifier.as_str()),
+                    currency: amount.map_or(0, |a| u32::try_from(a.currency.inner()).unwrap_or(0)),
+                    units: amount.map_or(0, |a| a.units),
+                    atto: amount.map_or(0, |a| a.atto),
+                    settlement_date: data.map_or(0, |d| d.settlement_date),
+                    direction: data.map_or(0, |d| u8::try_from(d.direction.inner()).unwrap_or(0)),
+                }
+            })
+            .collect();
+        let message = ClaimPageFields {
+            attester: &attester,
+            loader_context: &ctx,
+            items: &items,
+        }
+        .signing_message();
+        self.authenticate(&message, &attester, &req.enclave_pk, &req.page_sig)?;
+
         let results: Vec<ItemFingerprint> = req
             .transaction_batch
             .iter()
             .map(|item| {
                 // Distinct per item id, reproducible across restarts of this
                 // process: a re-delivered record maps to the same fingerprint.
-                let f: [u8; 32] = Keccak256::new()
+                let f: [u8; 32] = Sha256::new()
                     .chain_update(b"fs-standin-v1")
                     .chain_update(item.item_id.as_bytes())
                     .finalize()
@@ -223,7 +269,7 @@ impl FingerprintService for StandIn {
                 }
             })
             .collect();
-        if let Ok(ctx) = <[u8; 32]>::try_from(req.loader_context.as_ref()) {
+        {
             let mut pool = self.pool.lock().expect("lock poisoned");
             let won = pool.entry(ctx).or_default();
             for result in &results {
@@ -255,22 +301,16 @@ impl FingerprintService for StandIn {
         let f_fold = fixed::<32>(req.f_fold.as_ref(), "f_fold")?;
         let attester = fixed::<20>(req.attester.as_ref(), "attester")?;
         let id = fixed::<32>(req.seal_id.as_ref(), "seal_id")?;
-        if self.authenticate {
-            let signature = fixed::<65>(req.attester_sig.as_ref(), "attester_sig")?;
-            let message = seal_request_message(&ctx, &id, req.count, &f_fold, req.fs_epoch);
-            let signer = recover_attester(&message, &signature)
-                .ok_or_else(|| attester_rejected("attester_sig does not recover a signer"))?;
-            if signer != attester {
-                return Err(attester_rejected(
-                    "attester_sig recovers a different address than the request's attester",
-                ));
-            }
-            if !self.attesters.contains(&signer) {
-                return Err(attester_rejected(
-                    "the signing address is not an active attester of this network",
-                ));
-            }
+        let message = SealRequestFields {
+            attester: &attester,
+            ctx: &ctx,
+            seal_id: &id,
+            count: req.count,
+            f_fold: &f_fold,
+            fs_epoch: req.fs_epoch,
         }
+        .signing_message();
+        self.authenticate(&message, &attester, &req.enclave_pk, &req.enclave_sig)?;
 
         // A known attempt: the identical tuple gets the same certificate, the
         // same id with other contents is a conflict.
@@ -387,15 +427,24 @@ impl FingerprintService for StandIn {
     }
 }
 
-fn parse_attesters(list: &str) -> HashSet<[u8; 20]> {
+fn parse_enclaves(list: &str) -> HashMap<[u8; 32], [u8; 20]> {
     list.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            let bytes = bdp_misc::decode_hex0x(s)
-                .expect("FS_STANDIN_ATTESTERS: comma-separated hex addresses");
-            <[u8; 20]>::try_from(bytes.as_slice())
-                .expect("FS_STANDIN_ATTESTERS: each address is 20 bytes")
+        .map(|entry| {
+            let (pk, attester) = entry
+                .split_once('=')
+                .expect("FS_STANDIN_ENCLAVES: comma-separated <enclave_pk>=<attester> pairs");
+            let pk = bdp_misc::decode_hex0x(pk.trim())
+                .expect("FS_STANDIN_ENCLAVES: the enclave key is hex");
+            let attester = bdp_misc::decode_hex0x(attester.trim())
+                .expect("FS_STANDIN_ENCLAVES: the attester is a hex address");
+            (
+                <[u8; 32]>::try_from(pk.as_slice())
+                    .expect("FS_STANDIN_ENCLAVES: each enclave key is 32 bytes"),
+                <[u8; 20]>::try_from(attester.as_slice())
+                    .expect("FS_STANDIN_ENCLAVES: each attester is 20 bytes"),
+            )
         })
         .collect()
 }
@@ -410,7 +459,7 @@ async fn main() {
         .init();
 
     let listen = std::env::var("FS_STANDIN_LISTEN").unwrap_or_else(|_| "127.0.0.1:9443".into());
-    let attesters = parse_attesters(&std::env::var("FS_STANDIN_ATTESTERS").unwrap_or_default());
+    let enclaves = parse_enclaves(&std::env::var("FS_STANDIN_ENCLAVES").unwrap_or_default());
     let authenticate = std::env::var("FS_STANDIN_AUTHENTICATE")
         .map(|v| {
             v.parse::<bool>()
@@ -426,14 +475,14 @@ async fn main() {
     // and a genesis-relative index is not a date at all.
     let committee = StandInCommittee::random(epoch);
     if !authenticate {
-        warn!("FS_STANDIN_AUTHENTICATE=false: every SealBatch is accepted unauthenticated");
-    } else if attesters.is_empty() {
-        warn!("FS_STANDIN_ATTESTERS is empty: every SealBatch will be refused");
+        warn!("FS_STANDIN_AUTHENTICATE=false: every request is accepted unauthenticated");
+    } else if enclaves.is_empty() {
+        warn!("FS_STANDIN_ENCLAVES is empty: every claim page and seal will be refused");
     }
     info!(
         listen,
         authenticate,
-        attesters = attesters.len(),
+        enclaves = enclaves.len(),
         fs_epoch = committee.epoch,
         worldwide_day = committee.worldwide_day,
         group_key = hex::encode(committee.group_key()),
@@ -442,7 +491,7 @@ async fn main() {
 
     let service = StandIn {
         committee: Arc::new(committee),
-        attesters: Arc::new(attesters),
+        enclaves: Arc::new(enclaves),
         authenticate,
         pool: Arc::default(),
         sealed: Arc::default(),

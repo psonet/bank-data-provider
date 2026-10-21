@@ -25,6 +25,8 @@
 //! - [`registration`] — the SRA attester key's certification of the enclave
 //!   key (`DeploymentRegistration`, `AttesterKey`, design §2.2).
 //! - [`enclave`] — `EnclaveOperations` trait and `EnclaveError`.
+//! - [`request_signer`] — the enclave's signatures over the claim pages and
+//!   seal proposals it sends the deduplication service (`RequestSigner`).
 //! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`,
 //!   and the `ProvedChange` seam that lets a stage sit under the prover).
 //! - [`prover`] — `TransactionSyncProver` pipeline stage. Verification
@@ -42,6 +44,7 @@ pub mod identity;
 pub mod manifest;
 pub mod prover;
 pub mod registration;
+pub mod request_signer;
 pub mod seal;
 pub mod signing;
 
@@ -69,6 +72,7 @@ pub use registration::{
     AttesterAddress, AttesterKey, AttesterKeyError, DeploymentRegistration, RegistrationError,
     RegistrationPayload, RegistrationSlot,
 };
+pub use request_signer::{RequestSignError, RequestSignature, RequestSigner};
 pub use seal::{
     seal_id, tally_claimed, verify_handle, ClaimedBatch, CommitteeHandle, CommitteeSealSource,
     CommitteeSealer, SealError, SealRequest,

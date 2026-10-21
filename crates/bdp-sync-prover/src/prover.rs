@@ -733,7 +733,17 @@ mod tests {
     ) -> TransactionSyncProver<ClaimingInner, MockEnclave> {
         TransactionSyncProver::new(claiming_inner(), enclave, Arc::new(Metrics::new()))
             .with_seal_source(Arc::new(CommitteeSealSource::new(
-                sealer, [0xA7; 20], // `bdp_fingerprint::Window`'s default future skew.
+                sealer,
+                // A registered deployment's proposals; a separate key from
+                // `enclave`, so its recorded messages are the prover's alone.
+                crate::request_signer::test_util::registered_signer(
+                    Arc::new(crate::request_signer::test_util::StandInEnclave::new(
+                        [0x21; 32],
+                    )),
+                    &crate::registration::AttesterKey::from_seed([0x11; 32])
+                        .expect("valid secp256k1 scalar"),
+                ),
+                // `bdp_fingerprint::Window`'s default future skew.
                 300,
             )))
     }

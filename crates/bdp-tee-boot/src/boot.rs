@@ -1,13 +1,13 @@
 //! The TEE boot sequence every provider binary runs, once, in one place.
 //!
 //! [`boot_tee`] is what the four server binaries used to spell out by hand,
-//! each in its own copy: choose the committee sealer from the attester
-//! credential (RFC-0015), build the enclave the `tee` section selects
-//! (RFC-0008, RFC-0009), serve the key to attested peers, install the store
-//! envelope keys (RFC-0010, RFC-0014), disclose the identity request and
-//! install the operator's registration (design §10.3). What comes back is
-//! what a binary needs to assemble its prover: the enclave, the registration
-//! slot and the seal source.
+//! each in its own copy: build the committee sealer (RFC-0015), build the
+//! enclave the `tee` section selects (RFC-0008, RFC-0009), serve the key to
+//! attested peers, install the store envelope keys (RFC-0010, RFC-0014),
+//! disclose the identity request and install the operator's registration
+//! (design §10.3). What comes back is what a binary needs to assemble its
+//! prover: the enclave, the registration slot, the request signer the
+//! fingerprint stage and the seal source sign with, and the seal source.
 
 use std::sync::Arc;
 
@@ -22,8 +22,8 @@ use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
 use bdp_sync_prover::manifest::{upstream_pins_from_pem, PinError, ReferenceMode};
 use bdp_sync_prover::{
-    AttesterKey, AttesterKeyError, BuildProfile, CommitteeSealSource, CommitteeSealer,
-    EnclaveOperations, RegistrationSlot, RuntimeManifest, TransactionSyncProver,
+    BuildProfile, CommitteeSealSource, CommitteeSealer, EnclaveOperations, RegistrationSlot,
+    RequestSigner, RuntimeManifest, TransactionSyncProver,
 };
 use tracing::{info, warn};
 
@@ -39,6 +39,10 @@ pub struct TeeBoot {
     /// The operator's registration of this enclave, installed when
     /// configured.
     pub registration: RegistrationSlot,
+    /// The enclave's signer for the requests sent to the deduplication
+    /// service: claim pages and seal proposals. It signs nothing while
+    /// [`registration`](Self::registration) is empty.
+    pub signer: RequestSigner,
     /// Where the prover asks for batch seals (RFC-0015).
     pub seal_source: Arc<CommitteeSealSource>,
 }
@@ -216,8 +220,9 @@ pub type BootedProver<B> = TransactionSyncProver<
 /// RFC-0015: no committee is configured here. The fingerprint service
 /// discloses the group key and the hash-to-curve tag with every seal it
 /// signs, the enclave verifies the handle under exactly those, and the seal
-/// carries both. What the deployment does hold is the organisation's
-/// attester credential, which must be the configured attester.
+/// carries both. No attester credential is held either: claim pages and
+/// seal proposals are signed by the enclave, which is why the fingerprint
+/// stage is assembled after [`boot_tee`] has built it.
 ///
 /// Startup boundary: every failure here stops the process with an
 /// operator-facing message rather than serving under a state the operator
@@ -289,14 +294,6 @@ pub async fn boot_prover<B>(
              pages containing a record settled late in an epoch will be rejected whole",
         );
     }
-    let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
-        converter,
-        Arc::clone(&fingerprint_client),
-        fingerprint.attester,
-        fingerprint.window(),
-        Arc::clone(&metrics),
-    ));
-
     let srs_digest = install_srs_from_spec(srs)
         .await
         .expect("Failed to install the KZG SRS from `commitment.srs`");
@@ -327,20 +324,28 @@ pub async fn boot_prover<B>(
     let boot = boot_tee(
         tee,
         fingerprint,
-        fingerprint_client,
+        Arc::clone(&fingerprint_client),
         runtime_manifest,
         envelope,
     )
     .await
     .unwrap_or_else(|e| panic!("TEE boot failed: {e}"));
+    // Built after the enclave: every page it claims is signed by the
+    // enclave, and withheld while the deployment is unregistered.
+    let fingerprinter = Arc::new(TransactionSyncFingerprinter::new(
+        converter,
+        fingerprint_client,
+        boot.signer.clone(),
+        fingerprint.window(),
+        Arc::clone(&metrics),
+    ));
     Arc::new(boot.prover(fingerprinter, metrics))
 }
 
 /// Boot the TEE for a provider binary.
 ///
 /// In order: the committee sealer (the deployment proposes a seal per
-/// claimed batch, signed under `fingerprint.attester_key_file` or unsigned
-/// without it),
+/// claimed batch, signed by the enclave once the deployment is registered),
 /// the enclave `tee.platform` selects with its one IDENTITY report over
 /// `manifest`, the key-distribution listener for a clustered SEV-SNP member,
 /// the store envelope keys derived from the enclave secret and installed
@@ -405,10 +410,29 @@ pub async fn boot_tee(
     if let Some(attester) = install_configured_registration(tee, ops, &registration)? {
         info!(%attester, "Deployment registered under attester");
     } else {
+        // Booting unregistered is the normal first start: the enclave key
+        // exists only now, and the registration is issued over it. Until it
+        // is installed nothing is sent to the deduplication service, which
+        // would refuse it and spend the records it carried.
         warn!(
             "Deployment is unregistered: no tee.deployment_registration_file; \
-             consumers that require a known operator will reject this stream"
+             nothing is sent to the deduplication service and every sync with records \
+             to fingerprint fails as unavailable until a registration is installed. \
+             Register this enclave on L2, set the file and restart"
         );
+    }
+
+    // The deduplication service accepts requests only from an enclave L2
+    // records under the attester they name, so a registration under another
+    // attester than `fingerprint.attester` cannot be used; the signer refuses
+    // it per request, and the operator is told here.
+    let signer = RequestSigner::new(
+        Arc::clone(&enclave) as Arc<dyn EnclaveOperations>,
+        registration.clone(),
+        fingerprint.attester,
+    );
+    if let (Some(_), Err(e)) = (registration.current(), signer.ready()) {
+        warn!(error = %e, "requests to the deduplication service cannot be signed");
     }
 
     Ok(TeeBoot {
@@ -416,53 +440,34 @@ pub async fn boot_tee(
         registration,
         seal_source: Arc::new(CommitteeSealSource::new(
             sealer,
-            fingerprint.attester,
+            signer.clone(),
             fingerprint.window().future_skew_secs,
         )),
+        signer,
     })
 }
 
-/// The committee sealer over the attester credential (RFC-0015).
+/// The committee sealer (RFC-0015): the transport a proposal travels over.
+/// The proposal is signed by the enclave, in the seal source, so nothing
+/// here holds a key.
 ///
-/// With `fingerprint.attester_key_file`, proposals are signed with that key,
-/// which must be `fingerprint.attester`'s. Without it they go unsigned, and
-/// only a fingerprint service that does not authenticate attesters
-/// (`attesters { authenticate = false }`) seals them; any other refuses every
-/// proposal, and every claimed pool is delivered without a seal. The boot
-/// log says which is in force.
+/// A config that still names the retired `fingerprint.attester_key_file` is
+/// refused (see [`BootError::RetiredAttesterKeyFile`]).
 fn committee_sealer(
     fingerprint: &FingerprintConfig,
     client: Arc<FingerprintClient>,
 ) -> Result<Arc<dyn CommitteeSealer>, BootError> {
-    let key = if let Some(path) = &fingerprint.attester_key_file {
-        // Reads, decodes and zeroizes what it read: the seed ends up in
-        // the key and nowhere else.
-        let key = AttesterKey::from_seed_file(path)?;
-        if *key.address().as_bytes() != fingerprint.attester {
-            return Err(BootError::AttesterMismatch {
-                key: key.address().to_string(),
-                configured: hex::encode(fingerprint.attester),
-            });
-        }
-        info!(
-            attester = %key.address(),
-            seal_attempts = fingerprint.seal_attempts,
-            "batch sealing: proposing signed seals to the deduplication committee (RFC-0015)",
-        );
-        Some(key)
-    } else {
-        warn!(
-            attester = %hex::encode(fingerprint.attester),
-            seal_attempts = fingerprint.seal_attempts,
-            "batch sealing: no fingerprint.attester_key_file, so seal proposals are unsigned; \
-             only a fingerprint service that does not authenticate attesters seals them, \
-             and any other leaves every claimed pool without a seal (RFC-0015)",
-        );
-        None
-    };
+    if let Some(path) = &fingerprint.retired_attester_key_file {
+        return Err(BootError::RetiredAttesterKeyFile { path: path.clone() });
+    }
+    info!(
+        attester = %hex::encode(fingerprint.attester),
+        seal_attempts = fingerprint.seal_attempts,
+        "batch sealing: seal proposals are signed by the enclave and sent once the \
+         deployment is registered (RFC-0015)",
+    );
     Ok(Arc::new(FingerprintSealer::new(
         client,
-        key,
         fingerprint.attester,
         fingerprint.seal_attempts,
     )))
