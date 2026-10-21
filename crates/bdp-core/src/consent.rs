@@ -311,7 +311,8 @@ where
 
 // ── Domain mapping helpers ──────────────────────────────────────────────────
 
-fn record_status_to_domain(status: &ConsentRecordStatus) -> ConsentStatus {
+/// The domain [`ConsentStatus`] a stored record status is reported as.
+pub fn record_status_to_domain(status: &ConsentRecordStatus) -> ConsentStatus {
     match status {
         ConsentRecordStatus::AwaitingAuthorization => ConsentStatus::Pending,
         ConsentRecordStatus::Authorized => ConsentStatus::Active,

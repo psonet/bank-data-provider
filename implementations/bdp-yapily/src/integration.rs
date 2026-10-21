@@ -81,8 +81,6 @@ pub struct YapilyProviderData {
 ///
 /// These correspond to the query parameters on the callback URL.
 pub struct ConsentCallbackParams {
-    /// The consent access token (`consent` query param).
-    pub consent_token: String,
     /// The application user ID (`application-user-id` query param).
     pub application_user_id: String,
     /// The Yapily user UUID (`user-uuid` query param, optional).
@@ -100,8 +98,6 @@ pub struct ConsentCallbackParams {
     /// base64-encoded per Yapily docs). Captured here for
     /// `error_detail` diagnostics; not propagated to the client.
     pub error_description: Option<String>,
-    /// The Yapily consent ID (`consentId` query param, optional).
-    pub consent_id: Option<String>,
     /// The Yapily consent request ID (`consentRequestId` query param, optional).
     pub consent_request_id: Option<String>,
 }

@@ -164,10 +164,10 @@ Legend:
 |---|---|---|---|---|---|---|
 | `initialize_consent` → **AwaitingAuthorization** | set | n/a | n/a | set | set | `consent.rs:269-298` |
 | stale-pending cleanup → **Expired** | set | n/a | n/a | — | set | `consent.rs:239-252` |
-| callback success → **Authorized** *(Yapily)* | set | n/a | **set**¹ | set¹ | set | `consent_callback_handler.rs:338-353` (yapily) |
+| callback success → **Authorized** *(Yapily)* | set | n/a | **set**¹ | set¹ | set | `consent_callback_handler.rs:461-480` (yapily) |
 | callback success → **Authorized** *(Plaid)* | set | n/a | **set**² | set³ | set | `consent_callback_handler.rs:330-357` (plaid) |
 | callback success → **Authorized** *(mock)* | set | n/a | set | set | set | `consent_page.rs:249-265` |
-| callback failure / cancel → **Error** | set | set | n/a | — | set | `consent_callback_handler.rs:287-298` (yapily) |
+| callback failure / cancel → **Error** (only once the provider confirms the failure) | set | set | n/a | — | set | `consent_callback_handler.rs:385-397` (yapily) |
 | force-refresh reconcile → **provider status** | set | set?⁴ | set?⁴ | set | set | `consent.rs:367-402` |
 | refresh signals reauth → **ReauthorizationRequired** | set | n/a⁵ | n/a | — | set | `consent.rs:407-416` |
 | Plaid webhook → **ReauthRequired / Expired / Revoked / Error** | set | set?⁶ | n/a | — | set | `webhook.rs:441-503` |
@@ -180,9 +180,13 @@ Legend:
 **Footnotes**
 
 1. Yapily callback sets `provider_data.consent_token`,
-   `provider_data.yapily_consent_id`, and `provider_data.last_confirmed_at`. It
-   also fetches the real expiry from Yapily (`GET /consents/{id}` via
-   `fetch_consent_expiry`, `consent_callback_handler.rs:215-230`) and passes it
+   `provider_data.yapily_consent_id`, and `provider_data.last_confirmed_at`.
+   Token and consent id come from `GET /hosted/consent-requests/{id}`, which
+   must report `AUTHORIZED` for the record's installation; the query string is
+   not trusted. `REJECTED`/`FAILED` there moves the consent to Error,
+   `EXPIRED`/`AWAITING_RE_AUTHORIZATION` to Expired and `REVOKED` to Revoked;
+   any other status leaves it pending. It also fetches the real expiry from Yapily (`GET /consents/{id}` via
+   `fetch_consent_expiry`, `consent_callback_handler.rs:241-249`) and passes it
    to `set_authorized`, falling back to `now + DEFAULT_CONSENT_EXPIRATION_DAYS`
    when the lookup is unavailable. This mirrors Plaid; the force-refresh path
    reconciles the value regardless.

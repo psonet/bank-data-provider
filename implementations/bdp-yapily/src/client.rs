@@ -232,6 +232,8 @@ pub struct HostedConsentRequestStatus {
     /// Consent request ID (same as what was returned from
     /// `create_hosted_consent_request`).
     pub consent_request_id: uuid::Uuid,
+    /// Our reference to the Yapily user (the installation id).
+    pub application_user_id: Option<String>,
     /// The real Yapily consent ID — available once user has authorized.
     pub consent_id: Option<uuid::Uuid>,
     /// Consent access token — available once user has authorized.
@@ -773,6 +775,7 @@ impl YapilyClient {
             consent_request_id: data
                 .consent_request_id
                 .unwrap_or_else(|| consent_request_id.parse().unwrap_or_default()),
+            application_user_id: data.application_user_id,
             consent_id: data.consent_id,
             consent_token: data.consent_token,
             status: data.status,
