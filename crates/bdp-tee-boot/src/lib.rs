@@ -77,6 +77,13 @@ pub enum BootError {
     /// The configured registration does not certify this enclave.
     #[error("tee.deployment_registration_file: {0}")]
     Registration(#[from] RegistrationError),
+    /// The SEV-SNP platform was configured with the development SRS, in
+    /// any format.
+    #[error(
+        "tee.platform = \"snp\" needs commitment.srs to name a ceremony SRS: the installed SRS \
+         is the development one, whose trapdoor is public"
+    )]
+    DevelopmentSrs,
     /// A configured file the runtime manifest discloses could not be read
     /// or understood (RFC-0018 `exchange_rate.tls.ca_certificate`).
     #[error("{message}")]

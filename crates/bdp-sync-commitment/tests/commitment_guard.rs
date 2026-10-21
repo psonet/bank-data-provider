@@ -31,8 +31,8 @@ use bdp_metrics::Metrics;
 use bdp_store::{CommitmentStoreKv, SyncHeadStoreKv};
 use bdp_sync_commitment::commitment::{CommitmentBatchInfo, TransactionSyncCommitment};
 use bdp_sync_commitment::{
-    CommitmentChange, CommitmentProof, CommitmentSupport, SyncCommitment, SyncCommitmentState,
-    SyncCommitmentStore, SyncHeadStore,
+    CommitmentChange, CommitmentProof, CommitmentSupport, HeadHandle, SyncCommitment,
+    SyncCommitmentState, SyncCommitmentStore, SyncHead, SyncHeadStore,
 };
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use chrono::Utc;
@@ -1452,4 +1452,164 @@ async fn test_tree_state_not_matching_the_head_root_is_refused() {
         .unwrap_err();
     assert!(matches!(err, DomainError::InvalidCursor { .. }), "{err:?}");
     assert_eq!(head_sequence(&heads).await, 1);
+}
+
+/// An `Added` for a key the committed tree already holds is proved as a
+/// `Modified` against the held value, or dropped when the value is the
+/// same: an `Added` would carry a membership proof where verifiers expect
+/// an absence proof.
+#[tokio::test]
+async fn test_an_added_for_a_committed_key_becomes_modified_or_is_dropped() {
+    let store = make_store();
+    seed_store(Arc::clone(&store), "seeded").await;
+
+    let unchanged = run_from_seed(
+        Arc::clone(&store),
+        vec![TransactionChange::Added(make_tx("seeded"))],
+    )
+    .await;
+    assert!(unchanged.is_empty(), "{} change(s)", unchanged.len());
+
+    let mut edited = make_tx("seeded");
+    edited.content_hash = [0x77; 32];
+    let output = run_from_seed(store, vec![TransactionChange::Added(edited)]).await;
+    assert_eq!(output.len(), 1);
+    assert!(
+        matches!(&output[0].change, TransactionChange::Modified(t) if t.content_hash == [0x77; 32])
+    );
+    let held: ark_bls12_381::Fr =
+        CommitmentSupport::value(&TransactionChange::Added(make_tx("seeded")));
+    assert_eq!(
+        output[0].prev_value,
+        Some(ark_ff::BigInteger::to_bytes_le(
+            &ark_ff::PrimeField::into_bigint(held)
+        ))
+    );
+    let prev_proof = output[0]
+        .prev_proof
+        .as_ref()
+        .expect("a committed key has a previous proof");
+    assert!(
+        VerkleSyncCommitment::verify(
+            &seeded_root("seeded"),
+            &id_hash("seeded"),
+            Some(&held),
+            prev_proof
+        ),
+        "prev_proof opens the previous root to the held value"
+    );
+}
+
+/// The root `seed_store(.., id)` leaves the tree at.
+fn seeded_root(id: &str) -> <VerkleSyncCommitment as SyncCommitment>::Commitment {
+    let mut tree = VerkleSyncCommitment::new();
+    tree.insert_element(&TransactionChange::Added(make_tx(id)));
+    tree.root()
+}
+
+/// A key re-reported as `Added` and then removed in one sync is removed from
+/// the tree that holds it; for a key the tree lacks, the removal is dropped.
+#[tokio::test]
+async fn test_an_added_then_removed_key_is_removed_when_committed() {
+    let store = make_store();
+    seed_store(Arc::clone(&store), "seeded").await;
+
+    let output = run_from_seed(
+        store,
+        vec![
+            TransactionChange::Added(make_tx("seeded")),
+            TransactionChange::Removed {
+                id: "seeded".into(),
+                id_hash: id_hash("seeded"),
+            },
+            TransactionChange::Added(make_tx("transient")),
+            TransactionChange::Removed {
+                id: "transient".into(),
+                id_hash: id_hash("transient"),
+            },
+        ],
+    )
+    .await;
+    assert_eq!(output.len(), 1);
+    assert!(matches!(&output[0].change, TransactionChange::Removed { id, .. } if id == "seeded"));
+}
+
+/// A store that counts lease renewals.
+struct CountingHeads {
+    inner: Arc<TestHeads>,
+    renewals: std::sync::atomic::AtomicUsize,
+}
+
+impl SyncHeadStore for CountingHeads {
+    async fn acquire(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        holder: [u8; 16],
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<HeadHandle, DomainError> {
+        self.inner
+            .acquire(consent_id, account_id, holder, now, lease_secs)
+            .await
+    }
+
+    async fn advance(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &HeadHandle,
+        head: SyncHead,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .advance(consent_id, account_id, handle, head)
+            .await
+    }
+
+    async fn renew(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &mut HeadHandle,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<(), DomainError> {
+        self.renewals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .renew(consent_id, account_id, handle, now, lease_secs)
+            .await
+    }
+
+    async fn release(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &HeadHandle,
+    ) -> Result<(), DomainError> {
+        self.inner.release(consent_id, account_id, handle).await
+    }
+}
+
+/// The lease is renewed after every page's fetch, the last one included, so
+/// proving a whole sync starts on a full lease.
+#[tokio::test]
+async fn test_the_lease_is_renewed_before_proving_a_single_page_sync() {
+    let heads = Arc::new(CountingHeads {
+        inner: make_heads(),
+        renewals: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+        Arc::new(MockIntegration::new(vec![TransactionChange::Added(
+            make_tx("only"),
+        )])),
+        make_store(),
+        Arc::clone(&heads),
+        LEASE,
+        Arc::new(Metrics::new()),
+    );
+    let out = stage.load_changes("c", "a", "t", options()).await.unwrap();
+    assert!(matches!(out.state, BatchLoadingState::Finished(ref s) if s.sequence == 1));
+    // Once before proving, once right before the state is stored.
+    assert_eq!(heads.renewals.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

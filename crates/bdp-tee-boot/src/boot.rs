@@ -19,7 +19,7 @@ use bdp_reference_rate::{ChainStore, CheckedExchangeRateSource, ReferenceRates};
 use bdp_store::wiring::NS_CONSENT_RECORDS;
 use bdp_store::{EnvelopeRuntime, SealStrategy, StoreKek, STORE_EPOCH_WRAP_LABEL, STORE_KEK_LABEL};
 use bdp_sync_adapter::cursor::{CursorKeys, CURSOR_MAC_LABEL};
-use bdp_sync_commitment_verkle::{install_srs_from_spec, SrsSpec};
+use bdp_sync_commitment_verkle::{dev_srs_digest, install_srs_from_spec, SrsSpec};
 use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
 use bdp_sync_prover::manifest::{upstream_pins_from_pem, PinError, ReferenceMode};
@@ -31,7 +31,7 @@ use tracing::{info, warn};
 
 use crate::{
     build_enclave, install_configured_registration, write_identity_request, AttesterAddress,
-    BootError, TeeConfig,
+    BootError, TeeConfig, TeePlatformKind,
 };
 
 /// What [`boot_tee`] produced.
@@ -205,7 +205,10 @@ pub type BootedProver<B> = TransactionSyncProver<
 /// Boot the TEE and assemble the prover, the way every provider binary
 /// does it (RFC-0008/0009/0010/0014/0015/0017).
 ///
-/// In order: the exchange-rate client under the central-bank reference
+/// In order: the KZG SRS the proofs are made under, installed process-wide
+/// before any commitment is computed and refused on the SEV-SNP platform
+/// when it is the development SRS, the exchange-rate client under the
+/// central-bank reference
 /// check (RFC-0018: the reference cache is warm-started here, before
 /// anything is served, and its refresh task spawned; observed certificate
 /// chains go to `reference_certs`; `mode = "refuse"` with the check
@@ -215,10 +218,8 @@ pub type BootedProver<B> = TransactionSyncProver<
 /// and the fingerprinting stage over that (RFC-0017: a record is claimed
 /// into the deduplication batch only once it is settled, so the claim
 /// reads the conversion's verdict; `F` is derived too, and the prover
-/// signs straight through both stages), the KZG SRS the proofs are made
-/// under, installed process-wide before any commitment is computed and its
-/// digest bound into the runtime manifest, then [`boot_tee`] over that
-/// manifest and the prover it produces.
+/// signs straight through both stages), then [`boot_tee`] over the runtime
+/// manifest, which binds the SRS digest, and the prover it produces.
 ///
 /// RFC-0015: no committee is configured here. The fingerprint service
 /// discloses the group key and the hash-to-curve tag with every seal it
@@ -254,6 +255,12 @@ pub async fn boot_prover<B>(
         exchange_rate,
         reference_certs,
     } = settlement;
+    let srs_digest = install_srs_from_spec(srs)
+        .await
+        .expect("Failed to install the KZG SRS from `commitment.srs`");
+    if let Err(e) = srs_allowed_on(tee.platform, srs_digest) {
+        panic!("{e}");
+    }
     // RFC-0017: the settlement-amount stage over the commitment stage. The
     // exchange-rate service is an upstream the enclave talks to; its
     // endpoint and transport are logged at boot so an operator reading the
@@ -299,9 +306,6 @@ pub async fn boot_prover<B>(
         FingerprintClient::new(fingerprint)
             .expect("Failed to build fingerprint client from `fingerprint` config"),
     );
-    let srs_digest = install_srs_from_spec(srs)
-        .await
-        .expect("Failed to install the KZG SRS from `commitment.srs`");
 
     let runtime_manifest = RuntimeManifest {
         provider: manifest.provider,
@@ -345,6 +349,16 @@ pub async fn boot_prover<B>(
         Arc::clone(&metrics),
     ));
     Arc::new(boot.prover(fingerprinter, metrics))
+}
+
+/// Refuse the development SRS on the hardware platform, whatever format
+/// carried it: its trapdoor is public, so the enclave would attest forgeable
+/// proofs.
+fn srs_allowed_on(platform: TeePlatformKind, srs_digest: [u8; 32]) -> Result<(), BootError> {
+    if platform == TeePlatformKind::Snp && srs_digest == dev_srs_digest() {
+        return Err(BootError::DevelopmentSrs);
+    }
+    Ok(())
 }
 
 /// Boot the TEE for a provider binary.
@@ -597,5 +611,15 @@ mod tests {
             install_cursor_key(&enclave, &slot),
             Err(BootError::CursorKey(_))
         ));
+    }
+
+    #[test]
+    fn test_the_development_srs_is_refused_on_the_hardware_platform() {
+        assert!(matches!(
+            srs_allowed_on(TeePlatformKind::Snp, dev_srs_digest()),
+            Err(BootError::DevelopmentSrs)
+        ));
+        assert!(srs_allowed_on(TeePlatformKind::Snp, [0x21; 32]).is_ok());
+        assert!(srs_allowed_on(TeePlatformKind::Local, dev_srs_digest()).is_ok());
     }
 }

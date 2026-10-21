@@ -1554,14 +1554,15 @@ At startup the binary fetches the bytes (`file://`, a bare path or
 `http(s)://`; one attempt, no size cap — the pin is checked before
 anything is parsed), checks the pin (`SRS pin mismatch` is a startup
 failure), checks that the setup is built on the standard generators and
-that `e(τ·G₁, G₂) = e(G₁, τ·G₂)`, derives the tree's Lagrange basis and
+that `e(τᵏ⁺¹·G₁, G₂) = e(τᵏ·G₁, τ·G₂)` for every power, derives the tree's Lagrange basis and
 logs `KZG SRS installed from pinned source` with the `srs_digest`. The
 generator check matters: the RFC-0011 extension offset `H` is hashed to
 the curve independently of the setup, and its nothing-up-my-sleeve
 property assumes the basis is built on `G₁`; a setup on `s·G₁` for a
 known `s` would pass the pairing check and make `H` a known polynomial.
 Leaving the section out keeps the embedded development SRS and logs a
-warning; the mock provider runs that way.
+warning; the mock provider runs that way. Under `tee.platform = "snp"`
+the binary refuses to start without a ceremony SRS.
 
 The `srs_digest` covers the canonical bytes **including the Lagrange
 basis this release derives** from the ceremony's monomial points, so it
@@ -1578,7 +1579,9 @@ which fails if the derivation changes). This is the value to put in
 curve; it is not usable here.)
 
 The other non-development format, `bdp-srs-bin`, is those canonical bytes
-themselves (`KzgSrs::canonical_bytes`). **No shipped tool writes them**:
+themselves (`KzgSrs::canonical_bytes`); the Lagrange basis they carry is
+derived again from the monomial points on load and a mismatch is refused.
+**No shipped tool writes them**:
 `generate-srs` only regenerates the development SRS, and neither the CLI
 nor the servers can export. Producing a `bdp-srs-bin` file today means a
 Rust one-liner against `bdp-sync-commitment-verkle`:
