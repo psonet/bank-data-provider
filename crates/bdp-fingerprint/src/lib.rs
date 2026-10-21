@@ -5,11 +5,12 @@
 //! is rather than by a downstream consumer re-deriving it.
 //!
 //! Failures are **classified, not absorbed**: [`FingerprintError::is_retryable`]
-//! separates a service that is down or slow from a response that is malformed or
-//! incomplete. The pipeline stage acts on that split — a retryable failure fails
-//! the sync request so retrying it recovers the fingerprints, a permanent one
-//! serves the page and says why the fingerprints are missing. This crate makes
-//! the distinction; it does not decide what to do with it.
+//! separates a service that is down, slow or answered incompletely from a
+//! request it refused on its merits. The pipeline stage acts on that split — a
+//! retryable failure fails the sync request so retrying it recovers the
+//! fingerprints, a permanent one serves the page and says why the fingerprints
+//! are missing. This crate makes the distinction; it does not decide what to
+//! do with it.
 //!
 //! # Layout
 //!

@@ -157,11 +157,15 @@ struct FakeFs {
     /// Item ids whose key epoch the service refuses, and how (RFC-0019): the
     /// page's other items are claimed as usual.
     refused_items: HashMap<String, ClaimRefusal>,
+    /// Item ids the service leaves out of its answer.
+    omitted: HashSet<String>,
+    /// How many more answers leave `omitted` out; after that they are whole.
+    incomplete_answers: Arc<AtomicU32>,
+    /// Item ids the service answers with a 31-byte fingerprint.
+    truncated: HashSet<String>,
     /// A fingerprint the service records as this cursor's that the caller
     /// never saw — a divergence between the two views of the batch.
     phantom_claim: Option<[u8; 32]>,
-    /// Item ids the service leaves out of its answer.
-    omitted_items: HashSet<String>,
     /// Proposed seal attempts, by `(cursor, pool)`, in the order proposed.
     sealed: Arc<Mutex<HashMap<PoolKey, Vec<Attempt>>>>,
     /// Every seal proposal received, in order.
@@ -188,8 +192,10 @@ impl Default for FakeFs {
             pool: Arc::default(),
             late_items: HashSet::new(),
             refused_items: HashMap::new(),
+            omitted: HashSet::new(),
+            incomplete_answers: Arc::new(AtomicU32::new(u32::MAX)),
+            truncated: HashSet::new(),
             phantom_claim: None,
-            omitted_items: HashSet::new(),
             sealed: Arc::default(),
             proposals: Arc::default(),
             unavailable: Arc::default(),
@@ -235,6 +241,24 @@ impl FakeFs {
         self
     }
 
+    /// Leave `id` out of every answer.
+    fn omitting(mut self, id: &str) -> Self {
+        self.omitted.insert(id.to_string());
+        self
+    }
+
+    /// Leave `id` out of the first answer only.
+    fn omitting_once(self, id: &str) -> Self {
+        self.incomplete_answers.store(1, Ordering::SeqCst);
+        self.omitting(id)
+    }
+
+    /// Answer `id` with a fingerprint one byte short.
+    fn truncating(mut self, id: &str) -> Self {
+        self.truncated.insert(id.to_string());
+        self
+    }
+
     /// Leave the next `n` certificates empty.
     fn with_uncertified(self, n: u32) -> Self {
         self.uncertified.store(n, Ordering::SeqCst);
@@ -264,14 +288,6 @@ impl FakeFs {
                 .iter()
                 .map(|(id, refusal)| (id.to_string(), *refusal))
                 .collect(),
-            ..self
-        }
-    }
-
-    /// Leave these items out of the answer.
-    fn omitting(self, ids: &[&str]) -> Self {
-        Self {
-            omitted_items: ids.iter().map(|id| id.to_string()).collect(),
             ..self
         }
     }
@@ -458,10 +474,16 @@ impl FingerprintService for FakeFs {
         .signing_message();
         self.authenticate(&message, &attester, &req.enclave_pk, &req.page_sig)?;
 
+        // Calls arrive one at a time, so the read and the decrement need not
+        // be one atomic step.
+        let incomplete = self.incomplete_answers.load(Ordering::SeqCst) > 0;
+        if incomplete {
+            self.incomplete_answers.fetch_sub(1, Ordering::SeqCst);
+        }
         let results: Vec<ItemFingerprint> = req
             .transaction_batch
             .iter()
-            .filter(|item| !self.omitted_items.contains(item.item_id.as_str()))
+            .filter(|item| !incomplete || !self.omitted.contains(item.item_id.as_str()))
             .map(|item| {
                 // A fingerprint that is distinct per item and reproducible here.
                 let mut f = [0u8; 32];
@@ -479,10 +501,15 @@ impl FingerprintService for FakeFs {
                         refusal: *refusal,
                     };
                 }
+                let len = if self.truncated.contains(item.item_id.as_str()) {
+                    31
+                } else {
+                    32
+                };
                 ItemFingerprint {
                     item_id: item.item_id.clone(),
                     fingerprint: Some(Fingerprint {
-                        fingerprint: f.to_vec().into(),
+                        fingerprint: f[..len].to_vec().into(),
                         compact_fingerprint: Default::default(),
                         _unknown_fields: Default::default(),
                     }),
@@ -911,7 +938,7 @@ async fn a_missing_result_names_the_request_item() {
         .collect();
     assert_eq!(items.len(), 2, "the income record is filtered out");
 
-    let client = serve(FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting(&["t3"])).await;
+    let client = serve(FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting("t3")).await;
     let signer = signer(&enclave());
     let page = UnsignedClaimPage::new(&[7u8; 32], &signer.attester(), &signer.enclave_pk(), &items);
     let signature = signer
@@ -927,6 +954,77 @@ async fn a_missing_result_names_the_request_item() {
         err.to_string(),
         "fingerprint service response is missing request item 1 of 2"
     );
+}
+
+/// An answer that left a record out is asked again within the request, and
+/// the page is served from the complete answer that follows.
+#[tokio::test]
+async fn an_incomplete_answer_followed_by_a_complete_one_serves_the_page() {
+    let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting_once("t2");
+    let client = Arc::new(serve(fake.clone()).await);
+    let inner = Arc::new(MockInner::with_pages(vec![vec![
+        spending("t1"),
+        spending("t2"),
+    ]]));
+    let stage = TransactionSyncFingerprinter::new(
+        inner,
+        client,
+        signer(&enclave()),
+        Arc::new(Metrics::new()),
+    );
+
+    let batch = stage
+        .load_changes("consent-1", "account-1", "token", options())
+        .await
+        .expect("served from the second answer");
+
+    assert!(batch.changes.iter().all(|c| c.claim.is_ok()));
+    assert_eq!(
+        fake.seen.lock().expect("lock poisoned").len(),
+        2,
+        "asked, then once more"
+    );
+}
+
+/// One record left out of the answer, or answered with a fingerprint of the
+/// wrong length, fails the request for a retry: served, the page would carry
+/// no fingerprint for any of its records, and none could be claimed again.
+#[tokio::test]
+async fn an_incomplete_answer_fails_the_request_rather_than_the_page() {
+    for (fake, says) in [
+        (
+            FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting("t2"),
+            "missing request item 1 of 2",
+        ),
+        (
+            FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).truncating("t2"),
+            "31 bytes, expected 32",
+        ),
+    ] {
+        let client = Arc::new(serve(fake.clone()).await);
+        let inner = Arc::new(MockInner::with_pages(vec![vec![
+            spending("t1"),
+            spending("t2"),
+        ]]));
+        let stage = TransactionSyncFingerprinter::new(
+            inner,
+            client,
+            signer(&enclave()),
+            Arc::new(Metrics::new()),
+        );
+        let result = stage
+            .load_changes("consent-1", "account-1", "token", options())
+            .await;
+        let Err(DomainError::TemporarilyUnavailable { message }) = result else {
+            panic!("expected TemporarilyUnavailable, got {:?}", result.err())
+        };
+        assert!(message.contains(says), "{message}");
+        assert_eq!(
+            fake.seen.lock().expect("lock poisoned").len(),
+            3,
+            "asked, then twice more"
+        );
+    }
 }
 
 #[tokio::test]

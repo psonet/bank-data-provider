@@ -86,9 +86,13 @@
 //! from the batch's starting cursor, so a re-fetch re-derives it and whatever
 //! the failed page already claimed returns as an idempotent re-claim.
 //!
-//! A **non-retryable** failure — a malformed or incomplete response, a verdict
-//! this build cannot read — indicates a bug that retrying only repeats. The
-//! page is served, and every record on it carries
+//! A response that leaves a record out or cuts its fingerprint short fails the
+//! request too: it may be a service that broke mid-answer, and serving it
+//! would spend the whole page.
+//!
+//! A **non-retryable** failure — a request the service refused on its merits,
+//! a verdict this build cannot read — is not repeated. The page is served, and
+//! every record on it carries
 //! [`NotFingerprinted::ServiceError`](crate::claim::NotFingerprinted::ServiceError).
 //!
 //! Everything else about absence stays routine. A record whose key epoch the

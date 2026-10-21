@@ -33,10 +33,11 @@ use crate::net::pso::transaction_fingerprinting::common::v1::{
 };
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::compute_batch_fingerprint_response::item_fingerprint::ClaimRefusal as WireRefusal;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::{
-    compute_batch_fingerprint_request::Item, ComputeBatchFingerprintRequest, DedupStatus,
-    Direction, EpochEntry as ProtoEpochEntry, FingerprintServiceClient,
-    FingerprintServiceClientBuilder, GetEpochRequest, GetSealedBatchRequest,
-    GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, TransactionFingerprintData,
+    compute_batch_fingerprint_request::Item, ComputeBatchFingerprintRequest,
+    ComputeBatchFingerprintResponse, DedupStatus, Direction, EpochEntry as ProtoEpochEntry,
+    FingerprintServiceClient, FingerprintServiceClientBuilder, GetEpochRequest,
+    GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest, SealBatchResponse,
+    TransactionFingerprintData,
 };
 pub use bdp_seal_codec::epoch_entry::EpochEntry;
 use bdp_seal_codec::request::{ClaimPageFields, ClaimPageItem};
@@ -635,9 +636,9 @@ impl FingerprintClient {
     ///
     /// # Errors
     ///
-    /// Every error means the page has no fingerprints. None is fatal to a sync:
-    /// the fingerprint is an optional enrichment, and a consumer that does not
-    /// receive one computes its own.
+    /// Every error means the page has no fingerprints;
+    /// [`FingerprintError::is_retryable`] says whether the caller should fail
+    /// the sync for a retry or serve the page without them.
     pub async fn compute_batch(
         &self,
         page: ClaimPage,
@@ -670,57 +671,7 @@ impl FingerprintClient {
                 }
             };
 
-        // Results are explicitly unordered, so correlate by id rather than position.
-        let mut by_id: HashMap<&str, _> = HashMap::with_capacity(response.results.len());
-        for result in &response.results {
-            by_id.insert(result.item_id.as_ref(), result);
-        }
-
-        let of = item_ids.len();
-        let mut outcomes = HashMap::with_capacity(of);
-        for (index, item_id) in item_ids.into_iter().enumerate() {
-            let result = by_id
-                .get(item_id.as_str())
-                .ok_or(FingerprintError::MissingResult { index, of })?;
-
-            // A refused item carries no fingerprint (RFC-0019): its epoch is
-            // one the service does not serve, and the rest of the page was
-            // claimed as usual.
-            if let Some(refusal) = ClaimRefusal::from_wire(result.refusal) {
-                outcomes.insert(
-                    item_id,
-                    FingerprintOutcome {
-                        fingerprint: RecordFingerprint::new([0; 32], result.fs_epoch),
-                        dedup: DedupVerdict::Refused(refusal),
-                    },
-                );
-                continue;
-            }
-
-            let bytes = result
-                .fingerprint
-                .as_ref()
-                .map(|f| f.fingerprint.as_ref())
-                .unwrap_or_default();
-            let fingerprint: [u8; 32] =
-                bytes
-                    .try_into()
-                    .map_err(|_| FingerprintError::MalformedFingerprint {
-                        index,
-                        of,
-                        len: bytes.len(),
-                    })?;
-
-            outcomes.insert(
-                item_id,
-                FingerprintOutcome {
-                    fingerprint: RecordFingerprint::new(fingerprint, result.fs_epoch),
-                    dedup: DedupVerdict::from_wire(result.dedup_status),
-                },
-            );
-        }
-
-        Ok(outcomes)
+        outcomes_of(&response, &item_ids)
     }
 
     /// Propose a seal for one batch (RFC-0015 `SealBatch`).
@@ -924,6 +875,65 @@ fn build_item(item: &FingerprintRequestItem) -> Item {
             _unknown_fields: Default::default(),
         }),
     }
+}
+
+/// Read one record's outcome per item out of a `ComputeBatchFingerprint`
+/// answer, correlated by id.
+fn outcomes_of(
+    response: &ComputeBatchFingerprintResponse,
+    item_ids: &[String],
+) -> Result<HashMap<String, FingerprintOutcome>, FingerprintError> {
+    // Results are explicitly unordered, so correlate by id rather than position.
+    let mut by_id: HashMap<&str, _> = HashMap::with_capacity(response.results.len());
+    for result in &response.results {
+        by_id.insert(result.item_id.as_ref(), result);
+    }
+
+    let of = item_ids.len();
+    let mut outcomes = HashMap::with_capacity(of);
+    for (index, item_id) in item_ids.iter().enumerate() {
+        let result = by_id
+            .get(item_id.as_str())
+            .ok_or(FingerprintError::MissingResult { index, of })?;
+
+        // A refused item carries no fingerprint (RFC-0019): its epoch is one
+        // the service does not serve, and the rest of the page was claimed as
+        // usual.
+        if let Some(refusal) = ClaimRefusal::from_wire(result.refusal) {
+            outcomes.insert(
+                item_id.clone(),
+                FingerprintOutcome {
+                    fingerprint: RecordFingerprint::new([0; 32], result.fs_epoch),
+                    dedup: DedupVerdict::Refused(refusal),
+                },
+            );
+            continue;
+        }
+
+        let bytes = result
+            .fingerprint
+            .as_ref()
+            .map(|f| f.fingerprint.as_ref())
+            .unwrap_or_default();
+        let fingerprint: [u8; 32] =
+            bytes
+                .try_into()
+                .map_err(|_| FingerprintError::MalformedFingerprint {
+                    index,
+                    of,
+                    len: bytes.len(),
+                })?;
+
+        outcomes.insert(
+            item_id.clone(),
+            FingerprintOutcome {
+                fingerprint: RecordFingerprint::new(fingerprint, result.fs_epoch),
+                dedup: DedupVerdict::from_wire(result.dedup_status),
+            },
+        );
+    }
+
+    Ok(outcomes)
 }
 
 /// Build the TLS connector, with or without extra settings.
@@ -1386,6 +1396,77 @@ mod tests {
             }
             .to_bytes()
         );
+    }
+
+    fn answer(
+        item_id: &str,
+        status: DedupStatus,
+        bytes: Option<Vec<u8>>,
+    ) -> ComputeBatchFingerprintResponse {
+        use crate::net::pso::transaction_fingerprinting::fingerprint::v2::compute_batch_fingerprint_response::ItemFingerprint;
+        use crate::net::pso::transaction_fingerprinting::fingerprint::v2::Fingerprint;
+        ComputeBatchFingerprintResponse {
+            results: vec![ItemFingerprint {
+                item_id: item_id.to_string().into(),
+                fingerprint: bytes.map(|b| Fingerprint {
+                    fingerprint: b.into(),
+                    ..Default::default()
+                }),
+                dedup_status: status,
+                fs_epoch: 7,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_incomplete_answer_is_retried() {
+        let missing = outcomes_of(
+            &answer(
+                "tx-other",
+                DedupStatus::DEDUP_STATUS_FIRST,
+                Some(vec![1; 32]),
+            ),
+            &[item().item_id],
+        )
+        .unwrap_err();
+        assert_eq!(missing.label(), "missing_result");
+        assert_eq!(
+            missing.to_string(),
+            "fingerprint service response is missing request item 0 of 1"
+        );
+        assert!(missing.is_retryable());
+
+        let malformed = outcomes_of(
+            &answer("tx-1", DedupStatus::DEDUP_STATUS_FIRST, Some(vec![1; 31])),
+            &[item().item_id],
+        )
+        .unwrap_err();
+        assert_eq!(malformed.label(), "malformed_fingerprint");
+        assert_eq!(
+            malformed.to_string(),
+            "fingerprint for request item 0 of 1 is 31 bytes, expected 32"
+        );
+        assert!(malformed.is_retryable());
+    }
+
+    #[test]
+    fn an_answer_without_a_fingerprint_is_retried() {
+        for (status, bytes) in [
+            (DedupStatus::DEDUP_STATUS_DUPLICATE, None),
+            (DedupStatus::DEDUP_STATUS_DUPLICATE, Some(vec![])),
+            (DedupStatus::DEDUP_STATUS_UNSPECIFIED, None),
+            (DedupStatus::DEDUP_STATUS_FIRST, None),
+        ] {
+            let err = outcomes_of(&answer("tx-1", status, bytes), &[item().item_id])
+                .expect_err("only a refused item comes without a fingerprint");
+            assert_eq!(
+                err.to_string(),
+                "fingerprint for request item 0 of 1 is 0 bytes, expected 32"
+            );
+            assert!(err.is_retryable());
+        }
     }
 
     #[test]

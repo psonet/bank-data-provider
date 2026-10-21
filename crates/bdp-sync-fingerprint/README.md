@@ -86,9 +86,13 @@ re-fetch re-derives it and whatever the failed page already claimed comes back a
 an idempotent re-claim. It reaches the consumer as `UNAVAILABLE`, the status a
 retry policy acts on.
 
-A **non-retryable** failure — a malformed or incomplete response — serves the
-page, with every record on it reporting `SERVICE_ERROR` as the reason it carries
-no fingerprint. Retrying only repeats it.
+A response that leaves a record out or gives it a fingerprint of the wrong
+length fails the request the same way: it may be a service that broke
+mid-answer, and serving it would spend the whole page.
+
+A **non-retryable** failure — a request the service refused on its merits —
+serves the page, with every record on it reporting `SERVICE_ERROR` as the
+reason it carries no fingerprint. Retrying only repeats it.
 
 Records that simply cannot be fingerprinted are neither: not settled — no
 settlement date, or not posted yet — settled after the request's

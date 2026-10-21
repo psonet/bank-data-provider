@@ -1,8 +1,10 @@
 //! Client errors.
 //!
 //! Every variant here means the same thing to the sync pipeline: this page has no
-//! fingerprints. The distinctions exist for metrics and for telling an operator
-//! whether to look at the service, the network, or this code.
+//! fingerprints. [`FingerprintError::is_retryable`] decides whether the sync
+//! fails for a retry or serves the page without them; the other distinctions
+//! exist for metrics and for telling an operator whether to look at the
+//! service, the network, or this code.
 
 use thiserror::Error;
 
@@ -156,7 +158,11 @@ impl FingerprintError {
     /// That is the case this default exists for.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Timeout { .. } => true,
+            // A result left out or cut short may be a service that broke
+            // mid-answer; served, the page would lose every record on it.
+            Self::Timeout { .. }
+            | Self::MissingResult { .. }
+            | Self::MalformedFingerprint { .. } => true,
             // The service considered the request and refused it on its merits.
             // An identical request gets an identical answer, so repeating it
             // only spends the caller's retry budget.
@@ -171,9 +177,8 @@ impl FingerprintError {
                     | "unimplemented"
                     | "unauthenticated"
             ),
-            // A malformed or incomplete response is a bug on one side or the
-            // other and will not fix itself. Neither does a TLS configuration
-            // the deployment got wrong.
+            // A TLS configuration the deployment got wrong will not fix
+            // itself.
             //
             // A refused seal is the service's considered answer about a batch
             // it holds and this one does not: the same proposal proposed again
@@ -181,8 +186,6 @@ impl FingerprintError {
             // the batch, not by waiting.
             Self::TlsSettingsWithoutTls
             | Self::Tls { .. }
-            | Self::MissingResult { .. }
-            | Self::MalformedFingerprint { .. }
             | Self::EnclaveRejected { .. }
             | Self::SealRejected { .. } => false,
         }

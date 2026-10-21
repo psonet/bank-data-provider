@@ -7,8 +7,8 @@ the value is produced where the record data already is.
 The pipeline stage that uses it is
 [`bdp-sync-fingerprint`](../bdp-sync-fingerprint/). This crate classifies
 failures — `FingerprintError::is_retryable` separates a service that is down
-from a response that is malformed — and the stage decides what to do with the
-distinction.
+or answered incompletely from one that refused the request — and the stage
+decides what to do with the distinction.
 
 ## Architecture
 
