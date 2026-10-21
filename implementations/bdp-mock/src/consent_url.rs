@@ -3,11 +3,58 @@
 //! Uses HMAC-SHA256 to produce tamper-proof consent page URLs.
 //! Each endpoint (`/consent`, `/consent/authorize`) uses a distinct scope
 //! tag so that a signature valid for one endpoint cannot be replayed on another.
+//! The key is derived from the enclave key under [`URL_SIGNING_KEY_LABEL`],
+//! and every URL carries a signed `expires` time.
 
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Enclave key-derivation label of the consent URL signing key.
+pub const URL_SIGNING_KEY_LABEL: &[u8] = b"bdp-mock-consent-url-v1";
+
+/// What [`verify_url`] makes of a signed URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlStatus {
+    Valid,
+    /// Signed by us, but `expires` has passed.
+    Expired,
+    /// Not signed by us for these parameters.
+    Invalid,
+}
+
+/// Sign `params` and `expires` (unix seconds) under `scope`; checked by
+/// [`verify_url`].
+pub fn sign_expiring(key: &[u8; 32], scope: &str, params: &[&str], expires: i64) -> String {
+    let expires = expires.to_string();
+    sign(key, scope, &[params, &[expires.as_str()]].concat())
+}
+
+/// Check a URL signed with [`sign_expiring`] at `now`.
+pub fn verify_url(
+    key: &[u8; 32],
+    scope: &str,
+    params: &[&str],
+    expires: i64,
+    sig: &str,
+    now: DateTime<Utc>,
+) -> UrlStatus {
+    let expires_param = expires.to_string();
+    if !verify(
+        key,
+        scope,
+        &[params, &[expires_param.as_str()]].concat(),
+        sig,
+    ) {
+        UrlStatus::Invalid
+    } else if now.timestamp() > expires {
+        UrlStatus::Expired
+    } else {
+        UrlStatus::Valid
+    }
+}
 
 /// Compute an HMAC-SHA256 signature over `scope` and arbitrary `params`.
 ///
@@ -82,6 +129,51 @@ mod tests {
         let other_key = [0xCD; 32];
         let sig = sign(&TEST_KEY, "consent", &["id-1", "bank-a"]);
         assert!(!verify(&other_key, "consent", &["id-1", "bank-a"], &sig));
+    }
+
+    #[test]
+    fn signature_under_the_raw_seed_is_rejected() {
+        let seed = [0u8; 32];
+        let url_key =
+            bdp_sync_prover::enclave::derive_key_from_seed(&seed, URL_SIGNING_KEY_LABEL).unwrap();
+        let params = ["id-1", "bank-a", "1767225600"];
+        let raw_sig = sign(&seed, "consent", &params);
+        assert!(!verify(&url_key, "consent", &params, &raw_sig));
+        assert!(verify(
+            &url_key,
+            "consent",
+            &params,
+            &sign(&url_key, "consent", &params)
+        ));
+    }
+
+    #[test]
+    fn verify_url_tells_valid_expired_and_invalid_apart() {
+        // 2026-01-01T00:00:00Z
+        let now = DateTime::from_timestamp(1_767_225_600, 0).unwrap();
+        let check = |expires: i64, sig: &str| {
+            verify_url(&TEST_KEY, "authorize", &["id-1"], expires, sig, now)
+        };
+        let signed = |expires: i64| sign_expiring(&TEST_KEY, "authorize", &["id-1"], expires);
+
+        assert_eq!(
+            check(1_767_225_600, &signed(1_767_225_600)),
+            UrlStatus::Valid
+        );
+        // Far in the future is fine: only the key holder can sign it.
+        assert_eq!(
+            check(1_800_000_000, &signed(1_800_000_000)),
+            UrlStatus::Valid
+        );
+        assert_eq!(
+            check(1_767_225_599, &signed(1_767_225_599)),
+            UrlStatus::Expired
+        );
+        // A signature over another expiry does not cover this one.
+        assert_eq!(
+            check(1_800_000_000, &signed(1_767_225_600)),
+            UrlStatus::Invalid
+        );
     }
 
     #[test]

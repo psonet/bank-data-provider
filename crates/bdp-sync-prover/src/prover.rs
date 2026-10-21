@@ -32,7 +32,7 @@ use bdp_seal_codec::reference::ReferenceEvidence;
 use bdp_sync_commitment::BatchCommitment;
 
 use crate::attestation::{AttestedBatchCommitment, CommitmentSummary};
-use crate::enclave::EnclaveOperations;
+use crate::enclave::{EnclaveError, EnclaveOperations};
 use crate::identity::{
     change_signing_message, commitment_signing_message, CommitmentPayload, SessionContext,
     SigningTag, NO_REFERENCE_EVIDENCE,
@@ -163,6 +163,14 @@ impl<B, E> TransactionSyncProver<B, E> {
     pub fn with_registration(mut self, slot: RegistrationSlot) -> Self {
         self.registration = slot;
         self
+    }
+}
+
+impl<B, E: EnclaveOperations> TransactionSyncProver<B, E> {
+    /// A secret for `label` derived from the enclave key, for a purpose
+    /// outside the prover; see [`EnclaveOperations::derive_key`].
+    pub fn derive_key(&self, label: &[u8]) -> Result<[u8; 32], EnclaveError> {
+        self.enclave.derive_key(label)
     }
 }
 
@@ -382,7 +390,6 @@ mod tests {
     use chrono::Utc;
 
     use crate::attestation::{AttestationReport, EnclaveType, PolicyFlags, TeePlatform};
-    use crate::enclave::EnclaveError;
     use crate::identity::{identity_report_data, DOMAIN_SEPARATOR};
     use crate::manifest::{BuildProfile, RuntimeManifest};
     use std::future::Future;

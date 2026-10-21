@@ -20,6 +20,7 @@ use bdp_metrics::{start_management_server_with_routes, verbosity_to_filter, Metr
 use bdp_mock::background_jobs;
 use bdp_mock::config::{ConfigRoot, MockConfig, StoreConfig};
 use bdp_mock::consent_page::{consent_page_router, ConsentPageState};
+use bdp_mock::consent_url;
 use bdp_mock::data_store::MockBankDataStore;
 use bdp_mock::{MockIntegration, MockProviderData};
 use bdp_reference_rate::{reference_certs_router, ChainStore, KvChainStore};
@@ -179,6 +180,10 @@ async fn run_server<S>(
         Arc::clone(&metrics),
     )
     .await;
+    let url_signing_key = prover
+        .derive_key(consent_url::URL_SIGNING_KEY_LABEL)
+        .expect("failed to derive the consent URL signing key");
+    integration.set_url_signing_key(url_signing_key);
     let orchestrator = Arc::new(TransactionSyncOrchestrator::new(
         Arc::clone(&consent_service),
         prover,
@@ -213,7 +218,6 @@ async fn run_server<S>(
     let consent_generation_config = config.generation.clone();
     let consent_consent_config = config.consent.clone();
     let consent_bank_name = config.bank_name.clone();
-    let url_signing_key = config.tee.parse_sealing_key();
 
     // ── gRPC server ──────────────────────────────────────────────────────
     let grpc_addr = config.grpc.socket_addr();
@@ -366,7 +370,6 @@ async fn main() {
     let metrics = Arc::new(Metrics::new());
 
     // Build integration (read-only, no generation)
-    let url_signing_key = config.tee.parse_sealing_key();
     // RFC-0019: the sync cursors' MAC key, installed by the boot once the
     // enclave exists.
     let cursor_keys = CursorKeys::empty();
@@ -377,7 +380,6 @@ async fn main() {
         config.consent.clone(),
         config.bank_name.clone(),
         Arc::clone(&metrics),
-        url_signing_key,
         cursor_keys.clone(),
     ));
 

@@ -237,23 +237,6 @@ impl TeeConfig {
             .map(|b| b.len() == SEALING_KEY_LEN && b.iter().all(|x| *x == 0))
             .unwrap_or(false)
     }
-
-    /// Decode and validate the sealing key, panicking on failure.
-    ///
-    /// Startup-boundary convenience for binaries (AR-2, RS-E4): a bad key
-    /// must stop the process before it serves anything. Library code uses
-    /// [`TeeConfig::sealing_key`].
-    ///
-    /// # Panics
-    ///
-    /// Panics with the [`TeeConfigError`] message when the key is invalid.
-    #[allow(clippy::panic)]
-    pub fn parse_sealing_key(&self) -> [u8; SEALING_KEY_LEN] {
-        match self.sealing_key() {
-            Ok(key) => key.into_bytes(),
-            Err(e) => panic!("{e}"),
-        }
-    }
 }
 
 fn default_sealing_key() -> String {
@@ -340,22 +323,6 @@ mod tests {
             cfg.sealing_key(),
             Err(TeeConfigError::InvalidLength { len: 5 })
         );
-    }
-
-    #[test]
-    #[should_panic(expected = "tee.sealing_key is all zeros")]
-    fn test_parse_sealing_key_panics_on_refused_zero_key() {
-        TeeConfig::default().parse_sealing_key();
-    }
-
-    #[test]
-    #[should_panic(expected = "invalid tee.sealing_key hex")]
-    fn test_parse_sealing_key_panics_on_invalid_hex() {
-        TeeConfig {
-            sealing_key: "zz".repeat(32),
-            ..TeeConfig::default()
-        }
-        .parse_sealing_key();
     }
 
     #[test]

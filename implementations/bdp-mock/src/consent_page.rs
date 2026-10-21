@@ -3,7 +3,7 @@
 //! Serves a simple HTML page where the user clicks "Authorize" to complete
 //! the consent flow. Displays the PSO Network logo and bank name.
 //!
-//! Three HTTP routes:
+//! Three HTTP routes, each carrying a signed `expires` time and `sig`:
 //! - `GET /consent?consent_id={id}&bank={institution_id}` — displays the consent page
 //! - `GET /consent/authorize?consent_id={id}` — generates a consent token,
 //!   updates the consent record, and redirects to the redirect_url with
@@ -32,7 +32,7 @@ use bdp_core::ConsentStore;
 use bdp_metrics::http_limits::{with_request_limits, CALLBACK_BODY_LIMIT};
 
 use crate::config::{ConsentConfig, DataGenerationConfig};
-use crate::consent_url;
+use crate::consent_url::{self, UrlStatus};
 use crate::data_lifecycle;
 use crate::data_store::MockBankDataStore;
 use crate::MockProviderData;
@@ -47,7 +47,60 @@ pub struct ConsentPageState<S> {
     pub consent_config: ConsentConfig,
     pub bank_name: String,
     pub consent_public_url: String,
+    /// Derived from the enclave key under
+    /// [`consent_url::URL_SIGNING_KEY_LABEL`].
     pub url_signing_key: [u8; 32],
+}
+
+impl<S> ConsentPageState<S> {
+    fn verify_url(&self, scope: &str, params: &[&str], expires: i64, sig: &str) -> UrlStatus {
+        consent_url::verify_url(
+            &self.url_signing_key,
+            scope,
+            params,
+            expires,
+            sig,
+            Utc::now(),
+        )
+    }
+}
+
+impl<S> ConsentPageState<S>
+where
+    S: ConsentStore<MockProviderData>,
+{
+    /// Answer an expired authorize/cancel link: back to the client with
+    /// `URL_EXPIRED` when the consent is known, refused otherwise.
+    async fn expired_link(&self, consent_id: &str) -> Response {
+        let record = match self.store.get_by_id(consent_id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return forbidden(),
+            Err(e) => {
+                warn!(consent_id, error = %e, "Failed to look up consent");
+                return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
+            }
+        };
+        match build_client_redirect(
+            record.redirect_url.as_str(),
+            consent_id,
+            &record.installation_id,
+            false,
+            Some(ConsentErrorCode::UrlExpired.as_redirect_str()),
+        ) {
+            Ok(url) => Redirect::found(&url).into_response(),
+            Err(e) => {
+                warn!(consent_id, error = %e, "Failed to build client redirect");
+                plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR)
+            }
+        }
+    }
+}
+
+fn forbidden() -> Response {
+    plain_text(
+        StatusCode::FORBIDDEN,
+        "Invalid, expired or missing URL signature",
+    )
 }
 
 // ── Query parameters ───────────────────────────────────────────────────
@@ -59,6 +112,8 @@ pub struct ConsentPageQuery {
     #[serde(default)]
     pub bank: String,
     #[serde(default)]
+    pub expires: i64,
+    #[serde(default)]
     pub sig: String,
 }
 
@@ -66,6 +121,8 @@ pub struct ConsentPageQuery {
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
     pub consent_id: String,
+    #[serde(default)]
+    pub expires: i64,
     #[serde(default)]
     pub sig: String,
 }
@@ -119,15 +176,15 @@ where
     let consent_id = &query.consent_id;
     let bank = &query.bank;
 
-    // Verify URL signature to prevent tampering
-    if !consent_url::verify(
-        &state.url_signing_key,
-        "consent",
-        &[consent_id, bank],
-        &query.sig,
-    ) {
-        warn!(consent_id, "Invalid consent page URL signature");
-        return plain_text(StatusCode::FORBIDDEN, "Invalid or missing URL signature");
+    // Verify URL signature and lifetime to prevent tampering and replay
+    if state.verify_url("consent", &[consent_id, bank], query.expires, &query.sig)
+        != UrlStatus::Valid
+    {
+        warn!(consent_id, "Invalid or expired consent page URL");
+        return plain_text(
+            StatusCode::FORBIDDEN,
+            "Invalid, expired or missing URL signature",
+        );
     }
 
     let bank_name = if bank.is_empty() {
@@ -136,16 +193,20 @@ where
         bank
     };
 
-    // Sign the authorize URL with its own scope. The cancel route reuses
-    // the same signature scope since both buttons live on the same page.
-    let authorize_sig = consent_url::sign(&state.url_signing_key, "authorize", &[consent_id]);
+    // Both buttons share one signature and get a full window from now; the
+    // page URL's remaining life could be seconds.
+    let expires = (Utc::now()
+        + Duration::minutes(state.consent_config.authorization_url_expiration_mins as i64))
+    .timestamp();
+    let authorize_sig =
+        consent_url::sign_expiring(&state.url_signing_key, "authorize", &[consent_id], expires);
     let authorize_url = format!(
-        "{}/consent/authorize?consent_id={}&sig={}",
-        state.consent_public_url, consent_id, authorize_sig
+        "{}/consent/authorize?consent_id={}&expires={}&sig={}",
+        state.consent_public_url, consent_id, expires, authorize_sig
     );
     let cancel_url = format!(
-        "{}/consent/cancel?consent_id={}&sig={}",
-        state.consent_public_url, consent_id, authorize_sig
+        "{}/consent/cancel?consent_id={}&expires={}&sig={}",
+        state.consent_public_url, consent_id, expires, authorize_sig
     );
 
     // HTML-escape all user-controlled values before template substitution
@@ -179,15 +240,17 @@ where
 {
     let consent_id = &query.consent_id;
 
-    // Verify URL signature to prevent tampering
-    if !consent_url::verify(
-        &state.url_signing_key,
-        "authorize",
-        &[consent_id],
-        &query.sig,
-    ) {
-        warn!(consent_id, "Invalid authorize URL signature");
-        return plain_text(StatusCode::FORBIDDEN, "Invalid or missing URL signature");
+    // Verify URL signature and lifetime to prevent tampering and replay
+    match state.verify_url("authorize", &[consent_id], query.expires, &query.sig) {
+        UrlStatus::Valid => {}
+        UrlStatus::Expired => {
+            warn!(consent_id, "Expired authorize URL");
+            return state.expired_link(consent_id).await;
+        }
+        UrlStatus::Invalid => {
+            warn!(consent_id, "Invalid authorize URL signature");
+            return forbidden();
+        }
     }
 
     // Look up the consent record
@@ -346,14 +409,16 @@ where
     // Cancel reuses the "authorize" signature scope: the user clicked a
     // sibling button on the same consent page, so the URLs are signed
     // together. This keeps the page template simple.
-    if !consent_url::verify(
-        &state.url_signing_key,
-        "authorize",
-        &[consent_id],
-        &query.sig,
-    ) {
-        warn!(consent_id, "Invalid cancel URL signature");
-        return plain_text(StatusCode::FORBIDDEN, "Invalid or missing URL signature");
+    match state.verify_url("authorize", &[consent_id], query.expires, &query.sig) {
+        UrlStatus::Valid => {}
+        UrlStatus::Expired => {
+            warn!(consent_id, "Expired cancel URL");
+            return state.expired_link(consent_id).await;
+        }
+        UrlStatus::Invalid => {
+            warn!(consent_id, "Invalid cancel URL signature");
+            return forbidden();
+        }
     }
 
     let record = match state.store.get_by_id(consent_id).await {
@@ -425,11 +490,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use bdp_core::consent::{
+        AwaitingAuthorizationConsentState, ConsentRecord, ConsentRecordStatus,
+    };
+    use bdp_core::integration::bank_identifier::BankIdentifierScheme;
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
     use bdp_store::ConsentStoreKv;
 
-    fn state() -> Arc<ConsentPageState<ConsentStoreKv<InMemoryNamespace>>> {
+    const SEED: [u8; 32] = [0u8; 32];
+    const CONSENT_ID: &str = "0190f5a0-0000-7000-8000-000000000001";
+
+    type TestStore = ConsentStoreKv<InMemoryNamespace>;
+
+    fn url_key() -> [u8; 32] {
+        bdp_sync_prover::enclave::derive_key_from_seed(&SEED, consent_url::URL_SIGNING_KEY_LABEL)
+            .unwrap()
+    }
+
+    fn make_state() -> Arc<ConsentPageState<TestStore>> {
         let backend = InMemoryBackend::open(&[
             NamespaceConfig::new("consent_records"),
             NamespaceConfig::new("pending_index"),
@@ -449,8 +529,206 @@ mod tests {
             consent_config: ConsentConfig::default(),
             bank_name: "Mock Bank".to_string(),
             consent_public_url: "http://localhost:8081".to_string(),
-            url_signing_key: [7; 32],
+            url_signing_key: url_key(),
         })
+    }
+
+    async fn state_with_pending_consent() -> Arc<ConsentPageState<TestStore>> {
+        let state = make_state();
+        let now = Utc::now();
+        let record = ConsentRecord {
+            consent_id: CONSENT_ID.to_string(),
+            institution_id: "bank-a".to_string(),
+            installation_id: "inst-1".to_string(),
+            redirect_url: "https://app.example.com/done".parse().unwrap(),
+            provider_data: MockProviderData {
+                consent_token: None,
+                institution_id: "bank-a".to_string(),
+                consent_id: Some(CONSENT_ID.to_string()),
+            },
+            features: vec![],
+            processing_version: Default::default(),
+            bank_identifier_scheme: BankIdentifierScheme::Dbc,
+            created_at: now,
+            updated_at: now,
+            state: ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                provider_ref: String::new(),
+                authorization_url_expires_at: now + Duration::minutes(30),
+            }),
+        };
+        state.store.save(record).await.unwrap();
+        state
+    }
+
+    async fn consent_page(key: &[u8; 32], expires: i64) -> Response {
+        let sig = consent_url::sign_expiring(key, "consent", &[CONSENT_ID, "bank-a"], expires);
+        let query = ConsentPageQuery {
+            consent_id: CONSENT_ID.to_string(),
+            bank: "bank-a".to_string(),
+            expires,
+            sig,
+        };
+        handle_consent_page(Extension(make_state()), Query(query))
+            .await
+            .into_response()
+    }
+
+    fn link_query(expires: i64) -> AuthorizeQuery {
+        AuthorizeQuery {
+            consent_id: CONSENT_ID.to_string(),
+            expires,
+            sig: consent_url::sign_expiring(&url_key(), "authorize", &[CONSENT_ID], expires),
+        }
+    }
+
+    fn location(response: &Response) -> &str {
+        response.headers()["location"].to_str().unwrap()
+    }
+
+    async fn status_of(state: &ConsentPageState<TestStore>) -> ConsentRecordStatus {
+        let record: ConsentRecord<MockProviderData> =
+            state.store.get_by_id(CONSENT_ID).await.unwrap().unwrap();
+        record.status()
+    }
+
+    #[tokio::test]
+    async fn fresh_url_renders_the_consent_page() {
+        let expires = Utc::now().timestamp() + 60;
+        assert_eq!(
+            consent_page(&url_key(), expires).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    /// `expires` is signed, so a far-future one could only come from us.
+    #[tokio::test]
+    async fn future_dated_url_with_a_valid_signature_is_accepted() {
+        let expires = Utc::now().timestamp() + 10 * 86_400;
+        assert_eq!(
+            consent_page(&url_key(), expires).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_url_is_refused() {
+        let expires = Utc::now().timestamp() - 1;
+        assert_eq!(
+            consent_page(&url_key(), expires).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn url_signed_with_the_raw_sealing_key_is_refused() {
+        let expires = Utc::now().timestamp() + 60;
+        assert_eq!(
+            consent_page(&SEED, expires).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// The buttons on a page whose own URL is about to expire still get a full
+    /// window.
+    #[tokio::test]
+    async fn rendered_links_get_their_own_window() {
+        let page_expires = Utc::now().timestamp() + 1;
+        let response = consent_page(&url_key(), page_expires).await;
+        let html = volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .unwrap();
+        let link = html
+            .split("/consent/authorize?")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .replace("&amp;", "&");
+        let param = |name: &str| {
+            link.split('&')
+                .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+                .unwrap()
+                .to_string()
+        };
+        let expires: i64 = param("expires").parse().unwrap();
+
+        assert!(
+            expires >= page_expires + 29 * 60,
+            "link expires at {expires}"
+        );
+        let later = chrono::DateTime::from_timestamp(page_expires + 60, 0).unwrap();
+        assert_eq!(
+            consent_url::verify_url(
+                &url_key(),
+                "authorize",
+                &[CONSENT_ID],
+                expires,
+                &param("sig"),
+                later
+            ),
+            UrlStatus::Valid
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_cancel_link_cancels_the_consent() {
+        let state = state_with_pending_consent().await;
+        let query = link_query(Utc::now().timestamp() + 60);
+
+        let response = handle_cancel(Extension(Arc::clone(&state)), Query(query))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(location(&response).contains("errorMessage=USER_CANCELLED"));
+        assert_eq!(status_of(&state).await, ConsentRecordStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn expired_cancel_link_redirects_with_url_expired() {
+        let state = state_with_pending_consent().await;
+        let query = link_query(Utc::now().timestamp() - 1);
+
+        let response = handle_cancel(Extension(Arc::clone(&state)), Query(query))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            location(&response),
+            "https://app.example.com/done?consentId=0190f5a0-0000-7000-8000-000000000001\
+             &installationId=inst-1&success=false&errorMessage=URL_EXPIRED"
+        );
+        assert_eq!(
+            status_of(&state).await,
+            ConsentRecordStatus::AwaitingAuthorization
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_authorize_link_redirects_with_url_expired() {
+        let state = state_with_pending_consent().await;
+        let query = link_query(Utc::now().timestamp() - 1);
+
+        let response = handle_authorize(Extension(Arc::clone(&state)), Query(query))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(location(&response).contains("errorMessage=URL_EXPIRED"));
+        assert_eq!(
+            status_of(&state).await,
+            ConsentRecordStatus::AwaitingAuthorization
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_authorize_link_for_an_unknown_consent_is_refused() {
+        let query = link_query(Utc::now().timestamp() - 1);
+        let status = handle_authorize(Extension(make_state()), Query(query))
+            .await
+            .into_response()
+            .status();
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// A signed URL for a consent the store does not hold: the answer names
@@ -458,11 +736,16 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_consent_answers_a_fixed_plain_text_body() {
         let consent_id = "<script>alert(1)</script>".to_string();
-        let sig = consent_url::sign(&[7; 32], "authorize", &[&consent_id]);
+        let expires = Utc::now().timestamp() + 60;
+        let sig = consent_url::sign_expiring(&url_key(), "authorize", &[&consent_id], expires);
 
         let response = handle_authorize(
-            Extension(state()),
-            Query(AuthorizeQuery { consent_id, sig }),
+            Extension(make_state()),
+            Query(AuthorizeQuery {
+                consent_id,
+                expires,
+                sig,
+            }),
         )
         .await
         .into_response();
