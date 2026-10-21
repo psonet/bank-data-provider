@@ -28,7 +28,7 @@ ark-ff.workspace = true
 
 # Inbound request authentication (JWT over JWKS)
 k256 = { version = "0.13", features = ["ecdsa", "jwk"] }
-reqwest = { version = "0.13", features = ["json", "rustls"] }
+reqwest = { version = "0.13", features = ["rustls"] }
 base64 = "0.22"
 serde_json.workspace = true
 thiserror.workspace = true

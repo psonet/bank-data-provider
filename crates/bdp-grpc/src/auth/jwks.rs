@@ -47,6 +47,10 @@ struct CacheState {
 /// not stall token verification indefinitely.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Upper bound on the JWKS body. A real document is a few kilobytes; the cap
+/// stops a misbehaving endpoint from being buffered into memory on every refresh.
+const MAX_JWKS_BYTES: usize = 64 * 1024;
+
 /// Cache of the authorization server's verifying keys, indexed by key id.
 pub(super) struct JwksCache {
     client: reqwest::Client,
@@ -147,14 +151,26 @@ impl JwksCache {
     }
 
     async fn fetch(&self) -> anyhow::Result<HashMap<String, VerifyingKey>> {
-        let jwk_set: JwkSet = self
+        let mut response = self
             .client
             .get(&self.jwks_url)
             .send()
             .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .error_for_status()?;
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_JWKS_BYTES as u64)
+        {
+            anyhow::bail!("JWKS document exceeds {MAX_JWKS_BYTES} bytes");
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > MAX_JWKS_BYTES {
+                anyhow::bail!("JWKS document exceeds {MAX_JWKS_BYTES} bytes");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let jwk_set: JwkSet = serde_json::from_slice(&body)?;
 
         let mut keys = HashMap::new();
         for jwk in jwk_set.keys {
@@ -377,5 +393,26 @@ mod tests {
         // rather than be rate-limited into `UnknownKey`.
         let ((), looked_up) = tokio::join!(cache.warm_up(), cache.get_key(KID));
         assert_eq!(looked_up.unwrap(), *key.verifying_key());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_jwks_document_is_rejected() {
+        let server = MockServer::start().await;
+        let key = signing_key(7);
+        // Well-formed and carrying the key, so only the size cap can reject it.
+        let mut body = jwks_body(&[(KID, key.verifying_key())]);
+        body["padding"] = " ".repeat(MAX_JWKS_BYTES).into();
+        Mock::given(method("GET"))
+            .and(path(JWKS_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cache = cache(&server, 3600, 3600);
+
+        assert!(matches!(
+            cache.get_key(KID).await,
+            Err(AuthError::UnknownKey(_))
+        ));
     }
 }
