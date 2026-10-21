@@ -27,7 +27,7 @@ tokio-stream.workspace = true
 ark-ff.workspace = true
 
 # Inbound request authentication (JWT over JWKS)
-k256 = { version = "0.13", features = ["ecdsa", "jwk"] }
+k256 = { workspace = true, features = ["jwk"] }
 reqwest = { version = "0.13", features = ["rustls"] }
 base64 = "0.22"
 serde_json.workspace = true
