@@ -12,7 +12,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tracing::{info, warn};
+use volo_http::http::header::{CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use volo_http::http::StatusCode;
+use volo_http::response::Response;
 use volo_http::server::extract::Query;
 use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
@@ -65,9 +67,10 @@ pub enum CallbackOutcome {
     /// Consent established but the record has no redirect URL configured.
     Success { consent_id: String },
     /// Callback processing failed before we could load the consent record.
+    /// `message` is for the log; the browser sees only `bank_error`'s code.
     Error {
         message: String,
-        is_bank_error: bool,
+        bank_error: Option<ConsentErrorCode>,
     },
 }
 
@@ -119,7 +122,7 @@ fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> Call
                         Ok(url) => CallbackOutcome::Redirect { url },
                         Err(e) => CallbackOutcome::Error {
                             message: format!("Consent establishment failed: {}", e),
-                            is_bank_error: false,
+                            bank_error: None,
                         },
                     }
                 }
@@ -132,7 +135,7 @@ fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> Call
                                 "Authorization failed: {}",
                                 bank_error.as_redirect_str(),
                             ),
-                            is_bank_error: true,
+                            bank_error: Some(bank_error),
                         }
                     } else {
                         CallbackOutcome::Success { consent_id }
@@ -142,7 +145,7 @@ fn resolve_callback_outcome(result: Result<CallbackResult, DomainError>) -> Call
         }
         Err(e) => CallbackOutcome::Error {
             message: format!("Consent establishment failed: {}", e),
-            is_bank_error: false,
+            bank_error: None,
         },
     }
 }
@@ -419,29 +422,50 @@ where
     };
 
     let result = state.handler.process_callback(params).await;
-    let outcome = resolve_callback_outcome(result);
+    outcome_response(&resolve_callback_outcome(result))
+}
 
+/// The HTTP answer to a resolved callback.
+fn outcome_response(outcome: &CallbackOutcome) -> Response {
     match outcome {
-        CallbackOutcome::Redirect { ref url } => {
+        CallbackOutcome::Redirect { url } => {
             info!("Callback completed, redirecting user");
             Redirect::found(url).into_response()
         }
-        CallbackOutcome::Success { ref consent_id } => {
+        CallbackOutcome::Success { consent_id } => {
             info!(%consent_id, "Callback completed, no redirect URL");
-            (
+            plain_text(
                 StatusCode::OK,
                 format!("Consent {} established successfully.", consent_id),
             )
-                .into_response()
         }
         CallbackOutcome::Error {
-            ref message,
-            is_bank_error,
+            message,
+            bank_error,
         } => {
-            warn!(%message, is_bank_error, "Callback resulted in error");
-            (StatusCode::BAD_REQUEST, message.clone()).into_response()
+            warn!(%message, ?bank_error, "Callback resulted in error");
+            plain_text(
+                StatusCode::BAD_REQUEST,
+                match bank_error {
+                    Some(code) => format!("Authorization failed: {}", code.as_redirect_str()),
+                    None => CALLBACK_FAILED.to_string(),
+                },
+            )
         }
     }
+}
+
+/// Shown to the browser for every failed callback; the cause goes to the log.
+const CALLBACK_FAILED: &str = "The bank connection could not be completed.";
+
+/// A plain-text response the browser must not sniff into another type.
+fn plain_text(status: StatusCode, body: impl Into<String>) -> Response {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(body.into().into())
+        .expect("static headers are valid")
 }
 
 #[cfg(test)]
@@ -760,6 +784,63 @@ mod tests {
         }
     }
 
+    async fn plain_text_body(response: Response) -> String {
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .unwrap()
+    }
+
+    /// The error names a query value an attacker controls; none of it reaches
+    /// the browser.
+    #[tokio::test]
+    async fn test_failed_callback_answers_a_fixed_plain_text_body() {
+        let handler = Arc::new(YapilyCallbackHandler::new(
+            Arc::new(make_store()),
+            make_client(),
+        ));
+        let query = CallbackQuery {
+            consent: Some("<script>alert(1)</script>".into()),
+            application_user_id: None,
+            user_uuid: None,
+            institution: None,
+            error_source: None,
+            error: None,
+            error_description: None,
+            consent_id: None,
+            consent_request_id: None,
+        };
+
+        let response =
+            handle_callback(Extension(Arc::new(CallbackState { handler })), Query(query))
+                .await
+                .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            plain_text_body(response).await,
+            "The bank connection could not be completed."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_bank_error_without_a_redirect_answers_its_code_only() {
+        let response = outcome_response(&CallbackOutcome::Error {
+            message: "Authorization failed: <script>".into(),
+            bank_error: Some(ConsentErrorCode::UserCancelled),
+        });
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            plain_text_body(response).await,
+            "Authorization failed: USER_CANCELLED"
+        );
+    }
+
     #[test]
     fn resolve_outcome_error_when_no_redirect_url_and_bank_error() {
         let outcome = resolve_callback_outcome(Ok(CallbackResult {
@@ -772,9 +853,9 @@ mod tests {
         match outcome {
             CallbackOutcome::Error {
                 message,
-                is_bank_error,
+                bank_error,
             } => {
-                assert!(is_bank_error);
+                assert_eq!(bank_error, Some(ConsentErrorCode::UserCancelled));
                 assert!(message.contains("USER_CANCELLED"), "got: {message}");
             }
             other => panic!("expected Error, got: {other:?}"),

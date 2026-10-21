@@ -18,6 +18,7 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use serde::Deserialize;
 use tracing::{info, warn};
+use volo_http::http::header::{CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use volo_http::http::StatusCode;
 use volo_http::response::Response;
 use volo_http::server::extract::Query;
@@ -82,6 +83,21 @@ where
         .layer(Extension(state))
 }
 
+// ── Responses ──────────────────────────────────────────────────────────
+
+/// Shown to the browser for every internal failure; the cause goes to the log.
+const INTERNAL_ERROR: &str = "Internal error";
+
+/// A fixed plain-text response the browser must not sniff into another type.
+fn plain_text(status: StatusCode, body: &'static str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(body.into())
+        .expect("static headers are valid")
+}
+
 // ── Consent page handler ───────────────────────────────────────────────
 
 /// HTML template loaded from `resources/consent/consent_authorization.html`.
@@ -109,11 +125,7 @@ where
         &query.sig,
     ) {
         warn!(consent_id, "Invalid consent page URL signature");
-        return Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .header("content-type", "text/plain")
-            .body("Invalid or missing URL signature".to_string())
-            .unwrap();
+        return plain_text(StatusCode::FORBIDDEN, "Invalid or missing URL signature");
     }
 
     let bank_name = if bank.is_empty() {
@@ -144,13 +156,8 @@ where
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/html; charset=utf-8")
-        .body(html)
-        .unwrap_or_else(|_| {
-            Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body("Internal error".to_string())
-                .unwrap()
-        })
+        .body(html.into())
+        .unwrap_or_else(|_| plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR))
 }
 
 // ── Authorization handler ──────────────────────────────────────────────
@@ -178,11 +185,7 @@ where
         &query.sig,
     ) {
         warn!(consent_id, "Invalid authorize URL signature");
-        return (
-            StatusCode::FORBIDDEN,
-            "Invalid or missing URL signature".to_string(),
-        )
-            .into_response();
+        return plain_text(StatusCode::FORBIDDEN, "Invalid or missing URL signature");
     }
 
     // Look up the consent record
@@ -190,15 +193,11 @@ where
         Ok(Some(record)) => record,
         Ok(None) => {
             warn!(consent_id, "Consent not found for authorization");
-            return (
-                StatusCode::NOT_FOUND,
-                format!("Consent {} not found", consent_id),
-            )
-                .into_response();
+            return plain_text(StatusCode::NOT_FOUND, "Consent not found");
         }
         Err(e) => {
             warn!(consent_id, error = %e, "Failed to look up consent");
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e)).into_response();
+            return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
         }
     };
 
@@ -229,19 +228,17 @@ where
                 Ok(url) => url,
                 Err(e) => {
                     warn!(consent_id, error = %e, "Failed to build client redirect");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e))
-                        .into_response();
+                    return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
                 }
             };
             return Redirect::found(&url).into_response();
         }
         other => {
             warn!(consent_id, status = ?other.status(), "Mock authorize hit with unexpected status");
-            return (
+            return plain_text(
                 StatusCode::BAD_REQUEST,
-                format!("Consent {} is not awaiting authorization", consent_id),
-            )
-                .into_response();
+                "Consent is not awaiting authorization",
+            );
         }
     };
 
@@ -266,11 +263,7 @@ where
 
     if let Err(e) = state.store.update(updated).await {
         warn!(consent_id, error = %e, "Failed to update consent record");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Error updating consent: {}", e),
-        )
-            .into_response();
+        return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
     }
 
     // Parse consent_id as UUID for data store operations
@@ -278,11 +271,7 @@ where
         Ok(u) => u,
         Err(e) => {
             warn!(consent_id, error = %e, "Invalid consent_id UUID");
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Invalid consent_id: {}", e),
-            )
-                .into_response();
+            return plain_text(StatusCode::BAD_REQUEST, "Invalid consent_id");
         }
     };
 
@@ -333,7 +322,7 @@ where
         Ok(url) => url,
         Err(e) => {
             warn!(consent_id, error = %e, "Failed to build client redirect");
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e)).into_response();
+            return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
         }
     };
 
@@ -364,26 +353,18 @@ where
         &query.sig,
     ) {
         warn!(consent_id, "Invalid cancel URL signature");
-        return (
-            StatusCode::FORBIDDEN,
-            "Invalid or missing URL signature".to_string(),
-        )
-            .into_response();
+        return plain_text(StatusCode::FORBIDDEN, "Invalid or missing URL signature");
     }
 
     let record = match state.store.get_by_id(consent_id).await {
         Ok(Some(record)) => record,
         Ok(None) => {
             warn!(consent_id, "Consent not found for cancellation");
-            return (
-                StatusCode::NOT_FOUND,
-                format!("Consent {} not found", consent_id),
-            )
-                .into_response();
+            return plain_text(StatusCode::NOT_FOUND, "Consent not found");
         }
         Err(e) => {
             warn!(consent_id, error = %e, "Failed to look up consent");
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e)).into_response();
+            return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
         }
     };
 
@@ -418,11 +399,7 @@ where
         // would be a silent inconsistency.
         if let Err(e) = state.store.update(updated).await {
             warn!(consent_id, error = %e, "Failed to mark consent as cancelled");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Error updating consent: {}", e),
-            )
-                .into_response();
+            return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
         }
     } else {
         info!(consent_id, status = ?record.status(), "Mock cancel hit with non-pending status — honoring click in redirect, leaving record untouched");
@@ -439,8 +416,66 @@ where
         Ok(url) => url,
         Err(e) => {
             warn!(consent_id, error = %e, "Failed to build client redirect");
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e)).into_response();
+            return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
         }
     };
     Redirect::found(&url).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdp_kv_store::NamespaceConfig;
+    use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
+    use bdp_store::ConsentStoreKv;
+
+    fn state() -> Arc<ConsentPageState<ConsentStoreKv<InMemoryNamespace>>> {
+        let backend = InMemoryBackend::open(&[
+            NamespaceConfig::new("consent_records"),
+            NamespaceConfig::new("pending_index"),
+            NamespaceConfig::new("provider_ref_index"),
+        ]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@localhost:9/unused")
+            .expect("lazy pool must build without connecting");
+        Arc::new(ConsentPageState {
+            store: Arc::new(ConsentStoreKv::new(
+                backend.namespace("consent_records"),
+                backend.namespace("pending_index"),
+                backend.namespace("provider_ref_index"),
+            )),
+            data_store: Arc::new(MockBankDataStore::new_unconnected(Arc::new(pool))),
+            generation_config: DataGenerationConfig::default(),
+            consent_config: ConsentConfig::default(),
+            bank_name: "Mock Bank".to_string(),
+            consent_public_url: "http://localhost:8081".to_string(),
+            url_signing_key: [7; 32],
+        })
+    }
+
+    /// A signed URL for a consent the store does not hold: the answer names
+    /// neither the id nor the store's error.
+    #[tokio::test]
+    async fn an_unknown_consent_answers_a_fixed_plain_text_body() {
+        let consent_id = "<script>alert(1)</script>".to_string();
+        let sig = consent_url::sign(&[7; 32], "authorize", &[&consent_id]);
+
+        let response = handle_authorize(
+            Extension(state()),
+            Query(AuthorizeQuery { consent_id, sig }),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let body = volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .expect("utf-8");
+        assert_eq!(body, "Consent not found");
+    }
 }

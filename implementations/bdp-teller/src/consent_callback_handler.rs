@@ -391,6 +391,8 @@ where
         .unwrap_or_else(|_| {
             Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "text/plain; charset=utf-8")
+                .header("x-content-type-options", "nosniff")
                 .body("Internal error".to_string())
                 .expect("static error response is valid")
         })
@@ -408,14 +410,15 @@ where
     let parsed: CallbackBody = match serde_json::from_str(&body) {
         Ok(b) => b,
         Err(e) => {
+            warn!(consent_id = ?query.consent_id, error = ?e.to_string(), "Teller callback body is invalid");
             return json_response(
                 StatusCode::BAD_REQUEST,
                 &CallbackResponse {
                     success: false,
                     redirect: None,
-                    error: Some(format!("invalid callback body: {e}")),
+                    error: Some("invalid callback body".to_string()),
                 },
-            )
+            );
         }
     };
 
@@ -445,12 +448,15 @@ where
                 &CallbackResponse {
                     success: false,
                     redirect: None,
-                    error: Some(e.to_string()),
+                    error: Some(CALLBACK_FAILED.to_string()),
                 },
             )
         }
     }
 }
+
+/// Shown to the browser for every failed callback; the cause goes to the log.
+const CALLBACK_FAILED: &str = "The bank connection could not be completed.";
 
 /// Serialize a [`CallbackResponse`] into an HTTP JSON response.
 fn json_response(status: StatusCode, body: &CallbackResponse) -> Response<String> {
@@ -459,11 +465,14 @@ fn json_response(status: StatusCode, body: &CallbackResponse) -> Response<String
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
+        .header("x-content-type-options", "nosniff")
         .body(json)
         .unwrap_or_else(|_| {
             Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(String::new())
+                .header("content-type", "application/json")
+                .header("x-content-type-options", "nosniff")
+                .body(r#"{"success":false}"#.to_string())
                 .expect("static error response is valid")
         })
 }
@@ -653,6 +662,47 @@ mod tests {
         let html = handler.render_page("consent-123", "nonce-xyz", "");
         assert!(html.contains(r#"var institution = "";"#));
         assert!(!html.contains("{institution}"));
+    }
+
+    async fn json_400(response: Response) -> String {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .expect("utf-8")
+    }
+
+    /// Neither the parser's nor the domain's wording reaches the browser.
+    #[tokio::test]
+    async fn failed_callbacks_answer_fixed_json_errors() {
+        let handler = Arc::new(make_handler(make_store(), "https://api.example.com"));
+        let state = Arc::new(ConnectState { handler });
+        let query = || {
+            Query(ConsentQuery {
+                consent_id: "<script>alert(1)</script>".to_string(),
+            })
+        };
+
+        let malformed = handle_callback(Extension(Arc::clone(&state)), query(), "{".to_string())
+            .await
+            .into_response();
+        assert_eq!(
+            json_400(malformed).await,
+            r#"{"success":false,"error":"invalid callback body"}"#
+        );
+
+        let unknown = handle_callback(
+            Extension(state),
+            query(),
+            r#"{"access_token":"tok"}"#.to_string(),
+        )
+        .await
+        .into_response();
+        assert_eq!(
+            json_400(unknown).await,
+            r#"{"success":false,"error":"The bank connection could not be completed."}"#
+        );
     }
 
     #[tokio::test]

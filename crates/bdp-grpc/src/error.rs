@@ -189,9 +189,9 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
                 ..Default::default()
             },
         ),
-        DomainError::CommitmentError { message } => {
-            internal_error(format!("Commitment error: {message}"))
-        }
+        // These three carry store and provider text (response bodies, at
+        // worst credentials): the caller gets the class, the call site logs.
+        DomainError::CommitmentError { .. } => internal_error("Commitment error"),
         DomainError::TemporarilyUnavailable { message } => unavailable_error(message),
         // ABORTED: the client retries after the lease window (RFC-0012).
         DomainError::SyncInProgress {
@@ -224,9 +224,8 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
             ),
         ),
 
-        DomainError::ProviderError { message } | DomainError::Internal { message } => {
-            internal_error(message)
-        }
+        DomainError::ProviderError { .. } => internal_error("Provider error"),
+        DomainError::Internal { .. } => internal_error("Internal error"),
     }
 }
 
@@ -613,30 +612,37 @@ mod tests {
     }
 
     #[test]
-    fn test_commitment_error_maps_to_internal() {
+    fn test_commitment_error_maps_to_internal_without_its_detail() {
         let err = DomainError::CommitmentError {
-            message: "tree error".into(),
+            message: "error returned from database: relation \"sync_state\" does not exist".into(),
         };
         let status = domain_error_to_status(err);
         assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), "Commitment error");
+        assert!(status.details().is_empty());
     }
 
     #[test]
-    fn test_provider_error_maps_to_internal() {
+    fn test_provider_error_maps_to_internal_without_its_detail() {
         let err = DomainError::ProviderError {
-            message: "api error".into(),
+            message: r#"Plaid API error: {"error_code":"ITEM_LOGIN_REQUIRED","access_token":"access-sandbox-1"}"#
+                .into(),
         };
         let status = domain_error_to_status(err);
         assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), "Provider error");
+        assert!(status.details().is_empty());
     }
 
     #[test]
-    fn test_internal_error_maps_to_internal() {
+    fn test_internal_error_maps_to_internal_without_its_detail() {
         let err = DomainError::Internal {
-            message: "internal error".into(),
+            message: "pool timed out while waiting for an open connection".into(),
         };
         let status = domain_error_to_status(err);
         assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), "Internal error");
+        assert!(status.details().is_empty());
     }
 
     // ── request id validation tests ─────────────────────────────────────

@@ -500,6 +500,7 @@ where
 
         let mut change_rx = load.changes;
         let completion = load.completion;
+        let (consent_id, account_id) = (consent_id.to_string(), account_id.to_string());
 
         let (stream_tx, stream_rx) =
             mpsc::channel::<Result<ListTransactionsResponseItem, Status>>(16);
@@ -827,11 +828,13 @@ where
                     let _ = stream_tx.send(Ok(item)).await;
                 }
                 Ok(Err(e)) => {
+                    warn!(%consent_id, %account_id, error = %e, "ListTransactions failed mid-stream");
                     let _ = stream_tx.send(Err(error::domain_error_to_status(e))).await;
                 }
                 Err(e) => {
+                    warn!(%consent_id, %account_id, error = %e, "ListTransactions pipeline task panicked");
                     let _ = stream_tx
-                        .send(Err(error::internal_error(format!("Task panicked: {}", e))))
+                        .send(Err(error::internal_error("Internal error")))
                         .await;
                 }
             }
@@ -879,6 +882,7 @@ where
 
         let mut records = read.records;
         let completion = read.completion;
+        let (consent_id, account_id) = (consent_id.to_string(), account_id.to_string());
 
         let (stream_tx, stream_rx) = mpsc::channel::<Result<ProtoRawTransaction, Status>>(16);
 
@@ -899,11 +903,13 @@ where
             match completion.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
+                    warn!(%consent_id, %account_id, error = %e, "ListRawTransactions failed mid-stream");
                     let _ = stream_tx.send(Err(error::domain_error_to_status(e))).await;
                 }
                 Err(e) => {
+                    warn!(%consent_id, %account_id, error = %e, "ListRawTransactions task panicked");
                     let _ = stream_tx
-                        .send(Err(error::internal_error(format!("Task panicked: {}", e))))
+                        .send(Err(error::internal_error("Internal error")))
                         .await;
                 }
             }

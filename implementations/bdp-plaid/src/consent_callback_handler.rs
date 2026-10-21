@@ -24,7 +24,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use tracing::{info, warn};
+use volo_http::http::header::{CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use volo_http::http::StatusCode;
+use volo_http::response::Response;
 use volo_http::server::param::PathParams;
 use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
@@ -385,17 +387,29 @@ where
         }
         CallbackOutcome::Success { ref consent_id } => {
             info!(%consent_id, "Callback completed, no redirect URL");
-            (
+            plain_text(
                 StatusCode::OK,
                 format!("Consent {} established successfully.", consent_id),
             )
-                .into_response()
         }
         CallbackOutcome::Error { ref message } => {
             warn!(%message, "Callback resulted in error");
-            (StatusCode::BAD_REQUEST, message.clone()).into_response()
+            plain_text(StatusCode::BAD_REQUEST, CALLBACK_FAILED)
         }
     }
+}
+
+/// Shown to the browser for every failed callback; the cause goes to the log.
+const CALLBACK_FAILED: &str = "The bank connection could not be completed.";
+
+/// A plain-text response the browser must not sniff into another type.
+fn plain_text(status: StatusCode, body: impl Into<String>) -> Response {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(body.into().into())
+        .expect("static headers are valid")
 }
 
 #[cfg(test)]
@@ -656,6 +670,37 @@ mod tests {
             DomainError::ConsentNotFound { .. } => {}
             other => panic!("Expected ConsentNotFound, got: {other:?}"),
         }
+    }
+
+    /// The error names the path segment, which an attacker controls.
+    #[tokio::test]
+    async fn test_failed_callback_answers_a_fixed_plain_text_body() {
+        use volo_http::body::BodyConversion;
+
+        let server = MockServer::start().await;
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let handler = Arc::new(PlaidCallbackHandler::new(
+            client,
+            Arc::new(make_store()),
+            TEST_EXPIRATION_DAYS,
+        ));
+        let state = Arc::new(CallbackState { handler });
+
+        let response = handle_callback(
+            Extension(state),
+            PathParams(("<script>alert(1)</script>".to_string(),)),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let body = response.into_body().into_string().await.unwrap();
+        assert_eq!(body, "The bank connection could not be completed.");
     }
 
     /// A duplicate / replayed callback for an already-authorized consent
