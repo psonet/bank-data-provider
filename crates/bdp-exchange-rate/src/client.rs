@@ -64,6 +64,11 @@ pub const MAX_BATCH: usize = 256;
 /// module docs.
 pub const QUERIES_PER_DEADLINE_UNIT: usize = 64;
 
+/// The longest span one answer is reused for in the session cache: a daily
+/// rate over a weekend and a run of bank holidays. A longer `time_window`
+/// is cut to this, so one answer cannot stand in for weeks of instants.
+const MAX_RATE_WINDOW: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
 /// One rate wanted: `1 source = ? quote` at `at`, the quote being the one
 /// passed with the whole set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -274,7 +279,7 @@ impl GrpcExchangeRateSource {
                         })
                     }
                 };
-            quoted_from_response(response, quote, at)
+            quoted_from_response(response, source, quote, at)
         }
         .await;
         (result, started.elapsed())
@@ -596,7 +601,7 @@ fn item_result(
             .ok_or_else(|| ExchangeRateError::IncompleteResponse {
                 what: format!("batch item ref {} is OK but carries no rate", result.r#ref),
             })?;
-        let quoted = quoted_from_response(response, quote, key.at)?;
+        let quoted = quoted_from_response(response, key.source, quote, key.at)?;
         session.remember(key.source, quote, quoted.valid_until, &quoted.rate);
         Ok(quoted.rate)
     } else if status == ItemStatus::ITEM_STATUS_UNKNOWN_SOURCE_CURRENCY {
@@ -638,18 +643,30 @@ fn wire_timestamp(at: DateTime<Utc>) -> ProtoTimestamp {
 /// describe a usable rate in the currency asked for.
 fn rate_from_response(
     response: GetExchangeRateResponse,
+    source: Currency,
     quote: Currency,
     at: DateTime<Utc>,
 ) -> Result<Rate, ExchangeRateError> {
-    quoted_from_response(response, quote, at).map(|q| q.rate)
+    quoted_from_response(response, source, quote, at).map(|q| q.rate)
 }
 
 /// [`rate_from_response`], keeping the end of the answer's window.
 fn quoted_from_response(
     response: GetExchangeRateResponse,
+    source: Currency,
     quote: Currency,
     at: DateTime<Utc>,
 ) -> Result<Quoted, ExchangeRateError> {
+    let answered = response.source_currency.inner();
+    if answered != i32::from(source as u16) {
+        return Err(ExchangeRateError::MalformedResponse {
+            what: format!(
+                "rate is for currency {answered}, not the currency {} asked for",
+                source as u16
+            ),
+        });
+    }
+
     let money = response
         .rate
         .ok_or_else(|| ExchangeRateError::IncompleteResponse {
@@ -667,21 +684,34 @@ fn quoted_from_response(
     }
 
     let instant = |ts: &ProtoTimestamp| Utc.timestamp_opt(ts.seconds, 0).single();
-
-    // The instant the rate stands for: the window's start, else when the
-    // service last refreshed, else the instant asked for.
-    let quoted_at = response
+    let window_start = response
         .time_window
         .as_ref()
         .and_then(|w| w.start_time.as_ref())
-        .or(response.last_updated_at.as_ref())
-        .and_then(instant)
-        .unwrap_or(at);
-    let valid_until = response
+        .and_then(instant);
+    let window_end = response
         .time_window
         .as_ref()
         .and_then(|w| w.end_time.as_ref())
         .and_then(instant);
+
+    // A rate carried back from an earlier window may end before `at`, never
+    // start after it. A service that refreshed after `at` is normal.
+    if let Some(start) = window_start.filter(|start| *start > at) {
+        return Err(ExchangeRateError::MalformedResponse {
+            what: format!("rate stands for {start}, after the instant {at} asked for"),
+        });
+    }
+    // The instant the rate stands for: the window's start, else when the
+    // service last refreshed, else the instant asked for.
+    let quoted_at = window_start
+        .or_else(|| response.last_updated_at.as_ref().and_then(instant))
+        .unwrap_or(at);
+    let valid_until = window_end.map(|end| {
+        quoted_at
+            .checked_add_signed(MAX_RATE_WINDOW)
+            .map_or(end, |cap| end.min(cap))
+    });
 
     let rate = Rate {
         quote,
@@ -857,6 +887,7 @@ mod tests {
     fn a_good_answer_becomes_a_rate_quoted_at_the_windows_start() {
         let rate = rate_from_response(
             reply(840, 1, 100_000_000_000_000_000),
+            Currency::Euro,
             Currency::UsDollar,
             at(),
         )
@@ -868,15 +899,132 @@ mod tests {
 
     #[test]
     fn a_rate_in_the_wrong_currency_is_malformed() {
-        let err =
-            rate_from_response(reply(826, 1, 0), Currency::UsDollar, at()).expect_err("wrong");
+        let err = rate_from_response(reply(826, 1, 0), Currency::Euro, Currency::UsDollar, at())
+            .expect_err("wrong");
         assert!(matches!(err, ExchangeRateError::MalformedResponse { .. }));
         assert!(!err.is_retryable());
     }
 
+    fn with_window(
+        mut r: GetExchangeRateResponse,
+        start: i64,
+        end: Option<i64>,
+    ) -> GetExchangeRateResponse {
+        let ts = |seconds| ProtoTimestamp {
+            seconds,
+            nanos: 0,
+            _unknown_fields: Default::default(),
+        };
+        r.time_window = Some(Interval {
+            start_time: Some(ts(start)),
+            end_time: end.map(ts),
+            _unknown_fields: Default::default(),
+        });
+        r
+    }
+
+    #[test]
+    fn a_rate_for_another_source_currency_is_malformed() {
+        let err = rate_from_response(
+            reply(840, 1, 0),
+            Currency::PoundSterling,
+            Currency::UsDollar,
+            at(),
+        )
+        .expect_err("answers EUR, asked GBP");
+        assert!(
+            matches!(err, ExchangeRateError::MalformedResponse { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_window_starting_after_the_instant_is_malformed() {
+        let asked = at().timestamp();
+        for end in [None, Some(asked + 86_400)] {
+            let err = rate_from_response(
+                with_window(reply(840, 1, 0), asked + 1, end),
+                Currency::Euro,
+                Currency::UsDollar,
+                at(),
+            )
+            .expect_err("starts after the instant");
+            assert!(
+                matches!(err, ExchangeRateError::MalformedResponse { .. }),
+                "{end:?}: {err:?}"
+            );
+        }
+    }
+
+    /// The service answers an instant it holds no rate for with the window
+    /// it last had data in, which can end at or before the instant.
+    #[test]
+    fn a_rate_carried_back_from_an_earlier_window_is_usable() {
+        let asked = at().timestamp();
+        for end in [asked, asked - 1] {
+            let quoted = quoted_from_response(
+                with_window(reply(840, 1, 0), asked - 86_400, Some(end)),
+                Currency::Euro,
+                Currency::UsDollar,
+                at(),
+            )
+            .expect("carried back");
+            assert_eq!(quoted.rate.quoted_at.timestamp(), asked - 86_400);
+            assert_eq!(quoted.valid_until.map(|t| t.timestamp()), Some(end));
+        }
+    }
+
+    #[test]
+    fn a_last_refresh_after_the_instant_is_accepted_without_overflowing() {
+        let mut r = reply(840, 1, 0);
+        r.time_window = Some(Interval {
+            start_time: None,
+            end_time: Some(ProtoTimestamp {
+                seconds: at().timestamp() + 86_400,
+                nanos: 0,
+                _unknown_fields: Default::default(),
+            }),
+            _unknown_fields: Default::default(),
+        });
+        r.last_updated_at = Some(ProtoTimestamp {
+            seconds: DateTime::<Utc>::MAX_UTC.timestamp(),
+            nanos: 0,
+            _unknown_fields: Default::default(),
+        });
+        let quoted = quoted_from_response(r, Currency::Euro, Currency::UsDollar, at())
+            .expect("a refresh after the instant is normal");
+        assert_eq!(
+            quoted.rate.quoted_at.timestamp(),
+            DateTime::<Utc>::MAX_UTC.timestamp()
+        );
+        assert_eq!(
+            quoted.valid_until.map(|t| t.timestamp()),
+            Some(at().timestamp() + 86_400),
+            "the cap overflows, so the window's own end holds"
+        );
+    }
+
+    #[test]
+    fn a_window_longer_than_the_cap_is_reused_for_the_cap_only() {
+        let start = at().timestamp() - 300;
+        let quoted = quoted_from_response(
+            with_window(reply(840, 1, 0), start, Some(start + 30 * 86_400)),
+            Currency::Euro,
+            Currency::UsDollar,
+            at(),
+        )
+        .expect("usable");
+        assert_eq!(quoted.rate.quoted_at.timestamp(), start);
+        assert_eq!(
+            quoted.valid_until.map(|t| t.timestamp()),
+            Some(start + 7 * 86_400)
+        );
+    }
+
     #[test]
     fn a_zero_rate_is_malformed() {
-        let err = rate_from_response(reply(840, 0, 0), Currency::UsDollar, at()).expect_err("zero");
+        let err = rate_from_response(reply(840, 0, 0), Currency::Euro, Currency::UsDollar, at())
+            .expect_err("zero");
         assert!(matches!(err, ExchangeRateError::MalformedResponse { .. }));
     }
 
@@ -885,7 +1033,7 @@ mod tests {
         let mut r = reply(840, 1, 0);
         r.rate = None;
         assert!(matches!(
-            rate_from_response(r, Currency::UsDollar, at()),
+            rate_from_response(r, Currency::Euro, Currency::UsDollar, at()),
             Err(ExchangeRateError::IncompleteResponse { .. })
         ));
     }

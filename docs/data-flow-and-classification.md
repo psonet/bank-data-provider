@@ -220,10 +220,14 @@ amount they derive from (RFC-0017): `settlement_amount` (the amount in the
 request's settlement currency) and `exchange_rate` (the rate it was
 converted at, and the instant). Both are computed in the pipeline and
 never persisted. What leaves the enclave to obtain them is the currency
-pair and the record's initialization instant — never the amount, the
-identifier or the account — so the exchange-rate service learns which
-pairs a deployment converts at which instants and nothing about whose
-records they were.
+pair and the record's settlement instant, to the second — never the
+amount, the identifier or the account. A page's distinct (currency,
+instant) queries that the sync's cache cannot answer go out together: in
+batch calls of at most 256 queries, so up to ⌈n/256⌉ calls for n queries,
+or one call per (currency, instant) against a service without the batch
+method. The exchange-rate service so learns which pairs a deployment
+converts at which instants, and which of those instants came from one
+page of one account's records, but not whose account it is.
 
 Each quoted rate is held against the central banks' published rates
 (RFC-0018). What leaves the enclave for that is a request to a bank's

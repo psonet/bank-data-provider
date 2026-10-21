@@ -731,7 +731,7 @@ async fn serve_with_timeout(fake: FakeFs, timeout_secs: u64) -> FingerprintClien
     });
 
     FingerprintClient::new(&FingerprintConfig {
-        timeout_secs,
+        timeout_secs: std::num::NonZeroU64::new(timeout_secs).expect("a non-zero deadline"),
         ..FingerprintConfig::new(format!("127.0.0.1:{port}")).expect("valid endpoint")
     })
     .expect("plaintext needs no TLS setup")

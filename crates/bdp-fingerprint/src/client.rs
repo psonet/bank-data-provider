@@ -609,11 +609,11 @@ impl FingerprintClient {
             debug!(endpoint = %endpoint, %server_name, "fingerprint client will use TLS");
         }
 
-        debug!(endpoint = %endpoint, timeout_secs = config.timeout_secs, "fingerprint client built");
+        debug!(endpoint = %endpoint, timeout_secs = config.timeout_secs.get(), "fingerprint client built");
 
         Ok(Self {
             inner: builder.build(),
-            timeout: Duration::from_secs(config.timeout_secs),
+            timeout: Duration::from_secs(config.timeout_secs.get()),
         })
     }
 
@@ -935,14 +935,16 @@ fn build_item(item: &FingerprintRequestItem) -> Item {
 /// - **ALPN `h2`.** volo advertises no protocols unless told to, and a gRPC
 ///   server behind TLS negotiates HTTP/2 through ALPN. Without it the handshake
 ///   either fails or downgrades to something that cannot carry gRPC.
-/// - **Keeping the platform roots.** A configured CA is *added* to the trust
-///   set rather than replacing it, so a service that later moves to a publicly
-///   issued certificate keeps working.
+/// - **Dropping the platform roots.** A configured CA is trusted
+///   *exclusively*, as by the exchange-rate client: a service on a private CA
+///   is verified against that CA and nothing else, so no publicly issued
+///   certificate for the same name can stand in for it.
 fn tls_connector(tls: Option<&TlsConfig>) -> Result<TlsConnector, FingerprintError> {
     let mut builder = TlsConnector::builder().with_alpn_protocols(["h2"]);
 
     if let Some(path) = tls.and_then(|tls| tls.ca_certificate.as_ref()) {
         builder = builder
+            .enable_default_root_certs(false)
             .add_pem_from_file(path)
             .map_err(|source| FingerprintError::Tls {
                 message: format!("reading CA certificate {path:?}"),
@@ -1507,7 +1509,7 @@ mod tests {
         // The seal runs inside the sync's lease, so an unanswered call must
         // end at the deadline the rest of the client uses.
         let config = FingerprintConfig {
-            timeout_secs: 1,
+            timeout_secs: std::num::NonZeroU64::MIN,
             ..FingerprintConfig::new("127.0.0.1:9091").expect("valid endpoint")
         };
         let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");

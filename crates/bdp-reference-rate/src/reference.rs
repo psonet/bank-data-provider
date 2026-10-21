@@ -487,7 +487,8 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
 
     /// One fetch from source `index` over `range`, through the back-fill
     /// driver, bounded by [`FETCH_TIMEOUT`]; its rows are absorbed with the
-    /// chain they came under, and the chain is kept for retrieval.
+    /// chain they came under, and the chain is kept for retrieval. A source
+    /// that panics counts as failed, so one bank cannot take the others down.
     async fn fetch(&self, index: usize, range: DateRange, today: NaiveDate) -> FetchOutcome {
         let source = &self.sources[index];
         let key = &self.keys[index];
@@ -496,11 +497,15 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
             today: Some(today),
             ..BackfillOptions::default()
         };
-        let fetched = tokio::time::timeout(FETCH_TIMEOUT, source.fetch(range, options)).await;
+        let fetched = tokio::time::timeout(
+            FETCH_TIMEOUT,
+            AssertUnwindSafe(source.fetch(range, options)).catch_unwind(),
+        )
+        .await;
         let outcome = match fetched {
-            Ok(Ok(Fetched { rows, evidence })) => {
+            Ok(Ok(Ok(Fetched { rows, evidence }))) => {
                 let received = rows.len();
-                let added = self.write_state().absorb(index, rows, &evidence);
+                let added = self.write_state().absorb(index, rows, range, &evidence);
                 self.keep_chain(index, &evidence).await;
                 debug!(
                     source = %key,
@@ -513,7 +518,7 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
                 );
                 FetchOutcome::Ok { added }
             }
-            Ok(Err(e)) => {
+            Ok(Ok(Err(e))) => {
                 self.write_state().mark_failed(index);
                 warn!(
                     source = %key,
@@ -521,6 +526,16 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
                     to = %range.upto,
                     error = %e,
                     "reference source fetch failed; it yields no reference until a refresh succeeds",
+                );
+                FetchOutcome::Error
+            }
+            Ok(Err(_panic)) => {
+                self.write_state().mark_failed(index);
+                error!(
+                    source = %key,
+                    from = %range.after,
+                    to = %range.upto,
+                    "reference source fetch panicked; it yields no reference until a refresh succeeds",
                 );
                 FetchOutcome::Error
             }

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chrono::{Days, NaiveDate};
-use pso_cbr_providers::core::{carry_forward, Rate};
+use pso_cbr_providers::core::{carry_forward, DateRange, Rate};
 
 use crate::source::SourceObservation;
 
@@ -63,10 +63,12 @@ impl CacheState {
         }
     }
 
-    /// Absorbs the rows of a successful fetch from source `index`: every row
-    /// of a value date not yet held is kept (days already held are left as
-    /// they were), rows in a currency without a current ISO code are dropped
-    /// (the wire cannot name them), and the source is marked fetched. Any
+    /// Absorbs the rows of a successful fetch from source `index` over
+    /// `range`: every row of a value date not yet held is kept (days already
+    /// held are left as they were), rows dated outside `range` are dropped
+    /// (a future row would never be evicted), rows in a currency without a
+    /// current ISO code are dropped (the wire cannot name them), and the
+    /// source is marked fetched. Any
     /// addition invalidates the cached snapshots — before the rows change,
     /// so a panic part-way leaves no snapshot built from rows that are no
     /// longer what is held. Returns how many rows were added.
@@ -74,11 +76,15 @@ impl CacheState {
         &mut self,
         index: usize,
         rows: Vec<Rate>,
+        range: DateRange,
         evidence: &Arc<SourceObservation>,
     ) -> usize {
         let state = &self.sources[index];
         let mut by_day: BTreeMap<NaiveDate, Vec<Rate>> = BTreeMap::new();
         for row in rows {
+            if !(range.after..=range.upto).contains(&row.date) {
+                continue;
+            }
             if !(row.base.is_current() && row.quote.is_current()) {
                 continue;
             }
@@ -222,6 +228,13 @@ mod tests {
         Rate::new(d(date), Currency::EUR, quote, Decimal::from(rate))
     }
 
+    fn everything() -> DateRange {
+        DateRange {
+            after: d("2026-01-01"),
+            upto: d("2026-12-31"),
+        }
+    }
+
     fn chain(leaf: u8) -> Arc<SourceObservation> {
         Arc::new(SourceObservation {
             host: "bank.example".into(),
@@ -241,6 +254,7 @@ mod tests {
                 row("2026-09-18", Currency::USD, 1),
                 row("2026-09-18", Currency::new("XYZ").expect("code"), 1),
             ],
+            everything(),
             &chain(0xa0),
         );
         assert_eq!(added, 1, "the withdrawn code has no wire name");
@@ -251,6 +265,7 @@ mod tests {
                 row("2026-09-18", Currency::USD, 2),
                 row("2026-09-21", Currency::USD, 3),
             ],
+            everything(),
             &chain(0xa0),
         );
         assert_eq!(added, 1, "the held day is not replaced");
@@ -261,9 +276,36 @@ mod tests {
     }
 
     #[test]
+    fn rows_outside_the_fetched_range_are_dropped() {
+        let mut cache = CacheState::new(1);
+        let added = cache.absorb(
+            0,
+            vec![
+                row("2026-09-17", Currency::USD, 1),
+                row("2026-09-18", Currency::USD, 1),
+                row("2026-09-21", Currency::USD, 1),
+                row("2026-09-22", Currency::USD, 1),
+                row("2030-01-01", Currency::USD, 1),
+            ],
+            DateRange {
+                after: d("2026-09-18"),
+                upto: d("2026-09-21"),
+            },
+            &chain(0xa0),
+        );
+        assert_eq!(added, 2, "only the ends of the range, inclusive");
+        assert_eq!(cache.last_held(0), Some(d("2026-09-21")));
+    }
+
+    #[test]
     fn snapshots_carry_forward_are_cached_and_invalidated_by_new_rows() {
         let mut cache = CacheState::new(2);
-        cache.absorb(0, vec![row("2026-09-18", Currency::USD, 1)], &chain(0xa0));
+        cache.absorb(
+            0,
+            vec![row("2026-09-18", Currency::USD, 1)],
+            everything(),
+            &chain(0xa0),
+        );
         let monday = cache.snapshot(d("2026-09-21"), 10);
         assert_eq!(
             monday.rows.len(),
@@ -278,7 +320,12 @@ mod tests {
         assert!(Arc::ptr_eq(&monday, &cache.snapshot(d("2026-09-21"), 10)));
         assert!(cache.cached_snapshot(d("2026-09-21")).is_some());
 
-        cache.absorb(1, vec![row("2026-09-21", Currency::JPY, 160)], &chain(0xa1));
+        cache.absorb(
+            1,
+            vec![row("2026-09-21", Currency::JPY, 160)],
+            everything(),
+            &chain(0xa1),
+        );
         assert!(
             cache.cached_snapshot(d("2026-09-21")).is_none(),
             "rebuilt on new rows"
@@ -302,6 +349,7 @@ mod tests {
                 row("2026-08-01", Currency::USD, 1),
                 row("2026-09-01", Currency::USD, 1),
             ],
+            everything(),
             &chain(0xa0),
         );
         cache.snapshot(d("2026-08-02"), 10);

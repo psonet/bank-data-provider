@@ -150,7 +150,7 @@ The optional `tls` section exists only for what the flag cannot say:
 
 ```hocon
 tls {
-    ca_certificate = "/etc/ssl/fingerprint-ca.pem"  # a private CA, added to the platform roots
+    ca_certificate = "/etc/ssl/fingerprint-ca.pem"  # a private CA, trusted exclusively
     server_name = "fingerprint.internal"            # when the certificate names something else
 }
 ```
