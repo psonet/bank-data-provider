@@ -61,6 +61,8 @@ impl<S> TellerConnectHandler<S>
 where
     S: ConsentStore<TellerProviderData>,
 {
+    /// Fails outside `sandbox` without a `token_signing_key`: the callback would
+    /// then accept any working Teller token for any pending consent id.
     pub fn new(
         store: Arc<S>,
         client: Arc<TellerClient>,
@@ -69,8 +71,13 @@ where
         products: &[String],
         token_signing_key: Option<VerifyingKey>,
         consent_expiry_secs: u64,
-    ) -> Self {
-        Self {
+    ) -> anyhow::Result<Self> {
+        if token_signing_key.is_none() && environment != "sandbox" {
+            anyhow::bail!(
+                "a Teller token signing key is required when environment is '{environment}'"
+            );
+        }
+        Ok(Self {
             store,
             client,
             application_id,
@@ -78,7 +85,7 @@ where
             products_csv: products.join(","),
             token_signing_key,
             consent_expiry_secs,
-        }
+        })
     }
 
     /// Look up the consent's nonce and institution and render the Connect page
@@ -604,6 +611,24 @@ mod tests {
             token_signing_key,
             7_776_000,
         )
+        .unwrap()
+    }
+
+    #[test]
+    fn handler_requires_a_signing_key_outside_sandbox() {
+        let result = TellerConnectHandler::new(
+            make_store(),
+            Arc::new(TellerClient::new_without_cert("http://127.0.0.1:1")),
+            "app_test".to_string(),
+            "production".to_string(),
+            &["transactions".to_string(), "verify".to_string()],
+            None,
+            7_776_000,
+        );
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("a Teller token signing key is required when environment is 'production'")
+        );
     }
 
     fn pending_record(consent_id: &str) -> ConsentRecord<TellerProviderData> {

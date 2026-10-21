@@ -44,6 +44,7 @@ tokio.workspace = true
 # Hand-written Teller REST client (no OpenAPI spec exists for Teller).
 # rustls-tls so we can attach a client certificate for Teller's mTLS.
 reqwest = { version = "0.13", features = ["json", "query", "rustls"] }
+percent-encoding.workspace = true
 
 # Cryptography — webhook + enrollment signature verification (Ed25519 over
 # the Teller Connect enrollment).

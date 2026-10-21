@@ -259,15 +259,18 @@ async fn run_server<S>(
     let token_signing_key = config
         .parse_token_signing_key()
         .expect("invalid teller.token_signing_key");
-    let connect_handler = Arc::new(TellerConnectHandler::new(
-        Arc::clone(&stores.consent_store),
-        client,
-        config.application_id.clone(),
-        config.environment.clone(),
-        &config.products,
-        token_signing_key,
-        config.consent.default_expiry_secs,
-    ));
+    let connect_handler = Arc::new(
+        TellerConnectHandler::new(
+            Arc::clone(&stores.consent_store),
+            client,
+            config.application_id.clone(),
+            config.environment.clone(),
+            &config.products,
+            token_signing_key,
+            config.consent.default_expiry_secs,
+        )
+        .expect("invalid Teller connect handler configuration"),
+    );
     let webhook_handler = Arc::new(TellerWebhookHandler::new(
         Arc::clone(&stores.consent_store),
         config.webhook_signing_secret.clone(),

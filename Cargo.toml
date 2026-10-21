@@ -182,6 +182,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # URL parsing / query-param encoding
 url = { version = "2", features = ["serde"] }
+percent-encoding = "2"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
