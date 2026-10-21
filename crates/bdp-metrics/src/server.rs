@@ -33,6 +33,7 @@ use volo_http::server::IntoResponse;
 use volo_http::utils::Extension;
 
 use crate::config::ManagementConfig;
+use crate::http_limits::{with_request_limits, CALLBACK_BODY_LIMIT};
 use crate::metrics::Metrics;
 
 // ── Shared state ───────────────────────────────────────────────────────
@@ -57,11 +58,12 @@ fn management_router(
         metrics,
         quarantined: Box::new(quarantined),
     });
-    Router::new()
+    let router = Router::new()
         .route("/metrics", get(handle_metrics))
         .route("/health", get(handle_health))
         .layer(Extension(state))
-        .merge(extra)
+        .merge(extra);
+    with_request_limits(router, CALLBACK_BODY_LIMIT)
 }
 
 // ── Metrics handler ────────────────────────────────────────────────────

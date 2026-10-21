@@ -48,6 +48,7 @@
 //! ```
 
 pub mod config;
+pub mod http_limits;
 pub mod metrics;
 pub mod server;
 

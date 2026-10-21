@@ -24,6 +24,7 @@ use volo_http::utils::Extension;
 use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
 use bdp_core::integration::error::DomainError;
 use bdp_core::ConsentStore;
+use bdp_metrics::http_limits::{with_request_limits, WEBHOOK_BODY_LIMIT};
 
 use crate::integration::TellerProviderData;
 
@@ -295,9 +296,10 @@ where
     S: ConsentStore<TellerProviderData> + 'static,
 {
     let state = Arc::new(WebhookState { handler });
-    Router::new()
+    let router = Router::new()
         .route("/webhook", post(handle_webhook::<S>))
-        .layer(Extension(state))
+        .layer(Extension(state));
+    with_request_limits(router, WEBHOOK_BODY_LIMIT)
 }
 
 /// `POST /webhook` — verify and process a Teller webhook.
@@ -394,6 +396,71 @@ mod tests {
                 expires_at: Utc::now() + chrono::Duration::days(90),
             }),
         }
+    }
+
+    /// POST `body` to the webhook router, with or without a `Content-Length`.
+    async fn webhook_status(
+        body: volo_http::body::Body,
+        content_length: Option<usize>,
+        signature: &str,
+    ) -> StatusCode {
+        use volo::Service;
+        use volo_http::context::ServerContext;
+
+        let mut builder = volo_http::request::Request::builder()
+            .method("POST")
+            .uri("/webhook")
+            .header("teller-signature", signature);
+        if let Some(len) = content_length {
+            builder = builder.header("content-length", len);
+        }
+        let router = webhook_router(Arc::new(TellerWebhookHandler::new(
+            make_store(),
+            SECRET.to_string(),
+        )));
+        let mut cx = ServerContext::new(volo::net::Address::from(
+            "127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        router
+            .call(&mut cx, builder.body(body).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn oversized_webhook_body_is_refused_with_413() {
+        let body = vec![b'a'; WEBHOOK_BODY_LIMIT + 1];
+        let signature = sign(&body, Utc::now().timestamp());
+        let len = body.len();
+        assert_eq!(
+            webhook_status(body.into(), Some(len), &signature).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    /// A chunked upload declares no length; the cap applies while it is read.
+    #[tokio::test]
+    async fn oversized_chunked_webhook_body_is_refused_with_413() {
+        let body = vec![b'a'; WEBHOOK_BODY_LIMIT + 1];
+        let signature = sign(&body, Utc::now().timestamp());
+        let (mut tx, channel) = http_body_util::channel::Channel::<bytes::Bytes>::new(1);
+        let send = tokio::spawn(async move {
+            for chunk in body.chunks(16 * 1024) {
+                if tx
+                    .send_data(bytes::Bytes::copy_from_slice(chunk))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        assert_eq!(
+            webhook_status(volo_http::body::Body::from_body(channel), None, &signature).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        send.await.unwrap();
     }
 
     /// Build a valid `Teller-Signature` header for `body` at the given time.

@@ -29,6 +29,7 @@ use volo_http::utils::Extension;
 use bdp_core::consent::{ConsentErrorCode, ConsentRecordState};
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
+use bdp_metrics::http_limits::{with_request_limits, CALLBACK_BODY_LIMIT};
 
 use crate::config::{ConsentConfig, DataGenerationConfig};
 use crate::consent_url;
@@ -76,11 +77,12 @@ pub fn consent_page_router<S>(state: Arc<ConsentPageState<S>>) -> Router
 where
     S: ConsentStore<MockProviderData> + 'static,
 {
-    Router::new()
+    let router = Router::new()
         .route("/consent", get(handle_consent_page::<S>))
         .route("/consent/authorize", get(handle_authorize::<S>))
         .route("/consent/cancel", get(handle_cancel::<S>))
-        .layer(Extension(state))
+        .layer(Extension(state));
+    with_request_limits(router, CALLBACK_BODY_LIMIT)
 }
 
 // ── Responses ──────────────────────────────────────────────────────────

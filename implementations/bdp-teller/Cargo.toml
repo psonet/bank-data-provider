@@ -85,6 +85,9 @@ rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
+# Request bodies of unknown length for the HTTP limit tests
+bytes.workspace = true
+http-body-util = { workspace = true, features = ["channel"] }
 
 [lints]
 workspace = true

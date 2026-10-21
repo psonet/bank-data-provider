@@ -29,6 +29,7 @@ use bdp_core::consent::{
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
+use bdp_metrics::http_limits::{with_request_limits, CALLBACK_BODY_LIMIT};
 
 use crate::client::{HostedConsentRequestStatus, YapilyClient, YapilyError};
 use crate::integration::{ConsentCallbackParams, YapilyProviderData};
@@ -541,9 +542,10 @@ where
 {
     let state = Arc::new(CallbackState { handler });
 
-    Router::new()
+    let router = Router::new()
         .route("/callback", get(handle_callback::<S>))
-        .layer(Extension(state))
+        .layer(Extension(state));
+    with_request_limits(router, CALLBACK_BODY_LIMIT)
 }
 
 /// Handler for the `GET /callback` endpoint.

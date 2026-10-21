@@ -440,6 +440,30 @@ mod tests {
         assert_eq!(c.authorization_url_ttl_secs, 1800);
     }
 
+    /// A `grpc` section that sets only some HTTP/2 keys keeps the bounded
+    /// defaults for the rest.
+    #[test]
+    fn grpc_section_keeps_bounded_stream_and_keepalive_defaults() {
+        let hocon = base_hocon().replace(
+            "environment = \"sandbox\"",
+            "environment = \"sandbox\"\n grpc { port = 9000, http2_keepalive_interval_secs = 15 }",
+        );
+        let c = resolve(&hocon);
+        assert_eq!(c.grpc.port, 9000);
+        assert_eq!(c.grpc.http2_keepalive_interval_secs, Some(15));
+        assert_eq!(c.grpc.http2_max_concurrent_streams, Some(200));
+        assert_eq!(c.grpc.http2_keepalive_timeout_secs, Some(20));
+    }
+
+    #[test]
+    fn grpc_keepalive_set_to_null_is_disabled() {
+        let hocon = base_hocon().replace(
+            "environment = \"sandbox\"",
+            "environment = \"sandbox\"\n grpc {\n http2_keepalive_interval_secs = null\n }",
+        );
+        assert_eq!(resolve(&hocon).grpc.http2_keepalive_interval_secs, None);
+    }
+
     /// The `consent.retention` section is the shared `bdp_core` one: every
     /// key is read, the missing ones default, and a misspelt key is refused
     /// rather than silently defaulted (RFC-0014).

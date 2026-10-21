@@ -36,6 +36,7 @@ use bdp_core::consent::{changed_consent_error, ConsentErrorCode, ConsentRecordSt
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
+use bdp_metrics::http_limits::{with_request_limits, CALLBACK_BODY_LIMIT};
 
 use crate::client::PlaidClient;
 use crate::integration::PlaidProviderData;
@@ -374,9 +375,10 @@ where
 {
     let state = Arc::new(CallbackState { handler });
 
-    Router::new()
+    let router = Router::new()
         .route("/callback/{consent_id}", get(handle_callback::<S>))
-        .layer(Extension(state))
+        .layer(Extension(state));
+    with_request_limits(router, CALLBACK_BODY_LIMIT)
 }
 
 /// Handler for the `GET /callback/{consent_id}` endpoint.

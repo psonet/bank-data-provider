@@ -31,6 +31,7 @@ use bdp_core::consent::{
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
+use bdp_metrics::http_limits::{with_request_limits, CALLBACK_BODY_LIMIT};
 
 use crate::client::{TellerClient, TellerError};
 use crate::integration::{accounts_with_ach_routing, TellerProviderData};
@@ -408,10 +409,11 @@ where
     S: ConsentStore<TellerProviderData> + 'static,
 {
     let state = Arc::new(ConnectState { handler });
-    Router::new()
+    let router = Router::new()
         .route("/connect", get(handle_connect_page::<S>))
         .route("/callback", post(handle_callback::<S>))
-        .layer(Extension(state))
+        .layer(Extension(state));
+    with_request_limits(router, CALLBACK_BODY_LIMIT)
 }
 
 /// `GET /connect?consent_id=...` — serve the Teller Connect page.

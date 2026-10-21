@@ -38,6 +38,7 @@ use volo_http::utils::Extension;
 use bdp_core::consent::{ConsentErrorCode, ConsentRecord, ConsentRecordStatus};
 use bdp_core::ConsentStore;
 use bdp_integration::error::DomainError;
+use bdp_metrics::http_limits::{with_request_limits, WEBHOOK_BODY_LIMIT};
 
 use crate::client::{PlaidClient, PlaidError, WebhookJwk};
 use crate::integration::PlaidProviderData;
@@ -948,9 +949,10 @@ where
 {
     let state = Arc::new(WebhookState { handler });
 
-    Router::new()
+    let router = Router::new()
         .route("/webhook", post(handle_webhook::<S>))
-        .layer(Extension(state))
+        .layer(Extension(state));
+    with_request_limits(router, WEBHOOK_BODY_LIMIT)
 }
 
 /// Handler for the `POST /webhook` endpoint.
@@ -966,6 +968,7 @@ where
 /// Returns:
 /// - **200 OK** on successful processing
 /// - **400 Bad Request** if the header is missing or payload is invalid
+/// - **413 Payload Too Large** if the body exceeds [`WEBHOOK_BODY_LIMIT`]
 /// - **401 Unauthorized** on JWT verification failure
 /// - **500 Internal Server Error** on processing failure
 async fn handle_webhook<S>(

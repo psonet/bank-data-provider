@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::IntervalStream;
+use tokio_stream::StreamExt;
 use volo_grpc::{BoxStream, Request, Response, Status};
 
 use crate::grpc::health::v1::health_check_response::ServingStatus;
@@ -33,9 +33,6 @@ pub const PROVIDER_SERVICE_NAMES: [&str; 3] = [
 
 /// How often [`HealthRegistry::watch`] re-reads a registered status looking for a change.
 const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Buffered updates per `Watch` stream before the producer task waits on the client.
-const WATCH_CHANNEL_CAPACITY: usize = 16;
 
 /// A named source of serving status, resolved by [`HealthRegistry`] on every probe.
 ///
@@ -189,8 +186,8 @@ impl Health for HealthRegistry {
     /// `SERVICE_UNKNOWN` message rather than an error — again per protocol.
     ///
     /// Status changes are detected by re-reading the source every [`WATCH_POLL_INTERVAL`], since
-    /// [`HealthStatus`] exposes no change notification. The producer task stops as soon as the
-    /// client goes away.
+    /// [`HealthStatus`] exposes no change notification. The stream runs no task of its own: it is
+    /// polled only while the client reads it and dropped with the client's stream.
     async fn watch(
         &self,
         req: Request<HealthCheckRequest>,
@@ -200,34 +197,19 @@ impl Health for HealthRegistry {
         // unknown for the life of the stream.
         let service = self.lookup(&name).map(Arc::clone);
 
-        let (tx, rx) = mpsc::channel(WATCH_CHANNEL_CAPACITY);
+        // The first tick fires immediately, so watchers get the current status up front.
+        let mut last = None;
+        let updates = IntervalStream::new(tokio::time::interval(WATCH_POLL_INTERVAL))
+            .filter_map(move |_| {
+                let status = status_of(service.as_deref());
+                (last != Some(status)).then(|| {
+                    last = Some(status);
+                    response_for(status)
+                })
+            })
+            .map(Ok);
 
-        tokio::spawn(async move {
-            let observe = || status_of(service.as_deref());
-
-            // The first tick fires immediately, so watchers get the current status up front.
-            let mut interval = tokio::time::interval(WATCH_POLL_INTERVAL);
-            let mut last = None;
-            loop {
-                tokio::select! {
-                    // Without a status change there is nothing to send, so client disconnects are
-                    // observed here rather than through a failing send.
-                    () = tx.closed() => break,
-                    _ = interval.tick() => {}
-                }
-
-                let status = observe();
-                if last == Some(status) {
-                    continue;
-                }
-                if tx.send(Ok(response_for(status))).await.is_err() {
-                    break;
-                }
-                last = Some(status);
-            }
-        });
-
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        Ok(Response::new(Box::pin(updates)))
     }
 
     /// Reports every registered service with its current status — a snapshot, as the protocol
@@ -472,12 +454,10 @@ mod tests {
             .expect("status");
         assert_eq!(first.status, ServingStatus::SERVING);
 
-        // Several polls with the status unchanged. The yields let the producer task actually run
-        // them; a periodic implementation would buffer duplicate `SERVING` messages here, so the
-        // next message received would be one of those rather than the transition below.
+        // Several poll intervals with the status unchanged must yield nothing.
         for _ in 0..3 {
-            tokio::time::advance(WATCH_POLL_INTERVAL).await;
-            tokio::task::yield_now().await;
+            let unchanged = tokio::time::timeout(WATCH_POLL_INTERVAL, stream.next()).await;
+            assert!(unchanged.is_err(), "unexpected update: {unchanged:?}");
         }
         flag.set_serving(false);
 
