@@ -97,14 +97,13 @@ ark-serialize = "0.5"
 # stack above; the two coexist as separate crates, which is why `ark-ff` is
 # taken twice under two names. Nothing of the 0.6 line appears in a public
 # API — see `bdp_sync_prover::fold`.
-pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" }
+pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", rev = "14fbb4616af90189a38b50449e026b7f5762f74b" } # v0.4.0
 ark-bn254 = "0.6"
 ark-ff-bn254 = { package = "ark-ff", version = "0.6" }
 
 # Central-bank reference rates (RFC-0018): the adapters, the route finder
 # and the TLS chain recorder (`tls-evidence`) the reference check is built
-# on. Pinned to a commit until the crate's first release; it then becomes
-# a tag like `pso-poseidon`'s below.
+# on. Pinned to a commit, like `pso-poseidon` above: a tag can be moved.
 pso-cbr-providers = { git = "https://github.com/psonet/pso-cbr-providers", rev = "b7d22125f852d609e389f5924df3d31d0a90491b", features = ["tls-evidence"] }
 # The route arithmetic alone, for verifiers that recompute a disclosed
 # reference (RFC-0018) without the adapters or any HTTP. Same repository,
@@ -279,8 +278,8 @@ opt-level = 3
 # ── Dependency patches ──────────────────────────────────────────────────
 # `pso-chain-abi` reaches `pso-poseidon` through `pso-protocol` and asks for
 # it from crates.io, which would put a second instance of the crate in the
-# graph beside the git tag pinned in `[workspace.dependencies]`. The patch
-# points that request at the same tag, so one build of the fold code serves
+# graph beside the git commit pinned in `[workspace.dependencies]`. The patch
+# points that request at the same commit, so one build of the fold code serves
 # the whole workspace.
 #
 # volo-grpc 0.12.2 derives the HTTP/2 `:authority` pseudo-header from the
@@ -291,6 +290,7 @@ opt-level = 3
 # branch's volo-grpc builds on the transport pool it adds to `volo`.
 # Drop both once a volo-grpc release carries the change.
 [patch.crates-io]
-pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", tag = "v0.4.0" }
+# Must name the same `rev` as the workspace dependency above.
+pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", rev = "14fbb4616af90189a38b50449e026b7f5762f74b" } # v0.4.0
 volo = { git = "https://github.com/tonyvelichko/volo.git", rev = "8d7d6528353306c700b18c3e2ee333433b05ac44" }
 volo-grpc = { git = "https://github.com/tonyvelichko/volo.git", rev = "8d7d6528353306c700b18c3e2ee333433b05ac44" }

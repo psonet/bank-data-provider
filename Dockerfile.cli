@@ -1,8 +1,8 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # The verifier CLI as an image, so a deployment can verify itself, mint an
 # attester key and sign a registration without anyone building it locally.
 # Expects dist/cli, the MUSL-static binary the build-binaries action produces.
-FROM alpine:3.21 AS certs
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS certs
 RUN apk add --no-cache ca-certificates
 
 FROM scratch AS runtime

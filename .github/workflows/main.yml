@@ -131,6 +131,11 @@ jobs:
       - name: Install zepter
         run: cargo install zepter --locked --version ^0.13
 
+      # Resolve under --locked before cargo deny, whose own metadata call would
+      # rewrite a stale lockfile; a fetch failure then reads as one, too.
+      - name: cargo metadata
+        run: cargo metadata --format-version=1 --all-features --locked > /dev/null
+
       # Licences, git sources and bans gate. All three pass on this tree
       # today, so a regression here is a new fact and fails the build.
       - name: cargo deny (licenses, sources, bans)
@@ -147,8 +152,6 @@ jobs:
       - name: cargo audit
         continue-on-error: true
         run: cargo audit || echo "::warning::cargo audit found advisories. Not gating yet."
-      - name: cargo metadata
-        run: cargo metadata --format-version=1 --all-features --locked > /dev/null
       - name: zepter
         run: zepter run check
 

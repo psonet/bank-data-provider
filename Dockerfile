@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # Slim runtime image for BDP server binaries.
 #
 # Expects a prebuilt, statically linked MUSL binary under dist/${BIN_NAME}.
@@ -12,12 +12,12 @@
 # Stage a CA bundle. A MUSL-static binary carries its own libc, but it still
 # needs the system trust store to verify TLS certificates when calling
 # upstream bank APIs.
-FROM alpine:3.21 AS certs
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS certs
 RUN apk add --no-cache ca-certificates
 
 # A static shell, for the entrypoint alone. `scratch` has none, and the snp
 # profile needs one command run before the server starts (see entrypoint.sh).
-FROM busybox:1.36-musl AS busybox
+FROM busybox:1.36-musl@sha256:3c6ae8008e2c2eedd141725c30b20d9c36b026eb796688f88205845ef17aa213 AS busybox
 
 FROM scratch AS runtime
 ARG BIN_NAME

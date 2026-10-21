@@ -83,7 +83,7 @@ runs:
         SCCACHE_GHA_ENABLED: ${{ inputs.save-cache }}
       run: |
         set -euo pipefail
-        cargo zigbuild --release --target x86_64-unknown-linux-musl \
+        cargo zigbuild --release --locked --target x86_64-unknown-linux-musl \
           --bin plaid-server \
           --bin yapily-server \
           --bin mock-server \
@@ -103,7 +103,7 @@ runs:
         SCCACHE_GHA_ENABLED: ${{ inputs.save-cache }}
       run: |
         set -euo pipefail
-        cargo zigbuild --release --target x86_64-unknown-linux-musl \
+        cargo zigbuild --release --locked --target x86_64-unknown-linux-musl \
           -p bdp-plaid  --bin plaid-server  --features devmode \
           -p bdp-yapily --bin yapily-server \
           -p bdp-teller --bin teller-server

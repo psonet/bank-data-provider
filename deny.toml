@@ -124,7 +124,7 @@ unknown-registry = "deny"
 # list below.
 unknown-git = "deny"
 allow-git = [
-  # pso-poseidon — the Poseidon2 implementation shared with the chain, tagged.
+  # pso-poseidon — the Poseidon2 implementation shared with the chain, pinned by commit.
   "https://github.com/psonet/pso-poseidon",
   # volo / volo-grpc — pinned to a rev on a fork. A fork pin is the case this
   # allow-list exists to make visible rather than to forbid: it is reviewed

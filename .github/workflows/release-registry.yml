@@ -63,7 +63,7 @@ jobs:
 
       - name: Build the CLI
         if: inputs.cli-artifact == ''
-        run: cargo build --release -p cli
+        run: cargo build --release --locked -p cli
 
       # RELEASE_SIGNING_RETIRED_PUBLIC_KEYS (whitespace-separated) keeps the
       # fragments a rotated-out key signed in the registry.

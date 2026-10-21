@@ -68,7 +68,7 @@ runs:
     - name: nextest (workspace)
       shell: bash
       run: |
-        cargo nextest run --workspace --profile ci \
+        cargo nextest run --locked --workspace --profile ci \
           --partition count:${{ inputs.partition }}
 
     # Each of the three below enables a feature no workspace member turns on
@@ -77,18 +77,18 @@ runs:
     # (two want a live container, one wants the BLS12-381 backend).
     - name: nextest (SQL integration, testcontainers)
       shell: bash
-      run: cargo nextest run -p bdp-kv-store-sql --features test-integration --profile ci
+      run: cargo nextest run --locked -p bdp-kv-store-sql --features test-integration --profile ci
 
     - name: nextest (mock data store, testcontainers)
       shell: bash
-      run: cargo nextest run -p bdp-mock --features test-integration --profile ci
+      run: cargo nextest run --locked -p bdp-mock --features test-integration --profile ci
 
     # No workspace member enables `blst` by default, so `--workspace` above
     # never compiles the production-intended BLS12-381 backend nor runs the
     # ceremony-SRS test under it (RFC-0010).
     - name: nextest (blst backend)
       shell: bash
-      run: cargo nextest run -p bdp-sync-commitment-verkle --features blst --profile ci
+      run: cargo nextest run --locked -p bdp-sync-commitment-verkle --features blst --profile ci
 
     # nextest builds and runs each test in its own process, which is what
     # makes the retries and the partitioning above possible — but it cannot
@@ -97,7 +97,7 @@ runs:
     - name: cargo test --doc
       if: startsWith(inputs.partition, '1/')
       shell: bash
-      run: cargo test --doc --workspace
+      run: cargo test --locked --doc --workspace
 
     # Retries turn a slow container start into a pass and hide that the test
     # is unstable. This reads the JUnit report back and warns per test that
