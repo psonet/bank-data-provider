@@ -348,6 +348,9 @@ where
         let installation_id = record.installation_id.clone();
         let redirect_url = record.redirect_url.to_string();
         let read_at = record.updated_at;
+        // A stored redirect URL the builder refuses fails here, before the
+        // consent changes, so it never ends authorized with no way back.
+        build_client_redirect(&redirect_url, &consent_id, &installation_id, true, None)?;
         let redirect = |bank_error| CallbackResult {
             consent_id: consent_id.clone(),
             installation_id: installation_id.clone(),

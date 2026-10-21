@@ -194,6 +194,9 @@ where
         let installation_id = record.installation_id.clone();
         let redirect_url = record.redirect_url.to_string();
         let read_at = record.updated_at;
+        // A stored redirect URL the builder refuses fails here, before the
+        // consent changes, so it never ends authorized with no way back.
+        build_client_redirect(&redirect_url, &consent_id, &installation_id, true, None)?;
 
         // Dispatch on the consent's current state:
         //   - AwaitingAuthorization: the expected case — exchange tokens below.
@@ -586,6 +589,27 @@ mod tests {
     }
 
     // ── Happy path ─────────────────────────────────────────────────
+
+    /// A record stored with a refused redirect scheme stays pending: no Plaid
+    /// call is made, so no Item is created that the consent cannot report.
+    #[tokio::test]
+    async fn test_callback_for_a_stored_script_redirect_leaves_the_consent_pending() {
+        let store = Arc::new(make_store());
+        let mut record = make_pending_record("consent-js", Some("ins_3"));
+        record.redirect_url = "javascript:alert(document.domain)".parse().unwrap();
+        ConsentStore::<PlaidProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+        let client = Arc::new(PlaidClient::new_without_auth("http://127.0.0.1:1"));
+        let handler = PlaidCallbackHandler::new(client, store.clone(), TEST_EXPIRATION_DAYS);
+
+        let err = handler.process_callback("consent-js").await.unwrap_err();
+
+        assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
+        let stored: ConsentRecord<PlaidProviderData> =
+            store.get_by_id("consent-js").await.unwrap().unwrap();
+        assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
+    }
 
     #[tokio::test]
     async fn test_callback_happy_path_institution_matches() {

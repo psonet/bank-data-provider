@@ -94,7 +94,7 @@ where
     /// Look up the consent's nonce and institution and render the Connect page
     /// for it. Serves the page with empty values if the consent is missing
     /// (the widget then shows its picker and the callback will reject it).
-    async fn connect_page(&self, consent_id: &str) -> String {
+    async fn connect_page(&self, consent_id: &str, csp_nonce: &str) -> String {
         let (nonce, institution) = match self.store.get_by_id(consent_id).await {
             Ok(Some(record)) => (
                 record.provider_data.nonce.unwrap_or_default(),
@@ -102,14 +102,21 @@ where
             ),
             _ => (String::new(), String::new()),
         };
-        self.render_page(consent_id, &nonce, &institution)
+        self.render_page(consent_id, &nonce, &institution, csp_nonce)
     }
 
     /// Render the Connect page with the widget configured for this consent.
     /// `nonce` is bound into the enrollment signature and echoed back by the
     /// page so the callback can verify it. `institution` preselects the bank
-    /// in Teller Connect, skipping its institution picker.
-    fn render_page(&self, consent_id: &str, nonce: &str, institution: &str) -> String {
+    /// in Teller Connect, skipping its institution picker. `csp_nonce` admits
+    /// the page's inline script and style under [`connect_page_csp`].
+    fn render_page(
+        &self,
+        consent_id: &str,
+        nonce: &str,
+        institution: &str,
+        csp_nonce: &str,
+    ) -> String {
         CONNECT_PAGE_TEMPLATE
             .replace("{application_id}", &html_escape(&self.application_id))
             .replace("{environment}", &html_escape(&self.environment))
@@ -117,6 +124,7 @@ where
             .replace("{consent_id}", &html_escape(consent_id))
             .replace("{nonce}", &html_escape(nonce))
             .replace("{institution}", &html_escape(institution))
+            .replace("{csp_nonce}", &html_escape(csp_nonce))
     }
 
     /// Ingest the enrollment access token and finalize the consent.
@@ -157,6 +165,16 @@ where
                 status: record_status_to_domain(&record.status()),
             });
         }
+
+        // Built before any Teller call, so a refused stored redirect URL leaves
+        // the consent pending and no enrollment behind.
+        let success_redirect = build_client_redirect(
+            record.redirect_url.as_str(),
+            consent_id,
+            &record.installation_id,
+            true,
+            None,
+        )?;
 
         // When a Token Signing Key is configured, cryptographically verify the
         // enrollment signature before trusting the access token. This binds the
@@ -290,9 +308,6 @@ where
         let expiry = i64::try_from(self.consent_expiry_secs).unwrap_or(i64::MAX);
         let expires_at = now + Duration::seconds(expiry);
         record.set_authorized(now, expires_at);
-
-        let installation_id = record.installation_id.clone();
-        let redirect_url = record.redirect_url.clone();
         if !self.store.update_if_unchanged(record, read_at).await? {
             // A duplicate submit of this enrollment may have won the write; the
             // consent then holds this enrollment, so it must not be deleted.
@@ -324,13 +339,7 @@ where
             .await?;
 
         info!(%consent_id, %enrollment_id, "Teller consent authorized via callback");
-        build_client_redirect(
-            redirect_url.as_str(),
-            consent_id,
-            &installation_id,
-            true,
-            None,
-        )
+        Ok(success_redirect)
     }
 
     /// Mark the consent as errored and return the failure redirect.
@@ -424,10 +433,16 @@ async fn handle_connect_page<S>(
 where
     S: ConsentStore<TellerProviderData> + 'static,
 {
-    let html = state.handler.connect_page(&query.consent_id).await;
+    let csp_nonce = uuid::Uuid::new_v4().simple().to_string();
+    let html = state
+        .handler
+        .connect_page(&query.consent_id, &csp_nonce)
+        .await;
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/html; charset=utf-8")
+        .header("content-security-policy", connect_page_csp(&csp_nonce))
+        .header("x-frame-options", "DENY")
         .body(html)
         .unwrap_or_else(|_| {
             Response::builder()
@@ -437,6 +452,17 @@ where
                 .body("Internal error".to_string())
                 .expect("static error response is valid")
         })
+}
+
+/// The Connect page's policy: Teller's loader from its CDN and the page's own
+/// nonced inline script and style, Teller's widget frame, the callback POST.
+fn connect_page_csp(nonce: &str) -> String {
+    format!(
+        "default-src 'none'; script-src https://cdn.teller.io 'nonce-{nonce}'; \
+         style-src 'nonce-{nonce}'; connect-src 'self'; \
+         frame-src https://teller.io https://*.teller.io; \
+         base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
 }
 
 /// `POST /callback?consent_id=...` — ingest the enrollment access token.
@@ -693,7 +719,7 @@ mod tests {
     fn render_page_injects_config_and_consent_id() {
         let store = make_store();
         let handler = make_handler(store, "https://api.example.com");
-        let html = handler.render_page("consent-123", "nonce-xyz", "chase");
+        let html = handler.render_page("consent-123", "nonce-xyz", "chase", "csp-nonce");
         assert!(html.contains("app_test"));
         assert!(html.contains("sandbox"));
         assert!(html.contains(r#"products: "transactions,verify".split(",")"#));
@@ -711,7 +737,7 @@ mod tests {
     fn render_page_with_institution_preselects_bank() {
         let store = make_store();
         let handler = make_handler(store, "https://api.example.com");
-        let html = handler.render_page("consent-123", "nonce-xyz", "chase");
+        let html = handler.render_page("consent-123", "nonce-xyz", "chase", "csp-nonce");
         assert!(html.contains(r#"var institution = "chase";"#));
         assert!(!html.contains("{institution}"));
     }
@@ -722,7 +748,7 @@ mod tests {
     fn render_page_with_empty_institution_keeps_picker() {
         let store = make_store();
         let handler = make_handler(store, "https://api.example.com");
-        let html = handler.render_page("consent-123", "nonce-xyz", "");
+        let html = handler.render_page("consent-123", "nonce-xyz", "", "csp-nonce");
         assert!(html.contains(r#"var institution = "";"#));
         assert!(!html.contains("{institution}"));
     }
@@ -766,6 +792,83 @@ mod tests {
             json_400(unknown).await,
             r#"{"success":false,"error":"The bank connection could not be completed."}"#
         );
+    }
+
+    /// The page's inline script runs only under the nonce its policy names.
+    #[tokio::test]
+    async fn connect_page_is_served_under_a_nonced_csp_and_never_framed() {
+        let handler = Arc::new(make_handler(make_store(), "https://api.example.com"));
+        let response = handle_connect_page(
+            Extension(Arc::new(ConnectState { handler })),
+            Query(ConsentQuery {
+                consent_id: "consent-123".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+
+        let headers = response.headers();
+        assert_eq!(headers["x-frame-options"], "DENY");
+        let csp = headers["content-security-policy"]
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        let nonce = csp
+            .split("'nonce-")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .expect("a nonce")
+            .to_string();
+        assert_eq!(nonce.len(), 32);
+        assert_eq!(
+            csp,
+            format!(
+                "default-src 'none'; script-src https://cdn.teller.io 'nonce-{nonce}'; \
+                 style-src 'nonce-{nonce}'; connect-src 'self'; \
+         frame-src https://teller.io https://*.teller.io; \
+                 base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            )
+        );
+        let html = volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .expect("utf-8");
+        assert_eq!(html.matches(&format!(r#"nonce="{nonce}""#)).count(), 2);
+        assert!(!html.contains("{csp_nonce}"));
+    }
+
+    /// A record stored with a script redirect URL (before that was refused at
+    /// creation) gets no redirect back and stays pending, with no Teller call.
+    #[tokio::test]
+    async fn callback_for_a_stored_script_redirect_returns_no_redirect() {
+        let store = make_store();
+        let mut record = pending_record("c-js");
+        record.redirect_url = "javascript:alert(document.domain)".parse().unwrap();
+        ConsentStore::<TellerProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+        let handler = Arc::new(make_handler(store.clone(), "http://127.0.0.1:1"));
+
+        let response = handle_callback(
+            Extension(Arc::new(ConnectState { handler })),
+            Query(ConsentQuery {
+                consent_id: "c-js".to_string(),
+            }),
+            r#"{"access_token": "test-token"}"#.to_string(),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["success"], false);
+        assert!(body.get("redirect").is_none(), "{body}");
+        let stored: ConsentRecord<TellerProviderData> =
+            store.get_by_id("c-js").await.unwrap().unwrap();
+        assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(stored.provider_data.access_token, None);
     }
 
     #[tokio::test]

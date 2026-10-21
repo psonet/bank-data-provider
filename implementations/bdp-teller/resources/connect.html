@@ -4,7 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Connect your bank</title>
-  <style>
+  <link rel="icon" href="data:," />
+  <style nonce="{csp_nonce}">
     body { font-family: -apple-system, system-ui, sans-serif; margin: 0; padding: 2rem;
            display: flex; min-height: 80vh; align-items: center; justify-content: center; }
     #status { color: #555; font-size: 1rem; text-align: center; }
@@ -22,7 +23,7 @@
        `crossorigin` must NOT be set: Teller's CDN returns no CORS headers, so a
        crossorigin script tag would be blocked by the browser. -->
   <script src="https://cdn.teller.io/connect/connect.js"></script>
-  <script>
+  <script nonce="{csp_nonce}">
     (function () {
       var consentId = "{consent_id}";
       var statusEl = document.getElementById("status");
