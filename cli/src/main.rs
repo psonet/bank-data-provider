@@ -97,15 +97,34 @@ struct Cli {
 
 /// Wraps a request message into a [`volo_grpc::Request`], attaching the
 /// service token expected by the server's auth layer (when provided).
-fn with_auth<T>(message: T, token: &Option<String>) -> volo_grpc::Request<T> {
+fn with_auth<T>(message: T, token: Option<&str>) -> volo_grpc::Request<T> {
     let mut request = volo_grpc::Request::new(message);
     if let Some(token) = token {
         let value = format!("Bearer {token}")
             .parse()
-            .expect("auth token is not a valid metadata value");
+            .expect("auth token was validated at startup");
         request.metadata_mut().insert("authorization", value);
     }
     request
+}
+
+/// Trims the token and refuses one that cannot travel as gRPC metadata, so
+/// a stray newline from a token file fails up front instead of mid-call.
+fn validated_auth_token(raw: Option<String>) -> Option<String> {
+    let token = raw.map(|t| t.trim().to_string())?;
+    if token.is_empty() {
+        return None;
+    }
+    if format!("Bearer {token}")
+        .parse::<volo_grpc::metadata::MetadataValue<volo_grpc::metadata::Ascii>>()
+        .is_err()
+    {
+        eprintln!(
+            "--auth-token / BDP_AUTH_TOKEN contains characters that are not valid in gRPC metadata"
+        );
+        std::process::exit(2);
+    }
+    Some(token)
 }
 
 #[derive(Subcommand)]
@@ -1130,14 +1149,16 @@ impl From<CliLocale> for Locale {
 #[volo::main]
 async fn main() {
     let cli = Cli::parse();
-    let token = cli
-        .auth_token
-        .or_else(|| std::env::var("BDP_AUTH_TOKEN").ok());
+    let token = validated_auth_token(
+        cli.auth_token
+            .or_else(|| std::env::var("BDP_AUTH_TOKEN").ok()),
+    );
+    let token = token.as_deref();
 
     match cli.command {
-        Command::Consent { action } => handle_consent(cli.addr, &token, action).await,
-        Command::Account { action } => handle_account(cli.addr, &token, action).await,
-        Command::Transaction { action } => handle_transaction(cli.addr, &token, action).await,
+        Command::Consent { action } => handle_consent(cli.addr, token, action).await,
+        Command::Account { action } => handle_account(cli.addr, token, action).await,
+        Command::Transaction { action } => handle_transaction(cli.addr, token, action).await,
         Command::Attester { action } => handle_attester(action).await,
         Command::Tee { action } => handle_tee(action),
         Command::FsEpoch { action } => handle_fs_epoch(action).await,
@@ -2103,7 +2124,7 @@ async fn handle_attester(action: AttesterAction) {
 
 // ── Consent handlers ────────────────────────────────────────────────────────
 
-async fn handle_consent(addr: SocketAddr, token: &Option<String>, action: ConsentAction) {
+async fn handle_consent(addr: SocketAddr, token: Option<&str>, action: ConsentAction) {
     let client: ConsentServiceClient = ConsentServiceClientBuilder::new("bank-data-provider-cli")
         .address(volo::net::Address::from(addr))
         .build();
@@ -2296,7 +2317,7 @@ async fn handle_consent(addr: SocketAddr, token: &Option<String>, action: Consen
 
 // ── Account handlers ───────────────────────────────────────────────────────
 
-async fn handle_account(addr: SocketAddr, token: &Option<String>, action: AccountAction) {
+async fn handle_account(addr: SocketAddr, token: Option<&str>, action: AccountAction) {
     let client: AccountServiceClient = AccountServiceClientBuilder::new("bank-data-provider-cli")
         .address(volo::net::Address::from(addr))
         .build();
@@ -2425,7 +2446,7 @@ async fn fetch_reference_chain(
 }
 
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-async fn handle_transaction(addr: SocketAddr, token: &Option<String>, action: TransactionAction) {
+async fn handle_transaction(addr: SocketAddr, token: Option<&str>, action: TransactionAction) {
     let client: TransactionServiceClient =
         TransactionServiceClientBuilder::new("bank-data-provider-cli")
             .address(volo::net::Address::from(addr))
