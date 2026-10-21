@@ -514,10 +514,12 @@ Attestation reports and enclave signatures do not contain PII or PFI:
   unreadable and users re-consent. The key rotates by epoch with the
   records re-wrapped in place, and a retired epoch's records are
   unreadable on every instance (RFC-0014).
-- Consents that can no longer produce data (revoked, expired, errored, or
-  never authorized) are deleted after a retention horizon, and deleting a
-  consent erases its snapshots, tree states, sync head and held Plaid
-  changes with it (RFC-0014, RFC-0020), so credential-bearing records do not outlive their use.
+- When `consent.retention` is enabled (it is off by default), consents
+  that can no longer produce data (revoked, expired, errored, or never
+  authorized) are deleted after a retention horizon. Deleting a consent
+  erases its snapshots, tree states, sync head and held Plaid changes
+  with it (RFC-0014, RFC-0020), so credential-bearing records do not
+  outlive their use.
 - No credential caching layer exists beyond the consent store.
 
 ### 5.5 State continuity and envelope records (RFC-0012, RFC-0014)

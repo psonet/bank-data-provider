@@ -102,9 +102,10 @@ development KZG SRS. A production override sets `tee.sealing_key` (or
 `commitment.srs` pinned to the Ethereum KZG ceremony file; every
 store value is sealed by default (`tee.store_envelope`: the deployment key
 for consents, a daily key kept 60 days for snapshots and tree states),
-consents that can no longer produce data are deleted by the
-retention janitor (`consent.retention`), and the instance heartbeat and
-per-account sync lease run with their defaults. Every key
+and the instance heartbeat and per-account sync lease run with their
+defaults. The retention janitor (`consent.retention`) is off by default;
+an override that wants consents which can no longer produce data deleted
+sets `consent.retention.enabled = true`. Every key
 is documented in the [TEE Operations Guide](tee-operations.md) and its
 appendix.
 

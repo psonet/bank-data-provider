@@ -209,8 +209,8 @@ Every record is versioned and the `KvStore` trait offers
 `put_if_version` (RFC-0012), which the sync head, the heartbeat and the
 epoch ledger use to serialize writers across instances. Deleting a consent
 erases its snapshots, tree states and sync head (`KvConsentEraser`), and a
-retention janitor deletes consents that can no longer produce data
-(RFC-0014). Backends are swappable at startup:
+retention janitor, off by default (`consent.retention.enabled`), deletes
+consents that can no longer produce data (RFC-0014). Backends are swappable at startup:
 `InMemoryBackend` for development and tests, `SqlKvStore`
 (Postgres-backed, with per-namespace TTL) for production.
 
