@@ -28,6 +28,8 @@ use crate::net::pso::sra::provider::common::v1::{
     OperationNotSupportedError, PendingConsentExists, ReauthorizationRequired,
     WorldwideDayNotAfterCursorError,
 };
+use bdp_core::account::is_well_formed_account_id;
+use bdp_core::consent::is_well_formed_consent_id;
 use bdp_core::integration::error::DomainError;
 use pilota::pb::descriptor::DescriptorProto;
 use pilota::pb::encoding::{self, DecodeContext, WireType};
@@ -379,6 +381,37 @@ pub fn invalid_request(message: impl Into<String>) -> Status {
     build_status_typed(&message, &detail)
 }
 
+/// `INVALID_ARGUMENT` unless `consent_id` is a consent id as this service
+/// issues them; store keys are built from it.
+#[expect(
+    clippy::result_large_err,
+    reason = "volo_grpc::Status is the transport's own error type and the handler returns it as is"
+)]
+pub fn require_consent_id(consent_id: &str) -> Result<(), Status> {
+    if consent_id.is_empty() {
+        return Err(invalid_request("consent_id is required"));
+    }
+    if !is_well_formed_consent_id(consent_id) {
+        return Err(invalid_request("consent_id is not a valid UUID"));
+    }
+    Ok(())
+}
+
+/// `INVALID_ARGUMENT` unless `account_id` can be part of a store key.
+#[expect(
+    clippy::result_large_err,
+    reason = "volo_grpc::Status is the transport's own error type and the handler returns it as is"
+)]
+pub fn require_account_id(account_id: &str) -> Result<(), Status> {
+    if account_id.is_empty() {
+        return Err(invalid_request("account_id is required"));
+    }
+    if !is_well_formed_account_id(account_id) {
+        return Err(invalid_request("account_id is not a valid account id"));
+    }
+    Ok(())
+}
+
 /// Returns `INTERNAL` — no typed detail.
 pub fn internal_error(message: impl Into<String>) -> Status {
     Status::new(Code::Internal, message)
@@ -604,6 +637,40 @@ mod tests {
         };
         let status = domain_error_to_status(err);
         assert_eq!(status.code(), Code::Internal);
+    }
+
+    // ── request id validation tests ─────────────────────────────────────
+
+    #[test]
+    fn test_require_consent_id_accepts_only_a_uuid() {
+        require_consent_id("0f8fad5b-d9cb-469f-a165-70867728950e").expect("a UUID");
+        for (consent_id, message) in [
+            ("", "consent_id is required"),
+            (
+                "0f8fad5b-d9cb-469f-a165-70867728950e:acc_1",
+                "consent_id is not a valid UUID",
+            ),
+            ("c-1", "consent_id is not a valid UUID"),
+        ] {
+            let status = require_consent_id(consent_id).expect_err(consent_id);
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+        }
+    }
+
+    #[test]
+    fn test_require_account_id_refuses_empty_whitespace_and_control_characters() {
+        require_account_id("acc_oiin624kqjrg2mp2ea000").expect("a provider account id");
+        require_account_id("acc:1").expect("an id with the store key delimiter");
+        for (account_id, message) in [
+            ("", "account_id is required"),
+            ("acc 1", "account_id is not a valid account id"),
+            ("acc\n1", "account_id is not a valid account id"),
+        ] {
+            let status = require_account_id(account_id).expect_err(account_id);
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+        }
     }
 
     // ── domain_status_to_proto mapping tests ────────────────────────────

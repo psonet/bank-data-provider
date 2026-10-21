@@ -9,6 +9,7 @@ use bdp_integration::error::DomainError;
 use bdp_kv_store::KvStore;
 use bdp_sync_commitment::SyncCommitmentStore;
 
+use crate::account_key::account_key_part;
 use crate::{deserialize, kv_to_domain, serialize};
 
 /// [`SyncCommitmentStore`] implementation backed by a [`KvStore`] namespace.
@@ -40,7 +41,7 @@ impl<S: KvStore, State> CommitmentStoreKv<S, State> {
     }
 
     fn key(consent_id: &str, account_id: &str, cursor: &str) -> Vec<u8> {
-        format!("{}:{}:{}", consent_id, account_id, cursor).into_bytes()
+        format!("{}:{}:{}", consent_id, account_key_part(account_id), cursor).into_bytes()
     }
 }
 

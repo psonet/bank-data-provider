@@ -9,6 +9,7 @@ use bdp_integration::error::DomainError;
 use bdp_kv_store::{CasOutcome, KvStore, Versioned};
 use bdp_sync_commitment::{HeadHandle, Lease, SyncHead, SyncHeadStore};
 
+use crate::account_key::account_key_part;
 use crate::{kv_to_domain, versioned};
 
 /// Format tag of a stored `SyncHead` (AR-5).
@@ -44,7 +45,7 @@ impl<S: KvStore> SyncHeadStoreKv<S> {
     }
 
     fn key(consent_id: &str, account_id: &str) -> Vec<u8> {
-        format!("{consent_id}:{account_id}").into_bytes()
+        format!("{consent_id}:{}", account_key_part(account_id)).into_bytes()
     }
 
     /// The record and its version, or the genesis head when absent.
@@ -248,6 +249,13 @@ mod tests {
             updated_at: 1_000 + sequence as i64,
             lease: None,
         }
+    }
+
+    #[test]
+    fn test_key_is_unchanged_for_an_account_without_the_delimiter() {
+        type Store = SyncHeadStoreKv<bdp_kv_store_inmemory::InMemoryNamespace>;
+        assert_eq!(Store::key("c", "a1"), b"c:a1");
+        assert_eq!(Store::key("c", "a:1"), b"c::613a31");
     }
 
     #[tokio::test]

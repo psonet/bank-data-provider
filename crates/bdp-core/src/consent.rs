@@ -746,17 +746,21 @@ where
             // `sync_heads` has no TTL — so erase what a consent of that id
             // left behind before reporting it missing. Erasure is
             // idempotent, so this is a no-op for the first two cases.
+            // Erasure goes by key prefix: an id like `{consent}:{account}`
+            // would erase another consent's state, so only a consent id may.
             if let Some(eraser) = &self.eraser {
-                let erased = eraser.erase_consent(consent_id).await?;
-                if erased != ErasureReport::default() {
-                    info!(
-                        consent_id,
-                        snapshots = erased.snapshots,
-                        sync_states = erased.sync_states,
-                        sync_heads = erased.sync_heads,
-                        extra = erased.extra,
-                        "Erased the sync state of a consent with no record",
-                    );
+                if is_well_formed_consent_id(consent_id) {
+                    let erased = eraser.erase_consent(consent_id).await?;
+                    if erased != ErasureReport::default() {
+                        info!(
+                            consent_id,
+                            snapshots = erased.snapshots,
+                            sync_states = erased.sync_states,
+                            sync_heads = erased.sync_heads,
+                            extra = erased.extra,
+                            "Erased the sync state of a consent with no record",
+                        );
+                    }
                 }
             }
             return Err(DomainError::ConsentNotFound {
@@ -3219,19 +3223,36 @@ mod tests {
             );
         }
 
+        const GONE_ID: &str = "6f1d6d43-3b5c-4f0e-9a51-2a4e3c1b7d90";
+
+        #[tokio::test]
+        async fn test_delete_consent_erases_nothing_for_an_id_that_is_not_a_consent_id() {
+            let (service, _store, eraser) = service_with(vec![]).await;
+            let crafted = format!("{GONE_ID}:acc_1");
+
+            let err = ConsentOperations::delete_consent(service.as_ref(), &crafted)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(err, DomainError::ConsentNotFound { .. }),
+                "{err:?}"
+            );
+            assert!(
+                eraser.seen().is_empty(),
+                "a prefix of another consent's keys must not be erased"
+            );
+        }
+
         #[tokio::test]
         async fn test_delete_consent_erases_the_leftovers_of_a_record_that_reads_as_absent() {
-            let (service, store, eraser) = service_with(vec![record(
-                "c-gone",
-                revoked(1),
-                chrono::Duration::days(1),
-            )])
-            .await;
+            let (service, store, eraser) =
+                service_with(vec![record(GONE_ID, revoked(1), chrono::Duration::days(1))]).await;
             // Deleted by another instance between two calls: the record
             // reads as absent while its sync heads, which have no TTL, remain.
-            store.hide("c-gone").await;
+            store.hide(GONE_ID).await;
 
-            let err = ConsentOperations::delete_consent(service.as_ref(), "c-gone")
+            let err = ConsentOperations::delete_consent(service.as_ref(), GONE_ID)
                 .await
                 .unwrap_err();
 
@@ -3241,7 +3262,7 @@ mod tests {
             );
             assert_eq!(
                 eraser.seen(),
-                ["c-gone"],
+                [GONE_ID],
                 "the leftovers go even though the record is unreadable"
             );
         }
@@ -3271,13 +3292,13 @@ mod tests {
         #[tokio::test]
         async fn test_retention_sweep_tolerates_a_consent_that_is_already_gone() {
             let (service, store, eraser) = service_with(vec![record(
-                "old-revoked",
+                GONE_ID,
                 revoked(40),
                 chrono::Duration::days(40),
             )])
             .await;
             // Listed by the scan, absent by the time the delete reads it.
-            store.hide("old-revoked").await;
+            store.hide(GONE_ID).await;
 
             let sweep = service
                 .sweep_retention(&RetentionPolicy::default(), Utc::now())
@@ -3289,11 +3310,7 @@ mod tests {
                 sweep.deleted.is_empty() && sweep.failed.is_empty(),
                 "a consent already gone is not a failure: {sweep:?}"
             );
-            assert_eq!(
-                eraser.seen(),
-                ["old-revoked"],
-                "its leftovers are erased even so"
-            );
+            assert_eq!(eraser.seen(), [GONE_ID], "its leftovers are erased even so");
         }
 
         #[tokio::test]

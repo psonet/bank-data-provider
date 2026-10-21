@@ -11,11 +11,12 @@
 //! [`KvConsentEraser::erase_consent`] for what a sync that starts in between
 //! sees.
 
-use bdp_core::consent::{ConsentStateEraser, ErasureReport};
+use bdp_core::consent::{is_well_formed_consent_id, ConsentStateEraser, ErasureReport};
 use bdp_integration::error::DomainError;
 use bdp_kv_store::KvStore;
 use bdp_sync_commitment::SyncHead;
 
+use crate::account_key::account_id_of_key_part;
 use crate::{deserialize, kv_to_domain};
 
 fn unix_now() -> i64 {
@@ -86,7 +87,8 @@ impl<S: KvStore> KvConsentEraser<S> {
                 Err(_) => continue,
             };
             if let Some(lease) = head.lease.filter(|l| l.expires_at > now) {
-                let account_id = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
+                let account_id =
+                    account_id_of_key_part(&String::from_utf8_lossy(&key[prefix.len()..]));
                 return Err(DomainError::SyncInProgress {
                     consent_id: consent_id.to_string(),
                     account_id,
@@ -118,7 +120,9 @@ impl<S: KvStore + 'static> ConsentStateEraser for KvConsentEraser<S> {
     /// Idempotent: a consent with nothing left (already erased, or one that
     /// never synced) reports zeroes. Refuses with
     /// [`DomainError::SyncInProgress`] while a sync holds one of the
-    /// consent's account leases (RFC-0012).
+    /// consent's account leases (RFC-0012), and with
+    /// [`DomainError::InvalidRequest`] for an id that is not a consent id,
+    /// whose prefix could cover another consent's keys.
     ///
     /// # Best-effort against a concurrent sync
     ///
@@ -140,6 +144,11 @@ impl<S: KvStore + 'static> ConsentStateEraser for KvConsentEraser<S> {
         Box<dyn std::future::Future<Output = Result<ErasureReport, DomainError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            if !is_well_formed_consent_id(consent_id) {
+                return Err(DomainError::InvalidRequest {
+                    message: "consent_id is not a valid UUID".into(),
+                });
+            }
             let prefix = format!("{consent_id}:").into_bytes();
             self.check_no_live_lease(consent_id, &prefix).await?;
             // Extra namespaces first: they may hold transaction data, so a
@@ -164,6 +173,9 @@ mod tests {
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::InMemoryBackend;
 
+    const C1: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    const C2: &str = "6f1d6d43-3b5c-4f0e-9a51-2a4e3c1b7d90";
+
     #[tokio::test]
     async fn test_erase_removes_only_the_consents_keys() {
         let b = InMemoryBackend::open(&[
@@ -177,22 +189,23 @@ mod tests {
             (
                 "snapshots",
                 vec![
-                    "c1:a1:cur1",
-                    "c1:a2:cur1",
-                    "c1:a1:cur2",
-                    "c10:a1:cur1",
-                    "c2:a1:cur1",
+                    "C1:a1:cur1",
+                    "C1:a2:cur1",
+                    "C1:a1:cur2",
+                    "C1a1:cur1",
+                    "C2:a1:cur1",
                 ],
             ),
-            ("sync_state", vec!["c1:a1:cur1", "c1:a2:cur1", "c2:a1:cur1"]),
-            ("sync_heads", vec!["c1:a1", "c1:a2", "c2:a1"]),
+            ("sync_state", vec!["C1:a1:cur1", "C1:a2:cur1", "C2:a1:cur1"]),
+            ("sync_heads", vec!["C1:a1", "C1:a2", "C2:a1"]),
             (
                 "provider_a",
-                vec!["c1:a1:cur1", "c1:a2:cur2", "c10:a1:cur1"],
+                vec!["C1:a1:cur1", "C1:a2:cur2", "C10:a1:cur1"],
             ),
-            ("provider_b", vec!["c1:a1"]),
+            ("provider_b", vec!["C1:a1"]),
         ] {
             for k in keys {
+                let k = k.replace("C1", C1).replace("C2", C2);
                 b.namespace(ns).put(k.as_bytes(), b"x").await.unwrap();
             }
         }
@@ -202,7 +215,7 @@ mod tests {
             b.namespace("sync_heads"),
             vec![b.namespace("provider_a"), b.namespace("provider_b")],
         );
-        let report = eraser.erase_consent("c1").await.unwrap();
+        let report = eraser.erase_consent(C1).await.unwrap();
         assert_eq!(
             report,
             ErasureReport {
@@ -212,7 +225,7 @@ mod tests {
                 extra: 3,
             }
         );
-        // `c10` shares the characters but not the prefix `c1:`; `c2` untouched.
+        // A key that shares the id but not the `:` after it stays, as does C2.
         let left: Vec<String> = b
             .namespace("snapshots")
             .list_all()
@@ -222,9 +235,7 @@ mod tests {
             .map(|(k, _)| String::from_utf8(k).unwrap())
             .collect();
         assert_eq!(left.len(), 2);
-        assert!(
-            left.contains(&"c10:a1:cur1".to_string()) && left.contains(&"c2:a1:cur1".to_string())
-        );
+        assert!(left.contains(&format!("{C1}a1:cur1")) && left.contains(&format!("{C2}:a1:cur1")));
         assert_eq!(b.namespace("sync_heads").list_all().await.unwrap().len(), 1);
         let kept: Vec<Vec<u8>> = b
             .namespace("provider_a")
@@ -234,7 +245,7 @@ mod tests {
             .into_iter()
             .map(|(k, _)| k)
             .collect();
-        assert_eq!(kept, vec![b"c10:a1:cur1".to_vec()]);
+        assert_eq!(kept, vec![format!("{C1}0:a1:cur1").into_bytes()]);
         assert!(b
             .namespace("provider_b")
             .list_all()
@@ -243,8 +254,42 @@ mod tests {
             .is_empty());
         // Erasing again is a no-op.
         assert_eq!(
-            eraser.erase_consent("c1").await.unwrap(),
+            eraser.erase_consent(C1).await.unwrap(),
             ErasureReport::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_live_lease_names_an_account_whose_id_has_the_delimiter() {
+        use bdp_sync_commitment::Lease;
+        let b = InMemoryBackend::open(&[
+            NamespaceConfig::new("snapshots"),
+            NamespaceConfig::new("sync_state"),
+            NamespaceConfig::new("sync_heads"),
+        ]);
+        let mut leased = SyncHead::genesis();
+        leased.lease = Some(Lease {
+            holder: [7; 16],
+            expires_at: unix_now() + 60,
+        });
+        b.namespace("sync_heads")
+            .put(
+                format!("{C1}::6163633a31").as_bytes(),
+                &crate::serialize(&leased).expect("head"),
+            )
+            .await
+            .expect("put");
+        let eraser = KvConsentEraser::new(
+            b.namespace("snapshots"),
+            b.namespace("sync_state"),
+            b.namespace("sync_heads"),
+            Vec::new(),
+        );
+
+        let err = eraser.erase_consent(C1).await.expect_err("leased");
+        assert!(
+            matches!(&err, DomainError::SyncInProgress { account_id, .. } if account_id == "acc:1"),
+            "{err:?}"
         );
     }
 
@@ -264,7 +309,10 @@ mod tests {
             expires_at: now + 60,
         });
         heads
-            .put(b"c1:a1", &crate::serialize(&leased).unwrap())
+            .put(
+                format!("{C1}:a1").as_bytes(),
+                &crate::serialize(&leased).unwrap(),
+            )
             .await
             .unwrap();
         let mut expired = SyncHead::genesis();
@@ -273,7 +321,10 @@ mod tests {
             expires_at: now - 60,
         });
         heads
-            .put(b"c2:a1", &crate::serialize(&expired).unwrap())
+            .put(
+                format!("{C2}:a1").as_bytes(),
+                &crate::serialize(&expired).unwrap(),
+            )
             .await
             .unwrap();
         let eraser = KvConsentEraser::new(
@@ -283,18 +334,62 @@ mod tests {
             Vec::new(),
         );
 
-        let err = eraser.erase_consent("c1").await.unwrap_err();
+        let err = eraser.erase_consent(C1).await.unwrap_err();
         assert!(
             matches!(&err, DomainError::SyncInProgress { account_id, .. } if account_id == "a1"),
             "{err:?}"
         );
         assert!(
-            heads.get(b"c1:a1").await.unwrap().is_some(),
+            heads
+                .get(format!("{C1}:a1").as_bytes())
+                .await
+                .unwrap()
+                .is_some(),
             "nothing erased"
         );
 
-        let report = eraser.erase_consent("c2").await.unwrap();
+        let report = eraser.erase_consent(C2).await.unwrap();
         assert_eq!(report.sync_heads, 1);
-        assert!(heads.get(b"c2:a1").await.unwrap().is_none());
+        assert!(heads
+            .get(format!("{C2}:a1").as_bytes())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// `{consent}:{account}` is a prefix of that account's snapshots and tree
+    /// states: an id of any other shape erases nothing.
+    #[tokio::test]
+    async fn test_erase_refuses_an_id_that_is_not_a_consent_id() {
+        let b = InMemoryBackend::open(&[
+            NamespaceConfig::new("snapshots"),
+            NamespaceConfig::new("sync_state"),
+            NamespaceConfig::new("sync_heads"),
+        ]);
+        let key = format!("{C1}:a1:cur1");
+        b.namespace("snapshots")
+            .put(key.as_bytes(), b"x")
+            .await
+            .unwrap();
+        let eraser = KvConsentEraser::new(
+            b.namespace("snapshots"),
+            b.namespace("sync_state"),
+            b.namespace("sync_heads"),
+            Vec::new(),
+        );
+
+        for id in [format!("{C1}:a1"), String::new(), C1.to_uppercase()] {
+            let err = eraser.erase_consent(&id).await.unwrap_err();
+            assert!(
+                matches!(&err, DomainError::InvalidRequest { message } if message == "consent_id is not a valid UUID"),
+                "{id:?}: {err:?}"
+            );
+        }
+        assert!(b
+            .namespace("snapshots")
+            .get(key.as_bytes())
+            .await
+            .unwrap()
+            .is_some());
     }
 }

@@ -437,17 +437,13 @@ where
 
         let consent_id: &str = req.consent_id.as_ref();
         let account_id: &str = req.account_id.as_ref();
-        info!(consent_id, account_id, "gRPC ListTransactions");
-
         if self.quarantine.is_quarantined() {
             return Err(quarantined());
         }
 
-        if consent_id.is_empty() || account_id.is_empty() {
-            return Err(error::invalid_request(
-                "consent_id and account_id are required",
-            ));
-        }
+        error::require_consent_id(consent_id)?;
+        error::require_account_id(account_id)?;
+        info!(consent_id, account_id, "gRPC ListTransactions");
 
         if req.end_timestamp.is_none() {
             return Err(error::invalid_request("end_timestamp is required"));
@@ -852,7 +848,6 @@ where
 
         let consent_id: &str = req.consent_id.as_ref();
         let account_id: &str = req.account_id.as_ref();
-        info!(consent_id, account_id, "gRPC ListRawTransactions");
 
         // The read touches no state the quarantine protects, but a
         // quarantined instance reports this service NOT_SERVING, and serving
@@ -861,11 +856,9 @@ where
             return Err(quarantined());
         }
 
-        if consent_id.is_empty() || account_id.is_empty() {
-            return Err(error::invalid_request(
-                "consent_id and account_id are required",
-            ));
-        }
+        error::require_consent_id(consent_id)?;
+        error::require_account_id(account_id)?;
+        info!(consent_id, account_id, "gRPC ListRawTransactions");
 
         let start_timestamp = required_timestamp("start_timestamp", req.start_timestamp)?;
         let end_timestamp = required_timestamp("end_timestamp", req.end_timestamp)?;

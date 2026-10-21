@@ -132,8 +132,13 @@ where
                     .await
                     .map_err(|e| kv_to_domain(&e))?
                 {
-                    let record = deserialize_consent(&bytes)?;
-                    if record.status() == ConsentRecordStatus::AwaitingAuthorization {
+                    let record: ConsentRecord<D> = deserialize_consent(&bytes)?;
+                    // The key joins two free-form ids with `:`, so another pair can share it.
+                    if record.installation_id != installation_id
+                        || record.institution_id != institution_id
+                    {
+                        Ok(None)
+                    } else if record.status() == ConsentRecordStatus::AwaitingAuthorization {
                         Ok(Some(record))
                     } else {
                         // Stale index entry — clean up.
@@ -463,6 +468,27 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_find_pending_does_not_return_a_record_whose_key_collides() {
+        let store = make_store();
+        store
+            .save(make_record("c-1", "app:bank", "x"))
+            .await
+            .unwrap();
+
+        let found: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_institution("app", "bank:x")
+            .await
+            .unwrap();
+        assert!(found.is_none());
+
+        let own: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_institution("app:bank", "x")
+            .await
+            .unwrap();
+        assert_eq!(own.map(|r| r.consent_id).as_deref(), Some("c-1"));
     }
 
     #[tokio::test]

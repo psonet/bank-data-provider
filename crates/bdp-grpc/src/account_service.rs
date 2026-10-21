@@ -39,11 +39,7 @@ where
         let consent_id = req.into_inner().consent_id;
         info!(consent_id = %consent_id, "gRPC ListAccounts");
 
-        if consent_id.is_empty() {
-            return Err(error::domain_error_to_status(DomainError::InvalidRequest {
-                message: "consent_id is required".into(),
-            }));
-        }
+        error::require_consent_id(&consent_id)?;
 
         let accounts = self
             .account_service
@@ -70,5 +66,38 @@ where
             accounts: proto_accounts,
             _unknown_fields: Default::default(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::pso::sra::provider::account::v1::AccountService;
+    use bdp_core::account::Account;
+    use std::future::Future;
+    use volo_grpc::Code;
+
+    mockall::mock! {
+        AccountOps {}
+
+        impl AccountOperations for AccountOps {
+            fn list_accounts(
+                &self,
+                consent_id: &str,
+            ) -> impl Future<Output = Result<Vec<Account>, DomainError>> + Send;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_accounts_rejects_a_consent_id_that_is_not_a_uuid() {
+        let api = AccountServiceGrpcApi::new(Arc::new(MockAccountOps::new()));
+        let req = ListAccountsRequest {
+            consent_id: "0f8fad5b-d9cb-469f-a165-70867728950e:acc_1".into(),
+            ..Default::default()
+        };
+
+        let status = api.list_accounts(Request::new(req)).await.unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(status.message(), "consent_id is not a valid UUID");
     }
 }

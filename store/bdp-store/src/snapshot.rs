@@ -5,6 +5,7 @@ use bdp_integration::transaction::Snapshot;
 use bdp_kv_store::KvStore;
 use bdp_sync_adapter::SnapshotStore;
 
+use crate::account_key::account_key_part;
 use crate::{deserialize, kv_to_domain, serialize};
 
 /// [`SnapshotStore`] implementation backed by a [`KvStore`] namespace.
@@ -22,7 +23,7 @@ impl<S: KvStore> SnapshotStoreKv<S> {
     }
 
     fn key(consent_id: &str, account_id: &str, cursor: &str) -> Vec<u8> {
-        format!("{}:{}:{}", consent_id, account_id, cursor).into_bytes()
+        format!("{}:{}:{}", consent_id, account_key_part(account_id), cursor).into_bytes()
     }
 }
 
@@ -213,6 +214,31 @@ mod tests {
 
         assert!(loaded_a.contains_key("tx-1"));
         assert!(loaded_b.contains_key("tx-2"));
+    }
+
+    #[test]
+    fn test_key_is_unchanged_for_an_account_without_the_delimiter() {
+        type Store = SnapshotStoreKv<bdp_kv_store_inmemory::InMemoryNamespace>;
+        assert_eq!(Store::key("c", "a1", "cur"), b"c:a1:cur");
+        assert_eq!(Store::key("c", "a:1", "cur"), b"c::613a31:cur");
+    }
+
+    #[tokio::test]
+    async fn test_account_with_a_delimiter_is_not_another_accounts_cursor() {
+        let store = make_store();
+        let snap = make_snapshot(&[make_tx("tx-1", "Coffee", 5)]);
+        SnapshotStore::store(&store, "consent-1", "a:b", "c", &snap)
+            .await
+            .expect("store");
+
+        let other = SnapshotStore::load(&store, "consent-1", "a", "b:c")
+            .await
+            .expect("load");
+        assert!(other.is_none());
+        let own = SnapshotStore::load(&store, "consent-1", "a:b", "c")
+            .await
+            .expect("load");
+        assert!(own.is_some_and(|s| s.contains_key("tx-1")));
     }
 
     #[tokio::test]

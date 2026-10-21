@@ -9,6 +9,7 @@
 //! - [`CommitmentStoreKv`] — implements [`SyncCommitmentStore`](bdp_sync_commitment::SyncCommitmentStore)
 //! - [`ConsentStoreKv`] — implements [`ConsentStore`](bdp_core::consent::ConsentStore)
 
+mod account_key;
 pub mod commitment;
 pub mod config;
 pub mod consent;
