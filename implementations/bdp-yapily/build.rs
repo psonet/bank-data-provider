@@ -28,6 +28,7 @@ fn main() {
     unify_error_responses(&mut spec);
     make_request_bodies_required(&mut spec);
     inline_ref_params(&mut spec);
+    open_enums(&mut spec);
 
     let spec: openapiv3::OpenAPI = serde_json::from_value(spec).unwrap();
 
@@ -286,6 +287,30 @@ fn inline_ref_params(spec: &mut serde_json::Value) {
                         param.insert("schema".to_string(), resolved.clone());
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Enums the client branches on, by variant or (identification types) by their
+/// `Debug` names; every other one is generated as a plain string.
+const CLOSED_ENUMS: [&str; 4] = [
+    "AuthorisationStatus",
+    "TransactionStatusEnum",
+    "SortEnum",
+    "AccountIdentificationType",
+];
+
+/// Yapily adds enum values without notice, and a strict enum fails the whole
+/// response on one it does not know; only the enums code branches on stay strict.
+fn open_enums(spec: &mut serde_json::Value) {
+    let Some(serde_json::Value::Object(schemas)) = spec.pointer_mut("/components/schemas") else {
+        return;
+    };
+    for (name, schema) in schemas.iter_mut() {
+        if let serde_json::Value::Object(schema) = schema {
+            if !CLOSED_ENUMS.contains(&name.as_str()) {
+                schema.remove("enum");
             }
         }
     }

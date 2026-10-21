@@ -73,6 +73,119 @@ fn yapily_error_source(e: &api_client::Error<types::ApiResponseError>) -> Option
     }
 }
 
+/// The identifiers of a Yapily error body that are safe to repeat: its `code`
+/// and the `tracingId` Yapily support asks for.
+trait ErrorIds {
+    fn ids(&self) -> (Option<i32>, Option<&str>);
+}
+
+impl ErrorIds for types::ApiResponseError {
+    fn ids(&self) -> (Option<i32>, Option<&str>) {
+        self.error
+            .as_ref()
+            .map_or((None, None), |e| (e.code, e.tracing_id.as_deref()))
+    }
+}
+
+impl ErrorIds for types::ApiErrorResponse {
+    fn ids(&self) -> (Option<i32>, Option<&str>) {
+        self.error.as_ref().map_or((None, None), |e| {
+            (Some(e.code), Some(e.tracing_id.as_str()))
+        })
+    }
+}
+
+impl ErrorIds for types::ApiErrorResponseV2 {
+    fn ids(&self) -> (Option<i32>, Option<&str>) {
+        self.error.as_ref().map_or((None, None), |e| {
+            (Some(e.code), Some(e.tracing_id.as_str()))
+        })
+    }
+}
+
+/// A generated-client error as its class, HTTP status and Yapily's `code` and
+/// `tracingId`; the body, headers and message text never reach logs or callers.
+fn describe_api_error<E: ErrorIds>(operation: &str, e: &api_client::Error<E>) -> String {
+    use api_client::Error;
+    let class = match e {
+        Error::InvalidRequest(_) => "invalid request",
+        Error::CommunicationError(_) => "communication error",
+        Error::InvalidUpgrade(_) => "invalid upgrade response",
+        Error::ErrorResponse(_) => "error response",
+        Error::ResponseBodyError(_) => "unreadable response body",
+        Error::InvalidResponsePayload(..) => "response payload does not match the API schema",
+        Error::UnexpectedResponse(_) => "unexpected response",
+        Error::Custom(_) => "client error",
+    };
+    let status = e.status().map(|s| s.as_u16());
+    let (code, tracing_id) = match e {
+        Error::ErrorResponse(rv) => rv.ids(),
+        _ => (None, None),
+    };
+    match e {
+        // serde's Display quotes the offending value; its position does not.
+        Error::InvalidResponsePayload(_, serde_error) => tracing::debug!(
+            operation,
+            class,
+            line = serde_error.line(),
+            column = serde_error.column(),
+            category = ?serde_error.classify(),
+            "Yapily client error"
+        ),
+        Error::CommunicationError(err)
+        | Error::InvalidUpgrade(err)
+        | Error::ResponseBodyError(err) => {
+            tracing::debug!(
+                operation,
+                class,
+                status,
+                timeout = err.is_timeout(),
+                connect = err.is_connect(),
+                "Yapily client error"
+            );
+        }
+        _ => tracing::debug!(
+            operation,
+            class,
+            status,
+            code,
+            tracing_id,
+            "Yapily client error"
+        ),
+    }
+
+    let mut description = class.to_string();
+    let details: Vec<String> = [
+        status.map(|s| format!("HTTP {s}")),
+        code.map(|c| format!("code {c}")),
+        tracing_id.map(|t| format!("tracingId {t}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !details.is_empty() {
+        description.push_str(&format!(" ({})", details.join(", ")));
+    }
+    description
+}
+
+/// Whether a 400 from the extension endpoint says the consent's type cannot be
+/// extended (EU PSD2 consents), read from the issues of Yapily's error body.
+fn consent_type_invalid(e: &api_client::Error<types::ApiErrorResponse>) -> bool {
+    let api_client::Error::ErrorResponse(rv) = e else {
+        return false;
+    };
+    rv.error
+        .iter()
+        .flat_map(|details| &details.issues)
+        .any(|issue| {
+            [issue.message.as_deref(), Some(issue.type_.as_str())]
+                .into_iter()
+                .flatten()
+                .any(|text| text.to_lowercase().contains("consent type"))
+        })
+}
+
 // ── Consent-related types ────────────────────────────────────────────────────
 
 /// Result of creating or retrieving a Yapily user via POST /users.
@@ -384,13 +497,17 @@ impl YapilyClient {
                 {
                     return YapilyError::UnsupportedAccount {
                         message: format!(
-                            "Yapily cannot serve transactions for account {}: {e}",
-                            account_id.as_ref()
+                            "Yapily cannot serve transactions for account {}: {}",
+                            account_id.as_ref(),
+                            describe_api_error("list transactions", &e)
                         ),
                     };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily list transactions error: {e}"),
+                    message: format!(
+                        "Yapily list transactions error: {}",
+                        describe_api_error("list transactions", &e)
+                    ),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -433,7 +550,10 @@ impl YapilyClient {
                 };
             }
             YapilyError::Api {
-                message: format!("Yapily create user error: {e}"),
+                message: format!(
+                    "Yapily create user error: {}",
+                    describe_api_error("create user", &e)
+                ),
                 http_status: e.status().map(|s| s.as_u16()),
             }
         })?;
@@ -494,7 +614,10 @@ impl YapilyClient {
                     };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily account auth request error: {e}"),
+                    message: format!(
+                        "Yapily account auth request error: {}",
+                        describe_api_error("account auth request", &e)
+                    ),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -566,7 +689,10 @@ impl YapilyClient {
                     };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily hosted consent request error: {e}"),
+                    message: format!(
+                        "Yapily hosted consent request error: {}",
+                        describe_api_error("hosted consent request", &e)
+                    ),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -624,7 +750,10 @@ impl YapilyClient {
                     };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily get hosted consent request error: {e}"),
+                    message: format!(
+                        "Yapily get hosted consent request error: {}",
+                        describe_api_error("get hosted consent request", &e)
+                    ),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -663,7 +792,10 @@ impl YapilyClient {
                 };
             }
             YapilyError::Api {
-                message: format!("Yapily list institutions error: {e}"),
+                message: format!(
+                    "Yapily list institutions error: {}",
+                    describe_api_error("list institutions", &e)
+                ),
                 http_status: e.status().map(|s| s.as_u16()),
             }
         })?;
@@ -717,7 +849,10 @@ impl YapilyClient {
                     };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily list accounts error: {e}"),
+                    message: format!(
+                        "Yapily list accounts error: {}",
+                        describe_api_error("list accounts", &e)
+                    ),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -759,7 +894,10 @@ impl YapilyClient {
                     };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily get account error: {e}"),
+                    message: format!(
+                        "Yapily get account error: {}",
+                        describe_api_error("get account", &e)
+                    ),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -789,7 +927,10 @@ impl YapilyClient {
                     };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily delete consent error: {e}"),
+                    message: format!(
+                        "Yapily delete consent error: {}",
+                        describe_api_error("delete consent", &e)
+                    ),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -822,7 +963,10 @@ impl YapilyClient {
                     };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily get consent error: {e}"),
+                    message: format!(
+                        "Yapily get consent error: {}",
+                        describe_api_error("get consent", &e)
+                    ),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -879,25 +1023,22 @@ impl YapilyClient {
                         ),
                     };
                 }
-                if e.status() == Some(reqwest::StatusCode::BAD_REQUEST) {
-                    let error_text = format!("{e}");
-                    // Defense-in-depth heuristic: detect "Consent type" errors.
-                    // The primary guard is the orchestrator feature-flag check.
-                    if error_text.to_lowercase().contains("consent type") {
-                        tracing::warn!(
-                            yapily_consent_id,
-                            raw_error = %error_text,
-                            "Yapily rejected consent extension: consent type invalid"
-                        );
-                        return YapilyError::ConsentTypeInvalid {
-                            message: format!(
-                                "Consent {yapily_consent_id} is not eligible for extension (consent type invalid)"
-                            ),
-                        };
-                    }
+                // Defense in depth: the primary guard is the orchestrator's
+                // feature-flag check.
+                if e.status() == Some(reqwest::StatusCode::BAD_REQUEST) && consent_type_invalid(&e) {
+                    tracing::warn!(
+                        yapily_consent_id,
+                        error = %describe_api_error("extend consent", &e),
+                        "Yapily rejected consent extension: consent type invalid"
+                    );
+                    return YapilyError::ConsentTypeInvalid {
+                        message: format!(
+                            "Consent {yapily_consent_id} is not eligible for extension (consent type invalid)"
+                        ),
+                    };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily extend consent error: {e}"),
+                    message: format!("Yapily extend consent error: {}", describe_api_error("extend consent", &e)),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -933,7 +1074,10 @@ impl YapilyClient {
                     };
                 }
                 YapilyError::Api {
-                    message: format!("Yapily reauthorize request failed: {e}"),
+                    message: format!(
+                        "Yapily reauthorize request failed: {}",
+                        describe_api_error("reauthorize", &e)
+                    ),
                     http_status: e.status().map(|s| s.as_u16()),
                 }
             })?;
@@ -995,7 +1139,7 @@ fn map_account(api_account: &types::Account) -> YapilyAccount {
         nickname: api_account.nickname.clone(),
         description: api_account.description.clone(),
         identifications,
-        account_type: api_account.account_type,
+        account_type: api_account.account_type.clone(),
     }
 }
 
@@ -1127,5 +1271,171 @@ fn map_transaction(api_tx: &types::Transaction) -> Transaction {
         raw_transaction_mutability: api_tx.transaction_mutability.clone(),
 
         inner: api_tx.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const CONSENT_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    async fn serve(route: &str, body: serde_json::Value) -> (MockServer, YapilyClient) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let client = YapilyClient::new_without_auth(&server.uri());
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn an_unknown_consent_status_reports_no_response_content() {
+        let (_server, client) = serve(
+            &format!("/consents/{CONSENT_ID}"),
+            serde_json::json!({
+                "data": {
+                    "id": CONSENT_ID,
+                    "status": "AWAITING_SOMETHING_NEW",
+                    "consentToken": "consent-token-SECRET"
+                }
+            }),
+        )
+        .await;
+
+        let err = client
+            .get_consent_by_id(&CONSENT_ID.parse().unwrap())
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Yapily get consent error: response payload does not match the API schema"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_transaction_page_reports_no_response_content() {
+        let (_server, client) = serve(
+            "/accounts/acc-1/transactions",
+            serde_json::json!({
+                "data": [{
+                    "id": "tx-1",
+                    "amount": "not-a-number",
+                    "description": "SALARY ACME LTD"
+                }]
+            }),
+        )
+        .await;
+
+        let err = client
+            .list_transactions(
+                "consent-token-SECRET",
+                "acc-1",
+                &TransactionOptions::default(),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Yapily list transactions error: response payload does not match the API schema"
+        );
+    }
+
+    async fn extend_answering(body: serde_json::Value) -> YapilyError {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/consents/{CONSENT_ID}/extend")))
+            .respond_with(ResponseTemplate::new(400).set_body_json(body))
+            .mount(&server)
+            .await;
+        YapilyClient::new_without_auth(&server.uri())
+            .extend_consent(CONSENT_ID, Utc::now())
+            .await
+            .unwrap_err()
+    }
+
+    /// The tracing id is what Yapily support asks for; the raw exchange and
+    /// the message text stay out.
+    #[tokio::test]
+    async fn an_error_response_reports_its_code_and_tracing_id_only() {
+        let err = extend_answering(serde_json::json!({
+            "error": {
+                "code": 400,
+                "status": "BAD_REQUEST",
+                "tracingId": "t-1",
+                "issues": [{ "code": "SECRET", "type": "SECRET", "message": "Bad SECRET request" }]
+            }
+        }))
+        .await;
+
+        assert_eq!(
+            err.to_string(),
+            "Yapily extend consent error: error response (HTTP 400, code 400, tracingId t-1)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_consent_type_refusal_is_read_from_the_structured_error() {
+        let err = extend_answering(serde_json::json!({
+            "error": {
+                "code": 400,
+                "status": "BAD_REQUEST",
+                "tracingId": "t-1",
+                "issues": [{ "code": "SECRET", "type": "VALIDATION", "message": "Consent type invalid" }]
+            }
+        }))
+        .await;
+
+        assert!(
+            matches!(err, YapilyError::ConsentTypeInvalid { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("Consent {CONSENT_ID} is not eligible for extension (consent type invalid)")
+        );
+    }
+
+    /// Not the extension endpoint's error schema, so the whole body fails.
+    #[tokio::test]
+    async fn an_unparseable_error_body_reports_its_class_only() {
+        let err = extend_answering(serde_json::json!({
+            "error": { "message": "Consent type invalid", "code": 403, "tracingId": "t-1" },
+            "raw": "SECRET"
+        }))
+        .await;
+
+        assert_eq!(
+            err.to_string(),
+            "Yapily extend consent error: response payload does not match the API schema"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_consent_with_an_unlisted_feature_still_parses() {
+        let (_server, client) = serve(
+            &format!("/consents/{CONSENT_ID}"),
+            serde_json::json!({
+                "data": {
+                    "id": CONSENT_ID,
+                    "status": "AUTHORIZED",
+                    "featureScope": ["ACCOUNT_TRANSACTIONS", "SOME_FUTURE_FEATURE"]
+                }
+            }),
+        )
+        .await;
+
+        let consent = client
+            .get_consent_by_id(&CONSENT_ID.parse().unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(consent.status, Some(types::AuthorisationStatus::Authorized));
     }
 }
