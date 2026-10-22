@@ -734,6 +734,7 @@ mod tests {
             units: 1_234,
             atto: 0,
             worldwide_day: 20_260_910,
+            pool_epoch: 5,
         };
         let signature = signing_key
             .sign(&build_settlement_signing_message(&fields))
@@ -794,6 +795,12 @@ mod tests {
                 f_fold: &[0xF1; 32],
                 ..fields
             },
+            // And so is the pool it settles: a sibling attempt cannot be
+            // relabelled as another pool's seal to settle its records twice.
+            SettlementFields {
+                pool_epoch: 6,
+                ..fields
+            },
         ] {
             assert!(verify_settlement_signature(&variant, &signature, &public_key).is_err());
         }
@@ -812,6 +819,7 @@ mod tests {
             units: 1_234,
             atto: 0,
             worldwide_day: 20_260_910,
+            pool_epoch: 5,
         };
         assert_eq!(
             build_settlement_signing_message(&fields),
@@ -946,6 +954,7 @@ mod tests {
             units: input.units,
             atto: input.atto,
             worldwide_day: input.worldwide_day,
+            pool_epoch: input.pool_epoch,
         };
         let settle_sig: [u8; 64] = enclave
             .sign(&settlement_signing_message(&payload))
@@ -971,6 +980,7 @@ mod tests {
             units: 50,
             atto: 12,
             worldwide_day: input.worldwide_day,
+            pool_epoch: 7,
         };
         assert!(verify_settlement_signature(&fields, &settle_sig, &enclave.public_key()).is_ok());
         let other_committee = StandInCommittee::new(12, 3);
@@ -988,6 +998,12 @@ mod tests {
             SettlementFields { count: 3, ..fields },
             SettlementFields {
                 f_fold: &[0x00; 32],
+                ..fields
+            },
+            // Signed under the committee's epoch 3 for the records' pool 7:
+            // the signing epoch is not the pool.
+            SettlementFields {
+                pool_epoch: 3,
                 ..fields
             },
         ] {

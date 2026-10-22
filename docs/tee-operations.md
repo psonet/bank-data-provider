@@ -1769,14 +1769,15 @@ rollback). A fleet-wide database blip therefore costs nothing.
 
 ## 9. Settlement seals (RFC-0015)
 
-A sync's `SyncCommitment` carries one `BatchSeal` per deduplication
-context the sync claimed and the committee certified. Each seal is one
+A sync's `SyncCommitment` carries one `BatchSeal` per claim pool the sync
+claimed into and the committee certified: one deduplication context,
+split by the key epoch each record was claimed under (`pool_epoch`). Each seal is one
 enclave signature over the settlement facts:
 
 ```text
 settle_sig = Ed25519( DST ‖ 0x12 ‖ ctx ‖ seal_id ‖ fs_epoch ‖ fs_group_key ‖ rm_digest
                       ‖ commitment_root ‖ sequence ‖ currency ‖ units ‖ atto ‖ worldwide_day
-                      ‖ count ‖ f_fold )
+                      ‖ count ‖ f_fold ‖ pool_epoch )
 ```
 
 `fs_group_key` is the committee key the enclave verified the committee's
@@ -2019,8 +2020,8 @@ context against this committee key*. Whether that key is
 the deduplication committee's key for the seal's `fs_epoch` is not a
 question the stream answers, and not one a registry file at each consumer
 could keep current. L2 answers it, against the committee's on-chain epoch
-directory, and additionally spends `context` and `seal_id` once and checks
-the posting window; the transaction itself is signed with the attester
+directory, and additionally settles each `(context, pool_epoch)` once and
+checks the posting window; the transaction itself is signed with the attester
 key.
 
 ### 9.4 Rotating or retiring a committee key

@@ -2617,7 +2617,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     struct DisclosedSeal {
         context: [u8; 32],
         seal_id: Vec<u8>,
+        /// The committee signing epoch the handle was certified under.
         fs_epoch: u32,
+        /// The claim pool the seal settles: signed, and what L2's
+        /// settle-once rule keys on beside the context.
+        pool_epoch: u32,
         /// The committee key the enclave verified the handle under, as the
         /// seal discloses it (RFC-0015).
         fs_group_key: Vec<u8>,
@@ -2937,6 +2941,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             context: seal.context.as_ref().try_into().unwrap_or([0u8; 32]),
                             seal_id: seal.seal_id.to_vec(),
                             fs_epoch: seal.fs_epoch,
+                            pool_epoch: seal.pool_epoch,
                             fs_group_key: seal.fs_group_key.to_vec(),
                             handle_dst: seal.handle_dst.to_string(),
                             count: seal.count,
@@ -3968,6 +3973,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     units: seal.units,
                     atto: seal.atto,
                     worldwide_day: seal.worldwide_day,
+                    pool_epoch: seal.pool_epoch,
                 };
                 let ok = <&[u8; 64]>::try_from(seal.settle_sig.as_slice())
                     .ok()
@@ -3976,9 +3982,10 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     verified += 1;
                 } else {
                     eprintln!(
-                        "  Seal #{}:        settle_sig FAILED \u{2717} (ctx {}, epoch {}, {} units of {} on day {})",
+                        "  Seal #{}:        settle_sig FAILED \u{2717} (ctx {}, pool {}, signing epoch {}, {} units of {} on day {})",
                         i + 1,
                         hex::encode(&seal.context[..8]),
+                        seal.pool_epoch,
                         seal.fs_epoch,
                         seal.units,
                         seal.currency,

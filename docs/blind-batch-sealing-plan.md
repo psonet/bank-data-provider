@@ -272,7 +272,7 @@ one's seal because the registration of `enclave_pk` names its owner.
 |---|---|---|
 | 1 | Transaction signed by a registered attester | 1 `ecrecover` |
 | 2 | `settle_sig` under an `enclave_pk` registered **under that attester**, rebuilt with the registered `rm_digest` (the registration the submitter names; L2 keeps registrations as history) and the committee key for `fs_epoch` from L2's key registry; the registration active and its `measurement` / `platform_tcb` within the current floor | 1 Ed25519 verify, SLOADs |
-| 3 | Set-once: `batches[ctx]`, `seal_used[seal_id]` | SLOADs |
+| 3 | Set-once per claim pool: `settled_pools[(ctx, pool_epoch)]`, `pool_epoch` read from the signed payload (RFC-0015 Stage 5) | SLOADs |
 | 4 | Posting window: `SU.worldwideDay ∈ [start_wwd, end_wwd]` of the committee epoch; `SU.amount > 0` | SLOADs |
 
 No pairing on-chain and no ephemeral key: the committee's authorization is

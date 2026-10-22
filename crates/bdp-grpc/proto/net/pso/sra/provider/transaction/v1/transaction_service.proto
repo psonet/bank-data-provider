@@ -272,7 +272,11 @@ message BatchSeal {
   // the enclave (the context is rederivable, the sequence and the pool are
   // on the wire), so the id is NOT a secret and nothing may be built on its
   // unpredictability: what binds it is the committee's signature over it
-  // and the enclave's over the seal. L2 spends it once.
+  // and the enclave's over the seal. It names an attempt, not the batch, so
+  // it is not what L2 settles once: sibling attempts over one pool carry
+  // different ids, and L2 keys settlement on `(context, pool_epoch)`. L2
+  // records which id settled each pool, and refuses a later sibling naming
+  // that id.
   bytes seal_id = 2;
 
   // The batch total: the sum over exactly the records this sync claimed —
@@ -295,7 +299,7 @@ message BatchSeal {
   //     || u32le(len) || fs_group_key || rm_digest
   //     || u32le(len) || commitment_root || u64le(sequence)
   //     || u16le(currency) || u64le(units) || u64le(atto) || u64le(worldwide_day)
-  //     || u64le(count) || f_fold
+  //     || u64le(count) || f_fold || u32le(pool_epoch)
   //
   // `commitment_root` and `sequence` are the enclosing SyncCommitment's:
   // the seal names the committed state its total was computed from, so a
@@ -310,8 +314,8 @@ message BatchSeal {
   // (a sandbox data source, say), fails the signature.
   //
   // L2 verifies this under an enclave key registered under the attester
-  // that signed the transaction, spends `context` and `seal_id` once, and
-  // checks the posting window. Nothing else.
+  // that signed the transaction, settles each `(context, pool_epoch)` once,
+  // and checks the posting window. Nothing else.
   // The submitter carries `commitment_root` and `sequence` to L2 with the
   // seal; L2 rebuilds the payload with them, its registered `rm_digest` and
   // its committee key.
@@ -330,14 +334,17 @@ message BatchSeal {
   // fingerprinted records by that field and finds each group's seal here;
   // `count` and `f_fold` are over exactly that group. Distinct from
   // `fs_epoch`, the epoch that signed: a batch of an earlier pool is
-  // certified under the epoch live when it was sealed. Not signed into
-  // `settle_sig`, whose layout is fixed; `seal_id` derives from it, and the
-  // committee's handle certifies the pool's `count` and `f_fold`.
+  // certified under the epoch live when it was sealed. Signed through the
+  // payload above: with `context`, it is the pool L2 settles once, so a
+  // sync whose records settled in two epochs settles both of its seals,
+  // and a sibling attempt over an already settled pool settles none.
   uint32 pool_epoch = 16;
 
   // The deduplication context this seal covers
   // (`SHA-256(CTX_DOMAIN || attester || prev_cursor)`, bound to the consent
-  // and account). Signed; L2's set-once nullifier key.
+  // and account). Signed. Shared by every seal of one sync, one per pool:
+  // L2's set-once settlement key is `(context, pool_epoch)`, not `context`
+  // alone.
   bytes context = 9;
 
   // The committee key and hash-to-curve tag the enclave verified the
