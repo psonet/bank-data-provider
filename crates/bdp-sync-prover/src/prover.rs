@@ -351,6 +351,7 @@ where
                             units: input.units,
                             atto: input.atto,
                             worldwide_day: input.worldwide_day,
+                            pool_epoch: input.pool_epoch,
                         };
                         let settle_sig = self
                             .enclave
@@ -790,6 +791,7 @@ mod tests {
             units: seal.units,
             atto: seal.atto,
             worldwide_day: seal.worldwide_day,
+            pool_epoch: seal.pool_epoch,
         });
         let signed = enclave.signed_messages.lock().expect("lock");
         assert!(

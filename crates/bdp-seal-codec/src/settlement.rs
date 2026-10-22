@@ -5,7 +5,7 @@
 //!                       ‖ ctx(32) ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key) ‖ rm_digest(32)
 //!                       ‖ lp(commitment_root) ‖ u64le(sequence)
 //!                       ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day)
-//!                       ‖ u64le(count) ‖ f_fold(32) )
+//!                       ‖ u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch) )
 //! ```
 //!
 //! The enclave signs these bytes and every verifier rebuilds them from the
@@ -13,9 +13,19 @@
 //! version number inside: the statement is versioned by the domain
 //! separator and the tag (RFC-0008), and `count` and `f_fold` were
 //! appended, not interleaved, when the v3 seal added them, so the rest of
-//! the message is byte-identical to the v2 one. A seal that discloses no
-//! fold is refused at the wire boundary rather than rebuilt under a
-//! guessed layout.
+//! the message is byte-identical to the v2 one. `pool_epoch` was appended
+//! after them the same way. A seal that discloses no fold is refused at
+//! the wire boundary rather than rebuilt under a guessed layout.
+//!
+//! Two epochs are signed, and they answer different questions. `fs_epoch`
+//! is the committee's *signing* epoch: which key vouched for the batch.
+//! `pool_epoch` is the claim pool the batch was accumulated in: which set
+//! of records is settled. A sync whose records settled in two epochs is
+//! sealed once per pool under one `context`, and an attempt re-run from the
+//! same cursor proposes a sibling over the same pool under a new `seal_id`,
+//! so L2's settle-once rule keys on `(context, pool_epoch)`. Signing the
+//! pool is what lets it: unsigned, a submitter could relabel a sibling
+//! attempt with another pool and settle the same records twice.
 //!
 //! The committee's hash-to-curve tag (`handle_dst`) travels beside the key
 //! on the wire but is **not** in the signed bytes: it says how the enclave
@@ -81,6 +91,10 @@ pub struct SettlementFields<'a> {
     /// The fold of those fingerprints under `context`, likewise certified
     /// (`BatchSeal.f_fold`).
     pub f_fold: &'a [u8; 32],
+    /// The claim pool the batch was accumulated in: the key epoch its
+    /// records were claimed under (`BatchSeal.pool_epoch`). Not `fs_epoch`,
+    /// which is the epoch of the key that certified it.
+    pub pool_epoch: u32,
 }
 
 impl SettlementFields<'_> {
@@ -101,7 +115,8 @@ impl SettlementFields<'_> {
                 + 8
                 + 8
                 + 8
-                + 32,
+                + 32
+                + 4,
         );
         out.extend_from_slice(self.context);
         push_len_prefixed(&mut out, self.seal_id);
@@ -116,6 +131,7 @@ impl SettlementFields<'_> {
         out.extend_from_slice(&self.worldwide_day.to_le_bytes());
         out.extend_from_slice(&self.count.to_le_bytes());
         out.extend_from_slice(self.f_fold);
+        out.extend_from_slice(&self.pool_epoch.to_le_bytes());
         out
     }
 
@@ -147,6 +163,7 @@ mod tests {
             worldwide_day: 20_000,
             count: 2,
             f_fold: &[0xF0; 32],
+            pool_epoch: 8,
         };
         let body = fields.to_bytes();
         let mut expected = Vec::new();
@@ -163,6 +180,7 @@ mod tests {
         expected.extend_from_slice(&20_000u64.to_le_bytes());
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.extend_from_slice(&[0xF0; 32]);
+        expected.extend_from_slice(&8u32.to_le_bytes());
         assert_eq!(body, expected);
         let msg = fields.signing_message();
         assert_eq!(&msg[..14], b"bdp-enclave-v1");

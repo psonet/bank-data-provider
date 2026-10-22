@@ -164,9 +164,8 @@ pub struct BatchSeal {
     pub f_fold: [u8; 32],
     /// The claim pool the batch was accumulated in: the key epoch every
     /// record it certifies was claimed under, and the epoch whose calendar
-    /// week the records settled in. Not signed into `settle_sig`, whose
-    /// layout RFC-0015 fixes; `seal_id` derives from it, and the committee's
-    /// handle certifies the pool's count and fold.
+    /// week the records settled in. Signed into `settle_sig`: with
+    /// `context`, it is the pool L2 settles once (RFC-0015).
     pub pool_epoch: u32,
     /// The committee signing epoch that certified the batch: the epoch of
     /// the key the handle verified under, not of the claim pool the batch

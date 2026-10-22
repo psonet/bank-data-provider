@@ -383,6 +383,7 @@ mod tests {
             worldwide_day: 20_331,
             count: 42,
             f_fold: &[0xF0; 32],
+            pool_epoch: 5,
         };
         let mut expected = Vec::new();
         expected.extend_from_slice(&[0xC7; 32]);
@@ -401,6 +402,7 @@ mod tests {
         expected.extend_from_slice(&20_331u64.to_le_bytes());
         expected.extend_from_slice(&42u64.to_le_bytes());
         expected.extend_from_slice(&[0xF0; 32]);
+        expected.extend_from_slice(&5u32.to_le_bytes());
         assert_eq!(payload.to_bytes(), expected);
         let msg = settlement_signing_message(&payload);
         assert_eq!(&msg[..14], DOMAIN_SEPARATOR);
