@@ -9,7 +9,11 @@
 //! ```
 //!
 //! The enclave signs these bytes and every verifier rebuilds them from the
-//! seal and the enclosing commitment; nothing is parsed. There is no
+//! seal and the enclosing commitment; nothing is parsed. **A cross-repo
+//! wire contract**: the L2 `SpendingUnitV2` rebuilds the same bytes to
+//! verify `settle_sig`, and `tests/fixtures/settlement_parity.json`, which
+//! this crate writes and the contract's parity test consumes, pins the
+//! layout on both sides. There is no
 //! version number inside: the statement is versioned by the domain
 //! separator and the tag (RFC-0008), and `count` and `f_fold` were
 //! appended, not interleaved, when the v3 seal added them, so the rest of

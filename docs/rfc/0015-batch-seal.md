@@ -169,9 +169,11 @@ its own:
 ### What L2 keeps
 
 The contract verifies `settle_sig` against the registration of
-`enclave_pk` it holds itself (owner attester, measurements, `rm_digest`)
-and against the committee key the seal discloses, which it checks is the
-committee's key for `fs_epoch` in the committee's epoch directory.
+`enclave_pk` it holds itself (owner attester, measurements, `rm_digest`),
+rebuilt with the committee key the seal discloses. It also verifies the
+committee's handle itself, under the key its epoch directory holds for
+`fs_epoch`, after checking `worldwide_day` falls in that epoch's window —
+see below.
 
 It settles each **pool** once: its set-once key is `(ctx, pool_epoch)`,
 read from the signed payload. Not `ctx` alone, because one sync seals one
@@ -211,15 +213,19 @@ Two consequences for the registry:
 
 ### The committee's handle is verified in the enclave
 
-The sealing plan had L2 verify the committee's threshold BLS signature
-over the handle. Here the **enclave** verifies it, before it signs
-anything; L2 trusts the enclave signature for the deduplication claim
-exactly as it trusts it for the amount, since the same measured code
-produced both, and the key the enclave used is bound into the signature as
-above. L2 keeps its set-once nullifier on `(ctx, pool_epoch)` and its
-posting window; they never depended on the handle and remain the
-structural guard against double settlement and forks. The contract does no
-pairing.
+The **enclave** verifies the committee's threshold BLS signature over the
+handle before it signs anything, and binds the key it verified under into
+`settle_sig` as above, so a seal never states a batch the committee did
+not certify. L2 verifies the handle **again**, on its own: `SpendingUnitV2`
+takes the handle signature as a separate argument of `submitSU` (the
+`BatchSeal` does not carry it) and checks it under the key its epoch
+directory holds for `fs_epoch` — one pairing check — after checking the
+day against that epoch's window. The committee's statement therefore does
+not rest on the enclave alone, and a committee key the enclave was handed
+that is not the directory's fails there. L2 keeps its set-once nullifier on
+`(ctx, pool_epoch)` and its posting window; they never depended on the
+handle and remain the structural guard against double settlement and
+forks.
 
 ### The committee is disclosed, not configured
 
@@ -509,6 +515,12 @@ seal could never settle. The settle-once key is the pool,
   authenticate the pool, but it would make the contract depend on this
   provider's private id derivation. The pool's entry holds the `seal_id`
   of the attempt that settled it, and `AlreadySettled` reports it.
+- **A shared vector.** `bdp-seal-codec`'s
+  `tests/fixtures/settlement_parity.json` pins the statement's bytes; this
+  repo encodes every vector to its `signing_message`, and the contract's
+  parity test, over a verbatim copy, settles every vector against the
+  message it rebuilds. A drift on either side fails a test rather than
+  every seal on chain.
 - **A hard cutover.** A seal signed under the old layout fails on the new
   contract and the reverse, so the provider and the contract move
   together, and seals pending submission are submitted before the switch.

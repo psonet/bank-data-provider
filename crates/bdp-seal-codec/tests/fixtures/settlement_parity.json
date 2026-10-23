@@ -1,0 +1,40 @@
+{
+  "comment": "Settlement statement vectors (RFC-0015, tag SETTLEMENT = 0x12): signing_message = \"bdp-enclave-v1\" | 0x12 | context(32) | u32le(len) | seal_id | u32le(fs_epoch) | u32le(len) | fs_group_key | rm_digest(32) | u32le(len) | commitment_root | u64le(sequence) | u16le(currency) | u64le(units) | u64le(atto) | u64le(worldwide_day) | u64le(count) | f_fold(32) | u32le(pool_epoch). The enclave signs these bytes as settle_sig. Written by bank-data-provider (crates/bdp-seal-codec); the L2 SpendingUnitV2 parity test consumes a verbatim copy. fs_epoch is the committee's signing epoch, pool_epoch the claim pool; the vectors keep fs_epoch at 0 and worldwide_day inside that epoch's window so the L2 test can settle them.",
+  "schema_version": 1,
+  "vectors": [
+    {
+      "context": "0xc7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+      "seal_id": "0x5151515151515151515151515151515151515151515151515151515151515151",
+      "fs_epoch": 0,
+      "fs_group_key": "0xabababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+      "rm_digest": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "commitment_root": "0x111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+      "sequence": 9,
+      "currency": 978,
+      "units": 1234,
+      "atto": 250000000000000,
+      "worldwide_day": 20260924,
+      "count": 42,
+      "f_fold": "0xf0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+      "pool_epoch": 5,
+      "signing_message": "0x6264702d656e636c6176652d763112c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c72000000051515151515151515151515151515151515151515151515151515151515151510000000060000000abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a300000001111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111110900000000000000d203d20400000000000000a031a95fe300003c283501000000002a00000000000000f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f005000000"
+    },
+    {
+      "context": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "seal_id": "0xe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "fs_epoch": 0,
+      "fs_group_key": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "rm_digest": "0x404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "commitment_root": "0x808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "sequence": 1,
+      "currency": 826,
+      "units": 7,
+      "atto": 0,
+      "worldwide_day": 20260101,
+      "count": 1,
+      "f_fold": "0x202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "pool_epoch": 0,
+      "signing_message": "0x6264702d656e636c6176652d763112000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20000000e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0000000060000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f20000000808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f01000000000000003a030700000000000000000000000000000005253501000000000100000000000000202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00000000"
+    }
+  ]
+}
