@@ -26,7 +26,7 @@ that applies now.
 | Storage | Every store value sealed per record with XChaCha20-Poly1305 (RFC-0010, RFC-0014): consents and sync heads under the deployment key derived from the enclave secret, snapshots and tree states under a random key per UTC day kept in the store and dropped after 60 days (which erases them), heartbeats in plaintext; deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
 | What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the release signing key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
-| Settlement seals | One enclave signature per settled batch (`BatchSeal.settle_sig`, tag 0x12) over the context, the committee key and epoch, the manifest digest, the committed state and the total; a seal proposed per claimed batch, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | The L2 contract |
+| Settlement seals | One enclave signature per sync (`BatchSettlement.settle_sig`, tag 0x12) over the context, the manifest digest, the committed state, the total and the sums of the sync's pool seals, refused while any pool could still be sealed by a retry; a seal proposed per claimed pool, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | The L2 contract |
 
 ---
 
@@ -1202,8 +1202,8 @@ reject every production stream until they are replaced.
 
 There is nothing here about the deduplication committee. Since RFC-0015 a
 deployment configures none and every seal carries the committee key it was
-made under, so a verifier checks `settle_sig` under the key the stream
-discloses (section 9.3).
+made under, and whether that key is the committee's is L2's question
+(section 9.3).
 
 `cli transaction load … --registry policy.json --release-fragment
 attestation-registry-1.4.0.json` merges the policy files (lists union,
@@ -1770,24 +1770,33 @@ rollback). A fleet-wide database blip therefore costs nothing.
 ## 9. Settlement seals (RFC-0015)
 
 A sync's `SyncCommitment` carries one `BatchSeal` per claim pool the sync
-claimed into and the committee certified: one deduplication context,
-split by the key epoch each record was claimed under (`pool_epoch`). Each seal is one
-enclave signature over the settlement facts:
+claimed into and the committee certified — one deduplication context,
+split by the key epoch each record was claimed under (`pool_epoch`), at
+most five pools — and one `BatchSettlement`: the enclave's single
+signature over the totals of all of them.
 
 ```text
-settle_sig = Ed25519( DST ‖ 0x12 ‖ ctx ‖ seal_id ‖ fs_epoch ‖ fs_group_key ‖ rm_digest
-                      ‖ commitment_root ‖ sequence ‖ currency ‖ units ‖ atto ‖ worldwide_day
-                      ‖ count ‖ f_fold ‖ pool_epoch )
+seal_id       = SHA-256("bdp-seal-id-v3" ‖ ctx ‖ sequence ‖ pool_epoch ‖ count ‖ f_fold)
+settlement_id = SHA-256("bdp-settlement-id-v1" ‖ ctx ‖ sequence)
+settle_sig    = Ed25519( DST ‖ 0x12 ‖ ctx ‖ rm_digest ‖ commitment_root ‖ sequence
+                         ‖ currency ‖ units ‖ atto ‖ worldwide_day ‖ count ‖ f_fold )
 ```
 
-`fs_group_key` is the committee key the enclave verified the committee's
-handle under, as the fingerprint service delivered it with the seal; it is
-on the wire (`BatchSeal.fs_group_key`, with `handle_dst` beside it), so a
-verifier checks the signature under the key the seal names and under no
-other. `rm_digest` (the manifest the enclave booted with) is not on the
-wire: every verifier supplies its own, so a seal by the same enclave key
-booted under another manifest fails. `commitment_root` and `sequence` name
-the committed state the total came from.
+The settlement's `count` is the sum of the seals' counts, `f_fold` the sum
+of their folds (in the BN254 field), and `worldwide_day` the latest of
+their days; L2 checks the seals add up to them and settles the context
+once, by `settlement_id`. The enclave signs only when no pool is missing
+for a reason a retry could fix (§9.2). `rm_digest` (the manifest the
+enclave booted with) is not on the wire: every verifier supplies its own,
+so a settlement by the same enclave key booted under another manifest
+fails. `commitment_root` and `sequence` name the committed state the total
+came from.
+
+Each seal discloses the committee key the enclave verified the
+committee's handle under, as the fingerprint service delivered it
+(`BatchSeal.fs_group_key`, with `handle_dst` beside it). It is not inside
+`settle_sig`: L2 verifies every handle itself, under the key its epoch
+directory holds.
 
 `fs_epoch` is the committee's **signing epoch at certification time** — it
 selects the key the certificate is verified under. It is not the epoch of
@@ -1804,8 +1813,8 @@ verified the handle under, and refuses the seal otherwise
 the registry verifies the next epoch's signature under the tag the entry
 stores, so an entry naming another one describes a key nobody can re-check
 this seal under. The previous committee's signature is L2's to verify,
-against the `FsEpochRegistry`'s chain (§9.6). Neither field is inside
-`settle_sig`: the entry's authenticity is the chain's, not the enclave's.
+against the `FsEpochRegistry`'s chain (§9.6). The enclave signs neither
+field: the entry's authenticity is the chain's, not the enclave's.
 
 ### 9.0 What `count` and `f_fold` say about a batch
 
@@ -1821,9 +1830,10 @@ claims it finalized for the cursor, and since the v3 handle
 (`"bdp-fs-handle-v3"`) the committee **signs them**. So a certificate is a
 statement about *this* batch and cannot be re-used over a batch of another
 size or another set of fingerprints; a certificate that arrives naming
-different ones is refused as `handle_invalid` and nothing is sealed. The
-enclave signs them into `settle_sig` too, so they are also the enclave's
-statement, not the host's.
+different ones is refused as `handle_invalid` and nothing is sealed. They
+are inside the seal's `seal_id`, which L2 recomputes, and the settlement
+signs their sums, so they are also the enclave's statement, not the
+host's.
 
 What to do with them in practice:
 
@@ -1904,8 +1914,8 @@ Every claimed batch of every sync ends in exactly one
 
 | `outcome` | What happened |
 |---|---|
-| `sealed` | the committee certified the batch; the `SyncCommitment` carries its `BatchSeal` |
-| `unavailable` | no certificate within `fingerprint.seal_attempts` proposals, for reasons a later sync can fix: the service timed out, was unreachable or answered with a transient status, or recorded the attempt without certifying it. **The sync fails with `UNAVAILABLE`**, and the consumer's retry of the same cursor proposes again |
+| `sealed` | the committee certified the batch; the `SyncCommitment` carries its `BatchSeal`, and the settlement covers it |
+| `unavailable` | no certificate within `fingerprint.seal_attempts` proposals, for reasons a later sync can fix: the service timed out, was unreachable or answered with a transient status, or recorded the attempt without certifying it. **The enclave signs no settlement and the sync fails with `UNAVAILABLE`**, and the consumer's retry of the same cursor proposes again |
 | `committee_error` | the service refused the proposal; no retry changes that, so the sync completes and this pool carries no seal. The log carries its reason |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
 | `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
@@ -1961,10 +1971,16 @@ refusal is not retried. The sync request waits on all of it — up to
 pauses, pools one after another — so the consumer's deadline for a sync has
 to allow for that.
 
+**More than five pools fail the sync.** One settlement carries at most
+five seals. The eligibility window (records settled under 22 days ago)
+keeps a sync to five weekly pools, so a sync that needs more is a fault —
+a changed window or calendar — and fails with an internal error rather
+than settle without some of its pools.
+
 **A re-run of a failed sync is a new attempt.** The seal id derives from
-the context, the account's commitment sequence and the pool, and the
-sequence advances when the commitment is emitted, before anything is
-sealed. A consumer that retries the same cursor therefore seals the same
+the context, the account's commitment sequence, the pool and the pool's
+count and fold, and the sequence advances when the commitment is emitted,
+before anything is sealed. A consumer that retries the same cursor therefore seals the same
 batch (same context, same pool) under a new `seal_id`. The service keeps
 every attempt and accepts a new one while the batch is only proposed — a
 seal request does not freeze the pool; settlement does — as long as its
@@ -1982,33 +1998,36 @@ The same `seal_id` with other contents is a conflict, refused as
 
 ### 9.3 What a verifier does
 
-Nothing to configure either. Every seal is verified under the stream's
-enclave key with the committee key **the seal itself discloses**, the
-manifest digest the verifier recomputes, and the commitment's root and
-sequence. Each seal prints the key it names and the tag it was used with:
+Nothing to configure either. The settlement is verified under the
+stream's enclave key with the manifest digest the verifier recomputes and
+the commitment's root and sequence, after checking what L2 checks of the
+seals: each `seal_id` rederives from the seal's own contents, the pools
+ascend, and the counts, folds and days add up to the settlement's totals.
+Each seal prints its pool, the key it names and the tag it was used with:
 
 ```text
-  Seal #1:        committee key 8f2c1a04… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_ (epoch 7)
-  Seal #1:        2 claimed record(s), fold 4d1b9c07…
-  Seals:          2/2 verified under the enclave key ✓
+  Seal #1:        pool 5, committee key 8f2c1a04… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_ (epoch 7)
+  Seal #2:        pool 6, committee key 8f2c1a04… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_ (epoch 7)
+  Settlement:     3 claimed record(s) in 2 pool(s), 1234 units of 978 on day 20260924, ctx c7c7… ✓
+  Seals:          2/2 settled under the enclave key ✓
 ```
 
 A seal whose key is not a compressed BLS12-381 G2 point verified no
 handle, so it certifies nothing: it prints
 `committee key is not a compressed BLS12-381 G2 point: …` and counts as a
-failure, `✗`, not as a seal this verifier cannot judge. A seal whose
-fold is not 32 bytes is refused the same way — `seal f_fold is 0 bytes,
-not the 32 of a fold` — because the batch's contents are part of what
-the enclave signed, so there is no message to check such a seal against
-and guessing one would verify bytes nobody certified. A stream that
-disclosed no runtime manifest has no digest to check the signature
-against, so each of its seals reads `no manifest, seal not checked` and
-counts as not verifiable: `1/2 verified under the enclave key ?
-(1 not verifiable)`. The tick is only for a stream whose every seal
+failure, `✗`, not as a seal this verifier cannot judge. A settlement that
+does not verify fails every seal it covers, and so does a seal whose fold
+is not 32 bytes — `seal f_fold is 0 bytes, not the 32 of a fold` —
+because its contents are inside its id and the settlement's sums, so there
+is nothing to check it against. A stream that disclosed no runtime
+manifest has no digest to check the signature against, so it reads
+`Settlement: no manifest, not checked` and its seals count as not
+verifiable: `0/2 settled under the enclave key ? (2 not verifiable)`. The
+tick is only for a stream whose every seal is settled by a settlement that
 verified, `✗` means one failed, and with `--require-production` anything
 but the tick is a rejection.
 
-A seal's `worldwide_day` is the committee's statement, signed through by
+A seal's `worldwide_day` is the committee's statement, carried through by
 the enclave as received (§9.2): the enclave checks it against the batch's
 settlement window and reports a mismatch on its own metrics, but does not
 edit or refuse it, so a verifier reads the day as the committee's dating
@@ -2016,11 +2035,11 @@ of the batch, not the enclave's.
 
 What this establishes is exactly: *this measured enclave certified this
 total, over this many distinct fingerprints with this fold, for this
-context against this committee key*. Whether that key is
+context, sealed in these pools against these committee keys*. Whether that key is
 the deduplication committee's key for the seal's `fs_epoch` is not a
 question the stream answers, and not one a registry file at each consumer
 could keep current. L2 answers it, against the committee's on-chain epoch
-directory, and additionally settles each `(context, pool_epoch)` once and
+directory, and additionally settles each context once and
 checks the posting window; the transaction itself is signed with the attester
 key.
 
@@ -2032,9 +2051,9 @@ and epoch, the enclave verifies it under what it was handed, and the seal
 discloses that key. No configuration changes, no manifest digest moves, no
 registration is re-signed, and verifiers have nothing to update.
 
-Seals already made under a retired key keep verifying: `settle_sig` names
-the key it was made under, and there is no way to invalidate a signature
-the enclave already made. Whether a settlement against a retired key is
+Settlements already made over seals under a retired key keep verifying:
+each seal names the key it was made under, and there is no way to
+invalidate a signature the enclave already made. Whether a settlement against a retired key is
 still *accepted* is L2's decision, taken against the epoch directory.
 
 ### 9.5 Before the deployment is registered
@@ -2415,10 +2434,11 @@ puts real digests there.
 - **Seals need the service to accept the attester.** The BDP side of
   settlement is built (RFC-0015): a seal is proposed per claimed batch,
   signed with the organisation's attester key, and the enclave verifies the
-  committee's handle under the key and tag delivered with it before signing
-  `settle_sig`. A deployment whose address the fingerprint service does not
-  accept produces no seals. A batch whose records straddle a committee epoch
-  boundary is sealed once per epoch pool, under one context.
+  committee's handle under the key and tag delivered with it before it
+  settles the sync. A deployment whose address the fingerprint service does
+  not accept produces no seals. A batch whose records straddle a committee
+  epoch boundary is sealed once per epoch pool, under one context, and
+  settled once over all of them.
 - **Continuity is deployment-local.** Syncs of one account are serialized
   and a rolled-back or cloned instance quarantines itself (section 8), but
   nothing outside the deployment anchors the heads: a store restored from

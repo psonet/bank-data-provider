@@ -74,6 +74,15 @@ beneficiary follows from the attester.
 
 ## Design
 
+> **Amended by Stage 6.** A sync is settled once: each claim pool keeps a
+> `BatchSeal` of the committee's facts, without `settle_sig`,
+> `certified_total` or `context`, and one `BatchSettlement` carries the
+> enclave's signature over the totals of all of them. `seal_id` is derived
+> under v3 and L2 settles each context once, by `settlement_id`. The seal
+> message and the `settle_sig` layout just below, and the per-pool
+> settle-once rule in "What L2 keeps", are kept as the record of Stages 1
+> to 5; Stage 6 states what replaces them.
+
 ### The seal
 
 ```protobuf
@@ -175,7 +184,8 @@ committee's handle itself, under the key its epoch directory holds for
 `fs_epoch`, after checking `worldwide_day` falls in that epoch's window —
 see below.
 
-It settles each **pool** once: its set-once key is `(ctx, pool_epoch)`,
+*(Superseded by Stage 6: L2 settles each context once.)* It settles each
+**pool** once: its set-once key is `(ctx, pool_epoch)`,
 read from the signed payload. Not `ctx` alone, because one sync seals one
 batch per claim pool under one context, and a key on the context would
 refuse every pool after the first. Not `seal_id` alone, because `seal_id`
@@ -497,7 +507,7 @@ claim pages were not authenticated at all.
   it stops the process at startup, so a stale key does not stay on the host
   unnoticed.
 
-### Stage 5 — The pool in the settlement statement — *implemented, BDP side*
+### Stage 5 — The pool in the settlement statement — *superseded by Stage 6*
 
 L2 settled once per `ctx`, but a sync whose claimed records settled in
 two key epochs is sealed once per pool under one context, so its second
@@ -526,6 +536,83 @@ seal could never settle. The settle-once key is the pool,
 - **A hard cutover.** A seal signed under the old layout fails on the new
   contract and the reverse, so the provider and the contract move
   together, and seals pending submission are submitted before the switch.
+
+### Stage 6 — One settlement per sync — *implemented, BDP side*
+
+Stage 5 settled each pool on its own. A sync spanning k weekly pools then
+minted k settlement units and wrote k replay slots on L2, and since a
+committee handle never expires, every slot stays forever. A sync is one
+batch of one context; it now settles once, over every pool it sealed.
+
+- **`seal_id` v3.** `SHA-256("bdp-seal-id-v3" ‖ ctx ‖ u64le(sequence) ‖
+  u32le(pool_epoch) ‖ u64le(count) ‖ f_fold)`. The pool's count and fold
+  are known after the tally and before the proposal, so the id is still
+  fixed within a sync and a retried proposal re-sends the identical tuple.
+  The id is now a function of the contents, so the same id with other
+  contents cannot exist, and L2 **recomputes** it rather than reading it:
+  for one `(ctx, sequence)`, each pool has exactly one id the chain
+  accepts. The fingerprint service treats the id as opaque and the handle
+  message is unchanged.
+- **`settlement_id`** `= SHA-256("bdp-settlement-id-v1" ‖ ctx ‖
+  u64le(sequence))` names the sync's settlement. L2 stores it per context,
+  set once.
+- **One `settle_sig` per sync**, tag `0x12`, over the batch totals:
+
+  ```text
+  settle_sig = Ed25519( "bdp-enclave-v1" ‖ 0x12
+                        ‖ ctx(32) ‖ rm_digest(32)
+                        ‖ lp(commitment_root) ‖ u64le(sequence)
+                        ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto)
+                        ‖ u64le(worldwide_day) ‖ u64le(count) ‖ f_fold(32) )
+  ```
+
+  `count` is the sum of the seals' counts, `f_fold` the sum of their folds
+  modulo the BN254 scalar field order (the fold is a sum of Poseidon2
+  leaves in that field, so the batch fold is the sum of the pool folds),
+  `worldwide_day` the latest seal day, and `units`/`atto` the batch total
+  in the request's settlement currency. `seal_id`, `fs_epoch`,
+  `fs_group_key` and `pool_epoch` are gone from the statement: L2 verifies
+  every seal's handle under the key its own epoch directory holds, so the
+  enclave restating the key adds nothing, and the sums bind the pools.
+  L2 has never deployed the Stage 5 layout, so the tag stays `0x12`; the
+  two layouts differ in length, so neither signature verifies under the
+  other.
+- **No partial batch is signed.** `bdp_sync_prover::settlement::settle`
+  takes every seal attempt of the sync and refuses to sign while any
+  failed retryably; the sync fails with `UNAVAILABLE` and a re-run seals
+  again under a new sequence. A pool the service refused for good is left
+  out, its records spent. With no sealed pool there is no settlement. The
+  check sits in the function that signs, not in the orchestration around
+  it, and is tested there: L2's per-context set-once is only safe because
+  a settlement can never omit a pool a retry could have sealed.
+- **At most five seals** (`bdp_seal_codec::settlement::MAX_SEALS`). The
+  eligibility window takes records settled under 22 days ago and up to five
+  minutes ahead; with pages read at different moments a sync spans a
+  little over 22 days, which touches at most five weekly pools. A sync that
+  would need more fails rather than drop pools; `bdp-fingerprint` has a
+  test tying the window to the bound.
+- **Wire.** `BatchSeal` keeps the per-pool facts (`seal_id`, `pool_epoch`,
+  `fs_epoch`, `worldwide_day`, `count`, `f_fold`, `fs_group_key`,
+  `handle_dst`, the epoch entry) and reserves `certified_total` (5),
+  `settle_sig` (7) and `context` (9). `SyncCommitment.settlement` (15) is a
+  new `BatchSettlement { context, settlement_id, certified_total,
+  worldwide_day, count, f_fold, settle_sig }`, present exactly when `seals`
+  is not empty. The committee's handle signature is still not on the wire:
+  the submitter takes it from the fingerprint service, as before.
+- **L2** (`SpendingUnitV2.submitSU(mint, batch, seals[], settleSig)`)
+  checks, per seal, the recomputed id, the day against the signing epoch's
+  window and the handle under that epoch's key; then that the seals' sums
+  and latest day equal the batch's; then `settle_sig`; then that
+  `settlements[ctx]` is unset, and stores `settlement_id`. It emits one
+  `SealSettled(ctx, seal_id, pool_epoch)` per seal, which is how the
+  fingerprint service learns which attempt settled each pool.
+- **Shared vectors.** `tests/fixtures/settlement_parity.json` (schema 2)
+  pins v3 seal ids, settlement ids, a two-pool batch whose folds sum past
+  the modulus, and its full signing message with every input; the
+  contract's parity test consumes a verbatim copy.
+- **A hard cutover**, as in Stage 5: the provider and the contract move
+  together, and settlements pending submission are submitted before the
+  switch.
 
 ### Stage 3 — Documents — *implemented*
 
