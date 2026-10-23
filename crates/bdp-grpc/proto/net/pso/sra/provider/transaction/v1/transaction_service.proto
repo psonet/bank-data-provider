@@ -261,8 +261,7 @@ message BatchSeal {
   // all its pools: `certified_total` (5) is the batch's, `settle_sig` (7)
   // signs the batch, and `context` (9) is shared by every seal of the sync.
   reserved 1, 3, 4, 5, 7, 9;
-  reserved "deployment_id", "handle_signature", "submission_private_key",
-           "certified_total", "settle_sig", "context";
+  reserved "deployment_id", "handle_signature", "submission_private_key", "certified_total", "settle_sig", "context";
 
   // Identifies this attempt at the pool. Derived in the enclave as
   //
