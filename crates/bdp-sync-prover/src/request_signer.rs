@@ -355,7 +355,7 @@ mod tests {
             seal_id: &[0x51; 32],
             count: 42,
             f_fold: &[0xF0; 32],
-            fs_epoch: 9,
+            pool_epoch: 9,
         }
     }
 

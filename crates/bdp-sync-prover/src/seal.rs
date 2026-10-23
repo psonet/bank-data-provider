@@ -151,7 +151,7 @@ impl SealError {
     }
 }
 
-/// `SHA-256("bdp-seal-id-v2" ‖ ctx ‖ u64le(sequence) ‖ u32le(fs_epoch))`:
+/// `SHA-256("bdp-seal-id-v2" ‖ ctx ‖ u64le(sequence) ‖ u32le(pool_epoch))`:
 /// the id of one **attempt** at a batch, not of the batch.
 ///
 /// The context is derived from the previous cursor, so a sync re-run from
@@ -169,17 +169,17 @@ impl SealError {
 /// the service answers it idempotently with the certificate already made.
 ///
 /// Every input is known outside the enclave — the context is rederivable,
-/// `sequence` is on the wire in the commitment and `fs_epoch` is the pool
+/// `sequence` is on the wire in the commitment and `pool_epoch` is the pool
 /// the seal names — so the id is not a secret. What binds it is the
 /// committee's signature over it and the enclave's over the seal. One id
 /// per pool: a sync whose records settled in two epochs is sealed twice
 /// under one context (v2 of the derivation, RFC-0015).
-pub fn seal_id(ctx: &[u8; 32], fs_epoch: u32, sequence: u64) -> [u8; 32] {
+pub fn seal_id(ctx: &[u8; 32], pool_epoch: u32, sequence: u64) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(SEAL_ID_DOMAIN);
     h.update(ctx);
     h.update(sequence.to_le_bytes());
-    h.update(fs_epoch.to_le_bytes());
+    h.update(pool_epoch.to_le_bytes());
     h.finalize().into()
 }
 
@@ -445,7 +445,7 @@ pub struct SealRequest {
     pub attester: [u8; 20],
     pub ctx: [u8; 32],
     /// The claim pool being sealed.
-    pub fs_epoch: u32,
+    pub pool_epoch: u32,
     pub seal_id: [u8; 32],
     /// Distinct fingerprints this sync claimed under `ctx`.
     pub count: u64,
@@ -467,7 +467,7 @@ impl SealRequest {
             seal_id: &self.seal_id,
             count: self.count,
             f_fold: &self.f_fold,
-            fs_epoch: self.fs_epoch,
+            pool_epoch: self.pool_epoch,
         }
     }
 }
@@ -507,7 +507,7 @@ pub struct ClaimedBatch {
     pub ctx: [u8; 32],
     /// The claim pool the records were recorded in: a batch is one pool of
     /// one context, so a sync straddling an epoch boundary yields two.
-    pub fs_epoch: u32,
+    pub pool_epoch: u32,
     /// How many **distinct fingerprints** this sync claimed under `ctx`. Two
     /// deliveries of one record are one claim to the deduplication network
     /// and one here.
@@ -587,14 +587,14 @@ impl CommitteeSealSource {
             return Err(SealError::InvalidAmount(reason.clone()));
         }
         let currency = batch.currency;
-        let id = seal_id(&batch.ctx, batch.fs_epoch, sequence);
+        let id = seal_id(&batch.ctx, batch.pool_epoch, sequence);
         let fields = SealRequestFields {
             attester: &self.attester,
             ctx: &batch.ctx,
             seal_id: &id,
             count: batch.count,
             f_fold: &batch.f_fold,
-            fs_epoch: batch.fs_epoch,
+            pool_epoch: batch.pool_epoch,
         };
         // Every reason not to sign is retryable: unregistered (or registered
         // under another attester), the service would refuse the proposal and
@@ -607,7 +607,7 @@ impl CommitteeSealSource {
         let request = SealRequest {
             attester: self.attester,
             ctx: batch.ctx,
-            fs_epoch: batch.fs_epoch,
+            pool_epoch: batch.pool_epoch,
             seal_id: id,
             count: batch.count,
             f_fold: batch.f_fold,
@@ -673,7 +673,7 @@ impl CommitteeSealSource {
             seal_id: id.to_vec(),
             count: batch.count,
             f_fold: batch.f_fold,
-            pool_epoch: batch.fs_epoch,
+            pool_epoch: batch.pool_epoch,
             fs_epoch: handle.fs_epoch,
             fs_group_key: handle.group_key,
             handle_dst: handle.dst,
@@ -705,7 +705,7 @@ impl CommitteeSealSource {
             if let Err(e) = &result {
                 warn!(
                     ctx = %hex::encode(&batch.ctx[..8]),
-                    pool_epoch = batch.fs_epoch,
+                    pool_epoch = batch.pool_epoch,
                     count = batch.count,
                     retryable = e.is_retryable(),
                     error = %e,
@@ -714,7 +714,7 @@ impl CommitteeSealSource {
             }
             out.push(SealAttempt {
                 ctx: batch.ctx,
-                pool_epoch: batch.fs_epoch,
+                pool_epoch: batch.pool_epoch,
                 result,
                 day_mismatch,
             });
@@ -773,18 +773,18 @@ pub fn tally_claimed(currency: u16, records: impl IntoIterator<Item = Claim>) ->
     let mut by_ctx: BTreeMap<([u8; 32], u32), Tally> = BTreeMap::new();
     for Claim {
         ctx,
-        fs_epoch,
+        pool_epoch,
         fingerprint,
         units,
         atto,
         settlement,
     } in records
     {
-        let (entry, fold, seen) = by_ctx.entry((ctx, fs_epoch)).or_insert_with(|| {
+        let (entry, fold, seen) = by_ctx.entry((ctx, pool_epoch)).or_insert_with(|| {
             (
                 ClaimedBatch {
                     ctx,
-                    fs_epoch,
+                    pool_epoch,
                     count: 0,
                     f_fold: FoldAccumulator::new().root_bytes(),
                     currency,
@@ -1008,7 +1008,7 @@ mod tests {
             match self.swap {
                 Swap::Attester => other.attester = [0xB0; 20],
                 Swap::Ctx => other.ctx[0] ^= 0xFF,
-                Swap::SealId => other.seal_id = seal_id(&other.ctx, other.fs_epoch, u64::MAX),
+                Swap::SealId => other.seal_id = seal_id(&other.ctx, other.pool_epoch, u64::MAX),
                 Swap::Count => other.count += 1,
                 Swap::Fold => other.f_fold[0] ^= 0xFF,
             }
@@ -1095,7 +1095,7 @@ mod tests {
     ) -> Claim {
         Claim {
             ctx,
-            fs_epoch: POOL,
+            pool_epoch: POOL,
             fingerprint: [n; 32],
             units,
             atto,
@@ -1228,7 +1228,7 @@ mod tests {
         let request = SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            fs_epoch: 1,
+            pool_epoch: 1,
             seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 3,
             f_fold: [0xF0; 32],
@@ -1303,7 +1303,7 @@ mod tests {
         let request = SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            fs_epoch: 1,
+            pool_epoch: 1,
             seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 3,
             f_fold: [0xF0; 32],
@@ -1344,7 +1344,7 @@ mod tests {
         let handle = committee.handle(&SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            fs_epoch: 1,
+            pool_epoch: 1,
             seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 3,
             f_fold: [0xF0; 32],
@@ -1375,7 +1375,7 @@ mod tests {
         let handle = committee.handle(&SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            fs_epoch: 1,
+            pool_epoch: 1,
             seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 3,
             f_fold: [0xF0; 32],
@@ -1882,7 +1882,7 @@ mod tests {
         let attempts = source.seals_for(std::slice::from_ref(&batch), 4).await;
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].outcome(), "unavailable");
-        assert_eq!(attempts[0].pool_epoch, batch.fs_epoch);
+        assert_eq!(attempts[0].pool_epoch, batch.pool_epoch);
         assert!(attempts[0].result.as_ref().unwrap_err().is_retryable());
     }
 
@@ -1907,7 +1907,7 @@ mod tests {
         let request = SealRequest {
             attester: ATTESTER,
             ctx: [0xC7; 32],
-            fs_epoch: 1,
+            pool_epoch: 1,
             seal_id: seal_id(&[0xC7; 32], 1, 1),
             count: 1,
             f_fold: [0xF0; 32],

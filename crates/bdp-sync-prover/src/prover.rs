@@ -668,7 +668,7 @@ mod tests {
             };
             Some(Claim {
                 ctx: [0xC7; 32],
-                fs_epoch: 5,
+                pool_epoch: 5,
                 // Distinct per record: the seal counts distinct
                 // fingerprints, not rows.
                 fingerprint: tx.id_hash,

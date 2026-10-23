@@ -50,14 +50,15 @@ pub struct RecordFingerprint {
     bytes: [u8; 32],
     /// The claim pool the service recorded the fingerprint in: the key epoch
     /// its settlement date selected. A batch is sealed once per pool
-    /// (RFC-0015), so this is what the tally groups by.
-    fs_epoch: u32,
+    /// (RFC-0015), so this is what the tally groups by. The service's
+    /// `ItemFingerprint.fs_epoch`.
+    pool_epoch: u32,
 }
 
 impl RecordFingerprint {
-    /// A fingerprint the service recorded in the `fs_epoch` pool.
-    pub fn new(bytes: [u8; 32], fs_epoch: u32) -> Self {
-        Self { bytes, fs_epoch }
+    /// A fingerprint the service recorded in the `pool_epoch` pool.
+    pub fn new(bytes: [u8; 32], pool_epoch: u32) -> Self {
+        Self { bytes, pool_epoch }
     }
 
     /// The raw 32 bytes.
@@ -71,8 +72,8 @@ impl RecordFingerprint {
     }
 
     /// The claim pool the service recorded this fingerprint in.
-    pub fn fs_epoch(&self) -> u32 {
-        self.fs_epoch
+    pub fn pool_epoch(&self) -> u32 {
+        self.pool_epoch
     }
 }
 
@@ -276,8 +277,9 @@ pub struct SealProposal {
     /// The batch cursor being sealed.
     pub ctx: [u8; 32],
     /// The claim pool being sealed: a cursor whose records settled in two
-    /// epochs is sealed once per pool, and the request names which.
-    pub fs_epoch: u32,
+    /// epochs is sealed once per pool, and the request names which
+    /// (`SealBatchRequest.fs_epoch` on the wire).
+    pub pool_epoch: u32,
     /// This batch's seal id. Derived from the cursor and the account's
     /// commitment sequence, so a re-run of a failed sync proposes the same
     /// one and the service answers it idempotently.
@@ -708,7 +710,7 @@ impl FingerprintClient {
     ) -> Result<SealAnswer, FingerprintError> {
         let request = SealBatchRequest {
             loader_context: Bytes::copy_from_slice(&proposal.ctx),
-            fs_epoch: proposal.fs_epoch,
+            fs_epoch: proposal.pool_epoch,
             count: proposal.count,
             f_fold: Bytes::copy_from_slice(&proposal.f_fold),
             attester: Bytes::copy_from_slice(&proposal.attester),
@@ -737,7 +739,7 @@ impl FingerprintClient {
 
     /// Read one seal attempt's finalized record (RFC-0015 `GetSealedBatch`),
     /// certificate included: the attempt `seal_id` names at the claim pool
-    /// `(ctx, fs_epoch)`.
+    /// `(ctx, pool_epoch)`.
     ///
     /// A pure read of finalized state: nothing is submitted, and the answer is
     /// the certificate stored on that attempt's record, the same bytes
@@ -753,12 +755,12 @@ impl FingerprintClient {
     pub async fn get_sealed_batch(
         &self,
         ctx: &[u8; 32],
-        fs_epoch: u32,
+        pool_epoch: u32,
         seal_id: &[u8; 32],
     ) -> Result<Option<SealAnswer>, FingerprintError> {
         let request = GetSealedBatchRequest {
             loader_context: Bytes::copy_from_slice(ctx),
-            fs_epoch,
+            fs_epoch: pool_epoch,
             seal_id: Bytes::copy_from_slice(seal_id),
             _unknown_fields: Default::default(),
         };
