@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use ark_ff::{BigInteger, PrimeField};
 use rayon::prelude::*;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use bdp_metrics::Metrics;
 
@@ -261,11 +261,12 @@ where
 /// that key. Proving both would give the first change a `content_hash` its
 /// `curr_proof` cannot open (the proof is taken after the last write). So:
 /// keep the last change per key; an `Added` followed by a `Modified` stays
-/// an `Added` carrying the later record (the committed tree still lacks
-/// the key); an `Added` followed by a `Removed` cancels out; a `Removed` or
-/// `Modified` followed by an `Added` becomes a `Modified` (the key *is* in
-/// the committed tree, and an `Added` would take a membership `prev_proof`
-/// that the validator checks as an absence proof).
+/// an `Added` carrying the later record (`prove_batch` has already turned
+/// an `Added` for a key the committed tree holds into a `Modified`, so the
+/// tree lacks the key); an `Added` followed by a `Removed` cancels out; a
+/// `Removed` or `Modified` followed by an `Added` becomes a `Modified` (the
+/// key *is* in the committed tree, and an `Added` would take a membership
+/// `prev_proof` that the validator checks as an absence proof).
 ///
 /// The adapter cannot produce those last two sequences today — `diff_page`
 /// reports `Added` only for keys absent from the previous snapshot, and
@@ -314,11 +315,13 @@ where
 
 /// Prove a whole sync's changes against the tree before and after them.
 ///
-/// Pass 1 drops `Modified` / `Removed` changes for keys the committed tree
-/// does not hold (the guard) and takes each remaining key's pre-mutation
-/// proof against the previous root (membership, or absence for `Added`);
-/// pass 2 applies every mutation; pass 3 takes each key's post-mutation
-/// proof against the final root.
+/// Pass 1 turns an `Added` for a key the committed tree holds into a
+/// `Modified` (a provider re-delivering a change an earlier sync committed)
+/// before the batch is coalesced, drops `Modified` / `Removed` changes for
+/// keys the tree does not hold (the guard), and takes each remaining key's
+/// pre-mutation proof against the previous root (membership, or absence for
+/// `Added`); pass 2 applies every mutation; pass 3 takes each key's
+/// post-mutation proof against the final root.
 fn prove_batch<T>(
     tree: &mut T,
     changes: Vec<TransactionChange>,
@@ -327,32 +330,47 @@ where
     T: SyncCommitment,
     TransactionChange: CommitmentSupport<T::F>,
 {
-    // Each change with the value the tree holds for its key before the
-    // batch: a Modified / Removed change for a key the tree does not hold
-    // is dropped (the guard); for the rest that value is what the
-    // previous proof opens to, and it goes on the wire as `prev_value`.
+    let changes: Vec<TransactionChange> = changes
+        .into_iter()
+        .map(|change| {
+            let key = change.key();
+            match change {
+                TransactionChange::Added(tx) if tree.get(&key).is_some() => {
+                    debug!(
+                        key = %hex::encode(key),
+                        "Added change for committed transaction, proving it as Modified",
+                    );
+                    TransactionChange::Modified(tx)
+                }
+                change => change,
+            }
+        })
+        .collect();
+
+    // Each change with its key's value before the batch, which the previous
+    // proof opens to and which goes on the wire as `prev_value`.
     let changes: Vec<(TransactionChange, Option<T::F>)> = coalesce_changes::<T::F>(changes)
         .into_iter()
         .filter_map(|change| {
-            let previous = tree.get(&change.key());
-            if previous.is_none()
-                && matches!(
-                    change,
-                    TransactionChange::Modified(_) | TransactionChange::Removed { .. }
-                )
-            {
-                warn!(
-                    key = %hex::encode(change.key()),
-                    change_type = match change {
-                        TransactionChange::Modified(_) => "Modified",
-                        TransactionChange::Removed { .. } => "Removed",
-                        _ => unreachable!(),
-                    },
-                    "Change for uncommitted transaction, skipping",
-                );
-                return None;
+            let key = change.key();
+            let previous = tree.get(&key);
+            match change {
+                TransactionChange::Modified(_) | TransactionChange::Removed { .. }
+                    if previous.is_none() =>
+                {
+                    debug!(
+                        key = %hex::encode(key),
+                        change_type = match change {
+                            TransactionChange::Modified(_) => "Modified",
+                            TransactionChange::Removed { .. } => "Removed",
+                            _ => unreachable!(),
+                        },
+                        "Change for uncommitted transaction, skipping",
+                    );
+                    None
+                }
+                change => Some((change, previous)),
             }
-            Some((change, previous))
         })
         .collect();
 
