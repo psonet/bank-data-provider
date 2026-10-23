@@ -119,6 +119,18 @@ impl FoldAccumulator {
     }
 }
 
+/// The fold of a batch sealed in several pools: the sum of the pools'
+/// folds in the field, as 32 bytes big-endian.
+///
+/// The fold is a sum of leaves, so the batch's is the sum of its pools',
+/// and this is what a settlement states over its seals (RFC-0015) and L2
+/// checks them against. Each input is a fold this module produced, so a
+/// field element; one that is not would be reduced, as L2 reduces the sum.
+pub fn sum_folds<'a>(folds: impl IntoIterator<Item = &'a [u8; 32]>) -> [u8; 32] {
+    let sum = folds.into_iter().map(|f| field_of(f)).sum::<Fr>();
+    field_to_be32(&sum)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +199,45 @@ mod tests {
         let mut low_bit_of_ctx = CTX;
         low_bit_of_ctx[31] ^= 1;
         assert_ne!(fold(&[a]), fold(&[(a.0, low_bit_of_ctx)]));
+    }
+
+    /// The batch fold of the cross-repo settlement fixture: two pools whose
+    /// folds sum past the modulus, so the sum wraps, as L2's `addmod` does.
+    #[test]
+    fn test_the_settlement_fixture_batch_fold_wraps_the_modulus() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../bdp-seal-codec/tests/fixtures/settlement_parity.json"
+        ))
+        .unwrap();
+        let be32 = |v: &serde_json::Value| -> [u8; 32] {
+            hex::decode(v.as_str().unwrap().trim_start_matches("0x"))
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let r = be32(&fixture["bn254_r"]);
+        assert_eq!(field_of(&r), Fr::from(0u64), "bn254_r is the field order");
+        let batch = &fixture["batch"];
+        let folds: Vec<[u8; 32]> = batch["seals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| be32(&s["f_fold"]))
+            .collect();
+        let sum = sum_folds(&folds);
+        assert_eq!(sum, be32(&batch["f_fold"]));
+        assert!(
+            folds.iter().all(|f| sum < *f),
+            "the integer sum exceeds the modulus, so the field sum wraps below both"
+        );
+    }
+
+    #[test]
+    fn test_folds_sum_like_one_accumulator() {
+        let a = ([0x11; 32], CTX);
+        let b = ([0x22; 32], CTX);
+        assert_eq!(sum_folds(&[fold(&[a]), fold(&[b])]), fold(&[a, b]));
+        assert_eq!(sum_folds(&[]), fold(&[]), "no pools fold to zero");
     }
 
     #[test]

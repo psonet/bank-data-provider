@@ -185,7 +185,7 @@ message TransactionChange {
   // a settlement currency, every such record also carries
   // `settlement_amount` in it (RFC-0017): the provider claims a record only
   // once it is settled, so the total over the fingerprinted records is a
-  // total in that currency, and it is what BatchSeal.certified_total
+  // total in that currency, and it is what BatchSettlement.certified_total
   // certifies.
   //
   // Absence is always final for this delivery. The provider does not serve a
@@ -272,8 +272,9 @@ message TransactionChange {
   //
   // A sync's fingerprinted records form one batch per pool, and each batch
   // has its own seal: the `SyncCommitment.seals` entry whose `pool_epoch`
-  // is this value. A consumer settles a record only under its own pool's
-  // seal, and a pool without one cannot be settled.
+  // is this value. The sync settles once over all its seals
+  // (`SyncCommitment.settlement`); a pool without a seal is not in it and
+  // cannot be settled.
   //
   // Like the fingerprint, a derived value carried beside the change: not
   // part of the content hash or the commitment root, and not covered by

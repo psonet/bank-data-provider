@@ -1,131 +1,145 @@
-//! The settlement statement of a `BatchSeal` (RFC-0015).
+//! The settlement of a sync (RFC-0015): the identifiers of its seals and of
+//! the settlement itself, and the statement the enclave signs once over the
+//! batch.
 //!
 //! ```text
+//! seal_id       = SHA-256("bdp-seal-id-v3" ‖ ctx(32) ‖ u64le(sequence) ‖ u32le(pool_epoch)
+//!                         ‖ u64le(count) ‖ f_fold(32))
+//! settlement_id = SHA-256("bdp-settlement-id-v1" ‖ ctx(32) ‖ u64le(sequence))
+//!
 //! settle_sig = Ed25519( DST ‖ 0x12
-//!                       ‖ ctx(32) ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key) ‖ rm_digest(32)
+//!                       ‖ ctx(32) ‖ rm_digest(32)
 //!                       ‖ lp(commitment_root) ‖ u64le(sequence)
-//!                       ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day)
-//!                       ‖ u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch) )
+//!                       ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto)
+//!                       ‖ u64le(worldwide_day) ‖ u64le(count) ‖ f_fold(32) )
 //! ```
 //!
-//! The enclave signs these bytes and every verifier rebuilds them from the
-//! seal and the enclosing commitment; nothing is parsed. **A cross-repo
-//! wire contract**: the L2 `SpendingUnitV2` rebuilds the same bytes to
-//! verify `settle_sig`, and `tests/fixtures/settlement_parity.json`, which
-//! this crate writes and the contract's parity test consumes, pins the
-//! layout on both sides. There is no
-//! version number inside: the statement is versioned by the domain
-//! separator and the tag (RFC-0008), and `count` and `f_fold` were
-//! appended, not interleaved, when the v3 seal added them, so the rest of
-//! the message is byte-identical to the v2 one. `pool_epoch` was appended
-//! after them the same way. A seal that discloses no fold is refused at
-//! the wire boundary rather than rebuilt under a guessed layout.
+//! A sync claims records under one context and the fingerprint service
+//! records each claim in a **claim pool**, so a sync whose records settled
+//! across a key-epoch boundary is sealed once per pool. It is settled
+//! **once**: the enclave signs the batch's totals over every pool it sealed
+//! — `count` and `worldwide_day` the sum and the latest of the seals', and
+//! `f_fold` their sum in the BN254 scalar field, since the fold is a sum of
+//! leaves in that field — and L2 checks that the seals it is handed add up
+//! to them. L2 recomputes every `seal_id` from the seal's own contents, so
+//! for one `(ctx, sequence)` each pool has exactly one id the chain
+//! accepts, and leaving a pool out, adding one or swapping in another
+//! sync's changes the ids or the sums the enclave signed.
 //!
-//! Two epochs are signed, and they answer different questions. `fs_epoch`
-//! is the committee's *signing* epoch: which key vouched for the batch.
-//! `pool_epoch` is the claim pool the batch was accumulated in: which set
-//! of records is settled. A sync whose records settled in two epochs is
-//! sealed once per pool under one `context`, and an attempt re-run from the
-//! same cursor proposes a sibling over the same pool under a new `seal_id`,
-//! so L2's settle-once rule keys on `(context, pool_epoch)`. Signing the
-//! pool is what lets it: unsigned, a submitter could relabel a sibling
-//! attempt with another pool and settle the same records twice.
+//! The settlement is named by `settlement_id`, which L2 stores per context,
+//! settle-once. A re-run of the sync from the same cursor keeps the context
+//! and advances `sequence`, so it is a sibling settlement of the same
+//! context, and only one of them settles.
 //!
-//! The committee's hash-to-curve tag (`handle_dst`) travels beside the key
-//! on the wire but is **not** in the signed bytes: it says how the enclave
-//! checked the handle signature, and the key it checked against is what
-//! the statement binds.
+//! **A cross-repo wire contract**: the L2 `SpendingUnitV2` rebuilds the
+//! same identifiers and bytes, and `tests/fixtures/settlement_parity.json`,
+//! which this crate writes and the contract's parity test consumes, pins
+//! them on both sides. There is no version number inside the statement: it
+//! is versioned by the domain separator and the tag (RFC-0008). This
+//! layout replaces the per-pool one that carried `seal_id`, `fs_epoch`,
+//! `fs_group_key` and `pool_epoch`; the two differ in length, so a
+//! signature under one never verifies under the other.
 //!
-//! Neither is the signing epoch's directory entry (`epoch_entry_canonical`
-//! and `epoch_entry_sig_prev` on the wire, [`crate::epoch_entry`]). The
-//! enclave checked the entry names `fs_group_key` and carries it, but
-//! what makes the entry true is the previous epoch's committee signature
-//! over it, which L2 verifies under the previous epoch's key and this side
-//! cannot. An enclave signature over the entry would add nothing to that:
-//! the statement bound here is *which key the handle was verified under*,
-//! and the entry is the chain's evidence that the key is the committee's.
-//! Because `settle_sig` covers neither field, a consumer must re-check
-//! `pk_att == fs_group_key` on the entry it received; the enclave's check is
-//! fail-fast for a broken service, not a binding a verifier can lean on.
+//! The committee keys the seals were certified under are not in the
+//! statement: L2 verifies every seal's handle under the key its own epoch
+//! directory holds, so the enclave restating the key would add nothing.
+
+use sha2::{Digest, Sha256};
 
 use crate::domain::{tagged_message, TAG_SETTLEMENT};
 use crate::wire::push_len_prefixed;
 
-/// The settlement facts of one `BatchSeal`, borrowed from wherever the
-/// caller holds them: the seal itself, the enclosing commitment and the
-/// deployment registration.
+/// Domain of the seal id derivation.
+pub const SEAL_ID_DOMAIN: &[u8] = b"bdp-seal-id-v3";
+
+/// Domain of the settlement id derivation.
+pub const SETTLEMENT_ID_DOMAIN: &[u8] = b"bdp-settlement-id-v1";
+
+/// The most pool seals one settlement carries; L2 refuses more.
 ///
-/// Every value is on the wire or recomputed by the verifier: `fs_group_key`
-/// is the key the enclave verified the committee's handle under, as the
-/// seal discloses it — a verifier holds no committee configuration to
-/// compare it against, and whether it is the committee's key for `fs_epoch`
-/// is answered at L2 against the epoch directory.
+/// The provider claims records that settled under 22 days ago (whole days,
+/// truncated) and up to a few minutes ahead, so one sync spans a little
+/// over 22 days, which touches at most five weekly pools. A sync that
+/// would need more seals fails rather than settle without some of its
+/// pools (`bdp-fingerprint` ties its eligibility window to this bound).
+pub const MAX_SEALS: usize = 5;
+
+/// `SHA-256("bdp-seal-id-v3" ‖ ctx ‖ u64le(sequence) ‖ u32le(pool_epoch)
+/// ‖ u64le(count) ‖ f_fold)`: the id of one pool's seal in one sync.
+///
+/// `sequence` is the account's commitment sequence, shared by every seal of
+/// the sync and advanced by the commitment stage before anything is sealed
+/// (RFC-0012), so a re-run from the same cursor derives new ids. `count`
+/// and `f_fold` are the pool's tally, known before the proposal, so within
+/// one sync the id is fixed and a retried proposal re-sends the identical
+/// tuple; and since the id is a function of the contents, the same id with
+/// other contents cannot exist. L2 recomputes it rather than reading it.
+pub fn seal_id(
+    ctx: &[u8; 32],
+    sequence: u64,
+    pool_epoch: u32,
+    count: u64,
+    f_fold: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(SEAL_ID_DOMAIN);
+    h.update(ctx);
+    h.update(sequence.to_le_bytes());
+    h.update(pool_epoch.to_le_bytes());
+    h.update(count.to_le_bytes());
+    h.update(f_fold);
+    h.finalize().into()
+}
+
+/// `SHA-256("bdp-settlement-id-v1" ‖ ctx ‖ u64le(sequence))`: the id of a
+/// sync's settlement, what L2 records against `ctx` once it settles.
+pub fn settlement_id(ctx: &[u8; 32], sequence: u64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(SETTLEMENT_ID_DOMAIN);
+    h.update(ctx);
+    h.update(sequence.to_le_bytes());
+    h.finalize().into()
+}
+
+/// The settlement facts of one sync, borrowed from wherever the caller
+/// holds them: the settlement on the wire, the enclosing commitment and the
+/// deployment registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettlementFields<'a> {
-    /// The deduplication context the seal covers.
+    /// The deduplication context every seal of the sync was made under.
     pub context: &'a [u8; 32],
-    /// This batch's seal id.
-    pub seal_id: &'a [u8],
-    /// The committee signing epoch that certified the batch: the epoch of
-    /// the key the handle verified under, not of the claim pool.
-    pub fs_epoch: u32,
-    /// The committee's public key for that epoch, compressed BLS12-381 G2,
-    /// as the enclave verified the handle against it.
-    pub fs_group_key: &'a [u8],
     /// Digest of the runtime manifest the enclave booted with: registered
     /// at L2, or recomputed by a consumer from the disclosed manifest, so a
-    /// seal by this key under another manifest (another data source) fails.
+    /// settlement by this key under another manifest (another data source)
+    /// fails.
     pub rm_digest: &'a [u8; 32],
     /// The enclosing commitment's root: the committed state the total was
     /// computed from.
     pub commitment_root: &'a [u8],
     /// The enclosing commitment's per-account sequence (RFC-0012).
     pub sequence: u64,
-    /// ISO 4217 numeric currency code of the certified total.
+    /// ISO 4217 numeric currency code of the batch total.
     pub currency: u16,
-    /// Whole units of the certified total.
+    /// Whole units of the batch total.
     pub units: u64,
-    /// Atto (10⁻¹⁸) units of the certified total.
+    /// Atto (10⁻¹⁸) units of the batch total.
     pub atto: u64,
-    /// The settlement day the batch is dated to.
+    /// The latest settlement day any seal of the batch is dated to.
     pub worldwide_day: u64,
-    /// Distinct fingerprints the batch claimed under `context`, as the
-    /// committee's handle certified them (`BatchSeal.count`).
+    /// Distinct fingerprints the batch claimed: the sum of the seals'
+    /// certified counts.
     pub count: u64,
-    /// The fold of those fingerprints under `context`, likewise certified
-    /// (`BatchSeal.f_fold`).
+    /// The fold of those fingerprints: the sum of the seals' certified
+    /// folds modulo the BN254 scalar field order, 32 bytes big-endian.
     pub f_fold: &'a [u8; 32],
-    /// The claim pool the batch was accumulated in: the key epoch its
-    /// records were claimed under (`BatchSeal.pool_epoch`). Not `fs_epoch`,
-    /// which is the epoch of the key that certified it.
-    pub pool_epoch: u32,
 }
 
 impl SettlementFields<'_> {
     /// The statement body, before the domain separator and tag.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            32 + 4
-                + self.seal_id.len()
-                + 4
-                + 4
-                + self.fs_group_key.len()
-                + 32
-                + 4
-                + self.commitment_root.len()
-                + 8
-                + 2
-                + 8
-                + 8
-                + 8
-                + 8
-                + 32
-                + 4,
-        );
+        let mut out =
+            Vec::with_capacity(32 + 32 + 4 + self.commitment_root.len() + 8 + 2 + 8 * 5 + 32);
         out.extend_from_slice(self.context);
-        push_len_prefixed(&mut out, self.seal_id);
-        out.extend_from_slice(&self.fs_epoch.to_le_bytes());
-        push_len_prefixed(&mut out, self.fs_group_key);
         out.extend_from_slice(self.rm_digest);
         push_len_prefixed(&mut out, self.commitment_root);
         out.extend_from_slice(&self.sequence.to_le_bytes());
@@ -135,7 +149,6 @@ impl SettlementFields<'_> {
         out.extend_from_slice(&self.worldwide_day.to_le_bytes());
         out.extend_from_slice(&self.count.to_le_bytes());
         out.extend_from_slice(self.f_fold);
-        out.extend_from_slice(&self.pool_epoch.to_le_bytes());
         out
     }
 
@@ -155,9 +168,6 @@ mod tests {
     fn test_layout_is_pinned() {
         let fields = SettlementFields {
             context: &[0xC7; 32],
-            seal_id: &[0x51; 3],
-            fs_epoch: 9,
-            fs_group_key: &[0xAB; 2],
             rm_digest: &[0x5A; 32],
             commitment_root: &[0x11; 1],
             sequence: 4,
@@ -167,14 +177,10 @@ mod tests {
             worldwide_day: 20_000,
             count: 2,
             f_fold: &[0xF0; 32],
-            pool_epoch: 8,
         };
         let body = fields.to_bytes();
         let mut expected = Vec::new();
         expected.extend_from_slice(&[0xC7; 32]);
-        expected.extend_from_slice(&[3, 0, 0, 0, 0x51, 0x51, 0x51]);
-        expected.extend_from_slice(&9u32.to_le_bytes());
-        expected.extend_from_slice(&[2, 0, 0, 0, 0xAB, 0xAB]);
         expected.extend_from_slice(&[0x5A; 32]);
         expected.extend_from_slice(&[1, 0, 0, 0, 0x11]);
         expected.extend_from_slice(&4u64.to_le_bytes());
@@ -184,11 +190,23 @@ mod tests {
         expected.extend_from_slice(&20_000u64.to_le_bytes());
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.extend_from_slice(&[0xF0; 32]);
-        expected.extend_from_slice(&8u32.to_le_bytes());
         assert_eq!(body, expected);
         let msg = fields.signing_message();
         assert_eq!(&msg[..14], b"bdp-enclave-v1");
         assert_eq!(msg[14], TAG_SETTLEMENT);
         assert_eq!(&msg[15..], &body[..]);
+    }
+
+    #[test]
+    fn test_every_input_moves_the_ids() {
+        let ctx = [0xC7; 32];
+        let id = seal_id(&ctx, 9, 5, 42, &[0xF0; 32]);
+        assert_ne!(id, seal_id(&[0xC8; 32], 9, 5, 42, &[0xF0; 32]));
+        assert_ne!(id, seal_id(&ctx, 10, 5, 42, &[0xF0; 32]));
+        assert_ne!(id, seal_id(&ctx, 9, 6, 42, &[0xF0; 32]));
+        assert_ne!(id, seal_id(&ctx, 9, 5, 43, &[0xF0; 32]));
+        assert_ne!(id, seal_id(&ctx, 9, 5, 42, &[0xF1; 32]));
+        assert_ne!(settlement_id(&ctx, 9), settlement_id(&ctx, 10));
+        assert_ne!(settlement_id(&ctx, 9), settlement_id(&[0xC8; 32], 9));
     }
 }

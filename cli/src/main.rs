@@ -49,6 +49,8 @@ use bdp_grpc::net::pso::sra::provider::common::v1::{
 use pilota::pb::well_known_types::any::Any;
 
 // Verification
+use bdp_seal_codec::settlement::{seal_id, settlement_id};
+use bdp_sync_prover::fold::sum_folds;
 use bdp_sync_validator::{
     check_srs_digest, compute_content_hash, compute_id_hash, crl_ders, currency_code,
     currency_name, decode_committee_key, decode_seal_fold, evidence_digest, install_srs_from_spec,
@@ -2615,12 +2617,10 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let mut prev_commitment_root = Vec::new();
     let mut commitment_sequence: u64 = 0;
     struct DisclosedSeal {
-        context: [u8; 32],
         seal_id: Vec<u8>,
         /// The committee signing epoch the handle was certified under.
         fs_epoch: u32,
-        /// The claim pool the seal settles: signed, and what L2's
-        /// settle-once rule keys on beside the context.
+        /// The claim pool the seal certifies: inside `seal_id`.
         pool_epoch: u32,
         /// The committee key the enclave verified the handle under, as the
         /// seal discloses it (RFC-0015).
@@ -2633,13 +2633,22 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         /// Their fold under the context, as disclosed — 32 bytes, or
         /// absent on a seal older than the v3 contract.
         f_fold: Vec<u8>,
+        worldwide_day: u64,
+    }
+    /// The sync's settlement over its seals (RFC-0015).
+    struct DisclosedSettlement {
+        context: [u8; 32],
+        settlement_id: Vec<u8>,
         currency: u16,
         units: u64,
         atto: u64,
         worldwide_day: u64,
+        count: u64,
+        f_fold: Vec<u8>,
         settle_sig: Vec<u8>,
     }
     let mut disclosed_seals: Vec<DisclosedSeal> = Vec::new();
+    let mut disclosed_settlement: Option<DisclosedSettlement> = None;
     let mut commitment_tx_count = 0u64;
 
     // Timing accumulators.
@@ -2933,12 +2942,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     prev_commitment_root = commitment.prev_commitment_root.to_vec();
                     commitment_tx_count = commitment.transaction_count;
                     commitment_sequence = commitment.sequence;
-                    // RFC-0015: the settlement certificates of this sync.
+                    // RFC-0015: the seals of this sync and its settlement.
                     disclosed_seals = commitment
                         .seals
                         .iter()
                         .map(|seal| DisclosedSeal {
-                            context: seal.context.as_ref().try_into().unwrap_or([0u8; 32]),
                             seal_id: seal.seal_id.to_vec(),
                             fs_epoch: seal.fs_epoch,
                             pool_epoch: seal.pool_epoch,
@@ -2946,17 +2954,40 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                             handle_dst: seal.handle_dst.to_string(),
                             count: seal.count,
                             f_fold: seal.f_fold.to_vec(),
-                            currency: seal
-                                .certified_total
-                                .as_ref()
-                                .map(|m| m.currency.inner() as u16)
-                                .unwrap_or(0),
-                            units: seal.certified_total.as_ref().map(|m| m.units).unwrap_or(0),
-                            atto: seal.certified_total.as_ref().map(|m| m.atto).unwrap_or(0),
                             worldwide_day: seal.worldwide_day,
-                            settle_sig: seal.settle_sig.to_vec(),
                         })
                         .collect();
+                    disclosed_settlement =
+                        commitment
+                            .settlement
+                            .as_ref()
+                            .map(|settlement| DisclosedSettlement {
+                                context: settlement
+                                    .context
+                                    .as_ref()
+                                    .try_into()
+                                    .unwrap_or([0u8; 32]),
+                                settlement_id: settlement.settlement_id.to_vec(),
+                                currency: settlement
+                                    .certified_total
+                                    .as_ref()
+                                    .map(|m| m.currency.inner() as u16)
+                                    .unwrap_or(0),
+                                units: settlement
+                                    .certified_total
+                                    .as_ref()
+                                    .map(|m| m.units)
+                                    .unwrap_or(0),
+                                atto: settlement
+                                    .certified_total
+                                    .as_ref()
+                                    .map(|m| m.atto)
+                                    .unwrap_or(0),
+                                worldwide_day: settlement.worldwide_day,
+                                count: settlement.count,
+                                f_fold: settlement.f_fold.to_vec(),
+                                settle_sig: settlement.settle_sig.to_vec(),
+                            });
 
                     // Extract enclave public key.
                     let pk_bytes: &[u8] = commitment.enclave_public_key.as_ref();
@@ -3906,26 +3937,83 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             }
         }
 
-        // RFC-0015: every seal's settle_sig, under the stream's enclave key
-        // and the committee key the seal itself discloses. Nothing is
-        // configured for this: the enclave verified the committee's handle
-        // under that key and bound it into the signature, so the seal is
-        // checkable on its own. Whether the key is the committee's key for
-        // the epoch is L2's question, against the committee's directory.
+        // RFC-0015: the sync's one settle_sig under the stream's enclave
+        // key, over totals its seals must add up to, each seal's id
+        // rederived from its own contents. Nothing is configured for this.
+        // Whether each seal's committee key is the committee's key for its
+        // epoch, and the handle signature under it, are L2's checks against
+        // the committee's directory.
         if !disclosed_seals.is_empty() {
+            // `None`: no manifest, so nothing to rebuild the signed message
+            // with; the settlement is not checked.
+            let check_settlement = |rm: &[u8; 32]| -> Result<(), String> {
+                let Some(s) = disclosed_settlement.as_ref() else {
+                    return Err("absent: nothing settles these seals".into());
+                };
+                let f_fold = decode_seal_fold(&s.f_fold)?;
+                if s.settlement_id != settlement_id(&s.context, commitment_sequence) {
+                    return Err("settlement_id is not this sync's".into());
+                }
+                if !disclosed_seals
+                    .windows(2)
+                    .all(|w| w[0].pool_epoch < w[1].pool_epoch)
+                {
+                    return Err("seals are not in strictly ascending pool order".into());
+                }
+                let mut folds = Vec::with_capacity(disclosed_seals.len());
+                for seal in &disclosed_seals {
+                    let fold = decode_seal_fold(&seal.f_fold)?;
+                    let id = seal_id(
+                        &s.context,
+                        commitment_sequence,
+                        seal.pool_epoch,
+                        seal.count,
+                        &fold,
+                    );
+                    if seal.seal_id != id {
+                        return Err(format!(
+                            "the seal of pool {} does not derive its seal_id from its contents",
+                            seal.pool_epoch
+                        ));
+                    }
+                    folds.push(fold);
+                }
+                let count = disclosed_seals
+                    .iter()
+                    .try_fold(0u64, |sum, seal| sum.checked_add(seal.count));
+                let day = disclosed_seals.iter().map(|seal| seal.worldwide_day).max();
+                if count != Some(s.count)
+                    || day != Some(s.worldwide_day)
+                    || sum_folds(&folds) != f_fold
+                {
+                    return Err("the seals do not add up to the settlement's totals".into());
+                }
+                let fields = SettlementFields {
+                    context: &s.context,
+                    rm_digest: rm,
+                    commitment_root: &commitment_root,
+                    sequence: commitment_sequence,
+                    currency: s.currency,
+                    units: s.units,
+                    atto: s.atto,
+                    worldwide_day: s.worldwide_day,
+                    count: s.count,
+                    f_fold: &f_fold,
+                };
+                <&[u8; 64]>::try_from(s.settle_sig.as_slice())
+                    .ok()
+                    .filter(|sig| verify_settlement_signature(&fields, sig, &pk).is_ok())
+                    .map(|_| ())
+                    .ok_or_else(|| "settle_sig FAILED".to_string())
+            };
+            let settled = rm_digest.as_ref().map(check_settlement);
             let mut verified = 0usize;
             let mut unverifiable = 0usize;
             for (i, seal) in disclosed_seals.iter().enumerate() {
-                // A seal is signed over the manifest digest, so a stream
-                // that disclosed no manifest has nothing to check it with.
-                let Some(rm) = rm_digest.as_ref() else {
-                    unverifiable += 1;
-                    eprintln!("  Seal #{}:        no manifest, seal not checked", i + 1);
-                    continue;
-                };
                 eprintln!(
-                    "  Seal #{}:        committee key {} dst {} (epoch {})",
+                    "  Seal #{}:        pool {}, committee key {} dst {} (epoch {})",
                     i + 1,
+                    seal.pool_epoch,
                     hex::encode(&seal.fs_group_key[..seal.fs_group_key.len().min(8)]),
                     if seal.handle_dst.is_empty() {
                         "-"
@@ -3941,62 +4029,33 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
                     continue;
                 }
-                // The batch's contents are part of what the enclave signed
-                // (RFC-0015 v3). A seal that discloses no fold is one this
-                // verifier refuses rather than checks under a guessed
-                // message.
-                let f_fold = match decode_seal_fold(&seal.f_fold) {
-                    Ok(fold) => fold,
-                    Err(why) => {
-                        eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
-                        continue;
-                    }
-                };
-                eprintln!(
-                    "  Seal #{}:        {} claimed record(s), fold {}, ctx {}",
-                    i + 1,
-                    seal.count,
-                    hex::encode(&f_fold[..8]),
-                    hex::encode(&seal.context[..]),
-                );
-                let fields = SettlementFields {
-                    context: &seal.context,
-                    seal_id: &seal.seal_id,
-                    count: seal.count,
-                    f_fold: &f_fold,
-                    fs_epoch: seal.fs_epoch,
-                    fs_group_key: &seal.fs_group_key,
-                    rm_digest: rm,
-                    commitment_root: &commitment_root,
-                    sequence: commitment_sequence,
-                    currency: seal.currency,
-                    units: seal.units,
-                    atto: seal.atto,
-                    worldwide_day: seal.worldwide_day,
-                    pool_epoch: seal.pool_epoch,
-                };
-                let ok = <&[u8; 64]>::try_from(seal.settle_sig.as_slice())
-                    .ok()
-                    .is_some_and(|sig| verify_settlement_signature(&fields, sig, &pk).is_ok());
-                if ok {
-                    verified += 1;
-                } else {
-                    eprintln!(
-                        "  Seal #{}:        settle_sig FAILED \u{2717} (ctx {}, pool {}, signing epoch {}, {} units of {} on day {})",
-                        i + 1,
-                        hex::encode(&seal.context[..8]),
-                        seal.pool_epoch,
-                        seal.fs_epoch,
-                        seal.units,
-                        seal.currency,
-                        seal.worldwide_day
-                    );
+                match &settled {
+                    None => unverifiable += 1,
+                    Some(Ok(())) => verified += 1,
+                    Some(Err(_)) => {}
                 }
+            }
+            match &settled {
+                None => eprintln!("  Settlement:     no manifest, not checked"),
+                Some(Ok(())) => {
+                    if let Some(s) = &disclosed_settlement {
+                        eprintln!(
+                            "  Settlement:     {} claimed record(s) in {} pool(s), {} units of {} on day {}, ctx {} \u{2713}",
+                            s.count,
+                            disclosed_seals.len(),
+                            s.units,
+                            s.currency,
+                            s.worldwide_day,
+                            hex::encode(s.context),
+                        );
+                    }
+                }
+                Some(Err(why)) => eprintln!("  Settlement:     {why} \u{2717}"),
             }
             let total = disclosed_seals.len();
             let (mark, reject_under_production) = seal_summary(verified, unverifiable, total);
             eprintln!(
-                "  Seals:          {verified}/{total} verified under the enclave key {mark}{}",
+                "  Seals:          {verified}/{total} settled under the enclave key {mark}{}",
                 if unverifiable > 0 {
                     format!(" ({unverifiable} not verifiable)")
                 } else {
@@ -4060,17 +4119,19 @@ const SEAL_MARK_OK: &str = "\u{2713}";
 /// A seal this verifier could not check: the stream disclosed no runtime
 /// manifest, whose digest the signature covers.
 const SEAL_MARK_UNVERIFIABLE: &str = "?";
-/// A seal whose `settle_sig` did not verify.
+/// A seal whose committee key is not a point, or whose settlement did not
+/// verify: absent, ids that do not rederive, sums that do not add up, or a
+/// `settle_sig` that does not verify.
 const SEAL_MARK_FAILED: &str = "\u{2717}";
 
 /// The mark for the seal summary line and whether the stream is rejected
 /// under `--require-production` (RFC-0015).
 ///
 /// A seal nobody could check has not verified: the tick is only for a
-/// stream whose every seal verified, `?` is for one this verifier lacks
-/// the manifest to judge, and `✗` for one that failed — a signature that
-/// did not verify, or a committee key that is not a point — which is a
-/// rejection for any verifier, production or not.
+/// stream whose every seal is settled by a settlement that verified, `?` is
+/// for one this verifier lacks the manifest to judge, and `✗` for one that
+/// failed — a settlement that did not verify, or a committee key that is
+/// not a point — which is a rejection for any verifier, production or not.
 fn seal_summary(verified: usize, unverifiable: usize, total: usize) -> (&'static str, bool) {
     let failed = total.saturating_sub(verified + unverifiable);
     if failed > 0 {

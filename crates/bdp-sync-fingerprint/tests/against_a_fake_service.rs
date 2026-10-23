@@ -1278,8 +1278,14 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     );
     assert_eq!(
         proposal.seal_id.as_ref(),
-        &seal_id(&ctx, fake.committee.epoch, SEQUENCE),
-        "the seal id derives from the cursor, the pool and the commitment sequence: this sync's attempt",
+        &seal_id(
+            &ctx,
+            SEQUENCE,
+            fake.committee.epoch,
+            proposal.count,
+            &<[u8; 32]>::try_from(proposal.f_fold.as_ref()).expect("32 bytes"),
+        ),
+        "the seal id derives from the cursor, the commitment sequence and the pool's tally: this sync's attempt",
     );
     assert_eq!(proposal.attester.as_ref(), &attester);
     assert_eq!(
@@ -1305,10 +1311,12 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
         "the fold is over exactly the fingerprints the service recorded as ours",
     );
 
-    // What came back, signed by the enclave over what the committee stated.
-    assert_eq!(summary.seals.len(), 1, "one context, one seal");
+    // What came back: the pool's seal as the committee stated it, and the
+    // enclave's settlement over it.
+    assert_eq!(summary.seals.len(), 1, "one pool, one seal");
     let seal = &summary.seals[0];
-    assert_eq!(seal.context, ctx);
+    let settlement = summary.settlement.as_ref().expect("a sealed sync settles");
+    assert_eq!(settlement.context, ctx);
     assert_eq!(seal.fs_epoch, fake.committee.epoch);
     assert_eq!(seal.worldwide_day, fake.committee.worldwide_day);
     assert_eq!(
@@ -1332,33 +1340,38 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
         "the seal discloses the batch's contents: the tally the certificate covers",
     );
     assert_eq!(
-        (seal.currency, seal.units, seal.atto),
+        (settlement.currency, settlement.units, settlement.atto),
         (978, 24, 680_000_000_000_000_000),
         "the certified total is the sum over the records the batch won",
     );
+    assert_eq!(
+        (
+            settlement.count,
+            settlement.f_fold,
+            settlement.worldwide_day
+        ),
+        (seal.count, seal.f_fold, seal.worldwide_day),
+        "one pool: the batch totals are the seal's",
+    );
 
-    let signature = <[u8; 64]>::try_from(seal.settle_sig.as_slice()).expect("Ed25519");
+    let signature = <[u8; 64]>::try_from(settlement.settle_sig.as_slice()).expect("Ed25519");
     verify_settlement_signature(
         &SettlementFields {
-            context: &seal.context,
-            seal_id: &seal.seal_id,
-            count: seal.count,
-            f_fold: &seal.f_fold,
-            fs_epoch: seal.fs_epoch,
-            fs_group_key: &seal.fs_group_key,
+            context: &settlement.context,
             rm_digest: enclave.rm_digest(),
             commitment_root: summary.batch.commitment_root.as_ref(),
             sequence: summary.batch.sequence,
-            currency: seal.currency,
-            units: seal.units,
-            atto: seal.atto,
-            worldwide_day: seal.worldwide_day,
-            pool_epoch: seal.pool_epoch,
+            currency: settlement.currency,
+            units: settlement.units,
+            atto: settlement.atto,
+            worldwide_day: settlement.worldwide_day,
+            count: settlement.count,
+            f_fold: &settlement.f_fold,
         },
         &signature,
         &enclave.public_key(),
     )
-    .expect("the seal verifies under the stream's enclave key");
+    .expect("the settlement verifies under the stream's enclave key");
 
     // The certificate the committee made is rebuildable from the seal's own
     // fields: the same bytes the enclave checked the threshold signature
@@ -1367,7 +1380,7 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     assert!(
         bdp_sync_prover::verify_handle(&bdp_sync_prover::CommitteeHandle {
             attester,
-            ctx: seal.context,
+            ctx,
             seal_id: seal.seal_id.clone(),
             count: seal.count,
             f_fold: seal.f_fold,
@@ -1376,7 +1389,7 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
             dst: seal.handle_dst.clone().into_bytes(),
             signature: fake.committee.sign(&handle_message(
                 &attester,
-                &seal.context,
+                &ctx,
                 &seal.seal_id,
                 seal.count,
                 &seal.f_fold,
@@ -1393,11 +1406,11 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
 }
 
 /// A sync whose records the service recorded in two pools (they settled in
-/// two key epochs) is sealed once per pool: two proposals naming their
-/// pools, two seal ids from one context, two enclave signatures, each
-/// over its own pool's count and total (RFC-0015, PL-408).
+/// two key epochs) is sealed once per pool and settled once: two proposals
+/// naming their pools, two seal ids from one context, and one enclave
+/// signature over the totals of both (RFC-0015).
 #[tokio::test]
-async fn a_sync_straddling_an_epoch_boundary_is_sealed_once_per_pool() {
+async fn a_sync_straddling_an_epoch_boundary_is_sealed_once_per_pool_and_settled_once() {
     let (fake, _enclave, metrics, summary) = sealed_sync(
         FakeFs::sealing().with_late_items(&["t2"]),
         10,
@@ -1420,24 +1433,31 @@ async fn a_sync_straddling_an_epoch_boundary_is_sealed_once_per_pool() {
     );
 
     assert_eq!(summary.seals.len(), 2, "one seal per pool");
-    let ctx = summary.seals[0].context;
-    assert!(
-        summary.seals.iter().all(|s| s.context == ctx),
-        "one context"
-    );
-    let ids: BTreeSet<Vec<u8>> = summary.seals.iter().map(|s| s.seal_id.clone()).collect();
+    let settlement = summary.settlement.as_ref().expect("settled once");
+    let ctx = settlement.context;
     assert_eq!(
-        ids,
-        BTreeSet::from([
-            seal_id(&ctx, epoch, SEQUENCE).to_vec(),
-            seal_id(&ctx, epoch + 1, SEQUENCE).to_vec(),
-        ]),
-        "one seal id per pool, from the same cursor and sequence"
+        summary
+            .seals
+            .iter()
+            .map(|s| (s.pool_epoch, s.seal_id.clone()))
+            .collect::<Vec<_>>(),
+        summary
+            .seals
+            .iter()
+            .zip([epoch, epoch + 1])
+            .map(|(s, pool)| (
+                pool,
+                seal_id(&ctx, SEQUENCE, pool, s.count, &s.f_fold).to_vec()
+            ))
+            .collect::<Vec<_>>(),
+        "one seal id per pool, ascending, from the same cursor and sequence"
     );
-    assert!(summary
-        .seals
-        .iter()
-        .all(|s| s.count == 1 && !s.settle_sig.is_empty()));
+    assert!(summary.seals.iter().all(|s| s.count == 1));
+    assert_eq!(settlement.count, 2, "the settlement sums the pools");
+    assert_eq!(
+        settlement.f_fold,
+        bdp_sync_prover::fold::sum_folds(summary.seals.iter().map(|s| &s.f_fold))
+    );
     assert_eq!(seals_counted(&metrics, "sealed"), 2);
 }
 
@@ -1528,8 +1548,9 @@ async fn a_batch_with_a_refused_record_seals_over_the_settled_ones() {
         seal.count, 1,
         "over the one record the batch settled and won"
     );
+    let settlement = summary.settlement.as_ref().expect("settled");
     assert_eq!(
-        (seal.currency, seal.units, seal.atto),
+        (settlement.currency, settlement.units, settlement.atto),
         (840, 13, 574_000_000_000_000_000),
         "the certified total is the settlement amount, in the request's currency",
     );
@@ -1666,6 +1687,7 @@ async fn a_batch_the_service_holds_differently_is_not_sealed() {
     let (fake, _enclave, metrics, summary) = sealed_sync(fake, 10, &["t1"]).await;
 
     assert!(summary.seals.is_empty());
+    assert!(summary.settlement.is_none());
     assert_eq!(seals_counted(&metrics, "committee_error"), 1);
     assert_eq!(
         fake.proposals.lock().expect("lock poisoned").len(),
@@ -1763,20 +1785,25 @@ async fn a_rerun_from_the_same_cursor_proposes_a_new_attempt() {
     };
     assert_eq!(summary.seals.len(), 1);
     assert_eq!(seals_counted(&metrics, "sealed"), 1);
-    let ctx = summary.seals[0].context;
+    let settlement = summary.settlement.as_ref().expect("settled");
+    let ctx = settlement.context;
     let epoch = fake.committee.epoch;
+    let seal = &summary.seals[0];
+    let id = |sequence| seal_id(&ctx, sequence, epoch, seal.count, &seal.f_fold);
     assert_eq!(
-        summary.seals[0].seal_id,
-        seal_id(&ctx, epoch, SEQUENCE + 1).to_vec(),
+        seal.seal_id,
+        id(SEQUENCE + 1).to_vec(),
         "the re-run's own attempt"
+    );
+    assert_eq!(
+        settlement.settlement_id,
+        bdp_seal_codec::settlement::settlement_id(&ctx, SEQUENCE + 1),
+        "a sibling settlement of the same context"
     );
     let ids: Vec<[u8; 32]> = fake.attempts().iter().map(|a| a.seal_id).collect();
     assert_eq!(
         ids,
-        vec![
-            seal_id(&ctx, epoch, SEQUENCE),
-            seal_id(&ctx, epoch, SEQUENCE + 1)
-        ],
+        vec![id(SEQUENCE), id(SEQUENCE + 1)],
         "two sibling attempts at one pool"
     );
 }
@@ -1797,6 +1824,7 @@ async fn a_rerun_that_claims_fewer_records_cannot_seal_the_pool() {
         unreachable!("one page, released with the commitment")
     };
     assert!(summary.seals.is_empty());
+    assert!(summary.settlement.is_none());
     assert_eq!(seals_counted(&metrics, "committee_error"), 1);
     assert_eq!(fake.attempts().len(), 1, "only the first run's attempt");
 }
@@ -1818,28 +1846,25 @@ async fn a_lost_seal_answer_is_recovered_by_reading_the_finalized_record() {
     assert_eq!(seal.fs_epoch, fake.committee.epoch);
     assert_eq!(seal.fs_group_key, fake.committee.group_key());
 
-    let signature = <[u8; 64]>::try_from(seal.settle_sig.as_slice()).expect("Ed25519");
+    let settlement = summary.settlement.as_ref().expect("settled");
+    let signature = <[u8; 64]>::try_from(settlement.settle_sig.as_slice()).expect("Ed25519");
     verify_settlement_signature(
         &SettlementFields {
-            context: &seal.context,
-            seal_id: &seal.seal_id,
-            count: seal.count,
-            f_fold: &seal.f_fold,
-            fs_epoch: seal.fs_epoch,
-            fs_group_key: &seal.fs_group_key,
+            context: &settlement.context,
             rm_digest: enclave.rm_digest(),
             commitment_root: summary.batch.commitment_root.as_ref(),
             sequence: summary.batch.sequence,
-            currency: seal.currency,
-            units: seal.units,
-            atto: seal.atto,
-            worldwide_day: seal.worldwide_day,
-            pool_epoch: seal.pool_epoch,
+            currency: settlement.currency,
+            units: settlement.units,
+            atto: settlement.atto,
+            worldwide_day: settlement.worldwide_day,
+            count: settlement.count,
+            f_fold: &settlement.f_fold,
         },
         &signature,
         &enclave.public_key(),
     )
-    .expect("a recovered certificate signs the same seal");
+    .expect("a recovered certificate settles the same batch");
 
     assert_eq!(
         fake.proposals.lock().expect("lock poisoned").len(),
