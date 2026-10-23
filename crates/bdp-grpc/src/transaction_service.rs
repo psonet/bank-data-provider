@@ -422,7 +422,7 @@ where
                             claim_pool_epoch: fingerprinted
                                 .claim
                                 .as_ref()
-                                .map(|c| c.fingerprint.fs_epoch())
+                                .map(|c| c.fingerprint.pool_epoch())
                                 .unwrap_or_default(),
                             prev_value: proved.prev_value.clone().unwrap_or_default().into(),
                             // RFC-0017: the amount in the request's settlement

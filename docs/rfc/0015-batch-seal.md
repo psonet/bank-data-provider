@@ -271,13 +271,15 @@ reserved.
   account).
 - `seal_id` is the **batch's** id, not an attempt counter: it is derived
   in the enclave from `ctx`, the account's commitment sequence
-  (`sync_heads`) and the pool's `fs_epoch`. Every input is known to the
+  (`sync_heads`) and the pool's `pool_epoch`. Every input is known to the
   transaction processor, so the id is not a secret; what binds it is the
   committee's signature over it and the enclave's over the seal. See
   "Retrying a seal" below for what the derivation buys.
-- `fs_epoch` is the claim pool the service recorded the records in: the
+- `pool_epoch` is the claim pool the service recorded the records in: the
   key epoch their settlement dates selected, reported per item by
-  `ComputeBatchFingerprint`. The tally groups claims by `(ctx, fs_epoch)`,
+  `ComputeBatchFingerprint` (the service's `ItemFingerprint.fs_epoch`; the
+  BDP names it `pool_epoch` throughout, keeping `fs_epoch` for the
+  committee's signing epoch). The tally groups claims by `(ctx, pool_epoch)`,
   so a sync whose records settled in two epochs (a provider delivering a
   backlog, any sync crossing a boundary) yields **two batches** under one
   context, each sealed on its own pool's count and fold and each with its
@@ -346,7 +348,7 @@ reserved.
   outcome is counted in `prover_seals_total{outcome}` (`sealed`,
   `unavailable`, `invalid_amount`, `handle_invalid`,
   `epoch_entry_invalid`, `committee_error`).
-- The tally is per `(ctx, fs_epoch)`: the records claimed under one
+- The tally is per `(ctx, pool_epoch)`: the records claimed under one
   context in one sync, split by the claim pool the service recorded each
   in (`ItemFingerprint.fs_epoch`). A sync whose claimed records straddle
   an epoch boundary yields two batches under one context, each proposed
@@ -471,7 +473,7 @@ claim pages were not authenticated at all.
   `page_sig` over `DST ‖ 0x16 ‖ attester ‖ loader_context ‖ u32le(n) ‖ items`
   (the raw values as sent, no normalisation) with `attester` and
   `enclave_pk`; a seal proposal carries `enclave_sig` over
-  `DST ‖ 0x17 ‖ attester ‖ ctx ‖ seal_id ‖ u64le(count) ‖ f_fold ‖ u32le(fs_epoch)`
+  `DST ‖ 0x17 ‖ attester ‖ ctx ‖ seal_id ‖ u64le(count) ‖ f_fold ‖ u32le(pool_epoch)`
   with `enclave_pk`. Both layouts live in `bdp_seal_codec::request` and are
   pinned against the fingerprint service's vectors. The service verifies
   the signature, then requires `enclave_pk` to be active in L2's

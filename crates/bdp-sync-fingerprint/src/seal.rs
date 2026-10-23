@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! enclave_sig = Ed25519( "bdp-enclave-v1" ‖ 0x17 ‖ attester(20) ‖ ctx(32) ‖ seal_id(32)
-//!                        ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch) )
+//!                        ‖ u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch) )
 //! ```
 //!
 //! The service verifies it under the request's `enclave_pk` and requires that
@@ -173,7 +173,7 @@ impl FingerprintSealer {
     async fn recover(&self, request: &SealRequest) -> Result<CommitteeHandle, Miss> {
         match self
             .client
-            .get_sealed_batch(&request.ctx, request.fs_epoch, &request.seal_id)
+            .get_sealed_batch(&request.ctx, request.pool_epoch, &request.seal_id)
             .await
         {
             // Recorded and certified: the certificate the lost answer carried,
@@ -231,7 +231,7 @@ impl CommitteeSealer for FingerprintSealer {
 
             let proposal = SealProposal {
                 ctx: request.ctx,
-                fs_epoch: request.fs_epoch,
+                pool_epoch: request.pool_epoch,
                 seal_id: request.seal_id,
                 count: request.count,
                 f_fold: request.f_fold,
@@ -262,7 +262,7 @@ impl CommitteeSealer for FingerprintSealer {
                         if attempt < self.attempts {
                             warn!(
                                 ctx = %hex::encode(&request.ctx[..8]),
-                                pool_epoch = request.fs_epoch,
+                                pool_epoch = request.pool_epoch,
                                 attempt,
                                 of = self.attempts,
                                 reason = %why,
@@ -305,7 +305,7 @@ mod tests {
         let request = SealRequest {
             attester: [0xA7; 20],
             ctx: CTX,
-            fs_epoch: 7,
+            pool_epoch: 7,
             seal_id: seal_id(),
             count: 3,
             f_fold: [0xF0; 32],
@@ -380,7 +380,7 @@ mod tests {
         let request = SealRequest {
             attester: [0xB0; 20],
             ctx: CTX,
-            fs_epoch: 7,
+            pool_epoch: 7,
             seal_id: seal_id(),
             count: 1,
             f_fold: [0xF0; 32],

@@ -8,8 +8,12 @@
 //!                            ‖ u64le(units) ‖ u64le(atto) ‖ u64le(settlement_date)
 //!                            ‖ u8(direction) )
 //! enclave_sig = Ed25519( DST ‖ 0x17 ‖ attester(20) ‖ ctx(32) ‖ seal_id(32)
-//!                        ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch) )
+//!                        ‖ u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch) )
 //! ```
+//!
+//! `pool_epoch` is the claim pool being sealed, which the service's
+//! `SealBatchRequest` names `fs_epoch`; it is not the committee's signing
+//! epoch.
 //!
 //! Both requests write to the service's replicated state — a claim page
 //! records who claimed each fingerprint first, a seal closes a batch's claim
@@ -112,7 +116,7 @@ pub struct SealRequestFields<'a> {
     /// The fold of those fingerprints under `ctx`.
     pub f_fold: &'a [u8; 32],
     /// The claim pool being sealed.
-    pub fs_epoch: u32,
+    pub pool_epoch: u32,
 }
 
 impl SealRequestFields<'_> {
@@ -128,7 +132,7 @@ impl SealRequestFields<'_> {
         out.extend_from_slice(self.seal_id);
         out.extend_from_slice(&self.count.to_le_bytes());
         out.extend_from_slice(self.f_fold);
-        out.extend_from_slice(&self.fs_epoch.to_le_bytes());
+        out.extend_from_slice(&self.pool_epoch.to_le_bytes());
         out
     }
 
@@ -220,7 +224,7 @@ mod tests {
             seal_id: &[0x51; 32],
             count: 42,
             f_fold: &[0xF0; 32],
-            fs_epoch: 9,
+            pool_epoch: 9,
         }
         .signing_message();
         assert_eq!(msg.len(), 143);
@@ -247,7 +251,7 @@ mod tests {
             seal_id: &[0x51; 32],
             count: 42,
             f_fold: &[0xF0; 32],
-            fs_epoch: 9,
+            pool_epoch: 9,
         };
         let msg = base.signing_message();
         for other in [
@@ -269,7 +273,7 @@ mod tests {
                 ..base
             },
             SealRequestFields {
-                fs_epoch: 10,
+                pool_epoch: 10,
                 ..base
             },
         ] {
@@ -316,7 +320,7 @@ mod tests {
             seal_id: &[0x51; 32],
             count: 42,
             f_fold: &[0xF0; 32],
-            fs_epoch: 9,
+            pool_epoch: 9,
         }
         .signing_message();
         assert_eq!(page[..14], seal[..14]);

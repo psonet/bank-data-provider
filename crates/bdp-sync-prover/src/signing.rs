@@ -84,7 +84,7 @@ pub struct Claim {
     pub ctx: [u8; 32],
     /// The claim pool the service recorded it in (the key epoch its
     /// settlement date selected). A batch is sealed once per pool.
-    pub fs_epoch: u32,
+    pub pool_epoch: u32,
     /// The record's fingerprint, as the deduplication network knows it.
     pub fingerprint: [u8; 32],
     /// Whole units of the amount, in the request's settlement currency: a

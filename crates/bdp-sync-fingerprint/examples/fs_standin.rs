@@ -307,7 +307,7 @@ impl FingerprintService for StandIn {
             seal_id: &id,
             count: req.count,
             f_fold: &f_fold,
-            fs_epoch: req.fs_epoch,
+            pool_epoch: req.fs_epoch,
         }
         .signing_message();
         self.authenticate(&message, &attester, &req.enclave_pk, &req.enclave_sig)?;
