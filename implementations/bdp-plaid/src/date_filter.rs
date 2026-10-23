@@ -82,7 +82,7 @@ use bdp_integration::{
 };
 use bdp_sync_adapter::cursor::{cursor_day, CursorKeys};
 
-use crate::client::PlaidClient;
+use crate::client::{PlaidClient, TransactionsUpdateStatus};
 use crate::cursor::{compute_scope_hash, PlaidCursorState};
 use crate::integration::{plaid_to_domain, plaid_transaction_to_domain};
 
@@ -379,6 +379,16 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
                     }),
                 })
             } else {
+                // Until Plaid has pulled the Item's transactions it reports
+                // NOT_READY with an empty cursor, a transient state.
+                if sync_response.transactions_update_status == TransactionsUpdateStatus::NotReady
+                    || sync_response.next_cursor.is_empty()
+                {
+                    return Err(DomainError::TemporarilyUnavailable {
+                        message: "Plaid transactions are not ready yet".into(),
+                    });
+                }
+
                 // Last page
                 let cursor = PlaidCursorState::new_from_consent(
                     sync_response.next_cursor,
@@ -947,6 +957,67 @@ mod tests {
                 assert_eq!(tx.bank_identifier, "aba:011401533");
             }
             other => panic!("expected Added, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_changes_not_ready_is_retryable() {
+        use bdp_integration::processing_version::ProcessingVersion;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (update_status, next_cursor) in [
+            ("NOT_READY", ""),
+            ("NOT_READY", "cursor-x"),
+            ("INITIAL_UPDATE_COMPLETE", ""),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/transactions/sync"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "accounts": [],
+                    "added": [],
+                    "modified": [],
+                    "removed": [],
+                    "next_cursor": next_cursor,
+                    "has_more": false,
+                    "request_id": "req-sync-1",
+                    "transactions_update_status": update_status
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let filter = PlaidDateRangeFilter::new(
+                Arc::new(PlaidClient::new_without_auth(&server.uri())),
+                test_keys(),
+            );
+            let result = filter
+                .load_changes(
+                    "consent-1",
+                    "acct-1",
+                    "access-token",
+                    LoadingOptions {
+                        batch_info: FilterBatchInfo {
+                            plaid_cursor: None,
+                            scope_hash: 0,
+                            start_date: Some(date(2025, 1, 1)),
+                            incoming_cursor: None,
+                        },
+                        end_timestamp: date(2025, 1, 31),
+                        worldwide_day: 20_250_130,
+                        settlement_currency: Currency::UsDollar,
+                        processing_version: ProcessingVersion::current(),
+                        bank_identifier: None,
+                    },
+                )
+                .await;
+
+            assert!(
+                matches!(result, Err(DomainError::TemporarilyUnavailable { .. })),
+                "{update_status} with cursor {next_cursor:?}: expected TemporarilyUnavailable, got {result:?}",
+            );
         }
     }
 }

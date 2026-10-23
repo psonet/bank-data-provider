@@ -153,6 +153,21 @@ pub struct TransactionsSyncResponse {
     pub next_cursor: String,
     /// Whether there are more pages to fetch.
     pub has_more: bool,
+    /// How far Plaid has pulled the Item's transactions.
+    pub transactions_update_status: TransactionsUpdateStatus,
+}
+
+/// Plaid's `transactions_update_status` of an Item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionsUpdateStatus {
+    /// `TRANSACTIONS_UPDATE_STATUS_UNKNOWN`
+    Unknown,
+    /// `NOT_READY`: no transactions have been pulled yet.
+    NotReady,
+    /// `INITIAL_UPDATE_COMPLETE`: recent transactions are available.
+    InitialUpdateComplete,
+    /// `HISTORICAL_UPDATE_COMPLETE`: the full history is available.
+    HistoricalUpdateComplete,
 }
 
 /// A transaction from Plaid's sync response.
@@ -867,6 +882,20 @@ impl PlaidClient {
                 .collect(),
             next_cursor: response.next_cursor,
             has_more: response.has_more,
+            transactions_update_status: match response.transactions_update_status {
+                api_client::types::TransactionsUpdateStatus::TransactionsUpdateStatusUnknown => {
+                    TransactionsUpdateStatus::Unknown
+                }
+                api_client::types::TransactionsUpdateStatus::NotReady => {
+                    TransactionsUpdateStatus::NotReady
+                }
+                api_client::types::TransactionsUpdateStatus::InitialUpdateComplete => {
+                    TransactionsUpdateStatus::InitialUpdateComplete
+                }
+                api_client::types::TransactionsUpdateStatus::HistoricalUpdateComplete => {
+                    TransactionsUpdateStatus::HistoricalUpdateComplete
+                }
+            },
         })
     }
 
@@ -1586,6 +1615,10 @@ mod tests {
         assert!(result.removed.is_empty());
         assert_eq!(result.next_cursor, "cursor-page-2");
         assert!(!result.has_more);
+        assert_eq!(
+            result.transactions_update_status,
+            TransactionsUpdateStatus::HistoricalUpdateComplete
+        );
     }
 
     #[tokio::test]
