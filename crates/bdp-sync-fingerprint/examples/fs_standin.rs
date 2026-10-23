@@ -15,9 +15,9 @@
 //! returns an attempt's certificate, by `seal_id` or the latest.
 //!
 //! What it is not: a committee. One key signs, nothing is replicated, nothing
-//! survives a restart. A verifier accepts its certificates because the CLI
-//! checks `settle_sig` under the key the seal discloses; the key's legitimacy
-//! is L2's check, which this run does not make.
+//! survives a restart. The enclave verifies its certificates under the key
+//! each seal discloses and the CLI checks the sync's `settle_sig`; the key's
+//! legitimacy is L2's check, which this run does not make.
 //!
 //! ```text
 //! FS_STANDIN_LISTEN=0.0.0.0:9443 FS_STANDIN_ENCLAVES=<enclave_pk>=<attester>,… \

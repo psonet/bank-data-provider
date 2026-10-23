@@ -9,8 +9,8 @@
 //!   `DST ‖ tag ‖ body` framing;
 //! - [`wire`]: the little-endian, length-prefixed cursor every canonical
 //!   encoding is written and read with;
-//! - [`settlement`]: the settlement statement a `BatchSeal` carries
-//!   (RFC-0015);
+//! - [`settlement`]: the seal and settlement ids and the settlement
+//!   statement the enclave signs once per sync (RFC-0015);
 //! - [`request`]: what the enclave signs to authorise the requests it
 //!   sends the deduplication service — a claim page and a seal proposal;
 //! - [`handle`]: the message the deduplication committee signs for a seal;
