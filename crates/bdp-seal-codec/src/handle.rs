@@ -8,7 +8,7 @@
 //! ```
 //!
 //! The enclave builds it to verify the committee's BLS signature before it
-//! signs `settle_sig`; a verifier that holds the committee's signature (L2,
+//! settles the seal; a verifier that holds the committee's signature (L2,
 //! or an operator comparing with the fingerprint service) rebuilds it from
 //! the seal alone, since every value but `attester` is on the wire and
 //! `attester` is what the deployment registration recovers to.

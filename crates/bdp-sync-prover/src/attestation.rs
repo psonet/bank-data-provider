@@ -138,34 +138,28 @@ pub struct AttestationReport {
 
 // ── AttestedBatchCommitment ──────────────────────────────────────────────
 
-/// Batch commitment enriched with the enclave's identity and signature.
-///
-/// Wraps the commitment summary from the tree layer and adds the boot
-/// IDENTITY report, the enclave's Ed25519 public key, the manifest digest
-/// that report binds, the sync timestamp, and the SYNC_COMMITMENT
-/// signature over all session-level facts (RFC-0008). This is the
-/// `Summary` type produced by the prover pipeline stage.
-/// A settled batch's certificate (RFC-0015): the facts the enclave signed
-/// after verifying the deduplication committee's handle.
+/// One claim pool's seal (RFC-0015): the facts the committee certified for
+/// the pool, as the enclave verified them. Not signed by the enclave on its
+/// own: the sync's [`BatchSettlement`] signs the totals of all its seals,
+/// and a verifier recomputes `seal_id` from the fields here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchSeal {
-    /// The deduplication context the seal covers.
-    pub context: [u8; 32],
-    /// This batch's seal id.
+    /// This pool's seal id,
+    /// [`bdp_seal_codec::settlement::seal_id`] over the settlement's
+    /// context and sequence and this seal's pool, count and fold.
     pub seal_id: Vec<u8>,
-    /// How many **distinct fingerprints** the batch claimed under
-    /// `context`: what the enclave tallied, what the fingerprint service
+    /// How many **distinct fingerprints** the pool claimed under the
+    /// context: what the enclave tallied, what the fingerprint service
     /// checked against its finalized claims, and what the committee's
-    /// handle certified. Signed into `settle_sig`.
+    /// handle certified.
     pub count: u64,
-    /// The fold of those fingerprints under `context` (RFC-0015): the one
-    /// aggregate a reader can recompute from the claimed records and
-    /// compare with what the committee certified. Signed into `settle_sig`.
+    /// The fold of those fingerprints under the context (RFC-0015): the
+    /// one aggregate a reader can recompute from the claimed records and
+    /// compare with what the committee certified.
     pub f_fold: [u8; 32],
     /// The claim pool the batch was accumulated in: the key epoch every
     /// record it certifies was claimed under, and the epoch whose calendar
-    /// week the records settled in. Signed into `settle_sig`: with
-    /// `context`, it is the pool L2 settles once (RFC-0015).
+    /// week the records settled in.
     pub pool_epoch: u32,
     /// The committee signing epoch that certified the batch: the epoch of
     /// the key the handle verified under, not of the claim pool the batch
@@ -173,43 +167,69 @@ pub struct BatchSeal {
     pub fs_epoch: u32,
     /// The committee key the enclave verified the handle under, as the
     /// fingerprint service delivered it with the seal (BLS12-381 G2,
-    /// compressed). Bound into `settle_sig`; whether it is the committee's
-    /// real key is L2's check against the committee's epoch directory.
+    /// compressed). Whether it is the committee's real key is L2's check
+    /// against the committee's epoch directory.
     pub fs_group_key: Vec<u8>,
     /// The RFC 9380 hash-to-curve tag that key was used with, likewise as
-    /// delivered. Not signed: it says how the handle signature was checked,
-    /// which the enclave states and a reader takes as such.
+    /// delivered. It says how the handle signature was checked, which the
+    /// enclave states and a reader takes as such.
     pub handle_dst: String,
     /// The signing epoch's directory entry — the canonical statement that
     /// `fs_group_key` is the committee's key for `fs_epoch`, and the
     /// previous committee's signature over it — checked in the enclave to
     /// name exactly `fs_group_key`, and carried for L2 to verify against
-    /// its epoch chain. `None` when the committee delivered none. Not
-    /// signed: what makes it true is the previous epoch's signature, which
-    /// the chain verifies and the enclave cannot.
+    /// its epoch chain. `None` when the committee delivered none.
     pub epoch_entry: Option<SignedEpochEntry>,
-    /// ISO 4217 numeric currency code of the certified total.
-    pub currency: u16,
-    /// Whole units of the certified total.
-    pub units: u64,
-    /// Atto units of the certified total.
-    pub atto: u64,
-    /// The settlement day the batch is dated to.
+    /// The settlement day the committee dated the pool's batch to.
     pub worldwide_day: u64,
+}
+
+/// A sync's settlement (RFC-0015): the enclave's one signature over the
+/// totals of every pool it sealed. L2 checks the seals add up to these
+/// totals and settles the context once, under `settlement_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSettlement {
+    /// The deduplication context every seal of the sync was made under.
+    pub context: [u8; 32],
+    /// [`bdp_seal_codec::settlement::settlement_id`] over `context` and the
+    /// commitment's sequence: what L2 records against `context`.
+    pub settlement_id: [u8; 32],
+    /// ISO 4217 numeric currency code of the batch total: the request's
+    /// settlement currency.
+    pub currency: u16,
+    /// Whole units of the batch total over every sealed pool.
+    pub units: u64,
+    /// Atto units of the batch total.
+    pub atto: u64,
+    /// The latest day any seal is dated to.
+    pub worldwide_day: u64,
+    /// The sum of the seals' counts.
+    pub count: u64,
+    /// The sum of the seals' folds in the BN254 scalar field.
+    pub f_fold: [u8; 32],
     /// Ed25519 under the enclave key, tag 0x12, over
-    /// [`crate::identity::SettlementPayload`] — `fs_group_key` included, so
-    /// a verifier checks this signature under the key the seal discloses.
+    /// [`crate::identity::SettlementPayload`].
     pub settle_sig: Vec<u8>,
 }
 
+/// Batch commitment enriched with the enclave's identity and signature.
+///
+/// Wraps the commitment summary from the tree layer and adds the boot
+/// IDENTITY report, the enclave's Ed25519 public key, the manifest digest
+/// that report binds, the sync timestamp, and the SYNC_COMMITMENT
+/// signature over all session-level facts (RFC-0008). This is the
+/// `Summary` type produced by the prover pipeline stage.
 #[derive(Debug, Clone)]
 pub struct AttestedBatchCommitment<R: AsRef<[u8]> + Clone + Debug + Send + Sync> {
     /// Inner batch commitment (cursor, roots, transaction count).
     pub batch: BatchCommitment<R>,
-    /// Settlement certificates for the batches this sync claimed
-    /// (RFC-0015); empty when the deployment proposes no seals or the
-    /// committee certified none of them.
+    /// The seal of every claim pool this sync settles (RFC-0015), in
+    /// ascending `pool_epoch`; empty when the deployment proposes no seals
+    /// or the committee certified none of them.
     pub seals: Vec<BatchSeal>,
+    /// The enclave's settlement over `seals`; `Some` exactly when `seals`
+    /// is not empty.
+    pub settlement: Option<BatchSettlement>,
     /// The boot IDENTITY report binding `enclave_public_key` and
     /// `rm_digest` to the measured binary. Identical for every sync of a
     /// boot.

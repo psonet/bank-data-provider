@@ -25,7 +25,8 @@ pub const DOMAIN_SEPARATOR: &[u8] = b"bdp-enclave-v1";
 pub const TAG_IDENTITY: u8 = 0x01;
 /// Tag of a per-change signature within a sync session.
 pub const TAG_SYNC_CHANGE: u8 = 0x11;
-/// Tag of the settlement statement of a `BatchSeal` (RFC-0015).
+/// Tag of the settlement statement of a sync, signed once over its
+/// sealed pools (RFC-0015).
 pub const TAG_SETTLEMENT: u8 = 0x12;
 /// Tag of the session-level signature over the `SyncCommitment`.
 pub const TAG_SYNC_COMMITMENT: u8 = 0x13;

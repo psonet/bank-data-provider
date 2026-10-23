@@ -23,7 +23,8 @@ use crate::net::pso::sra::provider::attestation::v1::{
 };
 use crate::net::pso::sra::provider::transaction::v1::list_transactions_request::After;
 use crate::net::pso::sra::provider::transaction::v1::{
-    list_transactions_response_item, BatchSeal as ProtoBatchSeal, ChangeType as ProtoChangeType,
+    list_transactions_response_item, BatchSeal as ProtoBatchSeal,
+    BatchSettlement as ProtoBatchSettlement, ChangeType as ProtoChangeType,
     CommitmentProof as ProtoCommitmentProof, ExchangeRate as ProtoExchangeRate,
     FingerprintSkipReason as ProtoFingerprintSkipReason, ListTransactionsRequest,
     ListTransactionsResponseItem, ReferenceEvidence as ProtoReferenceEvidence,
@@ -515,32 +516,41 @@ where
                         attestation: proto_attestation,
                         enclave_public_key: summary.enclave_public_key.to_vec().into(),
                         sync_timestamp,
-                        // RFC-0015: one certificate per sealed batch; empty
-                        // where the deployment proposes no seals, or the
-                        // batch's records do not share one currency.
+                        // RFC-0015: one seal per sealed claim pool, and one
+                        // settlement over them; both empty where the
+                        // deployment proposes no seals or none was sealed.
+                        settlement: summary.settlement.as_ref().map(|settlement| {
+                            ProtoBatchSettlement {
+                                context: settlement.context.to_vec().into(),
+                                settlement_id: settlement.settlement_id.to_vec().into(),
+                                certified_total: Some(ProtoMoney {
+                                    currency: ProtoCurrency::from(i32::from(settlement.currency)),
+                                    units: settlement.units,
+                                    atto: settlement.atto,
+                                    _unknown_fields: Default::default(),
+                                }),
+                                worldwide_day: settlement.worldwide_day,
+                                count: settlement.count,
+                                f_fold: settlement.f_fold.to_vec().into(),
+                                settle_sig: settlement.settle_sig.clone().into(),
+                                _unknown_fields: Default::default(),
+                            }
+                        }),
                         seals: summary
                             .seals
                             .iter()
                             .map(|seal| ProtoBatchSeal {
                                 seal_id: seal.seal_id.clone().into(),
-                                certified_total: Some(ProtoMoney {
-                                    currency: ProtoCurrency::from(i32::from(seal.currency)),
-                                    units: seal.units,
-                                    atto: seal.atto,
-                                    _unknown_fields: Default::default(),
-                                }),
                                 worldwide_day: seal.worldwide_day,
-                                settle_sig: seal.settle_sig.clone().into(),
                                 fs_epoch: seal.fs_epoch,
                                 pool_epoch: seal.pool_epoch,
-                                context: seal.context.to_vec().into(),
                                 // RFC-0015: the committee key and tag the
                                 // enclave verified the handle under, as the
                                 // fingerprint service delivered them.
                                 fs_group_key: seal.fs_group_key.clone().into(),
                                 handle_dst: seal.handle_dst.clone().into(),
-                                // What the batch claimed, as the committee
-                                // certified it and the enclave signed it.
+                                // What the pool claimed, as the committee
+                                // certified it.
                                 count: seal.count,
                                 f_fold: seal.f_fold.to_vec().into(),
                                 // The signing epoch's directory entry, as

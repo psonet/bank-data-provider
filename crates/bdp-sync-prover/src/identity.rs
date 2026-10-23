@@ -73,8 +73,8 @@ pub enum SigningTag {
     Identity = codec_domain::TAG_IDENTITY,
     /// A per-change signature within a sync session.
     SyncChange = codec_domain::TAG_SYNC_CHANGE,
-    /// The settlement statement of a `BatchSeal` (RFC-0015):
-    /// `Ed25519(DST ‖ 0x12 ‖ settlement_payload)`.
+    /// The settlement statement of a sync, signed once over every pool it
+    /// sealed (RFC-0015): `Ed25519(DST ‖ 0x12 ‖ settlement_payload)`.
     Settlement = codec_domain::TAG_SETTLEMENT,
     /// The session-level signature over the `SyncCommitment`.
     SyncCommitment = codec_domain::TAG_SYNC_COMMITMENT,
@@ -218,7 +218,7 @@ impl CommitmentPayload<'_> {
     }
 }
 
-/// The settlement facts of one `BatchSeal` (RFC-0015): the layout lives in
+/// The settlement facts of one sync (RFC-0015): the layout lives in
 /// `bdp-seal-codec`, where every verifier rebuilds it from.
 pub use bdp_seal_codec::settlement::SettlementFields as SettlementPayload;
 
@@ -371,9 +371,6 @@ mod tests {
     fn test_settlement_payload_layout_is_pinned() {
         let payload = SettlementPayload {
             context: &[0xC7; 32],
-            seal_id: &[0x01, 0x02, 0x03],
-            fs_epoch: 7,
-            fs_group_key: &[0xAA; 96],
             rm_digest: &[0x5A; 32],
             commitment_root: &[0x11; 48],
             sequence: 9,
@@ -383,15 +380,9 @@ mod tests {
             worldwide_day: 20_331,
             count: 42,
             f_fold: &[0xF0; 32],
-            pool_epoch: 5,
         };
         let mut expected = Vec::new();
         expected.extend_from_slice(&[0xC7; 32]);
-        expected.extend_from_slice(&3u32.to_le_bytes());
-        expected.extend_from_slice(&[1, 2, 3]);
-        expected.extend_from_slice(&7u32.to_le_bytes());
-        expected.extend_from_slice(&96u32.to_le_bytes());
-        expected.extend_from_slice(&[0xAA; 96]);
         expected.extend_from_slice(&[0x5A; 32]);
         expected.extend_from_slice(&48u32.to_le_bytes());
         expected.extend_from_slice(&[0x11; 48]);
@@ -402,7 +393,6 @@ mod tests {
         expected.extend_from_slice(&20_331u64.to_le_bytes());
         expected.extend_from_slice(&42u64.to_le_bytes());
         expected.extend_from_slice(&[0xF0; 32]);
-        expected.extend_from_slice(&5u32.to_le_bytes());
         assert_eq!(payload.to_bytes(), expected);
         let msg = settlement_signing_message(&payload);
         assert_eq!(&msg[..14], DOMAIN_SEPARATOR);

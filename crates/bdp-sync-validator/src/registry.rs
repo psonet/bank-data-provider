@@ -33,9 +33,8 @@
 //!
 //! There is nothing here about the deduplication committee. Since RFC-0015
 //! a deployment configures none and every seal carries the group key it
-//! was made under, so a verifier checks `settle_sig` under the key the
-//! stream discloses and leaves the question of whether that key is the
-//! committee's to L2, which holds the committee's epoch directory.
+//! was made under, and whether that key is the committee's is L2's
+//! question, answered against the committee's epoch directory.
 //!
 //! Several registries merge (a verifier's own policy plus a release's
 //! published measurements): lists union, floors take the maximum,
