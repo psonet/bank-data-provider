@@ -605,7 +605,8 @@ What a transaction processor does to adopt this, in order:
    with that reason.
 4. Before publishing a batch, recompute the sum of the delivered settlement
    amounts over the claimed records and compare with
-   `BatchSeal.certified_total`; refuse to publish on a mismatch.
+   `BatchSettlement.certified_total` (`BatchSeal.certified_total` before
+   RFC-0015 Stage 6 settled a sync once); refuse to publish on a mismatch.
 
 ## Stages
 

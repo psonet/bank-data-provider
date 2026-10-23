@@ -159,15 +159,17 @@ committee's for that epoch. It covers the count and the fold as well
 (handle message v3), so it is a statement about *this* batch's contents and
 not a blanket authorization for the cursor. Nothing here checks any of it:
 `CommitteeSealSource` does, in the enclave, under exactly the key and tag
-delivered, checks the entry names that key, and the `BatchSeal` it signs
-discloses the key, the tag, the entry, the count and the fold. An empty
+delivered, checks the entry names that key, and the `BatchSeal` it hands
+the prover discloses the key, the tag, the entry, the count and the fold.
+The prover settles the sync once, over every pool's seal (RFC-0015). An empty
 signature means the attempt is recorded but not certified yet; re-sending
 the proposal runs the committee's round again.
 
 **A seal request proposes an attempt.** The fingerprint service records it
 without freezing the claim pool; settlement chooses one attempt later. The
 `seal_id` names the attempt: it derives from the context, the commitment
-sequence and the pool, and the sequence advances when the commitment is
+sequence, the pool and the pool's count and fold, and the sequence advances
+when the commitment is
 emitted, so a sync re-run from the same cursor seals the same batch under a
 new id. The service accepts that new attempt while the batch is only
 proposed, as long as its count and fold describe the pool as it stands; the
@@ -241,7 +243,7 @@ does — the enclave signature over the bytes it rebuilds, under a key it
 holds as an active deployment of the declared attester. The seal tests take
 the whole path through the prover against it: it checks the count and the
 fold against the claims it recorded and certifies with a stand-in
-committee; a sealed batch's `settle_sig` is verified with
+committee; a sync's `settle_sig` is verified with
 `bdp-sync-validator`, and an unregistered deployment, an enclave the
 service does not hold, one retired before its seal, a batch it holds
 differently, a committee that
