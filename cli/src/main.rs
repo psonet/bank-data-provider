@@ -256,6 +256,12 @@ enum AttesterAction {
         /// hardware.
         #[arg(long = "allow-local")]
         allow_local: bool,
+        /// Sign a version-1 registration when the identity request carries no
+        /// `attester_binding`. Only a registry whose `minRegistrationVersion`
+        /// is still 1 accepts it; a chain minted with pso-chain 0.35 or later
+        /// starts at 2 and refuses it.
+        #[arg(long = "allow-unbound")]
+        allow_unbound: bool,
         /// Where to write the hex registration (`tee.deployment_registration_file`).
         #[arg(long)]
         out: String,
@@ -1814,6 +1820,7 @@ async fn handle_attester(action: AttesterAction) {
             also_measurement,
             amd_crl,
             allow_local,
+            allow_unbound,
             out,
         } => {
             let attester = AttesterKey::from_seed_file(&key).unwrap_or_else(|e| {
@@ -1848,8 +1855,8 @@ async fn handle_attester(action: AttesterAction) {
             }
             // The enclave's consent to THIS attester, taken in-TEE at boot.
             // Without it the registration is version 1, which the L2 registry
-            // refuses once its floor is raised — so say so loudly rather than
-            // writing a file that will be rejected later.
+            // refuses once its floor is 2 (from genesis on a chain minted with
+            // pso-chain 0.35 or later), so refuse to write it unless asked.
             let enclave_attester_sig = match request.attester_binding_bytes() {
                 Ok(sig) => sig,
                 Err(e) => {
@@ -1859,13 +1866,22 @@ async fn handle_attester(action: AttesterAction) {
             };
             match enclave_attester_sig {
                 Some(_) => eprintln!("  Enclave binding:  present (payload version 2)"),
-                None => eprintln!(
+                None if allow_unbound => eprintln!(
                     "warning: {identity_request} carries no attester_binding, so this \
-                     registration is version 1. The enclave must run with \
-                     fingerprint.attester set to {} for the L2 registry to accept it once \
-                     minRegistrationVersion is 2.",
-                    attester.address().to_checksum()
+                     registration is version 1. Only a registry whose \
+                     minRegistrationVersion is 1 accepts it."
                 ),
+                None => {
+                    eprintln!(
+                        "{identity_request} carries no attester_binding, so this registration \
+                         would be version 1, which the L2 registry refuses once its \
+                         minRegistrationVersion is 2. Reboot the enclave with \
+                         fingerprint.attester set to {} and sign the new identity request, or \
+                         pass --allow-unbound for a registry still at version 1.",
+                        attester.address().to_checksum()
+                    );
+                    std::process::exit(2);
+                }
             }
             let registration = attester.sign(RegistrationPayload {
                 enclave_public_key: enclave_pk,

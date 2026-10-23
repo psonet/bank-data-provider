@@ -455,13 +455,15 @@ CLI's `--accept-measurement` and `attester sign`'s
    whose binding names a different address than the signing key's — the
    enclave was configured for someone else, so L2 would refuse it anyway.
 
-   A request without the field (an instance booted with no
-   `fingerprint.attester`, or an older build) yields a version-1
-   registration and a warning. Version 1 is accepted by `EnclaveRegistry`
-   only while its `minRegistrationVersion` is 1; once governance raises it to
-   2, an unbound registration reverts `UnsupportedRegistrationVersion(1)` and
-   the deployment must reboot with its attester configured and re-issue the
-   file. Version 2 does **not** change `rm_digest` or the report, so nothing
+   A request without the field (an older build) would yield a version-1
+   registration, and `attester sign` refuses it. Version 1 is accepted by
+   `EnclaveRegistry` only while its `minRegistrationVersion` is 1. A chain
+   minted with pso-chain 0.35 or later starts at 2, and on an older chain
+   governance can raise it to 2; either way an unbound registration reverts
+   `UnsupportedRegistrationVersion(1)`. Reboot the deployment on a current
+   build with its attester configured and sign the new identity request. For
+   a registry still at version 1, `--allow-unbound` signs the version-1 file
+   with a warning. Version 2 does **not** change `rm_digest` or the report, so nothing
    needs re-attesting — but a deployment already registered on chain must be
    `revoke`d by governance before it can register again
    (`AlreadyRegistered`).
@@ -780,7 +782,7 @@ are not in the manifest and change nothing here.
 
 ```sh
 cli attester register \
-  --rpc https://l2.example.net:8546 \
+  --rpc http://127.0.0.1:8546 \
   --chain-id 31337 \
   --key /secure/attester.seed \
   --registration registration.hex \
@@ -803,6 +805,15 @@ cli attester register \
 # register: mined in block 1234, status ok, gas used 912345
 # 0x…                                          (transaction hash, stdout)
 ```
+
+`--rpc` is the node's SRA (attesters) port. From pso-chain 0.35 it binds
+`127.0.0.1:8546` by default, so run the CLI on the node's host. To reach it
+from elsewhere, the node operator sets `attesters_rpc_addr` explicitly and
+firewalls the port. Remote callers then share the node's per-IP limits
+(`PSO_USERS_SUBMIT_RPS`, default 4 submissions per second, burst 32; and
+`PSO_USERS_ETH_CALL_RPS`), and behind a reverse proxy they cannot be
+exempted, so a remote attester registering many deployments at once can be
+throttled.
 
 `register` runs the **same verification as `sign`** on the identity request,
 then checks the registration certifies exactly that document (enclave key,
@@ -2083,7 +2094,7 @@ the fingerprint service (`GetEpoch`) — and sends it:
 
 ```sh
 cli fs-epoch advance \
-  --rpc https://l2.example.net:8546 \
+  --rpc http://127.0.0.1:8546 \
   --chain-id 31337 \
   --key /secure/attester.seed \
   --fs fingerprint.example:8443 --fs-tls \
