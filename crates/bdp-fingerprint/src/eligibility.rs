@@ -150,6 +150,32 @@ mod tests {
         Duration::days(n)
     }
 
+    /// One settlement carries at most `MAX_SEALS` pool seals, and a sync
+    /// that would need more fails (RFC-0015). The window is what keeps a
+    /// sync inside that bound: it accepts settlements from just under 22
+    /// days back to a few minutes ahead, and an interval that long touches
+    /// at most five weekly pools however the weeks fall.
+    #[test]
+    fn one_sync_claims_in_no_more_weekly_pools_than_a_settlement_carries() {
+        let now = at(1_800_000_000);
+        let window = Window::default();
+        let second = Duration::seconds(1);
+        let oldest = now - days(MAX_SETTLEMENT_AGE_DAYS + 1) + second;
+        let newest = now + Duration::seconds(DEFAULT_FUTURE_SKEW_SECS);
+        assert!(is_eligible(Some(oldest), now, window));
+        assert!(!is_eligible(Some(oldest - second), now, window));
+        assert!(is_eligible(Some(newest), now, window));
+        assert!(!is_eligible(Some(newest + second), now, window));
+
+        // Pages are read at different moments, so allow the sync a day.
+        let span = (newest + days(1) - oldest).num_seconds();
+        let week = days(7).num_seconds();
+        // An interval touches at most ceil(span / week) + 1 weeks.
+        let pools = (span + week - 1) / week + 1;
+        let max = i64::try_from(bdp_seal_codec::settlement::MAX_SEALS).expect("small");
+        assert!(pools <= max, "{pools} weekly pools > MAX_SEALS {max}");
+    }
+
     #[test]
     fn pending_records_are_not_settled() {
         let now = at(1_800_000_000);
