@@ -246,6 +246,16 @@ inline_always = "allow"
 wildcard_imports = "warn"          # warn — generated code (proto, codegen) may trigger
 enum_glob_use = "warn"
 
+# ── Dev profile ─────────────────────────────────────────────────────────
+# Sized for disk, not debugger comfort: no incremental cache (set
+# CARGO_INCREMENTAL=1 to opt back in) and line-table debuginfo only.
+[profile.dev]
+incremental = false
+debug = "line-tables-only"
+# Build scripts and proc-macros keep their own cache unless told otherwise.
+[profile.dev.build-override]
+incremental = false
+
 # ── Release profile ─────────────────────────────────────────────────────
 # LTO + single codegen unit for maximum optimisation of crypto-heavy code.
 # Increases compile time but gives 10-30% speedup for MSM/pairing ops.
