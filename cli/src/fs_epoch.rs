@@ -539,7 +539,7 @@ mod tests {
     }
 
     fn client(node: &MockServer) -> Client {
-        Client::new(&node.uri(), &dev_key()).expect("a client")
+        Client::new(&node.uri(), dev_key()).expect("a client")
     }
 
     /// The whole path against a stub node and a stub directory: the head
@@ -632,7 +632,7 @@ mod tests {
             .mount(&server)
             .await;
         let endpoint = format!("{}/v2/s3cr3t-path-key", server.uri());
-        let err = read_head(&Client::new(&endpoint, &dev_key()).expect("a client"))
+        let err = read_head(&Client::new(&endpoint, dev_key()).expect("a client"))
             .await
             .expect_err("refused");
         assert!(err.contains("reading the epoch registry's head"), "{err}");

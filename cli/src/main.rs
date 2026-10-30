@@ -66,6 +66,8 @@ use bdp_sync_validator::{
 };
 use sha2::{Digest, Sha256};
 
+/// The attester credential: a seed file, or the key a Pop Signer holds.
+mod attester;
 /// `cli fs-epoch`: the fingerprint service's epoch chain for the L2
 /// `FsEpochRegistry`.
 mod fs_epoch;
@@ -230,7 +232,9 @@ enum AttesterAction {
         /// wallet key — the organisation's credential (RFC-0015): keep it in
         /// the secret store, from which the submitter and this CLI load it.
         /// The BDP does not hold it: its requests are signed by its enclave,
-        /// which this key registers.
+        /// which this key registers. A key generated inside a Pop Signer
+        /// instead never leaves it: this CLI signs through the signer
+        /// (`--signer-url`), and no seed exists to keep.
         #[arg(long)]
         out: String,
     },
@@ -239,9 +243,9 @@ enum AttesterAction {
     /// verified first, and the enclave key, measurement, manifest digest and
     /// TCB are taken from the verified document, never from the command line.
     Sign {
-        /// Attester seed file from `keygen` (32-byte secp256k1 scalar, hex).
-        #[arg(long)]
-        key: String,
+        /// Who signs the registration.
+        #[command(flatten)]
+        attester: attester::AttesterArgs,
         /// The identity request the enclave wrote at boot (JSON).
         #[arg(long = "identity-request", value_name = "FILE")]
         identity_request: String,
@@ -416,10 +420,10 @@ struct L2Args {
     /// L2 JSON-RPC endpoint (`http://` or `https://`).
     #[arg(long, value_name = "URL")]
     rpc: String,
-    /// Attester seed file from `keygen`: the key that signs the transaction;
-    /// its address is the sender the contract holds to be the attester.
-    #[arg(long)]
-    key: String,
+    /// Who signs the transaction: its address is the sender the contract
+    /// holds to be the attester.
+    #[command(flatten)]
+    attester: attester::AttesterArgs,
     /// The registry proxy address (`0x`-prefixed hex; mixed case is
     /// checked as an EIP-55 checksum). Defaults to the predeploy address
     /// the chain publishes for the registry the verb sends to — `0x52…02`
@@ -1128,10 +1132,10 @@ async fn handle_fs_epoch(action: FsEpochAction) {
         );
         std::process::exit(2);
     }
-    let attester = load_attester_key(&args.l2.key);
+    let attester = attester::Attester::load(&args.l2.attester).await;
     // One client: the head read and the send go to the same node over the
     // same connection, and an unparseable `--rpc` is caught before either.
-    let client = l2_client(&args.l2.rpc, &attester);
+    let client = l2_client(&args.l2.rpc, attester);
     let fs = args.fingerprint_client();
     let chain = match fs_epoch::assemble(&client, &fs, args.to).await {
         Ok(chain) => chain,
@@ -1416,13 +1420,6 @@ struct VerifiedIdentity {
     platform_tcb: Vec<bdp_sync_prover::attestation::TcbComponent>,
 }
 
-fn load_attester_key(path: &str) -> bdp_sync_prover::AttesterKey {
-    bdp_sync_prover::AttesterKey::from_seed_file(path).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    })
-}
-
 fn load_identity_request(path: &str) -> bdp_sync_prover::IdentityRequest {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("cannot read {path}: {e}");
@@ -1666,10 +1663,10 @@ fn parse_address(text: &str) -> Result<l2::Address, String> {
     Ok(address)
 }
 
-/// The L2 client for `--rpc`, signing with `key`. An endpoint that does not
-/// parse is an argument error, not an outcome on the chain.
-fn l2_client(rpc: &str, key: &bdp_sync_prover::AttesterKey) -> l2::Client {
-    l2::Client::new(rpc, key).unwrap_or_else(|e| {
+/// The L2 client for `--rpc`, signing as `attester`. An endpoint that does
+/// not parse is an argument error, not an outcome on the chain.
+fn l2_client(rpc: &str, attester: attester::Attester) -> l2::Client {
+    l2::Client::new(rpc, attester).unwrap_or_else(|e| {
         eprintln!("--rpc: {e}");
         std::process::exit(2);
     })
@@ -1758,7 +1755,7 @@ async fn send_report(args: ReportArgs, add_measurement: bool) {
         product,
         amd_crl,
     } = args;
-    let attester = load_attester_key(&l2.key);
+    let attester = attester::Attester::load(&l2.attester).await;
     let registry = l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY);
     let request = load_identity_request(&identity_request);
     let (identity, vcek, product) = l2_evidence(&identity_request, &request, &amd_crl, product);
@@ -1792,7 +1789,7 @@ async fn send_report(args: ReportArgs, add_measurement: bool) {
     };
     send_registry_call(
         &l2,
-        &l2_client(&l2.rpc, &attester),
+        &l2_client(&l2.rpc, attester),
         registry,
         Some(pk),
         calldata,
@@ -1803,7 +1800,10 @@ async fn send_report(args: ReportArgs, add_measurement: bool) {
 
 async fn handle_attester(action: AttesterAction) {
     use bdp_sync_prover::registration::ATTESTER_PUBLIC_KEY_LEN;
-    use bdp_sync_prover::{AttesterKey, DeploymentRegistration, RegistrationPayload};
+    use bdp_sync_prover::{
+        sign_registration, AttesterKey, AttesterSigner as _, DeploymentRegistration,
+        RegistrationPayload,
+    };
 
     match action {
         AttesterAction::Keygen { out } => {
@@ -1817,7 +1817,7 @@ async fn handle_attester(action: AttesterAction) {
             eprintln!("  Attester address: {}", key.address().to_checksum());
         }
         AttesterAction::Sign {
-            key,
+            attester: credential,
             identity_request,
             also_measurement,
             amd_crl,
@@ -1825,10 +1825,7 @@ async fn handle_attester(action: AttesterAction) {
             allow_unbound,
             out,
         } => {
-            let attester = AttesterKey::from_seed_file(&key).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(1);
-            });
+            let attester = attester::Attester::load(&credential).await;
             let request = load_identity_request(&identity_request);
             let VerifiedIdentity {
                 enclave_pk,
@@ -1885,14 +1882,22 @@ async fn handle_attester(action: AttesterAction) {
                     std::process::exit(2);
                 }
             }
-            let registration = attester.sign(RegistrationPayload {
-                enclave_public_key: enclave_pk,
-                measurements,
-                platform_tcb,
-                rm_digest,
-                // Overwritten by `sign` with this key's compressed point.
-                attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
-                enclave_attester_sig,
+            let registration = sign_registration(
+                &attester,
+                RegistrationPayload {
+                    enclave_public_key: enclave_pk,
+                    measurements,
+                    platform_tcb,
+                    rm_digest,
+                    // Overwritten with the attester's compressed point.
+                    attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
+                    enclave_attester_sig,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("the attester signer did not sign the registration: {e}");
+                std::process::exit(1);
             });
             // The binding names an address; if it is not this key's, the
             // registration cannot be registered, so refuse to write it.
@@ -1920,7 +1925,7 @@ async fn handle_attester(action: AttesterAction) {
             product,
             amd_crl,
         } => {
-            let attester = load_attester_key(&l2.key);
+            let attester = attester::Attester::load(&l2.attester).await;
             let registry = l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY);
             let request = load_identity_request(&identity_request);
             let (identity, vcek, product) =
@@ -1953,8 +1958,8 @@ async fn handle_attester(action: AttesterAction) {
             });
             if signer != attester.address() {
                 eprintln!(
-                    "{registration}: signed by attester {}, but --key is {}; the contract requires \
-                     the sender to be the attester the registration recovers to",
+                    "{registration}: signed by attester {}, but this command signs as {}; the \
+                     contract requires the sender to be the attester the registration recovers to",
                     signer.to_checksum(),
                     attester.address().to_checksum()
                 );
@@ -1982,7 +1987,7 @@ async fn handle_attester(action: AttesterAction) {
             .abi_encode();
             send_registry_call(
                 &l2,
-                &l2_client(&l2.rpc, &attester),
+                &l2_client(&l2.rpc, attester),
                 registry,
                 Some(identity.enclave_pk),
                 calldata,
@@ -1997,7 +2002,7 @@ async fn handle_attester(action: AttesterAction) {
             enclave_pk,
             identity_request,
         } => {
-            let attester = load_attester_key(&l2.key);
+            let attester = attester::Attester::load(&l2.attester).await;
             let registry = l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY);
             let pk = match (enclave_pk, identity_request) {
                 (Some(hex), _) => decode_hex32("--enclave-pk", &hex),
@@ -2014,7 +2019,7 @@ async fn handle_attester(action: AttesterAction) {
             .abi_encode();
             send_registry_call(
                 &l2,
-                &l2_client(&l2.rpc, &attester),
+                &l2_client(&l2.rpc, attester),
                 registry,
                 Some(pk),
                 calldata,

@@ -22,8 +22,9 @@ use alloy_provider::{
     DynProvider, PendingTransactionError, Provider, ProviderBuilder, WatchTxError,
 };
 use alloy_rpc_types_eth::{BlockId, TransactionReceipt, TransactionRequest};
-use alloy_signer_local::PrivateKeySigner;
-use bdp_sync_prover::AttesterKey;
+use bdp_sync_prover::AttesterSigner;
+
+use crate::attester::TxAttester;
 
 pub use alloy_primitives::Address;
 
@@ -230,14 +231,13 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connect to `url`, signing with `key`. The secret leaves
-    /// [`AttesterKey`] only as the zeroizing seed the signer is built from.
-    /// The error is an unparseable `--rpc`, which the caller reports as the
-    /// argument error it is rather than as an outcome on the chain.
-    pub fn new(url: &str, key: &AttesterKey) -> Result<Self, String> {
-        let signer = PrivateKeySigner::from_slice(key.seed().as_slice())
-            // An `AttesterKey` holds a valid scalar by construction.
-            .expect("an attester key is a valid secp256k1 scalar");
+    /// Connect to `url`, signing through `signer`: the attester key in this
+    /// process, or the remote signer that holds it. Either way no seed is
+    /// handed to alloy. The error is an unparseable `--rpc`, which the
+    /// caller reports as the argument error it is rather than as an outcome
+    /// on the chain.
+    pub fn new<S: AttesterSigner + 'static>(url: &str, signer: S) -> Result<Self, String> {
+        let signer = TxAttester(signer);
         let from = signer.address();
         let url = url.trim().parse().map_err(|e| format!("{e}"))?;
         Ok(Self {
@@ -428,6 +428,8 @@ mod tests {
     use wiremock::matchers::{body_partial_json, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use bdp_sync_prover::AttesterKey;
+
     use super::registry::Contract;
     use super::*;
 
@@ -598,7 +600,7 @@ mod tests {
         accepts(&server).await;
         mines(&server, Some(("0x1", "0x2a"))).await;
 
-        let client = Client::new(&server.uri(), &dev_key()).expect("client");
+        let client = Client::new(&server.uri(), dev_key()).expect("client");
         assert_eq!(client.address().to_checksum(None), DEV_ADDRESS);
         let tx = retire_tx(&client).await;
         // Fully specified, so a dry run prints what the send puts on the
@@ -615,6 +617,123 @@ mod tests {
             .expect("mined");
         assert_eq!(receipt.transaction_hash.to_string(), RETIRE_HASH);
         assert_eq!(receipt.block_number, Some(42));
+    }
+
+    /// The raw transaction the stub node was sent.
+    async fn sent_raw(server: &MockServer) -> Vec<u8> {
+        let requests = server.received_requests().await.expect("recording");
+        let send = requests
+            .iter()
+            .map(|r| serde_json::from_slice::<Value>(&r.body).expect("JSON-RPC"))
+            .find(|body| body["method"] == "eth_sendRawTransaction")
+            .expect("a send");
+        let raw = send["params"][0].as_str().expect("hex");
+        hex::decode(raw.trim_start_matches("0x")).expect("hex")
+    }
+
+    /// The address that signed `raw`, recovered the way the node does.
+    fn sender(raw: &[u8]) -> Address {
+        use alloy_network::eip2718::Decodable2718;
+
+        let envelope =
+            alloy_consensus::TxEnvelope::decode_2718(&mut &raw[..]).expect("an envelope");
+        let signed = envelope.as_eip1559().expect("an EIP-1559 transaction");
+        signed
+            .signature()
+            .recover_address_from_prehash(&signed.signature_hash())
+            .expect("recoverable")
+    }
+
+    const SIGNER_KEY_ID: &str = "6f1c2a51-3f0e-4d3c-9a0b-6a2f9e8d7c41";
+
+    /// A stand-in Pop Signer holding the development key: the key read,
+    /// and each posted prehash signed as `r || s` with no recovery id.
+    async fn pop_signer() -> MockServer {
+        use base64::Engine as _;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v1/keys/{SIGNER_KEY_ID}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
+                "id": SIGNER_KEY_ID,
+                "name": "sra-attester",
+                "namespace_id": "0b8e6f0e-0000-4000-8000-000000000001",
+                "public_key": hex::encode(dev_key().public_key()),
+                "address": "unused",
+                "algorithm": "secp256k1",
+                "exportable": false,
+                "created_at": "2026-10-17T00:00:00Z",
+            }})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path(format!(
+                "/v1/keys/{SIGNER_KEY_ID}/sign"
+            )))
+            .and(body_partial_json(json!({ "prehashed": true })))
+            .respond_with(|request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).expect("JSON");
+                let b64 = base64::engine::general_purpose::STANDARD;
+                let prehash = b64
+                    .decode(body["data"].as_str().expect("data"))
+                    .expect("b64");
+                let seed: [u8; 32] = hex::decode(DEV_KEY).expect("hex").try_into().expect("32");
+                let key = k256::ecdsa::SigningKey::from_bytes(&seed.into()).expect("scalar");
+                let (sig, _) = key.sign_prehash_recoverable(&prehash).expect("a prehash");
+                ResponseTemplate::new(200).set_body_json(json!({ "data": {
+                    "key_id": SIGNER_KEY_ID,
+                    "signature": b64.encode(sig.to_bytes()),
+                    "public_key": hex::encode(dev_key().public_key()),
+                }}))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// One `retire` sent through `client`'s attester; the raw bytes sent.
+    async fn retire_sent_by(client: Client, node: &MockServer) -> Vec<u8> {
+        let tx = retire_tx(&client).await;
+        client
+            .submit(tx, Duration::from_secs(5))
+            .await
+            .expect("mined");
+        sent_raw(node).await
+    }
+
+    /// A key held by a Pop Signer signs the transaction the seed file
+    /// signs, byte for byte, and the node recovers the attester from it.
+    #[tokio::test]
+    async fn test_a_pop_signer_sends_the_transaction_the_seed_file_sends() {
+        let node = ready_node().await;
+        accepts(&node).await;
+        mines(&node, Some(("0x1", "0x2a"))).await;
+        let by_key =
+            retire_sent_by(Client::new(&node.uri(), dev_key()).expect("client"), &node).await;
+        assert_eq!(sender(&by_key).to_checksum(None), DEV_ADDRESS);
+
+        let signer_server = pop_signer().await;
+        let config = bdp_attester_signer::SignerConfig::new(
+            &signer_server.uri(),
+            SIGNER_KEY_ID,
+            "api-key",
+            true,
+            5,
+        )
+        .expect("config");
+        let signer = bdp_attester_signer::PopSigner::connect(&config)
+            .await
+            .expect("the stand-in holds the key");
+        let node = ready_node().await;
+        accepts(&node).await;
+        mines(&node, Some(("0x1", "0x2a"))).await;
+        let client = Client::new(&node.uri(), signer).expect("client");
+        assert_eq!(client.address().to_checksum(None), DEV_ADDRESS);
+        let by_signer = retire_sent_by(client, &node).await;
+
+        assert_eq!(by_signer, by_key, "the same signed transaction");
     }
 
     /// A transaction mined with status 0 is replayed with `eth_call` at its
@@ -638,7 +757,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = Client::new(&server.uri(), &dev_key()).expect("client");
+        let client = Client::new(&server.uri(), dev_key()).expect("client");
         let tx = retire_tx(&client).await;
         let err = client
             .submit(tx, Duration::from_secs(5))
@@ -657,7 +776,7 @@ mod tests {
     async fn test_prepare_refuses_a_foreign_chain_and_a_codeless_registry() {
         let server = ready_node().await;
         accepts(&server).await;
-        let err = Client::new(&server.uri(), &dev_key())
+        let err = Client::new(&server.uri(), dev_key())
             .expect("client")
             .prepare(REGISTRY, retire([1; 32]), 1)
             .await
@@ -671,7 +790,7 @@ mod tests {
         let server = MockServer::start().await;
         mount(&server, "eth_chainId", result(json!("0x7a69"))).await;
         mount(&server, "eth_getCode", result(json!("0x"))).await;
-        let err = Client::new(&server.uri(), &dev_key())
+        let err = Client::new(&server.uri(), dev_key())
             .expect("client")
             .prepare(REGISTRY, retire([1; 32]), 31337)
             .await
@@ -688,7 +807,7 @@ mod tests {
         let server = ready_node().await;
         accepts(&server).await;
         mines(&server, None).await;
-        let client = Client::new(&server.uri(), &dev_key()).expect("client");
+        let client = Client::new(&server.uri(), dev_key()).expect("client");
         let tx = retire_tx(&client).await;
         let err = client
             .submit(tx, Duration::from_secs(1))
@@ -713,7 +832,7 @@ mod tests {
             ResponseTemplate::new(502),
         )
         .await;
-        let client = Client::new(&server.uri(), &dev_key()).expect("client");
+        let client = Client::new(&server.uri(), dev_key()).expect("client");
         let tx = retire_tx(&client).await;
         let err = client
             .submit(tx, Duration::from_secs(5))
@@ -735,7 +854,7 @@ mod tests {
             error("already known", "0x"),
         )
         .await;
-        let client = Client::new(&server.uri(), &dev_key()).expect("client");
+        let client = Client::new(&server.uri(), dev_key()).expect("client");
         let tx = retire_tx(&client).await;
         let err = client
             .submit(tx, Duration::from_secs(5))
@@ -765,7 +884,7 @@ mod tests {
         )
         .await;
         let endpoint = format!("{}/v2/s3cr3t-path-key", server.uri());
-        let client = Client::new(&endpoint, &dev_key()).expect("client");
+        let client = Client::new(&endpoint, dev_key()).expect("client");
         let tx = retire_tx(&client).await;
         let err = client
             .submit(tx, Duration::from_secs(5))

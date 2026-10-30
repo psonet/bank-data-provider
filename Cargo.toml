@@ -22,6 +22,7 @@ members = [
     "crates/bdp-sync-exchange-rate",
     "crates/bdp-reference-rate",
     "crates/bdp-sync-prover",
+    "crates/bdp-attester-signer",
     "crates/bdp-tee-local",
     "crates/bdp-tee-snp",
     "crates/bdp-tee-boot",
@@ -63,6 +64,7 @@ bdp-sync-exchange-rate = { version = "0.1", path = "crates/bdp-sync-exchange-rat
 # each rate through
 bdp-reference-rate = { version = "0.1", path = "crates/bdp-reference-rate" }
 bdp-sync-prover = { version = "0.1", path = "crates/bdp-sync-prover" }
+bdp-attester-signer = { version = "0.1", path = "crates/bdp-attester-signer" }
 bdp-tee-local = { version = "0.1", path = "crates/bdp-tee-local" }
 bdp-tee-snp = { version = "0.1", path = "crates/bdp-tee-snp" }
 bdp-tee-boot = { version = "0.1", path = "crates/bdp-tee-boot" }
@@ -111,6 +113,11 @@ pso-cbr-core = { git = "https://github.com/psonet/pso-cbr-providers", rev = "b7d
 # The decimal arithmetic reference rates are published and routed in; the
 # same crate `pso-cbr-providers` re-exports as `Decimal`.
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
+
+# Remote attester signing: the Pop Signer REST client, for a deployment whose
+# attester key is held by a signing service rather than a seed file. Pinned
+# to a rev on the psonet fork (upstream plus a rustls-only reqwest).
+popsigner = { git = "https://github.com/psonet/popsigner", rev = "8de4c58cd78bb971205b991bd8f3b998fcc1157f", default-features = false }
 
 # Cryptography — per-change signing, key derivation, attestation
 ed25519-dalek = { version = "2", features = ["rand_core"] }

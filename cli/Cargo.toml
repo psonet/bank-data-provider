@@ -66,8 +66,15 @@ alloy-primitives = { version = "1", default-features = false, features = ["std",
 # empty). The same crates the chain's own CLI talks to its nodes with.
 alloy-provider = { version = "2", default-features = false, features = ["reqwest", "reqwest-rustls-tls"] }
 alloy-network = "2"
-alloy-signer-local = "2"
 alloy-rpc-types-eth = "2"
+# The attester as alloy's transaction signer: the seed file or a Pop Signer
+# signs each transaction's hash through `AttesterSigner` (src/attester.rs),
+# so no private key is handed to alloy.
+alloy-consensus = "2"
+alloy-signer = "2"
+async-trait = "0.1"
+# `--signer-url`: the attester key held by a Pop Signer
+bdp-attester-signer.workspace = true
 
 # CLI
 clap.workspace = true
@@ -80,6 +87,9 @@ tempfile = "3"
 bdp-sync-prover = { workspace = true, features = ["test-util"] }
 # Testing — a stub L2 node for the JSON-RPC path
 wiremock = "0.6"
+# The stand-in Pop Signer signs as the development key
+k256.workspace = true
+base64 = "0.22"
 
 [lints]
 workspace = true

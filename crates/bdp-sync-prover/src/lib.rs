@@ -72,8 +72,9 @@ pub use identity::{
 pub use manifest::{BuildProfile, ReferenceMode, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
 pub use prover::{SealInput, TransactionSyncProver};
 pub use registration::{
-    AttesterAddress, AttesterKey, AttesterKeyError, DeploymentRegistration, RegistrationError,
-    RegistrationPayload, RegistrationSlot,
+    attester_prehash, sign_registration, AttesterAddress, AttesterKey, AttesterKeyError,
+    AttesterSigner, DeploymentRegistration, RegistrationError, RegistrationPayload,
+    RegistrationSlot,
 };
 pub use request_signer::{RequestSignError, RequestSignature, RequestSigner};
 pub use seal::{

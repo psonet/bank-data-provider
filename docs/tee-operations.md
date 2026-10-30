@@ -707,6 +707,37 @@ enclave, which this key registers.
 L2 lists an Ed25519 *consensus* key next to each attester. That key is the
 attester node's own L2 identity; the BDP never holds or uses it.
 
+#### Or: keep the key in a remote signer
+
+The attester key can instead live in a
+[Pop Signer](https://github.com/celestiaorg/popsigner), so that no seed file
+exists on any host: the CLI (`--signer-url`) sends each digest to the signer
+and gets the signature back. Nothing downstream can tell: the signature is
+the same bytes a seed file would produce, so registrations and L2
+transactions are unchanged.
+
+1. Generate a **secp256k1** key inside the signer. Its Ethereum address is
+   the SRA's attester address: register it in the `AttestersRegistry` as
+   you would the address `keygen` prints.
+2. Issue an API key **bound to that one key**, with the `keys:read` and
+   `keys:sign` scopes. Leaking it lets someone sign as the attester until
+   you revoke it, but revoking and reissuing it changes nothing else: the
+   attester key stays where it was, under the same address.
+3. Provide it to the CLI through the environment as `POPSIGNER_API_KEY`,
+   never as a command-line flag.
+
+The signer must sign the 32-byte digest it is given **as is** (`prehashed`).
+A control plane that hashes it again produces signatures over a different
+digest. The CLI recovers the signer from every signature, so this fails at
+once with `the signature does not recover the attester …` instead of being
+sent anywhere. The psonet fork of the control plane honours the flag from
+commit `0db26f73`.
+
+The signer URL must be `https://`. Plain `http://` is accepted only to a
+non-global IP literal (loopback, RFC 1918, CGNAT, link-local), and only with
+`--signer-allow-private-ips`. A host name never qualifies, `localhost`
+included.
+
 ### 4.2 Boot, then sign a registration
 
 Set `tee.identity_request_file` and the instance writes its identity
@@ -721,6 +752,21 @@ cli attester sign \
   --amd-crl milan.crl \                    # SNP: also refuse a revoked chain
   --out registration.hex
 ```
+
+With the key in a remote signer (4.1), replace `--key` with the signer. The
+same applies to every command below that takes `--key`:
+
+```sh
+export POPSIGNER_API_KEY=…                # bound to the attester key
+cli attester sign \
+  --signer-url https://signer.example \
+  --signer-key-id 6f1c2a51-3f0e-4d3c-9a0b-6a2f9e8d7c41 \
+  --identity-request /var/lib/bdp/identity-request.json \
+  --out registration.hex
+```
+
+The CLI reads the key from the signer before it does anything else, so a
+wrong URL, key id or API key fails before any verification or signing.
 
 The CLI **verifies the document before signing**: on SEV-SNP the chain to
 AMD's roots, the report signature, the identity binding of the enclave key
