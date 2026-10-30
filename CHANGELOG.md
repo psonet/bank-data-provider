@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v5.2.1 - 2026-10-30
+#### Bug Fixes
+- (**deps**) bump libz-sys to 1.1.31 for RUSTSEC-2026-0418 - (e30220a) - Eduard Ruzsa
+#### Miscellaneous Chores
+- (**build**) keep dev builds off the disk: no incremental cache, line-table debuginfo - (f17acac) - Eduard Ruzsa
+- (**toolchain**) pin Rust to 1.99.1 - (8ffd337) - Eduard Ruzsa
+- (**toolchain**) bump Rust to 1.99 - (601ac8e) - Eduard Ruzsa
+
+- - -
+
 ## v5.2.0 - 2026-10-19
 
 - - -
