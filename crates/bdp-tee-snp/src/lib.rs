@@ -74,6 +74,13 @@ pub const TCB_COMPONENTS: [&str; 5] = [TCB_FMC, TCB_BOOTLOADER, TCB_TEE, TCB_SNP
 /// Number of certificates in a complete chain: VCEK/VLEK, ASK, ARK.
 pub const CERT_CHAIN_LEN: usize = 3;
 
+/// VMPL the identity report is requested at. The guest runs at VMPL 0
+/// (no SVSM), and every verifier of the report — the L2 `EnclaveRegistry`
+/// (`NotVmpl0()`), the production and peer policies — accepts VMPL 0 only.
+/// The `sev` crate's `ReportReq::default()` asks for VMPL 1 when the
+/// caller passes `None`, so the level is always given explicitly.
+pub const IDENTITY_REPORT_VMPL: u32 = 0;
+
 // ── SnpError ─────────────────────────────────────────────────────────────
 
 /// Errors from obtaining or mapping an SEV-SNP report.
@@ -386,11 +393,14 @@ impl ReportSource for DeviceReportSource {
         use sev::firmware::guest::Firmware;
 
         let mut firmware = Firmware::open().map_err(|e| SnpError::Device(e.to_string()))?;
-        // `None` message version and VMPL let the driver use the guest's
-        // own defaults; the extended request also returns the certificate
-        // table the host provisioned from the AMD KDS.
+        // `None` message version lets the crate pick the default (1). The
+        // VMPL is given explicitly: `None` is not "the guest's own level"
+        // but the crate's `ReportReq::default()`, which is VMPL 1, and a
+        // VMPL 1 report is refused on-chain (`NotVmpl0()`). The extended
+        // request also returns the certificate table the host provisioned
+        // from the AMD KDS.
         let (report, certs) = firmware
-            .get_ext_report(None, Some(report_data), None)
+            .get_ext_report(None, Some(report_data), Some(IDENTITY_REPORT_VMPL))
             .map_err(|e| SnpError::Device(e.to_string()))?;
         // An incomplete table is not fatal here: the KDS fallback
         // (RFC-0013) may complete it, and `abstract_report` refuses an
