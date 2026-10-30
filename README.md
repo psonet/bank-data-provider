@@ -749,6 +749,24 @@ cargo test -p bdp-store
 cargo test -p bdp-mock
 ```
 
+### Build cache
+
+Every distinct package selection (`-p`), feature set, `RUSTFLAGS` value and
+toolchain is a separate build variant under `target/`, and cargo never
+prunes the ones no longer in use. Prefer `--workspace` invocations and
+filter at run time (`cargo nextest run --workspace -E 'package(bdp-core)'`),
+and put lint flags on the tool (`cargo clippy -- -D warnings`) rather than
+in `RUSTFLAGS`, which rebuilds every dependency into a new variant.
+
+Dev builds keep no incremental cache and only line-table debuginfo (see
+`[profile.dev]` in `Cargo.toml`); `CARGO_INCREMENTAL=1` re-enables the cache
+for a session. To reclaim space without recompiling dependencies:
+
+```bash
+# Drop every variant of the workspace crates; dependencies stay cached
+cargo clean --workspace
+```
+
 ## AI-Assisted Development
 
 AI-assisted development is an accepted and encouraged workflow for this
