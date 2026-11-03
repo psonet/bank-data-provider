@@ -2,6 +2,27 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v6.0.0 - 2026-11-03
+#### Features
+- (**cli**) sign as the attester through a Pop Signer - (a33d04b) - Eduard Ruzsa
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**fingerprint**) sign claim pages and seal proposals with the enclave key - (6736607) - Qooqoot
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**seal**) settle a sync once, with one seal per claim pool - (0d794d1) - Anton Velichko
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**seal**) sign the claim pool into settle_sig - (e916d23) - Qooqoot
+#### Bug Fixes
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**cli**) refuse an unbound enclave registration unless --allow-unbound - (b5e4c4b) - Anton Velichko
+- (**snp**) request the identity report at VMPL 0 - (8e5610c) - Ivan Drygin
+#### Documentation
+- (**rfc**) amend RFC-0015 for one settlement per sync - (ae2e63d) - Anton Velichko
+#### Tests
+- (**fingerprint**) tie the eligibility window to the five-seal bound - (d8e954d) - Anton Velichko
+- (**seal**) pin settle_sig with a cross-repo vector; L2 verifies the handle too - (9fef006) - Qooqoot
+#### Refactoring
+- (**seal**) name the claim pool pool_epoch, keep fs_epoch for the signing epoch - (e88bea7) - Qooqoot
+#### Style
+- (**proto**) buf format the BatchSeal reserved names - (206693d) - Anton Velichko
+
+- - -
+
 ## v5.2.1 - 2026-10-30
 #### Bug Fixes
 - (**deps**) bump libz-sys to 1.1.31 for RUSTSEC-2026-0418 - (e30220a) - Eduard Ruzsa
