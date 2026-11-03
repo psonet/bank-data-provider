@@ -225,6 +225,11 @@ The BDP enclave, **inside the TEE** (the host is untrusted):
 4. Signs, under its boot-attested `enclave_pk` (one hardware report per
    boot, registered on L2; no per-batch quote):
 
+> **Superseded by RFC-0015 Stage 6.** The enclave now signs once per sync,
+> over the totals of every claim pool it sealed, and the seals carry no
+> signature of their own; the layout below and the `BatchSeal` that
+> follows are the first draft's. See `docs/rfc/0015-batch-seal.md`.
+
 ```
 settle_sig = Sign_enclave_pk( "bdp-enclave-v1" ‖ 0x12
              ‖ ctx ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key) ‖ rm_digest
@@ -272,12 +277,14 @@ one's seal because the registration of `enclave_pk` names its owner.
 |---|---|---|
 | 1 | Transaction signed by a registered attester | 1 `ecrecover` |
 | 2 | `settle_sig` under an `enclave_pk` registered **under that attester**, rebuilt with the registered `rm_digest` (the registration the submitter names; L2 keeps registrations as history) and the committee key for `fs_epoch` from L2's key registry; the registration active and its `measurement` / `platform_tcb` within the current floor | 1 Ed25519 verify, SLOADs |
-| 3 | Set-once: `batches[ctx]`, `seal_used[seal_id]` | SLOADs |
+| 2a | The committee's handle signature under the epoch directory's key for `fs_epoch`, with `worldwide_day` inside that epoch's window | 1 BLS pairing check, SLOADs |
+| 3 | Set-once per context: `settlements[ctx]` holds the settlement id of the one sync that settled it, whose seals add up to the signed totals (RFC-0015 Stage 6) | SLOADs |
 | 4 | Posting window: `SU.worldwideDay ∈ [start_wwd, end_wwd]` of the committee epoch; `SU.amount > 0` | SLOADs |
 
-No pairing on-chain and no ephemeral key: the committee's authorization is
-carried by the enclave's signature, which the same measured code produced
-that computed the amount.
+No ephemeral key: the enclave's signature carries the amount, which the
+same measured code computed. The committee's authorization is checked twice
+— by the enclave before it signs, and by L2 against its own epoch directory
+(2a) — so it does not rest on the enclave alone.
 
 ## 5. Security argument (delta vs settled design)
 

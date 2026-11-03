@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use bdp_fingerprint::eligibility::Window;
-use bdp_fingerprint::{FingerprintClient, FingerprintRequestItem, RecordFingerprint};
+use bdp_fingerprint::{
+    FingerprintClient, FingerprintRequestItem, RecordFingerprint, UnsignedClaimPage,
+};
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange};
 use bdp_integration::types::Money;
@@ -18,7 +20,7 @@ use bdp_integration::{
 use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_sync_commitment::CommitmentChange;
 use bdp_sync_exchange_rate::{HasRecord, HasSettlement};
-use bdp_sync_prover::{Claim, ProvedChange};
+use bdp_sync_prover::{Claim, ProvedChange, RequestSigner};
 
 use crate::claim::{self, ClaimRequest, NotFingerprinted};
 
@@ -83,7 +85,7 @@ impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedC
         let settlement = tx.settlement_date?;
         Some(Claim {
             ctx: self.ctx,
-            fs_epoch: fingerprint.fs_epoch(),
+            pool_epoch: fingerprint.pool_epoch(),
             fingerprint: *fingerprint.as_bytes(),
             units: amount.base,
             atto: amount.atto,
@@ -217,6 +219,9 @@ fn derive_ctx(attester: &[u8; 20], consent_id: &str, account_id: &str, after: &A
 pub struct TransactionSyncFingerprinter<B> {
     inner: Arc<B>,
     client: Arc<FingerprintClient>,
+    /// The enclave's signer for claim pages, and the attester they are
+    /// claimed for.
+    signer: RequestSigner,
     /// This SRA's attester address, bound into every batch context.
     attester: [u8; 20],
     window: Window,
@@ -224,17 +229,20 @@ pub struct TransactionSyncFingerprinter<B> {
 }
 
 impl<B> TransactionSyncFingerprinter<B> {
+    /// The stage over `inner`, claiming through `client` for `signer`'s
+    /// attester, each page signed by `signer`'s enclave.
     pub fn new(
         inner: Arc<B>,
         client: Arc<FingerprintClient>,
-        attester: [u8; 20],
+        signer: RequestSigner,
         window: Window,
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             inner,
             client,
-            attester,
+            attester: signer.attester(),
+            signer,
             window,
             metrics,
         }
@@ -341,8 +349,33 @@ where
             self.count_page("nothing_to_send");
             Some(Default::default())
         } else {
+            // Signed by the enclave over the page exactly as it will be sent.
+            // Unregistered, nothing is sent: the service would refuse the page,
+            // and serving a refused page spends its records, so the request
+            // fails retryably instead (see the crate docs).
+            let page =
+                UnsignedClaimPage::new(&ctx, &self.attester, &self.signer.enclave_pk(), &items);
+            let signature = match self.signer.sign_claim_page(&page.signing_body()) {
+                Ok(signature) => signature,
+                Err(e) => {
+                    warn!(
+                        consent_id,
+                        account_id,
+                        records = items.len(),
+                        error = %e,
+                        "page not sent: the enclave does not sign it; failing the request so it can be retried",
+                    );
+                    self.count_page(e.label());
+                    return Err(DomainError::TemporarilyUnavailable {
+                        message: format!("fingerprinting unavailable: {e}"),
+                    });
+                }
+            };
             let started = Instant::now();
-            let result = self.client.compute_batch(&ctx, &items).await;
+            let result = self
+                .client
+                .compute_batch(page.signed(&signature.signature))
+                .await;
             self.metrics
                 .fingerprint_call_duration_seconds
                 .observe(started.elapsed().as_secs_f64());
@@ -456,6 +489,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use bdp_sync_prover::request_signer::test_util::StandInEnclave;
+    use bdp_sync_prover::AttesterKey;
     use std::sync::Mutex;
 
     use bdp_exchange_rate::Rate;
@@ -639,6 +674,21 @@ mod tests {
         changes: Vec<Converted>,
         state: BatchLoadingState<TestBatchInfo, ()>,
     ) -> TransactionSyncFingerprinter<MockInner> {
+        stage_signing_with(
+            changes,
+            state,
+            bdp_sync_prover::request_signer::test_util::registered_signer(
+                Arc::new(StandInEnclave::new([0x21; 32])),
+                &AttesterKey::from_seed([0x11; 32]).expect("a valid secp256k1 scalar"),
+            ),
+        )
+    }
+
+    fn stage_signing_with(
+        changes: Vec<Converted>,
+        state: BatchLoadingState<TestBatchInfo, ()>,
+        signer: RequestSigner,
+    ) -> TransactionSyncFingerprinter<MockInner> {
         let inner = Arc::new(MockInner {
             batch: Mutex::new(Some(ChangeBatch { changes, state })),
         });
@@ -653,10 +703,73 @@ mod tests {
         TransactionSyncFingerprinter::new(
             inner,
             client,
-            ATTESTER,
+            signer,
             Window::default(),
             Arc::new(Metrics::new()),
         )
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_deployment_sends_nothing_and_fails_the_request() {
+        // The service would refuse an unregistered enclave's page, and a
+        // refused page is served without fingerprints — spending its records.
+        // So nothing is sent and the request fails retryably instead.
+        let now = Utc::now();
+        let changes = vec![settled(TransactionChange::Added(tx(
+            "t1",
+            Some(now - Duration::days(1)),
+            true,
+        )))];
+        let signer = RequestSigner::new(
+            Arc::new(StandInEnclave::new([0x21; 32])),
+            bdp_sync_prover::RegistrationSlot::empty(),
+            ATTESTER,
+        );
+        let stage = stage_signing_with(changes, BatchLoadingState::Finished(()), signer);
+
+        let error = stage
+            .load_changes("consent", "account", "token", options())
+            .await
+            .expect_err("an unregistered deployment cannot claim");
+        assert!(
+            matches!(error, DomainError::TemporarilyUnavailable { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            stage
+                .metrics
+                .fingerprint_pages_total
+                .get_or_create(&OutcomeLabel {
+                    outcome: "unregistered".to_string(),
+                })
+                .get(),
+            1,
+            "counted as unregistered, not as a service fault",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_deployment_still_streams_a_page_with_nothing_to_claim() {
+        // Only a page that would claim needs the enclave's signature: a page
+        // of removals is served as before.
+        let changes = vec![unsettled(
+            TransactionChange::Removed {
+                id: "gone".to_string(),
+                id_hash: [1u8; 32],
+            },
+            NotConverted::NoRecord,
+        )];
+        let signer = RequestSigner::new(
+            Arc::new(StandInEnclave::new([0x21; 32])),
+            bdp_sync_prover::RegistrationSlot::empty(),
+            ATTESTER,
+        );
+        let stage = stage_signing_with(changes, BatchLoadingState::Finished(()), signer);
+        let batch = stage
+            .load_changes("consent", "account", "token", options())
+            .await
+            .expect("nothing to claim needs no signature");
+        assert_eq!(batch.changes.len(), 1);
     }
 
     /// The next page's batch state, if the batch has one.

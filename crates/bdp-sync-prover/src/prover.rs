@@ -31,14 +31,15 @@ use bdp_seal_codec::epoch_entry::SignedEpochEntry;
 use bdp_seal_codec::reference::ReferenceEvidence;
 use bdp_sync_commitment::BatchCommitment;
 
-use crate::attestation::{AttestedBatchCommitment, BatchSeal, CommitmentSummary};
+use crate::attestation::{AttestedBatchCommitment, CommitmentSummary};
 use crate::enclave::EnclaveOperations;
 use crate::identity::{
-    change_signing_message, commitment_signing_message, settlement_signing_message,
-    CommitmentPayload, SessionContext, SettlementPayload, SigningTag, NO_REFERENCE_EVIDENCE,
+    change_signing_message, commitment_signing_message, CommitmentPayload, SessionContext,
+    SigningTag, NO_REFERENCE_EVIDENCE,
 };
 use crate::registration::RegistrationSlot;
-use crate::seal::{CommitteeSealSource, SealError};
+use crate::seal::CommitteeSealSource;
+use crate::settlement::settle;
 use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange};
 
 // ── TransactionSyncProver ────────────────────────────────────────────────
@@ -57,7 +58,7 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 /// checked to name that key — the deployment configures no committee, so a
 /// seal states which key it was made against instead of appealing to one
 /// (RFC-0015). Nothing here is supplied by the host or the submitter, which
-/// is what makes the enclave signature over these fields worth verifying.
+/// is what makes the enclave's settlement over these facts worth verifying.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealInput {
     /// The deduplication context this seal covers.
@@ -75,7 +76,7 @@ pub struct SealInput {
     /// The committee signing epoch that certified the batch.
     pub fs_epoch: u32,
     /// The committee key the handle verified under, as the committee
-    /// delivered it: bound into the signature and disclosed with the seal.
+    /// delivered it: disclosed with the seal.
     pub fs_group_key: Vec<u8>,
     /// The RFC 9380 hash-to-curve tag the handle verified under, as the
     /// committee delivered it. Disclosed with the seal, so a verifier can
@@ -145,7 +146,8 @@ impl<B, E> TransactionSyncProver<B, E> {
         }
     }
 
-    /// Sign a `BatchSeal` for every batch `source` reports sealed (RFC-0015).
+    /// Seal every claim pool of a sync through `source` and sign one
+    /// settlement over them (RFC-0015).
     ///
     /// The source is what the enclave trusts for the committee's part of a
     /// seal: it runs inside the measured code and returns only batches
@@ -285,14 +287,15 @@ where
                     "Attested sync commitment produced",
                 );
 
-                // RFC-0015: sign a seal for every batch the seal source
-                // hands back.
+                // RFC-0015: seal every claim pool of the sync, then sign one
+                // settlement over the pools the committee sealed.
                 //
                 // `signed_changes` is every change of this sync, not of this
                 // page: the commitment stage below this one holds inner pages
                 // back and releases them all with `Finished` (RFC-0010's
                 // three-pass proving), so the tally covers the whole sync.
                 let mut seals = Vec::new();
+                let mut settlement = None;
                 if let Some(source) = &self.seal_source {
                     let claimed = crate::seal::tally_claimed(
                         settlement_currency,
@@ -315,88 +318,37 @@ where
                                 .inc();
                         }
                     }
-                    // A pool a later sync can still seal fails this one: a
-                    // consumer skips the records of a pool delivered without
-                    // a seal for good, so that is only delivered when no
-                    // retry could produce one. A retry from the same cursor
-                    // proposes a new attempt over the same pool, which the
-                    // fingerprint service accepts while the batch is only
+                    // One settlement over every pool the sync sealed. The
+                    // builder refuses while a later sync could still seal a
+                    // pool: a consumer skips the records of a pool left out
+                    // for good, and L2 settles the context once. A retry
+                    // from the same cursor proposes new attempts, which the
+                    // fingerprint service accepts while the pools are only
                     // proposed.
-                    if let Some(retryable) = attempts
-                        .iter()
-                        .find(|a| a.result.as_ref().is_err_and(SealError::is_retryable))
-                    {
-                        let error = retryable.result.as_ref().err().map(ToString::to_string);
-                        return Err(DomainError::TemporarilyUnavailable {
-                            message: format!(
-                                "batch seal for claim pool {}: {}; retry the sync",
-                                retryable.pool_epoch,
-                                error.unwrap_or_default(),
-                            ),
-                        });
-                    }
-                    let inputs = attempts.into_iter().filter_map(|a| a.result.ok());
-                    for input in inputs {
-                        let payload = SettlementPayload {
-                            context: &input.context,
-                            seal_id: &input.seal_id,
-                            count: input.count,
-                            f_fold: &input.f_fold,
-                            fs_epoch: input.fs_epoch,
-                            fs_group_key: &input.fs_group_key,
-                            rm_digest: &rm_digest,
-                            commitment_root: summary.commitment_root.as_ref(),
-                            sequence: summary.sequence,
-                            currency: input.currency,
-                            units: input.units,
-                            atto: input.atto,
-                            worldwide_day: input.worldwide_day,
-                        };
-                        let settle_sig = self
-                            .enclave
-                            .sign(&settlement_signing_message(&payload))
-                            .map_err(|e| DomainError::Internal {
-                            message: format!("settlement signing: {e}"),
-                        })?;
-                        info!(
-                            consent_id,
-                            account_id,
-                            context = hex::encode(input.context),
-                            pool_epoch = input.pool_epoch,
-                            fs_epoch = input.fs_epoch,
-                            worldwide_day = input.worldwide_day,
-                            "Batch seal signed",
-                        );
-                        seals.push(BatchSeal {
-                            context: input.context,
-                            seal_id: input.seal_id,
-                            // The batch's contents, disclosed so a reader
-                            // can compare them with the records the stream
-                            // carries (RFC-0015).
-                            count: input.count,
-                            f_fold: input.f_fold,
-                            pool_epoch: input.pool_epoch,
-                            fs_epoch: input.fs_epoch,
-                            // The seal discloses the committee key and tag
-                            // the enclave verified the handle under
-                            // (RFC-0015). `verify_handle` refused a
-                            // non-ASCII tag, so the tag is exactly these
-                            // bytes as text.
-                            handle_dst: String::from_utf8_lossy(&input.handle_dst).into_owned(),
-                            fs_group_key: input.fs_group_key,
-                            epoch_entry: input.epoch_entry,
-                            currency: input.currency,
-                            units: input.units,
-                            atto: input.atto,
-                            worldwide_day: input.worldwide_day,
-                            settle_sig,
-                        });
+                    let settled = settle(
+                        self.enclave.as_ref(),
+                        attempts,
+                        summary.commitment_root.as_ref(),
+                        summary.sequence,
+                    )
+                    .map_err(|e| match e {
+                        e if e.is_retryable() => DomainError::TemporarilyUnavailable {
+                            message: format!("{e}; retry the sync"),
+                        },
+                        e => DomainError::Internal {
+                            message: e.to_string(),
+                        },
+                    })?;
+                    if let Some(settled) = settled {
+                        seals = settled.seals;
+                        settlement = Some(settled.settlement);
                     }
                 }
 
                 let attested_summary = AttestedBatchCommitment {
                     batch: summary,
                     seals,
+                    settlement,
                     attestation,
                     enclave_public_key,
                     runtime_manifest,
@@ -422,6 +374,9 @@ where
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    use crate::identity::{settlement_signing_message, SettlementPayload};
+    use crate::seal::SealError;
 
     use bdp_integration::processing_version::ProcessingVersion;
     use bdp_integration::transaction::{After, Transaction, TransactionChange, TransactionStatus};
@@ -667,7 +622,7 @@ mod tests {
             };
             Some(Claim {
                 ctx: [0xC7; 32],
-                fs_epoch: 5,
+                pool_epoch: 5,
                 // Distinct per record: the seal counts distinct
                 // fingerprints, not rows.
                 fingerprint: tx.id_hash,
@@ -733,15 +688,25 @@ mod tests {
     ) -> TransactionSyncProver<ClaimingInner, MockEnclave> {
         TransactionSyncProver::new(claiming_inner(), enclave, Arc::new(Metrics::new()))
             .with_seal_source(Arc::new(CommitteeSealSource::new(
-                sealer, [0xA7; 20], // `bdp_fingerprint::Window`'s default future skew.
+                sealer,
+                // A registered deployment's proposals; a separate key from
+                // `enclave`, so its recorded messages are the prover's alone.
+                crate::request_signer::test_util::registered_signer(
+                    Arc::new(crate::request_signer::test_util::StandInEnclave::new(
+                        [0x21; 32],
+                    )),
+                    &crate::registration::AttesterKey::from_seed([0x11; 32])
+                        .expect("valid secp256k1 scalar"),
+                ),
+                // `bdp_fingerprint::Window`'s default future skew.
                 300,
             )))
     }
 
-    /// RFC-0015: every batch the committee seals is signed under tag 0x12
-    /// over the settlement payload, committee key included.
+    /// RFC-0015: the sync's sealed pool is settled once, under tag 0x12,
+    /// over the batch totals.
     #[tokio::test]
-    async fn test_prover_signs_batch_seals() {
+    async fn test_prover_settles_the_sealed_pools_once() {
         let enclave = Arc::new(MockEnclave::new());
         let prover = sealing_prover(Arc::clone(&enclave), Arc::new(StandInCommittee::new(3, 7)));
         let result = prover
@@ -755,38 +720,57 @@ mod tests {
         let seal = &summary.seals[0];
         // Signed under the committee's epoch 7, for the records' pool 5.
         assert_eq!((seal.fs_epoch, seal.pool_epoch), (7, 5));
-        // The seal discloses the batch as the tally stated it: two distinct
-        // fingerprints, 100 + 100 EUR.
-        assert_eq!(
-            (seal.count, seal.currency, seal.units, seal.atto),
-            (2, 978, 200, 0)
-        );
-        assert_eq!(seal.context, [0xC7; 32]);
         // The seal discloses the committee key and tag it was made under.
         assert_eq!(seal.fs_group_key.len(), 96);
         assert_eq!(seal.handle_dst.as_bytes(), STAND_IN_HANDLE_DST);
-        // A verifier rebuilds the message from what the seal disclosed.
+        // The settlement states the batch as the tally stated it: two
+        // distinct fingerprints, 100 + 100 EUR.
+        let settlement = summary.settlement.expect("a sealed sync is settled");
+        assert_eq!(settlement.context, [0xC7; 32]);
+        assert_eq!(
+            settlement.settlement_id,
+            bdp_seal_codec::settlement::settlement_id(&[0xC7; 32], 1)
+        );
+        assert_eq!(
+            (
+                settlement.count,
+                settlement.currency,
+                settlement.units,
+                settlement.atto
+            ),
+            (2, 978, 200, 0)
+        );
+        assert_eq!(
+            (settlement.f_fold, settlement.worldwide_day),
+            (seal.f_fold, seal.worldwide_day)
+        );
+        assert_eq!(
+            seal.seal_id,
+            crate::seal::seal_id(&[0xC7; 32], 1, 5, seal.count, &seal.f_fold).to_vec()
+        );
+        // A verifier rebuilds the message from what the settlement states.
         let expected = settlement_signing_message(&SettlementPayload {
-            context: &seal.context,
-            seal_id: &seal.seal_id,
-            count: seal.count,
-            f_fold: &seal.f_fold,
-            fs_epoch: seal.fs_epoch,
-            fs_group_key: &seal.fs_group_key,
+            context: &settlement.context,
             rm_digest: enclave.rm_digest(),
             commitment_root: &[0x11; 48],
             sequence: 1,
-            currency: seal.currency,
-            units: seal.units,
-            atto: seal.atto,
-            worldwide_day: seal.worldwide_day,
+            currency: settlement.currency,
+            units: settlement.units,
+            atto: settlement.atto,
+            worldwide_day: settlement.worldwide_day,
+            count: settlement.count,
+            f_fold: &settlement.f_fold,
         });
         let signed = enclave.signed_messages.lock().expect("lock");
+        assert_eq!(
+            signed.iter().filter(|m| m[14] == 0x12).count(),
+            1,
+            "one settlement signature per sync"
+        );
         assert!(
             signed.iter().any(|m| *m == expected),
             "the settlement message was signed"
         );
-        assert_eq!(expected[14], 0x12);
     }
 
     /// A committee that cannot answer this sync fails it, so the consumer
@@ -840,6 +824,10 @@ mod tests {
             panic!("finished")
         };
         assert!(summary.seals.is_empty());
+        assert!(
+            summary.settlement.is_none(),
+            "nothing sealed, nothing settled"
+        );
         assert_eq!(result.changes.len(), 2);
     }
 

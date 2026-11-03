@@ -149,6 +149,12 @@ pub struct Metrics {
     /// (RFC-0015): `not_a_date`, `out_of_span`. The seal is still made; this
     /// is the alerting signal.
     pub prover_seal_day_mismatches_total: Family<ReasonLabel, Counter>,
+    /// Attester signatures asked of a remote signer, by outcome: `ok`, or
+    /// `error` for a request that produced no usable signature.
+    pub attester_signer_requests_total: Family<OutcomeLabel, Counter>,
+    /// Round-trip time of one remote attester signature (seconds), failures
+    /// included, so a signer sliding into its timeout shows here first.
+    pub attester_signer_duration_seconds: Histogram,
 
     // ── Fingerprint Stage ───────────────────────────────────────────────
     /// Page-level fingerprinting outcomes: `ok`, or the failure's label.
@@ -363,6 +369,20 @@ impl Metrics {
             "prover_seal_day_mismatches",
             "Seals whose committee-stated worldwide_day cannot date the batch (RFC-0015)",
             prover_seal_day_mismatches_total.clone(),
+        );
+
+        let attester_signer_requests_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "attester_signer_requests",
+            "Attester signatures asked of a remote signer, by outcome",
+            attester_signer_requests_total.clone(),
+        );
+
+        let attester_signer_duration_seconds = Histogram::new(exponential_buckets(0.01, 2.0, 12));
+        registry.register(
+            "attester_signer_duration_seconds",
+            "Round-trip time of one remote attester signature",
+            attester_signer_duration_seconds.clone(),
         );
 
         let prover_attestation_duration_seconds =
@@ -652,6 +672,8 @@ impl Metrics {
             prover_attestations_total,
             prover_seals_total,
             prover_seal_day_mismatches_total,
+            attester_signer_requests_total,
+            attester_signer_duration_seconds,
             prover_attestation_duration_seconds,
             fingerprint_pages_total,
             fingerprint_records_total,

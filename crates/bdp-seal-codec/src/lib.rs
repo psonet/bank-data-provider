@@ -9,8 +9,10 @@
 //!   `DST ‖ tag ‖ body` framing;
 //! - [`wire`]: the little-endian, length-prefixed cursor every canonical
 //!   encoding is written and read with;
-//! - [`settlement`]: the settlement statement a `BatchSeal` carries
-//!   (RFC-0015);
+//! - [`settlement`]: the seal and settlement ids and the settlement
+//!   statement the enclave signs once per sync (RFC-0015);
+//! - [`request`]: what the enclave signs to authorise the requests it
+//!   sends the deduplication service — a claim page and a seal proposal;
 //! - [`handle`]: the message the deduplication committee signs for a seal;
 //! - [`group_key`]: decoding of the committee key a seal discloses;
 //! - [`epoch_entry`]: the fingerprint service's epoch directory entry, the
@@ -30,5 +32,6 @@ pub mod epoch_entry;
 pub mod group_key;
 pub mod handle;
 pub mod reference;
+pub mod request;
 pub mod settlement;
 pub mod wire;

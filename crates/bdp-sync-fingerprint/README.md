@@ -8,9 +8,9 @@ fields on the wire.
 It also holds the other half of that exchange: the **batch seal**
 (RFC-0015). The stage claims records one page at a time; when the sync
 finishes, `FingerprintSealer` asks the same service to certify what the
-whole batch won, signing the request with the organisation's attester
-key. The two live together because they are one conversation with one
-service about one batch.
+whole batch won. Both requests are signed by the enclave, and neither is
+sent until the deployment is registered. The two live together because
+they are one conversation with one service about one batch.
 
 ## Architecture
 
@@ -138,19 +138,19 @@ re-claim of a record it already holds once — and asks the seal source to
 certify each batch. `FingerprintSealer` is what answers:
 
 ```text
-seal_request_message = "pso-fp-seal-request-v2" ‖ ctx(32) ‖ seal_id(32)
-                       ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch)
-attester_sig         = secp256k1 recoverable ECDSA over keccak256(message),
-                       low-s, no EIP-191 prefix
+enclave_sig = Ed25519( "bdp-enclave-v1" ‖ 0x17 ‖ attester(20) ‖ ctx(32) ‖ seal_id(32)
+                       ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch) )
 ```
 
 `count` is the distinct fingerprints the batch won, `f_fold` their
 BN254 Poseidon2 fold under the context (`bdp_sync_prover::fold`) — the
 one aggregate the service can recompute from its own finalized claims,
-and therefore refute. The service holds no public keys: it recovers the
-signer's Ethereum address from the signature and requires it to be one it
-accepts, so all four values that decide what the seal is are inside the
-signature.
+and therefore refute. The prover signs the proposal in the enclave, where
+it tallied those numbers (`CommitteeSealSource`, through `RequestSigner`);
+the service verifies it under `enclave_pk` and requires that key to be an
+active L2 `EnclaveRegistry` deployment of the declared attester, so every
+value that decides what the seal is sits inside a signature only the
+measured code can make.
 
 What comes back is the committee's certificate — the signing epoch and the
 day it established, the group key, tag and signature the handle verifies
@@ -159,15 +159,17 @@ committee's for that epoch. It covers the count and the fold as well
 (handle message v3), so it is a statement about *this* batch's contents and
 not a blanket authorization for the cursor. Nothing here checks any of it:
 `CommitteeSealSource` does, in the enclave, under exactly the key and tag
-delivered, checks the entry names that key, and the `BatchSeal` it signs
-discloses the key, the tag, the entry, the count and the fold. An empty
+delivered, checks the entry names that key, and the `BatchSeal` it hands
+the prover discloses the key, the tag, the entry, the count and the fold.
+The prover settles the sync once, over every pool's seal (RFC-0015). An empty
 signature means the attempt is recorded but not certified yet; re-sending
 the proposal runs the committee's round again.
 
 **A seal request proposes an attempt.** The fingerprint service records it
 without freezing the claim pool; settlement chooses one attempt later. The
 `seal_id` names the attempt: it derives from the context, the commitment
-sequence and the pool, and the sequence advances when the commitment is
+sequence, the pool and the pool's count and fold, and the sequence advances
+when the commitment is
 emitted, so a sync re-run from the same cursor seals the same batch under a
 new id. The service accepts that new attempt while the batch is only
 proposed, as long as its count and fold describe the pool as it stands; the
@@ -184,11 +186,25 @@ at once and the pool is delivered without a seal. A pool still unsealed
 when the budget is spent fails the sync with `UNAVAILABLE`, and the
 consumer's retry of the same cursor is a new attempt.
 
-**`fingerprint.attester_key_file`** is the organisation's attester key, which
-signs every proposal. Without it the sealer proposes unsigned, which only a
-fingerprint service that does not authenticate attesters (`attesters {
-authenticate = false }`) accepts; any other refuses every proposal, and each
-claimed pool is delivered without a seal. See `docs/tee-operations.md` §9.
+## Authentication, and the unregistered deployment
+
+Every claim page is signed too:
+
+```text
+page_sig = Ed25519( "bdp-enclave-v1" ‖ 0x16 ‖ attester(20) ‖ loader_context(32) ‖ u32le(n)
+                    ‖ for each item: lp(item_id) ‖ lp(bank_identifier) ‖ u32le(currency)
+                                     ‖ u64le(units) ‖ u64le(atto) ‖ u64le(settlement_date)
+                                     ‖ u8(direction) )
+```
+
+over the values exactly as sent; the client rebuilds the bytes from the
+request it is about to send. A refused page is served without fingerprints
+and its records are spent, and a refused seal delivers its pool unsealed,
+so an **unregistered** deployment — no `tee.deployment_registration_file`,
+or one for another attester than `fingerprint.attester` — sends neither:
+the stage and the seal source fail the sync as `UNAVAILABLE` until the
+operator registers the enclave and restarts. A page with nothing to claim
+needs no signature and streams as before. See `docs/tee-operations.md` §9.
 
 ## Primary Types
 
@@ -199,8 +215,7 @@ claimed pool is delivered without a seal. See `docs/tee-operations.md` §9.
 | `FingerprintBatchInfo<BI>` | Per-batch state: the starting position the context derives from |
 | `NotFingerprinted` | Why a record carries no fingerprint — the reason delivered on the wire and used as the metric label |
 | `HasRecord`, `HasSettlement` (from `bdp-sync-exchange-rate`) | What the stage needs of an inner change: the record, or `None` for a removal, and the exchange-rate stage's verdict on settling it |
-| `FingerprintSealer` | The production `CommitteeSealer`: signs a seal proposal with the attester key and sends it |
-| `seal_request_message` | The canonical bytes the attester signs — a cross-repo contract, byte-pinned |
+| `FingerprintSealer` | The production `CommitteeSealer`: sends the seal proposal the enclave signed |
 
 ## Dependencies
 
@@ -209,7 +224,7 @@ claimed pool is delivered without a seal. See `docs/tee-operations.md` §9.
 | `bdp-integration` | `TransactionSyncIntegration`, `TransactionChange`, `DomainError` |
 | `bdp-fingerprint` | The fingerprint-service client, eligibility window, dedup verdicts |
 | `bdp-sync-commitment` | `CommitmentChange`, `BatchCommitment` |
-| `bdp-sync-prover` | `ProvedChange` -- the seam that lets this stage sit under the prover; `CommitteeSealer`, `AttesterKey` and the fold, for the seal |
+| `bdp-sync-prover` | `ProvedChange` -- the seam that lets this stage sit under the prover; `RequestSigner`, which signs each claim page; `CommitteeSealer` and the fold, for the seal |
 | `bdp-sync-exchange-rate` | `HasRecord` and `HasSettlement` -- the seams this stage reads the record and its settlement verdict through; `Settlement`, whose amount the claim carries |
 | `bdp-metrics` | Page, record, verdict and latency metrics |
 | `sha2` | Batch-context derivation |
@@ -223,12 +238,15 @@ fingerprint service over real gRPC: won, idempotent, duplicate and
 unrecognised verdicts; the wire mapping; a three-page batch claiming under one
 context; and a retried batch re-claiming under the context it used before.
 
-The seal tests take the whole path through the prover against the same
-stand-in, which authenticates the proposal the way the real service does
-(recovering the signer), checks the count and the fold against the claims
-it recorded, and certifies with a stand-in committee: a sealed batch's
-`settle_sig` is verified with `bdp-sync-validator`, and an attester the
-service does not accept, a batch it holds differently, a committee that
+The stand-in authenticates every page and proposal the way the real service
+does — the enclave signature over the bytes it rebuilds, under a key it
+holds as an active deployment of the declared attester. The seal tests take
+the whole path through the prover against it: it checks the count and the
+fold against the claims it recorded and certifies with a stand-in
+committee; a sync's `settle_sig` is verified with
+`bdp-sync-validator`, and an unregistered deployment, an enclave the
+service does not hold, one retired before its seal, a batch it holds
+differently, a committee that
 cannot certify, a lost answer, a briefly unavailable service, a
 certificate a first round missed, a re-run from the same cursor and a
 re-run that claims fewer records each end where they should.

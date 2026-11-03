@@ -111,25 +111,27 @@ message SyncCommitment {
   // `commitment_signature` (seconds only).
   google.protobuf.Timestamp sync_timestamp = 7;
 
-  // Settlement certificates for the batches this sync claimed, one per
-  // claim pool (RFC-0015): one per `TransactionChange.claim_pool_epoch` the
+  // The seals of the batches this sync claimed, one per claim pool
+  // (RFC-0015): one per `TransactionChange.claim_pool_epoch` the
   // fingerprinted records of this sync carry, named by
-  // `BatchSeal.pool_epoch`.
+  // `BatchSeal.pool_epoch`, in ascending `pool_epoch`. At most 5: a sync
+  // that would need more fails rather than settle without some of them.
   //
-  // Repeated rather than singular because a sync's records may fall into
-  // more than one of the deduplication network's settlement epochs, and a
-  // certificate is bound to exactly one of them.
+  // Repeated because a sync's records may fall into more than one of the
+  // deduplication network's claim pools, and the committee certifies each
+  // pool on its own. The sync is settled once, over all of them, by
+  // `settlement` below.
   //
   // A claim pool with no seal here is final for this delivery: the
   // committee refused the batch, or certified something the enclave would
   // not sign, and no retry of the sync can change that. Its records cannot
   // be settled, and a consumer skips them. A seal a later sync can still
   // obtain (the committee timed out, was unreachable, or recorded the batch
-  // without certifying it) is never left out: the provider fails the
-  // request with UNAVAILABLE instead, once its own retries are spent, and
-  // retrying the request from the same cursor is what obtains it. A
-  // consumer MUST treat a missing pool as a normal outcome and never as an
-  // error.
+  // without certifying it) is never left out: the enclave refuses to sign
+  // the settlement and the provider fails the request with UNAVAILABLE,
+  // once its own retries are spent, and retrying the request from the same
+  // cursor is what obtains it. A consumer MUST treat a missing pool as a
+  // normal outcome and never as an error.
   repeated BatchSeal seals = 8;
 
   // Removed by RFC-0008: `rm_digest` (9) is SHA-256 of the canonical
@@ -185,6 +187,10 @@ message SyncCommitment {
   // nothing or the deployment runs no reference check — then the signed
   // digest is all zero. A stream whose changes carry routes MUST carry it.
   ReferenceEvidence reference_evidence = 14;
+
+  // The enclave's settlement of this sync over every seal in `seals`
+  // (RFC-0015). Present exactly when `seals` is not empty.
+  BatchSettlement settlement = 15;
 }
 
 // What one sync's reference checks used (RFC-0018 "Reference evidence").
@@ -236,92 +242,50 @@ message ReferenceEvidence {
   repeated Row rows = 2;
 }
 
-// The settlement certificate for one sealed batch.
+// The seal of one claim pool of a sync: what the deduplication committee
+// certified for the pool, as the enclave verified it (RFC-0015). The enclave
+// does not sign a seal on its own; it signs the sync's `BatchSettlement`
+// over the totals of all of them, and L2 checks the seals add up to it.
 //
-// Carries exactly what a settlement contract needs that only the provider
-// can supply — the parts of the deduplication network's authorization it
-// cannot obtain elsewhere, plus the enclave's own statement about what the
-// batch is worth. Values the submitter already holds (its own attester
-// address, the deduplication context it can rederive, the submission public
-// key it derives from the private key below) are deliberately absent.
-//
-// Nothing here is populated yet. The two-step seal most of these fields
-// come from is not implemented on either side, and the batch total waits on
-// currency conversion: a batch whose records span several currencies has no
-// total until they are converted into the one the batch settles in. The
-// message is on the wire now so that it does not change when they arrive.
+// The committee's handle signature is not carried: the submitter takes it
+// from the fingerprint service and hands it to L2, which verifies it under
+// the key its epoch directory holds for `fs_epoch`.
 message BatchSeal {
   // Removed by RFC-0015: `deployment_id` (1) is the SyncCommitment's
   // `enclave_public_key` and `deployment_registration`; `handle_signature`
-  // (3) is verified inside the enclave before it signs, and the committee
-  // key it was verified against is bound into `settle_sig`;
-  // `submission_private_key` (4) is gone with the ephemeral submission key:
-  // the submitter signs the transaction with the organisation's attester
-  // key, which the enclave's registration already names.
-  reserved 1, 3, 4;
-  reserved "deployment_id", "handle_signature", "submission_private_key";
+  // (3) is verified inside the enclave and again by L2, which takes it from
+  // the submitter; `submission_private_key` (4) is gone with the ephemeral
+  // submission key: the submitter signs the transaction with the
+  // organisation's attester key, which the enclave's registration already
+  // names. Moved to `BatchSettlement` when a sync came to settle once over
+  // all its pools: `certified_total` (5) is the batch's, `settle_sig` (7)
+  // signs the batch, and `context` (9) is shared by every seal of the sync.
+  reserved 1, 3, 4, 5, 7, 9;
+  reserved "deployment_id", "handle_signature", "submission_private_key", "certified_total", "settle_sig", "context";
 
-  // Identifies this attempt at the batch. Derived in the enclave as
-  // SHA-256("bdp-seal-id-v2" || context || u64le(sequence) || u32le(pool_epoch))
-  // from the deduplication context, the account's commitment sequence and
-  // the claim pool. The sequence advances with every commitment emitted, so
-  // a sync re-run from the same cursor seals the same batch (same context
-  // and pool) under a new id: a new attempt, which the fingerprint service
-  // accepts while the batch is only proposed and keeps beside the earlier
-  // ones until settlement chooses one. All three inputs are known outside
-  // the enclave (the context is rederivable, the sequence and the pool are
-  // on the wire), so the id is NOT a secret and nothing may be built on its
-  // unpredictability: what binds it is the committee's signature over it
-  // and the enclave's over the seal. L2 spends it once.
+  // Identifies this attempt at the pool. Derived in the enclave as
+  //
+  //   SHA-256("bdp-seal-id-v3" || context || u64le(sequence) || u32le(pool_epoch)
+  //           || u64le(count) || f_fold)
+  //
+  // from the settlement's context, the account's commitment sequence and
+  // this seal's pool, count and fold. The sequence advances with every
+  // commitment emitted, so a sync re-run from the same cursor seals the same
+  // pools under new ids: new attempts, which the fingerprint service accepts
+  // while the pools are only proposed and keeps beside the earlier ones
+  // until settlement chooses one. Every input is known outside the enclave,
+  // so the id is NOT a secret and nothing may be built on its
+  // unpredictability. L2 recomputes it from the seal's own fields, so for one
+  // sync each pool has exactly one id it accepts.
   bytes seal_id = 2;
 
-  // The batch total: the sum over exactly the records this sync claimed —
-  // the ones delivered with a fingerprint — in the currency the batch
-  // settles in: the request's settlement_currency, summing the delivered
-  // settlement_amount of each (a record is claimed only once it has one,
-  // RFC-0017), or the records' own currency when the request named none.
-  // The submitter recomputes the same sum from those records and compares,
-  // so a mismatch is caught before anything is submitted.
-  net.pso.common.v1.Money certified_total = 5;
-
-  // The settlement day this batch is dated to, as the enclave certified it.
+  // The settlement day the committee dated this pool's batch to.
   uint64 worldwide_day = 6;
 
-  // The enclave's signature over the settlement facts, under the stream's
-  // `enclave_public_key` (RFC-0015, tag SETTLEMENT = 0x12):
-  //
-  //   "bdp-enclave-v1" || 0x12
-  //     || context || u32le(len) || seal_id || u32le(fs_epoch)
-  //     || u32le(len) || fs_group_key || rm_digest
-  //     || u32le(len) || commitment_root || u64le(sequence)
-  //     || u16le(currency) || u64le(units) || u64le(atto) || u64le(worldwide_day)
-  //     || u64le(count) || f_fold
-  //
-  // `commitment_root` and `sequence` are the enclosing SyncCommitment's:
-  // the seal names the committed state its total was computed from, so a
-  // settlement on L2 leads back to records anyone with the stream can
-  // verify (RFC-0003 proofs), with no intermediary's word in between.
-  // `fs_group_key` is the committee key below, which the seal discloses.
-  // One signed value is NOT on the wire, and every verifier supplies its
-  // own: `rm_digest`, the digest of the runtime manifest the enclave booted
-  // with (L2 takes it from the enclave's registration, a consumer
-  // recomputes it from the disclosed manifest). A seal made under another
-  // committee key, or by the same enclave key booted under another manifest
-  // (a sandbox data source, say), fails the signature.
-  //
-  // L2 verifies this under an enclave key registered under the attester
-  // that signed the transaction, spends `context` and `seal_id` once, and
-  // checks the posting window. Nothing else.
-  // The submitter carries `commitment_root` and `sequence` to L2 with the
-  // seal; L2 rebuilds the payload with them, its registered `rm_digest` and
-  // its committee key.
-  bytes settle_sig = 7;
-
-  // Which of the committee's signing epochs certified this batch — the
-  // epoch of the key `handle_sig` was made under, established at
+  // Which of the committee's signing epochs certified this pool — the epoch
+  // of the key the handle signature was made under, established at
   // certification time, not the epoch of the claim pool the batch was
-  // accumulated in. It selects the `fs_group_key` a verifier rebuilds the
-  // payload with. Signed through the payload above.
+  // accumulated in. It selects the key L2 verifies the handle under.
   uint32 fs_epoch = 8;
 
   // The claim pool this seal certifies: the key epoch its records were
@@ -330,44 +294,28 @@ message BatchSeal {
   // fingerprinted records by that field and finds each group's seal here;
   // `count` and `f_fold` are over exactly that group. Distinct from
   // `fs_epoch`, the epoch that signed: a batch of an earlier pool is
-  // certified under the epoch live when it was sealed. Not signed into
-  // `settle_sig`, whose layout is fixed; `seal_id` derives from it, and the
-  // committee's handle certifies the pool's `count` and `f_fold`.
+  // certified under the epoch live when it was sealed.
   uint32 pool_epoch = 16;
-
-  // The deduplication context this seal covers
-  // (`SHA-256(CTX_DOMAIN || attester || prev_cursor)`, bound to the consent
-  // and account). Signed; L2's set-once nullifier key.
-  bytes context = 9;
 
   // The committee key and hash-to-curve tag the enclave verified the
   // committee's handle under, as the fingerprint service delivered them
   // with the seal (BLS12-381 G2 compressed, and an RFC 9380 domain
   // separation tag). The provider configures no committee: it verifies
-  // under what it was handed and says so here.
-  //
-  // `fs_group_key` is bound into `settle_sig`, so this is the key a
-  // verifier must rebuild the payload with — a seal checked under any
-  // other key fails. Whether the key is the committee's real key for
-  // `fs_epoch` is not a question this stream answers: L2 checks it against
-  // the committee's epoch directory. `handle_dst` is not signed; it states
-  // how the handle signature was checked.
+  // under what it was handed and says so here. Whether the key is the
+  // committee's real key for `fs_epoch` is not a question this stream
+  // answers: L2 checks the handle against the committee's epoch directory.
   bytes fs_group_key = 10;
   string handle_dst = 11;
 
-  // What the batch claimed, as the enclave tallied it and the committee
+  // What the pool claimed, as the enclave tallied it and the committee
   // certified it (RFC-0015): `count` is the number of DISTINCT fingerprints
-  // the sync won under `context` — a record delivered twice is one claim —
-  // and `f_fold` is their 32-byte fold under that same context, the one
-  // aggregate a reader can recompute from the claimed records. The
-  // committee's handle signs both, so the certificate is a statement about
-  // this batch's contents and cannot be moved onto a batch of another size
-  // or another set of fingerprints; `settle_sig` signs both too, so a
-  // verifier reads them as the enclave's statement rather than the host's.
-  //
-  // A seal from a provider older than this contract carries neither: its
-  // `f_fold` is absent, and a verifier refuses such a seal rather than
-  // rebuild the settlement payload under a guessed message.
+  // the sync won in this pool under the settlement's context — a record
+  // delivered twice is one claim — and `f_fold` is their 32-byte fold under
+  // that same context (a BN254 scalar, big-endian), the one aggregate a
+  // reader can recompute from the claimed records. The committee's handle
+  // signs both, and both are inside `seal_id`, so the certificate is a
+  // statement about this pool's contents and cannot be moved onto a batch of
+  // another size or another set of fingerprints.
   uint64 count = 12;
   bytes f_fold = 13;
 
@@ -387,24 +335,86 @@ message BatchSeal {
   // (128 bytes), the epoch `fs_epoch - 1` committee's threshold signature
   // over `digest`, hashed to G1 under that epoch's `dst`; empty for epoch 0.
   //
-  // The enclave checked, before signing the seal, that the bytes parse to an
+  // The enclave checked, before it settled the seal, that the bytes parse to an
   // entry for `fs_epoch`, that `pk_att` is exactly `fs_group_key`, and that
   // the fields the service echoed beside them agree. It did NOT verify
-  // `epoch_entry_sig_prev`, and neither field is inside `settle_sig`: the
+  // `epoch_entry_sig_prev`, and neither field is signed by the enclave: the
   // statement's authenticity is the previous committee's signature, which
   // the L2 `FsEpochRegistry` verifies (`advance(SignedEpoch[])`, one
   // `SignedEpoch{epoch, Epoch{pkAtt, dst, startWwd, membersHash, prevHash},
   // sigPrev}` per epoch, `digestOf` recomputing `digest`, `prevHash` linking
   // to the epoch before, `sigPrev` checked under that epoch's key and tag).
-  // Because `settle_sig` covers neither field, a consumer must re-check
-  // `pk_att == fs_group_key` on the entry it received; the enclave's check is
-  // fail-fast for a broken service, not a binding a verifier can lean on.
+  // A consumer must re-check `pk_att == fs_group_key` on the entry it
+  // received; the enclave's check is fail-fast for a broken service, not a
+  // binding a verifier can lean on.
   //
   // A submitter that finds the seal's `fs_epoch` above the registry's head
   // has here what `advance` needs for this epoch, and asks the service
   // (`GetEpoch`) for the ones between.
   bytes epoch_entry_canonical = 14;
   bytes epoch_entry_sig_prev = 15;
+}
+
+// The settlement of a sync (RFC-0015): the enclave's one signature over the
+// totals of every seal in `SyncCommitment.seals`. L2 checks the seals add up
+// to these totals and settles each context once, by `settlement_id`.
+message BatchSettlement {
+  // The deduplication context every seal of the sync was made under
+  // (`SHA-256(CTX_DOMAIN || attester || prev_cursor)`, bound to the consent
+  // and account).
+  bytes context = 1;
+
+  // Names this settlement:
+  //
+  //   SHA-256("bdp-settlement-id-v1" || context || u64le(sequence))
+  //
+  // with `sequence` the SyncCommitment's. L2 stores it against `context`,
+  // set once: a sync re-run from the same cursor keeps the context and
+  // derives another id, and only one of the two settles.
+  bytes settlement_id = 2;
+
+  // The batch total: the sum over exactly the records this sync claimed in
+  // the sealed pools — the ones delivered with a fingerprint — in the
+  // request's settlement_currency, summing the delivered settlement_amount
+  // of each (a record is claimed only once it has one, RFC-0017). The
+  // submitter recomputes the same sum from those records and compares, so a
+  // mismatch is caught before anything is submitted.
+  net.pso.common.v1.Money certified_total = 3;
+
+  // The latest `worldwide_day` of the seals.
+  uint64 worldwide_day = 4;
+
+  // The sum of the seals' `count`.
+  uint64 count = 5;
+
+  // The sum of the seals' `f_fold`, modulo the BN254 scalar field order
+  // (the fold is a sum of leaves in that field), 32 bytes big-endian.
+  bytes f_fold = 6;
+
+  // The enclave's signature over the settlement, under the stream's
+  // `enclave_public_key` (RFC-0015, tag SETTLEMENT = 0x12):
+  //
+  //   "bdp-enclave-v1" || 0x12
+  //     || context || rm_digest
+  //     || u32le(len) || commitment_root || u64le(sequence)
+  //     || u16le(currency) || u64le(units) || u64le(atto)
+  //     || u64le(worldwide_day) || u64le(count) || f_fold
+  //
+  // `commitment_root` and `sequence` are the enclosing SyncCommitment's:
+  // the settlement names the committed state its total was computed from,
+  // so a settlement on L2 leads back to records anyone with the stream can
+  // verify (RFC-0003 proofs). One signed value is NOT on the wire, and every
+  // verifier supplies its own: `rm_digest`, the digest of the runtime
+  // manifest the enclave booted with (L2 takes it from the enclave's
+  // registration, a consumer recomputes it from the disclosed manifest).
+  //
+  // The enclave signs only when no pool of the sync is missing for a reason
+  // a retry could fix, so a settlement never leaves out a pool a later sync
+  // could have sealed. L2 verifies this under an enclave key registered
+  // under the attester that signed the transaction, verifies every seal's
+  // handle, checks the seals' sums against these totals and settles
+  // `context` once.
+  bytes settle_sig = 7;
 }
 
 message ListTransactionsResponseItem {

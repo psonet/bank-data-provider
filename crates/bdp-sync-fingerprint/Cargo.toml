@@ -39,10 +39,10 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"
 # The stand-in committee that signs handles in the integration tests.
 bdp-sync-prover = { workspace = true, features = ["test-util"] }
 
-# The attester-signature recovery the fingerprint service performs, run here
-# against what this crate produces.
-k256.workspace = true
-sha3.workspace = true
+# The enclave-signature check the fingerprint service performs, run here
+# against what this crate produces: the signed layouts and Ed25519.
+bdp-seal-codec.workspace = true
+ed25519-dalek.workspace = true
 
 # A whole sealed sync: the local enclave that signs the seal, and the
 # standalone verifier a consumer would check it with.

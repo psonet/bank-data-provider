@@ -33,28 +33,35 @@ wire it has three problems:
 
 Two keys, two roles:
 
-- **The attester key is the organisation.** One SRA runs a BDP, a
-  transaction processor and a batch submitter; all of them speak for the
-  organisation with the attester key, which is what the L2 registry and
-  the fingerprint service authenticate. Under one attester several BDP
+- **The attester key is the organisation.** One SRA runs BDP deployments
+  and a batch submitter; the attester key is what the L2 registry
+  authenticates the organisation by. Under one attester several BDP
   deployments may exist, each with its own enclave key, each registered
-  by the attester (RFC-0008). The BDP therefore **holds the attester key**
-  like any other system of the organisation, for authenticating to the
-  fingerprint service; compromising it is compromising the organisation's
-  identity and is handled like any organisational credential. It does not
-  make an enclave: the enclave key does. Because the same key signs
-  deployment registrations, a registration is only ever signed **from a
-  verified attestation**: `cli attester sign` takes the enclave's identity
-  request (`tee.identity_request_file`, the attestation document and its
-  chain), verifies the document binds the enclave key and manifest digest,
-  and signs the measurement and TCB read out of it. Whoever holds the key
-  can therefore certify enclaves that measured code produced, not keys of
-  their own making.
+  by the attester (RFC-0008) — L2's `EnclaveRegistry` records which
+  enclaves speak for which attester. The BDP **does not hold the attester
+  key**: it registers the enclave (`cli attester sign`/`register`) and signs
+  the SRA's L2 transactions, wherever the organisation keeps it.
+  Compromising it is compromising the organisation's identity and is
+  handled like any organisational credential, but it does not make an
+  enclave, and it does not let its holder claim or seal anything at the
+  fingerprint service: those are enclave statements (below). A
+  registration is only ever signed **from a verified attestation**:
+  `cli attester sign` takes the enclave's identity request
+  (`tee.identity_request_file`, the attestation document and its chain),
+  verifies the document binds the enclave key and manifest digest, and
+  signs the measurement and TCB read out of it; L2 verifies the report
+  again at registration. Whoever holds the key can therefore certify
+  enclaves that measured code produced, not keys of their own making.
 - **The enclave key is the hardware-rooted statement.** `enclave_pk` is
   generated in the TEE, bound into the boot report with the runtime
   manifest, certified by the attester. A signature under it says: this
   measured code, on this hardware, with this data source, certifies these
-  facts.
+  facts. That includes the BDP's requests to the fingerprint service: every
+  claim page (tag `0x16`) and every seal proposal (tag `0x17`) is signed
+  by the enclave (`bdp_seal_codec::request`), and the service accepts one
+  only under a key L2 records as an active deployment of the declared
+  attester (Stage 4). The numbers a seal certifies were therefore tallied
+  by measured code, not stated by whoever holds an organisational key.
 
 A settled batch therefore needs **one enclave signature** for the facts and
 **the attester's signature on the submission** for the organisation. L2
@@ -66,6 +73,15 @@ No ephemeral submission key, no private key on the wire, and the
 beneficiary follows from the attester.
 
 ## Design
+
+> **Amended by Stage 6.** A sync is settled once: each claim pool keeps a
+> `BatchSeal` of the committee's facts, without `settle_sig`,
+> `certified_total` or `context`, and one `BatchSettlement` carries the
+> enclave's signature over the totals of all of them. `seal_id` is derived
+> under v3 and L2 settles each context once, by `settlement_id`. The seal
+> message and the `settle_sig` layout just below, and the per-pool
+> settle-once rule in "What L2 keeps", are kept as the record of Stages 1
+> to 5; Stage 6 states what replaces them.
 
 ### The seal
 
@@ -91,7 +107,7 @@ settle_sig = Ed25519( "bdp-enclave-v1" ‖ 0x12
                       ‖ ctx(32) ‖ lp(seal_id) ‖ u32le(fs_epoch) ‖ lp(fs_group_key) ‖ rm_digest(32)
                       ‖ lp(commitment_root) ‖ u64le(sequence)
                       ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto) ‖ u64le(worldwide_day)
-                      ‖ u64le(count) ‖ f_fold(32) )
+                      ‖ u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch) )
 ```
 
 ### The seal discloses what the batch contained
@@ -162,10 +178,35 @@ its own:
 ### What L2 keeps
 
 The contract verifies `settle_sig` against the registration of
-`enclave_pk` it holds itself (owner attester, measurements, `rm_digest`)
-and against the committee key the seal discloses, which it checks is the
-committee's key for `fs_epoch` in the committee's epoch directory. Two
-consequences for the registry:
+`enclave_pk` it holds itself (owner attester, measurements, `rm_digest`),
+rebuilt with the committee key the seal discloses. It also verifies the
+committee's handle itself, under the key its epoch directory holds for
+`fs_epoch`, after checking `worldwide_day` falls in that epoch's window —
+see below.
+
+*(Superseded by Stage 6: L2 settles each context once.)* It settles each
+**pool** once: its set-once key is `(ctx, pool_epoch)`,
+read from the signed payload. Not `ctx` alone, because one sync seals one
+batch per claim pool under one context, and a key on the context would
+refuse every pool after the first. Not `seal_id` alone, because `seal_id`
+names an attempt: a sync re-run from the same cursor proposes a sibling
+attempt over the same pool under a new id (Stage 2d), and both attempts
+carry valid certificates until settlement chooses one. The pool is the
+unit the fingerprint service freezes on confirmation, so L2 and the
+service agree on what was settled. `fs_epoch` is no substitute: it is the
+epoch that *signed*, so a sibling sealed after a key rotation would carry
+a different one over the same records, and two pools sealed in the same
+epoch would share one.
+
+The contract records which attempt settled each pool: the pool's entry
+holds that seal's `seal_id`, zero while the pool is open, so a zero
+`seal_id` is refused as malformed. A sibling submitted after it is refused
+with `AlreadySettled(ctx, pool_epoch, settled_seal_id)`, which names the
+attempt that won rather than the one just submitted — what a submitter
+holding several attempts needs to stop retrying, and what the fingerprint
+service needs to confirm the chosen attempt by its `(ctx, pool, seal_id)`.
+
+Two consequences for the registry:
 
 - **Registrations are history, not a single current value.** A deployment
   changes its manifest (a new peer allow-list, a new SRS, a new upstream)
@@ -182,15 +223,19 @@ consequences for the registry:
 
 ### The committee's handle is verified in the enclave
 
-The sealing plan had L2 verify the committee's threshold BLS signature
-over the handle. Here the **enclave** verifies it, before it signs
-anything; L2 trusts the enclave signature for the deduplication claim
-exactly as it trusts it for the amount, since the same measured code
-produced both, and the key the enclave used is bound into the signature as
-above. L2 keeps its set-once nullifiers on `ctx` and `seal_id` and its
-posting window; they never depended on the handle and remain the
-structural guard against double settlement and forks. The contract does no
-pairing.
+The **enclave** verifies the committee's threshold BLS signature over the
+handle before it signs anything, and binds the key it verified under into
+`settle_sig` as above, so a seal never states a batch the committee did
+not certify. L2 verifies the handle **again**, on its own: `SpendingUnitV2`
+takes the handle signature as a separate argument of `submitSU` (the
+`BatchSeal` does not carry it) and checks it under the key its epoch
+directory holds for `fs_epoch` — one pairing check — after checking the
+day against that epoch's window. The committee's statement therefore does
+not rest on the enclave alone, and a committee key the enclave was handed
+that is not the directory's fails there. L2 keeps its set-once nullifier on
+`(ctx, pool_epoch)` and its posting window; they never depended on the
+handle and remain the structural guard against double settlement and
+forks.
 
 ### The committee is disclosed, not configured
 
@@ -236,13 +281,15 @@ reserved.
   account).
 - `seal_id` is the **batch's** id, not an attempt counter: it is derived
   in the enclave from `ctx`, the account's commitment sequence
-  (`sync_heads`) and the pool's `fs_epoch`. Every input is known to the
+  (`sync_heads`) and the pool's `pool_epoch`. Every input is known to the
   transaction processor, so the id is not a secret; what binds it is the
   committee's signature over it and the enclave's over the seal. See
   "Retrying a seal" below for what the derivation buys.
-- `fs_epoch` is the claim pool the service recorded the records in: the
+- `pool_epoch` is the claim pool the service recorded the records in: the
   key epoch their settlement dates selected, reported per item by
-  `ComputeBatchFingerprint`. The tally groups claims by `(ctx, fs_epoch)`,
+  `ComputeBatchFingerprint` (the service's `ItemFingerprint.fs_epoch`; the
+  BDP names it `pool_epoch` throughout, keeping `fs_epoch` for the
+  committee's signing epoch). The tally groups claims by `(ctx, pool_epoch)`,
   so a sync whose records settled in two epochs (a provider delivering a
   backlog, any sync crossing a boundary) yields **two batches** under one
   context, each sealed on its own pool's count and fold and each with its
@@ -311,7 +358,7 @@ reserved.
   outcome is counted in `prover_seals_total{outcome}` (`sealed`,
   `unavailable`, `invalid_amount`, `handle_invalid`,
   `epoch_entry_invalid`, `committee_error`).
-- The tally is per `(ctx, fs_epoch)`: the records claimed under one
+- The tally is per `(ctx, pool_epoch)`: the records claimed under one
   context in one sync, split by the claim pool the service recorded each
   in (`ItemFingerprint.fs_epoch`). A sync whose claimed records straddle
   an epoch boundary yields two batches under one context, each proposed
@@ -333,7 +380,7 @@ reserved.
 
 - BLS12-381 handle verification (RFC 9380 hash-to-curve) under the key and
   tag the handle carries, the attester key as a BDP credential
-  (`fingerprint.attester_key_file`), `seal_id` derivation, the certified
+  (`fingerprint.attester_key_file`; retired in Stage 4), `seal_id` derivation, the certified
   total over claimed records, and `CommitteeSealSource` behind a
   `CommitteeSealer` interface. The runtime manifest carries no committee
   field: `fs_committee` was reserved zero from this RFC on and dropped
@@ -350,7 +397,8 @@ reserved.
   `tally_claimed`), `seal_batch`/`get_sealed_batch` on the v2 client with
   the typed refusals decoded, and `FingerprintSealer` — the production
   `CommitteeSealer` — signing the canonical request bytes with the
-  attester key and installed by every binary that holds one.
+  attester key and installed by every binary that holds one (Stage 4 moved
+  the signature to the enclave).
 - **Milestone**: against a stand-in service that recovers the signer the
   way the real one does, checks the count and the fold against the claims
   it recorded, and certifies with a stand-in committee, a full sync
@@ -408,22 +456,163 @@ retry is, and the BDP follows it.
   carries each fingerprinted record's pool and `BatchSeal.pool_epoch` (16)
   the pool a seal certifies, so a consumer groups records by pool and
   finds each group's seal without inferring it from dates; `fs_epoch`
-  stays the signing epoch. Neither is inside `settle_sig`: `seal_id`
-  derives from the pool, and the handle certifies the pool's `count` and
-  `f_fold`.
+  stays the signing epoch. (Stage 5 signs `pool_epoch` into
+  `settle_sig`; here it was only bound through `seal_id`.)
 - **Every claimed pool is proposed.** A provider without
   `fingerprint.attester_key_file` proposes its seals unsigned (an empty
   `attester_sig`) instead of none: a fingerprint service configured not
   to authenticate attesters (`attesters { authenticate = false }`) seals
   them under the declared attester, and any other refuses them as an
   attester rejection, final for the pool. `NotServedYet` and the
-  `not_served` outcome are gone.
+  `not_served` outcome are gone. (Superseded by Stage 4: proposals are
+  signed by the enclave, and none is sent unregistered.)
 - **Milestone**: against a stand-in service that keeps attempts, a
   briefly unavailable service and a certificate a first round missed seal
   within the sync, a committee that never certifies fails it with
   `UNAVAILABLE` after the whole budget, a re-run from the same cursor seals
   as a sibling attempt, and a re-run that claims fewer records leaves the
   pool unsealed.
+
+### Stage 4 — Enclave-signed requests — *implemented*
+
+Supersedes the attester-key authentication of Stages 2, 2b and 2d: anyone
+holding the attester key could seal a batch with arbitrary contents, and
+claim pages were not authenticated at all.
+
+- **Both writes are signed by the enclave.** A claim page carries
+  `page_sig` over `DST ‖ 0x16 ‖ attester ‖ loader_context ‖ u32le(n) ‖ items`
+  (the raw values as sent, no normalisation) with `attester` and
+  `enclave_pk`; a seal proposal carries `enclave_sig` over
+  `DST ‖ 0x17 ‖ attester ‖ ctx ‖ seal_id ‖ u64le(count) ‖ f_fold ‖ u32le(pool_epoch)`
+  with `enclave_pk`. Both layouts live in `bdp_seal_codec::request` and are
+  pinned against the fingerprint service's vectors. The service verifies
+  the signature, then requires `enclave_pk` to be active in L2's
+  `EnclaveRegistry` (deployment status, attester active, provider, TCB
+  floor, measurement allowlist, revoked chips) and registered under the
+  declared `attester`. A refusal is `PERMISSION_DENIED`
+  (`EnclaveRejectedError`); a service whose view of L2 is unavailable
+  answers `UNAVAILABLE` (`EnclaveRegistryUnavailableError`), retryable.
+- **The attester address stays the identity** everywhere it is recorded:
+  the batch context, the handle message, the pool's attester binding. A
+  new enclave key — an upgrade, a restart without the identity cache —
+  changes nothing about an open pool.
+- **Nothing is sent unregistered.** The enclave key exists only once the
+  deployment has booted, so a first start necessarily runs unregistered.
+  A refused page spends its records and a refused seal delivers its pool
+  unsealed, so while no registration for `fingerprint.attester` is
+  installed the fingerprint stage and the seal source send nothing and
+  fail the sync as `UNAVAILABLE`; the consumer retries once the operator
+  has registered the enclave and restarted.
+- **`fingerprint.attester_key_file` is retired.** A config that still sets
+  it stops the process at startup, so a stale key does not stay on the host
+  unnoticed.
+
+### Stage 5 — The pool in the settlement statement — *superseded by Stage 6*
+
+L2 settled once per `ctx`, but a sync whose claimed records settled in
+two key epochs is sealed once per pool under one context, so its second
+seal could never settle. The settle-once key is the pool,
+`(ctx, pool_epoch)`, and L2 can key on a value only once it is signed.
+
+- **`settle_sig` appends `u32le(pool_epoch)`** after `f_fold`, the way v3
+  appended `count` and `f_fold`: every earlier byte is unchanged, and the
+  two layouts differ in length, so a signature under one never verifies
+  under the other. The value is the enclave's own tally of the pool the
+  service recorded each claim in, the one `seal_id` derives from and
+  `enclave_sig` already covered on the proposal.
+- **No wire change.** `BatchSeal.pool_epoch` (16) has carried the pool
+  since Stage 2d; it is now inside the signature.
+- **L2 keys on `(ctx, pool_epoch)`** instead of `ctx`, and reads the pool
+  from the payload it verified. Recomputing `seal_id` would also
+  authenticate the pool, but it would make the contract depend on this
+  provider's private id derivation. The pool's entry holds the `seal_id`
+  of the attempt that settled it, and `AlreadySettled` reports it.
+- **A shared vector.** `bdp-seal-codec`'s
+  `tests/fixtures/settlement_parity.json` pins the statement's bytes; this
+  repo encodes every vector to its `signing_message`, and the contract's
+  parity test, over a verbatim copy, settles every vector against the
+  message it rebuilds. A drift on either side fails a test rather than
+  every seal on chain.
+- **A hard cutover.** A seal signed under the old layout fails on the new
+  contract and the reverse, so the provider and the contract move
+  together, and seals pending submission are submitted before the switch.
+
+### Stage 6 — One settlement per sync — *implemented, BDP side*
+
+Stage 5 settled each pool on its own. A sync spanning k weekly pools then
+minted k settlement units and wrote k replay slots on L2, and since a
+committee handle never expires, every slot stays forever. A sync is one
+batch of one context; it now settles once, over every pool it sealed.
+
+- **`seal_id` v3.** `SHA-256("bdp-seal-id-v3" ‖ ctx ‖ u64le(sequence) ‖
+  u32le(pool_epoch) ‖ u64le(count) ‖ f_fold)`. The pool's count and fold
+  are known after the tally and before the proposal, so the id is still
+  fixed within a sync and a retried proposal re-sends the identical tuple.
+  The id is now a function of the contents, so the same id with other
+  contents cannot exist, and L2 **recomputes** it rather than reading it:
+  for one `(ctx, sequence)`, each pool has exactly one id the chain
+  accepts. The fingerprint service treats the id as opaque and the handle
+  message is unchanged.
+- **`settlement_id`** `= SHA-256("bdp-settlement-id-v1" ‖ ctx ‖
+  u64le(sequence))` names the sync's settlement. L2 stores it per context,
+  set once.
+- **One `settle_sig` per sync**, tag `0x12`, over the batch totals:
+
+  ```text
+  settle_sig = Ed25519( "bdp-enclave-v1" ‖ 0x12
+                        ‖ ctx(32) ‖ rm_digest(32)
+                        ‖ lp(commitment_root) ‖ u64le(sequence)
+                        ‖ u16le(currency) ‖ u64le(units) ‖ u64le(atto)
+                        ‖ u64le(worldwide_day) ‖ u64le(count) ‖ f_fold(32) )
+  ```
+
+  `count` is the sum of the seals' counts, `f_fold` the sum of their folds
+  modulo the BN254 scalar field order (the fold is a sum of Poseidon2
+  leaves in that field, so the batch fold is the sum of the pool folds),
+  `worldwide_day` the latest seal day, and `units`/`atto` the batch total
+  in the request's settlement currency. `seal_id`, `fs_epoch`,
+  `fs_group_key` and `pool_epoch` are gone from the statement: L2 verifies
+  every seal's handle under the key its own epoch directory holds, so the
+  enclave restating the key adds nothing, and the sums bind the pools.
+  L2 has never deployed the Stage 5 layout, so the tag stays `0x12`; the
+  two layouts differ in length, so neither signature verifies under the
+  other.
+- **No partial batch is signed.** `bdp_sync_prover::settlement::settle`
+  takes every seal attempt of the sync and refuses to sign while any
+  failed retryably; the sync fails with `UNAVAILABLE` and a re-run seals
+  again under a new sequence. A pool the service refused for good is left
+  out, its records spent. With no sealed pool there is no settlement. The
+  check sits in the function that signs, not in the orchestration around
+  it, and is tested there: L2's per-context set-once is only safe because
+  a settlement can never omit a pool a retry could have sealed.
+- **At most five seals** (`bdp_seal_codec::settlement::MAX_SEALS`). The
+  eligibility window takes records settled under 22 days ago and up to five
+  minutes ahead; with pages read at different moments a sync spans a
+  little over 22 days, which touches at most five weekly pools. A sync that
+  would need more fails rather than drop pools; `bdp-fingerprint` has a
+  test tying the window to the bound.
+- **Wire.** `BatchSeal` keeps the per-pool facts (`seal_id`, `pool_epoch`,
+  `fs_epoch`, `worldwide_day`, `count`, `f_fold`, `fs_group_key`,
+  `handle_dst`, the epoch entry) and reserves `certified_total` (5),
+  `settle_sig` (7) and `context` (9). `SyncCommitment.settlement` (15) is a
+  new `BatchSettlement { context, settlement_id, certified_total,
+  worldwide_day, count, f_fold, settle_sig }`, present exactly when `seals`
+  is not empty. The committee's handle signature is still not on the wire:
+  the submitter takes it from the fingerprint service, as before.
+- **L2** (`SpendingUnitV2.submitSU(mint, batch, seals[], settleSig)`)
+  checks, per seal, the recomputed id, the day against the signing epoch's
+  window and the handle under that epoch's key; then that the seals' sums
+  and latest day equal the batch's; then `settle_sig`; then that
+  `settlements[ctx]` is unset, and stores `settlement_id`. It emits one
+  `SealSettled(ctx, seal_id, pool_epoch)` per seal, which is how the
+  fingerprint service learns which attempt settled each pool.
+- **Shared vectors.** `tests/fixtures/settlement_parity.json` (schema 2)
+  pins v3 seal ids, settlement ids, a two-pool batch whose folds sum past
+  the modulus, and its full signing message with every input; the
+  contract's parity test consumes a verbatim copy.
+- **A hard cutover**, as in Stage 5: the provider and the contract move
+  together, and settlements pending submission are submitted before the
+  switch.
 
 ### Stage 3 — Documents — *implemented*
 

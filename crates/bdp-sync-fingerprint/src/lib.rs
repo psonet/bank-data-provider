@@ -5,8 +5,8 @@
 //! consumer re-deriving it from the fields on the wire.
 //!
 //! When the sync finishes, [`seal`] asks the same service to certify what the
-//! whole batch won — the distinct fingerprints and their fold, signed with the
-//! organisation's attester key (RFC-0015). The claim and the seal live in one
+//! whole batch won — the distinct fingerprints and their fold, signed by the
+//! enclave (RFC-0015). The claim and the seal live in one
 //! crate because they are one conversation, with one service, about one batch:
 //! the seal's `count` and `f_fold` are meaningful only over the records this
 //! stage was told it claimed.
@@ -53,11 +53,27 @@
 //! delivered `F` is trusted-by-transport, mitigated by the field being optional:
 //! a consumer may always compute its own.
 //!
+//! # Authentication
+//!
+//! A claim writes to the service's replicated state — the first claim of a
+//! fingerprint wins it — so the service accepts a page only with the enclave's
+//! signature over it (`page_sig`, `bdp_seal_codec::request::ClaimPageFields`),
+//! from a key L2's `EnclaveRegistry` records as an active deployment of
+//! `fingerprint.attester`. The stage signs each page with the
+//! [`RequestSigner`](bdp_sync_prover::RequestSigner) boot hands it, over the
+//! bytes the client rebuilds from the request it is about to send.
+//!
+//! An **unregistered** deployment signs nothing and sends nothing: the
+//! service would refuse the page, and a refused page is served without
+//! fingerprints, spending its records. The stage fails the request as
+//! unavailable instead, like any other retryable failure, until the operator
+//! installs the registration.
+//!
 //! # Failure
 //!
 //! A **retryable** failure — service unreachable, name unresolvable, deadline
-//! elapsed — fails the whole request. That is deliberate, and it is the one
-//! place this stage is allowed to stop a sync.
+//! elapsed, deployment not yet registered — fails the whole request. That is
+//! deliberate, and it is the one place this stage is allowed to stop a sync.
 //!
 //! The reason is that absence is not a neutral signal downstream. A consumer
 //! that skips unfingerprinted records also advances its cursor past them, and a
@@ -116,11 +132,11 @@
 //! # Sealing
 //!
 //! [`FingerprintSealer`] is the production
-//! [`CommitteeSealer`](bdp_sync_prover::CommitteeSealer): it proposes a seal
-//! per claimed batch, signed with the attester key every provider holds
-//! (`fingerprint.attester_key_file`, required at startup). See [`seal`] for
-//! the canonical bytes, what a refusal means, how a seal is retried within
-//! the sync, and why a sync re-run from the same cursor is a new attempt.
+//! [`CommitteeSealer`](bdp_sync_prover::CommitteeSealer): it sends the seal
+//! the prover proposes per claimed batch, already signed by the enclave. See
+//! [`seal`] for the signed bytes, what a refusal means, how a seal is retried
+//! within the sync, and why a sync re-run from the same cursor is a new
+//! attempt.
 
 pub mod claim;
 pub mod seal;
@@ -129,5 +145,5 @@ mod stage;
 
 pub use claim::ClaimRequest;
 pub use claim::NotFingerprinted;
-pub use seal::{seal_request_message, FingerprintSealer, SEAL_REQUEST_DOMAIN};
+pub use seal::FingerprintSealer;
 pub use stage::{Claimed, FingerprintBatchInfo, FingerprintedChange, TransactionSyncFingerprinter};

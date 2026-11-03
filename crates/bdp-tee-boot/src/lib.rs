@@ -7,12 +7,13 @@
 //! This crate is where `tee.platform` picks one ([`build_enclave`]), and
 //! where the four server binaries run the one boot sequence
 //! ([`boot_prover`], [`boot_tee`]): the committee sealer, the store envelope
-//! keys, the identity request and the operator's registration.
+//! keys, the identity request, the operator's registration and the request
+//! signer that waits for it.
 
 use bdp_sync_prover::enclave::{EnclaveError, EnclaveOperations};
 use bdp_sync_prover::manifest::RuntimeManifest;
 use bdp_sync_prover::registration::{
-    AttesterAddress, AttesterKeyError, DeploymentRegistration, RegistrationError, RegistrationSlot,
+    AttesterAddress, DeploymentRegistration, RegistrationError, RegistrationSlot,
 };
 use bdp_tee_local::LocalEnclave;
 #[cfg(target_os = "linux")]
@@ -33,13 +34,14 @@ pub use config::{TeeConfig, TeeConfigError, TeePlatformKind};
 /// binary stops rather than serving under a state it did not ask for.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
-    /// `fingerprint.attester_key_file` could not be read or decoded.
-    #[error("fingerprint.attester_key_file: {0}")]
-    AttesterKey(#[from] AttesterKeyError),
-    /// The key in `fingerprint.attester_key_file` is not the configured
-    /// attester's.
-    #[error("fingerprint.attester_key_file is not the key of fingerprint.attester (key address {key}, configured {configured})")]
-    AttesterMismatch { key: String, configured: String },
+    /// The config still sets the retired `fingerprint.attester_key_file`.
+    /// Requests to the deduplication service are signed by the enclave now,
+    /// so the attester key has no use on this host; refusing to start is
+    /// what makes a stale setting — and the key it points at — visible.
+    #[error(
+        "fingerprint.attester_key_file ({path}) is no longer used: claim pages and seal          proposals are signed by the enclave. Remove the setting, and the attester key from          this host; the key is needed only where the deployment is registered"
+    )]
+    RetiredAttesterKeyFile { path: String },
     /// The `tee` section did not yield a usable sealing key.
     #[error("failed to create enclave from `tee` config: {0}")]
     SealingKey(#[from] TeeConfigError),

@@ -17,18 +17,18 @@ const PINNED: &[(&str, &str)] = &[
     ),
     (
         "net/pso/transaction_fingerprinting/common/v1/errors.proto",
-        "0fc8e39172a00fd426a68f39c583d547a9d7b50508dfc82f9c09c41b5f8161f3",
+        "fe3afc14382d4a56c986f85889b7c6e49bdbf1cfd3e0c0696f6e2b82eb0b036a",
     ),
     (
         "net/pso/transaction_fingerprinting/common/v1/money.proto",
         "f21e47a6fb65a8f6bfcf0d7b0b6329d8bf699a50b6e35aab0c131ab8ac27abab",
     ),
-    // The two-step seal: a seal request proposes an attempt, `seal_id` names
-    // the attempt, `GetSealedBatchRequest.seal_id` (3) reads one back and
-    // `GetSealedBatchResponse.state` (15) says whether settlement chose it.
+    // Enclave-key authentication: a claim page carries `page_sig` (31),
+    // `attester` (33) and `enclave_pk` (34); a seal carries `enclave_pk` (16)
+    // and `enclave_sig` (17); both `attester_sig` fields are reserved.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "03ed160a2fe9114a669efbfe4149deeabf023689af418960bb29dd64e05c72d1",
+        "72c4f4e860fd71cf574ebbc2f30faab3766b21bb8bef8b2c41b6dbf20b6714ba",
     ),
 ];
 

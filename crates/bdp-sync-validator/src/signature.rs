@@ -164,16 +164,14 @@ pub use bdp_seal_codec::reference::NO_REFERENCE_EVIDENCE;
 /// prover crate.
 pub use bdp_seal_codec::handle::HANDLE_DOMAIN;
 
-/// The facts of one `BatchSeal` (RFC-0015), as the seal discloses them
-/// and the enclosing commitment and registration supply the rest. The
-/// layout is `bdp-seal-codec`'s, the one the enclave signs; a verifier
-/// holds no committee configuration, and `fs_group_key` is the key the
-/// seal itself names. The caller must first check that key decodes
-/// ([`decode_committee_key`]); a seal whose key does not is a failed seal,
-/// not an unverifiable one.
+/// The facts of one sync's settlement (RFC-0015), as the
+/// `BatchSettlement` discloses them and the enclosing commitment and
+/// registration supply the rest. The layout is `bdp-seal-codec`'s, the one
+/// the enclave signs.
 pub use bdp_seal_codec::settlement::SettlementFields;
 
-/// Build the exact bytes the enclave signed for a batch seal (RFC-0015).
+/// Build the exact bytes the enclave signed for a sync's settlement
+/// (RFC-0015).
 pub fn build_settlement_signing_message(fields: &SettlementFields<'_>) -> Vec<u8> {
     fields.signing_message()
 }
@@ -236,16 +234,11 @@ pub fn decode_seal_fold(f_fold: &[u8]) -> Result<[u8; 32], String> {
     })
 }
 
-/// Verify a `BatchSeal.settle_sig` under the stream's enclave key, with the
-/// committee key the seal discloses.
+/// Verify a `BatchSettlement.settle_sig` under the stream's enclave key.
 ///
-/// `fields.fs_group_key` comes from the wire (`BatchSeal.fs_group_key`),
-/// not from a verifier's configuration: the enclave bound the key it
-/// verified the committee's handle under into this signature, so the
-/// payload is only rebuildable with that key. The caller must first check
-/// the key decodes as a BLS12-381 G2 point with [`decode_committee_key`];
-/// a key that does not is a seal that certifies nothing, and reporting it
-/// as merely "not verifiable" would understate it.
+/// The signature covers the batch totals, not the seals: that the seals add
+/// up to them, and that each seal's handle verifies under the committee's
+/// key, is checked by L2, which holds the committee's epoch directory.
 pub fn verify_settlement_signature(
     fields: &SettlementFields<'_>,
     signature: &[u8; 64],
@@ -265,10 +258,9 @@ pub fn verify_settlement_signature(
 /// The enclave decodes the key with the very same function
 /// (`bdp-seal-codec`), so a key it refused is one no verifier accepts, and a
 /// seal whose key does not is not a seal any enclave of this code made.
-/// A verifier checks this before [`verify_settlement_signature`], because
-/// a signature over an unusable key would otherwise verify happily and say
-/// nothing: `settle_sig` covers the key's *bytes*, and only decoding tells
-/// whether those bytes could ever have verified a committee signature.
+/// A seal whose key does not decode is one no enclave of this code
+/// verified a handle under, so a verifier reports it as failed rather than
+/// merely unverifiable.
 ///
 /// # Errors
 ///
@@ -719,14 +711,9 @@ mod tests {
         let (signing_key, public_key) = keypair();
         let ctx = [0xC7; 32];
         let rm = [0x5A; 32];
-        let fold = [0xF0; 32];
+        let fold = [0x0F; 32];
         let fields = SettlementFields {
             context: &ctx,
-            seal_id: &[1, 2, 3],
-            count: 2,
-            f_fold: &fold,
-            fs_epoch: 7,
-            fs_group_key: &[0xAA; 96],
             rm_digest: &rm,
             commitment_root: &[0x11; 48],
             sequence: 3,
@@ -734,19 +721,15 @@ mod tests {
             units: 1_234,
             atto: 0,
             worldwide_day: 20_260_910,
+            count: 2,
+            f_fold: &fold,
         };
         let signature = signing_key
             .sign(&build_settlement_signing_message(&fields))
             .to_bytes();
         assert!(verify_settlement_signature(&fields, &signature, &public_key).is_ok());
-        // The committee key the verifier supplies is part of the statement.
-        let other_committee = SettlementFields {
-            fs_group_key: &[0xBB; 96],
-            ..fields
-        };
-        assert!(verify_settlement_signature(&other_committee, &signature, &public_key).is_err());
-        // So is the manifest the enclave booted with: the same key under a
-        // sandbox data source produces a different statement.
+        // The manifest the enclave booted with is part of the statement: the
+        // same key under a sandbox data source produces a different one.
         let other_manifest = SettlementFields {
             rm_digest: &[0x00; 32],
             ..fields
@@ -766,14 +749,6 @@ mod tests {
                 ..fields
             },
             SettlementFields {
-                seal_id: &[1, 2, 4],
-                ..fields
-            },
-            SettlementFields {
-                fs_epoch: 8,
-                ..fields
-            },
-            SettlementFields {
                 currency: 978,
                 ..fields
             },
@@ -786,12 +761,12 @@ mod tests {
                 worldwide_day: 20_260_911,
                 ..fields
             },
-            // The batch's contents are signed too: a seal cannot be read as
-            // covering a different number of records or a different set of
-            // fingerprints than the one the committee certified.
+            // The batch's contents are signed too: a settlement cannot be
+            // read as covering a different number of records or a different
+            // set of fingerprints than its seals add up to.
             SettlementFields { count: 3, ..fields },
             SettlementFields {
-                f_fold: &[0xF1; 32],
+                f_fold: &[0x0E; 32],
                 ..fields
             },
         ] {
@@ -800,11 +775,6 @@ mod tests {
         // The prover's payload and the verifier's agree byte for byte.
         let payload = bdp_sync_prover::SettlementPayload {
             context: &ctx,
-            seal_id: &[1, 2, 3],
-            count: 2,
-            f_fold: &fold,
-            fs_epoch: 7,
-            fs_group_key: &[0xAA; 96],
             rm_digest: &rm,
             commitment_root: &[0x11; 48],
             sequence: 3,
@@ -812,6 +782,8 @@ mod tests {
             units: 1_234,
             atto: 0,
             worldwide_day: 20_260_910,
+            count: 2,
+            f_fold: &fold,
         };
         assert_eq!(
             build_settlement_signing_message(&fields),
@@ -866,22 +838,28 @@ mod tests {
     /// RFC-0015 end to end: a stand-in committee signs a handle and
     /// delivers the key and tag it signed under, the seal source verifies
     /// it under exactly those and hands the facts over, the local enclave
-    /// signs `settle_sig`, and the verifier accepts it under the key the
-    /// seal disclosed — and under no other.
+    /// settles the sync, and the verifier accepts `settle_sig` over the
+    /// totals the settlement states — and over no others.
     #[tokio::test]
     async fn test_seal_round_trip_with_the_local_enclave_and_a_stand_in_committee() {
         use bdp_sync_prover::seal::stand_in::StandInCommittee;
         use bdp_sync_prover::{
-            settlement_signing_message, tally_claimed, Claim, CommitteeSealSource,
-            EnclaveOperations, SettlementPayload,
+            settle, tally_claimed, Claim, CommitteeSealSource, EnclaveOperations, Settled,
         };
         use bdp_tee_local::{LocalEnclave, SealingKey};
 
         let committee = std::sync::Arc::new(StandInCommittee::new(11, 3));
-        let attester = [0xA7; 20];
+        // A registered deployment's proposals, signed by its enclave.
+        let signer = bdp_sync_prover::request_signer::test_util::registered_signer(
+            std::sync::Arc::new(
+                bdp_sync_prover::request_signer::test_util::StandInEnclave::new([0x21; 32]),
+            ),
+            &bdp_sync_prover::AttesterKey::from_seed([0x11; 32]).unwrap(),
+        );
+        let attester = signer.attester();
         let source = CommitteeSealSource::new(
             std::sync::Arc::<StandInCommittee>::clone(&committee),
-            attester,
+            signer,
             // `bdp_fingerprint::Window`'s default future skew.
             300,
         );
@@ -890,7 +868,7 @@ mod tests {
         // the batch won.
         let claim = |fingerprint: [u8; 32], units: u64, atto: u64| Claim {
             ctx: [0xC7; 32],
-            fs_epoch: 7,
+            pool_epoch: 7,
             fingerprint,
             units,
             atto,
@@ -901,7 +879,7 @@ mod tests {
         let claimed = tally_claimed(826, [claim([0x11; 32], 42, 5), claim([0x22; 32], 8, 7)]);
         let attempts = source.seals_for(&claimed, 2).await;
         assert_eq!(attempts.len(), 1);
-        let input = attempts[0].result.as_ref().expect("sealed");
+        assert!(attempts[0].result.is_ok(), "sealed");
 
         let manifest = bdp_sync_prover::RuntimeManifest {
             provider: "teller".into(),
@@ -925,58 +903,32 @@ mod tests {
         let enclave = LocalEnclave::new(SealingKey::new([0x42; 32]), manifest).unwrap();
         let rm = *enclave.rm_digest();
         let root = [0x11u8; 48];
-        let payload = SettlementPayload {
-            context: &input.context,
-            seal_id: &input.seal_id,
-            count: input.count,
-            f_fold: &input.f_fold,
-            fs_epoch: input.fs_epoch,
-            fs_group_key: &input.fs_group_key,
-            rm_digest: &rm,
-            commitment_root: &root,
-            sequence: 2,
-            currency: input.currency,
-            units: input.units,
-            atto: input.atto,
-            worldwide_day: input.worldwide_day,
-        };
-        let settle_sig: [u8; 64] = enclave
-            .sign(&settlement_signing_message(&payload))
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let Settled { seals, settlement } = settle(&enclave, attempts, &root, 2)
+            .expect("settled")
+            .expect("one pool sealed");
+        let seal = &seals[0];
+        let settle_sig: [u8; 64] = settlement.settle_sig.as_slice().try_into().unwrap();
 
-        // The verifier: the committee key the seal disclosed, its own
-        // manifest digest.
-        assert_eq!(input.fs_group_key, committee.group_key());
-        assert_eq!(input.count, 2, "two distinct fingerprints were claimed");
+        // The verifier: the settlement's totals, its own manifest digest.
+        assert_eq!(seal.fs_group_key, committee.group_key());
+        assert_eq!(
+            settlement.count, 2,
+            "two distinct fingerprints were claimed"
+        );
         let fields = SettlementFields {
-            context: &input.context,
-            seal_id: &input.seal_id,
-            count: 2,
-            f_fold: &input.f_fold,
-            fs_epoch: 3,
-            fs_group_key: &input.fs_group_key,
+            context: &settlement.context,
             rm_digest: &rm,
             commitment_root: &root,
             sequence: 2,
             currency: 826,
             units: 50,
             atto: 12,
-            worldwide_day: input.worldwide_day,
+            worldwide_day: settlement.worldwide_day,
+            count: 2,
+            f_fold: &settlement.f_fold,
         };
         assert!(verify_settlement_signature(&fields, &settle_sig, &enclave.public_key()).is_ok());
-        let other_committee = StandInCommittee::new(12, 3);
-        assert!(verify_settlement_signature(
-            &SettlementFields {
-                fs_group_key: &other_committee.group_key(),
-                ..fields
-            },
-            &settle_sig,
-            &enclave.public_key()
-        )
-        .is_err());
-        // Nor under another statement about what the batch contained.
+        // Not under another statement about what the batch contained.
         for variant in [
             SettlementFields { count: 3, ..fields },
             SettlementFields {
@@ -990,26 +942,27 @@ mod tests {
         }
 
         // And the handle the committee signed is rebuildable from the seal's
-        // own fields plus the attester the registration names — the same
-        // bytes the enclave verified the certificate over.
+        // own fields, the settlement's context and the attester the
+        // registration names — the same bytes the enclave verified the
+        // certificate over.
         assert_eq!(
             build_handle_message(
                 &attester,
-                &input.context,
-                &input.seal_id,
-                input.count,
-                &input.f_fold,
-                input.fs_epoch,
-                input.worldwide_day,
+                &settlement.context,
+                &seal.seal_id,
+                seal.count,
+                &seal.f_fold,
+                seal.fs_epoch,
+                seal.worldwide_day,
             ),
             bdp_sync_prover::seal::handle_message(
                 &attester,
-                &input.context,
-                &input.seal_id,
-                input.count,
-                &input.f_fold,
-                input.fs_epoch,
-                input.worldwide_day,
+                &settlement.context,
+                &seal.seal_id,
+                seal.count,
+                &seal.f_fold,
+                seal.fs_epoch,
+                seal.worldwide_day,
             ),
             "the verifier rebuilds the handle message the prover verified",
         );

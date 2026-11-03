@@ -216,10 +216,11 @@ reviewer can run to see the stage working.
     attester node's own L2 identity; nothing in this repository uses it.
     The enclave key remains Ed25519.
   - RFC-0015 settles the key's role: it is the organisation's credential,
-    held by every system that speaks for the SRA — the BDP included
-    (`fingerprint.attester_key_file`) — for authenticating to the
-    deduplication committee and L2. It makes no enclave; the enclave key
-    does.
+    for registering enclaves and for L2. The BDP does not hold it: its
+    requests to the deduplication committee are signed by its enclave,
+    which the committee accepts only under a key L2's `EnclaveRegistry`
+    records for the attester (RFC-0015 Stage 4). It makes no enclave; the
+    enclave key does.
 - CLI subcommands `attester keygen` and `attester sign` produce the
   registration (`keygen` prints the compressed public key and the EIP-55
   checksummed address). `attester sign` takes the identity request the enclave

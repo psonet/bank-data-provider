@@ -40,7 +40,10 @@
 //!     }
 //! }
 //!
-//! match client.compute_batch(&ctx, &items).await {
+//! // The enclave signs the page as built: what it signs is what is sent.
+//! let page = UnsignedClaimPage::new(&ctx, &attester, &enclave_pk, &items);
+//! let page_sig = enclave_sign_claim_page(&page.signing_body());
+//! match client.compute_batch(page.signed(&page_sig)).await {
 //!     // Attach a fingerprint only where `outcome.dedup.is_claimed()`: a record
 //!     // another party won is not this batch's to deliver.
 //!     Ok(outcomes) => { /* attach each claimed fingerprint to its record */ }
@@ -58,9 +61,9 @@ pub mod eligibility;
 pub mod error;
 
 pub use client::{
-    DedupVerdict, EpochEntry, FingerprintClient, FingerprintOutcome, FingerprintRequestItem,
-    RecordFingerprint, SealAnswer, SealProposal, Unsendable, ATTESTER_ADDRESS_LEN,
-    ATTESTER_SIG_LEN,
+    ClaimPage, DedupVerdict, EpochEntry, FingerprintClient, FingerprintOutcome,
+    FingerprintRequestItem, RecordFingerprint, SealAnswer, SealProposal, Unsendable,
+    UnsignedClaimPage, ATTESTER_ADDRESS_LEN, ENCLAVE_PK_LEN, ENCLAVE_SIG_LEN,
 };
 pub use config::FingerprintConfig;
 pub use eligibility::{Ineligible, Window, MAX_SETTLEMENT_AGE_DAYS};

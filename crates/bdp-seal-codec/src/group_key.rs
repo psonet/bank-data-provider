@@ -2,10 +2,10 @@
 //! the prime-order subgroup, and not the identity.
 //!
 //! The enclave decodes it before it verifies the handle, and a verifier
-//! decodes it before it trusts `settle_sig` over it: the signature covers
-//! the key's *bytes*, and only decoding tells whether those bytes could ever
-//! have verified a committee signature. Both sides decode here, so a key
-//! the enclave would refuse is one no verifier accepts.
+//! decodes it before it reads a seal as certified under it: only decoding
+//! tells whether those bytes could ever have verified a committee
+//! signature. Both sides decode here, so a key the enclave would refuse is
+//! one no verifier accepts.
 
 use ark_bls12_381::G2Affine;
 use ark_ec::AffineRepr;

@@ -49,6 +49,8 @@ use bdp_grpc::net::pso::sra::provider::common::v1::{
 use pilota::pb::well_known_types::any::Any;
 
 // Verification
+use bdp_seal_codec::settlement::{seal_id, settlement_id};
+use bdp_sync_prover::fold::sum_folds;
 use bdp_sync_validator::{
     check_srs_digest, compute_content_hash, compute_id_hash, crl_ders, currency_code,
     currency_name, decode_committee_key, decode_seal_fold, evidence_digest, install_srs_from_spec,
@@ -64,6 +66,8 @@ use bdp_sync_validator::{
 };
 use sha2::{Digest, Sha256};
 
+/// The attester credential: a seed file, or the key a Pop Signer holds.
+mod attester;
 /// `cli fs-epoch`: the fingerprint service's epoch chain for the L2
 /// `FsEpochRegistry`.
 mod fs_epoch;
@@ -226,8 +230,11 @@ enum AttesterAction {
     Keygen {
         /// Where to write the seed. The attester key is the SRA's secp256k1
         /// wallet key — the organisation's credential (RFC-0015): keep it in
-        /// the secret store, from which the BDP (`fingerprint.attester_key_file`),
-        /// the submitter and this CLI load it.
+        /// the secret store, from which the submitter and this CLI load it.
+        /// The BDP does not hold it: its requests are signed by its enclave,
+        /// which this key registers. A key generated inside a Pop Signer
+        /// instead never leaves it: this CLI signs through the signer
+        /// (`--signer-url`), and no seed exists to keep.
         #[arg(long)]
         out: String,
     },
@@ -236,9 +243,9 @@ enum AttesterAction {
     /// verified first, and the enclave key, measurement, manifest digest and
     /// TCB are taken from the verified document, never from the command line.
     Sign {
-        /// Attester seed file from `keygen` (32-byte secp256k1 scalar, hex).
-        #[arg(long)]
-        key: String,
+        /// Who signs the registration.
+        #[command(flatten)]
+        attester: attester::AttesterArgs,
         /// The identity request the enclave wrote at boot (JSON).
         #[arg(long = "identity-request", value_name = "FILE")]
         identity_request: String,
@@ -255,6 +262,12 @@ enum AttesterAction {
         /// hardware.
         #[arg(long = "allow-local")]
         allow_local: bool,
+        /// Sign a version-1 registration when the identity request carries no
+        /// `attester_binding`. Only a registry whose `minRegistrationVersion`
+        /// is still 1 accepts it; a chain minted with pso-chain 0.35 or later
+        /// starts at 2 and refuses it.
+        #[arg(long = "allow-unbound")]
+        allow_unbound: bool,
         /// Where to write the hex registration (`tee.deployment_registration_file`).
         #[arg(long)]
         out: String,
@@ -407,10 +420,10 @@ struct L2Args {
     /// L2 JSON-RPC endpoint (`http://` or `https://`).
     #[arg(long, value_name = "URL")]
     rpc: String,
-    /// Attester seed file from `keygen`: the key that signs the transaction;
-    /// its address is the sender the contract holds to be the attester.
-    #[arg(long)]
-    key: String,
+    /// Who signs the transaction: its address is the sender the contract
+    /// holds to be the attester.
+    #[command(flatten)]
+    attester: attester::AttesterArgs,
     /// The registry proxy address (`0x`-prefixed hex; mixed case is
     /// checked as an EIP-55 checksum). Defaults to the predeploy address
     /// the chain publishes for the registry the verb sends to — `0x52…02`
@@ -1119,10 +1132,10 @@ async fn handle_fs_epoch(action: FsEpochAction) {
         );
         std::process::exit(2);
     }
-    let attester = load_attester_key(&args.l2.key);
+    let attester = attester::Attester::load(&args.l2.attester).await;
     // One client: the head read and the send go to the same node over the
     // same connection, and an unparseable `--rpc` is caught before either.
-    let client = l2_client(&args.l2.rpc, &attester);
+    let client = l2_client(&args.l2.rpc, attester);
     let fs = args.fingerprint_client();
     let chain = match fs_epoch::assemble(&client, &fs, args.to).await {
         Ok(chain) => chain,
@@ -1407,13 +1420,6 @@ struct VerifiedIdentity {
     platform_tcb: Vec<bdp_sync_prover::attestation::TcbComponent>,
 }
 
-fn load_attester_key(path: &str) -> bdp_sync_prover::AttesterKey {
-    bdp_sync_prover::AttesterKey::from_seed_file(path).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    })
-}
-
 fn load_identity_request(path: &str) -> bdp_sync_prover::IdentityRequest {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("cannot read {path}: {e}");
@@ -1657,10 +1663,10 @@ fn parse_address(text: &str) -> Result<l2::Address, String> {
     Ok(address)
 }
 
-/// The L2 client for `--rpc`, signing with `key`. An endpoint that does not
-/// parse is an argument error, not an outcome on the chain.
-fn l2_client(rpc: &str, key: &bdp_sync_prover::AttesterKey) -> l2::Client {
-    l2::Client::new(rpc, key).unwrap_or_else(|e| {
+/// The L2 client for `--rpc`, signing as `attester`. An endpoint that does
+/// not parse is an argument error, not an outcome on the chain.
+fn l2_client(rpc: &str, attester: attester::Attester) -> l2::Client {
+    l2::Client::new(rpc, attester).unwrap_or_else(|e| {
         eprintln!("--rpc: {e}");
         std::process::exit(2);
     })
@@ -1749,7 +1755,7 @@ async fn send_report(args: ReportArgs, add_measurement: bool) {
         product,
         amd_crl,
     } = args;
-    let attester = load_attester_key(&l2.key);
+    let attester = attester::Attester::load(&l2.attester).await;
     let registry = l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY);
     let request = load_identity_request(&identity_request);
     let (identity, vcek, product) = l2_evidence(&identity_request, &request, &amd_crl, product);
@@ -1783,7 +1789,7 @@ async fn send_report(args: ReportArgs, add_measurement: bool) {
     };
     send_registry_call(
         &l2,
-        &l2_client(&l2.rpc, &attester),
+        &l2_client(&l2.rpc, attester),
         registry,
         Some(pk),
         calldata,
@@ -1794,7 +1800,10 @@ async fn send_report(args: ReportArgs, add_measurement: bool) {
 
 async fn handle_attester(action: AttesterAction) {
     use bdp_sync_prover::registration::ATTESTER_PUBLIC_KEY_LEN;
-    use bdp_sync_prover::{AttesterKey, DeploymentRegistration, RegistrationPayload};
+    use bdp_sync_prover::{
+        sign_registration, AttesterKey, AttesterSigner as _, DeploymentRegistration,
+        RegistrationPayload,
+    };
 
     match action {
         AttesterAction::Keygen { out } => {
@@ -1808,17 +1817,15 @@ async fn handle_attester(action: AttesterAction) {
             eprintln!("  Attester address: {}", key.address().to_checksum());
         }
         AttesterAction::Sign {
-            key,
+            attester: credential,
             identity_request,
             also_measurement,
             amd_crl,
             allow_local,
+            allow_unbound,
             out,
         } => {
-            let attester = AttesterKey::from_seed_file(&key).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(1);
-            });
+            let attester = attester::Attester::load(&credential).await;
             let request = load_identity_request(&identity_request);
             let VerifiedIdentity {
                 enclave_pk,
@@ -1847,8 +1854,8 @@ async fn handle_attester(action: AttesterAction) {
             }
             // The enclave's consent to THIS attester, taken in-TEE at boot.
             // Without it the registration is version 1, which the L2 registry
-            // refuses once its floor is raised — so say so loudly rather than
-            // writing a file that will be rejected later.
+            // refuses once its floor is 2 (from genesis on a chain minted with
+            // pso-chain 0.35 or later), so refuse to write it unless asked.
             let enclave_attester_sig = match request.attester_binding_bytes() {
                 Ok(sig) => sig,
                 Err(e) => {
@@ -1858,22 +1865,39 @@ async fn handle_attester(action: AttesterAction) {
             };
             match enclave_attester_sig {
                 Some(_) => eprintln!("  Enclave binding:  present (payload version 2)"),
-                None => eprintln!(
+                None if allow_unbound => eprintln!(
                     "warning: {identity_request} carries no attester_binding, so this \
-                     registration is version 1. The enclave must run with \
-                     fingerprint.attester set to {} for the L2 registry to accept it once \
-                     minRegistrationVersion is 2.",
-                    attester.address().to_checksum()
+                     registration is version 1. Only a registry whose \
+                     minRegistrationVersion is 1 accepts it."
                 ),
+                None => {
+                    eprintln!(
+                        "{identity_request} carries no attester_binding, so this registration \
+                         would be version 1, which the L2 registry refuses once its \
+                         minRegistrationVersion is 2. Reboot the enclave with \
+                         fingerprint.attester set to {} and sign the new identity request, or \
+                         pass --allow-unbound for a registry still at version 1.",
+                        attester.address().to_checksum()
+                    );
+                    std::process::exit(2);
+                }
             }
-            let registration = attester.sign(RegistrationPayload {
-                enclave_public_key: enclave_pk,
-                measurements,
-                platform_tcb,
-                rm_digest,
-                // Overwritten by `sign` with this key's compressed point.
-                attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
-                enclave_attester_sig,
+            let registration = sign_registration(
+                &attester,
+                RegistrationPayload {
+                    enclave_public_key: enclave_pk,
+                    measurements,
+                    platform_tcb,
+                    rm_digest,
+                    // Overwritten with the attester's compressed point.
+                    attester_public_key: [0; ATTESTER_PUBLIC_KEY_LEN],
+                    enclave_attester_sig,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("the attester signer did not sign the registration: {e}");
+                std::process::exit(1);
             });
             // The binding names an address; if it is not this key's, the
             // registration cannot be registered, so refuse to write it.
@@ -1901,7 +1925,7 @@ async fn handle_attester(action: AttesterAction) {
             product,
             amd_crl,
         } => {
-            let attester = load_attester_key(&l2.key);
+            let attester = attester::Attester::load(&l2.attester).await;
             let registry = l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY);
             let request = load_identity_request(&identity_request);
             let (identity, vcek, product) =
@@ -1934,8 +1958,8 @@ async fn handle_attester(action: AttesterAction) {
             });
             if signer != attester.address() {
                 eprintln!(
-                    "{registration}: signed by attester {}, but --key is {}; the contract requires \
-                     the sender to be the attester the registration recovers to",
+                    "{registration}: signed by attester {}, but this command signs as {}; the \
+                     contract requires the sender to be the attester the registration recovers to",
                     signer.to_checksum(),
                     attester.address().to_checksum()
                 );
@@ -1963,7 +1987,7 @@ async fn handle_attester(action: AttesterAction) {
             .abi_encode();
             send_registry_call(
                 &l2,
-                &l2_client(&l2.rpc, &attester),
+                &l2_client(&l2.rpc, attester),
                 registry,
                 Some(identity.enclave_pk),
                 calldata,
@@ -1978,7 +2002,7 @@ async fn handle_attester(action: AttesterAction) {
             enclave_pk,
             identity_request,
         } => {
-            let attester = load_attester_key(&l2.key);
+            let attester = attester::Attester::load(&l2.attester).await;
             let registry = l2.registry_address(pso_chain_abi::addresses::ENCLAVE_REGISTRY);
             let pk = match (enclave_pk, identity_request) {
                 (Some(hex), _) => decode_hex32("--enclave-pk", &hex),
@@ -1995,7 +2019,7 @@ async fn handle_attester(action: AttesterAction) {
             .abi_encode();
             send_registry_call(
                 &l2,
-                &l2_client(&l2.rpc, &attester),
+                &l2_client(&l2.rpc, attester),
                 registry,
                 Some(pk),
                 calldata,
@@ -2598,9 +2622,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let mut prev_commitment_root = Vec::new();
     let mut commitment_sequence: u64 = 0;
     struct DisclosedSeal {
-        context: [u8; 32],
         seal_id: Vec<u8>,
+        /// The committee signing epoch the handle was certified under.
         fs_epoch: u32,
+        /// The claim pool the seal certifies: inside `seal_id`.
+        pool_epoch: u32,
         /// The committee key the enclave verified the handle under, as the
         /// seal discloses it (RFC-0015).
         fs_group_key: Vec<u8>,
@@ -2612,13 +2638,22 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         /// Their fold under the context, as disclosed — 32 bytes, or
         /// absent on a seal older than the v3 contract.
         f_fold: Vec<u8>,
+        worldwide_day: u64,
+    }
+    /// The sync's settlement over its seals (RFC-0015).
+    struct DisclosedSettlement {
+        context: [u8; 32],
+        settlement_id: Vec<u8>,
         currency: u16,
         units: u64,
         atto: u64,
         worldwide_day: u64,
+        count: u64,
+        f_fold: Vec<u8>,
         settle_sig: Vec<u8>,
     }
     let mut disclosed_seals: Vec<DisclosedSeal> = Vec::new();
+    let mut disclosed_settlement: Option<DisclosedSettlement> = None;
     let mut commitment_tx_count = 0u64;
 
     // Timing accumulators.
@@ -2912,29 +2947,52 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     prev_commitment_root = commitment.prev_commitment_root.to_vec();
                     commitment_tx_count = commitment.transaction_count;
                     commitment_sequence = commitment.sequence;
-                    // RFC-0015: the settlement certificates of this sync.
+                    // RFC-0015: the seals of this sync and its settlement.
                     disclosed_seals = commitment
                         .seals
                         .iter()
                         .map(|seal| DisclosedSeal {
-                            context: seal.context.as_ref().try_into().unwrap_or([0u8; 32]),
                             seal_id: seal.seal_id.to_vec(),
                             fs_epoch: seal.fs_epoch,
+                            pool_epoch: seal.pool_epoch,
                             fs_group_key: seal.fs_group_key.to_vec(),
                             handle_dst: seal.handle_dst.to_string(),
                             count: seal.count,
                             f_fold: seal.f_fold.to_vec(),
-                            currency: seal
-                                .certified_total
-                                .as_ref()
-                                .map(|m| m.currency.inner() as u16)
-                                .unwrap_or(0),
-                            units: seal.certified_total.as_ref().map(|m| m.units).unwrap_or(0),
-                            atto: seal.certified_total.as_ref().map(|m| m.atto).unwrap_or(0),
                             worldwide_day: seal.worldwide_day,
-                            settle_sig: seal.settle_sig.to_vec(),
                         })
                         .collect();
+                    disclosed_settlement =
+                        commitment
+                            .settlement
+                            .as_ref()
+                            .map(|settlement| DisclosedSettlement {
+                                context: settlement
+                                    .context
+                                    .as_ref()
+                                    .try_into()
+                                    .unwrap_or([0u8; 32]),
+                                settlement_id: settlement.settlement_id.to_vec(),
+                                currency: settlement
+                                    .certified_total
+                                    .as_ref()
+                                    .map(|m| m.currency.inner() as u16)
+                                    .unwrap_or(0),
+                                units: settlement
+                                    .certified_total
+                                    .as_ref()
+                                    .map(|m| m.units)
+                                    .unwrap_or(0),
+                                atto: settlement
+                                    .certified_total
+                                    .as_ref()
+                                    .map(|m| m.atto)
+                                    .unwrap_or(0),
+                                worldwide_day: settlement.worldwide_day,
+                                count: settlement.count,
+                                f_fold: settlement.f_fold.to_vec(),
+                                settle_sig: settlement.settle_sig.to_vec(),
+                            });
 
                     // Extract enclave public key.
                     let pk_bytes: &[u8] = commitment.enclave_public_key.as_ref();
@@ -3884,26 +3942,83 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             }
         }
 
-        // RFC-0015: every seal's settle_sig, under the stream's enclave key
-        // and the committee key the seal itself discloses. Nothing is
-        // configured for this: the enclave verified the committee's handle
-        // under that key and bound it into the signature, so the seal is
-        // checkable on its own. Whether the key is the committee's key for
-        // the epoch is L2's question, against the committee's directory.
+        // RFC-0015: the sync's one settle_sig under the stream's enclave
+        // key, over totals its seals must add up to, each seal's id
+        // rederived from its own contents. Nothing is configured for this.
+        // Whether each seal's committee key is the committee's key for its
+        // epoch, and the handle signature under it, are L2's checks against
+        // the committee's directory.
         if !disclosed_seals.is_empty() {
+            // `None`: no manifest, so nothing to rebuild the signed message
+            // with; the settlement is not checked.
+            let check_settlement = |rm: &[u8; 32]| -> Result<(), String> {
+                let Some(s) = disclosed_settlement.as_ref() else {
+                    return Err("absent: nothing settles these seals".into());
+                };
+                let f_fold = decode_seal_fold(&s.f_fold)?;
+                if s.settlement_id != settlement_id(&s.context, commitment_sequence) {
+                    return Err("settlement_id is not this sync's".into());
+                }
+                if !disclosed_seals
+                    .windows(2)
+                    .all(|w| w[0].pool_epoch < w[1].pool_epoch)
+                {
+                    return Err("seals are not in strictly ascending pool order".into());
+                }
+                let mut folds = Vec::with_capacity(disclosed_seals.len());
+                for seal in &disclosed_seals {
+                    let fold = decode_seal_fold(&seal.f_fold)?;
+                    let id = seal_id(
+                        &s.context,
+                        commitment_sequence,
+                        seal.pool_epoch,
+                        seal.count,
+                        &fold,
+                    );
+                    if seal.seal_id != id {
+                        return Err(format!(
+                            "the seal of pool {} does not derive its seal_id from its contents",
+                            seal.pool_epoch
+                        ));
+                    }
+                    folds.push(fold);
+                }
+                let count = disclosed_seals
+                    .iter()
+                    .try_fold(0u64, |sum, seal| sum.checked_add(seal.count));
+                let day = disclosed_seals.iter().map(|seal| seal.worldwide_day).max();
+                if count != Some(s.count)
+                    || day != Some(s.worldwide_day)
+                    || sum_folds(&folds) != f_fold
+                {
+                    return Err("the seals do not add up to the settlement's totals".into());
+                }
+                let fields = SettlementFields {
+                    context: &s.context,
+                    rm_digest: rm,
+                    commitment_root: &commitment_root,
+                    sequence: commitment_sequence,
+                    currency: s.currency,
+                    units: s.units,
+                    atto: s.atto,
+                    worldwide_day: s.worldwide_day,
+                    count: s.count,
+                    f_fold: &f_fold,
+                };
+                <&[u8; 64]>::try_from(s.settle_sig.as_slice())
+                    .ok()
+                    .filter(|sig| verify_settlement_signature(&fields, sig, &pk).is_ok())
+                    .map(|_| ())
+                    .ok_or_else(|| "settle_sig FAILED".to_string())
+            };
+            let settled = rm_digest.as_ref().map(check_settlement);
             let mut verified = 0usize;
             let mut unverifiable = 0usize;
             for (i, seal) in disclosed_seals.iter().enumerate() {
-                // A seal is signed over the manifest digest, so a stream
-                // that disclosed no manifest has nothing to check it with.
-                let Some(rm) = rm_digest.as_ref() else {
-                    unverifiable += 1;
-                    eprintln!("  Seal #{}:        no manifest, seal not checked", i + 1);
-                    continue;
-                };
                 eprintln!(
-                    "  Seal #{}:        committee key {} dst {} (epoch {})",
+                    "  Seal #{}:        pool {}, committee key {} dst {} (epoch {})",
                     i + 1,
+                    seal.pool_epoch,
                     hex::encode(&seal.fs_group_key[..seal.fs_group_key.len().min(8)]),
                     if seal.handle_dst.is_empty() {
                         "-"
@@ -3919,60 +4034,33 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
                     continue;
                 }
-                // The batch's contents are part of what the enclave signed
-                // (RFC-0015 v3). A seal that discloses no fold is one this
-                // verifier refuses rather than checks under a guessed
-                // message.
-                let f_fold = match decode_seal_fold(&seal.f_fold) {
-                    Ok(fold) => fold,
-                    Err(why) => {
-                        eprintln!("  Seal #{}:        {why} \u{2717}", i + 1);
-                        continue;
-                    }
-                };
-                eprintln!(
-                    "  Seal #{}:        {} claimed record(s), fold {}, ctx {}",
-                    i + 1,
-                    seal.count,
-                    hex::encode(&f_fold[..8]),
-                    hex::encode(&seal.context[..]),
-                );
-                let fields = SettlementFields {
-                    context: &seal.context,
-                    seal_id: &seal.seal_id,
-                    count: seal.count,
-                    f_fold: &f_fold,
-                    fs_epoch: seal.fs_epoch,
-                    fs_group_key: &seal.fs_group_key,
-                    rm_digest: rm,
-                    commitment_root: &commitment_root,
-                    sequence: commitment_sequence,
-                    currency: seal.currency,
-                    units: seal.units,
-                    atto: seal.atto,
-                    worldwide_day: seal.worldwide_day,
-                };
-                let ok = <&[u8; 64]>::try_from(seal.settle_sig.as_slice())
-                    .ok()
-                    .is_some_and(|sig| verify_settlement_signature(&fields, sig, &pk).is_ok());
-                if ok {
-                    verified += 1;
-                } else {
-                    eprintln!(
-                        "  Seal #{}:        settle_sig FAILED \u{2717} (ctx {}, epoch {}, {} units of {} on day {})",
-                        i + 1,
-                        hex::encode(&seal.context[..8]),
-                        seal.fs_epoch,
-                        seal.units,
-                        seal.currency,
-                        seal.worldwide_day
-                    );
+                match &settled {
+                    None => unverifiable += 1,
+                    Some(Ok(())) => verified += 1,
+                    Some(Err(_)) => {}
                 }
+            }
+            match &settled {
+                None => eprintln!("  Settlement:     no manifest, not checked"),
+                Some(Ok(())) => {
+                    if let Some(s) = &disclosed_settlement {
+                        eprintln!(
+                            "  Settlement:     {} claimed record(s) in {} pool(s), {} units of {} on day {}, ctx {} \u{2713}",
+                            s.count,
+                            disclosed_seals.len(),
+                            s.units,
+                            s.currency,
+                            s.worldwide_day,
+                            hex::encode(s.context),
+                        );
+                    }
+                }
+                Some(Err(why)) => eprintln!("  Settlement:     {why} \u{2717}"),
             }
             let total = disclosed_seals.len();
             let (mark, reject_under_production) = seal_summary(verified, unverifiable, total);
             eprintln!(
-                "  Seals:          {verified}/{total} verified under the enclave key {mark}{}",
+                "  Seals:          {verified}/{total} settled under the enclave key {mark}{}",
                 if unverifiable > 0 {
                     format!(" ({unverifiable} not verifiable)")
                 } else {
@@ -4036,17 +4124,19 @@ const SEAL_MARK_OK: &str = "\u{2713}";
 /// A seal this verifier could not check: the stream disclosed no runtime
 /// manifest, whose digest the signature covers.
 const SEAL_MARK_UNVERIFIABLE: &str = "?";
-/// A seal whose `settle_sig` did not verify.
+/// A seal whose committee key is not a point, or whose settlement did not
+/// verify: absent, ids that do not rederive, sums that do not add up, or a
+/// `settle_sig` that does not verify.
 const SEAL_MARK_FAILED: &str = "\u{2717}";
 
 /// The mark for the seal summary line and whether the stream is rejected
 /// under `--require-production` (RFC-0015).
 ///
 /// A seal nobody could check has not verified: the tick is only for a
-/// stream whose every seal verified, `?` is for one this verifier lacks
-/// the manifest to judge, and `✗` for one that failed — a signature that
-/// did not verify, or a committee key that is not a point — which is a
-/// rejection for any verifier, production or not.
+/// stream whose every seal is settled by a settlement that verified, `?` is
+/// for one this verifier lacks the manifest to judge, and `✗` for one that
+/// failed — a settlement that did not verify, or a committee key that is
+/// not a point — which is a rejection for any verifier, production or not.
 fn seal_summary(verified: usize, unverifiable: usize, total: usize) -> (&'static str, bool) {
     let failed = total.saturating_sub(verified + unverifiable);
     if failed > 0 {

@@ -1,0 +1,44 @@
+[package]
+name = "bdp-attester-signer"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# The `AttesterSigner` seam this crate implements, and the attester's
+# address and signature shapes
+bdp-sync-prover.workspace = true
+# Signature round-trip time and outcome
+bdp-metrics.workspace = true
+
+# The Pop Signer REST client. Pinned to the psonet fork's rev: upstream plus
+# reqwest without default features, so rustls only and no OpenSSL linkage
+# (deny.toml bans openssl-sys).
+popsigner.workspace = true
+# The signer names its keys by UUID
+uuid = "1"
+
+# Recovering the parity the signer does not return, and the address from the
+# public key it does
+k256.workspace = true
+# The signer's public key: hex from its REST API, base64 per its SDK docs
+hex.workspace = true
+base64 = "0.22"
+
+# Configuration: the signer URL, checked at load
+serde.workspace = true
+url.workspace = true
+
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# A stand-in Pop Signer REST API
+wiremock = "0.6"
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+# Config read the way the binaries read it
+hocon = { version = "0.9", features = ["serde-support"] }
+
+[lints]
+workspace = true

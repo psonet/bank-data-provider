@@ -16,6 +16,8 @@
 //!                          ‖ evidence_digest                                    (RFC-0018)
 //! RA_TLS          0x14   report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_pk) ‖ rm_digest)
 //! ATTESTER_BINDING 0x15  sig = Ed25519(DST ‖ 0x15 ‖ attester_address)
+//! CLAIM_PAGE      0x16   sig = Ed25519(DST ‖ 0x16 ‖ claim_page_payload)
+//! SEAL_REQUEST    0x17   sig = Ed25519(DST ‖ 0x17 ‖ seal_request_payload)
 //! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
 //!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
 //!
@@ -71,8 +73,8 @@ pub enum SigningTag {
     Identity = codec_domain::TAG_IDENTITY,
     /// A per-change signature within a sync session.
     SyncChange = codec_domain::TAG_SYNC_CHANGE,
-    /// The settlement statement of a `BatchSeal` (RFC-0015):
-    /// `Ed25519(DST ‖ 0x12 ‖ settlement_payload)`.
+    /// The settlement statement of a sync, signed once over every pool it
+    /// sealed (RFC-0015): `Ed25519(DST ‖ 0x12 ‖ settlement_payload)`.
     Settlement = codec_domain::TAG_SETTLEMENT,
     /// The session-level signature over the `SyncCommitment`.
     SyncCommitment = codec_domain::TAG_SYNC_COMMITMENT,
@@ -84,6 +86,14 @@ pub enum SigningTag {
     /// key, so `report_data` covers it transitively and no other attester can
     /// claim the deployment.
     AttesterBinding = codec_domain::TAG_ATTESTER_BINDING,
+    /// The enclave's authorisation of one claim page it sends the
+    /// deduplication service: `Ed25519(DST ‖ 0x16 ‖ claim_page_payload)`
+    /// (`bdp_seal_codec::request::ClaimPageFields`).
+    ClaimPage = codec_domain::TAG_CLAIM_PAGE,
+    /// The enclave's authorisation of one seal proposal it sends the
+    /// deduplication service: `Ed25519(DST ‖ 0x17 ‖ seal_request_payload)`
+    /// (`bdp_seal_codec::request::SealRequestFields`).
+    SealRequest = codec_domain::TAG_SEAL_REQUEST,
     /// The attester key's certification of an enclave key (design §2.2).
     /// Signed by the SRA's **attester** (secp256k1 wallet) key, not the
     /// enclave key, and over `keccak256` of the tagged message rather than
@@ -208,7 +218,7 @@ impl CommitmentPayload<'_> {
     }
 }
 
-/// The settlement facts of one `BatchSeal` (RFC-0015): the layout lives in
+/// The settlement facts of one sync (RFC-0015): the layout lives in
 /// `bdp-seal-codec`, where every verifier rebuilds it from.
 pub use bdp_seal_codec::settlement::SettlementFields as SettlementPayload;
 
@@ -266,6 +276,9 @@ mod tests {
         assert_eq!(SigningTag::Settlement.as_byte(), 0x12);
         assert_eq!(SigningTag::SyncCommitment.as_byte(), 0x13);
         assert_eq!(SigningTag::RaTls.as_byte(), 0x14);
+        assert_eq!(SigningTag::AttesterBinding.as_byte(), 0x15);
+        assert_eq!(SigningTag::ClaimPage.as_byte(), 0x16);
+        assert_eq!(SigningTag::SealRequest.as_byte(), 0x17);
         assert_eq!(SigningTag::DeploymentRegistration.as_byte(), 0x21);
         assert_eq!(DOMAIN_SEPARATOR, b"bdp-enclave-v1");
     }
@@ -358,9 +371,6 @@ mod tests {
     fn test_settlement_payload_layout_is_pinned() {
         let payload = SettlementPayload {
             context: &[0xC7; 32],
-            seal_id: &[0x01, 0x02, 0x03],
-            fs_epoch: 7,
-            fs_group_key: &[0xAA; 96],
             rm_digest: &[0x5A; 32],
             commitment_root: &[0x11; 48],
             sequence: 9,
@@ -373,11 +383,6 @@ mod tests {
         };
         let mut expected = Vec::new();
         expected.extend_from_slice(&[0xC7; 32]);
-        expected.extend_from_slice(&3u32.to_le_bytes());
-        expected.extend_from_slice(&[1, 2, 3]);
-        expected.extend_from_slice(&7u32.to_le_bytes());
-        expected.extend_from_slice(&96u32.to_le_bytes());
-        expected.extend_from_slice(&[0xAA; 96]);
         expected.extend_from_slice(&[0x5A; 32]);
         expected.extend_from_slice(&48u32.to_le_bytes());
         expected.extend_from_slice(&[0x11; 48]);

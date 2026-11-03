@@ -66,17 +66,17 @@ pub enum FingerprintError {
         len: usize,
     },
 
-    /// A seal proposal did not authenticate as a trusted attester
-    /// (`AttesterRejectedError`): its signature recovered no signer, recovered
-    /// an address other than the one the request declared, or recovered one
-    /// the service does not hold as active.
+    /// A seal proposal did not authenticate as an active enclave of the
+    /// attester it declares (`EnclaveRejectedError`): its signature did not
+    /// verify under `enclave_pk`, L2 holds no deployment for that key, the
+    /// deployment is not active, or it is registered under another attester.
     ///
     /// `reason` is the service's own wording, which names which of those it
-    /// was. It carries no key material and no request bytes — an address is
-    /// public and a signature travelled on the wire, but neither belongs in a
-    /// log line this deployment writes.
-    #[error("fingerprint service rejected the attester: {reason}")]
-    AttesterRejected {
+    /// was. It carries no request bytes — a key and an address are public and
+    /// a signature travelled on the wire, but none belongs in a log line this
+    /// deployment writes.
+    #[error("fingerprint service rejected the enclave: {reason}")]
+    EnclaveRejected {
         /// Why the service refused the identity, in its own terms.
         reason: String,
     },
@@ -103,7 +103,7 @@ impl FingerprintError {
             Self::Status { code, .. } => code,
             Self::MissingResult { .. } => "missing_result",
             Self::MalformedFingerprint { .. } => "malformed_fingerprint",
-            Self::AttesterRejected { .. } => "attester_rejected",
+            Self::EnclaveRejected { .. } => "enclave_rejected",
             Self::SealRejected { .. } => "seal_rejected",
         }
     }
@@ -157,7 +157,7 @@ impl FingerprintError {
             | Self::Tls { .. }
             | Self::MissingResult { .. }
             | Self::MalformedFingerprint { .. }
-            | Self::AttesterRejected { .. }
+            | Self::EnclaveRejected { .. }
             | Self::SealRejected { .. } => false,
         }
     }

@@ -4,9 +4,11 @@
 //! Identity is a two-level delegation. The **attester key** is the
 //! organisation's long-lived secp256k1 wallet key, whose Ethereum address
 //! is the SRA's identity in L2's `AttestersRegistry`; it signs deployment
-//! registrations and the requests this provider makes to the fingerprint
-//! service. The **enclave key** is an Ed25519 key derived in-TEE and
-//! report-bound. A [`DeploymentRegistration`] is the attester's signature
+//! registrations, and with them L2's `EnclaveRegistry` records which
+//! enclaves speak for the SRA. The **enclave key** is an Ed25519 key derived
+//! in-TEE and report-bound; it signs everything the provider sends, the
+//! requests to the fingerprint service included
+//! ([`crate::request_signer`]). A [`DeploymentRegistration`] is the attester's signature
 //! over `(enclave_pk, measurement set, platform_tcb, rm_digest)`, so a
 //! verifier can answer "which SRA stands behind this enclave?" and notice a
 //! silent re-genesis (threat A7): a payload under an enclave key nobody
@@ -468,10 +470,10 @@ fn verify_recoverable(
 
 /// The SRA's attester key: the organisation's secp256k1 wallet key.
 ///
-/// Its Ethereum address is the SRA's identity on L2. Every system that
-/// speaks for the SRA holds it — it signs deployment registrations here and
-/// the provider's requests to the fingerprint service — so it is a
-/// deployment secret, not an offline-only root.
+/// Its Ethereum address is the SRA's identity on L2. It signs deployment
+/// registrations here and the SRA's L2 transactions elsewhere; the provider
+/// itself does not hold it, since its requests to the fingerprint service
+/// are signed by its enclave, which this key registers.
 ///
 /// A registration is only as good as the attestation behind it:
 /// `cli attester sign` verifies the enclave's identity report before
@@ -553,12 +555,18 @@ impl AttesterKey {
     /// Sign `message` recoverably: `r(32) ‖ s(32) ‖ v(1)` over
     /// `keccak256(message)`, low-s, `v ∈ {27, 28}`.
     pub fn sign_message(&self, message: &[u8]) -> [u8; SIGNATURE_LEN] {
+        self.sign_digest(&attester_prehash(message))
+    }
+
+    /// The signature [`sign_message`](Self::sign_message) makes, over a
+    /// prehash already taken.
+    fn sign_digest(&self, prehash: &[u8; 32]) -> [u8; SIGNATURE_LEN] {
         let (sig, recovery_id) = self
             .0
-            .sign_prehash_recoverable(&Keccak256::digest(message))
+            .sign_prehash_recoverable(prehash)
             // Signing a 32-byte prehash with a valid scalar cannot fail;
             // there is no input for a caller to get wrong.
-            .expect("keccak256 digest is a valid secp256k1 prehash");
+            .expect("a 32-byte digest is a valid secp256k1 prehash");
         let mut out = [0u8; SIGNATURE_LEN];
         out[..SIGNATURE_LEN - 1].copy_from_slice(&sig.to_bytes());
         out[SIGNATURE_LEN - 1] = recovery_id.to_byte() + V_OFFSET;
@@ -572,6 +580,77 @@ impl AttesterKey {
         let signature = self.sign_message(&payload.signing_message()).to_vec();
         DeploymentRegistration { payload, signature }
     }
+}
+
+// ── AttesterSigner ───────────────────────────────────────────────────────
+
+/// The prehash every attester signature is made over: `keccak256(message)`,
+/// with no EIP-191 prefix. The L2 registry recovers the attester from
+/// exactly this digest.
+pub fn attester_prehash(message: &[u8]) -> [u8; 32] {
+    Keccak256::digest(message).into()
+}
+
+/// Whatever signs as the SRA's attester: an [`AttesterKey`] held in this
+/// process, or a signing service that holds the key so this process never
+/// does.
+///
+/// An implementation signs a 32-byte [`attester_prehash`] and answers with
+/// what [`AttesterKey::sign_message`] produces: `r(32) ‖ s(32) ‖ v(1)`,
+/// low-s, `v ∈ {27, 28}`, recovering to [`address`](Self::address). The
+/// verifiers are in other repositories and accept nothing else.
+pub trait AttesterSigner: Send + Sync {
+    /// Why no signature was produced; [`Infallible`](std::convert::Infallible)
+    /// for a key in memory.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// The SRA identity this signer signs as.
+    fn address(&self) -> AttesterAddress;
+
+    /// The attester public key, compressed (33 bytes), as a registration
+    /// embeds it.
+    fn public_key(&self) -> [u8; ATTESTER_PUBLIC_KEY_LEN];
+
+    /// Sign `prehash` recoverably.
+    fn sign_prehash(
+        &self,
+        prehash: [u8; 32],
+    ) -> impl std::future::Future<Output = Result<[u8; SIGNATURE_LEN], Self::Error>> + Send;
+}
+
+impl AttesterSigner for AttesterKey {
+    type Error = std::convert::Infallible;
+
+    fn address(&self) -> AttesterAddress {
+        AttesterKey::address(self)
+    }
+
+    fn public_key(&self) -> [u8; ATTESTER_PUBLIC_KEY_LEN] {
+        AttesterKey::public_key(self)
+    }
+
+    fn sign_prehash(
+        &self,
+        prehash: [u8; 32],
+    ) -> impl std::future::Future<Output = Result<[u8; SIGNATURE_LEN], Self::Error>> + Send {
+        std::future::ready(Ok(self.sign_digest(&prehash)))
+    }
+}
+
+/// Certify an enclave through `signer`: what [`AttesterKey::sign`] does,
+/// for a key this process may not hold.
+///
+/// # Errors
+///
+/// The signer's, when it produced no signature.
+pub async fn sign_registration<S: AttesterSigner>(
+    signer: &S,
+    mut payload: RegistrationPayload,
+) -> Result<DeploymentRegistration, S::Error> {
+    payload.attester_public_key = signer.public_key();
+    let prehash = attester_prehash(&payload.signing_message());
+    let signature = signer.sign_prehash(prehash).await?.to_vec();
+    Ok(DeploymentRegistration { payload, signature })
 }
 
 // ── RegistrationSlot ─────────────────────────────────────────────────────
@@ -779,6 +858,25 @@ mod tests {
         let again = DeploymentRegistration::from_hex(&reg.to_hex()).expect("hex");
         assert_eq!(again, reg);
         again.verify_signature().expect("valid after round trip");
+    }
+
+    /// Through the signer seam a key in memory signs exactly what it signs
+    /// directly: a remote signer is held to these bytes, so they must not
+    /// depend on the path taken.
+    #[tokio::test]
+    async fn test_the_signer_seam_signs_what_the_key_signs() {
+        let key = key([7; 32]);
+        let message = b"pso attester signer seam";
+        let via_seam = AttesterSigner::sign_prehash(&key, attester_prehash(message))
+            .await
+            .unwrap();
+        assert_eq!(via_seam, key.sign_message(message));
+        assert_eq!(AttesterSigner::address(&key), key.address());
+        assert_eq!(AttesterSigner::public_key(&key), key.public_key());
+
+        let registration = sign_registration(&key, payload()).await.unwrap();
+        assert_eq!(registration, key.sign(payload()));
+        assert_eq!(registration.verify_signature().unwrap(), key.address());
     }
 
     #[test]
